@@ -108,14 +108,18 @@ vec3 galaxy_background(vec2 pixel) {
     if (panorama_enabled != 0) {
         vec3 dx,dy;
         vec3 ray = panorama_ray(pixel,dx,dy);
-        vec3 color = cosmic_sky_background(ray,dx,dy,sky_enabled,celestial_body == 11);
+        // The catalogue mip footprint follows the sample grid. Locator
+        // radii and camera coordinates always use physical screen pixels.
+        vec2 step_px = motion_pass == 1 ? motion_rect.zw/motion_grid : vec2(1.0);
+        vec3 color = cosmic_sky_background(ray,dx*step_px.x,dy*step_px.y,sky_enabled,celestial_body == 11);
         if (celestial_body == 11) {
             vec3 background = color;
             if (nebula_blend < 1.0) color = cosmic_deep_sky(ray,dx,dy,color);
             if (cosmic_focus_target > 0 && nebula_blend > 0.0) {
                 vec3 volume = cosmic_nebula_volume((pixel-resolution*0.5)/max(resolution.y,1.0),cosmic_focus_target-1,background);
                 color = mix(color,volume,nebula_blend);
-                color = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1,color);
+                if (motion_pass == 0)
+                    color = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1,color);
             }
         }
         return pow(max(color,vec3(0.0)),vec3(1.0/2.2));
@@ -238,6 +242,25 @@ float cloud_shadow(vec3 n, vec3 sun, float mu, vec3 dx, vec3 dy) {
 
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
+    if (motion_pass == 2) {
+        // Unit zero is free on the sky. Clamp to the initialized subregion
+        // so a portrait or shared clip never reads another output's pixels.
+        vec2 pos = (gl_FragCoord.xy-motion_rect.xy)*motion_grid/motion_rect.zw;
+        pos = clamp(pos,vec2(0.5),motion_grid-0.5);
+        vec3 rgb = textureLod(earth_map,pos/vec2(textureSize(earth_map,0)),0.0).rgb;
+        if (cosmic_focus_target > 0 && nebula_blend > 0.0 && deep_sky_mapped) {
+            int i = cosmic_focus_target-1;
+            float height = DEEP_SKY_CREDIT_RECT[i].w*float(textureSize(deep_sky_map,0).y);
+            if (pixel.y >= 12.0 && pixel.y <= height+12.0) {
+                vec3 linear = cosmic_nebula_credit(pixel,resolution,i,pow(rgb,vec3(2.2)));
+                rgb = pow(linear,vec3(1.0/2.2));
+            }
+        }
+        frag_color = vec4(rgb,1.0);
+        return;
+    }
+    if (motion_pass == 1)
+        pixel = motion_rect.xy + gl_FragCoord.xy*motion_rect.zw/motion_grid - canvas_origin;
     int body = celestial_body == 0 ? (moon_material ? 9 : 3) : celestial_body - 1;
     vec2 p = (pixel - resolution * 0.5) / max(sphere_radius, 1.0);
     float radius2 = dot(p, p);

@@ -83,6 +83,32 @@ impl ProceduralFrameCache {
         h: u32,
         ten_bit: bool,
     ) -> bool {
+        unsafe { self.allocate(gl, w, h, ten_bit, glow::NEAREST) }
+    }
+
+    /// A dedicated scratch target for moving sky clips. Normal frame caches
+    /// are blitted at 1:1 and never use this texture as their destination.
+    pub(super) unsafe fn motion_target(
+        &mut self,
+        gl: &glow::Context,
+        size: [u32; 2],
+        ten_bit: bool,
+    ) -> Option<glow::Texture> {
+        if unsafe { self.allocate(gl, size[0], size[1], ten_bit, glow::LINEAR) } {
+            self.target.map(|pair| pair.1)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn allocate(
+        &mut self,
+        gl: &glow::Context,
+        w: u32,
+        h: u32,
+        ten_bit: bool,
+        filter: u32,
+    ) -> bool {
         let size = (w, h, ten_bit);
         if self.target.is_some() && self.size == size {
             return true;
@@ -125,16 +151,8 @@ impl ProceduralFrameCache {
                 kind,
                 glow::PixelUnpackData::Slice(None),
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::DRAW_FRAMEBUFFER,

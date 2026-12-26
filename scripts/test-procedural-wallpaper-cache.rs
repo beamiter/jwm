@@ -2,7 +2,10 @@
 use glow::HasContext;
 use std::ffi::{CString, c_char, c_void};
 #[path = "../src/backend/compositor_common/celestial/procedural_wallpaper_cache.rs"]
-mod cache;
+mod procedural_wallpaper_cache;
+use procedural_wallpaper_cache as cache;
+#[path = "../src/backend/compositor_common/celestial/sky_motion.rs"]
+mod sky_motion;
 unsafe extern "C" {
     fn eglGetPlatformDisplay(
         platform: u32,
@@ -41,6 +44,134 @@ fn unavailable(reason: &str) {
         "required headless GL unavailable: {reason}"
     );
     eprintln!("SKIP: {reason}");
+}
+
+unsafe fn probe_program(gl: &glow::Context, es: bool, fragment: &str) -> glow::Program {
+    unsafe {
+        let prefix = if es {
+            "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
+        } else {
+            "#version 330 core\n"
+        };
+        let vertex = "void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
+        let program = gl.create_program().unwrap();
+        for (stage, source) in [
+            (glow::VERTEX_SHADER, vertex),
+            (glow::FRAGMENT_SHADER, fragment),
+        ] {
+            let shader = gl.create_shader(stage).unwrap();
+            gl.shader_source(shader, &format!("{prefix}{source}"));
+            gl.compile_shader(shader);
+            assert!(
+                gl.get_shader_compile_status(shader),
+                "{}",
+                gl.get_shader_info_log(shader)
+            );
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader);
+        }
+        gl.link_program(program);
+        assert!(
+            gl.get_program_link_status(program),
+            "{}",
+            gl.get_program_info_log(program)
+        );
+        gl.use_program(Some(program));
+        program
+    }
+}
+
+unsafe fn read_rgba(gl: &glow::Context, w: i32, h: i32) -> Vec<u8> {
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            w,
+            h,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut pixels)),
+        );
+    }
+    pixels
+}
+
+/// Expand a 2x2 gradient into a non-square clip. Blue outside the grid stands
+/// in for stale pixels from a previous output in the shared scratch texture.
+unsafe fn motion_clip(gl: &glow::Context, es: bool, dst: glow::Framebuffer, ten_bit: bool) {
+    unsafe {
+        let program = probe_program(
+            gl,
+            es,
+            r#"
+            uniform int motion_pass;
+            uniform vec4 motion_rect;
+            uniform vec2 motion_grid;
+            uniform sampler2D map;
+            out vec4 color;
+            void main() {
+                if (motion_pass == 1) {
+                    color = vec4(gl_FragCoord.xy - 0.5, 0., 1.);
+                } else if (motion_pass == 2) {
+                    vec2 p = (gl_FragCoord.xy - motion_rect.xy) * motion_grid / motion_rect.zw;
+                    p = clamp(p, vec2(0.5), motion_grid - 0.5);
+                    color = textureLod(map, p / vec2(textureSize(map, 0)), 0.);
+                } else color = vec4(1.);
+            }"#,
+        );
+        let motion = sky_motion::Program::new(gl, program);
+        let mut scratch = cache::ProceduralFrameCache::default();
+        let texture = scratch.motion_target(gl, [5, 4], ten_bit).unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.viewport(0, 0, 8, 8);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.clear_color(0., 0., 1., 1.);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.scissor(1, 2, 6, 4);
+        gl.enable(glow::SCISSOR_TEST);
+        gl.enable(glow::BLEND);
+        {
+            let _state = scratch.begin(gl);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        assert_eq!(scratch.motion_target(gl, [5, 4], ten_bit), Some(texture));
+        motion.draw(gl, &scratch, texture, (1, 2, 6, 4), [2, 2]);
+        assert!(gl.is_enabled(glow::SCISSOR_TEST) && gl.is_enabled(glow::BLEND));
+        assert_eq!(
+            gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            Some(dst)
+        );
+        assert_eq!(gl.get_parameter_texture(glow::TEXTURE_BINDING_2D), None);
+        let mut values = [0; 4];
+        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut values);
+        assert_eq!(values, [0, 0, 8, 8]);
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut values);
+        assert_eq!(values, [1, 2, 6, 4]);
+        gl.get_uniform_i32(
+            program,
+            &gl.get_uniform_location(program, "motion_pass").unwrap(),
+            &mut values,
+        );
+        assert_eq!(values[0], 0);
+        for (i, pixel) in read_rgba(gl, 8, 8).chunks_exact(4).enumerate() {
+            let (x, y) = (i % 8, i / 8);
+            if (1..7).contains(&x) && (2..6).contains(&y) {
+                assert_eq!(&pixel[2..], &[0, 255], "stale pixels at {x},{y}");
+                assert!(pixel[0].abs_diff([0, 0, 85, 170, 255, 255][x - 1]) <= 1);
+                assert!(pixel[1].abs_diff([0, 64, 191, 255][y - 2]) <= 1);
+            } else {
+                assert_eq!(pixel, &[0, 0, 255, 255], "escaped clip at {x},{y}");
+            }
+        }
+        scratch.cleanup(gl);
+        gl.use_program(None);
+        gl.delete_program(program);
+        eprintln!(
+            "PASS: sky motion clip and reuse, software={}, ten-bit={ten_bit}",
+            motion.software
+        );
+    }
 }
 
 /// Exercise the exact production mipmap adoption on both APIs. A high-frequency
@@ -122,40 +253,12 @@ unsafe fn equirectangular_mipmaps_preserve_state_and_base_fallback(gl: &glow::Co
             );
         }
 
-        let prefix = if es {
-            "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
-        } else {
-            "#version 330 core\n"
-        };
-        let vertex = gl.create_shader(glow::VERTEX_SHADER).unwrap();
-        gl.shader_source(vertex, &format!("{prefix}void main(){{vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}}"));
-        gl.compile_shader(vertex);
-        assert!(
-            gl.get_shader_compile_status(vertex),
-            "{}",
-            gl.get_shader_info_log(vertex)
+        let program = probe_program(
+            gl,
+            es,
+            "uniform sampler2D map;out vec4 color;void main(){vec2 uv=vec2((floor(gl_FragCoord.x)*8.+.5)/64.+1.,-.5);color=textureLod(map,uv,2.);}",
         );
-        let fragment = gl.create_shader(glow::FRAGMENT_SHADER).unwrap();
-        gl.shader_source(fragment, &format!("{prefix}uniform sampler2D map;out vec4 color;void main(){{vec2 uv=vec2((floor(gl_FragCoord.x)*8.+.5)/64.+1.,-.5);color=textureLod(map,uv,2.);}}"));
-        gl.compile_shader(fragment);
-        assert!(
-            gl.get_shader_compile_status(fragment),
-            "{}",
-            gl.get_shader_info_log(fragment)
-        );
-        let program = gl.create_program().unwrap();
-        gl.attach_shader(program, vertex);
-        gl.attach_shader(program, fragment);
-        gl.link_program(program);
-        assert!(
-            gl.get_program_link_status(program),
-            "{}",
-            gl.get_program_info_log(program)
-        );
-        gl.use_program(Some(program));
         gl.uniform_1_i32(gl.get_uniform_location(program, "map").as_ref(), 3);
-        let vao = gl.create_vertex_array().unwrap();
-        gl.bind_vertex_array(Some(vao));
         gl.viewport(0, 0, 8, 4);
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::BLEND);
@@ -181,17 +284,7 @@ unsafe fn equirectangular_mipmaps_preserve_state_and_base_fallback(gl: &glow::Co
                 );
             }
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            let mut rendered = [0u8; 8 * 4 * 4];
-            gl.read_pixels(
-                0,
-                0,
-                8,
-                4,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut rendered)),
-            );
-            for pixel in rendered.chunks_exact(4) {
+            for pixel in read_rgba(gl, 8, 4).chunks_exact(4) {
                 assert_eq!(pixel[3], 255);
                 if fallback {
                     assert_eq!(
@@ -209,15 +302,11 @@ unsafe fn equirectangular_mipmaps_preserve_state_and_base_fallback(gl: &glow::Co
             assert_eq!(gl.get_error(), glow::NO_ERROR);
         }
         gl.use_program(None);
-        gl.bind_vertex_array(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.delete_vertex_array(vao);
         gl.delete_program(program);
-        gl.delete_shader(vertex);
-        gl.delete_shader(fragment);
         gl.delete_framebuffer(target);
         for texture in [source, sentinel, output] {
             gl.delete_texture(texture);
@@ -273,6 +362,8 @@ fn surfaceless_frame_cache_state_pixels_precision_and_resize() {
                 gl.get_parameter_string(glow::RENDERER),
                 gl.get_parameter_string(glow::VERSION)
             );
+            let vao = gl.create_vertex_array().unwrap();
+            gl.bind_vertex_array(Some(vao));
             equirectangular_mipmaps_preserve_state_and_base_fallback(&gl, es);
             // Include SDR postprocessing: both HDR flags are false, but the
             // scene destination is RGB10_A2 and must retain all ten bits.
@@ -350,16 +441,7 @@ fn surfaceless_frame_cache_state_pixels_precision_and_resize() {
                     gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
                     Some(dst)
                 );
-                let mut pixels = [0u8; 8 * 8 * 4];
-                gl.read_pixels(
-                    0,
-                    0,
-                    8,
-                    8,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::Slice(Some(&mut pixels)),
-                );
+                let pixels = read_rgba(&gl, 8, 8);
                 for y in 0..8 {
                     for x in 0..8 {
                         let i = (y * 8 + x) * 4;
@@ -412,10 +494,15 @@ fn surfaceless_frame_cache_state_pixels_precision_and_resize() {
                 c.cleanup(&gl);
                 c.cleanup(&gl);
                 assert!(!c.valid());
+                if !postprocess_active {
+                    motion_clip(&gl, es, dst, ten_bit);
+                }
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
                 gl.delete_framebuffer(dst);
                 gl.delete_texture(tex);
             }
+            gl.bind_vertex_array(None);
+            gl.delete_vertex_array(vao);
             eglMakeCurrent(d, null, null, null);
             eglDestroyContext(d, ctx);
             eglTerminate(d);

@@ -113,9 +113,101 @@ pub(crate) fn galactic_to_world(q: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Conservative cone/frustum tests, once per draw instead of per pixel.
+/// A field's farthest corner subtends less than half_diagonal / distance
+/// radians. The shader measures the ring in chord lengths using the local
+/// ray derivative, bounded above by the central pixel pitch. Keep both,
+/// including fields whose *centre* is just beyond the viewport.
+pub(crate) fn omitted_fields(view: PanoramaView, size: [f32; 2], locator: f32) -> i32 {
+    let [w, h] = size.map(f64::from);
+    if !(w > 0. && h > 0.) {
+        return 0;
+    }
+    let slope = (f64::from(view.fov_degrees()).to_radians() * 0.5).tan();
+    let pitch = 2. * slope / h;
+    let ring = if locator >= 0. {
+        (f64::from(locator).max(5.5) + 2.) * pitch
+    } else {
+        0.
+    };
+    let half = [slope * w / h, slope];
+    let norm = half.map(|v| v.hypot(1.));
+    let matrix = view.matrix().map(f64::from);
+    let mut mask = 0;
+    for (index, target) in DEEP_SKY_TARGETS.iter().enumerate() {
+        let direction = galactic_to_world(target.direction());
+        let camera: [f64; 3] = std::array::from_fn(|i| {
+            let col = i * 3;
+            direction[0] * matrix[col]
+                + direction[1] * matrix[col + 1]
+                + direction[2] * matrix[col + 2]
+        });
+        let [x, y] = target.half_size_ly;
+        // Margin covers f32 projection error and a grazing corner.
+        let radius = ring.max(x.hypot(y) / target.distance_ly()) + 1e-5;
+        if (0..2).any(|i| camera[i].abs() - half[i] * camera[2] > radius * norm[i]) {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn culling_retains_field_corners_and_rings_across_aspects_and_rolls() {
+        let mut skipped = 0;
+        for [w, h] in [[1920., 1080.], [460., 950.], [5120., 1080.]] {
+            for fov in [2., 15., 60., 110.] {
+                for n in 0..96 {
+                    let mut view = PanoramaView::default();
+                    view.set_min_fov(0.001);
+                    view.set_fov_degrees(fov);
+                    view.set_orientation(
+                        CelestialRotation::axis_angle([0.3, 1., 0.2], f64::from(n) * 0.087)
+                            .unwrap(),
+                    );
+                    let r = locator_radius(fov, h);
+                    let mask = omitted_fields(view, [w as f32, h as f32], r as f32);
+                    skipped += mask.count_ones();
+                    for (i, t) in DEEP_SKY_TARGETS.iter().enumerate() {
+                        if mask & (1 << i) == 0 {
+                            continue;
+                        }
+                        for (u, v) in [(0., 0.), (-1., 1.), (1., 1.), (1., -1.), (-1., -1.)] {
+                            let ray = std::array::from_fn(|j| {
+                                t.position_ly[j]
+                                    + u * t.half_size_ly[0] * t.right[j]
+                                    + v * t.half_size_ly[1] * t.up[j]
+                            });
+                            let Some([x, y]) = view.project(galactic_to_world(ray), [w, h]) else {
+                                continue;
+                            };
+                            assert!(x < 0. || x > w || y < 0. || y > h);
+                            if u == 0. {
+                                let point = [x.clamp(0., w), y.clamp(0., h)];
+                                let ray = view.ray(point, [w, h]).unwrap();
+                                let centre = galactic_to_world(t.direction());
+                                let chord2 = ray
+                                    .iter()
+                                    .zip(centre)
+                                    .map(|(a, b)| (a - b).powi(2))
+                                    .sum::<f64>();
+                                assert!(
+                                    chord2.sqrt()
+                                        > (r + 1.65)
+                                            * view.angular_pixel_size(point, [w, h]).unwrap()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(skipped > 8500);
+    }
 
     #[test]
     fn locator_tracks_magnification_and_stays_bounded() {

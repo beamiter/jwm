@@ -824,9 +824,14 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
   the selected displays and keeps the camera position for this session.
 - Use **Milky Way guide** to show names, keep only figures and locator
   rings, or hide the guides. Search works in all three modes.
-- Follow a locator into a 3D close-up and reverse the flight with the
-  wheel. Orbit the Eagle Nebula's dust pillars or turn the Andromeda
-  Galaxy edge-on to see its modelled dust lanes.
+- Follow a locator into a 3D close-up. Reverse a flight with the wheel
+  to retrace just the distance travelled. Continuous scrolling now moves
+  the camera smoothly even when several wheel events arrive per frame.
+- Look for dark lanes across the Milky Way, orbit the Eagle Nebula's
+  dust pillars or turn the Andromeda Galaxy edge-on.
+- Reduce CPU work during Milky Way navigation on software renderers.
+  Labels and credits stay sharp as the sky moves. The sky returns to
+  native resolution when the camera settles.
 - Explore Earth after dark with NASA's 2016 Black Marble night lights.
   Clouds now cast shadows and move against the ground as you turn the
   globe. Both layers load offline and respect a custom Earth map.

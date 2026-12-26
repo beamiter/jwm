@@ -350,10 +350,12 @@ rotation or the time driving Earth and Moon illumination.
 ## Milky Way geometry
 
 The star atlas records directions on a distant sphere. It supplies no
-per-star distances or parallax. The renderer combines that light with a
-schematic Galactic disc, spiral arms, central bulge and dust. The resulting
-brightness and colour are display choices. The view is independent of the
-observer's location and local horizon.
+per-star distances or parallax. Both presentation modes use an analytic
+approximation to integrate light along each line of sight through a thin
+blue disc and a thicker, warmer disc. Each has a Gaussian density profile.
+The model adds a central bulge and extra light in the directions of spiral
+arms. Dark lanes in the atlas dim that light. Colours and brightness are
+display choices, independent of the observer's location and local horizon.
 
 Constellation searches start with celestial north up and increasing right
 ascension to the left. [D3-Celestial](../assets/astronomy/README.md#constellation-labels)
@@ -365,9 +367,10 @@ For the [twelve telescope fields](celestial-explorer.md#sky-catalogue-and-nebula
 the published J2000 coordinates, angular extents and image north angles set
 the framing. A field can cover only part of the named object. Approximate
 distances set the physical scale. Both presentation modes use broad colour
-samples from the source images. The renderer models the depth of the gas,
-embedded lights, turbulence, emission and dust absorption. Views from the
-side or rear show that model beyond what the observations can establish.
+samples from the source images. In close-ups, modelled dust absorbs more
+blue light than red. Gas depth, turbulent filaments and embedded lights
+are illustrative. The lights have no catalogue identifiers. Views from
+the side or rear show the model beyond what the observations can establish.
 
 Solar System sources, image provenance and regression references were checked
 on 2026-10-17. Any future replacement map, expanded epoch interval or stronger

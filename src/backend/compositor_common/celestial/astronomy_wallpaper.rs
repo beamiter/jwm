@@ -15,6 +15,7 @@ use crate::backend::compositor_common::celestial_layout::{
 };
 use crate::backend::compositor_common::deep_sky::{
     DEEP_SKY_TARGETS, GALAXY_ENTRY_FOV, NebulaView, galactic_to_world, locator_radius,
+    omitted_fields,
 };
 use crate::backend::compositor_common::panorama::{PanoramaDrag, PanoramaView, panorama_rotation};
 use crate::backend::compositor_common::sky_catalog::{self, Destination};
@@ -154,6 +155,7 @@ struct AstronomySkyDrag {
     reset_before_begin: bool,
     origin: [f64; 2],
     moved: bool,
+    motion_pending: bool,
     candidate: Option<u8>,
     nebula_start: Option<NebulaView>,
     nebula_before_begin: Option<NebulaNavigation>,
@@ -161,58 +163,126 @@ struct AstronomySkyDrag {
 
 #[derive(Clone, Copy)]
 struct GalaxyFlight {
-    from: PanoramaView,
-    to: PanoramaView,
-    target: CelestialRotation,
+    overview: PanoramaView,
+    closeup: PanoramaView,
+    log_tangents: [f64; 2],
+    offset: [f64; 2],
+    centred: CelestialRotation,
     started: Instant,
     paused_at: Option<Instant>,
     exiting: bool,
-    from_blend: f32,
+    start_phase: f64,
+    phase: f64,
 }
 
 impl GalaxyFlight {
-    /// Track the catalogue position in screen space. Interpolating only the
-    /// angular pose while narrowing a 60° lens to a few arcminutes can send a
-    /// clicked target many screen widths away before it reappears at centre.
-    fn camera(self, zoom: f64, pan: f64) -> PanoramaView {
-        let mut view = self.from.interpolate(self.to, zoom);
-        if zoom <= 0.0 || zoom >= 1.0 {
-            return view;
+    fn new(overview: PanoramaView, closeup: PanoramaView, started: Instant, exiting: bool) -> Self {
+        let tangents =
+            [overview, closeup].map(|v| (f64::from(v.fov_degrees()).to_radians() * 0.5).tan());
+        // Resolve the off-axis target once, in canvas half-heights. Removing
+        // this tilt isolates roll about the target, even on a wide panorama.
+        let local = overview
+            .orientation()
+            .inverse()
+            .compose(closeup.orientation())
+            .matrix();
+        let depth = f64::from(local[8]) * tangents[0];
+        let offset = if depth > 0.0 {
+            [f64::from(local[6]) / depth, f64::from(local[7]) / depth]
+        } else {
+            [0.0; 2]
+        };
+        let centred = overview
+            .orientation()
+            .compose(Self::tilt(offset, tangents[0]));
+        let phase = if exiting { 1.0 } else { 0.0 };
+        Self {
+            overview,
+            closeup,
+            log_tangents: tangents.map(f64::ln),
+            offset,
+            centred,
+            started,
+            paused_at: None,
+            exiting,
+            start_phase: phase,
+            phase,
         }
+    }
 
-        // Express offsets in half-heights of the canvas. This also works on
-        // a portrait output and on a spanning sky without knowing its clips.
-        let tangent = |v: PanoramaView| (f64::from(v.fov_degrees()) * 0.5).to_radians().tan();
-        let offset = |v: PanoramaView| {
-            let local = v.orientation().inverse().compose(self.target).matrix();
-            let depth = f64::from(local[8]) * tangent(v);
-            (depth > 0.0).then(|| [f64::from(local[6]) / depth, f64::from(local[7]) / depth])
-        };
-        let (Some(start), Some(end)) = (offset(self.from), offset(self.to)) else {
-            return view;
-        };
-        let point = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * pan);
-        // Strip off the two sight-line tilts, interpolate the remaining roll
-        // around the target, then reapply the tilt for the current lens.
-        let tilt = |v: PanoramaView, [x, y]: [f64; 2]| {
-            CelestialRotation::axis_angle([-y, x, 0.0], (x.hypot(y) * tangent(v)).atan())
-                .unwrap_or_default()
-        };
-        let from = self.from.orientation().compose(tilt(self.from, start));
-        let to = self.to.orientation().compose(tilt(self.to, end));
+    fn tilt([x, y]: [f64; 2], tangent: f64) -> CelestialRotation {
+        CelestialRotation::axis_angle([-y, x, 0.0], (x.hypot(y) * tangent).atan())
+            .unwrap_or_default()
+    }
+
+    fn reverse(&mut self, now: Instant) {
+        // Use the last sampled phase, not elapsed time since the last frame.
+        // Even repeated reversals retrace one path without fitting new poses.
+        self.start_phase = self.phase;
+        self.started = now;
+        self.exiting = !self.exiting;
+    }
+
+    fn sample(&mut self, now: Instant) -> (PanoramaView, f32) {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
+        let duration = if self.exiting { -0.9 } else { 1.4 };
+        self.phase = self.start_phase + elapsed / duration;
+        // Round within one clock tick so a reversal ending at the deadline
+        // does not schedule an extra identical frame.
+        if self.phase <= 1e-9 {
+            self.phase = 0.0;
+            return (self.overview, 0.0);
+        }
+        if self.phase >= 1.0 - 1e-9 {
+            self.phase = 1.0;
+            return (self.closeup, 1.0);
+        }
+        // Logarithmic perspective magnification keeps the zoom rate consistent
+        // from a wide panorama down to an arcminute field. Once the volume
+        // starts fading in, hold the exact catalogue pose for the whole fade.
+        let ease = |t: f64| t * t * (3.0 - 2.0 * t);
+        let [wide, narrow] = self.log_tangents;
+        let tangent = (wide + (narrow - wide) * ease(self.phase)).exp();
+        let mut view = self.closeup;
+        view.set_fov_degrees((2.0 * tangent.atan()).to_degrees() as f32);
+        if self.phase >= 0.4 {
+            return (view, ease((self.phase - 0.4) / 0.6) as f32);
+        }
+        let pan = ease(self.phase / 0.4);
+        let tilt = Self::tilt(self.offset, tangent * (1.0 - pan));
         view.set_orientation(
-            from.interpolate(to, pan)
-                .compose(tilt(view, point).inverse()),
+            self.centred
+                .interpolate(self.closeup.orientation(), pan)
+                .compose(tilt.inverse()),
         );
-        view
+        (view, 0.0)
     }
 }
 
 #[derive(Clone, Copy)]
 struct NebulaDolly {
-    from: f32,
-    to: f32,
     started: Instant,
+    to: f32,
+    from_log: f64,
+    delta: f64,
+    slope: f64,
+}
+
+impl NebulaDolly {
+    const DURATION: Duration = Duration::from_millis(180);
+
+    // Cubic Hermite in log distance, with zero velocity at the destination.
+    // Slopes are measured per 180 ms segment, independent of frame cadence.
+    fn sample(self, now: Instant) -> (f64, f64) {
+        let t = (now.saturating_duration_since(self.started).as_secs_f64()
+            / Self::DURATION.as_secs_f64())
+        .min(1.0);
+        let rest = 1.0 - t;
+        let position =
+            self.from_log + self.delta * t * t * (3.0 - 2.0 * t) + self.slope * t * rest * rest;
+        let velocity = rest * (6.0 * self.delta * t + self.slope * (1.0 - 3.0 * t));
+        (position, velocity)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -236,10 +306,23 @@ impl NebulaNavigation {
         if !target.zoom(steps) {
             return false;
         }
+        // A touchpad can deliver several events before a single draw. Retarget
+        // the running curve at event time instead of restarting from the last
+        // rendered distance, which stalls the camera until scrolling stops.
+        let (from_log, velocity) = self.dolly.map_or_else(
+            || (f64::from(self.view.distance).ln(), 0.0),
+            |dolly| dolly.sample(now),
+        );
+        let delta = f64::from(target.distance).ln() - from_log;
+        // Preserve velocity while moving towards the goal. The monotone
+        // Hermite bound also prevents overshoot after a direction change.
+        let limit = 3.0 * delta;
         self.dolly = Some(NebulaDolly {
-            from: self.view.distance,
-            to: target.distance,
             started: now,
+            to: target.distance,
+            from_log,
+            delta,
+            slope: velocity.clamp(limit.min(0.0), limit.max(0.0)),
         });
         true
     }
@@ -263,47 +346,25 @@ impl NebulaNavigation {
     /// then restores its tour offset and retires the focused navigation state.
     fn advance(&mut self, now: Instant, panorama: &mut PanoramaView) -> bool {
         if let Some(dolly) = self.dolly {
-            let progress =
-                (now.saturating_duration_since(dolly.started).as_secs_f64() / 0.18).min(1.0);
-            let eased = progress * progress * (3.0 - 2.0 * progress);
-            self.view.distance = (f64::from(dolly.from).ln() * (1.0 - eased)
-                + f64::from(dolly.to).ln() * eased)
-                .exp() as f32;
-            if progress >= 1.0 {
+            if now.saturating_duration_since(dolly.started) >= NebulaDolly::DURATION {
                 self.view.distance = dolly.to;
                 self.dolly = None;
+            } else {
+                self.view.distance = dolly.sample(now).0.exp() as f32;
             }
         }
-        let Some(flight) = self.flight else {
+        let Some(flight) = self.flight.as_mut() else {
             return false;
         };
         if flight.paused_at.is_some() {
             return false;
         }
-        let duration = if flight.exiting { 0.9 } else { 1.4 };
-        let progress =
-            (now.saturating_duration_since(flight.started).as_secs_f64() / duration).min(1.0);
-        let ease = |value: f64| {
-            let t = value.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        // The local volume is centred. Finish centring the sky before the
-        // crossfade and keep it centred until the volume has faded on return.
-        // A reversal partway through either phase starts at the displayed pose.
-        let (pan, fade) = if flight.exiting && flight.from_blend > 0.0 {
-            (ease((progress - 0.6) / 0.4), ease(progress / 0.6))
-        } else if !flight.exiting && flight.from_blend == 0.0 {
-            (ease(progress / 0.4), ease((progress - 0.4) / 0.6))
-        } else {
-            (ease(progress), ease(progress))
-        };
-        *panorama = flight.camera(ease(progress), pan);
-        let to_blend = if flight.exiting { 0.0 } else { 1.0 };
-        self.blend = flight.from_blend + (to_blend - flight.from_blend) * fade as f32;
-        if progress >= 1.0 {
+        (*panorama, self.blend) = flight.sample(now);
+        let returned = flight.exiting && flight.phase == 0.0;
+        if returned || (!flight.exiting && flight.phase == 1.0) {
             self.flight = None;
         }
-        progress >= 1.0 && flight.exiting
+        returned
     }
 }
 
@@ -503,6 +564,8 @@ fn configured_views(behavior: &crate::config::BehaviorConfig) -> (CelestialView,
 struct AstronomyProgram {
     label_program: Option<glow::Program>,
     hide_figures: Option<glow::UniformLocation>,
+    omitted_fields: Option<glow::UniformLocation>,
+    motion: sky_motion::Program,
     program: glow::Program,
     sun_direction: Option<glow::UniformLocation>,
     view_to_body: Option<glow::UniformLocation>,
@@ -539,6 +602,8 @@ impl AstronomyProgram {
                 program,
                 label_program: sky_labels::program(gl),
                 hide_figures: gl.get_uniform_location(program, "hide_figures"),
+                omitted_fields: gl.get_uniform_location(program, "omitted_fields"),
+                motion: sky_motion::Program::new(gl, program),
                 sun_direction: gl.get_uniform_location(program, "sun_direction"),
                 view_to_body: gl.get_uniform_location(program, "view_to_body"),
                 earth_map: gl.get_uniform_location(program, "earth_map"),
@@ -634,6 +699,7 @@ struct PlanetMap {
 }
 
 struct AstronomyFrame {
+    moving: bool,
     canvas: AstronomyDraw,
     body: CelestialBody,
     group: String,
@@ -649,6 +715,8 @@ struct AstronomyFrame {
 #[derive(Default)]
 pub(super) struct AstronomyWallpaper {
     cache: procedural_wallpaper_cache::ProceduralFrameCache,
+    motion_buffer: procedural_wallpaper_cache::ProceduralFrameCache,
+    refine: sky_motion::Refinement,
     enabled: bool,
     path: String,
     configured_path: String,
@@ -1484,6 +1552,7 @@ impl AstronomyWallpaper {
             reset_before_begin: self.reset_requested,
             origin: point,
             moved: false,
+            motion_pending: false,
             candidate,
             nebula_start,
             nebula_before_begin,
@@ -1542,6 +1611,7 @@ impl AstronomyWallpaper {
                 // Latch actual motion: returning to the origin is still a drag.
                 drag.moved |= delta[0] * delta[0] + delta[1] * delta[1] > 36.0;
                 drag.pending_point = point;
+                drag.motion_pending = true;
                 self.interaction_pending = true;
             }
             return true;
@@ -1585,15 +1655,12 @@ impl AstronomyWallpaper {
         self.nebula = NebulaNavigation {
             view: NebulaView::fitted(DEEP_SKY_TARGETS[usize::from(target)], aspect),
             field_fov: closeup.fov_degrees(),
-            flight: Some(GalaxyFlight {
-                from: presented,
-                to: closeup,
-                target: orientation,
-                started: self.interaction_now(),
-                paused_at: None,
-                exiting: false,
-                from_blend: 0.0,
-            }),
+            flight: Some(GalaxyFlight::new(
+                presented,
+                closeup,
+                self.interaction_now(),
+                false,
+            )),
             ..Default::default()
         };
         self.panorama = presented;
@@ -1619,27 +1686,19 @@ impl AstronomyWallpaper {
     }
 
     fn return_galaxy_overview(&mut self) -> bool {
-        let (Some(overview), Some(target)) = (
-            self.galaxy_overview,
-            self.galaxy_focus.and_then(galaxy_target_orientation),
-        ) else {
+        let Some(overview) = self.galaxy_overview else {
             return false;
         };
-        if self.nebula.flight.is_some_and(|flight| flight.exiting) {
-            return true;
+        let now = self.interaction_now();
+        if let Some(flight) = self.nebula.flight.as_mut() {
+            if flight.exiting {
+                return true;
+            }
+            flight.reverse(now);
+        } else {
+            self.nebula.flight = Some(GalaxyFlight::new(overview, self.panorama, now, true));
         }
-        let shown = self.presented_sky.unwrap_or(self.panorama);
-        self.panorama = shown;
         self.nebula.dolly = None;
-        self.nebula.flight = Some(GalaxyFlight {
-            from: shown,
-            to: overview,
-            target,
-            started: self.interaction_now(),
-            paused_at: None,
-            exiting: true,
-            from_blend: self.nebula.blend,
-        });
         self.requested_panorama = None;
         self.reset_requested = false;
         self.sky_release = None;
@@ -1649,24 +1708,13 @@ impl AstronomyWallpaper {
     }
 
     fn reverse_galaxy_return(&mut self) {
-        let Some(orientation) = self.galaxy_focus.and_then(galaxy_target_orientation) else {
-            return;
-        };
-        let from = self.presented_sky.unwrap_or(self.panorama);
-        let mut to = from;
-        to.set_orientation(orientation);
-        to.focus_field(self.nebula.field_fov);
-        self.panorama = from;
-        self.nebula.flight = Some(GalaxyFlight {
-            from,
-            to,
-            target: orientation,
-            started: self.interaction_now(),
-            paused_at: None,
-            exiting: false,
-            from_blend: self.nebula.blend,
-        });
-        self.interaction_pending = true;
+        let now = self.interaction_now();
+        if let Some(flight) = self.nebula.flight.as_mut()
+            && flight.exiting
+        {
+            flight.reverse(now);
+            self.interaction_pending = true;
+        }
     }
 
     fn finish_galaxy_return(&mut self, unix: f64) {
@@ -1686,10 +1734,10 @@ impl AstronomyWallpaper {
             self.nebula.view.distance = dolly.to;
         }
         if let Some(flight) = self.nebula.flight.take() {
-            self.panorama = flight.to;
             if flight.exiting {
                 self.finish_galaxy_return(unix);
             } else {
+                self.panorama = flight.closeup;
                 self.nebula.blend = 1.0;
             }
         }
@@ -1811,9 +1859,44 @@ impl AstronomyWallpaper {
         self.consume_interaction_at(now, self.sample_unix)
     }
 
+    fn track_sky_motion(&mut self, now: Instant) {
+        // Another output can keep animating while this pointer rests.
+        // Only new samples extend the deadline, not the latched drag.
+        if let Some(drag) = &mut self.sky_drag
+            && !std::mem::take(&mut drag.motion_pending)
+        {
+            return;
+        }
+        let group = if let Some(drag) = &self.sky_drag {
+            drag.moved.then_some(drag.group.as_str())
+        } else {
+            self.requested_panorama
+                .is_some()
+                .then_some(self.active_navigation.as_str())
+        };
+        let group = group.filter(|name| {
+            self.draw_plan.iter().enumerate().any(|(index, canvas)| {
+                self.canvas_body(index) == CelestialBody::Galaxy
+                    && self.canvas_group(index) == *name
+                    && sky_motion::grid(canvas.clip, self.galaxy_focus.is_some()).is_some()
+            })
+        });
+        self.refine.gesture(now, group);
+    }
+
     fn consume_interaction_at(&mut self, now: Instant, unix: f64) -> bool {
         if self.interaction_deadline(now) != Some(Duration::ZERO) {
             return false;
+        }
+        // Record the gesture before admitting a queued wheel lens. A held
+        // pointer can stop without a release event, so schedule one final
+        // native draw. Flights and dollies already have their own last tick.
+        if self
+            .program
+            .as_ref()
+            .is_some_and(|program| program.motion.software)
+        {
+            self.track_sky_motion(now);
         }
         self.commit_releases();
         self.admit_navigation();
@@ -1851,6 +1934,7 @@ impl AstronomyWallpaper {
     }
 
     fn clear_interaction_wake_at(&mut self, unix: f64) {
+        self.refine = sky_motion::Refinement::default();
         // Pausing/teardown must not strand the release in a permanently frozen
         // state. Rendering resumes with a fresh time sample and this offset.
         self.commit_releases();
@@ -2137,7 +2221,9 @@ impl AstronomyWallpaper {
         }
         self.clock.set_paused(!active || interval.is_none());
         let tick = self.clock.tick(now);
-        self.frame_changed = invalidated || timezone_changed || revealed || tick || interaction;
+        let refine = self.refine.take_due(now);
+        self.frame_changed =
+            invalidated || timezone_changed || revealed || tick || interaction || refine;
         if self.frame_changed {
             self.sample_unix = unix;
             self.cache.invalidate();
@@ -2460,6 +2546,8 @@ impl AstronomyWallpaper {
                 nebula.distance = 0.5 + (nebula.distance - 0.5) * magnification;
             }
             frames.push(AstronomyFrame {
+                moving: body == CelestialBody::Galaxy
+                    && (self.nebula.animated() || self.refine.moving(&group)),
                 canvas: self.draw_plan[index].clone(),
                 body,
                 group,
@@ -2511,6 +2599,7 @@ impl AstronomyWallpaper {
                 Some(query),
                 self.clock.deadline(now),
                 self.interaction_deadline(now),
+                self.refine.deadline(now),
             ]
             .into_iter()
             .flatten()
@@ -2554,6 +2643,7 @@ impl AstronomyWallpaper {
     unsafe fn fail_material(&mut self, gl: &glow::Context) {
         unsafe {
             self.cache.cleanup(gl);
+            self.motion_buffer.cleanup(gl);
         }
         for texture in self.take_failed_material().into_iter().flatten() {
             unsafe {
@@ -2582,6 +2672,7 @@ impl AstronomyWallpaper {
         }
         unsafe {
             self.cache.cleanup(gl);
+            self.motion_buffer.cleanup(gl);
         }
         self.pending = None;
         self.moon_pending = None;
@@ -2992,15 +3083,22 @@ impl CelestialWallpapers {
         if !a.enabled {
             unsafe {
                 a.cache.cleanup(gl);
+                a.motion_buffer.cleanup(gl);
             }
             return;
         }
         if !a.powered {
             return;
         }
+        if !a.bodies.contains(&CelestialBody::Galaxy) {
+            unsafe {
+                a.motion_buffer.cleanup(gl);
+            }
+        }
         if a.draw_plan.is_empty() {
             unsafe {
                 a.cache.cleanup(gl);
+                a.motion_buffer.cleanup(gl);
             }
             return;
         }
@@ -3317,6 +3415,20 @@ impl CelestialWallpapers {
         let Some(program) = a.program.as_ref() else {
             return;
         };
+        // Keep a single target large enough for any visible Galaxy clip.
+        // Scratch allocation failures and direct damage repairs stay native.
+        let motion_texture = if cached && program.motion.software && frames.iter().any(|f| f.moving)
+        {
+            let size = sky_motion::capacity(
+                frames
+                    .iter()
+                    .filter(|f| f.body == CelestialBody::Galaxy)
+                    .map(|f| f.canvas.clip),
+            );
+            unsafe { a.motion_buffer.motion_target(gl, size, cache_ten_bit) }
+        } else {
+            None
+        };
         unsafe {
             gl.use_program(Some(program.program));
             gl.uniform_1_i32(program.earth_map.as_ref(), 0);
@@ -3385,15 +3497,20 @@ impl CelestialWallpapers {
                 );
                 gl.uniform_1_f32(program.nebula_distance.as_ref(), frame.nebula.distance);
                 gl.uniform_1_f32(program.nebula_blend.as_ref(), frame.nebula_blend);
-                gl.uniform_1_f32(
-                    program.deep_sky_locator_radius.as_ref(),
-                    if a.galaxy_guide == "off" {
-                        -1.
+                let locator = if a.galaxy_guide == "off" {
+                    -1.
+                } else {
+                    locator_radius(frame.sky.fov_degrees(), f64::from(canvas.size[1])) as f32
+                };
+                gl.uniform_1_f32(program.deep_sky_locator_radius.as_ref(), locator);
+                if frame.body == CelestialBody::Galaxy {
+                    let mask = if frame.galaxy_focus.is_some() {
+                        0
                     } else {
-                        locator_radius(frame.sky.fov_degrees(), f64::from(frame.canvas.size[1]))
-                            as f32
-                    },
-                );
+                        omitted_fields(frame.sky, canvas.size, locator)
+                    };
+                    gl.uniform_1_i32(program.omitted_fields.as_ref(), mask);
+                }
                 let texture = match frame.body {
                     CelestialBody::Earth => a.earth_detail.texture.or(a.texture),
                     CelestialBody::Moon => a.moon_detail.texture.or(a.moon_texture),
@@ -3428,7 +3545,15 @@ impl CelestialWallpapers {
                         frame.zoom
                     },
                 );
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                if let Some(texture) = motion_texture.filter(|_| frame.moving)
+                    && let Some(grid) = sky_motion::grid(clip, frame.galaxy_focus.is_some())
+                {
+                    program
+                        .motion
+                        .draw(gl, &a.motion_buffer, texture, clip, grid);
+                } else {
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
                 if frame.body == CelestialBody::Galaxy
                     && let (Some(labels), Some(shader)) = (&a.sky_labels, program.label_program)
                 {
@@ -3697,15 +3822,7 @@ mod tests {
                     [(sky, closeup, false, 1400), (closeup, sky, true, 900)]
                 {
                     let mut nav = NebulaNavigation {
-                        flight: Some(GalaxyFlight {
-                            from,
-                            to,
-                            target,
-                            started,
-                            exiting,
-                            from_blend: if exiting { 1.0 } else { 0.0 },
-                            paused_at: None,
-                        }),
+                        flight: Some(GalaxyFlight::new(sky, closeup, started, exiting)),
                         ..Default::default()
                     };
                     let mut view = from;
@@ -3751,8 +3868,8 @@ mod tests {
         assert!(a.zoom(root, -1.0));
         let back = a.nebula.flight.unwrap();
         assert!(back.exiting);
-        assert_eq!(back.from, entering[0].sky);
-        assert_eq!(back.from_blend, entering[0].nebula_blend);
+        assert_eq!(a.panorama, entering[0].sky);
+        assert_eq!(a.nebula.blend, entering[0].nebula_blend);
         assert!(a.nebula.dolly.is_none());
         assert!(a.consume_interaction(back.started + Duration::from_millis(150)));
         let reversing = a.material_frames();
@@ -3864,6 +3981,97 @@ mod tests {
         assert!((navigation.view.distance - original).abs() < 1e-5);
         assert!(!navigation.animated());
         assert!(!navigation.request_zoom(f64::NAN, now));
+    }
+
+    #[test]
+    fn nebula_zoom_under_continuous_input_is_independent_of_draws() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let scroll = |interval| {
+            let mut nav = NebulaNavigation::default();
+            let mut sky = PanoramaView::default();
+            // Scroll for 600 ms at 250 Hz, faster than the compositor draws.
+            for ms in 0..600 {
+                if ms % 4 == 0 {
+                    assert!(nav.request_zoom(0.05, at(ms)));
+                }
+                if ms % interval == 0 {
+                    nav.advance(at(ms), &mut sky);
+                }
+            }
+            nav.advance(at(600), &mut sky);
+            let distance = nav.view.distance;
+            let goal = nav.dolly.unwrap().to;
+            assert!(distance > goal && distance < 1.5);
+            nav.advance(at(780), &mut sky);
+            assert_eq!(nav.view.distance, goal);
+            assert!(!nav.animated());
+            distance
+        };
+        assert_eq!(scroll(4), scroll(33));
+        assert_eq!(scroll(20), scroll(600));
+    }
+
+    #[test]
+    fn nebula_zoom_retargets_at_the_event_without_overshoot() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let mut nav = NebulaNavigation::default();
+        assert!(nav.request_zoom(4.0, started));
+        let (position, velocity) = nav.dolly.unwrap().sample(at(90));
+        assert!(nav.request_zoom(1.0, at(90)));
+        assert_eq!(nav.dolly.unwrap().sample(at(90)), (position, velocity));
+        assert!(nav.request_zoom(-5.0, at(90)));
+        let back = nav.dolly.unwrap();
+        let mut previous = position.exp() as f32;
+        let mut sky = PanoramaView::default();
+        for ms in 90..=270 {
+            nav.advance(at(ms), &mut sky);
+            assert!((previous..=back.to).contains(&nav.view.distance));
+            previous = nav.view.distance;
+        }
+        assert_eq!(previous, back.to);
+        assert!(!nav.animated());
+    }
+
+    #[test]
+    fn galaxy_flight_reversals_retrace_the_same_pan_and_fade_without_drift() {
+        let started = Instant::now();
+        let mut overview = PanoramaView::default();
+        let orientation = galaxy_target_orientation(1).unwrap();
+        let tilt = CelestialRotation::axis_angle([0.6, -0.2, 0.7], 0.7).unwrap();
+        overview.set_orientation(orientation.compose(tilt));
+        let mut closeup = overview;
+        closeup.set_orientation(orientation);
+        closeup.focus_field(DEEP_SKY_TARGETS[1].closeup_fov(1.5));
+        for tenth in [2, 7] {
+            let mut flight = GalaxyFlight::new(overview, closeup, started, false);
+            let mut now = started + Duration::from_millis(140 * tenth);
+            let (turn, blend) = flight.sample(now);
+            for _ in 0..32 {
+                flight.reverse(now);
+                now += Duration::from_millis(90);
+                let (back, _) = flight.sample(now);
+                assert!(back.fov_degrees() > turn.fov_degrees());
+                flight.reverse(now);
+                now += Duration::from_millis(140);
+                let (again, opacity) = flight.sample(now);
+                assert_eq!(again.matrix(), turn.matrix());
+                assert_eq!(again.fov_degrees(), turn.fov_degrees());
+                assert_eq!(opacity, blend);
+            }
+            // Returning from 20% only needs 180 ms of a 900 ms trip.
+            flight.reverse(now);
+            let mut nav = NebulaNavigation {
+                flight: Some(flight),
+                ..Default::default()
+            };
+            let mut sky = turn;
+            assert!(nav.advance(now + Duration::from_millis(90 * tenth), &mut sky));
+            assert_eq!(sky, overview);
+            assert_eq!(nav.blend, 0.0);
+            assert!(!nav.animated());
+        }
     }
 
     #[test]
@@ -4129,6 +4337,25 @@ mod tests {
         assert!(!a.nebula.animated());
         assert_eq!(a.nebula.blend, 1.);
         assert!(!a.apply_destination(a.sample_unix));
+    }
+
+    #[test]
+    fn other_output_ticks_do_not_keep_a_stationary_drag_soft() {
+        let mut a = cadence_pair(CelestialBody::Galaxy, CelestialBody::Galaxy);
+        let start = Instant::now();
+        assert!(a.begin_drag([100., 100.]));
+        assert!(a.drag_motion([580., 350.]));
+        a.track_sky_motion(start);
+        let frames = a.material_frames();
+        assert!(frames[0].moving && !frames[1].moving);
+        // The other output continues requesting frames without pointer events.
+        a.track_sky_motion(start + Duration::from_millis(90));
+        assert!(a.refine.take_due(start + Duration::from_millis(120)));
+        a.track_sky_motion(start + Duration::from_millis(140));
+        assert!(!a.material_frames()[0].moving);
+        assert!(a.drag_motion([620., 320.]));
+        a.track_sky_motion(start + Duration::from_millis(160));
+        assert!(a.material_frames()[0].moving);
     }
 
     #[test]

@@ -151,12 +151,17 @@ vec3 cosmic_nebulae(vec3 q, float footprint) {
     return emission;
 }
 
+// Software rasterizers sample moving skies on a smaller grid, then resolve
+// the same rays onto the native canvas. The default (0) is a direct draw.
+uniform int motion_pass;
+uniform vec4 motion_rect;
+uniform vec2 motion_grid;
 uniform float nebula_blend;
 
 // At high magnification the projected star kernels can become tens of
-// pixels wide. Reconstruct a cubic B-spline from four bilinear samples,
-// rounding off texel edges without moving or inventing any star.
-vec3 cosmic_magnified_map(vec2 uv, vec2 size) {
+// pixels wide. Reconstruct a cubic B-spline from four bilinear samples.
+// The two weights along each axis always sum to one, including at a seam.
+vec4 cosmic_magnified_map(vec2 uv, vec2 size) {
     vec2 p=uv*size-0.5, cell=floor(p), f=p-cell, g=1.0-f;
     vec2 w0=g*g*g/6.0, w3=f*f*f/6.0;
     vec2 w1=2.0/3.0-f*f*(1.0-0.5*f);
@@ -164,10 +169,10 @@ vec3 cosmic_magnified_map(vec2 uv, vec2 size) {
     vec2 a=(cell-0.5+w1/(w0+w1))/size;
     vec2 b=(cell+1.5+w3/(w2+w3))/size;
     vec2 w=w2+w3;
-    vec3 lo=mix(textureLod(sky_map,a,0.0).rgb,
-                textureLod(sky_map,vec2(b.x,a.y),0.0).rgb,w.x);
-    vec3 hi=mix(textureLod(sky_map,vec2(a.x,b.y),0.0).rgb,
-                textureLod(sky_map,b,0.0).rgb,w.x);
+    vec4 lo=mix(textureLod(sky_map,a,0.0),
+                textureLod(sky_map,vec2(b.x,a.y),0.0),w.x);
+    vec4 hi=mix(textureLod(sky_map,vec2(a.x,b.y),0.0),
+                textureLod(sky_map,b,0.0),w.x);
     return mix(lo,hi,w.y);
 }
 
@@ -175,64 +180,59 @@ vec3 cosmic_map_radiance(vec3 e) {
     return 0.50*e*(e*(e*0.305306011+0.682171111)+0.012522878);
 }
 
-// The observer is inside the disc, at x = -0.58 in schematic model units.
-// Separate young, cooler arm populations and old, warmer central stars. The
-// simple density and dust model is illustrative, not inferred 3D positions.
+// Half-ray integrals through Gaussian thin and thick discs from (-0.58,0,0).
+// With density exp2(-3.8*r^2-k*y^2), substitute t=s*sqrt(a) in the integral
+// along the ray, a=3.8+(k-3.8)*q.y^2. The remaining normal CDF times exp2(x*x)
+// is approximated by a reciprocal cubic (<0.4% error for |x|<=1.131).
+// The target is sqrt(pi/(4*ln2)) * exp2(x*x - 3.8*0.58^2) * (1+erf(x*sqrt(ln2))).
+vec2 cosmic_disc_columns(vec3 q) {
+    vec2 width=inversesqrt(3.8+(vec2(440.0,71.0)-3.8)*(q.y*q.y));
+    vec2 x=(3.8*0.58*q.x)*width;
+    return width/(2.2786+x*(-2.1329+x*(0.4291+x*0.0714)));
+}
+
+// Illustrative depth and stellar populations, not inferred 3D positions.
 vec4 cosmic_galaxy_volume(vec3 q) {
-    // Integrate a tilted, triaxial bulge along the closest approach to the
-    // bar in its stretched metric. Smoothly reject the rear hemisphere.
+    // Closest approach to the tilted bar in its triaxial metric.
     vec3 origin=vec3(-0.58*4.5,0.0,-0.58*6.0);
     vec3 dir=vec3(4.5*q.x-2.4*q.z,14.0*q.y,6.0*q.x+11.25*q.z);
     float t=max(0.0,-dot(origin,dir)/dot(dir,dir));
     vec3 closest=origin+t*dir;
     float core=exp2(-dot(closest,closest))*smoothstep(0.0,0.2,t);
-    float disc=0.0, young=0.0, transmission=1.0;
-    // Stratify more densely near the observer, where high-latitude rays
-    // rapidly leave the galactic plane. Evaluate the four-arm harmonic in
-    // Cartesian coordinates so there is no longitude seam or atan(0,0).
-    for (int i=0; i<5; ++i) {
-        float s=float(i)+0.5;
-        vec3 p=vec3(-0.58,0.0,0.0)+q*(s*(0.116+s*0.042));
-        float r2=dot(p.xz,p.xz);
-        float layer=exp2(-p.y*p.y*310.0-r2*3.8);
-        vec2 second=vec2(p.x*p.x-p.z*p.z,2.0*p.x*p.z);
-        vec2 fourth=vec2(second.x*second.x-second.y*second.y,2.0*second.x*second.y);
-        float phase=4.2*log2(r2+0.025);
-        float wave=dot(fourth,vec2(cos(phase),sin(phase)))/((r2+0.02)*(r2+0.02));
-        float arm=0.5+0.5*wave;
-        float density=transmission*layer*(0.116+s*0.084);
-        disc+=density;
-        young+=density*arm*arm;
-        transmission*=1.0-0.3*layer*layer*(1.0-arm);
-    }
-    vec3 light=vec3(0.016,0.020,0.047)*disc+vec3(0.044,0.074,0.18)*young;
-    light+=vec3(0.38,0.175,0.032)*core;
-    return vec4(light,transmission);
+    vec2 column=cosmic_disc_columns(q);
+    // The arm tangencies enhance young blue light on both sides of the
+    // bulge. Use direction cosines to remain continuous across longitude.
+    vec2 offset=(q.x-vec2(0.75,0.24)-q.z*vec2(0.07,-0.04))*vec2(5.6,4.0);
+    vec2 arms=1.0/(1.0+offset*offset);
+    float young=column.x*(0.48+dot(arms,vec2(1.2,1.6)));
+    vec3 light=vec3(0.018,0.019,0.031)*column.y+vec3(0.015,0.038,0.114)*young;
+    light+=vec3(0.438,0.198,0.041)*core;
+    return vec4(light,1.0-0.58*column.x);
 }
 
-// A coarser mip separates the diffuse catalogue light from compact peaks.
-// The actual dark lanes attenuate model light. The constellation mask is
-// applied afterwards, so a blue guide cannot become a bright star.
-vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, vec2 size, float pitch, vec3 rgb) {
-    float lod=max(2.8,log2(max(1.0,pitch))+1.0);
+// Catalogue dark lanes attenuate the disc. Separate compact peaks before
+// tinting the diffuse light to avoid turning any guide into a bright star.
+vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, vec3 rgb) {
+    float lod=log2(max(8.0,pitch*2.0));
     vec3 diffuse=cosmic_map_radiance(textureLod(sky_map,uv,lod).rgb);
-    float zoom=1.0-smoothstep(0.18,0.42,pitch);
-    if (zoom>0.0) rgb=mix(rgb,cosmic_magnified_map(uv,size),zoom);
     vec3 base=cosmic_map_radiance(rgb);
     float brightness=dot(base,vec3(0.28,0.58,0.14));
     float local=dot(diffuse,vec3(0.28,0.58,0.14));
     float clarity=brightness/(brightness+0.027);
     float window=smoothstep(0.0,0.012,local);
-    float clear=0.006+2.16*clarity*window;
+    float clear=0.004+2.38*clarity*window;
     vec3 stars=max(vec3(0.0),base-diffuse);
-    float peak=smoothstep(0.0005,0.025,brightness-local);
+    float contrast=brightness-local;
+    float peak=smoothstep(0.0005,0.025,contrast);
+    // Concentrate compact, high-contrast peaks at large magnifications and
+    // roll off the highlights so even the brightest stars retain colour.
+    float focus=smoothstep(0.02,0.235,contrast);
     vec3 gas=volume.rgb*clear*mix(volume.a,1.0,clarity);
     vec3 tint=mix(vec3(0.64,1.3,2.75),vec3(1.68,1.95,2.38),clarity);
-    vec3 color=base*tint+stars*peak*(3.85+1.45*zoom)+gas;
-    return color/(1.0+0.8*color);
+    vec3 color=base*tint+stars*peak*(5.0+zoom*(14.8*focus-4.85))+gas;
+    return color/(1.0+(0.80+0.19*zoom)*color);
 }
 
-// Linear-light output. Each caller applies its own existing display transfer.
 // Single atlas sample outside Milky Way mode. No per-star traversal.
 vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped, bool observed) {
     vec3 q = cosmic_galactic(world);
@@ -245,37 +245,48 @@ vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped
     if (mapped) {
         vec2 uv = cosmic_uv(q);
         vec2 uv_dx = cosmic_gradient(q,dx), uv_dy = cosmic_gradient(q,dy);
-        // A finite polar footprint selects a coarse mip instead of magnifying
-        // the arbitrary longitude exactly on the pole. Constant polar texels
-        // cannot flicker as the camera crosses through it.
+        // Select a coarse mip on the pole where longitude is arbitrary.
         if (dot(q.xz,q.xz) < footprint*footprint*0.25) {
             uv_dx.x = 0.5; uv_dy.x = 0.5;
         }
-        vec4 sample_value = textureGrad(sky_map,uv,uv_dx,uv_dy);
+        vec2 size=vec2(1.0);
+        float pitch=0.0, zoom=0.0;
+        if (galaxy) {
+            size=vec2(textureSize(sky_map,0));
+            pitch=max(length(uv_dx*size),length(uv_dy*size));
+            zoom=1.0-smoothstep(0.22,0.56,pitch);
+        }
+        // At full magnification the cubic samples supply RGB and coverage.
+        // Keep the original sample for the transition to a local nebula.
+        vec4 sample_value=vec4(0.0);
+        if (zoom<1.0 || nebula_blend>0.0)
+            sample_value=textureGrad(sky_map,uv,uv_dx,uv_dy);
         vec3 sky=cosmic_map_radiance(sample_value.rgb);
         if (galaxy) {
-            vec2 size=vec2(textureSize(sky_map,0));
-            float pitch=max(length(uv_dx*size),length(uv_dy*size));
-            vec3 layer=cosmic_galaxy_exposure(disc,uv,size,pitch,sample_value.rgb);
+            if (zoom>0.0)
+                sample_value=mix(sample_value,cosmic_magnified_map(uv,size),zoom);
+            vec3 layer=cosmic_galaxy_exposure(disc,uv,pitch,zoom,sample_value.rgb);
             sky=mix(layer,sky,nebula_blend);
         }
         color=vec3(0.00035,0.00055,0.0010)+sky;
         float figures = clamp(1.0-sample_value.a,0.0,1.0);
         if (observed) {
-            // NASA's inverse-alpha stroke is an independent channel. Narrow
-            // fields resolve actual stars instead of magnifying the guides.
-            float fade = smoothstep(0.00010,0.00064,footprint)*(1.0-nebula_blend);
+            float fade=smoothstep(0.00010,0.00064,footprint)*(1.0-nebula_blend);
             if (!hide_figures && figures>0.01 && fade>0.0) {
-                // The original strokes are about three atlas texels wide.
-                // A soft inset on the native mask preserves fine, connected
-                // lines without letting a magnified stroke hide its stars.
-                vec2 texel = 1.18 / vec2(textureSize(sky_map,0));
-                vec2 x = vec2(texel.x,0.0), y = vec2(0.0,texel.y);
-                float border = max(max(textureLod(sky_map,uv-x,0.0).a,textureLod(sky_map,uv+x,0.0).a),
-                                   max(textureLod(sky_map,uv-y,0.0).a,textureLod(sky_map,uv+y,0.0).a));
-                float inset = 1.0-smoothstep(0.00095,0.0025,footprint);
-                float core = mix(1.0,1.0-0.97*border,inset);
-                color += vec3(0.016,0.052,0.091)*figures*figures*core*fade;
+                // Use the filtered coverage alone in wide views. As the
+                // stroke grows, sum the four gaps around its centre instead
+                // of switching abruptly between the strongest edge taps.
+                float inset=1.0-smoothstep(0.00098,0.00248,footprint);
+                float stroke=figures*(0.10+0.90*figures);
+                if (inset>0.0) {
+                    vec2 span=vec2(1.12)/size;
+                    vec2 x=vec2(span.x,0.0), y=vec2(0.0,span.y);
+                    float gaps=textureLod(sky_map,uv+x,0.0).a+textureLod(sky_map,uv-x,0.0).a
+                              +textureLod(sky_map,uv+y,0.0).a+textureLod(sky_map,uv-y,0.0).a;
+                    float interior=1.0/(1.0+2.15*gaps*gaps);
+                    stroke*=mix(1.0,interior,inset);
+                }
+                color+=vec3(0.017,0.057,0.105)*stroke*fade;
             }
         } else {
             float visibility = 0.08+0.92*smoothstep(0.00025,0.0015,footprint);
@@ -315,7 +326,6 @@ uint nebula_cell(vec3 p) {
 vec4 nebula_random(uint key) {
     uvec4 v=key+uvec4(0u,NEBULA_STRIDE.x,NEBULA_STRIDE.y,NEBULA_STRIDE.x+NEBULA_STRIDE.y);
     v=(v^(v>>16u))*2246822519u;
-    v=(v^(v>>13u))*3266489917u;
     return vec4(v>>8u)/16777216.0;
 }
 
@@ -332,16 +342,23 @@ float nebula_ridge(float x) {
     return exp(-x*x);
 }
 
+// Match the tilted stellar and interstellar layers of each disc.
+float nebula_disc_height(vec3 p, int target) {
+    return p.z+p.y*(target==4 ? 0.25 : 0.08)-0.030*p.x;
+}
+
 // x and y carry emitting and absorbing density. z is the excitation of the
 // gas and w is a fine filament mask. All distances here are model units.
 vec4 cosmic_nebula_field(vec3 q, int target) {
     vec3 seed=vec3(float(target)*7.13+3.0,19.3,float(target)*3.71);
-    vec3 warp=q+0.09*sin(q.yzx*5.0+seed)+0.045*sin(q.zxy*9.0+seed.yzx);
-    float coarse=nebula_noise(warp*3.9+seed);
+    // Nested domain distortion. A coarse eddy shears the smaller curl and
+    // the fine grain, keeping thin ridges locked to the parent cloud.
+    float coarse=nebula_noise(q*3.9+seed);
+    vec3 warp=q+q.zxy*q.yzx*0.36+(coarse-0.5)*vec3(0.17,-0.12,0.14);
     float middle=nebula_noise(warp*10.7+seed.zxy);
-    float fine=nebula_noise(warp*30.3+seed.yzx);
+    float fine=nebula_noise(warp*32.3+seed.yzx+(middle-0.5)*vec3(-1.8,2.1,1.75));
     float turbulence=0.55*coarse+0.30*middle+0.15*fine-0.5;
-    float filaments=nebula_ridge((middle+0.23*fine-0.61)*10.0);
+    float filaments=nebula_ridge((middle+0.29*fine-0.64)*11.5);
     float r2=dot(q,q);
     float boundary=1.0-smoothstep(0.48,1.0,r2);
     float gas,dust,ionization;
@@ -349,36 +366,50 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
     if (target==4 || target==5) {
         // Stellar bulge and spiral density waves. Displaced dust lanes trace
         // the inside of each arm instead of filling all the inter-arm sky.
-        float radius=length(q.xy);
-        float z=q.z-0.037*sin(q.x*4.0+q.y*2.0);
-        float disc=exp(-z*z/(0.0045+radius*radius*0.011)-radius*radius*2.1);
-        float angle=radius>1e-5 ? atan(q.y,q.x) : 0.0;
-        float phase=angle*(target==4 ? 2.0 : 3.0)-log(1.0+radius*4.0)*10.8;
-        phase+=turbulence*(target==4 ? 2.5 : 5.0);
-        float arms=smoothstep(-0.45,1.0,cos(phase));
-        float bulge=exp(-radius*radius*(target==4 ? 34.0 : 80.0)-z*z*70.0);
-        float knots=smoothstep(0.02,0.24,turbulence);
-        gas=disc*(0.18+arms*(0.86+knots*5.8+filaments*0.92))+bulge*(3.4+2.1*bulge);
-        dust=disc*smoothstep(0.60,1.0,cos(phase-1.15))*middle*3.9;
-        ionization=exp(-radius*radius*16.0);
+        float radius2=dot(q.xy,q.xy);
+        float z=nebula_disc_height(q,target);
+        float disc=exp(-z*z/(0.007+radius2*0.012)-radius2*2.5);
+        // Winding phase from the second and third Cartesian harmonics.
+        // The small central core keeps the spiral finite at its origin.
+        vec2 a=q.xy*inversesqrt(radius2+0.0002);
+        vec2 b=vec2(a.x*a.x-a.y*a.y,2.0*a.x*a.y);
+        if (target==5) b=vec2(b.x*a.x-b.y*a.y,b.x*a.y+b.y*a.x);
+        float phase=log(1.0+radius2*27.0)*(target==4 ? 6.5 : 4.7);
+        phase+=turbulence*(target==4 ? 3.3 : 6.1);
+        vec2 twist=vec2(cos(phase),sin(phase));
+        float wave=dot(b,twist);
+        float arms=smoothstep(-0.38,1.0,wave);
+        float lane=dot(b,vec2(twist.x*0.54-twist.y*0.84,twist.y*0.54+twist.x*0.84));
+        float bulge=exp(-radius2*(target==4 ? 27.0 : 66.0)-z*z*42.0);
+        float knots=smoothstep(0.56,0.91,0.44*middle+0.56*fine);
+        gas=disc*(0.42+arms*(1.48+knots*19.0+filaments*1.9))+bulge*(2.6+5.0*bulge);
+        // A thin displaced dust sheet occludes the inner, older stars.
+        float sheet=exp(-120.0*(z-0.065)*(z-0.065)-radius2*1.4);
+        float dust_band=sheet*smoothstep(0.014,0.14,radius2);
+        dust=dust_band*smoothstep(0.22,1.0,lane)*(0.59+middle*middle*20.0);
+        float old_stars=exp(-radius2*(target==4 ? 4.3 : 16.0));
+        ionization=old_stars*(1.0-0.76*knots*arms);
+        filaments=0.45*filaments+knots*arms;
     } else if (target==9 || target==11) {
         // Helix has a corrugated, tilted equator surrounding an ionized
         // cavity. Bubble has a nearly spherical wind front and denser cap.
         float radius=sqrt(r2);
-        float shell=radius-0.65+turbulence*(target==9 ? 0.19 : 0.071);
-        float rim=nebula_ridge(shell*(target==9 ? 12.0 : 29.0));
-        float equator=nebula_ridge((q.z+0.28*q.y)*3.2);
+        float shell=radius-0.65+turbulence*(target==9 ? 0.14 : 0.081);
+        shell+=target==9 ? 0.12*q.z*q.y-0.073*q.y*q.y : 0.056*q.x*q.y;
+        float rim=nebula_ridge(shell*(target==9 ? 12.0 : 21.0));
+        float equator=nebula_ridge((q.z+0.38*q.y)*4.1);
         float interior=exp(-r2*4.8);
         if (target==9) {
-            float halo=nebula_ridge((shell-0.15)*29.0);
+            float halo=nebula_ridge((shell-0.15)*23.0);
             // Radially aligned knots remain tied to the shell through an orbit.
-            float knots=nebula_noise(q*(22.0/max(0.25,radius))+seed);
-            gas=(rim*(0.075+equator*2.4)+halo*0.4)*(0.16+fine+filaments)*knots*1.9+0.20*interior;
-            ionization=1.0-smoothstep(-0.24,0.018,shell);
+            float knots=nebula_noise(q*(28.0/max(0.25,radius))+seed);
+            gas=(rim*(0.023+equator*3.6)+halo*(0.12+equator*0.40))*(0.57+fine+filaments)*knots*knots*3.9+0.19*interior;
+            ionization=1.0-smoothstep(-0.195,0.031,shell);
         } else {
             float cap=smoothstep(0.12,0.56,q.y-0.43*q.x+turbulence);
-            gas=rim*(0.35+middle+cap*3.1)+0.12*interior+cap*max(0.0,0.33+3.9*turbulence);
-            ionization=1.0-smoothstep(-0.01,0.11,shell);
+            gas=rim*(0.13+middle*middle*0.7+cap*(1.4+filaments))+0.035*interior;
+            gas+=(cap+0.068)*max(0.0,0.23+4.1*turbulence);
+            ionization=1.0-smoothstep(-0.025,0.094,shell);
         }
         dust=rim*smoothstep(0.60,0.78,middle)*0.85;
     } else if (target==7 || target==8) {
@@ -386,8 +417,8 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
         // Veil gives way to a web around the inner Crab synchrotron glow.
         float radius=length(q*vec3(1.0,0.91,1.12));
         float shock=radius-0.69+turbulence*0.35;
-        float rim=nebula_ridge(shock*20.0);
-        float strands=nebula_ridge((shock+0.095)*33.0);
+        float rim=nebula_ridge(shock*17.0);
+        float strands=nebula_ridge((shock+0.10)*25.0);
         float arc=target==7 ? smoothstep(-0.46,0.57,q.x+q.z*0.65+0.16*q.y) : 1.0;
         gas=(rim+0.63*strands)*arc*(0.05+filaments*2.3+fine*0.29);
         if (target==8) gas+=exp(-r2*6.3)*(0.33+filaments*0.91);
@@ -407,17 +438,17 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
             float pillars=0.0;
             for (int column=0; column<3; ++column) {
                 float offset=float(column-1);
-                float x=offset*0.24+(0.32+offset*0.09)*q.y;
+                float x=offset*0.24+(0.24+offset*0.055)*q.y;
                 x+=0.088*(coarse-0.5)+0.034*(middle-0.5);
-                vec2 section=(q.xz-vec2(x,offset*0.17))/vec2(0.106+0.024*offset,0.23);
-                float tip=max(q.y-0.25-offset*0.12+0.10*turbulence,0.0)*8.0;
-                float radius=sqrt(dot(section,section)+tip*tip)+1.52*turbulence+0.65*q.y;
+                vec2 section=(q.xz-vec2(x,offset*0.17))/vec2(0.094+0.026*offset,0.20);
+                float tip=max(q.y-0.28-offset*0.14+0.10*turbulence,0.0)*8.0;
+                float radius=sqrt(dot(section,section)+tip*tip)+1.1*turbulence+0.43*q.y;
                 pillars+=1.0-smoothstep(0.77,1.16,radius);
                 gas+=nebula_ridge((radius-1.09)*7.4)*smoothstep(-0.64,0.26,q.y)*2.0;
             }
-            gas=(gas+mist*(0.18+cloud*0.78))*(1.0-clamp(pillars,0.0,1.0));
-            dust=dust*0.37+pillars*(18.0+6.0*coarse);
-            ionization=smoothstep(-0.44,0.51,q.y+0.23*q.x+turbulence);
+            gas=(gas*0.36+mist*(0.21+cloud*1.02)*smoothstep(-0.28,0.18,-q.z))*(1.0-clamp(pillars,0.0,1.0));
+            dust=dust*0.24+pillars*(21.0+6.0*coarse);
+            ionization=smoothstep(-0.44,0.47,q.y+0.19*q.x+turbulence);
         } else if (target==10) {
             // The Horsehead is a dark, hooked condensation in front of a
             // glowing hydrogen curtain. Both have independent depth.
@@ -430,15 +461,15 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
             float edge=min(bank,min(length(neck),length(head)))+turbulence*0.95;
             float pillar=1.0-smoothstep(0.77,1.01,edge);
             float curtain=nebula_ridge((q.z+0.37+0.17*q.y)*3.2);
-            gas=(gas*0.52+curtain*(0.37+1.35*cloud))*(1.0-pillar);
+            gas=(gas*0.32+curtain*(0.38+1.60*cloud))*(1.0-pillar);
             gas+=nebula_ridge((edge-1.04)*9.0)*smoothstep(-0.43,0.23,q.y);
-            dust+=pillar*12.0;
+            dust+=pillar*18.0;
             ionization=smoothstep(0.02,0.80,q.y+turbulence);
         } else if (target==6) {
             float radius=sqrt(r2)+turbulence*0.38;
             // Rosette's central stars have cleared an expanding cavity.
             float ring=nebula_ridge((radius-0.65)*7.8);
-            gas=gas*(0.08+3.6*ring)*(0.36+0.64*nebula_ridge(q.z*2.3));
+            gas=gas*(0.03+4.9*ring)*(0.36+0.64*nebula_ridge(q.z*2.3));
             dust*=1.0-smoothstep(0.47,0.66,radius);
             ionization=1.0-smoothstep(0.29,0.63,radius);
         } else {
@@ -451,11 +482,11 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
             gas+=mist*front*nebula_ridge((lane+0.18)*4.8)*2.0;
             dust+=nebula_ridge(lane*13.0)*smoothstep(-0.4,0.12,q.z)*mist*8.0;
             if (target==2) ionization=smoothstep(-0.1,0.42,lane);
-            if (target==0) gas+=0.7*ionization*ionization;
+            if (target==0) gas+=1.5*ionization*ionization*ionization;
         }
     }
     if (target<4 || target==6 || target==10) {
-        boundary*=1.0-smoothstep(0.35,0.90,r2+0.86*turbulence+0.13*warp.y);
+        boundary*=1.0-smoothstep(0.22,0.96,r2+1.09*turbulence+0.21*warp.y);
     }
     return vec4(gas*boundary,dust*boundary,ionization,filaments);
 }
@@ -463,33 +494,39 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
 // Resolve embedded point sources analytically across the ray. Sampling the
 // core with the density step size instead would make small lights pop as the
 // camera turns. Each centre stays inside the middle of its 1/7-wide cell:
-// even the longest possible step in scaled space (2/32) sees its own centre.
+// even the longest possible step in scaled space (2/24) sees its own centre.
 // The assigned depth fraction also attenuates each source by foreground dust.
-float nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float pixel,
-                   float extinction, int target) {
+vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
+                  float angular_pixel, float extinction, int target) {
     vec3 grid=q*7.0;
     vec4 random=nebula_random(nebula_cell(grid)+uint(target)*733u);
-    if (random.w<0.60) return 0.0;
-    vec3 offset=0.28+0.44*random.xyz-fract(grid);
+    if (random.w<0.60) return vec3(0.0);
+    vec3 offset=0.34+0.32*random.xyz-fract(grid);
     vec3 displacement=offset*(extent/7.0);
     float along=dot(displacement,ray);
-    if (along < -0.5*step_size || along >= 0.5*step_size) return 0.0;
+    if (along < -0.5*step_size || along >= 0.5*step_size) return vec3(0.0);
     vec3 separation=displacement-ray*along;
     float distance2=dot(separation,separation);
     float intensity=(random.w-0.60)*2.5;
     intensity*=intensity;
-    float width=0.0011+0.0032*intensity;
+    float width=0.0008+0.0026*intensity;
+    float pixel=(depth+along)*angular_pixel;
     float width2=width*width+pixel*pixel*0.35;
-    if (distance2>width2*10.0) return 0.0;
+    if (distance2>width2*10.0) return vec3(0.0);
     vec3 source=q+offset/7.0;
-    float envelope=1.0-smoothstep(0.42,0.92,dot(source,source));
-    if (target==4 || target==5) envelope*=exp(-source.z*source.z*68.0);
+    float envelope=1.0-smoothstep(0.18,0.84,dot(source,source));
+    if (target==4 || target==5) {
+        float z=nebula_disc_height(source,target);
+        envelope*=exp(-z*z*68.0);
+    }
     float norm=distance2/width2;
-    float core=exp(-norm)+0.086*exp(-norm*0.29);
+    float core=exp(-norm)+0.15*exp(-norm*0.25);
     core*=width*width/width2;
     core*=1.0-smoothstep(6.0,10.0,norm);
     float transmission=exp(-extinction*(along+0.5*step_size));
-    return core*envelope*transmission*intensity*intensity;
+    float amber=smoothstep(0.65,1.0,fract(random.x*7.0));
+    vec3 tint=mix(vec3(4.6,4.85,6.4),vec3(6.8,3.9,1.65),amber);
+    return tint*(core*envelope*transmission*intensity*intensity);
 }
 
 vec3 cosmic_nebula_palette(int target, vec2 uv) {
@@ -512,16 +549,16 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     float ratio=clamp(DEEP_SKY_HALF_SIZE_LY[target].x/DEEP_SKY_HALF_SIZE_LY[target].y,0.12,6.0);
     vec3 extent=vec3(ratio,1.0,0.78);
     vec3 scaled_origin=origin/extent, scaled_ray=ray/extent;
-    float speed2=dot(scaled_ray,scaled_ray);
+    float length_scale=inversesqrt(dot(scaled_ray,scaled_ray));
+    vec3 direction=scaled_ray*length_scale;
     // Closest-approach form avoids subtracting the squares of catalogue
     // distances when rendering a physically tiny nebula in the overview.
-    float closest_t=-dot(scaled_origin,scaled_ray)/speed2;
-    vec3 closest=scaled_origin+scaled_ray*closest_t;
-    float half_interval2=(1.0-dot(closest,closest))/speed2;
-    if (half_interval2 <= 0.0) return background;
+    float closest_t=-dot(scaled_origin,direction);
+    vec3 closest=scaled_origin+direction*closest_t;
+    float half_interval2=1.0-dot(closest,closest);
+    if (half_interval2<=0.0) return background;
     float half_interval=sqrt(half_interval2);
-    float near_t=max(0.0,closest_t-half_interval), far_t=closest_t+half_interval;
-    if (far_t <= near_t) return background;
+    if (closest_t<=-half_interval) return background;
     vec3 warm=cosmic_nebula_palette(target,vec2(0.32,0.38));
     vec3 cool=cosmic_nebula_palette(target,vec2(0.65,0.58));
     vec3 middle=cosmic_nebula_palette(target,vec2(0.51,0.23));
@@ -533,19 +570,33 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         if (target==1 || target==10) warm_phase=vec3(0.30,0.02,0.026);
         if (target==2 || target==3) warm_phase=vec3(0.31,0.11,0.012);
         if (target==8) warm_phase=vec3(0.34,0.042,0.012);
-        if (target==9 || target==11) cool_phase=vec3(0.020,0.17,0.18);
-        if (target==4 || target==5) warm_phase=vec3(0.20,0.14,0.075);
+        if (target==9 || target==11) cool_phase=vec3(0.012,0.16,0.21);
+        if (target==4 || target==5) warm_phase=vec3(0.21,0.155,0.095);
         warm=mix(warm_phase,warm,0.28);
         cool=mix(cool_phase,cool,0.28);
     }
-    float step_size=(far_t-near_t)/32.0;
+    // Keep the sampling lattice centred at closest approach, including
+    // grazing chords. Moving the first sample with the sphere's edge would
+    // sweep rings through thin shock fronts as the camera turns.
+    const int max_samples=24;
+    const float cells_per_radius=float(max_samples)*0.5;
+    const float stride=1.0/cells_per_radius;
+    float first=floor(-min(half_interval,closest_t)*cells_per_radius);
     float transmission=1.0;
+    float dust_loss=0.0;
     vec3 emission=vec3(0.0);
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
-    for (int sample_index=0; sample_index<32; ++sample_index) {
-        float depth=near_t+(float(sample_index)+0.5)*step_size;
-        vec3 q=closest+scaled_ray*(depth-closest_t);
+    if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
+    for (int sample_index=0; sample_index<max_samples; ++sample_index) {
+        float end=(first+float(sample_index)+1.0)*stride;
+        if (end-stride>=half_interval) break;
+        // When inside the gas, integrate only the visible part of the
+        // nearest cell. Cells beyond the sphere fade continuously to zero.
+        float span=clamp(end+closest_t,0.0,stride);
+        float offset=end-0.5*span;
+        float step_size=span*length_scale;
+        vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
         float extinction=field.x*1.6+field.y*2.8;
         float opacity=1.0-exp(-extinction*step_size);
@@ -556,18 +607,22 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         vec3 illumination=vec3(1.07)+field.z*vec3(1.35,2.00,2.95);
         if (target==4 || target==5) {
             tint=mix(cool,warm,smoothstep(0.04,0.55,field.z));
-            illumination=mix(vec3(1.45,1.7,2.55),vec3(3.6,2.75,1.85),field.z);
+            illumination=mix(vec3(2.1,2.0,2.3),vec3(6.6,5.4,4.2),field.z*field.z);
+            if (deep_sky_mapped) tint+=vec3(0.15,0.013,0.042)*smoothstep(0.34,1.0,field.w);
         }
         // Bound filament contrast while retaining a smooth background glow.
-        illumination*=0.64+field.w*((target==4 || target==5) ? 0.63 : 1.14);
+        illumination*=0.57+field.w*((target==4 || target==5) ? 0.74 : 1.53);
         float albedo=field.x/max(extinction,0.0001);
-        vec3 light=tint*illumination*albedo*5.7;
-        emission+=transmission*opacity*light;
+        // Blue wavelengths are more strongly extinguished in foreground
+        // dust. A bounded approximation reuses the accumulated optical loss.
+        vec3 attenuation=transmission*vec3(1.0+0.81*dust_loss,1.0,1.0-0.62*dust_loss);
+        vec3 light=tint*illumination*(albedo*opacity*6.1);
         if (deep_sky_mapped && embedded_sources) {
-            float pixel=depth*angular_pixel;
-            float star=nebula_stars(q,extent,ray,step_size,pixel,extinction,target);
-            emission+=transmission*vec3(3.8,4.2,5.8)*star;
+            float depth=(closest_t+offset)*length_scale;
+            light+=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
         }
+        emission+=attenuation*light;
+        dust_loss+=transmission*opacity*(1.0-1.6*albedo);
         transmission*=1.0-opacity;
         if (transmission < 0.012) break;
     }
@@ -604,6 +659,10 @@ vec3 cosmic_nebula_credit(vec2 pixel, vec2 size, int target, vec3 color) {
     return color;
 }
 
+// Off-screen fields are rejected once per camera. A zero mask (also
+// the default for external shader probes) visits the entire catalogue.
+uniform int omitted_fields;
+
 // Volume centres use heliocentric XYZ and observed projected field sizes.
 // WCS fixes north; model depth is independent of source distance uncertainty.
 vec3 cosmic_deep_sky(vec3 world, vec3 world_dx, vec3 world_dy, vec3 background) {
@@ -612,6 +671,7 @@ vec3 cosmic_deep_sky(vec3 world, vec3 world_dx, vec3 world_dy, vec3 background) 
     vec3 color=background;
     ivec2 targets = cosmic_target_range(DEEP_SKY_COUNT);
     for (int i=targets.x; i<targets.y; ++i) {
+        if ((omitted_fields & (1 << i)) != 0) continue;
         vec3 position=DEEP_SKY_POSITION_LY[i];
         float distance_ly=length(position);
         vec3 direction=position/distance_ly;

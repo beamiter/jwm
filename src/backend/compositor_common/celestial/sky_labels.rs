@@ -166,10 +166,13 @@ impl Camera {
             return labels;
         }
         let radius = locator_radius(self.view.fov_degrees(), size[1]) as f32;
-        let markers = DEEP_SKY_TARGETS.map(|target| {
-            self.view
-                .project(galactic_to_world(target.direction()), size)
-        });
+        let Some(project) = self.view.projector(size) else {
+            return labels;
+        };
+        static MARKERS: OnceLock<[[f64; 3]; FIELDS.len()]> = OnceLock::new();
+        let directions = MARKERS
+            .get_or_init(|| DEEP_SKY_TARGETS.map(|target| galactic_to_world(target.direction())));
+        let markers = directions.map(&project);
         for [x, y] in markers.iter().flatten() {
             occupied.push([*x as f32, *y as f32, radius, radius]);
         }
@@ -186,17 +189,24 @@ impl Camera {
                 &mut occupied,
             );
         }
+        let zoom = ((self.view.fov_degrees() - 5.) / 12.).clamp(0., 1.);
+        if zoom == 0. {
+            return labels;
+        }
+        // Label coordinates are fixed in ICRS. Rotating a camera never
+        // requires recomputing all of their spherical transforms.
+        static ANCHORS: OnceLock<[[f64; 3]; CONSTELLATIONS.len()]> = OnceLock::new();
+        let anchors = ANCHORS.get_or_init(|| CONSTELLATIONS.map(|row| equatorial(row.3)[2]));
         // A stable order avoids names swapping on every tiny camera rotation.
         // Major figures and real locator centres always take priority.
         for priority in 1..=3 {
-            for (i, &(_, _, _, anchor, _, rank)) in CONSTELLATIONS.iter().enumerate() {
+            for (i, &(_, _, _, _, _, rank)) in CONSTELLATIONS.iter().enumerate() {
                 if priority != rank {
                     continue;
                 }
-                let Some([x, y]) = self.view.project(equatorial(anchor)[2], size) else {
+                let Some([x, y]) = project(anchors[i]) else {
                     continue;
                 };
-                let zoom = ((self.view.fov_degrees() - 5.) / 12.).clamp(0., 1.);
                 let fade = if rank == 3 {
                     ((78. - self.view.fov_degrees()) / 30.).clamp(0., 1.)
                 } else {

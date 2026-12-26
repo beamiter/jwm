@@ -119,17 +119,19 @@ the centre and scroll up. The zoom follows the marker so a small aiming error
 doesn't push the object off screen. Elsewhere, zoom follows the pointer.
 
 Click the ring or reach **2°** over the field to start a **1.4-second**
-flight. The camera centres the target before the close-up fades in. Scroll
-down during the approach to turn back immediately. Right-click starts a
-**0.9-second** return to the saved overview. Scroll up during the return to
-reverse course from the current frame. Holding the left button pauses either
-flight until release.
+flight. The camera centres the target before the close-up fades in.
+Right-click to fly back to the saved overview. A full return takes
+**0.9 seconds**. Scroll down during the approach or up during the return
+to retrace just the part you've travelled. Hold the left button to pause
+either flight and release to resume.
 
 Try orbiting **M16** to see the dust pillars pass in front of each other,
 or **M31** to see a spiral disc edge-on. The wheel moves the camera between
 **0.7 and 30 model half-heights**, close enough to look through the gas.
-Wheel steps combine into a smooth **180 ms** movement. The automatic sky
-tour pauses in a close-up and resumes on return.
+As you scroll, each wheel step adjusts the ongoing zoom, even when several
+steps arrive between frames. The camera eases to a stop over **180 ms**
+after the last step. The automatic sky tour pauses in a close-up and
+resumes on return.
 
 ### Surface maps
 
@@ -207,9 +209,10 @@ Image credits remain attached to each field and are collected in the
 These are historical multi-filter observations, including infrared images and
 assigned-colour composites; their colours are not a naked-eye simulation.
 
-The renderer samples the 3D model up to 32 times along each ray to combine
-light emission with dust absorption. See [Milky Way geometry](astronomy-science.md#milky-way-geometry)
-for the limits of the observations.
+The renderer takes up to 24 samples along each ray through the model.
+Rays that graze the edge or meet dense dust need fewer samples.
+See [Milky Way geometry](astronomy-science.md#milky-way-geometry) for
+the limits of the observations.
 
 ## Time, space and rendering limits
 

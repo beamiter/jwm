@@ -577,6 +577,12 @@ drag cannot become a Solar System click. Event processing has bounded batches;
 a high-polling-rate mouse can still produce more CPU input work than the rendering
 cadence. The pointer-grab watchdog remains active while a gesture is held.
 
+On software renderers, large Milky Way views may look softer during a
+drag, zoom or flight. JWM temporarily shades fewer sky pixels and restores
+full detail when the camera settles, even if you keep the mouse button
+down. Labels and image credits stay at native resolution throughout.
+Hardware rendering keeps the whole view at native resolution.
+
 ## Zoom and surface detail
 
 Scroll up over a visible globe to enlarge it; scroll down to pull back. Earth
@@ -802,7 +808,9 @@ gestures without scale/shear drift. Renderer tests cover visible-circle hit
 testing, clipped/overlapping outputs, radius-normalized coordinates, independent
 body offsets, wheel limits and displayed-radius picking, lazy detail loading,
 panorama capture through both poles, final-motion consumption and retirement
-of interaction wakeups.
+of interaction wakeups. Milky Way checks cover rapid wheel input at different
+frame intervals, repeated flight reversals and partially visible fields and
+locator rings on portrait and wide canvases.
 The GL/GLES script feeds the production trackball into the actual shader and
 checks geographic landmarks, current sunlight, lunar phase contours and texture
 gradients. WM tests cover desktop admission, body versus sky routing, wheel
@@ -871,7 +879,9 @@ orientation can pass through both poles and wrap around longitude without
 clamping latitude, stretching a screen-sized image or leaving a flat backdrop
 behind the globe. Catalogue stars, constellation figures and deep-sky fields
 use that same direction. The Milky Way renderer filters the star map as the
-lens narrows and fades the guide lines to keep stars visible.
+lens narrows and fades the guide lines to keep stars visible. It skips
+fields outside the view while keeping any part of a nebula or locator
+ring that still reaches the edge of the screen.
 
 Automatic frames retain the existing maximum 15 Hz schedule and power/occlusion
 gates; interactive sky changes use the separate 60 Hz cap. There is no runtime

@@ -33,7 +33,8 @@ fn main() {
             let direction = deep_sky::galactic_to_world(deep_sky::DEEP_SKY_TARGETS[i].direction());
             view.project(direction, [w, h]).unwrap()
         });
-        println!("{:?}", points);
+        let omitted = deep_sky::omitted_fields(view, [w as f32, h as f32], 5.5);
+        println!("[{:?}, {}]", points, omitted);
         return;
     }
     let distances: Vec<_> = deep_sky::DEEP_SKY_TARGETS.iter()
@@ -281,7 +282,7 @@ for es in (False, True):
         assert gl("glGetError", U, [])() == 0, (api, "sky guide render error")
         return Image.frombytes("RGBA", (W, H), bytes(pixels)).convert("RGB")
 
-    projected = json.loads(subprocess.check_output([str(args.output / "galaxy_shader_id"), str(W), str(H)]))
+    projected, omitted = json.loads(subprocess.check_output([str(args.output / "galaxy_shader_id"), str(W), str(H)]))
     anchors = [(round(x), round(y)) for x, y in projected]
     matrix(location("panorama_view"), 1, 0, identity)
     sky_frames = []
@@ -292,6 +293,60 @@ for es in (False, True):
     locators = ImageChops.difference(*sky_frames)
     for x, y in anchors:
         assert max(locators.getpixel((x, y))) > 0, (api, "CPU/GPU projection mismatch", x, y)
+
+    # Omitting fields outside the frustum must produce the same pixels,
+    # including the outer edge of each locator ring.
+    assert 0 < omitted < (1 << len(targets)) - 1 and location("omitted_fields") >= 0
+    integer("omitted_fields", omitted)
+    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+    assert ImageChops.difference(sky_frames[1], read_rgb()).getbbox() is None, (api, "visible field culled")
+    integer("omitted_fields", 0)
+
+    # Force the software motion path. Use a grid with unequal scale factors
+    # inside a larger scratch texture. Only the initialized region is valid.
+    native = render(0, 0.56)
+    cols, lines = 343, 257
+    texture, scratch = U(), U()
+    gl("glActiveTexture", None, [U])(0x84C0)
+    gl("glGenTextures", None, [I, C.POINTER(U)])(1, C.byref(texture))
+    bind = gl("glBindTexture", None, [U, U])
+    bind(0x0DE1, texture)
+    gl("glTexImage2D", None, [U, I, I, I, I, I, U, U, P])(0x0DE1, 0, 0x8058, 448, 310, 0, 0x1908, 0x1401, None)
+    for prop in (0x2800, 0x2801):
+        gl("glTexParameteri", None, [U, U, I])(0x0DE1, prop, 0x2601)
+    bind(0x0DE1, 0)
+    gl("glGenFramebuffers", None, [I, C.POINTER(U)])(1, C.byref(scratch))
+    framebuffer = gl("glBindFramebuffer", None, [U, U])
+    framebuffer(0x8D40, scratch)
+    gl("glFramebufferTexture2D", None, [U, U, U, U, I])(0x8D40, 0x8CE0, 0x0DE1, texture, 0)
+    assert gl("glCheckFramebufferStatus", U, [U])(0x8D40) == 0x8CD5
+    gl("glClearColor", None, [F, F, F, F])(1, 0, 1, 1)
+    gl("glClear", None, [U])(0x4000)
+    viewport = gl("glViewport", None, [I, I, I, I])
+    viewport(0, 0, cols, lines)
+    gl("glUniform4f", None, [I, F, F, F, F])(location("motion_rect"), 0, 0, W, H)
+    gl("glUniform2f", None, [I, F, F])(location("motion_grid"), cols, lines)
+    integer("motion_pass", 1)
+    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+    framebuffer(0x8D40, 0)
+    viewport(0, 0, W, H)
+    integer("motion_pass", 2)
+    bind(0x0DE1, texture)
+    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+    motion = read_rgb().transpose(Image.FLIP_TOP_BOTTOM)
+    bind(0x0DE1, 0)
+    integer("motion_pass", 0)
+    gl("glDeleteFramebuffers", None, [I, C.POINTER(U)])(1, C.byref(scratch))
+    gl("glDeleteTextures", None, [I, C.POINTER(U)])(1, C.byref(texture))
+    motion.save(args.output / f"{api}-motion.png")
+    mean = volume_difference(native, motion)
+    assert 0.01 < mean < 8, (api, "motion changed framing", mean)
+    assert max(motion.getpixel((W - 1, 0))) < 64, (api, "uninitialized texture edge")
+    credit = ImageChops.difference(native, motion).crop((W // 4, H - 39, 3 * W // 4, H - 14))
+    assert max(high for _, high in credit.getextrema()) <= 1, (api, "credit resampled")
+    assert ImageChops.difference(native, render(0, 0.56)).getbbox() is None, (api, "native frame not restored")
+    metrics[api]["motion"] = {"grid": [cols, lines], "mean_channel_difference": mean,
+                              "native_credit": True, "omitted_mask": omitted, "settled_exactly": True}
 
     # Render two asymmetric coverage masks in different atlas rows. Their
     # ink lies in opposite quadrants so a UV flip or duplicate instance fails.
