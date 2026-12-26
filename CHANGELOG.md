@@ -419,6 +419,8 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 - The Xilem header falls back to a system font if the configured face is
   missing. Workspace numbers stay visible at fractional font sizes.
+- With automatic Glass or Glass Dark inheritance, a transparent Xilem header
+  adjusts text contrast when wallpaper brightness is known.
 - JWM supervises an independent `jwm-shell` process for common left, right and
   bottom panels, while each selected status bar retains its own top frontend.
   `[desktop_shell]` controls each edge, migration precedence and rollback.

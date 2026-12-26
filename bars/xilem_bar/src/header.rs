@@ -6,7 +6,8 @@ use masonry::parley::style::{FontFamily, FontFamilyName, GenericFamily, StylePro
 use masonry::parley::{FontContext, LayoutContext};
 use std::cell::RefCell;
 use xbar_core::presentation::{
-    InteractionState, LayoutEngine, NodeId, Palette, Rgba, SceneNode, TextAlign, TextMeasurer,
+    InteractionState, LayoutEngine, NodeId, Palette, Rgba, Scene, SceneNode, TextAlign,
+    TextMeasurer,
 };
 use xilem::view::canvas;
 
@@ -142,12 +143,30 @@ fn adapt_clear_buttons(nodes: &mut [SceneNode], ink: Rgba) {
     }
 }
 
+fn adapt_header_theme(
+    scene: &mut Scene,
+    view: &xbar_core::BarView<'_>,
+    theme: &xbar_core::theme_inheritance::ThemeUpdate,
+    auto_theme: bool,
+    alpha: f32,
+) {
+    // Adapt ordinary text while its original palette roles are still known.
+    // Pinned themes and tinted surfaces keep their authored colors.
+    if auto_theme
+        && alpha < 0.1
+        && view.wallpaper_luminance.is_some()
+        && matches!(theme.name.as_str(), "glass" | "glass-dark")
+    {
+        scene.adapt_text_to_background(view.theme, view.wallpaper_luminance, f64::from(alpha));
+    }
+    scene.adapt_semantic_tokens(view.theme, theme.tokens);
+}
+
 pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
     let bridge = state.geometry_bridge.snapshot();
     let scale = bridge.scale_factor.max(f64::EPSILON);
-    let geometry = state
-        .runtime
-        .view()
+    let view = state.runtime.view();
+    let geometry = view
         .geometry
         .or(bridge.geometry)
         .unwrap_or(MonitorGeometry {
@@ -160,27 +179,21 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         geometry.width as f32 / scale as f32,
         state.presentation.logical_thickness(scale) as f32,
     );
+    let inherited_theme = state
+        .semantic_theme
+        .as_ref()
+        .filter(|_| state.inherit_theme);
     let inherited_font = state
         .font_override
         .as_deref()
-        .or_else(|| {
-            state
-                .semantic_theme
-                .as_ref()
-                .filter(|_| state.inherit_theme)
-                .and_then(|theme| theme.font.as_deref())
-        })
+        .or_else(|| inherited_theme.and_then(|theme| theme.font.as_deref()))
         .unwrap_or("Sans 11");
     let (family, point_size) = xbar_core::theme_inheritance::font_spec(inherited_font);
     let mut presentation = state.presentation.clone();
-    if state.font_override.is_some() || (state.semantic_theme.is_some() && state.inherit_theme) {
+    if state.font_override.is_some() || inherited_theme.is_some() {
         presentation.font_size = point_size * 96.0 / 72.0;
     }
-    if let Some(theme) = state
-        .semantic_theme
-        .as_ref()
-        .filter(|_| state.inherit_theme)
-    {
+    if let Some(theme) = inherited_theme {
         let density = theme.tokens.density;
         // Typography follows the independent font preference, not density.
         presentation.horizontal_padding *= density;
@@ -190,44 +203,32 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         presentation.corner_radius *= density;
     }
     let font = HeaderFont::new(&family);
-    let mut scene = LayoutEngine::new(presentation, &font).build(
-        state.runtime.view(),
-        viewport,
-        &InteractionState::default(),
-    );
+    let mut scene =
+        LayoutEngine::new(presentation, &font).build(view, viewport, &InteractionState::default());
     if let Some(transport) = state.runtime.transport() {
-        transport.report_header(state.runtime.view(), &scene);
+        transport.report_header(view, &scene);
     }
-    if let Some(theme) = state
-        .semantic_theme
-        .as_ref()
-        .filter(|_| state.inherit_theme)
-    {
-        scene.adapt_semantic_tokens(state.runtime.view().theme, theme.tokens);
-    }
-    if let Some(summary) = state.agent_summary {
-        scene.add_agent_summary(summary, state.runtime.view().theme);
-    }
-    let hits = scene.hits.clone();
-    let bounds = xbar_core::presentation::Rect::from_size(viewport);
     let alpha = xbar_core::background::bar_background_opacity(
-        state.runtime.view().blur_status_bar,
+        view.blur_status_bar,
         state.background_opacity,
         state.translucent,
     ) as f32;
+    if let Some(theme) = inherited_theme {
+        adapt_header_theme(&mut scene, &view, theme, state.auto_theme, alpha);
+    }
+    if let Some(summary) = state.agent_summary {
+        scene.add_agent_summary(summary, view.theme);
+    }
+    let hits = scene.hits.clone();
+    let bounds = xbar_core::presentation::Rect::from_size(viewport);
     if alpha < 0.1 {
-        let view = state.runtime.view();
         let ink = Palette::for_background(view.theme, view.wallpaper_luminance, f64::from(alpha))
             .muted_text;
         adapt_clear_buttons(&mut scene.nodes, ink);
     }
-    let corner_radius = state
-        .semantic_theme
-        .as_ref()
-        .filter(|_| state.inherit_theme)
-        .map_or(f64::from(viewport.height) * 0.5, |theme| {
-            f64::from(theme.tokens.radius).min(f64::from(viewport.height) * 0.5)
-        });
+    let corner_radius = inherited_theme.map_or(f64::from(viewport.height) * 0.5, |theme| {
+        f64::from(theme.tokens.radius).min(f64::from(viewport.height) * 0.5)
+    });
     let drawing = canvas(move |_: &mut XilemBar, ctx, recording, _size| {
         let mut painter = Painter::new(recording);
         let outer = RoundedRect::new(
@@ -426,6 +427,63 @@ mod tests {
                 }
             }
             assert_eq!(digits, 6);
+        }
+    }
+
+    #[test]
+    fn only_clear_automatically_inherited_glass_adapts_ordinary_text() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        let mut config = xbar_core::presentation::PresentationConfig::default();
+        config.apply_desktop_header_profile();
+        let font = HeaderFont::new("Sans");
+        let engine = LayoutEngine::new(config, &font);
+        for (mode, name, sample) in [
+            (ThemeMode::Light, "glass", 0),
+            (ThemeMode::Dark, "glass-dark", 255),
+        ] {
+            snapshot.theme = mode;
+            snapshot.wallpaper_luminance = Some(sample);
+            let view = snapshot.view();
+            let scene = engine.build(
+                view,
+                xbar_core::presentation::Size::new(1280.0, 42.0),
+                &InteractionState::default(),
+            );
+            let mut theme = xbar_core::theme_inheritance::ThemeUpdate {
+                name: name.into(),
+                tokens: xbar_core::shell_palette::ShellPalette::for_dark(mode == ThemeMode::Dark)
+                    .tokens(),
+                font: None,
+            };
+            let mut clear = scene.clone();
+            adapt_header_theme(&mut clear, &view, &theme, true, 0.0);
+            let ink = Palette::for_background(mode, Some(sample), 0.0).text;
+            assert_eq!(clear.hits, scene.hits);
+            for id in [NodeId::Client, NodeId::Cpu] {
+                assert!(
+                    clear.nodes_for(id).any(|node| matches!(
+                        node, SceneNode::Text { color, .. } if *color == ink
+                    )),
+                    "{mode:?} {id:?}"
+                );
+            }
+            let mut authored = scene.clone();
+            authored.adapt_semantic_tokens(mode, theme.tokens);
+            for (auto, alpha, luminance, name) in [
+                (false, 0.0, Some(sample), name),
+                (true, 0.1, Some(sample), name),
+                (true, 0.55, Some(sample), name),
+                (true, 1.0, Some(sample), name),
+                (true, 0.0, None, name),
+                (true, 0.0, Some(sample), "nord"),
+            ] {
+                let mut actual = scene.clone();
+                let mut view = view;
+                view.wallpaper_luminance = luminance;
+                theme.name = name.into();
+                adapt_header_theme(&mut actual, &view, &theme, auto, alpha);
+                assert_eq!(actual, authored, "{name} {alpha} {luminance:?} {auto}");
+            }
         }
     }
 

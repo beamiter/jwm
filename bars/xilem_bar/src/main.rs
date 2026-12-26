@@ -641,6 +641,8 @@ struct XilemBar {
     last_agent_request: Instant,
     semantic_theme: Option<xbar_core::theme_inheritance::ThemeUpdate>,
     inherit_theme: bool,
+    /// The theme watcher also serves pinned names, which retain their own ink.
+    auto_theme: bool,
     font_override: Option<String>,
     last_theme_request: Instant,
 
@@ -692,6 +694,7 @@ impl XilemBar {
                     .map(|_| "standalone".into())
             });
         let inherit_theme = theme_override.as_deref() != Some("standalone");
+        let auto_theme = matches!(theme_override.as_deref(), None | Some("inherit"));
         let theme_watcher = xbar_core::theme_inheritance::ThemeWatcher::start(theme_override);
         let font_override = (app_config.font != xbar_core::config::BarConfig::default().font)
             .then(|| app_config.font.clone());
@@ -716,6 +719,7 @@ impl XilemBar {
             last_agent_request: Instant::now() - Duration::from_secs(2),
             semantic_theme: None,
             inherit_theme,
+            auto_theme,
             font_override,
             last_theme_request: Instant::now() - Duration::from_secs(2),
             translucent,
