@@ -510,12 +510,13 @@ impl Jwm {
         self.arrange(backend, monitor);
 
         if repair_focus {
-            // `focus(Some)` mutates decoration, button grabs, urgency and the
-            // logical focus stack before the backend focus request itself.
-            // Undo those partial commits explicitly; the ordinary fallback
-            // focus path cannot see a now-hidden target as the current
-            // selection and therefore cannot unfocus it for us.
-            if previous_urgent && let Err(error) = self.seturgent(backend, client_key, true) {
+            // Decoration and button grabs precede the backend request. Only
+            // a successful focus followed by a failed restack can also have
+            // cleared urgency and promoted the window in the focus stack.
+            if previous_urgent
+                && !self.state.clients[client_key].state.is_urgent
+                && let Err(error) = self.seturgent(backend, client_key, true)
+            {
                 log::warn!("could not restore urgency after failed restore for {win:?}: {error}");
             }
             if let Err(error) = self.update_client_decoration(backend, client_key, false) {
@@ -860,18 +861,23 @@ impl Jwm {
         client_key: ClientKey,
         is_focused: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (win, border_w, is_urgent, is_pip) =
-            if let Some(client) = self.state.clients.get(client_key) {
-                (
-                    client.win,
-                    client.geometry.border_w,
-                    client.state.is_urgent,
-                    client.state.is_pip,
-                )
-            } else {
-                return Err("Client not found".into());
-            };
+        let client = self
+            .state
+            .clients
+            .get(client_key)
+            .ok_or("Client not found")?;
+        Self::apply_client_decoration(backend, client, is_focused, client.state.is_urgent)
+    }
 
+    pub(super) fn apply_client_decoration(
+        backend: &mut dyn Backend,
+        client: &WMClient,
+        is_focused: bool,
+        is_urgent: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let win = client.win;
+        let border_w = client.geometry.border_w;
+        let is_pip = client.state.is_pip;
         let x11_bw = if backend.has_compositor() {
             0
         } else {
@@ -4625,15 +4631,14 @@ mod tests {
             jwm.state.monitors[monitor].get_selected_client_for_current_tag(),
             Some(fallback_key)
         );
-        assert_eq!(
+        assert!(
             backend
                 .property_ops
                 .urgent_writes
                 .lock()
                 .expect("urgent writes lock")
-                .as_slice(),
-            &[(window, false), (window, true)],
-            "failed focus must restore both JWM urgency and the WM_HINTS source bit"
+                .is_empty(),
+            "failed focus must leave the WM_HINTS urgency bit untouched"
         );
         assert_eq!(
             backend
@@ -4700,6 +4705,16 @@ mod tests {
         let client = &jwm.state.clients[client_key];
         assert!(!client.state.is_hidden);
         assert!(!client.state.is_urgent);
+        assert_eq!(
+            backend
+                .property_ops
+                .urgent_writes
+                .lock()
+                .expect("urgent writes lock")
+                .as_slice(),
+            &[(window, false)],
+            "only the successful retry should clear the WM_HINTS urgency bit"
+        );
         assert_eq!(client.state.minimized_order, 0);
         assert_eq!(jwm.get_selected_client_key(), Some(client_key));
         assert_eq!(backend.minimized, vec![(window, true), (window, false)]);

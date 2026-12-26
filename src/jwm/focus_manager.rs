@@ -983,13 +983,10 @@ impl Jwm {
 
         if let Some(client_key) = client_key_opt {
             self.set_client_focus_by_key(backend, client_key)?;
+            self.remember_scrolling_focus_for_client(client_key);
         } else {
             self.set_root_focus(backend)?;
-        }
-
-        self.update_monitor_selection_by_key(client_key_opt);
-        if let Some(client_key) = client_key_opt {
-            self.remember_scrolling_focus_for_client(client_key);
+            self.update_monitor_selection_by_key(None);
         }
 
         self.mark_bar_update_needed_if_visible(None);
@@ -1538,6 +1535,52 @@ mod scratchpad_reveal_tests {
     }
 
     #[test]
+    fn rejected_focus_preserves_selection_and_mru_order() {
+        let (mut jwm, first, second) = jwm_with_two_tiled_windows();
+        let monitor = jwm.state.sel_mon.unwrap();
+        let mut backend = ScratchpadBackend::new();
+        jwm.focus(&mut backend, Some(first)).unwrap();
+        for target in [second, first] {
+            backend.fail_focus_for = Some(jwm.state.clients[target].win);
+            assert!(jwm.focus(&mut backend, Some(target)).is_err());
+            assert_eq!(backend.fail_focus_for, None);
+            assert_eq!(jwm.get_monitor_stack(monitor), [first, second]);
+            assert_eq!(jwm.get_selected_client_key(), Some(first));
+            assert_eq!(
+                jwm.state.monitors[monitor].get_selected_client_for_current_tag(),
+                Some(first)
+            );
+            jwm.focus(&mut backend, None).unwrap();
+            assert_eq!(
+                backend.focused.last(),
+                Some(&Some(jwm.state.clients[first].win))
+            );
+        }
+    }
+
+    #[test]
+    fn focus_promotes_only_the_requested_window_even_if_missing_from_history() {
+        let (mut jwm, first, second) = jwm_with_two_tiled_windows();
+        let monitor = jwm.state.sel_mon.unwrap();
+        let [dock, desktop] = add_shell_focus_candidates(&mut jwm);
+        let mut backend = ScratchpadBackend::new();
+        for _ in 0..2 {
+            jwm.focus(&mut backend, Some(second)).unwrap();
+            assert_eq!(
+                jwm.get_monitor_stack(monitor),
+                [second, desktop, dock, first]
+            );
+        }
+        jwm.detachstack(second);
+        assert_eq!(jwm.get_selected_client_key(), Some(first));
+        jwm.focus(&mut backend, Some(second)).unwrap();
+        assert_eq!(
+            jwm.get_monitor_stack(monitor),
+            [second, desktop, dock, first]
+        );
+    }
+
+    #[test]
     fn focusstack_skips_shell_surfaces_in_both_directions() {
         let (mut jwm, first, second) = jwm_with_two_tiled_windows();
         add_shell_focus_candidates(&mut jwm);
@@ -1927,6 +1970,55 @@ mod scratchpad_reveal_tests {
                 .lock(locked_num, (1200, 0, 1200, 900))
         );
         (jwm, source, locked, current, target, target_window)
+    }
+
+    #[test]
+    fn rejected_direct_focus_keeps_the_selected_monitor() {
+        let (mut jwm, source, destination, current, other, win) =
+            jwm_with_a_client_behind_a_monitor_lock(1, false);
+        jwm.features
+            .monitor_lock
+            .unlock(jwm.state.monitors[destination].num);
+        let mut backend = ScratchpadBackend::new();
+        jwm.state.clients[other].state.is_urgent = true;
+        jwm.state.clients[other].state.demands_attention = true;
+        backend.fail_focus_for = Some(win);
+        assert!(jwm.focus(&mut backend, Some(other)).is_err());
+        assert!(jwm.state.clients[other].state.is_urgent);
+        assert!(jwm.state.clients[other].state.demands_attention);
+        assert_eq!(backend.fail_focus_for, None);
+        assert_eq!(jwm.state.sel_mon, Some(source));
+        assert_eq!(jwm.get_selected_client_key(), Some(current));
+        jwm.focus(&mut backend, Some(other)).unwrap();
+        assert!(!jwm.state.clients[other].state.is_urgent);
+        assert!(!jwm.state.clients[other].state.demands_attention);
+        assert_eq!(jwm.state.sel_mon, Some(destination));
+        assert_eq!(jwm.get_selected_client_key(), Some(other));
+    }
+
+    #[test]
+    fn fallback_ignores_a_stale_entry_from_another_monitor() {
+        let (mut jwm, source, locked, current, moved, _) =
+            jwm_with_a_client_behind_a_monitor_lock(1, false);
+        // The destination already owns the client, but the old monitor's
+        // history still names it. Neither monitor's order should be trusted
+        // to establish which output currently owns a window.
+        let mut backend = ScratchpadBackend::new();
+        for shaded in [true, false] {
+            if !shaded {
+                jwm.features
+                    .monitor_lock
+                    .unlock(jwm.state.monitors[locked].num);
+            }
+            jwm.state.monitor_stack[source] = vec![moved, current];
+            jwm.focus(&mut backend, None).unwrap();
+            assert_eq!(jwm.state.sel_mon, Some(source));
+            assert_eq!(jwm.get_selected_client_key(), Some(current));
+            assert_eq!(
+                backend.focused.last(),
+                Some(&Some(jwm.state.clients[current].win))
+            );
+        }
     }
 
     #[test]

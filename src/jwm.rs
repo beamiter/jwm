@@ -1744,16 +1744,16 @@ impl Jwm {
     }
 
     fn find_next_visible_client_by_mon(&self, mon_key: MonitorKey) -> Option<ClientKey> {
-        if let Some(stack_list) = self.state.monitor_stack.get(mon_key) {
-            for &client_key in stack_list {
-                if let Some(_) = self.state.clients.get(client_key) {
-                    if self.is_client_visible_on_monitor(client_key, mon_key) {
-                        return Some(client_key);
-                    }
-                }
-            }
-        }
-        None
+        // A stale entry left by a move must never redirect fallback focus
+        // to another output, even if the two outputs show the same tags.
+        self.get_monitor_stack(mon_key)
+            .iter()
+            .copied()
+            .find(|&key| {
+                self.state.clients.get(key).and_then(|client| client.mon) == Some(mon_key)
+                    && self.is_application_focus_eligible(key)
+                    && self.is_client_visible_on_monitor(key, mon_key)
+            })
     }
 
     fn is_client_visible_on_monitor(&self, client_key: ClientKey, mon_key: MonitorKey) -> bool {

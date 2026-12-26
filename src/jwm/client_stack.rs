@@ -198,6 +198,23 @@ impl Jwm {
         }
     }
 
+    /// Record a successful focus without detaching the window. A repeated
+    /// focus leaves the stack untouched, and switching between the two most
+    /// recent clients only moves those two keys.
+    pub(super) fn promote_focused_client(&mut self, mon_key: MonitorKey, client_key: ClientKey) {
+        let Some(stack) = self.state.monitor_stack.get_mut(mon_key) else {
+            return;
+        };
+        match stack.iter().position(|&key| key == client_key) {
+            Some(0) => {}
+            Some(index) => {
+                stack.copy_within(..index, 1);
+                stack[0] = client_key;
+            }
+            None => stack.insert(0, client_key),
+        }
+    }
+
     /// Drop a client from `mon_key`'s client list and focus stack,
     /// whichever monitor it names. Like [`Self::detach`], it re-points the
     /// anchors of promoted windows there first.
@@ -240,11 +257,14 @@ impl Jwm {
             stack_list.remove(pos);
         }
 
-        let next_visible_client = self.find_next_visible_client_by_mon(mon_key);
-        if let Some(monitor) = self.state.monitors.get_mut(mon_key)
-            && monitor.sel == Some(client_key)
+        if self
+            .state
+            .monitors
+            .get(mon_key)
+            .and_then(|monitor| monitor.sel)
+            == Some(client_key)
         {
-            monitor.sel = next_visible_client;
+            self.state.monitors[mon_key].sel = self.find_next_visible_client_by_mon(mon_key);
         }
     }
 }

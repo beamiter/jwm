@@ -25,17 +25,7 @@ impl Jwm {
             return None;
         }
 
-        if let Some(stack_clients) = self.state.monitor_stack.get(sel_mon_key) {
-            for &client_key in stack_clients {
-                if self.is_application_focus_eligible(client_key)
-                    && self.is_client_visible_by_key(client_key)
-                {
-                    return Some(client_key);
-                }
-            }
-        }
-
-        None
+        self.find_next_visible_client_by_mon(sel_mon_key)
     }
 
     pub(crate) fn handle_focus_change_by_key(
@@ -59,24 +49,30 @@ impl Jwm {
         backend: &mut dyn Backend,
         client_key: ClientKey,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let client_monitor_key = if let Some(client) = self.state.clients.get(client_key) {
-            client.mon
-        } else {
-            return Err("Client not found".into());
-        };
-
-        if let Some(client_mon_key) = client_monitor_key {
-            if Some(client_mon_key) != self.state.sel_mon {
-                self.state.sel_mon = Some(client_mon_key);
-            }
-        }
-
-        if self
+        let client = self
             .state
             .clients
             .get(client_key)
-            .is_some_and(|client| client.state.is_urgent)
-        {
+            .ok_or("Client not found")?;
+        let (monitor, urgent, attention) = (
+            client.mon,
+            client.state.is_urgent,
+            client.state.demands_attention,
+        );
+        // Prepare the focused border without consuming the urgency hint.
+        // Either decoration or the backend focus request can still fail.
+        Self::apply_client_decoration(backend, client, true, false)?;
+        self.grabbuttons(backend, client_key, true);
+        self.setfocus(backend, client_key)?;
+
+        if let Some(mon_key) = monitor {
+            self.state.sel_mon = Some(mon_key);
+            self.promote_focused_client(mon_key, client_key);
+        }
+        // Clearing attention can publish the window and refresh its native
+        // border. Both must already see the new selection.
+        self.update_monitor_selection_by_key(Some(client_key));
+        if urgent {
             let _ = self.seturgent(backend, client_key, false);
         }
         // EWMH: the WM clears _NET_WM_STATE_DEMANDS_ATTENTION once the window
@@ -84,19 +80,9 @@ impl Jwm {
         // is_urgent, which seturgent just cleared), and run after seturgent
         // so the helper's WM_HINTS read-back already sees the hint cleared
         // and does not re-derive urgency from it.
-        if self
-            .state
-            .clients
-            .get(client_key)
-            .is_some_and(|client| client.state.demands_attention)
-        {
+        if attention {
             self.set_client_demands_attention(backend, client_key, false);
         }
-        self.detachstack(client_key);
-        self.attachstack(client_key);
-        self.update_client_decoration(backend, client_key, true)?;
-        self.grabbuttons(backend, client_key, true);
-        self.setfocus(backend, client_key)?;
         Ok(())
     }
 
