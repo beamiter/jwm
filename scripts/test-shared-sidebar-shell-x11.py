@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from fixtures import frame_feedback_probe, dock_configure_check
+from fixtures.shell_screenshots import pixel_data, screenshot_path
 from fixtures.status_bar_selection import generated_status_bar
 from fixtures.media_command_probe import invocations, new_invocation, successful_result
 from fixtures.mpv_syscall_probe import launcher_prefix
@@ -108,7 +109,7 @@ def changed_preview_marker_pixels(reference, painted, color):
     return sum(
         max(abs(a - b) for a, b in zip(before, after)) >= 12
         and max(abs(a - b) for a, b in zip(after, color)) <= 24
-        for before, after in zip(reference.getdata(), painted.getdata())
+        for before, after in zip(pixel_data(reference), pixel_data(painted))
     )
 
 
@@ -642,7 +643,7 @@ def main():
                 data = source.read_bytes()
                 destination.write_bytes(data)
             assert data[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", data[16:24]) == (width, height)
-            artifact_name = str(destination.relative_to(ROOT))
+            artifact_name = screenshot_path(destination, ROOT)
             if artifact_name not in result.setdefault("screenshots", []):
                 result["screenshots"].append(artifact_name)
             result.setdefault("screenshot_sources", {})[artifact_name] = "composited_x11_display" if final_display else "compositor_ipc_scene"
@@ -905,7 +906,7 @@ def main():
                 nonlocal changed_pixels
                 visible_capture = capture("desktop")
                 painted = Image.open(visible_capture).convert("RGB").crop(region)
-                changed_pixels = sum(1 for pixel in ImageChops.difference(painted, wallpaper).getdata() if max(pixel) >= 12)
+                changed_pixels = sum(1 for pixel in pixel_data(ImageChops.difference(painted, wallpaper)) if max(pixel) >= 12)
                 return changed_pixels >= 80
             wait_for(top_painted, "primary bar remains mapped but has no painted content", timeout=40)
             result["top_render"] = {"changed_pixels": changed_pixels, "region": region,
@@ -936,7 +937,7 @@ def main():
                 def capture_menu(name):
                     destination = capture(name, final_display=True)
                     painted = Image.open(destination).convert("RGB").crop(menu_region)
-                    changed = sum(1 for pixel in ImageChops.difference(painted, desktop_display.crop(menu_region)).getdata() if max(pixel) >= 16)
+                    changed = sum(1 for pixel in pixel_data(ImageChops.difference(painted, desktop_display.crop(menu_region))) if max(pixel) >= 16)
                     assert changed >= 1000, (name, "menu absent from final display capture", changed)
                     result.setdefault("menu_render", {})[name] = {"changed_pixels": changed, "region": menu_region}
 

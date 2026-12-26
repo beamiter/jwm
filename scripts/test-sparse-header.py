@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from fixtures import frame_feedback_probe
+from fixtures.shell_screenshots import screenshot_path
 
 from sparse_header_pixels import selected_pixels as xilem_selected_pixels
 
@@ -217,7 +218,7 @@ def main():
                 image, rect = capture_with_geometry(read_image, lambda: geometry(xid))
                 result.setdefault('frame_rects', {})[name] = rect
                 image.crop((rect[0], rect[1], rect[0] + min(440, rect[2]), rect[1] + rect[3])).resize((1760, rect[3] * 4)).save(evidence / f'{name}-tags.png')
-                result.setdefault('screenshots', []).append(str((evidence / f'{name}.png').relative_to(ROOT)))
+                result.setdefault('screenshots', []).append(screenshot_path(evidence / f'{name}.png', ROOT))
                 return image
             def fixed_selected_pixels(image, selected, expected_count):
                 # Sample each pill's top-left interior, away from its label.

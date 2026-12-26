@@ -21,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from fixtures.shell_screenshots import pixel_data, screenshot_path
 from fixtures.status_bar_selection import generated_status_bar
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -183,14 +184,14 @@ def main():
             assert data[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", data[16:24]) == (width, height)
             destination = evidence / f"{name}.png"
             destination.write_bytes(data)
-            result["screenshots"].append(str(destination.relative_to(ROOT)))
+            result["screenshots"].append(screenshot_path(destination, ROOT))
             return destination
 
         def changed_pixels(first, second, rectangle):
             from PIL import Image, ImageChops
             difference = ImageChops.difference(Image.open(first).convert("RGB").crop(rectangle),
                                               Image.open(second).convert("RGB").crop(rectangle))
-            return sum(pixel != (0, 0, 0) for pixel in difference.getdata())
+            return sum(pixel != (0, 0, 0) for pixel in pixel_data(difference))
 
         def record(step):
             result["steps"].append(step)
@@ -326,9 +327,9 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 nonlocal header_attempt
                 header_attempt += 1
                 pinned = capture("native-pinned-" + str(header_attempt))
-                header = Image.open(pinned).convert("RGB").crop((5, 5, width - 5, 47))
-                pixels = sum(sum(pixel) > 30 for pixel in header.getdata())
-                colored = sum(max(pixel) > 80 and max(pixel) - min(pixel) > 30 for pixel in header.getdata())
+                header = pixel_data(Image.open(pinned).convert("RGB").crop((5, 5, width - 5, 47)))
+                pixels = sum(sum(pixel) > 30 for pixel in header)
+                colored = sum(max(pixel) > 80 and max(pixel) - min(pixel) > 30 for pixel in header)
                 result["header_visible_pixels"] = pixels
                 result["header_colored_widget_pixels"] = colored
                 # The monochrome Leptos/React Loading fallback is not an
