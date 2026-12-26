@@ -664,18 +664,23 @@ fn query_worker(
     events: mpsc::SyncSender<Event>,
     library: jwm_music::Result<Library>,
     latest: &AtomicU64,
+    mut wake: impl FnMut(),
 ) {
     dispatch_latest_queries(jobs, latest, |id, query| {
         let result = library
             .as_ref()
             .map_err(|error| error.to_string())
             .and_then(|library| library.search(query, 50).map_err(|error| error.to_string()));
-        events
+        let sent = events
             .send(match result {
                 Ok(tracks) => Event::Results(id, tracks),
                 Err(error) => Event::QueryError(id, error),
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            wake();
+        }
+        sent
     });
 }
 fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<Event>) {
@@ -938,6 +943,56 @@ fn main() -> gtk::glib::ExitCode {
     jwm_content_recent::flush_pending();
     status
 }
+
+// Both paths own one reducer, and never process the same queue concurrently.
+// A nested GTK loop can dispatch another source while a widget callback runs;
+// skip that invocation and leave the existing periodic fallback armed.
+fn schedule_reply_pump(
+    mut notifications: futures_channel::mpsc::Receiver<()>,
+    tick: impl FnMut(bool) -> gtk::glib::ControlFlow + 'static,
+) {
+    use gtk::glib::ControlFlow::{Break, Continue};
+    let tick = Rc::new(RefCell::new(tick));
+    let weak_tick = Rc::downgrade(&tick);
+    let stopped = Rc::new(Cell::new(false));
+    let wake_stopped = stopped.clone();
+    let task = gtk::glib::MainContext::default().spawn_local(async move {
+        while notifications.recv().await.is_ok() {
+            if wake_stopped.get() {
+                break;
+            }
+            let Some(tick) = weak_tick.upgrade() else {
+                break;
+            };
+            let flow = tick
+                .try_borrow_mut()
+                .map_or(Continue, |mut tick| tick(true));
+            if matches!(flow, Break) {
+                wake_stopped.set(true);
+                break;
+            }
+            // An always-ready worker cannot monopolize a single main-context
+            // dispatch; render/input sources get another scheduling turn.
+            gtk::glib::timeout_future(Duration::ZERO).await;
+        }
+    });
+    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+        if stopped.get()
+            || matches!(
+                tick.try_borrow_mut()
+                    .map_or(Continue, |mut tick| tick(false)),
+                Break
+            )
+        {
+            stopped.set(true);
+            task.abort();
+            Break
+        } else {
+            Continue
+        }
+    });
+}
+
 fn open(app: &gtk::Application) -> ExternalOpen {
     let engine = match Engine::new(false) {
         Ok(engine) => Rc::new(engine),
@@ -956,12 +1011,20 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let query_events = events.clone();
     let query_generation = Arc::new(AtomicU64::new(0));
     let latest = Arc::clone(&query_generation);
+    // One sender and a zero-size buffer reserve exactly one wake slot.
+    // The event stream itself stays in the original bounded FIFO.
+    let (mut query_wake, notifications) = futures_channel::mpsc::channel(0);
     std::thread::spawn(move || {
         query_worker(
             query_requests,
             query_events,
             Library::open_default(),
             &latest,
+            move || {
+                // Full means a wake is already pending. The periodic drain
+                // remains a fallback even if the receiver closes.
+                let _ = query_wake.try_send(());
+            },
         );
     });
     std::thread::spawn(move || playback_worker(playback_requests, playback_events));
@@ -1711,11 +1774,11 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         window.add_controller(keys);
     }
     let weak = window.downgrade();
-    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+    schedule_reply_pump(notifications, move |only_replies| {
         if weak.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
         }
-        if !query_dispatch.flush() {
+        if !only_replies && !query_dispatch.flush() {
             status.set_text("Music search worker is unavailable. Restart the application.");
         }
         for _ in 0..16 {
@@ -1976,6 +2039,11 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 }
                 _ => (),
             }
+        }
+        // Wakes only advance replies in their existing FIFO order. Audio
+        // polling, seek/checkpoint and lyric timers keep their original cadence.
+        if only_replies {
+            return gtk::glib::ControlFlow::Continue;
         }
         if let Some(mut restore) = restore_seek.get() {
             if restore.generation != play_generation.get() {
@@ -2708,6 +2776,160 @@ mod tests {
         }
     }
 
+    // Exercise the actual main-context scheduling with no display. The
+    // synthetic events isolate delivery from SQL and GTK row construction.
+    #[test]
+    fn reply_pump_orders_replies_and_keeps_periodic_fallback_and_shutdown() {
+        use gtk::glib::ControlFlow::{Break, Continue};
+        let context = gtk::glib::MainContext::default();
+        let _owner = context.acquire().unwrap();
+        let (mut notify, receiver) = futures_channel::mpsc::channel(0);
+        let (send, receive) = mpsc::sync_channel(16);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let ticks = Rc::new(Cell::new(0));
+        let lifetime = Rc::new(());
+        let ended = Rc::downgrade(&lifetime);
+        let (out, periodic) = (seen.clone(), ticks.clone());
+        schedule_reply_pump(receiver, move |only_replies| {
+            let _lifetime = &lifetime;
+            if !only_replies {
+                periodic.set(periodic.get() + 1);
+            }
+            for _ in 0..16 {
+                let Ok(event) = receive.try_recv() else { break };
+                out.borrow_mut().push(event);
+                if event == 4 {
+                    return Break;
+                }
+            }
+            Continue
+        });
+        let run_until = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !done() {
+                assert!(Instant::now() < deadline, "main-context delivery timeout");
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (send, mut notify) = std::thread::spawn(move || {
+            send.send(1).unwrap(); // catalog event before a query reply
+            send.send(2).unwrap();
+            assert!(notify.try_send(()).is_ok());
+            for _ in 0..64 {
+                assert!(notify.try_send(()).is_err());
+            }
+            (send, notify)
+        })
+        .join()
+        .unwrap();
+        run_until(&|| seen.borrow().len() == 2);
+        assert_eq!(*seen.borrow(), [1, 2]);
+        // No wake: the original polling path must remain live.
+        send.send(3).unwrap();
+        run_until(&|| seen.borrow().len() == 3);
+        assert!(ticks.get() > 0);
+        send.send(4).unwrap();
+        let _ = notify.try_send(());
+        run_until(&|| ended.upgrade().is_none());
+        assert_eq!(*seen.borrow(), [1, 2, 3, 4]);
+        assert!(notify.try_send(()).is_err());
+    }
+
+    #[test]
+    fn reply_pump_nested_context_does_not_reenter_or_lose_pending_work() {
+        use gtk::glib::ControlFlow::{Break, Continue};
+        let context = gtk::glib::MainContext::default();
+        let _owner = context.acquire().unwrap();
+        let (mut notify, receiver) = futures_channel::mpsc::channel(0);
+        let count = Rc::new(Cell::new(0));
+        let out = count.clone();
+        let lifetime = Rc::new(());
+        let ended = Rc::downgrade(&lifetime);
+        let nested = context.clone();
+        schedule_reply_pump(receiver, move |only_replies| {
+            let _lifetime = &lifetime;
+            let n = out.get() + 1;
+            out.set(n);
+            if n == 1 {
+                assert!(!only_replies);
+                notify.try_send(()).unwrap();
+                // A widget callback may turn the context while the reducer
+                // is borrowed. The wake must not recursively run it.
+                for _ in 0..8 {
+                    nested.iteration(false);
+                }
+                assert_eq!(out.get(), 1);
+                Continue
+            } else {
+                assert_eq!(n, 2);
+                assert!(!only_replies); // periodic fallback after skipped wake
+                Break
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ended.upgrade().is_some() {
+            assert!(Instant::now() < deadline);
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(count.get(), 2);
+    }
+
+    #[test]
+    #[ignore = "local main-context delivery timing; no GUI or SQL timing claim"]
+    fn reply_pump_delivery_timing() {
+        use gtk::glib::ControlFlow::{Break, Continue};
+        let context = gtk::glib::MainContext::default();
+        let _owner = context.acquire().unwrap();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..20 {
+            for active in if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let (mut notify, receiver) = futures_channel::mpsc::channel(0);
+                let (send, receive) = mpsc::sync_channel(16);
+                let measured = Rc::new(Cell::new(None));
+                let record = measured.clone();
+                let lifetime = Rc::new(());
+                let ended = Rc::downgrade(&lifetime);
+                schedule_reply_pump(receiver, move |_| {
+                    let _lifetime = &lifetime;
+                    if let Ok((id, text, sent)) = receive.try_recv() {
+                        assert_eq!((id, text), (7, "甲乙"));
+                        record.set(Some(Instant::now() - sent));
+                        return Break;
+                    }
+                    Continue
+                });
+                let phase = 5 + (round % 5) * 10;
+                let worker = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(phase));
+                    send.send((7, "甲乙", Instant::now())).unwrap();
+                    if active {
+                        notify.try_send(()).unwrap();
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while ended.upgrade().is_some() {
+                    assert!(Instant::now() < deadline, "delivery timing timeout");
+                    context.iteration(true);
+                }
+                worker.join().unwrap();
+                samples[usize::from(active)].push(measured.get().unwrap());
+            }
+        }
+        for (label, values) in ["poll", "wake"].into_iter().zip(&mut samples) {
+            values.sort_unstable();
+            eprintln!(
+                "{label} reply P50 {:?} P95 {:?}; samples {values:?}",
+                values[9], values[18]
+            );
+        }
+    }
+
     #[test]
     fn obsolete_queued_queries_never_enter_sql_even_for_same_text_refresh() {
         for same_text in [false, true] {
@@ -2770,22 +2992,34 @@ mod tests {
         let path = database.clone();
         let latest = Arc::new(AtomicU64::new(0));
         let worker_latest = Arc::clone(&latest);
+        let (wake, receipts) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            query_worker(requests, events, Library::open(&path), &worker_latest);
+            query_worker(
+                requests,
+                events,
+                Library::open(&path),
+                &worker_latest,
+                || {
+                    wake.send(()).unwrap();
+                },
+            );
         });
         let submit = |id, text: String| {
             latest.store(id, Ordering::Release);
             jobs.send(QueryJob(id, text)).unwrap();
         };
-        let result = |id| match replies.recv_timeout(Duration::from_secs(2)).unwrap() {
-            Event::Results(actual, tracks) => {
-                assert_eq!(actual, id);
-                tracks
-                    .into_iter()
-                    .map(|track| track.title)
-                    .collect::<Vec<_>>()
+        let result = |id| {
+            receipts.recv_timeout(Duration::from_secs(2)).unwrap();
+            match replies.try_recv().unwrap() {
+                Event::Results(actual, tracks) => {
+                    assert_eq!(actual, id);
+                    tracks
+                        .into_iter()
+                        .map(|track| track.title)
+                        .collect::<Vec<_>>()
+                }
+                _ => panic!("expected search results"),
             }
-            _ => panic!("expected search results"),
         };
         assert_eq!(result(0), ["Old song"]);
         let transaction = writer
@@ -2809,8 +3043,9 @@ mod tests {
         submit(5, "Second song".into());
         assert_eq!(result(5), ["Second song"]);
         submit(6, "x".repeat(4097));
+        receipts.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(
-            replies.recv_timeout(Duration::from_secs(2)).unwrap(),
+            replies.try_recv().unwrap(),
             Event::QueryError(6, _)
         ));
         submit(7, "New song".into());

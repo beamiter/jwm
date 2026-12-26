@@ -19,9 +19,10 @@ required-features = ["gtk-app"]
 
 [features]
 audio = ["dep:gstreamer"]
-gtk-app = ["dep:gtk", "audio", "dep:jwm_mpris", "dep:jwm_content_recent", "dep:jwm_content_ui"]
+gtk-app = ["dep:futures-channel", "dep:gtk", "audio", "dep:jwm_mpris", "dep:jwm_content_recent", "dep:jwm_content_ui"]
 
 [dependencies]
+futures-channel = { version = "=0.3.34", optional = true }
 jwm_mpris = { path = "../jwm_mpris", optional = true }
 jwm_content_recent = { path = "../jwm_content_recent", optional = true }
 jwm_content_ui = { path = "../jwm_content_ui", optional = true }
