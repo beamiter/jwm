@@ -489,6 +489,20 @@ mkdir -m 700 "$state"/{state,data,config,cache,runtime}
 JWM_SYNC_TEST_STATE="$state" XDG_STATE_HOME="$state/state" XDG_DATA_HOME="$state/data" XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_RUNTIME_DIR="$state/runtime" JWM_SYNC_TEST_HELPERS="$PWD/crates/jwm_knowledge/target/debug" cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --lib --features accessibility,experimental-notes-import sync_import_real_ssh_pointer_path -- --ignored --nocapture
 ```
 
+The private X11 gate `Notes experimental SSH import (private X11)`
+uses a separately built experimental binary, independent GTK AT-SPI
+positive receipt, actual keyboard/pointer navigation and the real pair
+chooser. It compares every displayed identity field against the exact
+selected fixture, then tests unfocused Return without publication, final confirmation,
+both lock orders, and a controlled late WM_DELETE_WINDOW after publication
+but before remote release acknowledgement. After dismissing the terminal
+receipt it checks the imported row and explicitly edits/saves the original
+synthetic draft in the same window. The helper-only preflight verifies the
+exact offer without writing; it is not a substitute for this native gate.
+All keys, notes, runtime directories and the session bus are isolated;
+only synthetic screenshots and receipts are retained. The controlled
+remote nonzero exit is not a physical network disconnection.
+
 This is an experimental, explicitly compiled control and not a default
 release feature. Do not enable it by default before the native desktop and
 independent-replica acceptance below.
