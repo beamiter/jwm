@@ -845,8 +845,14 @@ impl SystemUiState {
         if ordinal >= 9 || !self.launcher_shortcuts_enabled() {
             return None;
         }
-        let clipped = usize::from(self.pointer_scroll_fraction() > 0.0);
-        self.select_visible_row(ordinal + clipped)
+        let slice = self.pointer_list_slice()?;
+        let row = ordinal + usize::from(slice.fraction > 0.);
+        // The extra texture row is clickable where visible, but has no
+        // shortcut label. Never launch it from an unassigned digit.
+        if row >= slice.visible {
+            return None;
+        }
+        self.select_visible_row(row)
     }
 
     /// An explicit path may have disappeared since the preview was drawn.
@@ -1005,6 +1011,7 @@ mod tests {
     fn launcher() -> SystemUiState {
         SystemUiState::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: vec![LaunchEntry::new(

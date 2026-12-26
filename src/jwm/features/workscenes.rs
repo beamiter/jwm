@@ -366,6 +366,7 @@ impl Jwm {
         });
         self.features.system_ui = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Workscene,
             rows,
             row_icons: Vec::new(),

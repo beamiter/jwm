@@ -6,6 +6,10 @@
 close. Direct Unicode keysyms are accepted, so an international keyboard can
 search with the characters it produces.
 
+On short displays and at larger font sizes the launcher shows fewer
+results per page. `Page Up` and `Page Down` move by the number of rows
+that fit.
+
 On wider displays, the pane beside the results follows the keyboard
 selection. It shows the app icon and localized description when available,
 the workspace and display for a window, or details for a setting, work scene
@@ -20,8 +24,8 @@ window can show its last retained image without restoring it. Windows on
 other workspaces and windows without a usable image keep their location
 and title. Press `Enter` to focus the selection.
 
-Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Numbering
-starts at the first fully visible row and follows the list as you scroll.
+Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Only
+fully visible rows receive numbers as you scroll.
 Keypad keys work when the keyboard layout reports a digit. An unused
 number leaves the search unchanged. If a custom panel or screenshot
 shortcut owns a digit, its label is omitted and the other results keep

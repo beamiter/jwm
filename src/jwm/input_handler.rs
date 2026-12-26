@@ -1077,6 +1077,9 @@ impl Jwm {
         } else {
             None
         };
+        self.features
+            .system_ui
+            .fit_search_lists(viewport.height as f32 / content_scale.unwrap_or(1.));
         let mut wallpaper_timeline = None;
         let show_time = self.wallpaper_timeline_available();
         if self.features.system_ui.is_wallpaper_picker() {
@@ -11316,6 +11319,7 @@ mod tests {
     fn repeat_test_launcher() -> crate::jwm::features::SystemUiState {
         crate::jwm::features::SystemUiState::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: std::sync::Arc::from([]),

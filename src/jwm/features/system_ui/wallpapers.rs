@@ -118,7 +118,7 @@ impl SystemUiState {
         reserved: impl Fn(u32) -> bool,
     ) -> Vec<WallpaperRow> {
         let Some((
-            kind @ ListKind::Wallpaper {
+            ListKind::Wallpaper {
                 scope,
                 live_available,
                 ..
@@ -129,7 +129,7 @@ impl SystemUiState {
         else {
             return Vec::new();
         };
-        let slice = self.rendered_panel_slice(kind, selected, rows.len());
+        let slice = self.rendered_panel_slice();
         let pos = if selected < rows.len() {
             selected + 1
         } else {

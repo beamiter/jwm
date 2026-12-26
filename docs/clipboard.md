@@ -19,6 +19,8 @@ to [combine several text copies](#combine-text-copies).
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` or `Shift+Tab` / `Tab` | move the selection |
+| `Page Up` / `Page Down` | move by one page, sized for the current display and font |
+| `Home` / `End` | select the first or last matching copy |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
 | type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
 | `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |

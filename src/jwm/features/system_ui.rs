@@ -249,6 +249,8 @@ impl LockScope {
     }
 }
 
+const LAUNCHER_ROWS: usize = 12;
+
 #[derive(Clone, Copy, Debug)]
 struct ListSlice {
     first: usize,
@@ -311,6 +313,8 @@ pub enum SystemUiState {
     Launcher {
         /// Independent pointer viewport; keyboard navigation restores follow-selection.
         list_scroll: Option<f64>,
+        /// The number of fully visible results on the current output.
+        row_limit: Option<usize>,
         query: String,
         query_history: QueryHistory,
         entries: Arc<[LaunchEntry]>,
@@ -413,6 +417,9 @@ pub enum SystemUiState {
     /// what [`ListKind`] and [`RowData`] carry.
     ListPanel {
         list_scroll: Option<f64>,
+        /// Search pickers share a height budget. Specialized layouts set
+        /// their own capacity on `kind`.
+        row_limit: Option<usize>,
         kind: ListKind,
         rows: Vec<ListRow>,
         /// Wallpaper, appearance or media catalog, or the switcher’s frozen identities.
@@ -1575,6 +1582,7 @@ impl Clone for SystemUiState {
             Self::TagsOverview(overview) => Self::TagsOverview(overview.clone()),
             Self::Launcher {
                 list_scroll,
+                row_limit,
                 query,
                 entries,
                 windows,
@@ -1590,6 +1598,7 @@ impl Clone for SystemUiState {
                 ..
             } => Self::Launcher {
                 list_scroll: *list_scroll,
+                row_limit: *row_limit,
                 query: query.clone(),
                 query_history: Default::default(),
                 entries: Arc::clone(entries),
@@ -1680,6 +1689,7 @@ impl Clone for SystemUiState {
             },
             Self::ListPanel {
                 list_scroll,
+                row_limit,
                 kind,
                 rows,
                 source_rows,
@@ -1694,6 +1704,7 @@ impl Clone for SystemUiState {
                 ..
             } => Self::ListPanel {
                 list_scroll: *list_scroll,
+                row_limit: *row_limit,
                 kind: *kind,
                 rows: rows.clone(),
                 source_rows: source_rows.clone(),
@@ -1905,6 +1916,7 @@ impl SystemUiState {
         };
         let mut state = Self::Launcher {
             list_scroll: None,
+            row_limit: None,
             query,
             query_history: Default::default(),
             entries,
@@ -1942,6 +1954,7 @@ impl SystemUiState {
     ) -> Self {
         let mut state = Self::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: Arc::from([]),
@@ -2609,6 +2622,7 @@ impl SystemUiState {
     fn open_list(kind: ListKind, message: impl Into<String>, empty: impl Into<String>) -> Self {
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind,
             rows: Vec::new(),
             row_icons: Vec::new(),
@@ -2702,6 +2716,7 @@ impl SystemUiState {
             .collect();
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind,
             rows,
             row_icons,
@@ -3190,6 +3205,7 @@ impl SystemUiState {
         let (rows, row_icons) = Self::clipboard_rows(history, "");
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Clipboard,
             rows,
             row_icons,
@@ -3449,10 +3465,10 @@ impl SystemUiState {
         let Some(selection) = self.clipboard_marks() else {
             return;
         };
-        let Self::ListPanel { rows, selected, .. } = self else {
+        let Self::ListPanel { rows, .. } = self else {
             return;
         };
-        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        let slice = self.rendered_panel_slice();
         for (row, item) in rows
             .iter()
             .skip(slice.first)
@@ -3478,13 +3494,12 @@ impl SystemUiState {
         let Self::ListPanel {
             kind: ListKind::Clipboard,
             rows,
-            selected,
             ..
         } = self
         else {
             return;
         };
-        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        let slice = self.rendered_panel_slice();
         for (row, key) in rows[slice.first..].iter().zip(icons) {
             if let Some(key) = key
                 && let Ok(id) = row.key.parse()
@@ -3503,13 +3518,12 @@ impl SystemUiState {
         let Self::ListPanel {
             kind: ListKind::Clipboard,
             rows,
-            selected,
             ..
         } = self
         else {
             return Vec::new();
         };
-        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        let slice = self.rendered_panel_slice();
         rows[slice.first..slice.first + slice.rendered]
             .iter()
             .map(|row| match &row.data {
@@ -4130,6 +4144,7 @@ impl SystemUiState {
         let source_rows = Some(rows.clone().into());
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: if kind == MediaKind::Music {
                 ListKind::Music
             } else {
@@ -4192,6 +4207,7 @@ impl SystemUiState {
             selected,
             query,
             query_history,
+            row_limit,
             ..
         } = self
         else {
@@ -4201,9 +4217,11 @@ impl SystemUiState {
         if let Self::ListPanel {
             query: next_query,
             query_history: next_history,
+            row_limit: next_limit,
             ..
         } = &mut next
         {
+            *next_limit = *row_limit;
             *next_query = std::mem::take(query);
             *next_history = std::mem::take(query_history);
         }
@@ -4272,6 +4290,7 @@ impl SystemUiState {
         let source_rows = Some(rows.clone().into());
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Wallpaper {
                 live_available: false,
                 scope: Default::default(),
@@ -4531,6 +4550,7 @@ impl SystemUiState {
         let selected = rows.iter().position(|row| row.key == current).unwrap_or(0);
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Theme,
             rows,
             row_icons: Vec::new(),
@@ -4587,6 +4607,7 @@ impl SystemUiState {
             .unwrap_or(0);
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: Self::audio_kind(direction),
             rows,
             row_icons: Vec::new(),
@@ -4686,6 +4707,7 @@ impl SystemUiState {
             .unwrap_or(0);
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::MediaPlayers,
             rows,
             row_icons: Vec::new(),
@@ -4764,6 +4786,7 @@ impl SystemUiState {
         );
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind,
             rows,
             row_icons,
@@ -4800,29 +4823,16 @@ impl SystemUiState {
 
     pub(crate) fn switcher_card_rows(&self) -> Option<(bool, &[ListRow], std::ops::Range<usize>)> {
         let Self::ListPanel {
-            kind:
-                ListKind::SwitcherCards {
-                    application_only,
-                    capacity,
-                    ..
-                },
+            kind: ListKind::SwitcherCards {
+                application_only, ..
+            },
             rows,
-            selected,
             ..
         } = self
         else {
             return None;
         };
-        let slice = self.rendered_panel_slice(
-            ListKind::SwitcherCards {
-                application_only: *application_only,
-                capacity: *capacity,
-                editing: false,
-                decision: None,
-            },
-            *selected,
-            rows.len(),
-        );
+        let slice = self.rendered_panel_slice();
         Some((
             *application_only,
             rows,
@@ -5831,21 +5841,86 @@ impl SystemUiState {
         self.select_exact_sky_destination();
     }
 
+    /// Fit result lists in logical pixels, before publishing text, icons
+    /// and hit targets. Reserve the separator and status or confirmation
+    /// line separately so that they never become selectable rows.
+    pub(crate) fn fit_search_lists(&mut self, height: f32) {
+        use crate::backend::compositor_common::system_ui_panel::ListBands;
+        use crate::backend::compositor_font as font;
+
+        let (limit, scroll, total, maximum, status) = match self {
+            Self::Launcher {
+                row_limit,
+                list_scroll,
+                matches,
+                ..
+            } => (row_limit, list_scroll, matches.len(), LAUNCHER_ROWS, false),
+            Self::ListPanel {
+                kind: kind @ (ListKind::Clipboard | ListKind::Music | ListKind::Video),
+                row_limit,
+                list_scroll,
+                rows,
+                message,
+                prompt,
+                ..
+            } => (
+                row_limit,
+                list_scroll,
+                rows.len(),
+                kind.window(),
+                prompt.is_some() || !message.is_empty(),
+            ),
+            _ => return,
+        };
+        let config = crate::config::CONFIG.load();
+        let description = config.system_ui_font();
+        let size = font::ui_font_pixel_size(description);
+        let capacity =
+            ListBands::search_capacity(height, size, font::ui_line_height(description, size));
+        let next = capacity
+            .saturating_sub(if status { 2 } else { 0 })
+            .clamp(1, maximum);
+        if limit.replace(next) != Some(next)
+            && let Some(anchor) = scroll
+        {
+            // Keep the first scrolled item when possible. Clamping the
+            // stored position too prevents a stale jump after a second resize.
+            *anchor = anchor.clamp(0., total.saturating_sub(next) as f64);
+        }
+    }
+
+    /// The same window drives page movement, pointer targets, shortcuts,
+    /// the scrollbar, and the renderer's optional fractional guard line.
+    fn rows_per_page(&self) -> usize {
+        match self {
+            Self::Launcher { row_limit, .. } => row_limit.unwrap_or(LAUNCHER_ROWS),
+            Self::ListPanel {
+                kind, row_limit, ..
+            } => row_limit.unwrap_or_else(|| kind.window()),
+            Self::Info { visible_rows, .. } => *visible_rows,
+            _ => 0,
+        }
+    }
+
     /// Keep rows and trailing labels aligned when a confirmation temporarily
     /// disables pointer scrolling and the viewport follows the selection.
-    fn rendered_panel_slice(&self, kind: ListKind, selected: usize, total: usize) -> ListSlice {
+    fn rendered_panel_slice(&self) -> ListSlice {
         self.pointer_list_slice().unwrap_or_else(|| {
-            let window = kind.window();
+            let Self::ListPanel { selected, rows, .. } = self else {
+                unreachable!("only list panels have a modal viewport");
+            };
+            let window = self.rows_per_page();
             ListSlice::new(
                 None,
                 selected.saturating_sub(window.saturating_sub(1)),
-                total,
+                rows.len(),
                 window,
             )
         })
     }
 
     fn pointer_list_slice(&self) -> Option<ListSlice> {
+        let window = self.rows_per_page();
         match self {
             Self::Launcher {
                 list_scroll,
@@ -5855,22 +5930,18 @@ impl SystemUiState {
                 ..
             } => Some(ListSlice::new(
                 *list_scroll,
-                (*selected).min(matches.len()).saturating_sub(11),
+                (*selected)
+                    .min(matches.len())
+                    .saturating_sub(window.saturating_sub(1)),
                 matches.len(),
-                12,
+                window,
             )),
             Self::Info {
                 list_scroll,
                 matches,
                 offset,
-                visible_rows,
                 ..
-            } => Some(ListSlice::new(
-                *list_scroll,
-                *offset,
-                matches.len(),
-                *visible_rows,
-            )),
+            } => Some(ListSlice::new(*list_scroll, *offset, matches.len(), window)),
             Self::ListPanel {
                 list_scroll,
                 kind,
@@ -5885,7 +5956,7 @@ impl SystemUiState {
                 } else {
                     *list_scroll
                 };
-                let mut first = selected.saturating_sub(kind.window().saturating_sub(1));
+                let mut first = selected.saturating_sub(window.saturating_sub(1));
                 if position.is_none()
                     && matches!(
                         kind,
@@ -5910,7 +5981,7 @@ impl SystemUiState {
                     position,
                     first,
                     rows.len() + strip,
-                    kind.window() + strip,
+                    window + strip,
                 ))
             }
             _ => None,
@@ -5984,14 +6055,17 @@ impl SystemUiState {
         }
         let next = (slice.position + delta_rows)
             .clamp(0.0, slice.total.saturating_sub(slice.visible) as f64);
-        let changed = (next - slice.position).abs() > f64::EPSILON;
+        // An edge tick must not detach a keyboard-following viewport.
+        if (next - slice.position).abs() <= f64::EPSILON {
+            return Some(false);
+        }
         match self {
             Self::Launcher { list_scroll, .. }
             | Self::Info { list_scroll, .. }
             | Self::ListPanel { list_scroll, .. } => *list_scroll = Some(next),
             _ => unreachable!("only list panels have a pointer list slice"),
         }
-        Some(changed)
+        Some(true)
     }
 
     pub fn pointer_scroll_fraction(&self) -> f32 {
@@ -6474,10 +6548,18 @@ impl SystemUiState {
             }
         }
 
+        let window = self.rows_per_page();
         match self {
             Self::Launcher {
                 matches, selected, ..
-            } => *selected = stepped((*selected).min(matches.len()), matches.len(), 12, direction),
+            } => {
+                *selected = stepped(
+                    (*selected).min(matches.len()),
+                    matches.len(),
+                    window,
+                    direction,
+                )
+            }
             Self::Info {
                 matches,
                 offset,
@@ -6507,14 +6589,9 @@ impl SystemUiState {
                 };
                 *selected = stepped(*selected, entries.len(), rows, direction);
             }
-            Self::ListPanel {
-                kind,
-                rows,
-                selected,
-                ..
-            } => {
+            Self::ListPanel { rows, selected, .. } => {
                 disarm_list_rows(rows);
-                *selected = stepped(*selected, rows.len(), kind.window(), direction);
+                *selected = stepped(*selected, rows.len(), window, direction);
             }
             Self::SessionMenu {
                 entries,
@@ -7334,7 +7411,7 @@ impl SystemUiState {
                 // pickers: a scrolling window over the rows, then the status
                 // line or the masked prompt underneath.
                 let action_strip = prompt.is_none().then(|| self.selected_action_strip()).flatten();
-                let slice = self.rendered_panel_slice(*kind, *selected, rows.len());
+                let slice = self.rendered_panel_slice();
                 let row_at = |virtual_row: usize| -> Option<usize> {
                     if action_strip.is_some() && virtual_row == selected + 1 { return None; }
                     Some(virtual_row - usize::from(action_strip.is_some() && virtual_row > selected + 1))
@@ -8864,6 +8941,135 @@ mod tests {
 
     use crate::jwm::features::system_controls::{AudioDevice, AudioDirection};
 
+    fn long_launcher() -> SystemUiState {
+        let names: Vec<_> = (0..30).map(|i| format!("App {i:02}")).collect();
+        let borrowed: Vec<_> = names.iter().map(|name| (name.as_str(), false)).collect();
+        launcher_with(&borrowed, "")
+    }
+
+    #[test]
+    fn search_pages_resize_with_the_output_and_keep_the_keyboard_selection_in_view() {
+        let mut launcher = long_launcher();
+        launcher.fit_search_lists(360.);
+        let page = launcher.overlay_parts().scroll.unwrap().visible;
+        assert!((1..12).contains(&page));
+        launcher.jump_selection(true);
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 29");
+        assert_eq!(launcher.overlay_parts().selected, Some(page - 1));
+        assert_eq!(launcher.visible_row_target(page - 1), Some(29));
+        assert_eq!(launcher.visible_row_target(page), None);
+        launcher.page_selection(-1);
+        assert_eq!(
+            launcher.selected_launch().unwrap().id,
+            format!("App {:02}", 29 - page)
+        );
+        let before = launcher.overlay_parts();
+        assert_eq!(before.scroll.unwrap().first, 30 - 2 * page);
+        assert_eq!(launcher.clone().overlay_parts().items, before.items);
+
+        // A wheel tick against an edge must not detach the viewport.
+        launcher.jump_selection(true);
+        assert_eq!(launcher.scroll_list(1.), Some(false));
+        launcher.fit_search_lists(2_000.);
+        assert_eq!(launcher.overlay_parts().selected, Some(11));
+        launcher.fit_search_lists(1.);
+        assert_eq!(launcher.overlay_parts().selected, Some(0));
+        assert_eq!(launcher.overlay_parts().items, ["App 29"]);
+        launcher.fit_search_lists(2_000.);
+        launcher.page_selection(-1);
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 17");
+    }
+
+    #[test]
+    fn short_launcher_pages_number_only_complete_results_across_fractional_scroll_and_resize() {
+        let mut launcher = long_launcher();
+        launcher.fit_search_lists(360.);
+        let page = launcher.overlay_parts().scroll.unwrap().visible;
+        assert!((1..=9).contains(&page));
+        assert_eq!(launcher.scroll_list(4.25), Some(true));
+        let viewport = launcher.list_viewport().unwrap();
+        assert_eq!(viewport.rows, page + 1);
+        assert_eq!(viewport.visible_rows, page);
+        assert_eq!(launcher.visible_row_target(0), Some(4));
+        assert_eq!(launcher.visible_row_target(page), Some(4 + page));
+        assert_eq!(launcher.select_launcher_shortcut(page - 1), None);
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 00");
+        if page > 1 {
+            assert_eq!(launcher.select_launcher_shortcut(0), Some(true));
+            assert_eq!(launcher.selected_launch().unwrap().id, "App 05");
+        }
+        launcher.fit_search_lists(2_000.);
+        assert_eq!(launcher.pointer_scroll_fraction(), 0.25);
+        assert_eq!(launcher.visible_row_target(0), Some(4));
+        launcher.fit_search_lists(360.);
+        launcher.scroll_list(1_000.);
+        launcher.fit_search_lists(2_000.);
+        assert_eq!(launcher.visible_row_target(0), Some(18));
+        launcher.fit_search_lists(360.);
+        assert_eq!(launcher.visible_row_target(0), Some(18));
+        launcher.move_selection(1);
+        assert!(launcher.overlay_parts().selected.is_some());
+    }
+
+    #[test]
+    fn compact_clipboard_keeps_status_confirmations_and_metadata_on_the_same_page() {
+        let names: Vec<_> = (0..30).map(|i| format!("Entry {i:02}")).collect();
+        let history = clipboard_history(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        panel.fit_search_lists(480.);
+        let page = panel.overlay_parts().scroll.unwrap().visible;
+        assert!((1..14).contains(&page));
+        panel.jump_selection(true);
+        assert_eq!(panel.selected_clipboard(), Some(29));
+        assert_eq!(panel.overlay_parts().selected, Some(page - 1));
+        assert_eq!(panel.clipboard_details()[page - 1], "30  ·  8 chars");
+        panel.page_selection(-1);
+        assert_eq!(panel.selected_clipboard(), Some(29 - page));
+        let before = panel.overlay_parts();
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
+        panel.fit_search_lists(480.);
+        let prompt = panel.overlay_parts();
+        let copies = page.saturating_sub(2).max(1);
+        assert_eq!(panel.clipboard_details().len(), copies);
+        assert_eq!(prompt.items.len(), copies + 2);
+        assert!(prompt.items.last().unwrap().contains("Clear all 30"));
+        assert_eq!(panel.visible_row_target(0), None);
+        assert!(panel.cancel_clipboard_clear());
+        panel.fit_search_lists(480.);
+        assert_eq!(panel.overlay_parts().items, before.items);
+        panel.set_clipboard_message("Status");
+        panel.fit_search_lists(480.);
+        assert_eq!(panel.overlay_parts().items.len(), copies + 2);
+        assert_eq!(panel.visible_row_target(copies), None);
+        panel.set_clipboard_message("");
+        panel.fit_search_lists(2_000.);
+        assert_eq!(panel.overlay_parts().scroll.unwrap().visible, 14);
+    }
+
+    #[test]
+    fn media_refresh_preserves_the_scrolled_compact_page_and_full_queue() {
+        use crate::jwm::features::media_library::MediaKind;
+        let names: Vec<_> = (0..30).map(|i| format!("Song {i:02}")).collect();
+        let catalog = media_catalog(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let open = || SystemUiState::media_library(MediaKind::Music, Some(&catalog), false);
+        let mut panel = open();
+        panel.fit_search_lists(480.);
+        let page = panel.overlay_parts().scroll.unwrap().visible;
+        assert!((1..12).contains(&page));
+        panel.scroll_list(1_000.);
+        assert_eq!(panel.visible_row_target(0), Some(30 - page));
+        panel.refresh_media_library(open());
+        panel.fit_search_lists(480.);
+        assert_eq!(panel.visible_row_target(0), Some(30 - page));
+        assert_eq!(panel.media_library_paths(true).len(), 30);
+        assert_eq!(panel.visible_row_target(page), None);
+        panel.page_selection(1);
+        assert_eq!(
+            panel.media_library_paths(false),
+            [format!("/Music/Song {page:02}.flac")]
+        );
+    }
+
     #[test]
     fn launcher_shortcuts_start_at_the_first_fully_visible_result() {
         let names: Vec<_> = (0..30).map(|index| format!("App {index:02}")).collect();
@@ -8958,6 +9164,7 @@ mod tests {
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Notifications(Default::default()),
             rows,
             source_rows: None,
@@ -10405,6 +10612,7 @@ mod tests {
         };
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Notifications(Default::default()),
             rows: vec![
                 row(
@@ -10476,6 +10684,7 @@ mod tests {
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Notifications(Default::default()),
             rows,
             row_icons: Vec::new(),
@@ -13451,6 +13660,7 @@ Keywords=action-only;
             .collect();
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: entries.into(),
@@ -13519,6 +13729,7 @@ Keywords=action-only;
             .collect();
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: entries.into(),
@@ -13930,6 +14141,7 @@ Keywords=action-only;
         ];
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
+            row_limit: None,
             query: String::new(),
             query_history: Default::default(),
             entries: entries.into(),
@@ -14157,6 +14369,7 @@ Keywords=action-only;
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Notifications(Default::default()),
             rows,
             row_icons: icons,
@@ -14254,6 +14467,7 @@ Keywords=action-only;
         // Newest first: [N3, N2, N1], with N2 highlighted on its "Later" button.
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Notifications(Default::default()),
             rows: vec![row(3), row(2), row(1)],
             row_icons: vec![None, None, None],

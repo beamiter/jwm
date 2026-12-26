@@ -127,6 +127,7 @@ impl SystemUiState {
             .unwrap_or(0);
         Self::ListPanel {
             list_scroll: None,
+            row_limit: None,
             kind: ListKind::Appearance {
                 scope: AppearanceScope::All,
                 remembered: [None; AppearanceScope::ORDER.len()],

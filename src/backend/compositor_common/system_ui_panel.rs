@@ -191,6 +191,12 @@ impl ListBands {
     }
 
     pub(crate) fn wallpaper_capacity(height: f32, size: f32) -> usize {
+        Self::search_capacity(height, size, 1.)
+    }
+
+    /// Keep normal row targets even when shortening a result list. A
+    /// custom face may require more leading than the density token allows.
+    pub(crate) fn search_capacity(height: f32, size: f32, natural: f32) -> usize {
         let bands = Self {
             title: true,
             query: true,
@@ -202,6 +208,7 @@ impl ListBands {
         let pitch = ui
             .semantic_tokens()
             .list_row_height(size, f32::MAX, 1)
+            .max(natural)
             .max(1.);
         (room / pitch).floor() as usize
     }
