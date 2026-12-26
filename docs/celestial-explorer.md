@@ -98,6 +98,12 @@ views and default navigation state.
 
 ## Zoom, maps and detail
 
+To inspect a star near the edge of a screen, point at it and roll the
+wheel. Sky zoom keeps that direction under the pointer, including after a
+drag and on a canvas spanning several displays. A running sky tour keeps
+moving. In the Solar System overview you can also point at a planet to
+zoom in around it while its orbit continues.
+
 Body magnification and sky perspective are separate controls. Astronomy's
 panorama starts at a 60° vertical field of view and accepts 8°–110°. Solar uses
 the same lens control range as a relative tangent scale on its existing

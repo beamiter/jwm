@@ -819,6 +819,14 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Wallpaper library and scene controls
 
+- Explore Earth after dark with NASA's 2016 Black Marble night lights.
+  Clouds now cast shadows and move against the ground as you turn the
+  globe. Both layers load offline and respect a custom Earth map.
+- Zoom the sky or Solar System around the pointer. The renderer skips
+  distant bodies that cannot affect a pixel, preserving rings and halos.
+- See distinct cloud formations on Venus and the giant planets in
+  Illustrative mode when an observed surface map is unavailable.
+
 - Add `F5` / **Refresh image library** to the native wallpaper picker, preserving
   search, retained selection and display target while an asynchronous scan runs.
   Keep image controls and the library ahead of the longer celestial controls.

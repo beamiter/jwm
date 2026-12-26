@@ -192,12 +192,48 @@ float surface_grain(vec3 n, vec3 dx, vec3 dy) {
     return smoothstep(1.2, 4.0, surface_detail)
          * (coarse * 0.50 + middle * 0.32 + fine * 0.18);
 }
+// Keep longitude arbitrary but finite at an exact geographic pole.
+vec2 earth_uv(vec3 direction) {
+    float longitude = dot(direction.xz,direction.xz) > 1e-12
+        ? atan(direction.x, direction.z) : 0.0;
+    return vec2(0.5 + longitude/(2.0*PI),0.5 - asin(clamp(direction.y,-1.0,1.0))/PI);
+}
+
+// A thin illuminated limb above a broader, fainter layer of scattered light.
+// Far sky pixels skip all atmospheric work.
 vec3 atmosphere(vec2 p, float radius2) {
-    if (moon_material) return vec3(0.0);
-    vec3 limb = earth_normal(vec3(normalize(p), 0.0));
-    float sunlight = smoothstep(-0.12, 0.22, dot(limb, normalize(sun_direction)));
-    float halo = exp(-35.0 * max(0.0, sqrt(radius2)-1.0));
-    return vec3(0.012, 0.055, 0.105) * halo * (0.025 + 0.975*sunlight);
+    if (moon_material || radius2 >= 1.21) return vec3(0.0);
+    vec3 limb = earth_normal(vec3(normalize(p),0.0));
+    float mu = dot(limb,normalize(sun_direction));
+    float altitude = max(0.0,sqrt(radius2)-1.0);
+    float fade = 1.0-smoothstep(0.065,0.10,altitude);
+    float sunlit = smoothstep(-0.12,0.22,mu);
+    vec3 blue = vec3(0.10,0.37,0.68)*exp(-altitude*210.0)
+              + vec3(0.01,0.055,0.15)*exp(-altitude*45.0);
+    float sunset = exp(-mu*mu*135.0);
+    return fade * (blue*(0.018+0.982*sunlit)
+        + vec3(0.23,0.074,0.016)*sunset*exp(-altitude*168.0));
+}
+
+// Same 1.0022 Earth radii as the perspective solar-system close-up. The
+// historical mask is a single shell, with no inferred weather or wind.
+const float CLOUD_RADIUS = 1.0022;
+float cloud_opacity(vec3 q, vec3 dx, vec3 dy) {
+    float mask = textureGrad(cloud_map,earth_uv(q),
+        equirect_gradient(q,dx),equirect_gradient(q,dy)).r;
+    return smoothstep(0.025,0.955,mask);
+}
+
+// Intersect the surface-to-Sun ray with the cloud shell. Differentiate the
+// intersection as well, so a low Sun does not cast shimmering stretched edges.
+float cloud_shadow(vec3 n, vec3 sun, float mu, vec3 dx, vec3 dy) {
+    float gap = CLOUD_RADIUS*CLOUD_RADIUS-1.0;
+    float incidence = sqrt(mu*mu+gap);
+    float distance = gap/(incidence+mu);
+    vec3 q = (n+sun*distance)/CLOUD_RADIUS;
+    vec3 slope = sun*(distance/incidence);
+    return cloud_opacity(q,(dx-slope*dot(dx,sun))/CLOUD_RADIUS,
+                           (dy-slope*dot(dy,sun))/CLOUD_RADIUS);
 }
 
 void main() {
@@ -234,8 +270,7 @@ void main() {
     if (radius2 > 1.0) n.xy *= inversesqrt(radius2);
     // Orientation changes the view; Earth sunlight remains in geographic space.
     vec3 earth_n = earth_normal(n);
-    vec2 uv = vec2(0.5 + atan(earth_n.x, earth_n.z)/(2.0*PI),
-                   0.5 - asin(clamp(earth_n.y, -1.0, 1.0))/PI);
+    vec2 uv = earth_uv(earth_n);
     float inverse_radius = 1.0/max(sphere_radius,1.0);
     // Bound the tangent differential by one pixel's curved-surface footprint.
     float normal_z = max(n.z,sqrt(inverse_radius));
@@ -261,7 +296,8 @@ void main() {
     vec3 surface = textureGrad(earth_map,uv,uv_dx,uv_dy).rgb;
     vec3 albedo = pow(surface, vec3(2.2));
     float grain = surface_grain(earth_n, normal_dx, normal_dy);
-    float light = dot(earth_n, normalize(sun_direction));
+    vec3 sun = normalize(sun_direction);
+    float light = dot(earth_n, sun);
     float view_cos = sqrt(max(0.0, 1.0-radius2));
     float mu = max(light, 0.0);
     // Airless regolith has strong backscatter and a softly modelled limb.
@@ -278,46 +314,62 @@ void main() {
         frag_color = vec4(color, 1.0);
         return;
     }
-    // NASA's static Blue Marble cloud composite, not live weather.
-    float cloud = clouds_enabled ? textureGrad(cloud_map,uv,uv_dx,uv_dy).r : 0.0;
-    // Retain the cloud map's soft optical-density gradations instead of
-    // thresholding it into opaque white patches. Static composite, not weather.
-    cloud = pow(clamp(cloud, 0.0, 1.0), 1.15) * 0.70;
-    float water = smoothstep(0.015, 0.09, surface.b - max(surface.r, surface.g));
-    albedo *= 1.0 + mix(0.050, 0.012, water) * grain;
-    // Restrained blue water reflectance keeps the supplied near-black ocean
-    // map readable under daylight without lifting the whole night hemisphere.
-    albedo = mix(albedo, max(albedo, vec3(0.018,0.055,0.095)), water*0.85);
-    albedo = mix(albedo, vec3(0.68,0.73,0.78), cloud);
-    // Separate direct sunlight from diffuse skylight: never gate the whole
-    // surface with a narrow day/night mask. light == 0 stays the geometric
-    // terminator; direct irradiance is zero throughout the night hemisphere.
-    // A compact, artistic scattering approximation, not radiative transfer.
-    // sin(-6 degrees) anchors the faint civil-twilight end of diffuse light.
-    float daylight = smoothstep(-0.104528, 0.35, light);
-    float grazing = 1.0 - smoothstep(0.0, 0.25, mu);
-    vec3 direct_tint = mix(vec3(1.0), vec3(1.0,0.78,0.58), grazing);
-    vec3 sky_tint = mix(vec3(0.52,0.68,1.0), vec3(1.0), daylight);
-    vec3 irradiance = vec3(0.0020) + 0.84*mu*direct_tint
-                    + 0.15872*daylight*sky_tint;
-    vec3 color_linear = albedo * irradiance;
-    // Ocean classification from the bundled colour map, no added imagery.
-    float ocean = water * (1.0-cloud);
-    vec3 view_world = view_to_body * vec3(0.0, 0.0, 1.0);
-    vec3 half_vector = normalize(sun_direction) + view_world;
-    half_vector *= inversesqrt(max(dot(half_vector, half_vector), 0.000001));
-    float specular = pow(max(dot(earth_n, half_vector), 0.0), 80.0);
-    color_linear += vec3(0.16, 0.19, 0.22) * specular * ocean * smoothstep(0.0, 0.06, light);
-    // Thin Rayleigh-like blue limb, warm grazing sunlight at the terminator.
-    float rim = pow(1.0-view_cos, 5.0);
-    // A shallow blue aerial-perspective layer increases towards the limb.
-    // It follows solar illumination and preserves geographic texture detail.
-    float haze = (0.06 + 0.22*pow(1.0-view_cos, 2.0))*daylight;
-    color_linear = mix(color_linear, vec3(0.035,0.11,0.19)*irradiance, haze);
-    vec3 scatter = vec3(0.018,0.10,0.24) * daylight;
-    float sunset = exp(-pow((light-0.015)/0.075, 2.0));
-    scatter += vec3(0.065,0.018,0.004) * sunset;
-    color_linear += scatter * rim * 0.48;
+    float shadow = 0.0;
+    if (clouds_enabled && light > 0.0) {
+        shadow = cloud_shadow(earth_n,sun,mu,normal_dx,normal_dy);
+    }
+    // The Blue Marble water mask is an approximation based on ocean chroma.
+    float water = smoothstep(0.008,0.075,surface.b-max(surface.r,surface.g)*0.90);
+    water *= 1.0-smoothstep(0.5,1.35,surface.r+surface.g+surface.b);
+    albedo *= 1.0 + mix(0.050,0.012,water)*grain;
+    albedo = mix(albedo,max(albedo,vec3(0.005,0.038,0.092)),water*0.93);
+
+    // Direct sunlight ends at the geometric terminator. Skylight fades out
+    // at civil twilight. Only the direct component receives the projected shadow.
+    float daylight = smoothstep(-0.104528,0.32,light);
+    float grazing = 1.0-smoothstep(0.0,0.26,mu);
+    vec3 direct_tint = mix(vec3(1.0),vec3(1.0,0.66,0.39),grazing);
+    vec3 sky_tint = mix(vec3(0.32,0.51,1.0),vec3(0.87,0.94,1.0),daylight);
+    vec3 irradiance = vec3(0.0018,0.003,0.006)
+        + 0.94*mu*direct_tint*(1.0-0.65*shadow) + 0.14*daylight*sky_tint;
+    vec3 color_linear = albedo*irradiance;
+    if (clouds_enabled && light < -0.018) {
+        float inverse_lights = textureGrad(cloud_map,uv,uv_dx,uv_dy).a;
+        color_linear += earth_night_emission(inverse_lights,light,view_cos);
+    }
+    vec3 view_world = view_to_body[2];
+    vec3 h = sun+view_world;
+    h *= inversesqrt(max(dot(h,h),0.000001));
+    float specular = pow(clamp(dot(earth_n,h),0.0,1.0),138.0);
+    color_linear += vec3(0.30,0.30,0.28)*direct_tint*specular
+                  * water*(1.0-0.96*shadow)*smoothstep(0.0,0.065,light);
+
+    if (clouds_enabled) {
+        // The orthographic camera sees the front of the elevated shell, not
+        // the surface UV. The two intersections separate towards the limb.
+        float z = sqrt(max(0.0,CLOUD_RADIUS*CLOUD_RADIUS-min(radius2,1.0)));
+        vec3 cn = earth_normal(vec3(n.xy,z))/CLOUD_RADIUS;
+        float step_size = inverse_radius/CLOUD_RADIUS;
+        float dz = max(z,sqrt(inverse_radius));
+        vec3 dx = earth_normal(vec3(1.0,0.0,-n.x/dz))*step_size;
+        vec3 dy = earth_normal(vec3(0.0,1.0,-n.y/dz))*step_size;
+        float cloud = cloud_opacity(cn,dx,dy);
+        float high_sun = dot(cn,sun);
+        // A high cloud can still see the Sun after the ground enters shade.
+        float sunset = smoothstep(-0.066,0.012,high_sun);
+        vec3 tint = mix(vec3(1.0,0.48,0.20),vec3(0.94,0.97,1.0),
+                        smoothstep(-0.03,0.25,high_sun));
+        vec3 radiance = vec3(0.0024,0.004,0.008) + tint*sunset
+                      * (0.084+0.94*max(high_sun,0.0));
+        color_linear = mix(color_linear,radiance,cloud*0.94);
+    }
+
+    float rim = 1.0-view_cos;
+    float haze = (0.04+0.42*rim*rim)*daylight;
+    color_linear = mix(color_linear,vec3(0.038,0.145,0.34)*irradiance,haze);
+    float sunset = exp(-light*light*128.0);
+    vec3 scatter = vec3(0.022,0.19,0.51)*smoothstep(-0.09,0.32,light);
+    color_linear += (scatter+vec3(0.19,0.048,0.009)*sunset)*pow(rim,6.0);
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) {
         vec3 sky = background + atmosphere(p, radius2);

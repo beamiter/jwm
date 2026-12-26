@@ -4,9 +4,10 @@ use crate::backend::compositor_common::animated_wallpaper::{
     AstronomyDraw, CelestialArcball, CelestialBody, CelestialRotation, CelestialView,
     POWER_QUERY_INTERVAL, WallpaperClock, astronomy_draw_plan, astronomy_frame_interval,
     celestial_assignments, lunar_phase_light, material_load_frame, presentation_offset,
-    resolve_cloud_texture, resolve_deep_sky_texture, resolve_earth_texture,
-    resolve_moon_detail_texture, resolve_moon_texture, resolve_planet_texture, resolve_sky_texture,
-    sky_rotation, solar_direction, transform_direction, wall_clock_seconds,
+    resolve_cloud_texture, resolve_deep_sky_texture, resolve_earth_night_texture,
+    resolve_earth_texture, resolve_moon_detail_texture, resolve_moon_texture,
+    resolve_planet_texture, resolve_sky_texture, sky_rotation, solar_direction,
+    transform_direction, wall_clock_seconds,
 };
 use crate::backend::compositor_common::celestial_layout::{
     CelestialCanvas, MAX_CELESTIAL_OCCLUSION_CLIPS, celestial_clip_fully_covered,
@@ -300,12 +301,12 @@ fn decode_astronomy_sky(
     decode_celestial_map(path, max_edge, 4096, cancelled)
 }
 
-fn decode_celestial_map(
+fn open_celestial_map(
     path: &str,
-    max_edge: u32,
     source_edge: u32,
+    max_bytes: u64,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<WallpaperImageData> {
+) -> Option<image::DynamicImage> {
     use std::sync::atomic::Ordering;
     if cancelled.load(Ordering::Acquire) {
         return None;
@@ -314,7 +315,7 @@ fn decode_celestial_map(
         path,
         source_edge,
         source_edge / 2,
-        128 * 1024 * 1024,
+        max_bytes,
     ) {
         Ok(img) => img,
         Err(error) => {
@@ -331,6 +332,17 @@ fn decode_celestial_map(
     if cancelled.load(Ordering::Acquire) || (!exact && !boundary_sample) {
         return None;
     }
+    Some(img)
+}
+
+fn decode_celestial_map(
+    path: &str,
+    max_edge: u32,
+    source_edge: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<WallpaperImageData> {
+    use std::sync::atomic::Ordering;
+    let img = open_celestial_map(path, source_edge, 128 * 1024 * 1024, cancelled)?;
     let edge = if max_edge == 0 {
         4096
     } else {
@@ -358,6 +370,56 @@ fn decode_celestial_map(
     Some(WallpaperImageData {
         width: rgba.width(),
         height: rgba.height(),
+        rgba: rgba.into_raw().into(),
+        mode: WallpaperMode::Stretch,
+    })
+}
+
+/// Pack independent Earth masks into the existing cloud sampler. Red is cloud
+/// density, alpha is inverse night radiance so opaque legacy clouds add no light.
+/// Resize the two maps separately: this alpha is data, never opacity.
+fn decode_earth_layers(
+    cloud: Option<&str>,
+    night: Option<&str>,
+    width: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<WallpaperImageData> {
+    use std::sync::atomic::Ordering;
+    let width = width.clamp(2, 2048) & !1;
+    let height = width / 2;
+    let load = |path: Option<&str>| {
+        let img = open_celestial_map(path?, 4096, 64 * 1024 * 1024, cancelled)?;
+        let img = if img.width() == width && img.height() == height {
+            img
+        } else {
+            img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+        };
+        (!cancelled.load(Ordering::Acquire)).then_some(img)
+    };
+    let clouds = load(cloud);
+    let lights = load(night);
+    if cancelled.load(Ordering::Acquire) || (clouds.is_none() && lights.is_none()) {
+        return None;
+    }
+    let mut rgba = clouds.map_or_else(
+        || image::RgbaImage::new(width, height),
+        image::DynamicImage::into_rgba8,
+    );
+    let lights = lights.map(image::DynamicImage::into_luma8);
+    for (y, row) in rgba.rows_mut().enumerate() {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        for (x, pixel) in row.enumerate() {
+            pixel[3] = 255
+                - lights
+                    .as_ref()
+                    .map_or(0, |map| map.as_raw()[y * width as usize + x]);
+        }
+    }
+    Some(WallpaperImageData {
+        width,
+        height,
         rgba: rgba.into_raw().into(),
         mode: WallpaperMode::Stretch,
     })
@@ -1059,9 +1121,19 @@ impl AstronomyWallpaper {
                 self.interaction_pending = true;
                 return true;
             }
-            let mut view = self
-                .requested_panorama
-                .unwrap_or_else(|| self.sky_view(self.sample_unix));
+            let mut view = self.requested_panorama.unwrap_or_else(|| {
+                // A drag release and a wheel packet can share an admission
+                // frame. Keep the final drag endpoint rather than reverting
+                // to the previously displayed sky as the lens changes.
+                let mut view = self.sky_view(self.sample_unix);
+                if let Some(release) = &self.sky_release {
+                    view.set_orientation(
+                        panorama_rotation(self.sample_unix, self.sky_period)
+                            .compose(release.offset),
+                    );
+                }
+                view
+            });
             let galaxy = self.canvas_body(index) == CelestialBody::Galaxy;
             let canvas = &self.draw_plan[index];
             let Some(point) = panorama_pointer(canvas, root, self.layout_screen.1) else {
@@ -1073,11 +1145,9 @@ impl AstronomyWallpaper {
             if galaxy {
                 view.set_min_fov(GALAXY_ENTRY_FOV);
             }
-            let changed = if galaxy {
-                view.zoom_at(steps, point, canvas.size.map(f64::from))
-            } else {
-                view.zoom(steps)
-            };
+            // Every sky uses the same projection, including the background
+            // behind a globe. Its canvas can span several output clips.
+            let changed = view.zoom_at(steps, point, canvas.size.map(f64::from));
             if galaxy
                 && steps > 0.0
                 && view.fov_degrees() <= GALAXY_ENTRY_FOV + 0.001
@@ -2424,6 +2494,18 @@ impl CelestialWallpapers {
         })
     }
 
+    /// Both renderers share one bounded worker slot per Earth layer texture.
+    pub(super) fn load_earth_layers_async() -> Option<wallpaper::DeferredWallpaperLoad> {
+        let cloud = resolve_cloud_texture();
+        let night = resolve_earth_night_texture();
+        if cloud.is_none() && night.is_none() {
+            return None;
+        }
+        Some(wallpaper::DeferredWallpaperLoad::new(move |cancelled| {
+            decode_earth_layers(cloud.as_deref(), night.as_deref(), 2048, cancelled)
+        }))
+    }
+
     /// Decode at native resolution and only shrink to the GPU/source budget.
     /// This avoids inventing resolution or wasting VRAM on small observed maps.
     pub(super) fn load_celestial_map_async(
@@ -2590,17 +2672,10 @@ impl CelestialWallpapers {
                     "astronomy wallpaper: Earth texture unavailable; keeping static wallpaper"
                 );
             }
-            // The optional historic cloud composite is aligned with the bundled Earth map.
-            // Do not paint it over an explicitly configured user texture.
+            // The optional cloud and night composites align with the bundled
+            // Earth map. An explicit user texture owns both hemispheres.
             if enabled && earth_required && configured.is_empty() {
-                if let Some(path) = resolve_cloud_texture() {
-                    a.cloud_pending = Some(wallpaper::load_wallpaper(
-                        &path,
-                        2048,
-                        1024,
-                        WallpaperMode::Stretch,
-                    ));
-                }
+                a.cloud_pending = Self::load_earth_layers_async();
             }
             // Resolve/decode once per material change; never perform file I/O per frame.
             if enabled {
@@ -2829,7 +2904,7 @@ impl CelestialWallpapers {
                             );
                         }
                     }
-                    // Optional clouds may fail without disabling either required surface.
+                    // Optional Earth layers may fail without disabling either required surface.
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     a.cloud_pending = None;
@@ -3836,7 +3911,7 @@ mod tests {
     }
 
     #[test]
-    fn panorama_wheel_changes_only_sky_lens_and_grab_refusal_preserves_pending_state() {
+    fn panorama_wheel_changes_only_sky_and_grab_refusal_preserves_pending_state() {
         let now = Instant::now();
         let mut a = panoramic_wallpaper();
         let corner = [8.0, 8.0];
@@ -3863,6 +3938,59 @@ mod tests {
         );
         assert!(!a.zoom([-100.0, -100.0], 1.0));
         assert!(!a.zoom(corner, f64::NAN));
+    }
+
+    #[test]
+    fn panorama_wheel_keeps_the_star_in_the_pointed_clip_of_a_spanning_sky() {
+        let (mut a, _) = independent_scenes("earth", true);
+        let now = Instant::now();
+        let before = a.material_frames();
+        let root = [391.0, 13.25];
+        // Second monitor of a 400x200 group, plus an independent 200x200
+        // monitor. Use the shared canvas's bottom-left pixel coordinates.
+        let point = [391.5, 186.25];
+        let size = [400.0, 200.0];
+        let star = before[1].sky.ray(point, size).unwrap();
+        for _ in 0..4 {
+            assert!(a.zoom(root, 1.0));
+        }
+        assert!(a.consume_interaction(now));
+        let after = a.material_frames();
+        assert!(after[1].sky.fov_degrees() < before[1].sky.fov_degrees());
+        let pixel = after[1].sky.project(star, size).unwrap();
+        assert!((pixel[0] - point[0]).hypot(pixel[1] - point[1]) < 0.001);
+        assert_eq!(after[1].sky, after[0].sky);
+        assert_eq!(after[2].sky, before[2].sky);
+        assert_eq!(after[1].basis, before[1].basis);
+        assert_eq!(after[1].zoom, before[1].zoom);
+        a.record_presented(&after);
+        assert!(a.reset_at([8.0, 8.0]));
+        assert!(a.consume_interaction(now + DRAG_FRAME_INTERVAL));
+        assert_eq!(a.material_frames()[1].sky, before[1].sky);
+    }
+
+    #[test]
+    fn panorama_wheel_preserves_a_queued_drag_endpoint_and_resumes_the_sky_tour() {
+        let mut a = panoramic_wallpaper();
+        let unix = a.sample_unix;
+        a.sky_period = 1;
+        a.presented_sky = Some(a.sky_view(unix));
+        let endpoint = [1870.25, 47.5];
+        assert!(a.begin_drag([8.0, 8.0]));
+        assert!(a.drag_motion(endpoint));
+        let drag = a.sky_drag.as_ref().unwrap();
+        let point = panorama_pointer(&drag.canvas, endpoint, a.layout_screen.1).unwrap();
+        let size = drag.canvas.size.map(f64::from);
+        let mut turned = a.presented_sky.unwrap();
+        turned.set_orientation(drag.gesture.orientation_at(point).unwrap());
+        let star = turned.ray(point, size).unwrap();
+        assert!(a.end_drag(unix));
+        assert!(a.zoom(endpoint, 3.0));
+        assert!(a.consume_interaction(Instant::now()));
+        let zoomed = a.sky_view(unix);
+        let pixel = zoomed.project(star, size).unwrap();
+        assert!((pixel[0] - point[0]).hypot(pixel[1] - point[1]) < 0.001);
+        assert_ne!(a.sky_view(unix + 1.0).matrix(), zoomed.matrix());
     }
 
     #[test]
@@ -3952,6 +4080,48 @@ mod tests {
         );
         assert_eq!(a.take_failed_material(), [None; 6]);
         assert!(a.presented_sky.is_none());
+    }
+
+    #[test]
+    fn earth_layers_keep_independent_cloud_and_inverted_light_channels() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cloud = dir.path().join("cloud.png");
+        let night = dir.path().join("night.png");
+        let invalid = dir.path().join("wrong-projection.png");
+        image::RgbaImage::from_pixel(16, 8, image::Rgba([93, 140, 210, 0]))
+            .save(&cloud)
+            .unwrap();
+        image::GrayImage::from_fn(8, 4, |x, y| image::Luma([(8 * y + x) as u8 * 8]))
+            .save(&night)
+            .unwrap();
+        image::GrayImage::new(3, 2).save(&invalid).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let decode = |cloud, night| decode_earth_layers(cloud, night, 8, &cancelled);
+        let (cloud, night, invalid) = (cloud.to_str(), night.to_str(), invalid.to_str());
+        let both = decode(cloud, night).unwrap();
+        assert_eq!((both.width, both.height), (8, 4));
+        for (i, pixel) in both.rgba.chunks_exact(4).enumerate() {
+            assert_eq!(pixel[0], 93);
+            assert_eq!(pixel[3], 255 - i as u8 * 8);
+        }
+        for absent in [None, invalid] {
+            let clouds = decode(cloud, absent).unwrap();
+            let lights = decode(absent, night).unwrap();
+            assert!(
+                clouds
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|p| p[0] == 93 && p[3] == 255)
+            );
+            for (i, pixel) in lights.rgba.chunks_exact(4).enumerate() {
+                assert_eq!(pixel[0], 0);
+                assert_eq!(pixel[3], 255 - i as u8 * 8);
+            }
+            assert!(decode(absent, absent).is_none());
+        }
+        cancelled.store(true, Ordering::Release);
+        assert!(decode(cloud, night).is_none());
     }
 
     #[test]

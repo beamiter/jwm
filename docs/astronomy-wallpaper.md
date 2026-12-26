@@ -77,6 +77,29 @@ remain in force. Fixed mode uses that configured view rather than saving the
 current dragged pose. These actions use the same persistent configuration path
 as celestial scene selection.
 
+## Earth after sunset
+
+Choose **Earth**, close the picker and drag the globe towards the night
+side. Follow the coast to see lights fade in past sunset. Roll the wheel
+over the surface for a closer look. Along the horizon, the clouds move
+against the ground as you turn the globe. High clouds catch the last
+sunlight and cast longer shadows at a low Sun angle. Right-click bare
+wallpaper to reset the view.
+
+The globe combines NASA's historical Blue Marble surface, a separate cloud
+layer and [Black Marble night lights](../assets/astronomy/README.md#earth-at-night).
+Sunlight follows UTC on the standalone globe. In Solar System 3D the
+direction comes from the scene's orbital clock. The two views use the
+same night map and warm display colours. All maps work offline. An
+explicit `wallpaper_earth_texture` on the standalone globe leaves both
+optional layers off.
+
+In **Illustrative** presentation, Venus and the gas and ice giants have
+distinct cloud patterns where a surface map is unavailable. Try Neptune
+for a dark vortex and bright wisps, or Saturn for fine bands. The patterns
+turn with the body. **Scientific** presentation keeps its neutral fallback,
+and an installed observed map takes priority in both modes.
+
 ## Available scenes
 
 | Configuration token | Scene / 中文名 |
@@ -646,9 +669,8 @@ presentation in the supplied iPhone reference. Apple describes its astronomy
 wallpapers as updating with live conditions in its
 [iOS 17 feature overview](https://www.apple.com/mideast/ios/ios-17/a/pdf/iOS_All_New_Features_en-JO.pdf).
 No Apple UI, assets, watermark or proprietary implementation is copied.
-The existing NASA surface and static Blue Marble cloud composite remain offline,
-historical imagery, not current weather. Custom Earth maps do not receive the
-extra cloud layer. There are no live cloud or city-light observations. The
+The surface, clouds and night lights come from different years.
+[Earth after sunset](#earth-after-sunset) explains how the scene combines them. The
 catalogue-based galaxy backdrop uses decorative camera framing. It is a distant
 celestial sphere, independent of the observer's geographic location.
 
@@ -699,9 +721,13 @@ The optional `moon-nasa-lroc-8k.jpg` supplies 8192×4096 close-up detail from
 the same NASA SVS 2025 LROC/LOLA map family. Its derivation, checksum and source
 are recorded in the [asset attribution](../assets/astronomy/README.md#moon-close-up-detail).
 The optional cloud mask is NASA Goddard / Reto Stöckli’s 2002 Blue Marble
-composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`. It uses
-one extra texture sample on Earth (none on Moon), with a maximum 8 MiB RGBA
-upload. If it is missing or fails to load, both surface materials still work.
+composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`.
+A background worker packs its density in red and inverse Black Marble
+intensity in alpha in the same 2048×1024 RGBA texture (8 MiB before
+mipmaps). The shader samples clouds above the ground, then samples the
+shadow towards the Sun on the day side or night lights at the ground
+on the dark side. Each optional map can load without the other. If both
+are missing, the globe retains its surface and atmospheric shading.
 
 The shared sky now prefers `galaxy-nasa-4k.png`, a 4096×2048 atlas derived from
 [NASA SVS's full star maps](https://svs.gsfc.nasa.gov/4851/), including

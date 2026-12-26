@@ -66,6 +66,19 @@ This remains a processed colour visualization, not metre-scale terrain geometry.
   download occurs. Optional shader material grain is artistic microcontrast,
   separate from the geographic features supplied by this image.
 
+## Earth at night
+
+NASA Earth Observatory, 2016 Black Marble grayscale composite, using Suomi
+NPP VIIRS data. The historic, cloud-screened map records light sources
+including settlements, flares and boats. Its pixel levels are for display.
+JWM applies a warm tint, night-time fade and cloud attenuation. The result
+does not report current power, population, weather or measured radiance.
+
+- Source [Earth at Night, 2016 Grayscale](https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/#2016-grayscale)
+- [Original 3600 × 1800 JPEG](https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_01deg_gray.jpg)
+- File `earth-nasa-night.jpg` (365,655 bytes, unchanged original)
+- SHA256 `4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6`
+
 ## Earth clouds
 
 Credit: NASA Goddard Space Flight Center / Reto Stöckli (clouds), with

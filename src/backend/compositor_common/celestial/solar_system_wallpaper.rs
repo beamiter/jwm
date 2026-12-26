@@ -89,6 +89,18 @@ struct SolarPresented {
     projection: SolarProjection,
 }
 
+impl SolarPresented {
+    /// PanoramaView measures its lens against height, Solar against the
+    /// shorter side. The product of focal length and tangent is invariant
+    /// across a burst of unpresented wheel events on the same canvas.
+    fn panorama_size(&self) -> [f64; 2] {
+        let viewport = self.projection.viewport.map(f64::from);
+        let tangent = (f64::from(self.navigation.panorama.fov_degrees()).to_radians() * 0.5).tan();
+        let pixels = viewport[0].min(viewport[1]) * f64::from(self.projection.focal);
+        [viewport[0], 2.0 * tangent * pixels]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum SolarGesture {
     Panorama(PanoramaDrag),
@@ -266,16 +278,10 @@ impl SolarView {
                 frame: CelestialRotation::from_matrix(&outward),
             }
         } else {
-            // PanoramaView uses +Y up and a lens measured against viewport
-            // height. The solar lens retains its original min-dimension framing.
-            let lens_height = 2.0
-                * (f64::from(presented.navigation.panorama.fov_degrees()).to_radians() * 0.5).tan()
-                * f64::from(presented.projection.focal)
-                * viewport[0].min(viewport[1]);
             let Some(drag) = presented
                 .navigation
                 .panorama
-                .begin_drag([point[0], -point[1]], [viewport[0], lens_height])
+                .begin_drag([point[0], -point[1]], presented.panorama_size())
             else {
                 return false;
             };
@@ -431,7 +437,14 @@ impl SolarView {
         let changed = if let Some(body) = navigation.focus.filter(|body| Some(*body) == hit) {
             navigation.camera.zoom_body(body, steps)
         } else {
-            navigation.panorama.zoom(steps)
+            // Preserve the ray through this pixel, including on portrait
+            // and mirrored outputs. Match SolarProjection::ray_at's pixel
+            // centre and +Y up before recentering on the virtual lens.
+            let size = shown.panorama_size();
+            let y = (f64::from(shown.projection.viewport[1]) + size[1]) * 0.5 - point[1] - 0.5;
+            navigation
+                .panorama
+                .zoom_at(steps, [point[0] + 0.5, y], size)
         };
         if changed {
             // Invalid, zero or saturated input must not cancel a pending
@@ -956,16 +969,7 @@ impl CelestialWallpapers {
             }
             a.cloud_pending = None;
             if enabled && a.cloud_texture.is_none() {
-                if let Some(path) =
-                    crate::backend::compositor_common::animated_wallpaper::resolve_cloud_texture()
-                {
-                    a.cloud_pending = Some(wallpaper::load_wallpaper(
-                        &path,
-                        2048,
-                        1024,
-                        WallpaperMode::Stretch,
-                    ));
-                }
+                a.cloud_pending = Self::load_earth_layers_async();
             }
             a.sky_pending = None;
             if enabled && a.sky_texture.is_none() {
@@ -1927,6 +1931,44 @@ mod tests {
         assert!(a.advance_interaction(now));
         assert_eq!(a.frame_navigation, a.navigation);
         assert!(!a.leave_closeup());
+    }
+
+    #[test]
+    fn solar_wheel_preserves_the_cursor_ray_across_lenses_and_rolled_views() {
+        let phases = scene_phases(0.0).0;
+        for viewport in [[480, 900], [800, 600], [3440, 1440]] {
+            for closeup in [false, true] {
+                let mut a = visible_scene();
+                if closeup {
+                    assert!(a.focus_body(3, &phases));
+                }
+                a.navigation
+                    .panorama
+                    .set_orientation(CelestialRotation::axis_angle([0.0, 0.0, 1.0], 1.3).unwrap());
+                let point = [23.25, 32.5];
+                let projection = a.navigation.projection(viewport, phases);
+                a.presented = Some(SolarPresented {
+                    navigation: a.navigation,
+                    projection,
+                });
+                let ray = projection.ray_at(point[0], point[1]).unwrap();
+                let original = a.navigation;
+                for steps in [1.0, 2.0, -3.0] {
+                    assert!(a.zoom(point, steps));
+                    let next = a.navigation.projection(viewport, phases);
+                    let current = next.ray_at(point[0], point[1]).unwrap();
+                    assert!(ray.iter().zip(current).all(|(a, b)| (a - b).abs() < 1e-6));
+                    assert_eq!(next.eye, projection.eye);
+                    if steps > 0.0 {
+                        assert!(next.focal > projection.focal);
+                    }
+                }
+                assert!(
+                    (a.navigation.panorama.fov_degrees() - original.panorama.fov_degrees()).abs()
+                        < 1e-5
+                );
+            }
+        }
     }
 
     #[test]

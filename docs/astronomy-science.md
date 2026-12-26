@@ -304,7 +304,14 @@ without reconstructing individual particles or measured ring photometry.
 Earth's historical cloud image is placed on a separate shell with approximate
 shadows. A blue-colour mask inferred from the surface image limits GGX ocean
 reflection; neither the mask nor its roughness is a measured surface product.
-The nearest visible atmosphere uses at most six integration samples with
+Both Earth views use a shell radius of 1.0022 times the globe radius
+for the cloud image. The single height is a display approximation. The
+[2016 Black Marble grayscale composite](../assets/astronomy/README.md#earth-at-night)
+provides the geographic light pattern. Its emission fades in as the solar
+elevation descends from approximately −1° to −12°. Dense clouds reduce
+the visible light. Warm colours and brightness are artistic choices.
+
+The nearest visible atmosphere in Solar System uses at most six integration samples with
 altitude-dependent density and solar occlusion. Its colours, density and
 scattering weights are chosen for display, not fitted spectral radiance,
 multiple scattering or current weather. These layers run in Scientific

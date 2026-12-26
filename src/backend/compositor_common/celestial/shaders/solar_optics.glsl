@@ -7,6 +7,17 @@
 // Every detail uses caller-supplied analytic footprints: no derivatives inside
 // divergent ray-hit branches, texture fetches, time-dependent noise or raymarch.
 
+// NASA Black Marble is a historical display composite, not photometry.
+// The cloud texture stores inverse night intensity in A (opaque = no data).
+// Suppress the JPEG floor and fade in between sunset and nautical twilight.
+// The warm colour ramp is illustrative. Clouds and air attenuate it later.
+vec3 earth_night_emission(float inverse_lights, float sun_cos, float view_cos) {
+    float light = max(0.0, 1.0 - inverse_lights - 0.018);
+    float darkness = 1.0 - smoothstep(-0.208, -0.018, sun_cos);
+    vec3 tint = mix(vec3(1.0,0.40,0.11),vec3(1.0,0.83,0.52),smoothstep(0.1,0.86,light));
+    return tint * min(1.0, light * 1.48) * darkness * smoothstep(0.0,0.32,view_cos);
+}
+
 float solar_optics_hash(vec3 p) {
     p=fract(p*0.1031);
     p+=dot(p,p.yzx+33.33);
