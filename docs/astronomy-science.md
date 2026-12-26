@@ -238,7 +238,7 @@ clamping. They do not claim a terrain, weather or photometric validation.
 | --- | --- | --- |
 | Mercury | [MESSENGER PIA16298](https://science.nasa.gov/photojournal/a-world-view/) | Monochrome observed surface mosaic; inherited illumination, seams and small polar no-data regions; not calibrated albedo or true colour |
 | Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 historical surface composite; the cloud layer is a separate historical composite, not current weather |
-| Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC colour with lower-resolution polar coverage. A 2019 LOLA elevation grid supplies relief lighting on the Moon globe. |
+| Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC colour with lower-resolution polar coverage. A 2019 LOLA elevation grid supplies radial displacement and relief lighting on the Moon globe. |
 | Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical processed global surface mosaic, retained at native resolution; colours and added lighting are not calibrated radiance |
 | Jupiter | [Cassini PIA07782](https://www.jpl.nasa.gov/images/pia07782-cassinis-best-maps-of-jupiter-cylindrical-map/) | Clouds observed in December 2000; a near-visible reconstruction from two filters; historical storm positions |
 | Sky | [NASA SVS 2020 star maps](https://svs.gsfc.nasa.gov/4851/) | Gaia DR2 faint stars plus Hipparcos/Tycho foreground; a distant catalogue panorama, not a navigable stellar volume |
@@ -272,9 +272,19 @@ At low solar elevations the shader looks toward the Sun along a great circle.
 It samples up to five points at increasing distances, accounting for the
 curvature of the reference sphere. A ridge above this estimated line of sight
 attenuates the direct light. Narrow ridges or distant peaks can be missed.
-The limb and day/night boundary stay spherical. Local relief does not alter
-the phase calculation, move geometry or predict illumination inside
-permanently shadowed regions.
+
+The orthographic camera ray intersects a radially displaced surface.
+Away from the limb, the renderer projects onto the local height shell
+and refines that intersection if the predicted shift is visible. Within
+roughly 2% of the outer radius it searches a vertical section through the
+ray for the frontmost crossing and the outermost silhouette. This lets
+a high ridge on the far side rise beyond the reference sphere. The bounded
+search can miss narrow peaks. The displaced direction drives the albedo
+and lighting lookup. UTC phase and pointer picking use the reference sphere.
+
+At a radius of 64 shaded pixels or less the outline stays spherical.
+Displacement fades in up to 128 pixels to avoid subpixel shimmer. The model
+cannot predict illumination inside permanently shadowed regions.
 
 ## Visible-light geometry and lighting
 
@@ -319,22 +329,39 @@ optical depth. These reproduce the kinds of translucent rings and shadows in
 [Cassini imagery](https://science.nasa.gov/photojournal/rings-and-shadows/),
 without reconstructing individual particles or measured ring photometry.
 
-Earth's historical cloud image is placed on a separate shell with approximate
-shadows. A blue-colour mask inferred from the surface image limits GGX ocean
-reflection; neither the mask nor its roughness is a measured surface product.
-Both Earth views use a shell radius of 1.0022 times the globe radius
-for the cloud image. The single height is a display approximation. The
+### Earth clouds and atmosphere
+
+Both Earth views use a spherical layer extending from about 2 to 14 km
+above the surface. The historical cloud image sets horizontal coverage.
+The renderer estimates extinction in three strata along the viewing ray
+and combines the contributions front to back using Beer–Lambert transmission.
+Where parallax is unresolved the strata share a lookup. Column density
+approximates attenuation of sunlight at lower levels. A separate sample
+towards the Sun estimates the shadow on the ground. The layer has no
+measured vertical profile, live weather or simulated wind.
+
+A blue-colour mask inferred from the surface image limits GGX ocean
+reflection. The mask and roughness are estimates. The
 [2016 Black Marble grayscale composite](../assets/astronomy/README.md#earth-at-night)
 provides the geographic light pattern. Its emission fades in as the solar
 elevation descends from approximately −1° to −12°. Dense clouds reduce
 the visible light. Warm colours and brightness are artistic choices.
 
-The nearest visible atmosphere in Solar System uses at most six integration samples with
-altitude-dependent density and solar occlusion. Its colours, density and
-scattering weights are chosen for display, not fitted spectral radiance,
-multiple scattering or current weather. These layers run in Scientific
-presentation as well; installed observed maps continue to take priority over
-fallback materials and generated geographic detail remains excluded.
+For clear air, both projections integrate an exponential column with an
+8 km scale height. The slant path stays finite at the horizon. An elevated
+layer can see the Sun after ground sunset. A ground ray uses one representative
+source height. An unobstructed tangent ray combines the near and far halves
+and attenuates the stars behind them.
+
+The first scattering event uses Rayleigh and Henyey–Greenstein phase functions.
+For subsequent events, the two-stream approximation estimates the fraction
+`b` scattered again along the two directions with zenith cosines ±1/√3.
+The isotropic contribution of the higher orders scales as `b / (1 − b)`.
+This local approximation avoids a per-pixel scattering loop. The RGB
+extinction, ozone absorption and separate limb exposure are for display.
+The model omits lateral transport between columns and ground reflections
+back into the atmosphere. Other planets in Solar System retain the bounded
+six-sample atmospheric model. These layers also run in Scientific mode.
 
 Image inputs are decoded once and the layers are combined in linear light,
 followed by one filmic tone map and display transfer. Solar, planetary and sky
@@ -349,8 +376,8 @@ Their reference sources were checked on 2026-10-18.
 
 Reference spheroids, surface reflection, tone mapping, atmospheric layers, the
 solar luminous surface and Saturn's ring optical depth remain approximations.
-Resolved relief, spectral multiple scattering, thermal emission and changing
-weather are not reconstructed. A finite mosaic cannot reveal unlimited real
+Outside the Moon globe the renderer uses smooth reference surfaces. It omits
+full spectral transport, thermal emission and changing weather. A finite mosaic cannot reveal unlimited real
 detail as the camera approaches.
 
 In date-derived Solar mode, each planetary spin axis preserves the catalogue's

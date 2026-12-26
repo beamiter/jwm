@@ -180,12 +180,15 @@ ringlets, viewing-angle-dependent transmission and mutual shadows with the
 oblate planet. Reflected and transmitted light differ between the illuminated
 and opposite faces of the rings.
 
-Earth's independent cloud shell adds parallax and approximate cloud shadows.
-A blue-colour heuristic from the existing surface image limits rough ocean
-specular reflection (GGX); it is not a measured water, wave or roughness map.
-The nearest visible atmosphere uses at most six integration samples with
-altitude falloff and sunlight occlusion. Its colour and density are display
-approximations, not a spectral or multiple-scattering atmospheric solution.
+Earth shares the [cloud and air model](astronomy-science.md#earth-clouds-and-atmosphere)
+of the standalone globe. Three cloud strata produce parallax, shadow the
+ground and dim the night lights. Where the strata project to the same
+sample, the renderer shares one coverage lookup. The clear-air model
+uses a spherical air column, directional first scattering and a two-stream
+estimate of higher orders. Other planets use up to six samples through
+the nearest visible atmosphere. Colour and density are display estimates.
+A blue-colour mask derived from the surface image limits rough ocean
+reflection (GGX). Both the water mask and roughness are approximate.
 
 These analytic optical layers are also present in Scientific presentation.
 Observed maps still take priority, and missing observations do not acquire

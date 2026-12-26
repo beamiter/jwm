@@ -112,9 +112,12 @@ to one of these values.
 
 ![Dawn over East Asia and the Indian subcontinent](images/earth-night-lights.png)
 
-Both globe views use a shared cloud height (about 14 km) and a filtered GGX
-ocean reflection. A wider sample of the night map adds a soft glow around
-clusters of lights without a second drawing pass.
+Both Earth views use the same [cloud and air model](astronomy-science.md#earth-clouds-and-atmosphere).
+Look along the horizon to see cloud banks overlap and the blue limb thin
+towards the night side. The renderer samples an estimated 2–14 km cloud
+layer. Longer paths through cloud dim more light from the cities below.
+A filtered GGX reflection catches sunlight over water. A wider sample of
+the night map adds a soft glow around clusters of lights.
 
 Choose **Earth**, close the picker and drag the globe towards the night
 side. Follow the coast to see lights fade in past sunset. Roll the wheel
@@ -595,8 +598,14 @@ and glide. Setting `enabled = false`, `duration_ms = 0` or `speed = "instant"`
 under `[animation]` disables both. Direct rotation, field selection and
 manual zoom remain available.
 
-On software renderers, large Milky Way views may look softer during a
-drag, zoom or flight. JWM shades fewer sky pixels while moving. A sideways
+On software renderers, large Earth and Moon views may look softer while
+dragging or zooming. For example, a 1920×1080 globe canvas shades 960×540
+samples during movement. A stationary pointer restores native resolution
+after 120 ms, even during a held drag. Each screen group tracks its own
+view. Fully covered skies no longer set the refresh rate of a magnified
+globe. UTC illumination still updates once per second.
+
+Large Milky Way views can also soften during a drag, zoom or flight. JWM shades fewer sky pixels while moving. A sideways
 drag in the overview uses a coarser grid to keep up with the pointer.
 The view returns to full detail when the camera settles, even if you keep
 the mouse button down. Labels and image credits stay at native resolution
@@ -642,8 +651,11 @@ when rotation is paused.
 2026-10-19 10:19 UTC using NASA SVS LROC colour and LOLA elevation.*
 
 A background worker packs the optional elevation grid into the colour map's
-fourth channel. Elevation affects lighting and leaves the outline spherical.
-A missing or invalid grid restores smooth-sphere lighting. JWM only looks for
+fourth channel. Elevation changes the projected positions of craters as
+well as their lighting. To see mountains break the outline, zoom until the
+Moon nearly fills the width of the display and turn it slowly. The effect is
+subtle because heights use the real lunar radius. The pointer still follows
+the reference sphere. A missing or invalid grid restores a smooth sphere. JWM only looks for
 `moon-nasa-lola.png` beside the selected catalogue image, so a user data
 override never picks up terrain from a different installation. Setting
 `wallpaper_moon_texture` explicitly disables elevation, including for images

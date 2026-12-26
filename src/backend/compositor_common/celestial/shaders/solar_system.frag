@@ -203,7 +203,7 @@ float earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
   vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   vec4 layers=textureGrad(cloud_map,uv,dx,dy);
-  if(layers.g>.5)return smoothstep(.12,.88,layers.r);
+  if(layers.g>.5)return smoothstep(.025,.955,layers.r);
  }
  return scientific_mode!=0?0.:smoothstep(.58,.74,fbm(q*vec3(8.,12.,8.)));
 }
@@ -213,11 +213,8 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
  vec3 c=center(3),direction=normalize(point-c);
  float footprint=max(length(direction_dx),length(direction_dy));
  float nl=max(dot(normal,light),0.);
- float cloud_radius=radius[3]*EARTH_CLOUD_RADIUS;
  if(nl>0.){
-  vec3 dx=direction_dx,dy=direction_dy;
-  vec3 shadow_direction=earth_shadow_lookup(direction,light,dx,dy);
-  float cloud_shadow=earth_clouds(shadow_direction,dx,dy);
+  float cloud_shadow=earth_cloud_shadow(direction,light,direction_dx,direction_dy);
   color*=1.-.56*cloud_shadow;
   // The bundled Blue Marble map supplies an approximate ocean mask through
   // blue chroma; it is not a separate measured land/water classification map.
@@ -234,27 +231,15 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   color+=earth_mapped_lights(uv,dx,dy,dot(normal,light),dot(normal,-ray));
  }
- // A separate shell produces parallax and day/night shading at cloud altitude.
- float t=sphere(camera_eye,ray,c,cloud_radius);
- if(t<1e4){
-  vec3 cp=camera_eye+ray*t,cn=normalize(cp-c);
-  float incidence=min(-.035,dot(cn,ray));
-  vec3 dx=(ray_dx-ray*(dot(cn,ray_dx)/incidence))*(t/cloud_radius);
-  vec3 dy=(ray_dy-ray*(dot(cn,ray_dy)/incidence))*(t/cloud_radius);
-  float coverage=earth_clouds(cn,dx,dy);
-  float forward=pow(max(dot(ray,light),0.),12.);
-  vec3 cloud=earth_cloud_light(dot(cn,light));
-  cloud+=vec3(.30,.26,.18)*forward*smoothstep(-.02,.08,dot(cn,light))*(1.-coverage)*.2;
-  color=mix(color,cloud,coverage*.94);
- }
- return color;
+ if(cloud_enabled==0 && scientific_mode!=0)return color;
+ return earth_cloud_volume(color,direction,-ray,light,direction_dx,direction_dy,-ray_dx,-ray_dy);
 }
 
 void atmosphere_parameters(int body,out float extent,out float scale_height,
                             out vec3 extinction,out vec3 tint){
  extent=.016;scale_height=.003;extinction=vec3(7.,15.,30.);tint=vec3(.28,.56,.9);
  if(body==2){extent=.020;scale_height=.004;extinction=vec3(16.,19.,24.);tint=vec3(.88,.77,.54);}
- if(body==3){extent=.018;scale_height=.003;extinction=vec3(5.8,13.5,33.1);tint=vec3(.42,.66,1.);}
+ if(body==3){extent=AIR_TOP;}
  if(body==4){extent=.018;scale_height=.003;extinction=vec3(3.,4.,6.);tint=vec3(.85,.40,.18);}
  if(body==5){extent=.010;scale_height=.0018;extinction=vec3(9.,14.,24.);tint=vec3(.74,.69,.59);}
  if(body==6){extent=.013;scale_height=.0022;extinction=vec3(9.,15.,25.);tint=vec3(.84,.76,.59);}
@@ -279,6 +264,17 @@ vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pi
  }
  if(atmosphere_body<0)return color;
  int body=atmosphere_body;
+ if(body==3){
+  // Use the same transfer as the orthographic globe. Compute the impact
+  // from the perpendicular offset to avoid subtracting squared distances.
+  vec3 c=center(3),light=normalize(-c),eye=(camera_eye-c)/radius[3];
+  vec3 tangent=eye-ray*dot(ray,eye);
+  float impact=length(tangent);
+  bool ground=impact<1.;
+  float z=sqrt(max(0.,1.-impact*impact));
+  vec3 n=ground?tangent-ray*z:tangent/impact;
+  return earth_air(color,z,dot(n,light),dot(ray,light),max(0.,impact-1.),ground);
+ }
  float extent,height;vec3 beta,tint;
  atmosphere_parameters(body,extent,height,beta,tint);
  // Keep the nadir view transparent. Density and exposure are conservative

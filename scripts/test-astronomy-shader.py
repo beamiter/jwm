@@ -388,9 +388,9 @@ for es in (False,True):
   if hour == 0 and zone == 0:
    # Actual GPU regression against the same shader with hard silhouette only.
    # Replacing the AA pass with its old branch must make this assertion fail.
-   assert source.count('if (coverage <= 0.0) {')==1
-   assert source.count('if (coverage < 1.0) {')==1
-   hard_source=source.replace('if (coverage <= 0.0) {','if (radius2 > 1.0) {').replace('if (coverage < 1.0) {','if (false) {')
+   aa='float coverage = 1.0 - smoothstep(1.0-edge*0.5, 1.0+edge*0.5, radius2);'
+   assert source.count(aa)==1
+   hard_source=source.replace(aa,'float coverage = step(radius2,1.0);')
    hard_fragment=compile(hard_source,0x8B30)
    hard_program=gl('glCreateProgram',U,[])();attach(hard_program,vs);attach(hard_program,hard_fragment)
    gl('glLinkProgram',None,[U])(hard_program);linked=I();gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(hard_program,0x8B82,C.byref(linked));assert linked.value
@@ -470,7 +470,7 @@ for es in (False,True):
  enable=gl('glEnable',None,[U]); disable=gl('glDisable',None,[U])
  scissor=gl('glScissor',None,[I,I,I,I]); clear=gl('glClear',None,[U])
  clear_color=gl('glClearColor',None,[F,F,F,F]); read=gl('glReadPixels',None,[I,I,I,I,U,U,P])
- def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None):
+ def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,motion=False):
   target=surface(d,cfg,attrs(0x3057,width,0x3056,height,0x3038));assert target
   assert current(d,target,target,ctx)
   gl('glViewport',None,[I,I,I,I])(0,0,width,height)
@@ -511,7 +511,28 @@ for es in (False,True):
    gl('glUniform2f',None,[I,F,F])(loc(prog,b'canvas_origin'),*draw_plan['origin'])
    gl('glUniform2f',None,[I,F,F])(loc(prog,b'resolution'),*draw_plan['size'])
    unif1f(loc(prog,b'sphere_radius'),draw_plan['radius']*body_zoom)
+   if motion:
+    # Reproduce both software motion passes. Copy the low-res viewport to
+    # unit 0 so the resolve exercises the production clip and sample lattice.
+    x,y,w,h=draw_plan['clip'];cols,rows=(w+1)//2,(h+1)//2
+    unif1i(loc(prog,b'motion_pass'),1)
+    gl('glUniform4f',None,[I,F,F,F,F])(loc(prog,b'motion_rect'),x,y,w,h)
+    gl('glUniform2f',None,[I,F,F])(loc(prog,b'motion_grid'),cols,rows)
+    gl('glViewport',None,[I,I,I,I])(0,0,cols,rows)
+    scissor(0,0,cols,rows)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    scratch=U()
+    gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(scratch))
+    gl('glBindTexture',None,[U,U])(0x0DE1,scratch)
+    gl('glCopyTexImage2D',None,[U,I,U,I,I,I,I,I])(0x0DE1,0,0x1908,0,0,cols,rows,0)
+    gl('glTexParameteri',None,[U,U,I])(0x0DE1,0x2801,0x2601)
+    gl('glViewport',None,[I,I,I,I])(0,0,width,height)
+    scissor(x,y,w,h)
+    unif1i(loc(prog,b'motion_pass'),2)
    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   if motion:
+    unif1i(loc(prog,b'motion_pass'),0)
+    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(scratch))
   if repair is None: disable(0x0C11)
   else: enable(0x0C11);scissor(*repair)
   pixels=(C.c_ubyte*(width*height*4))();read(0,0,width,height,0x1908,0x1401,pixels)
@@ -520,6 +541,21 @@ for es in (False,True):
   assert output.getchannel('A').getextrema()==(255,255)
   current(d,None,None,None);egl('eglDestroySurface',U,[P,P])(d,target)
   return output,plan
+ # An odd-width viewport stresses the two axis pitches. Native rendering
+ # must return exactly after the short-lived software motion target.
+ def globe_motion(body,active):
+  return layout_image(731,409,[(0,0,731,409)],materials={(0,0):body},
+    instant=BASE+4.43*86400,moon_rotating=False,body_zoom=1.37,
+    panorama=panorama_frame(0,0,0,731,409),motion=active)[0].convert('RGB')
+ motion_errors={}
+ for body in ['earth','moon']:
+  native=globe_motion(body,False)
+  soft=globe_motion(body,True)
+  error=max(ImageStat.Stat(ImageChops.difference(native,soft)).mean)
+  assert .01<error<12,(body,'globe motion framing',error)
+  assert ImageChops.difference(native,globe_motion(body,False)).getbbox() is None
+  motion_errors[body]=error
+ results[kind]['globe_motion_mae']=motion_errors
  # High-frequency maps expose minification shimmer. Compare the actual surface
  # shader against a uniform average, and retain an unfiltered negative control.
  # Include the longitude seam and both geographic poles.
@@ -601,6 +637,44 @@ for es in (False,True):
   assert radial>2*count and tangent<1.7*radial,('blurred or streaked lunar pole',radial/count,tangent/count)
   return {'radial':radial/count,'tangential':tangent/count}
  results[kind]['moon_pole']=probe_moon_pole()
+ def probe_lunar_geometry():
+  original=textures['moon']
+  zoom=480/layout_plan(1001,177,[(0,0,1001,177)])[0]['radius']
+  def render(alpha):
+   image=Image.new('RGBA',(2048,1024),(214,214,214,255))
+   # A dark longitude line at 45 degrees, and a lit eastern limb.
+   image.paste((10,10,10,255),(1278,0,1282,1024))
+   image.putalpha(alpha)
+   texture=upload_filter_fixture(image)
+   textures['moon']=texture
+   try:
+    return layout_image(1001,177,[(0,0,1001,177)],materials={(0,0):'moon'},
+      body_frames={'moon':((1,0,.7),(1,0,0,0,1,0,0,0,1))},body_zoom=zoom,detail=0,sky_enabled=False)[0].convert('RGB')
+   finally:
+    textures['moon']=original
+    assert current(d,surf,surf,ctx)
+    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(texture)))
+  # The isolated mountain lies entirely beyond the spherical tangent (90°).
+  # A height lookup on the unperturbed limb or normal mapping would miss it.
+  ridge=Image.new('L',(2048,1024),128)
+  ridge.paste(238,(1545,0,1554,1024))
+  profile=[]
+  for h in [255,128,18,238,ridge]:
+   image=render(h)
+   def red(x):return image.getpixel((500+x,88))[0]
+   limb=max(i for i in range(474,488) if red(i)>100)
+   stripe=[i for i in range(332,347) if red(i)<90]
+   profile.append((limb,sum(stripe)/len(stripe)))
+  # ±110 codes move the edge by 2.67 pixels and the meridian by
+  # 1.89 pixels. Allow one pixel of uncertainty in the thresholded edge.
+  plain,flat,low,high,mountain=profile
+  assert plain==flat and mountain[0]>=flat[0]+1 and mountain[1]==flat[1],('lunar horizon',profile)
+  for (limb,stripe),codes in [(low,-110),(flat,0),(high,110)]:
+   radius=480*(1+codes*88/1737400)
+   assert abs(limb-radius)<1 and abs(stripe-radius/math.sqrt(2))<.6,('lunar displacement',profile)
+  return {'limb_and_meridian_pixels':profile}
+ results[kind]['moon_geometry']=probe_lunar_geometry()
+
 
  # Use an exact RGBA8 mean of 128. Drivers may round a black/white
  # pair's half-integer mean in either direction during mipmap generation.
@@ -640,6 +714,30 @@ for es in (False,True):
   return im.getpixel((80,80))[0]
  east,west=shadow_probe(1),shadow_probe(-1)
  assert east+8<west,('shadow did not follow Sun',east,west)
+ # Compare identical lights behind clear air and a uniform cloud volume.
+ # An opacity painted onto one shell cannot dim either limb preferentially.
+ def sample_cloud_column(cover):
+  change_layers(Image.new('RGBA',(1,1),(cover,255,0,190)))
+  frame,_=layout_image(321,321,[(0,0,321,321)],earth_latitude=0,earth_longitude=0,
+                       frozen_sun=(0,0,-1),sky_enabled=False)
+  return [frame.getpixel((160+x,160))[0] for x in (0,112,-112)]
+ unobscured,veiled=sample_cloud_column(0),sample_cloud_column(128)
+ ratios=[c/max(1,b) for c,b in zip(veiled,unobscured)]
+ assert 0.5<ratios[0]<0.9 and max(ratios[1:])<ratios[0]-.08,('cloud slant depth',ratios)
+ # Sample just one repaired limb patch. At 1745/1764 radii from the
+ # centre, this ray spans cloud columns 1483.5 through 1487.4. It must
+ # see BOTH separated strips, even though the midpoint lies between them.
+ def limb_cloud(x0,x1):
+  layer=Image.new('RGBA',clouds.size,(0,255,0,255))
+  layer.paste((255,255,0,255),(x0,0,x1,1024))
+  change_layers(layer)
+  frame,_=layout_image(3501,525,[(0,0,3501,525)],repair=(3493,260,5,5),earth_latitude=0,
+                       earth_longitude=0,body_zoom=8,frozen_sun=(1,0,0),sky_enabled=False)
+  return frame.getpixel((3495,262))[0]
+ empty,upper,lower=limb_cloud(0,1),limb_cloud(1482,1485),limb_cloud(1486,1489)
+ assert min(upper,lower)>empty+35,('cloud parallax',empty,upper,lower)
+ results[kind]['cloud_volume']={'night_ratios':ratios,'limb_red':[empty,upper,lower]}
+
  textures['earth']=earth_texture
  change_layers(clouds)
  results[kind]['earth_layers']={'guangzhou_gain_rgb':city_gain,'pacific_dark':True,
@@ -678,6 +776,47 @@ for es in (False,True):
  gl('glBindTexture',None,[U,U])(0x0DE1,earth_texture)
  gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(checker_texture)))
  gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(average_texture)))
+ # Read back single and higher-order sunlight from the production shader.
+ # At the zenith, independently sum 12 further bounces in Python. A fixed
+ # colour tint or a single-scattering implementation cannot pass this test.
+ atmosphere_source=source.split('void main() {',1)[0]+r"""
+void main() {
+ int i=int(gl_FragCoord.x);
+ float density=(float(i%4)+.5)*.25;
+ vec3 value;
+ if(i<4) value=air_multiple(density);
+ else if(i<8) value=air_source(1.,-log(density)*AIR_H,density,0.);
+ else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false);
+ else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false);
+ else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false);
+ else value=earth_air(vec3(0.),1.,.8,0.,0.,true);
+ frag_color=vec4(value,1.);
+}
+"""
+ atm_fragment=compile(atmosphere_source,0x8B30)
+ atm_program=gl('glCreateProgram',U,[])();attach(atm_program,vs);attach(atm_program,atm_fragment)
+ gl('glLinkProgram',None,[U])(atm_program)
+ linked=I();gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(atm_program,0x8B82,C.byref(linked));assert linked.value
+ gl('glUseProgram',None,[U])(atm_program)
+ gl('glViewport',None,[I,I,I,I])(0,0,12,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
+ pixels=(C.c_ubyte*48)();read(0,0,12,1,0x1908,0x1401,pixels)
+ air=[list(pixels[4*i:4*i+3]) for i in range(12)]
+ for i in range(4):
+  density=(i+.5)/4
+  for c,(r,o) in enumerate(zip((.0464,.108,.2648),(.05,.036,.005))):
+   tau=r+.009+o
+   scatter=r+.0081
+   intercepted=sum(1-math.exp(-math.sqrt(3)*tau*h) for h in [density,1-density])/2
+   higher=sum((intercepted*scatter/tau)**n for n in range(1,13))
+   beam=math.exp(-tau*density*2/(1+math.sqrt(1+8*(8/6371)/math.pi)))
+   mie=(1-.76**2)/(1+.76**2)**1.5
+   source_rgb=beam*(.75*r+.0081*mie+scatter*higher)/tau
+   assert abs(air[i][c]-255*higher)<1.3 and abs(air[i+4][c]-255*source_rgb)<1.3,('air transfer',air)
+ assert air[8][2]>air[8][0]+30 and air[8][2]>air[11][2],('day limb',air)
+ assert max(air[9])==0 and all(127<=v<=128 for v in air[10]),('shadow or vacuum',air)
+ gl('glDeleteProgram',None,[U])(atm_program);gl('glDeleteShader',None,[U])(atm_fragment)
+ gl('glUseProgram',None,[U])(prog)
+ results[kind]['atmosphere']={'multiple':air[:4],'total_source':air[4:8],'limb_shadow_vacuum_nadir':air[8:]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.
@@ -906,10 +1045,11 @@ void main() {
  for y in range(1440):
   for x in range(2560):
    distance=math.hypot(x+0.5-1280,y+0.5-720)
-   if radius+2 < distance < radius+12:
+   # Even the maximum legal displacement is under 0.65% of the radius.
+   if radius*1.0065+2 < distance < radius*1.0065+12:
     assert delta.getpixel((x,y))==(0,0,0), 'Moon has an atmospheric halo'
     halo_checked+=1
-   if distance < radius-2:
+   if distance < radius*0.9935-2:
     rgb=moon.getpixel((x,y));max_blue_excess=max(max_blue_excess,rgb[2]-rgb[0])
     surface_checked+=1
  assert max_blue_excess <= 35, 'Moon blue tint exceeds NASA texture range'

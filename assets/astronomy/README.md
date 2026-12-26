@@ -47,7 +47,7 @@ colour composite as the startup map, retaining four times its width and height.
 Credit and scientific limitations are the same as above: source camera coverage
 extends from 70°S to 70°N, with lower-resolution LOLA albedo filling polar gaps.
 The JPEG supplies surface colour. The separate [Moon relief](#moon-relief)
-grid supplies heights for lighting.
+grid supplies heights for displacement and lighting.
 
 - Source: https://svs.gsfc.nasa.gov/4720/
 - Original RGB16 sRGB TIFF: https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_16bit_srgb_8k.tif
@@ -94,7 +94,7 @@ The grid occupies values 26 through 248. JWM reserves 255 for missing relief.
 
 The equatorial spacing is about 2.67 km. Quantization contributes at most
 44 m of error relative to each filtered sample. These are display data.
-Surface lighting can reveal crater relief without changing the lunar outline.
+The renderer uses these heights for crater lighting and the lunar outline.
 
 To reproduce from the repository root, supply the original TIFF to
 `python3 scripts/prepare-astronomy-moon-relief.py /path/to/ldem_16_uint.tif`.

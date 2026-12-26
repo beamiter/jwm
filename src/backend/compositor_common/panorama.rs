@@ -10,6 +10,7 @@ use super::animated_wallpaper::CelestialRotation;
 pub(crate) const PANORAMA_DEFAULT_FOV: f32 = 60.0;
 pub(crate) const PANORAMA_MIN_FOV: f32 = 8.0;
 pub(crate) const PANORAMA_MAX_FOV: f32 = 110.0;
+const ZOOM_LOG_STEP: f64 = 0.16;
 
 /// The two renderers compile the same bounded sky code on desktop GL and GLES.
 /// Keeping expansion explicit also lets the headless tests compile the exact
@@ -143,6 +144,13 @@ impl PanoramaView {
         })
     }
 
+    /// Invert the perspective zoom curve when a wheel packet crosses a
+    /// catalogue flight threshold. Only the unused travel belongs to the dolly.
+    pub(crate) fn steps_to(self, destination: Self) -> f64 {
+        let tangent = |v: Self| (f64::from(v.fov) * 0.5).to_radians().tan();
+        (tangent(self) / tangent(destination)).ln() / ZOOM_LOG_STEP
+    }
+
     /// Positive wheel detents narrow the perspective lens. Bounded logarithmic
     /// zoom makes a burst equivalent to its separate detents, except at limits.
     pub(crate) fn zoom(&mut self, steps: f64) -> bool {
@@ -152,7 +160,7 @@ impl PanoramaView {
         let tangent = (f64::from(self.fov).to_radians() * 0.5).tan();
         let low = (f64::from(self.min_fov).to_radians() * 0.5).tan();
         let high = (f64::from(PANORAMA_MAX_FOV).to_radians() * 0.5).tan();
-        let next = (tangent.ln() - steps.clamp(-64.0, 64.0) * 0.16)
+        let next = (tangent.ln() - steps.clamp(-64.0, 64.0) * ZOOM_LOG_STEP)
             .clamp(low.ln(), high.ln())
             .exp();
         let fov = (2.0 * next.atan()).to_degrees() as f32;

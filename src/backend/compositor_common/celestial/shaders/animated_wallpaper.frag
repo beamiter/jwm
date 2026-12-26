@@ -201,6 +201,13 @@ float surface_grain(vec3 n, vec3 dx, vec3 dy) {
     return smoothstep(1.2, 4.0, surface_detail)
          * (coarse * 0.50 + middle * 0.32 + fine * 0.18);
 }
+// On the transient software grid a shaded sample covers several native pixels.
+float raster_pitch() {
+    if (motion_pass != 1) return 1.0;
+    vec2 pitch = motion_rect.zw / motion_grid;
+    return max(pitch.x,pitch.y);
+}
+
 // Keep longitude arbitrary but finite at an exact geographic pole.
 vec2 earth_uv(vec3 direction) {
     float longitude = dot(direction.xz,direction.xz) > 1e-12
@@ -208,25 +215,17 @@ vec2 earth_uv(vec3 direction) {
     return vec2(0.5 + longitude/(2.0*PI),0.5 - asin(clamp(direction.y,-1.0,1.0))/PI);
 }
 
-// A thin illuminated limb above a broader, fainter layer of scattered light.
-// Far sky pixels skip all atmospheric work.
-vec3 atmosphere(vec2 p, float radius2) {
-    if (moon_material || radius2 >= 1.21) return vec3(0.0);
+// Apply aerial extinction to the stars as well as lighting the limb.
+vec3 earth_sky(vec3 background, vec2 p, float radius2) {
+    if (radius2 >= (1.0+AIR_TOP)*(1.0+AIR_TOP)) return background;
     vec3 limb = earth_normal(vec3(normalize(p),0.0));
-    float mu = dot(limb,normalize(sun_direction));
-    float altitude = max(0.0,sqrt(radius2)-1.0);
-    float fade = 1.0-smoothstep(0.065,0.10,altitude);
-    float sunlit = smoothstep(-0.12,0.22,mu);
-    vec3 blue = vec3(0.10,0.37,0.68)*exp(-altitude*210.0)
-              + vec3(0.01,0.055,0.15)*exp(-altitude*45.0);
-    float sunset = exp(-mu*mu*135.0);
-    return fade * (blue*(0.018+0.982*sunlit)
-        + vec3(0.23,0.074,0.016)*sunset*exp(-altitude*168.0));
+    vec3 light = normalize(sun_direction);
+    vec3 air = earth_air(pow(background,vec3(2.2)),0.0,dot(limb,light),
+                         -dot(view_to_body[2],light),max(0.0,sqrt(radius2)-1.0),false);
+    return pow(max(air,vec3(0.0)),vec3(1.0/2.2));
 }
 
-// Same 1.0022 Earth radii as the perspective solar-system close-up. The
-// historical mask is a single shell, with no inferred weather or wind.
-float cloud_opacity(vec3 q, vec3 dx, vec3 dy) {
+float earth_clouds(vec3 q, vec3 dx, vec3 dy) {
     float mask = textureGrad(cloud_map,earth_uv(q),
         equirect_gradient(q,dx),equirect_gradient(q,dy)).r;
     return smoothstep(0.025,0.955,mask);
@@ -234,9 +233,76 @@ float cloud_opacity(vec3 q, vec3 dx, vec3 dy) {
 
 // LROC RGB and a body-fixed LOLA height in alpha share the same UV and
 // mip chain. An opaque alpha channel is the original, unmodified sphere.
-// The macro normal alone determines the illuminated hemisphere and limb.
+// The geometric normal determines the illuminated hemisphere.
 const float MOON_RADIUS_M = 1737400.0;
 const float MOON_HEIGHT_SCALE = 255.0 * 88.0 / MOON_RADIUS_M;
+
+// Orthographic intersection with the radial height field, in camera space.
+// All legal height codes (0..254) lie within 0.0065 reference radii.
+const float MOON_MAX_R2 = 1.0065 * 1.0065;
+float lunar_radius(vec3 n, float scale, float lod) {
+    float height = textureLod(earth_map, earth_uv(earth_normal(n)), lod).a;
+    return 1.0 + (height - 128.0 / 255.0) * scale;
+}
+vec3 lunar_shell(vec2 p, float r2, float radius) {
+    return vec3(p, sqrt(max(0.0, radius * radius - r2))) / radius;
+}
+
+void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float coverage) {
+    // Fade subpixel geometry on small globes. The packed map's sentinel
+    // applies to the entire image, so a custom map keeps the exact sphere.
+    float pixel_radius = sphere_radius / raster_pitch();
+    if (pixel_radius <= 64.0 || r2 > MOON_MAX_R2 + 0.5 * edge
+        || texelFetch(earth_map, ivec2(0), 0).a == 1.0) return;
+    float scale = MOON_HEIGHT_SCALE * smoothstep(64.0, 128.0, pixel_radius);
+    float lod = log2(max(1.0, float(textureSize(earth_map, 0).x) / (2.0 * PI * pixel_radius)));
+    // Away from the horizon the camera ray is nearly radial. Reproject
+    // onto the sampled shell and refine only where parallax is resolved.
+    if (r2 < 0.985) {
+        float radius = lunar_radius(n, scale, lod);
+        n = lunar_shell(p, r2, radius);
+        float shift = abs(radius - 1.0) * sqrt(r2) * pixel_radius;
+        if (shift > 0.25) {
+            radius = mix(radius, lunar_radius(n, scale, lod), smoothstep(0.25, 1.0, shift));
+            n = lunar_shell(p, r2, radius);
+        }
+        if (r2 <= 0.96) return;
+    }
+
+    // Near grazing incidence multiple ridges can cross a ray. Sweep the
+    // radial section front to back, including peaks beyond the tangent.
+    // Fixed z samples follow the same section for adjacent radial pixels.
+    vec2 axis = p * inversesqrt(r2);
+    float inner = r2 - 0.5 * edge;
+    // Coarsen the section as the disc shrinks. The z = 0 tangent
+    // remains a sample at every scale, including reduced motion grids.
+    float density = mix(32.0, 160.0, smoothstep(144.0, 800.0, pixel_radius));
+    float start = ceil(density * sqrt(max(0.0, 1.0 - inner / MOON_MAX_R2)));
+    float peak = 0.0, previous = 0.0, previous_radius = 1.0;
+    vec3 hit = n;
+    for (int i = 0; i < 72; ++i) {
+        float z = (start - float(i)) / density;
+        float xy2 = 1.0 - z * z;
+        if (z < 0.0 && xy2 * MOON_MAX_R2 <= max(peak, inner)) break;
+        vec3 direction = vec3(axis * sqrt(xy2), z);
+        float radius = lunar_radius(direction, scale, lod);
+        float projected = xy2 * radius * radius;
+        if (projected > peak && peak < r2) {
+            hit = direction;
+            if (projected >= r2) {
+                float t = (projected - r2) / (projected - previous);
+                hit = lunar_shell(p, r2, mix(radius, previous_radius, t));
+                if (z + t / density < 0.0) hit.z = -hit.z;
+            }
+        }
+        peak = max(peak, projected);
+        if (peak >= r2 + 0.5 * edge) break;
+        previous = projected;
+        previous_radius = radius;
+    }
+    coverage = 1.0 - smoothstep(peak - 0.5 * edge, peak + 0.5 * edge, r2);
+    n = normalize(mix(n, hit, smoothstep(0.96, 0.985, r2)));
+}
 
 // Approximate the local horizon only at low solar elevations. Sample along
 // the great circle to the Sun, including the drop below the tangent plane.
@@ -307,7 +373,7 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
     if (motion_pass == 2) {
-        // Unit zero is free on the sky. Clamp to the initialized subregion
+        // Unit zero now holds the motion target. Clamp to its initialized region
         // so a portrait or shared clip never reads another output's pixels.
         vec2 pos = (gl_FragCoord.xy-motion_rect.xy)*motion_grid/motion_rect.zw;
         pos = clamp(pos,vec2(0.5),motion_grid-0.5);
@@ -331,18 +397,22 @@ void main() {
     // One framebuffer pixel of analytic silhouette coverage, stable over motion.
     float edge = max(fwidth(radius2), 0.000001);
     float coverage = 1.0 - smoothstep(1.0-edge*0.5, 1.0+edge*0.5, radius2);
+    vec3 n = vec3(p, sqrt(max(0.0, 1.0 - radius2)));
+    if (radius2 > 1.0) n.xy *= inversesqrt(radius2);
+    if (moon_material) lunar_intersection(p, radius2, edge, n, coverage);
     // One sky evaluation site keeps the inlined nebula integrator out of
     // each material branch. Fully covered planet pixels still skip it.
     vec3 background = vec3(0.0);
     if (body == 10 || coverage < 1.0) {
         background = galaxy_background(pixel);
+        if (body == 3) background = earth_sky(background,p,radius2);
     }
     if (body == 10) {
         frag_color = vec4(background,1.0);
         return;
     }
     if (coverage <= 0.0) {
-        vec3 halo = body == 3 ? atmosphere(p,radius2)
+        vec3 halo = body == 3 ? vec3(0.0)
             : planet_halo(body,view_to_body*vec3(normalize(p),0.0),sun_direction,radius2);
         vec3 color = background+halo;
         if (body == 6) {
@@ -353,14 +423,12 @@ void main() {
         frag_color = vec4(color,1.0);
         return;
     }
-    vec3 n = vec3(p, sqrt(max(0.0, 1.0 - radius2)));
-    if (radius2 > 1.0) n.xy *= inversesqrt(radius2);
     // Orientation changes the view; Earth sunlight remains in geographic space.
     vec3 earth_n = earth_normal(n);
     vec2 uv = earth_uv(earth_n);
-    float inverse_radius = 1.0/max(sphere_radius,1.0);
+    float inverse_radius = raster_pitch()/max(sphere_radius,1.0);
     // Bound the tangent differential by one pixel's curved-surface footprint.
-    float normal_z = max(n.z,sqrt(inverse_radius));
+    float normal_z = max(abs(n.z),sqrt(inverse_radius));
     vec3 normal_dx = earth_normal(vec3(inverse_radius,0.0,-p.x*inverse_radius/normal_z));
     vec3 normal_dy = earth_normal(vec3(0.0,inverse_radius,-p.y*inverse_radius/normal_z));
     vec2 uv_dx = equirect_gradient(earth_n,normal_dx);
@@ -386,7 +454,7 @@ void main() {
     float grain = surface_grain(earth_n, normal_dx, normal_dy);
     vec3 sun = normalize(sun_direction);
     float light = dot(earth_n, sun);
-    float view_cos = sqrt(max(0.0, 1.0-radius2));
+    float view_cos = max(0.0, n.z);
     float mu = max(light, 0.0);
     // Airless regolith has strong backscatter and a softly modelled limb.
     // The LROC mosaic supplies real maria/craters; no invented bump geography.
@@ -403,9 +471,7 @@ void main() {
     }
     float shadow = 0.0;
     if (clouds_enabled && light > 0.0) {
-        vec3 dx = normal_dx, dy = normal_dy;
-        vec3 q = earth_shadow_lookup(earth_n, sun, dx, dy);
-        shadow = cloud_opacity(q, dx, dy);
+        shadow = earth_cloud_shadow(earth_n,sun,normal_dx,normal_dy);
     }
     // The Blue Marble water mask is an approximation based on ocean chroma.
     float water = smoothstep(0.008,0.075,surface.b-max(surface.r,surface.g)*0.90);
@@ -432,28 +498,12 @@ void main() {
                   * water*(1.0-0.96*shadow);
 
     if (clouds_enabled) {
-        // The orthographic camera sees the front of the elevated shell, not
-        // the surface UV. The two intersections separate towards the limb.
-        float z = sqrt(max(0.0,EARTH_CLOUD_RADIUS*EARTH_CLOUD_RADIUS-min(radius2,1.0)));
-        vec3 cn = earth_normal(vec3(n.xy,z))/EARTH_CLOUD_RADIUS;
-        float step_size = inverse_radius/EARTH_CLOUD_RADIUS;
-        float dz = max(z,sqrt(inverse_radius));
-        vec3 dx = earth_normal(vec3(1.0,0.0,-n.x/dz))*step_size;
-        vec3 dy = earth_normal(vec3(0.0,1.0,-n.y/dz))*step_size;
-        float cloud = cloud_opacity(cn,dx,dy);
-        color_linear = mix(color_linear,earth_cloud_light(dot(cn,sun)),cloud*0.94);
+        color_linear = earth_cloud_volume(color_linear,earth_n,view_to_body[2],sun,
+                                          normal_dx,normal_dy,vec3(0.0),vec3(0.0));
     }
 
-    float rim = 1.0-view_cos;
-    float haze = (0.04+0.42*rim*rim)*daylight;
-    color_linear = mix(color_linear,vec3(0.038,0.145,0.34)*irradiance,haze);
-    float sunset = exp(-light*light*128.0);
-    vec3 scatter = vec3(0.022,0.19,0.51)*smoothstep(-0.09,0.32,light);
-    color_linear += (scatter+vec3(0.19,0.048,0.009)*sunset)*pow(rim,6.0);
+    color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),0.0,true);
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
-    if (coverage < 1.0) {
-        vec3 sky = background + atmosphere(p, radius2);
-        color = mix(sky, color, coverage);
-    }
+    if (coverage < 1.0) color = mix(background,color,coverage);
     frag_color = vec4(color, 1.0);
 }

@@ -120,10 +120,16 @@ doesn't push the object off screen. Elsewhere, zoom follows the pointer.
 
 Click the ring or reach **2°** over the field to start a **1.4-second**
 flight. The camera centres the target before the close-up fades in.
+Keep scrolling through the transition. The part of a wheel movement
+beyond 2° carries into the 3D view, even in a single large scroll. The
+camera eases into the requested distance as the volume becomes visible.
 Right-click to fly back to the saved overview. A full return takes
 **0.9 seconds**. Scroll down during the approach or up during the return
 to retrace just the part you've travelled. Hold the left button to pause
-either flight and release to resume.
+either flight and release to resume. Keep scrolling down during the return
+to pull back beyond the saved field of view. Zoom in the overview and
+close-up settles over **180 ms**. Disabling animations makes the transitions
+immediate.
 
 Drag slowly across the Milky Way. The closest specks of light move
 faster than the dust lanes, while names and rings follow their catalogue
@@ -137,8 +143,7 @@ Try orbiting **M16** to see the dust pillars pass in front of each other,
 or **M31** to see a spiral disc edge-on. The wheel moves the camera between
 **0.7 and 30 model half-heights**, close enough to look through the gas.
 As you scroll, each wheel step adjusts the ongoing zoom, even when several
-steps arrive between frames. The camera eases to a stop over **180 ms**
-after the last step. The automatic sky tour pauses in a close-up and
+steps arrive between frames. The automatic sky tour pauses in a close-up and
 resumes on return.
 
 ### Surface maps
@@ -169,9 +174,10 @@ High-resolution images use more GPU memory. An 8192×4096 RGBA image alone is
 128 MiB before its mip chain; a complete chain adds approximately one third.
 Detail is loaded only when needed, retained for reuse and released with the
 material. Mipmaps and analytic longitude/pole gradients reduce shimmer when
-fine image features shrink on screen. Filtered artistic grain, crater-like
-patterns and cloud structure add material detail where appropriate; they are
-not new measured geography or a terrain mesh. Magnifying a finite image cannot
+fine image features shrink on screen. On the Moon globe the renderer also
+uses [measured radial displacement](astronomy-science.md#lunar-relief)
+to position the terrain and trace the horizon. Illustrative surface grain
+does not change those heights. Magnifying a finite image cannot
 reveal unlimited real-world detail.
 
 ## Sky catalogue and nebulae

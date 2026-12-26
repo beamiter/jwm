@@ -1,6 +1,7 @@
 //! Transient software-rasterizer path. The native frame cache always owns
 //! the composited result, including names and source credits at device scale.
 use super::procedural_wallpaper_cache::ProceduralFrameCache;
+use crate::backend::compositor_common::animated_wallpaper::CelestialBody;
 use glow::HasContext;
 use std::time::{Duration, Instant};
 
@@ -9,13 +10,16 @@ const REFINE_AFTER: Duration = Duration::from_millis(120);
 
 #[derive(Default)]
 pub(super) struct Refinement {
-    pending: Option<(String, Instant)>,
+    pending: Option<(String, CelestialBody, Instant)>,
 }
 
 impl Refinement {
-    pub(super) fn gesture(&mut self, now: Instant, group: Option<&str>) {
-        if let Some(group) = group {
-            let (name, last) = self.pending.get_or_insert_with(|| (String::new(), now));
+    pub(super) fn gesture(&mut self, now: Instant, target: Option<(&str, CelestialBody)>) {
+        if let Some((group, body)) = target {
+            let (name, material, last) = self
+                .pending
+                .get_or_insert_with(|| (String::new(), body, now));
+            *material = body;
             if name != group {
                 name.clear();
                 name.push_str(group);
@@ -26,14 +30,16 @@ impl Refinement {
         }
     }
 
-    pub(super) fn moving(&self, group: &str) -> bool {
-        self.pending.as_ref().is_some_and(|(name, _)| name == group)
+    pub(super) fn moving(&self, group: &str, body: CelestialBody) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(name, material, _)| name == group && *material == body)
     }
 
     pub(super) fn deadline(&self, now: Instant) -> Option<Duration> {
         self.pending
             .as_ref()
-            .map(|(_, last)| REFINE_AFTER.saturating_sub(now.saturating_duration_since(*last)))
+            .map(|(_, _, last)| REFINE_AFTER.saturating_sub(now.saturating_duration_since(*last)))
     }
 
     pub(super) fn take_due(&mut self, now: Instant) -> bool {
@@ -75,9 +81,23 @@ pub(super) fn observer_grid(
     Some([w, h].map(|v| (f64::from(v) / pitch).ceil() as u32))
 }
 
-pub(super) fn capacity(clips: impl Iterator<Item = Clip>) -> [u32; 2] {
+/// Globes have sharper silhouettes than diffuse sky fields. Keep at least
+/// one sample per three screen pixels in both axes even on very large panels.
+pub(super) fn globe_grid((_, _, w, h): Clip) -> Option<[u32; 2]> {
+    let pitch = ((f64::from(w) * f64::from(h)) / 518_400.).sqrt().min(3.);
+    if w < 2 || h < 2 || pitch < 1.25 {
+        return None;
+    }
+    Some([w, h].map(|v| (f64::from(v) / pitch).ceil() as u32))
+}
+
+pub(super) fn capacity(clips: impl Iterator<Item = (Clip, CelestialBody)>) -> [u32; 2] {
     clips
-        .filter_map(|clip| grid(clip, false).or_else(|| grid(clip, true)))
+        .filter_map(|(clip, body)| match body {
+            CelestialBody::Galaxy => grid(clip, false).or_else(|| grid(clip, true)),
+            CelestialBody::Earth | CelestialBody::Moon => globe_grid(clip),
+            _ => None,
+        })
         .fold([0, 0], |[x, y], [w, h]| [x.max(w), y.max(h)])
 }
 
@@ -147,14 +167,19 @@ mod tests {
         let mut r = Refinement::default();
         let t = Instant::now();
         assert!(r.deadline(t).is_none());
-        r.gesture(t, Some("east"));
-        assert!(r.moving("east") && !r.moving("west"));
-        r.gesture(t + Duration::from_millis(90), Some("east"));
+        r.gesture(t, Some(("east", CelestialBody::Galaxy)));
+        assert!(
+            r.moving("east", CelestialBody::Galaxy) && !r.moving("west", CelestialBody::Galaxy)
+        );
+        r.gesture(
+            t + Duration::from_millis(90),
+            Some(("east", CelestialBody::Galaxy)),
+        );
         assert!(!r.take_due(t + REFINE_AFTER));
         assert!(r.take_due(t + REFINE_AFTER * 2));
-        assert!(!r.moving("east"));
+        assert!(!r.moving("east", CelestialBody::Galaxy));
         assert!(r.deadline(t + REFINE_AFTER * 2).is_none());
-        r.gesture(t, Some("west"));
+        r.gesture(t, Some(("west", CelestialBody::Galaxy)));
         r.gesture(t, None);
         assert!(!r.take_due(t + REFINE_AFTER));
     }
@@ -174,6 +199,25 @@ mod tests {
     }
 
     #[test]
+    fn globe_motion_bounds_both_aspects_and_preserves_small_views() {
+        let full = (0, 0, 1920, 1080);
+        let portrait = (1920, 0, 2160, 3840);
+        assert_eq!(globe_grid(full), Some([960, 540]));
+        assert_eq!(globe_grid(portrait), Some([720, 1280]));
+        assert_eq!(globe_grid((0, 0, 1024, 768)), None);
+        assert_eq!(
+            capacity(
+                [
+                    (full, CelestialBody::Earth),
+                    (portrait, CelestialBody::Moon)
+                ]
+                .into_iter()
+            ),
+            [960, 1280]
+        );
+    }
+
+    #[test]
     fn mixed_output_grids_fit_one_target_without_upscaling_small_views() {
         let clips = [
             (0, 0, 5120, 1440),
@@ -181,7 +225,7 @@ mod tests {
             (0, 1440, 641, 479),
             (0, 0, 420, 420),
         ];
-        let [max_w, max_h] = capacity(clips.into_iter());
+        let [max_w, max_h] = capacity(clips.into_iter().map(|clip| (clip, CelestialBody::Galaxy)));
         for clip in clips {
             for volume in [false, true] {
                 if let Some([cols, rows]) = grid(clip, volume) {
