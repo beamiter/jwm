@@ -1977,7 +1977,10 @@ mod tests {
         assert!(indices("-type:color type:color").is_empty());
         assert_eq!(indices("-task -kind:demo"), [3]);
         assert_eq!(indices("--type:link"), [1]);
-        assert_eq!(indices("原文：-type:link"), [2, 1]);
+        // Both copies contain the literal substring. The picker keeps
+        // the more recent "--type:link" first, even for an exact older copy.
+        assert_eq!(indices("原文：-type:link"), [1, 2]);
+        assert_eq!(indices("literal:--type:link"), [1]);
         assert_eq!(
             ClipboardQuery::parse("-type:link －类型：链接")
                 .fields
