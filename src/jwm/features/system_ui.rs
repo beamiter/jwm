@@ -2643,10 +2643,7 @@ impl SystemUiState {
         };
         let query = search.unwrap_or_default();
         let normalized = query.to_lowercase();
-        let terms: Vec<_> = normalized
-            .split_whitespace()
-            .map(super::notifications::SearchTerm::parse)
-            .collect();
+        let filter = super::notifications::NotificationSearch::parse(&normalized);
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = records
             .into_iter()
@@ -2655,7 +2652,7 @@ impl SystemUiState {
                     .as_ref()
                     .is_none_or(|scope| scope.app == record.app)
             })
-            .filter(|record| super::notifications::matches_search(record, &terms))
+            .filter(|record| filter.as_ref().is_some_and(|f| f.matches(record)))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
                 let sender = center.sender_mute(record, now_unix_ms);
@@ -11517,6 +11514,65 @@ mod tests {
             "app:build body:failed",
         ] {
             assert_eq!(result(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn notification_search_quotes_phrases_and_excludes_fields_without_crossing_boundaries() {
+        use crate::jwm::features::notifications::{NotificationCenter, NotificationRequest};
+
+        let mut center = NotificationCenter::new();
+        let mut post = |app: &str, title: &str, body: &str, urgency, suppressed| {
+            center.push(
+                &NotificationRequest {
+                    app: app.into(),
+                    summary: title.into(),
+                    body: body.into(),
+                    urgency,
+                    ..Default::default()
+                },
+                1_000,
+                suppressed,
+            )
+        };
+        let ready = post("Build System", "Release ready", "项目 报告", 1, false);
+        let draft = post("Build System", "Release draft ready", "项目 报告", 0, true);
+        let other = post("Build", "System release", "App:mail -draft", 2, false);
+        let result = |query: &str| {
+            SystemUiState::notification_rows(&center, 2_000, Some(query.into()))
+                .selected_notification_cursor()
+                .map(|(id, _)| id)
+        };
+        for input in [
+            r#"APP:"build system" title:"release ready""#,
+            "应用：“build system” 正文：“项目 报告” －状态：免打扰",
+            r#""build system" -draft -has:actions"#,
+            "is:normal -is:critical",
+            "状态：普通",
+        ] {
+            assert_eq!(result(input), Some(ready), "{input}");
+        }
+        assert_eq!(result("is:low"), Some(draft));
+        assert_eq!(result("状态：低"), Some(draft));
+        assert_eq!(result(r#""app:mail" "-draft""#), Some(other));
+        assert_eq!(result("text:-draft -app:mail"), Some(other));
+        assert_eq!(result(r#"-app:"build system""#), Some(other));
+        for invalid in [
+            r#""system release ready""#,
+            "-",
+            "－",
+            "-title:",
+            "title: foo",
+            r#"-app:"build system"#,
+            "正文：“项目",
+            r#""test"rest"#,
+            r#"-"" "#,
+            "-is:unknown",
+            "－有：未知",
+            "-has:",
+            "is:critical -is:critical",
+        ] {
+            assert_eq!(result(invalid), None, "{invalid}");
         }
     }
 

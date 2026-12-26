@@ -45,6 +45,7 @@ pub mod recording_plan;
 pub mod resources;
 pub mod screenshot;
 pub(crate) mod scroll_screenshot;
+mod search_terms;
 pub mod session;
 pub mod shell_hub;
 pub mod switcher;

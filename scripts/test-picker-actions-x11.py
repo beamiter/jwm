@@ -251,7 +251,9 @@ mv "$HOME/args.tmp" "$HOME/args"
                 "app": "Build", "title": "Update", "body": "CD 1",
                 "actions": ["later", "Later", "restart", "Restart"]
             })["data"]["id"]
-            FIXTURE.command(ipc, "notify", {"title": "Other"})
+            newer = FIXTURE.command(ipc, "notify", {
+                "app": "Chat", "title": "Other update", "body": "CD 1"
+            })["data"]["id"]
             key("alt+F11")
             wait(lambda: panel() == "notification_center", "notification center")
             key("slash")
@@ -264,6 +266,23 @@ mv "$HOME/args.tmp" "$HOME/args"
             type_text("app:build title:update body:cd 1")
             wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
                  "match explicit notification fields")
+            # Both rows contain the phrase. An unfinished exclusion must not
+            # leave a live action or dismiss a row. Completing it skips Chat.
+            key("ctrl+u")
+            type_text('title:update body:"cd 1"')
+            key("Home")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == newer,
+                 "newest matching phrase")
+            type_text(' -title:"other')
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                 "unfinished quoted exclusion")
+            key("Delete")
+            key("Return")
+            type_text('"')
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                 "completed quoted exclusion")
+            assert any(row["id"] == newer
+                       for row in FIXTURE.query(ipc, "get_notifications")["notifications"])
             # A replacement leaves the search. The other result must not
             # inherit Delete or Enter, even when it is now the only row.
             other = FIXTURE.command(ipc, "notify", {

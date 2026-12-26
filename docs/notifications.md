@@ -143,13 +143,23 @@ whose titles mention a backup. Every condition must match.
 | `title:backup`, `标题：备份` | Title |
 | `body:failed`, `正文：失败` | Message body, including text beyond the preview |
 | `is:critical`, `状态：紧急` | Critical urgency |
+| `is:normal`, `状态：普通` | Normal urgency |
+| `is:low`, `状态：低` | Low urgency |
 | `is:muted`, `状态：免打扰` | Toast suppressed by Do Not Disturb or a temporary sender mute |
 | `has:actions`, `有：操作` | At least one action button |
 | `text:app:mail`, `文本：app:mail` | Literal `app:mail` anywhere in the sender, title or body |
 
-Both `:` and `：` work. A field takes one word. Repeat a field to match
-multiple words in it. URLs and other unrecognized prefixes remain ordinary
-text. Empty fields and unsupported values for `is` or `has` yield no results.
+Quote a phrase to match the words together in one field. Prefix a term
+with `-` or `－` to exclude it. For example,
+`app:"Build System" -title:draft -is:muted` finds messages from Build System
+whose titles omit “draft” and whose toasts were not suppressed.
+Chinese punctuation works too, as in `应用：“构建 服务” －标题：草稿`.
+
+Repeat a field to match words in any order. URLs and unknown prefixes
+remain ordinary text. Quote the whole term to find a literal `"-draft"`
+or `"app:mail"`. An unfinished phrase, a bare minus, an empty field or
+an unsupported `is` or `has` value leaves no result selected, even in
+an exclusion.
 
 If a sender withdraws or updates the selected notification and it drops
 out of the results, the highlight clears. Select another result with

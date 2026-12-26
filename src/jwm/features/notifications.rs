@@ -696,21 +696,29 @@ impl NotificationCenter {
         self.records.iter().rev()
     }
 
-    /// Groups follow their newest member. Unidentified senders stay separate.
-    pub(crate) fn grouped_recent(&self) -> Vec<&NotificationRecord> {
-        let recent: Vec<_> = self.recent().collect();
-        let mut seen = std::collections::HashSet::new();
-        let mut grouped = Vec::with_capacity(recent.len());
-        for record in &recent {
+    /// Emit each sender once in newest-first order. Only the expanded
+    /// group needs a second pass to gather its members. Empty or truncated
+    /// names cannot identify a sender and always keep their own rows.
+    pub(super) fn grouped_recent(
+        &self,
+        expanded: Option<u32>,
+        selected: Option<u32>,
+    ) -> Vec<&NotificationRecord> {
+        let expanded = expanded.and_then(|id| self.get(id));
+        let selected = selected.and_then(|id| self.get(id));
+        let mut seen = std::collections::HashSet::with_capacity(self.len());
+        let mut grouped = Vec::with_capacity(self.len());
+        for record in self.recent() {
             if !groupable_sender(&record.app) {
-                grouped.push(*record);
+                grouped.push(record);
             } else if seen.insert(record.app.as_str()) {
-                grouped.extend(
-                    recent
-                        .iter()
-                        .copied()
-                        .filter(|other| other.app == record.app),
-                );
+                if expanded.is_some_and(|r| r.app == record.app) {
+                    grouped.extend(self.recent().filter(|r| r.app == record.app));
+                } else {
+                    // If a newer post lands in the selected stack, keep
+                    // Enter on the exact message the user was reading.
+                    grouped.push(selected.filter(|r| r.app == record.app).unwrap_or(record));
+                }
             }
         }
         grouped
@@ -847,56 +855,69 @@ pub fn urgency_icon(urgency: u8) -> &'static str {
     }
 }
 
-/// Terms borrow their values from the normalized query for the whole list.
-pub(super) enum SearchTerm<'a> {
-    App(&'a str),
-    Title(&'a str),
-    Body(&'a str),
-    Text(&'a str),
-    Critical,
-    Muted,
-    Actions,
-    Invalid,
+#[derive(Clone, Copy)]
+enum SearchField {
+    App,
+    Title,
+    Body,
+    Text,
+    State,
+    Has,
 }
 
-impl<'a> SearchTerm<'a> {
-    pub(super) fn parse(word: &'a str) -> Self {
-        match word.split_once([':', '：']) {
-            Some(("app" | "应用" | "发送者", value)) => Self::App(value),
-            Some(("title" | "标题", value)) => Self::Title(value),
-            Some(("body" | "正文", value)) => Self::Body(value),
-            Some(("text" | "文本", value)) => Self::Text(value),
-            Some(("is" | "状态", "critical" | "紧急")) => Self::Critical,
-            Some(("is" | "状态", "muted" | "免打扰")) => Self::Muted,
-            Some(("has" | "有", "actions" | "操作")) => Self::Actions,
-            Some(("is" | "状态" | "has" | "有", _)) => Self::Invalid,
-            _ => Self::Text(word),
-        }
+/// Parse once per edit, before walking any history. A missing or invalid
+/// value must never turn a negated field into a match for the whole list.
+pub(super) struct NotificationSearch<'a> {
+    terms: Vec<super::search_terms::Term<'a, SearchField>>,
+}
+
+impl<'a> NotificationSearch<'a> {
+    pub(super) fn parse(normalized: &'a str) -> Option<Self> {
+        use SearchField::*;
+        let mut terms = super::search_terms::parse(normalized, |key| match key {
+            "app" | "应用" | "发送者" => Some(App),
+            "title" | "标题" => Some(Title),
+            "body" | "正文" => Some(Body),
+            "text" | "文本" => Some(Text),
+            "is" | "状态" => Some(State),
+            "has" | "有" => Some(Has),
+            _ => None,
+        })?;
+        // Reject by metadata before allocating any lowercased text, even
+        // when the user appends the condition after a long phrase.
+        terms.sort_unstable_by_key(|t| !matches!(t.field, Some(State | Has)));
+        Some(Self { terms })
     }
-}
 
-/// Ignore changing age labels and opaque action identifiers. Fold a field at
-/// most once per record, and skip all text work on metadata-only queries.
-pub(super) fn matches_search(record: &NotificationRecord, terms: &[SearchTerm<'_>]) -> bool {
-    use SearchTerm::*;
-    let app = std::cell::OnceCell::new();
-    let title = std::cell::OnceCell::new();
-    let body = std::cell::OnceCell::new();
-    let app = || app.get_or_init(|| record.app.to_lowercase());
-    let title = || title.get_or_init(|| record.summary.to_lowercase());
-    let body = || body.get_or_init(|| record.body.to_lowercase());
-    terms.iter().all(|term| match *term {
-        App(s) => !s.is_empty() && app().contains(s),
-        Title(s) => !s.is_empty() && title().contains(s),
-        Body(s) => !s.is_empty() && body().contains(s),
-        Text(s) => {
-            !s.is_empty() && (app().contains(s) || title().contains(s) || body().contains(s))
-        }
-        Critical => record.urgency == 2,
-        Muted => record.suppressed,
-        Actions => !record.actions.is_empty(),
-        Invalid => false,
-    })
+    /// Ignore changing age labels and opaque action identifiers. Fold a
+    /// field at most once and never match a phrase across field boundaries.
+    pub(super) fn matches(&self, record: &NotificationRecord) -> bool {
+        use SearchField::*;
+        let app = std::cell::OnceCell::new();
+        let title = std::cell::OnceCell::new();
+        let body = std::cell::OnceCell::new();
+        let app = || app.get_or_init(|| record.app.to_lowercase());
+        let title = || title.get_or_init(|| record.summary.to_lowercase());
+        let body = || body.get_or_init(|| record.body.to_lowercase());
+        self.terms.iter().all(|term| {
+            let value = term.value;
+            let found = match (term.field, value) {
+                (Some(App), _) => app().contains(value),
+                (Some(Title), _) => title().contains(value),
+                (Some(Body), _) => body().contains(value),
+                (Some(Text) | None, _) => {
+                    app().contains(value) || title().contains(value) || body().contains(value)
+                }
+                (Some(State), "critical" | "紧急") => record.urgency == 2,
+                (Some(State), "normal" | "普通") => record.urgency == 1,
+                (Some(State), "low" | "低") => record.urgency == 0,
+                (Some(State), "muted" | "免打扰") => record.suppressed,
+                (Some(Has), "actions" | "操作") => !record.actions.is_empty(),
+                (Some(State | Has), _) => return false,
+            };
+            found != term.excluded
+        })
+    }
 }
 
 /// One notification-center row: icon, app/summary, body preview, and age.
@@ -3202,18 +3223,53 @@ mod tests {
                 false,
             ));
         }
-        assert_eq!(
+        let groups = |expanded, selected| {
             center
-                .grouped_recent()
+                .grouped_recent(expanded, selected)
                 .iter()
                 .map(|r| r.id)
-                .collect::<Vec<_>>(),
-            [ids[5], ids[1], ids[4], ids[3], ids[0], ids[2]]
+                .collect::<Vec<_>>()
+        };
+        let collapsed = [ids[5], ids[4], ids[3], ids[2]];
+        assert_eq!(groups(None, None), collapsed);
+        assert_eq!(groups(Some(u32::MAX), Some(u32::MAX)), collapsed);
+        assert_eq!(
+            groups(Some(ids[1]), None),
+            [ids[5], ids[1], ids[4], ids[3], ids[2]]
+        );
+        assert_eq!(
+            groups(Some(ids[3]), Some(ids[1])),
+            [ids[1], ids[4], ids[3], ids[0], ids[2]]
+        );
+        assert_eq!(
+            groups(Some(ids[0]), Some(ids[0])),
+            [ids[5], ids[4], ids[3], ids[0], ids[2]]
         );
         assert!(!groupable_sender(""));
         let truncated = format!("{}…", "x".repeat(MAX_TEXT_CHARS - 1));
         assert!(!groupable_sender(&truncated));
         assert!(groupable_sender("Mail…"));
+    }
+
+    #[test]
+    fn ambiguous_senders_never_collapse_or_collect_each_other() {
+        let mut center = NotificationCenter::new();
+        let truncated = "x".repeat(MAX_TEXT_CHARS + 1);
+        for (i, app) in ["", &truncated, "", &truncated].into_iter().enumerate() {
+            center.push(
+                &NotificationRequest {
+                    app: app.into(),
+                    ..Default::default()
+                },
+                i as u64,
+                false,
+            );
+        }
+        let all: Vec<_> = center.recent().collect();
+        assert_eq!(center.grouped_recent(None, None), all);
+        for record in &all {
+            assert_eq!(center.grouped_recent(Some(record.id), Some(record.id)), all);
+        }
     }
 
     #[test]

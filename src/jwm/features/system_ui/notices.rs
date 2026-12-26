@@ -51,26 +51,7 @@ impl NoticeView {
         if !self.grouped || search {
             return center.recent().collect();
         }
-        let expanded = self.expanded.and_then(|id| center.get(id));
-        let selected = keep.and_then(|id| center.get(id));
-        let mut previous = None;
-        let mut records = center.grouped_recent();
-        records.retain(|record| {
-            if !notifications::groupable_sender(&record.app)
-                || expanded.is_some_and(|r| r.app == record.app)
-            {
-                return true;
-            }
-            // Retain the actual selected member if a newer post lands in
-            // its stack. Enter must not silently change its target.
-            if let Some(current) = selected.filter(|r| r.app == record.app) {
-                return current.id == record.id;
-            }
-            let first = previous != Some(record.app.as_str());
-            previous = Some(record.app.as_str());
-            first
-        });
-        records
+        center.grouped_recent(self.expanded, keep)
     }
 }
 
@@ -464,13 +445,11 @@ impl SystemUiState {
         };
         // Count matching messages before grouping, even if the selected
         // representative of a stack is a newer, routine notification.
-        let count = |term| {
-            let terms = [term];
-            center
-                .recent()
-                .filter(|r| notifications::matches_search(r, &terms))
-                .count()
-        };
+        let (mut urgent, mut actionable) = (0, 0);
+        for record in center.recent() {
+            urgent += usize::from(record.urgency == 2);
+            actionable += usize::from(!record.actions.is_empty());
+        }
         Some(NoticeBoard {
             metrics,
             rows: visible,
@@ -479,8 +458,8 @@ impl SystemUiState {
             searching,
             scoped: self.notice_scope().is_some(),
             confirming,
-            urgent: count(notifications::SearchTerm::Critical),
-            actionable: count(notifications::SearchTerm::Actions),
+            urgent,
+            actionable,
             message,
         })
     }

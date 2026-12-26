@@ -5,6 +5,20 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Notification history
+
+- In **Alt+F11**, press **Ctrl+F** and try `app:"Build System" -is:muted`
+  to search for a phrase and exclude quiet messages. Use `is:normal` or
+  `is:low` to filter by urgency. An unfinished filter clears the selection
+  until the query is complete.
+
+### Desktop performance
+
+- Window searches skip unused fields. In the grouped **Alt+Tab** view,
+  JWM counts matches for all visible applications in one pass.
+- The Dock reuses unchanged window data and settings during pointer
+  movement. Long screenshots skip alignments that cannot match the page.
+
 ### Clipboard history
 
 - In **Ctrl+Alt+V**, choose **Colors** or type `类型：颜色` to find copied

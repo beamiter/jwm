@@ -12,13 +12,7 @@ pub(super) enum WindowField {
     State,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WindowTerm<'a> {
-    pub(super) field: Option<WindowField>,
-    pub(super) value: &'a str,
-    pub(super) excluded: bool,
-    pub(super) quoted: bool,
-}
+pub(super) type WindowTerm<'a> = super::search_terms::Term<'a, WindowField>;
 
 impl WindowTerm<'_> {
     /// Both the query and the window fields are already case folded. Keep
@@ -39,62 +33,16 @@ impl WindowTerm<'_> {
     }
 }
 
-/// Leave unknown prefixes intact, including URLs and times. A quoted term
-/// may contain a literal field name, leading minus, or whitespace.
-fn field_prefix(input: &str) -> Option<(WindowField, &str)> {
-    let end = input.find(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))?;
-    let key = match &input[..end] {
-        "title" | "标题" => WindowField::Title,
-        "class" | "类名" => WindowField::Class,
-        "instance" | "实例" => WindowField::Instance,
-        "tag" | "标签" | "工作区" => WindowField::Tag,
-        "screen" | "屏幕" => WindowField::Screen,
-        "is" | "状态" => WindowField::State,
-        _ => return None,
-    };
-    Some((key, input[end..].strip_prefix([':', '：'])?))
-}
-
-pub(super) fn window_terms(mut input: &str) -> Option<Vec<WindowTerm<'_>>> {
-    let mut terms = Vec::new();
-    loop {
-        input = input.trim_start();
-        if input.is_empty() {
-            return Some(terms);
-        }
-        let excluded = input.strip_prefix(['-', '－']);
-        input = excluded.unwrap_or(input);
-        let (field, remaining) = match field_prefix(input) {
-            Some((field, rest)) => (Some(field), rest),
-            None => (None, input),
-        };
-        input = remaining;
-        let mut chars = input.chars();
-        let closing = match chars.next()? {
-            '"' => Some('"'),
-            '“' => Some('”'),
-            _ => None,
-        };
-        let (value, rest) = if let Some(close) = closing {
-            let (value, rest) = chars.as_str().split_once(close)?;
-            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-                return None;
-            }
-            (value, rest)
-        } else {
-            input.split_at(input.find(char::is_whitespace).unwrap_or(input.len()))
-        };
-        if value.trim().is_empty() {
-            return None;
-        }
-        terms.push(WindowTerm {
-            field,
-            value,
-            excluded: excluded.is_some(),
-            quoted: closing.is_some(),
-        });
-        input = rest;
-    }
+pub(super) fn window_terms(input: &str) -> Option<Vec<WindowTerm<'_>>> {
+    super::search_terms::parse(input, |key| match key {
+        "title" | "标题" => Some(WindowField::Title),
+        "class" | "类名" => Some(WindowField::Class),
+        "instance" | "实例" => Some(WindowField::Instance),
+        "tag" | "标签" | "工作区" => Some(WindowField::Tag),
+        "screen" | "屏幕" => Some(WindowField::Screen),
+        "is" | "状态" => Some(WindowField::State),
+        _ => None,
+    })
 }
 
 pub(super) struct TextFilter<'a>(Option<Vec<WindowTerm<'a>>>);
