@@ -9601,6 +9601,10 @@ mod tests {
             (keys::KEY_d, Mods::empty(), false, "is:pinned Cd", Some(3)),
             (keys::KEY_Tab, ctrl, false, "type:link Cd", Some(1)),
             (keys::KEY_Tab, ctrl, false, "type:image Cd", None),
+            (keys::KEY_Tab, ctrl, false, "is:multiline Cd", None),
+            (keys::KEY_Tab, ctrl, false, "type:color Cd", None),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, "is:multiline Cd", None),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, "type:image Cd", None),
             (keys::KEY_ISO_Left_Tab, ctrl, false, "type:link Cd", Some(1)),
             (
                 keys::KEY_Tab,

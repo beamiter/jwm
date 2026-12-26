@@ -730,6 +730,7 @@ pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
 enum ClipboardField {
     Pinned(bool),
     Image(bool),
+    Color,
     Link,
     Multiline,
 }
@@ -759,7 +760,7 @@ impl ClipboardQuery {
     /// Read just the optional leading field. The query remains the only
     /// state, so edits, pasted fields and both input paths always agree.
     pub(super) fn scope(query: &str) -> Option<(ClipboardScope, &str)> {
-        use ClipboardField::{Image, Link, Multiline, Pinned};
+        use ClipboardField::{Color, Image, Link, Multiline, Pinned};
         if !query.contains([':', '：']) {
             return Some((ClipboardScope::All, query));
         }
@@ -770,6 +771,7 @@ impl ClipboardQuery {
             Some(Pinned(false)) => (ClipboardScope::Unpinned, rest),
             Some(Image(true)) => (ClipboardScope::Images, rest),
             Some(Image(false)) => (ClipboardScope::Text, rest),
+            Some(Color) => (ClipboardScope::Colors, rest),
             Some(Link) => (ClipboardScope::Links, rest),
             Some(Multiline) => (ClipboardScope::Multiline, rest),
         };
@@ -802,6 +804,7 @@ impl ClipboardQuery {
             ClipboardScope::Links => "type:link ",
             ClipboardScope::Images => "type:image ",
             ClipboardScope::Multiline => "is:multiline ",
+            ClipboardScope::Colors => "type:color ",
             ClipboardScope::Text => "type:text ",
             ClipboardScope::Unpinned => "is:unpinned ",
         };
@@ -837,6 +840,7 @@ impl ClipboardQuery {
                 Some(("type" | "类型", "text" | "文本")) => {
                     fields.push(ClipboardField::Image(false))
                 }
+                Some(("type" | "类型", "color" | "颜色")) => fields.push(ClipboardField::Color),
                 Some(("type" | "类型", "link" | "链接")) => fields.push(ClipboardField::Link),
                 Some(("is" | "状态", "multiline" | "多行")) => {
                     fields.push(ClipboardField::Multiline)
@@ -860,6 +864,9 @@ impl ClipboardQuery {
         if !self.fields.iter().all(|field| match field {
             ClipboardField::Pinned(value) => *value == pinned,
             ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
+            ClipboardField::Color => {
+                matches!(entry, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
+            }
             ClipboardField::Link => {
                 matches!(entry, ClipboardEntry::Text { text, .. } if web_link(text))
             }
@@ -1827,6 +1834,7 @@ mod tests {
             "type:link ",
             "type:image ",
             "is:multiline ",
+            "type:color ",
             "type:text ",
             "is:unpinned ",
             "",
@@ -1884,6 +1892,46 @@ mod tests {
             assert!(!filter.matches(&text, false));
             assert!(!filter.matches(image, true));
         }
+    }
+
+    #[test]
+    fn color_filter_follows_the_preview_parser_and_preserves_literal_searches() {
+        let mut history = ClipboardHistory::new();
+        for text in [
+            "#AbC8",
+            " rgb(1, 2, 3) ",
+            "HSLA(90, 50%, 50%, 0.5)",
+            "#abcdefg",
+            "rgba(256, 0, 0, 1)",
+            "type:color #abc",
+            "https://example.org/#abc",
+        ] {
+            assert!(history.record(text, 1));
+        }
+        history.record_png(&sample_png(1, 1, 0), 1);
+        history.toggle_pin(7).unwrap();
+        for query in ["TYPE:COLOR", "类型：颜色", "type：颜色 类型:color"] {
+            let rows = history.picker_rows(query).collect::<Vec<_>>();
+            assert_eq!(rows.len(), 3);
+            assert!(
+                rows.iter()
+                    .all(|(_, id, _)| history.detail(*id, 0).unwrap().category == "Color")
+            );
+        }
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(index, _, _)| index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("状态：置顶 type:color #abc"), [7]);
+        assert_eq!(indices("类型：颜色 is:unpinned rgb"), [6]);
+        assert!(indices("type:color type:image").is_empty());
+        assert_eq!(indices("原文：type:color"), [2]);
+        assert_eq!(
+            ClipboardQuery::scope("类型：颜色　色"),
+            Some((ClipboardScope::Colors, "色"))
+        );
     }
 
     #[test]

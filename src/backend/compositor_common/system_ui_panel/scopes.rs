@@ -51,17 +51,19 @@ pub enum ClipboardScope {
     Links,
     Images,
     Multiline,
+    Colors,
     Text,
     Unpinned,
 }
 
 impl ClipboardScope {
-    pub(crate) const ORDER: [Self; 7] = [
+    pub(crate) const ORDER: [Self; 8] = [
         Self::All,
         Self::Pinned,
         Self::Links,
         Self::Images,
         Self::Multiline,
+        Self::Colors,
         Self::Text,
         Self::Unpinned,
     ];
@@ -77,6 +79,7 @@ impl ClipboardScope {
             Self::Links => "Links",
             Self::Images => "Images",
             Self::Multiline => "Multiline",
+            Self::Colors => "Colors",
             Self::Text => "Text",
             Self::Unpinned => "Unpinned",
         }

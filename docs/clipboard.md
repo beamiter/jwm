@@ -137,8 +137,13 @@ shortcut assigned to a panel or screenshot still takes precedence.
 
 ## Copy a color in another format
 
-Select a standalone color to see its swatch and opacity. Click one of
-the three values under the swatch, or use **F1** for HEX, **F2** for RGB
+Choose **Colors** or type `类型：颜色` to find standalone color values
+from your history. A note mentioning a color, such as `border: #abc`,
+stays in **Text**. To narrow the list, try `type:color #` for hex codes
+or `is:pinned type:color` for colors you pinned.
+
+Select a color to see its swatch and opacity. Click one of the three
+values under the swatch, or use **F1** for HEX, **F2** for RGB
 or **F3** for HSL. The keys also work when the screen is too narrow for
 the preview. A custom panel or screenshot shortcut takes precedence.
 
@@ -174,8 +179,8 @@ keeps your filter and the system clipboard stays unchanged.
 
 ## Find a copy
 
-Choose **All**, **Pinned**, **Links**, **Images**, **Multiline**, **Text**
-or **Unpinned** above the search box. On narrow screens, use the arrows
+Choose **All**, **Pinned**, **Links**, **Images**, **Multiline**, **Colors**,
+**Text** or **Unpinned** above the search box. On narrow screens, use the arrows
 beside the current filter. The controls stay available when nothing
 matches. Press and release on the same control to apply it. Drag away
 or start typing to cancel the click.
@@ -186,8 +191,8 @@ copy. The highlighted copy stays selected if it still matches. Changing
 filters leaves the system clipboard untouched.
 
 Press **Ctrl+Tab** to show pinned copies, then press it again to show
-links. Keep going for images, multiline text, all text, unpinned copies
-and finally all copies. **Ctrl+Shift+Tab** goes back one filter. The active
+links. Keep going for images, multiline text, colors, all text, unpinned
+copies and finally all copies. **Ctrl+Shift+Tab** goes back one filter. The active
 field appears in the search box, so you can keep typing.
 
 Both controls change a single field at the start of the query. The filter
@@ -207,6 +212,7 @@ Combine any of these fields with a phrase. Every field must match.
 | `type:image` | `类型：图片` | PNG images |
 | `type:text` | `类型：文本` | Text, including text that mentions an image |
 | `type:link` | `类型：链接` | A single HTTP or HTTPS address |
+| `type:color` | `类型：颜色` | A standalone HEX, RGB(A) or HSL(A) value with a [color preview](#copy-a-color-in-another-format) |
 | `is:multiline` | `状态：多行` | Copies with two or more lines, as counted in the row label |
 
 Use `type:link guide` to find a copied web address or `状态：多行 项目`

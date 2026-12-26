@@ -5523,6 +5523,41 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_color_tab_keeps_the_search_and_targets_the_original_copy() {
+        use crate::backend::api::{ClipboardScope, SearchScope};
+        use crate::jwm::features::SystemUiState;
+
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.clipboard.record("#aBc8", 1);
+        jwm.features.clipboard.record("note #abc", 2);
+        jwm.features.clipboard.record("#fff", 3);
+        let history = &jwm.features.clipboard;
+        jwm.features.system_ui = SystemUiState::clipboard_picker(history);
+        for ch in "AbC".chars() {
+            jwm.features.system_ui.push_clipboard_query(ch, history);
+        }
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        let before = jwm.clipboard_json();
+        backend.system_ui_hit =
+            SystemUiHitTarget::SearchScope(SearchScope::Clipboard(ClipboardScope::Colors));
+        capture_press(&mut jwm, &mut backend, 20., 14.);
+        capture_release(&mut jwm, &mut backend, 20., 14.);
+        let panel = &jwm.features.system_ui;
+        assert_eq!(panel.clipboard_query(), Some("type:color AbC"));
+        assert_eq!(panel.selected_clipboard(), Some(2));
+        assert_eq!(panel.overlay_parts().items.len(), 1);
+        assert_eq!(
+            panel
+                .clipboard_detail(&jwm.features.clipboard)
+                .unwrap()
+                .category,
+            "Color"
+        );
+        assert_eq!(jwm.clipboard_json(), before);
+    }
+
+    #[test]
     fn clipboard_scope_click_preserves_the_copy_and_cannot_cross_a_prompt_or_picker() {
         use crate::backend::api::{
             ClipboardScope::{All, Links, Text},

@@ -5,6 +5,13 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Clipboard history
+
+- In **Ctrl+Alt+V**, choose **Colors** or type `类型：颜色` to find copied
+  color values. Try `is:pinned type:color` to see your pinned palette.
+- Editing a search reuses the line counts and thumbnail keys of matching
+  copies, reducing work on long text and large screenshot histories.
+
 ### Remote Control Hub
 
 - Filter computers by route and list. Try `in:saved via:relay is:online`
