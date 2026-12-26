@@ -88,7 +88,7 @@ pub use archive::{
     extract_archive_checkpointed, extract_archive_durable, read_archive_preview,
 };
 #[cfg(target_os = "linux")]
-pub use checksum::{ChecksumError, FileDigest, file_sha256};
+pub use checksum::{ChecksumError, ContentSample, FileDigest, file_sha256};
 #[cfg(target_os = "linux")]
 pub use content_verify::{
     ContentMatch, ContentSelection, ContentVerifyError, compare_regular_content,

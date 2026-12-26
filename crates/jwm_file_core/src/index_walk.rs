@@ -211,6 +211,28 @@ pub(crate) fn open_indexed_parent(
     expected_kind: FileKind,
     cancel: &Cancellation,
 ) -> Result<DirectoryHandle, ListError> {
+    open_indexed_pair(
+        displayed_root,
+        expected_root,
+        relative,
+        expected_parent,
+        expected_item,
+        expected_kind,
+        cancel,
+    )
+    .map(|(parent, _)| parent)
+}
+
+/// Keep the exact metadata-only leaf FD across a subsequent content read.
+pub(crate) fn open_indexed_pair(
+    displayed_root: &Path,
+    expected_root: FileIdentity,
+    relative: &Path,
+    expected_parent: FileIdentity,
+    expected_item: FileIdentity,
+    expected_kind: FileKind,
+    cancel: &Cancellation,
+) -> Result<(DirectoryHandle, OwnedFd), ListError> {
     if !matches!(expected_kind, FileKind::Regular | FileKind::Directory)
         || !displayed_root.is_absolute()
         || relative.as_os_str().is_empty()
@@ -271,12 +293,15 @@ pub(crate) fn open_indexed_parent(
         if identity(&info) != expected_item || kind(&info) != expected_kind {
             return Err(stale());
         }
-        Ok(())
+        Ok(fd)
     };
     let fd = open_parent(&root)?;
-    verify_leaf(&fd)?;
+    let leaf = verify_leaf(&fd)?;
     cancel.check()?;
-    DirectoryHandle::from_directory_fd(fd).map_err(failure)
+    Ok((
+        DirectoryHandle::from_directory_fd(fd).map_err(failure)?,
+        leaf,
+    ))
 }
 
 fn visit_local_index_with_open(

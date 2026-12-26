@@ -1,7 +1,8 @@
 //! Cancellable, identity-verified SHA-256 digest for one local regular file.
 use crate::{
-    Cancellation, FileIdentity,
+    Cancellation, FileIdentity, FileKind, IndexedLocation, ListError,
     copy::{content_observation, fd_path},
+    index_walk::open_indexed_pair,
 };
 use rustix::fs::{self, FileType, Mode, OFlags};
 use sha2::Digest;
@@ -9,15 +10,25 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const SAMPLE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileDigest {
     pub sha256: [u8; 32],
     pub bytes: u64,
+}
+
+/// A read-only shortcut for grouping files of equal size. Only a complete
+/// digest can be used to report matching contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentSample {
+    Complete(FileDigest),
+    Edges([u8; 32]),
 }
 
 impl FileDigest {
@@ -90,7 +101,30 @@ pub fn file_sha256(
         return Err(ChecksumError::Changed);
     }
     let before = content_observation(&before_stat);
-    let mut reader = File::open(fd_path(&pin))?;
+    let digest = digest_reader(File::open(fd_path(&pin))?, cancel)?;
+    let after_stat = fs::fstat(&pin).map_err(io::Error::from)?;
+    if content_observation(&after_stat) != before
+        || u64::try_from(after_stat.st_size) != Ok(digest.bytes)
+    {
+        return Err(ChecksumError::Changed);
+    }
+    let current = fs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| ChecksumError::Changed)?;
+    let current_stat = fs::fstat(&current).map_err(|_| ChecksumError::Changed)?;
+    if current_stat.st_dev != expected.device
+        || current_stat.st_ino != expected.inode
+        || FileType::from_raw_mode(current_stat.st_mode) != FileType::RegularFile
+    {
+        return Err(ChecksumError::Changed);
+    }
+    Ok(digest)
+}
+
+fn digest_reader(mut reader: File, cancel: &Cancellation) -> Result<FileDigest, ChecksumError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK_BYTES];
     let mut total = 0u64;
@@ -108,28 +142,95 @@ pub fn file_sha256(
     if cancel.check().is_err() {
         return Err(ChecksumError::Cancelled);
     }
-    let after_stat = fs::fstat(&pin).map_err(io::Error::from)?;
-    if content_observation(&after_stat) != before || u64::try_from(after_stat.st_size) != Ok(total)
-    {
-        return Err(ChecksumError::Changed);
-    }
-    let current = fs::open(
-        path,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| ChecksumError::Changed)?;
-    let current_stat = fs::fstat(&current).map_err(|_| ChecksumError::Changed)?;
-    if current_stat.st_dev != expected.device
-        || current_stat.st_ino != expected.inode
-        || FileType::from_raw_mode(current_stat.st_mode) != FileType::RegularFile
-    {
-        return Err(ChecksumError::Changed);
-    }
     Ok(FileDigest {
         sha256: hasher.finalize(),
         bytes: total,
     })
+}
+
+impl IndexedLocation {
+    /// Sample at most 8 KiB from the ends, or fully hash a small file once.
+    /// The caller must still check [`Self::content_sha256`] for every
+    /// candidate in a matching group of edge samples.
+    pub fn sample_content(
+        &self,
+        bytes: u64,
+        cancel: &Cancellation,
+    ) -> Result<ContentSample, ChecksumError> {
+        if bytes <= 2 * SAMPLE_BYTES as u64 {
+            return self
+                .content_sha256(bytes, cancel)
+                .map(ContentSample::Complete);
+        }
+        self.read_indexed(bytes, cancel, |file| {
+            let mut buffer = [0u8; SAMPLE_BYTES];
+            let mut hash = Sha256::new();
+            for offset in [0, bytes - SAMPLE_BYTES as u64] {
+                if cancel.check().is_err() {
+                    return Err(ChecksumError::Cancelled);
+                }
+                file.read_exact_at(&mut buffer, offset)?;
+                hash.update(&buffer);
+            }
+            Ok(ContentSample::Edges(hash.finalize()))
+        })
+    }
+
+    /// Stream a verified digest on the worker. Check size, kind, the
+    /// observed parent and the leaf on the original root's own mount.
+    pub fn content_sha256(
+        &self,
+        bytes: u64,
+        cancel: &Cancellation,
+    ) -> Result<FileDigest, ChecksumError> {
+        self.read_indexed(bytes, cancel, |file| {
+            let digest = digest_reader(file, cancel)?;
+            if digest.bytes != bytes {
+                return Err(ChecksumError::Changed);
+            }
+            Ok(digest)
+        })
+    }
+
+    fn read_indexed<T>(
+        &self,
+        bytes: u64,
+        cancel: &Cancellation,
+        read: impl FnOnce(File) -> Result<T, ChecksumError>,
+    ) -> Result<T, ChecksumError> {
+        if self.kind != FileKind::Regular {
+            return Err(ChecksumError::NotRegular);
+        }
+        let observe = || {
+            open_indexed_pair(
+                &self.root,
+                self.root_identity,
+                &self.relative,
+                self.parent,
+                self.item,
+                self.kind,
+                cancel,
+            )
+            .map_err(|e| match e {
+                ListError::Cancelled => ChecksumError::Cancelled,
+                ListError::ReadDirectory { .. } => ChecksumError::Changed,
+            })
+        };
+        // Pin before opening for data. Even a concurrent replacement by a
+        // FIFO, device or link must never cause a blocking or redirected read.
+        let (_directory, pin) = observe()?;
+        let before = fs::fstat(&pin).map_err(io::Error::from)?;
+        if u64::try_from(before.st_size) != Ok(bytes) {
+            return Err(ChecksumError::Changed);
+        }
+        let result = read(File::open(fd_path(&pin))?)?;
+        observe()?;
+        let after = fs::fstat(&pin).map_err(io::Error::from)?;
+        if content_observation(&after) != content_observation(&before) {
+            return Err(ChecksumError::Changed);
+        }
+        Ok(result)
+    }
 }
 
 /// Keep the internal streaming call shape and durable 32-byte digest format.
@@ -153,6 +254,112 @@ impl Sha256 {
 mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("jwm-sha256-{}-{nonce}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            Self(root)
+        }
+
+        fn observe(&self, relative: &str) -> IndexedLocation {
+            let identity = |path: &Path| {
+                let info = std::fs::symlink_metadata(path).unwrap();
+                FileIdentity {
+                    device: info.dev(),
+                    inode: info.ino(),
+                }
+            };
+            let file = self.0.join(relative);
+            IndexedLocation {
+                root: self.0.clone(),
+                root_identity: identity(&self.0),
+                relative: relative.into(),
+                parent: identity(file.parent().unwrap()),
+                item: identity(&file),
+                kind: FileKind::Regular,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn indexed_samples_avoid_a_second_read_for_small_files_and_exclude_the_middle_for_large_ones() {
+        let fixture = Fixture::new();
+        let cancel = Cancellation::default();
+        let path = fixture.0.join("file");
+        let mut bytes = vec![1; 2 * SAMPLE_BYTES];
+        std::fs::write(&path, &bytes).unwrap();
+        let file = fixture.observe("file");
+        let digest = file_sha256(&path, file.item, &cancel).unwrap();
+        assert_eq!(
+            file.sample_content(bytes.len() as u64, &cancel).unwrap(),
+            ContentSample::Complete(digest)
+        );
+        bytes.push(1);
+        std::fs::write(&path, &bytes).unwrap();
+        let length = bytes.len() as u64;
+        assert!(matches!(
+            file.content_sha256(length - 1, &cancel),
+            Err(ChecksumError::Changed)
+        ));
+        let sample = file.sample_content(length, &cancel).unwrap();
+        assert!(matches!(sample, ContentSample::Edges(_)));
+        let full = file.content_sha256(length, &cancel).unwrap();
+        bytes[SAMPLE_BYTES] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(file.sample_content(length, &cancel).unwrap(), sample);
+        assert_ne!(file.content_sha256(length, &cancel).unwrap(), full);
+        bytes[2 * SAMPLE_BYTES] = 3;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_ne!(file.sample_content(length, &cancel).unwrap(), sample);
+        cancel.cancel();
+        assert!(matches!(
+            file.sample_content(length, &cancel),
+            Err(ChecksumError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn indexed_reads_recheck_the_leaf_and_parent_even_if_the_file_id_is_unchanged() {
+        let fixture = Fixture::new();
+        let cancel = Cancellation::default();
+        let dir = fixture.0.join("sub");
+        let path = dir.join("file");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
+        let file = fixture.observe("sub/file");
+        let changed = file.read_indexed(3, &cancel, |_| {
+            std::fs::write(&path, b"longer").unwrap();
+            Ok(())
+        });
+        assert!(matches!(changed, Err(ChecksumError::Changed)));
+        let moved = fixture.0.join("moved");
+        let changed = file.read_indexed(6, &cancel, |_| {
+            std::fs::rename(&dir, &moved).unwrap();
+            symlink(&moved, &dir).unwrap();
+            Ok(())
+        });
+        assert!(matches!(changed, Err(ChecksumError::Changed)));
+        assert!(matches!(
+            file.sample_content(6, &cancel),
+            Err(ChecksumError::Changed)
+        ));
+    }
 
     fn digest_hex(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
@@ -255,22 +462,8 @@ mod tests {
 
     #[test]
     fn file_sha256_verifies_identity_rejects_links_and_honors_cancellation() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("jwm-sha256-{}-{nonce}", std::process::id()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(root.clone());
+        let fixture = Fixture::new();
+        let root = &fixture.0;
         let file = root.join("sample.bin");
         std::fs::write(&file, b"abc").unwrap();
         let meta = std::fs::symlink_metadata(&file).unwrap();
