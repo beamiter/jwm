@@ -63,7 +63,7 @@ fn evaluate(
     ))
 }
 
-fn read_date(text: &str, today: NaiveDate) -> Result<(NaiveDate, &str), &'static str> {
+pub(super) fn read_date(text: &str, today: NaiveDate) -> Result<(NaiveDate, &str), &'static str> {
     for (english, chinese, delta) in [
         ("today", "今天", 0),
         ("tomorrow", "明天", 1),

@@ -850,6 +850,14 @@ impl Painter<'_> {
                     canvas.control(control);
                 }
             }
+            let timeline = overlay
+                .wallpaper_timeline
+                .and_then(|strip| strip.place(card, &layout, sizes.hint));
+            if let Some(strip) = timeline {
+                for control in strip.controls(&self.style, self.state.buttons) {
+                    canvas.control(control);
+                }
+            }
             let tabs = overlay
                 .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, sizes.title));
@@ -860,6 +868,7 @@ impl Painter<'_> {
             }
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
+                    .with_timeline(timeline)
                     .with_search_tabs(tabs)
                     .with_clipboard_buttons(detail.clipboard_buttons)
                     .with_quiet_bar(quiet_bar)

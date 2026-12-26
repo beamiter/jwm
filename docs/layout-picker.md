@@ -4,15 +4,16 @@
 it automatically after 2.6 seconds. Keep tapping to cycle through the strip,
 or use `Alt+Shift+Space` to step back. Each step resets the countdown.
 
-Press **P** to pause while you compare layouts. Press **1–9** to preview
+Press **P** to pause while you browse layouts. Press **1–9** to preview
 a numbered layout, for example **5** for Grid. Press **Enter** to keep the
 result, **Esc** to undo it, or **P** again to start a fresh 2.6-second countdown.
 
 With the mouse, move over the strip to pause. Hover over a thumbnail or
 its label to preview that layout, then click to apply it. Moving across
 the gaps keeps the strip open. Leaving the panel restarts the countdown
-unless you paused with **P**. Opening the strip under a stationary pointer
-still gives you the usual single-tap behavior.
+unless you paused with **P** or used a comparison control. Opening the
+strip under a stationary pointer still gives you the usual single-tap
+behavior.
 
 The dim behind the strip fades in on the same `opened²` envelope the other
 shell panels' scrims ride — instantly full when animations are disabled —
@@ -25,7 +26,7 @@ treated as if it began at `(0, 0)`.
 
 ```
     ┌───────────────────────────────────────────────────────────────┐
-    │  Layouts   ·   Auto-apply paused   ·   4 tiled   ·   1280×800  │
+    │  Layouts · Paused      [Original · Tile]  [Preview · Centered] │
     │  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
     │  ░ ┌──┬─┐ ░ ┌──┬─┐ ░╔══╦══╗░ ┌────┐ ░ ┌──┬─┐ ░ ┌────┐ ░ ...  │
     │  ░ │  ├─┤ ░ │  ├┬┤ ░║  ║  ║░ ├─┬─┬┤ ░ │  │ │ ░ │    │ ░      │
@@ -34,9 +35,31 @@ treated as if it began at `(0, 0)`.
     │   1 Tile    2 Fibonacci   3 Centered  4 B-Stack  5 Grid  ...  │
     │                  3 / 13   ·   Centered Master                 │
     │  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁                                   │
-    │  P  resume    Enter  apply    Esc  cancel    1–9  preview    │
+    │  C  compare   P  resume   Enter  apply   Esc  cancel          │
     └───────────────────────────────────────────────────────────────┘
 ```
+
+## Compare two layouts
+
+Press **Alt+Space**, release **Alt** and press **5** to try Grid. If Grid
+was already active, try **1** for Tile. Press **C** to see the original
+layout, then press **C** again to return to the preview. **Ctrl+Tab** does
+the same without a letter key. Each press shows one side and pauses the
+countdown. You can release the keys while inspecting the desktop.
+If you bound either shortcut to another panel, that binding takes priority.
+Opening that panel restores the original layout and its history.
+
+You can also click **Original** or **Preview** in the heading. The active
+button has an underline. Press and release on the same button to choose
+a side. Drag away before releasing to cancel. On small screens the buttons
+shorten or disappear, and the keyboard shortcuts still work.
+
+The original stays fixed for the entire session. Browsing another layout
+updates the preview, and visiting the original leaves the last alternative
+available. The comparison appears once you preview a different layout.
+Choose **Enter** to keep the visible side, **Esc** to cancel, or **P** to
+restart auto-apply. Returning to the original through comparison also
+restores its layout history and status bar preference.
 
 ## Browsing is live
 
@@ -57,13 +80,15 @@ destination layout. Press `Alt+Space` again to browse on the new desktop.
 
 | Input | Result |
 |---|---|
+| `C` or `Ctrl+Tab` | Compare the original and last preview, pausing auto-apply |
+| Click **Original** or **Preview** | Show that layout and pause auto-apply |
 | `P` | Pause or restart the countdown |
 | `1` through `9` | Preview that position in the strip |
 | Arrow keys, wheel, `Tab` / `Shift+Tab`, `Space` / `Shift+Space` | Step through layouts, wrapping at the ends |
 | `Home` / `End` | Preview the first or last layout |
 | `Page Up` / `Page Down` | Move a quarter of the strip, stopping at either end |
 | `Enter` or middle-click | Apply the highlighted layout |
-| Click | Apply the layout under the pointer, or the highlighted layout elsewhere |
+| Click outside the comparison buttons | Apply the layout under the pointer, or the highlighted layout elsewhere |
 | `Esc` or right-click | Cancel and restore the previous state |
 
 The heading shows when auto-apply is paused. A progress bar tracks the

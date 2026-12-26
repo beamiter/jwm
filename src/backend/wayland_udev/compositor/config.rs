@@ -585,6 +585,7 @@ impl WaylandCompositor {
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::Prompt(action)) => SystemUiHitTarget::Prompt(action),
             Some(Hit::Calendar(action)) => SystemUiHitTarget::Calendar(action),
+            Some(Hit::Timeline(id, action)) => SystemUiHitTarget::Timeline(id, action),
             Some(Hit::SearchScope(scope)) => SystemUiHitTarget::SearchScope(scope),
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),

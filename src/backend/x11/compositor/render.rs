@@ -2250,10 +2250,13 @@ impl<C: CompositorConnection> Compositor<C> {
                     continue;
                 };
                 let (tx, ty) = match pos {
-                    Some([x, y]) => (x, y),
+                    Some([x, y]) => (x.round(), y.round()),
                     // The caption is centred on the strip rather than aligned
                     // to the panel's text column.
-                    None => (caption[0] - w as f32 * 0.5, caption[1] - h as f32 * 0.5),
+                    None => (
+                        (caption[0] - w as f32 * 0.5).round(),
+                        (caption[1] - h as f32 * 0.5).round(),
+                    ),
                 };
                 self.gl.uniform_4_f32(
                     self.hud_text_uniforms.rect.as_ref(),
@@ -3475,6 +3478,14 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.paint_panel_control(control);
                 }
             }
+            let timeline = overlay
+                .wallpaper_timeline
+                .and_then(|strip| strip.place(card, &layout, raw_sizes.hint));
+            if let Some(strip) = timeline {
+                for control in strip.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(control);
+                }
+            }
             let tabs = overlay
                 .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
@@ -3828,6 +3839,7 @@ impl<C: CompositorConnection> Compositor<C> {
             );
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_timeline(timeline)
                     .with_search_tabs(tabs)
                     .with_clipboard_buttons(detail.clipboard_buttons)
                     .with_quiet_bar(quiet_bar)

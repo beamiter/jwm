@@ -14,12 +14,32 @@ pub enum CalendarAction {
     Clock,
     Today,
     Select(NaiveDate),
+    // Keep the full selection on a held button. A keyboard edit between
+    // press and release must never copy or clear a different interval.
+    ToggleRange {
+        selected: NaiveDate,
+        anchor: Option<NaiveDate>,
+    },
     Copy(NaiveDate),
+    CopyRange {
+        selected: NaiveDate,
+        anchor: NaiveDate,
+    },
+}
+
+impl CalendarAction {
+    pub(crate) fn copy_selection(selected: NaiveDate, anchor: Option<NaiveDate>) -> Self {
+        match anchor {
+            Some(anchor) => Self::CopyRange { selected, anchor },
+            None => Self::Copy(selected),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CalendarGrid {
     pub(crate) selected: NaiveDate,
+    pub(crate) anchor: Option<NaiveDate>,
     pub(crate) today: NaiveDate,
     pub(crate) copied: Option<bool>,
     pub(crate) width: f32,
@@ -33,6 +53,7 @@ impl CalendarGrid {
         size: f32,
         today: NaiveDate,
         selected: NaiveDate,
+        anchor: Option<NaiveDate>,
         copied: Option<bool>,
     ) -> Option<Self> {
         if !viewport
@@ -59,6 +80,7 @@ impl CalendarGrid {
         let px = size.min(pitch * 0.52).min(width / 18.);
         (width >= 238. && pitch >= 26. && px >= 12.).then_some(Self {
             selected,
+            anchor,
             today,
             copied,
             width,
@@ -83,8 +105,16 @@ impl CalendarGrid {
     pub(crate) fn heading_width(self) -> f32 {
         self.width - 4. * self.nav_width() - 18.
     }
-    pub(crate) fn copy_width(self) -> f32 {
-        (self.px * 7.).min(self.width * 0.37)
+    fn copy_width(self) -> f32 {
+        (self.px * 6.0).min(self.width * 0.22)
+    }
+
+    fn range_width(self) -> f32 {
+        (self.px * 4.6).min(self.width * 0.20)
+    }
+
+    pub(crate) fn summary_width(self) -> f32 {
+        self.width - self.range_width() - self.copy_width() - 14.
     }
 
     fn date(self, slot: u32) -> Option<NaiveDate> {
@@ -111,7 +141,19 @@ impl CalendarGrid {
             (Year(-1), [0., self.weekdays_y(), step * 3., h * 0.86]),
             (Year(1), [step * 4., self.weekdays_y(), step * 3., h * 0.86]),
             (
-                Copy(self.selected),
+                ToggleRange {
+                    selected: self.selected,
+                    anchor: self.anchor,
+                },
+                [
+                    self.summary_width() + 8.,
+                    self.footer_y() + 0.3 * h,
+                    self.range_width(),
+                    h,
+                ],
+            ),
+            (
+                CalendarAction::copy_selection(self.selected, self.anchor),
                 [
                     w - self.copy_width(),
                     self.footer_y() + 0.3 * h,
@@ -139,6 +181,48 @@ impl CalendarGrid {
             .find_map(|(action, rect)| contains(rect, x, y).then_some(action))
     }
 
+    pub(crate) fn in_range(self, date: NaiveDate) -> bool {
+        self.anchor.is_some_and(|start| {
+            (start.min(self.selected)..=start.max(self.selected)).contains(&date)
+        })
+    }
+
+    /// One continuous tint behind each intersecting week. Signed day
+    /// offsets let even a 100-year interval cost just six clipped spans.
+    fn bands(self) -> impl Iterator<Item = Rect> {
+        (0..6).filter_map(move |week| {
+            let anchor = self.anchor?;
+            if anchor == self.selected {
+                return None;
+            }
+            let first = self.selected.with_day(1)?;
+            let offset = i64::from(first.weekday().num_days_from_monday()) - week * 7;
+            let start = (anchor.min(self.selected) - first).num_days() + offset;
+            let end = (anchor.max(self.selected) - first).num_days() + offset;
+            if start > 6 || end < 0 {
+                return None;
+            }
+            let step = self.width / 7.;
+            let height = (self.pitch.min(step) - 4.) * 0.80;
+            let left = if start < 0 {
+                2.
+            } else {
+                (start as f32 + 0.5) * step - height * 0.5
+            };
+            let right = if end > 6 {
+                self.width - 2.
+            } else {
+                (end as f32 + 0.5) * step + height * 0.5
+            };
+            Some([
+                left,
+                (2.9 + week as f32) * self.pitch - height * 0.5,
+                right - left,
+                height,
+            ])
+        })
+    }
+
     pub(crate) fn controls(
         self,
         origin: [f32; 2],
@@ -153,36 +237,53 @@ impl CalendarGrid {
             fill: ui_theme::UiPalette::ink(style.ui.hint_ink, style.opacity * 0.24),
             stroke: None,
         };
-        std::iter::once(divider).chain(self.buttons().filter_map(move |(action, mut rect)| {
-            let interaction = state.interaction(SystemUiButton::Calendar(action));
-            if action == Clock {
-                return None;
-            }
-            rect[0] += x;
-            rect[1] += y;
-            match action {
-                Select(date) => {
-                    let selected = date == self.selected;
-                    let today = date == self.today;
-                    if !selected && !today && interaction == Interaction::Rest {
-                        return None;
-                    }
-                    let side = rect[2].min(rect[3]) - 4.;
-                    rect[0] += (rect[2] - side) * 0.5;
-                    rect[1] += (rect[3] - side) * 0.5;
-                    rect[2] = side;
-                    rect[3] = side;
-                    let mut c = style.choice_button(rect, selected, interaction);
-                    c.radius = side * 0.5;
-                    if today {
-                        c.stroke = Some(ui_theme::UiPalette::faded(style.accent, style.opacity));
-                    }
-                    Some(c)
+        let bands = self.bands().map(move |[left, top, w, h]| Control {
+            rect: [x + left, y + top, w, h],
+            radius: h * 0.5,
+            fill: ui_theme::UiPalette::faded(
+                style.accent,
+                style.opacity * style.ui.selection_alpha * 0.65,
+            ),
+            stroke: None,
+        });
+        std::iter::once(divider)
+            .chain(bands)
+            .chain(self.buttons().filter_map(move |(action, mut rect)| {
+                let interaction = state.interaction(SystemUiButton::Calendar(action));
+                if action == Clock {
+                    return None;
                 }
-                Year(_) if interaction == Interaction::Rest => None,
-                _ => Some(style.choice_button(rect, matches!(action, Copy(_)), interaction)),
-            }
-        }))
+                rect[0] += x;
+                rect[1] += y;
+                match action {
+                    Select(date) => {
+                        let selected = date == self.selected;
+                        let today = date == self.today;
+                        let anchor = Some(date) == self.anchor;
+                        if !selected && !today && !anchor && interaction == Interaction::Rest {
+                            return None;
+                        }
+                        let side = rect[2].min(rect[3]) - 4.;
+                        rect[0] += (rect[2] - side) * 0.5;
+                        rect[1] += (rect[3] - side) * 0.5;
+                        rect[2] = side;
+                        rect[3] = side;
+                        let mut c = style.choice_button(rect, selected || anchor, interaction);
+                        c.radius = side * 0.5;
+                        if today || anchor {
+                            c.stroke =
+                                Some(ui_theme::UiPalette::faded(style.accent, style.opacity));
+                        }
+                        Some(c)
+                    }
+                    Year(_) if interaction == Interaction::Rest => None,
+                    _ => Some(style.choice_button(
+                        rect,
+                        matches!(action, Copy(_) | CopyRange { .. }),
+                        interaction,
+                    )),
+                }
+            }))
     }
 }
 
@@ -196,7 +297,7 @@ mod tests {
         for viewport in [[1280., 800.], [360., 540.], [740., 650.]] {
             for month in 1..=12 {
                 let selected = NaiveDate::from_ymd_opt(2024, month, 1).unwrap();
-                let grid = CalendarGrid::new(viewport, 18., today, selected, None).unwrap();
+                let grid = CalendarGrid::new(viewport, 18., today, selected, None, None).unwrap();
                 let mut dates = Vec::new();
                 for (action, [x, y, w, h]) in grid.buttons() {
                     assert!(
@@ -224,14 +325,41 @@ mod tests {
     }
 
     #[test]
+    fn calendar_bands_cover_exactly_the_visible_selected_cells_in_both_directions() {
+        let today = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        for anchor in [
+            NaiveDate::MIN,
+            today.checked_sub_days(Days::new(12)).unwrap(),
+            today.checked_add_days(Days::new(7)).unwrap(),
+            NaiveDate::MAX,
+        ] {
+            let grid =
+                CalendarGrid::new([360., 540.], 18., today, today, Some(anchor), None).unwrap();
+            let bands: Vec<_> = grid.bands().collect();
+            assert!((1..=6).contains(&bands.len()));
+            for (action, [x, y, w, h]) in grid.buttons() {
+                let (cx, cy) = (x + w / 2., y + h / 2.);
+                assert_eq!(grid.hit(cx, cy), Some(action));
+                assert_eq!(
+                    bands.iter().any(|r| contains(*r, cx, cy)),
+                    matches!(action,CalendarAction::Select(date) if grid.in_range(date))
+                );
+            }
+        }
+        let grid = CalendarGrid::new([360., 540.], 18., today, today, Some(today), None).unwrap();
+        assert_eq!(grid.bands().count(), 0);
+        assert!(grid.in_range(today));
+    }
+
+    #[test]
     fn calendar_never_offers_dates_outside_the_representable_range() {
         for date in [NaiveDate::MIN, NaiveDate::MAX] {
-            let grid = CalendarGrid::new([800., 600.], 18., date, date, None).unwrap();
+            let grid = CalendarGrid::new([800., 600.], 18., date, date, None, None).unwrap();
             assert!(
                 grid.buttons()
                     .any(|(action, _)| action == CalendarAction::Select(date))
             );
-            assert!(CalendarGrid::new([200., 240.], 18., date, date, None).is_none());
+            assert!(CalendarGrid::new([200., 240.], 18., date, date, None, None).is_none());
         }
     }
 }

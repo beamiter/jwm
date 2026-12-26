@@ -400,6 +400,10 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "layout_picker", "layout chooser")
     xdo("key", "p", "5")
     wait(lambda: "grid" in layouts()[0], "numbered layout preview")
+    xdo("key", "c")
+    wait(lambda: layouts() == original, "compare with original layout and history")
+    xdo("key", "ctrl+Tab")
+    wait(lambda: "grid" in layouts()[0], "return to candidate layout")
     xdo("key", "Escape")
     wait(lambda: not panel() and layouts() == original, "layout and history restored")
 
@@ -484,6 +488,15 @@ def run_case(binary, backend, work, children):
     xdo("key", "shift+Right", "shift+Down", "Return")
     wait(lambda: any(row["preview"] in expected for row in query("get_clipboard")["entries"]),
          "calendar copied the selected date")
+    # An earlier end date still produces a chronologically ordered interval.
+    end = query("get_clipboard")["entries"][0]["preview"]
+    start = datetime.date.fromisoformat(end) - datetime.timedelta(days=7)
+    xdo("key", "space", "shift+Up", "Return")
+    wait(lambda: query("get_clipboard")["entries"][0]["preview"] == f"{start}/{end}",
+         "calendar copied the date range")
+    xdo("key", "space", "shift+Down", "Return")
+    wait(lambda: query("get_clipboard")["entries"][0]["preview"] == end,
+         "calendar returned to single date")
     xdo("key", "Escape")
     wait(lambda: not panel(), "close calendar")
 
@@ -525,6 +538,16 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 40, "date: 2024-03-01 - 1d")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2024-02-29", "calendar arithmetic")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "world clock")
+    xdo("type", "--clearmodifiers", "--delay", 35, "time: 2025-03-09 02:30 New York to Tokyo")
+    xdo("key", "Return")
+    require(panel() == "launcher" and newest() == "2024-02-29", "DST gap changed clipboard")
+    xdo("key", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-07-14 17:30 Los Angeles to Tokyo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2026-07-15 09:30 +09:00", "world clock across midnight")
 
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
@@ -582,7 +605,7 @@ def main():
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
-                      "launcher, controls, layouts, timed quiet, calendar, shortcuts, "
+                      "launcher, controls, layout comparison, timed quiet, date ranges, world clock, shortcuts, "
                       "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"

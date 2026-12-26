@@ -781,6 +781,47 @@ impl Jwm {
         }
     }
 
+    fn wallpaper_timeline_available(&self) -> bool {
+        self.features.system_ui.is_wallpaper_picker()
+            && matches!(
+                self.features.system_ui.wallpaper_target(),
+                crate::jwm::features::wallpaper::WallpaperTarget::All
+            )
+    }
+
+    pub(crate) fn activate_wallpaper_timeline(
+        &mut self,
+        backend: &mut dyn Backend,
+        revision: u64,
+        action: crate::backend::api::TimelineAction,
+    ) {
+        use crate::backend::api::TimelineAction;
+        if !self.wallpaper_timeline_available()
+            || self.features.wallpaper_listing_dirty
+            || !self
+                .features
+                .dynamic_wallpaper
+                .timeline_time()
+                .is_some_and(|(id, ..)| id == revision)
+        {
+            return;
+        }
+        match action {
+            TimelineAction::Speed => {
+                return self.apply_wallpaper_image_control(
+                    backend,
+                    crate::jwm::features::wallpaper_controls::HEIC_DAY,
+                );
+            }
+            TimelineAction::Hour(hour) => self.features.dynamic_wallpaper.seek_preview(hour),
+            TimelineAction::Live => self
+                .features
+                .dynamic_wallpaper
+                .set_preview(None, std::time::Instant::now()),
+        }
+        self.sync_system_ui(backend);
+    }
+
     pub(crate) fn select_wallpaper_scope(
         &mut self,
         backend: &mut dyn Backend,
@@ -910,13 +951,30 @@ impl Jwm {
         } else {
             None
         };
+        let mut wallpaper_timeline = None;
+        let show_time = self.wallpaper_timeline_available();
         if self.features.system_ui.is_wallpaper_picker() {
             let font_px =
                 crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
-            self.features.system_ui.fit_wallpapers(
-                viewport.height as f32 / content_scale.unwrap_or(1.),
-                font_px,
-            );
+            let scale = content_scale.unwrap_or(1.);
+            let height = viewport.height as f32 / scale;
+            if show_time
+                && let Some((revision, minute, pinned)) =
+                    self.features.dynamic_wallpaper.timeline_time()
+            {
+                wallpaper_timeline = crate::backend::api::WallpaperTimeline::new(
+                    [viewport.width as f32 / scale, height],
+                    font_px,
+                    revision,
+                    minute,
+                    pinned,
+                    CONFIG.load().behavior().wallpaper_heic_day_minutes,
+                );
+            }
+            let extra = wallpaper_timeline.map_or(0., |strip| strip.extra_height(font_px));
+            self.features
+                .system_ui
+                .fit_wallpapers(height - extra, font_px);
         }
         if self.features.system_ui.is_keybindings() {
             let font_px =
@@ -1125,7 +1183,7 @@ impl Jwm {
                 &parts.items,
                 parts.icons.as_deref(),
             );
-            if let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
+            if show_time && let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
                 parts.hint = hint;
             }
             let switcher = self.switcher_cards();
@@ -1305,6 +1363,32 @@ impl Jwm {
                     .collect::<Vec<_>>()
                     .join("   ");
             }
+            if let Some(picker) = self.features.system_ui.layout_picker() {
+                let shortcut = if picker.comparison().is_none() {
+                    ""
+                } else if !bound(keys::KEY_c, Mods::empty()) {
+                    "C  compare    "
+                } else if !bound(keys::KEY_Tab, Mods::CONTROL) {
+                    "Ctrl+Tab  compare    "
+                } else {
+                    ""
+                };
+                parts.hint = parts.hint.replace("C  compare    ", shortcut);
+                // P keeps its existing modal priority over panel openers.
+                if self.key_bindings.iter().any(|binding| {
+                    binding.key_sym == keys::KEY_p
+                        && (binding.mask & binding_modifiers()).is_empty()
+                        && binding.func_opt.is_some_and(Self::is_native_screenshot)
+                }) {
+                    parts.hint = parts
+                        .hint
+                        .replace("P  pause    ", "")
+                        .replace("P  resume    ", "");
+                }
+            }
+            if let Some(strip) = &mut wallpaper_timeline {
+                strip.speed_shortcut = !bound(keys::KEY_F6, Mods::empty());
+            }
             let wallpaper_rows = self
                 .features
                 .system_ui
@@ -1328,8 +1412,12 @@ impl Jwm {
                 .system_ui
                 .selected_date()
                 .and_then(|selected| {
-                    let crate::jwm::features::SystemUiState::Calendar { view, copied, .. } =
-                        &self.features.system_ui
+                    let crate::jwm::features::SystemUiState::Calendar {
+                        view,
+                        copied,
+                        anchor,
+                        ..
+                    } = &self.features.system_ui
                     else {
                         return None;
                     };
@@ -1342,6 +1430,7 @@ impl Jwm {
                         pixels,
                         view.today,
                         selected,
+                        *anchor,
                         *copied,
                     );
                     if grid.is_some() {
@@ -1349,10 +1438,21 @@ impl Jwm {
                         // below keeps the original row indices and edge gestures.
                         parts.title.clear();
                         parts.items.truncate(1);
-                        parts.hint =
-                            "Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close".into();
+                        let range = if bound(keys::KEY_space, Mods::empty()) {
+                            ""
+                        } else if anchor.is_some() {
+                            "Space  clear range   "
+                        } else {
+                            "Space  range   "
+                        };
+                        parts.hint = format!(
+                            "{range}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close"
+                        );
                     } else {
                         parts.title = selected.to_string();
+                        if let Some(start) = anchor {
+                            parts.items[0] = format!("Anchor  {start}");
+                        }
                         parts.hint = match copied {
                             Some(true) => "Copied",
                             Some(false) => "Copy unavailable",
@@ -1382,6 +1482,8 @@ impl Jwm {
                 None
             };
             SystemUiOverlay {
+                clock_answer: self.features.system_ui.launcher_clock(),
+                wallpaper_timeline,
                 wallpaper_rows,
                 shortcuts: self.features.system_ui.shortcut_rows(),
                 calendar,
@@ -1458,6 +1560,9 @@ impl Jwm {
                             })
                             .collect(),
                         selected: picker.selected,
+                        comparison: picker.comparison(),
+                        comparison_press: picker.comparison_press,
+                        paused: picker.paused(),
                         countdown: picker.countdown(now),
                     }
                 }),
@@ -2018,12 +2123,32 @@ impl Jwm {
             Year(delta) => self.features.system_ui.shift_calendar(0, delta, false),
             Clock | Today => self.features.system_ui.shift_calendar(0, 0, true),
             Select(date) => self.features.system_ui.select_date(date),
-            Copy(date) => {
-                // A held pointer must not write a date from an obsolete frame.
-                if date != selected || self.system_ui_dirty {
+            ToggleRange {
+                selected: day,
+                anchor: start,
+            } => {
+                if let crate::jwm::features::SystemUiState::Calendar { anchor, copied, .. } =
+                    &mut self.features.system_ui
+                    && day == selected
+                    && start == *anchor
+                {
+                    *anchor = start.is_none().then_some(day);
+                    *copied = None;
+                }
+            }
+            Copy(_) | CopyRange { .. } => {
+                // A held pointer must not write dates from an obsolete frame.
+                let anchor = self.features.system_ui.calendar_anchor();
+                let expected =
+                    crate::backend::api::CalendarAction::copy_selection(selected, anchor);
+                if action != expected || self.system_ui_dirty {
                     return;
                 }
-                let text = date.to_string();
+                let text = if let Some(start) = anchor {
+                    format!("{}/{}", start.min(selected), start.max(selected))
+                } else {
+                    selected.to_string()
+                };
                 let success = backend.set_clipboard_text(&text);
                 if success {
                     self.record_clipboard(&text);
@@ -4120,7 +4245,13 @@ impl Jwm {
             // The layout picker binds the same keys the cycle action does, so
             // holding the modifier and tapping space keeps stepping the strip
             // exactly as it did before the panel existed.
-            if self.features.system_ui.is_layout_picker() {
+            let layout_picker = self.features.system_ui.is_layout_picker();
+            // Only the new comparison shortcuts defer to configured panel
+            // toggles. In particular Alt+Space still belongs to the picker.
+            let layout_comparison_key = layout_picker
+                && ((keysym == keys::KEY_c && clean_state.is_empty())
+                    || (keysym == keys::KEY_Tab && clean_state == Mods::CONTROL));
+            if layout_picker && !layout_comparison_key {
                 match keysym {
                     keys::KEY_p if clean_state.is_empty() && !repeat => {
                         self.toggle_layout_picker_pause(backend);
@@ -4245,11 +4376,21 @@ impl Jwm {
             // screen and closes it (see `Jwm::toggle_off_system_ui`).
             //
             // A bare printable key belongs to the panel's input field.
-            // Clipboard function keys are nonprinting and the picker already
-            // hides shortcuts reserved for a panel toggle.
+            // Picker function keys are nonprinting. Both pickers hide
+            // actions reserved for a configured panel toggle.
             let clipboard_action_key = self.features.system_ui.is_clipboard_picker()
                 && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
-            if !locked && (clipboard_action_key || !(clean_state & key_mods).is_empty()) {
+            let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
+                && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
+            let calendar_action_key =
+                keysym == keys::KEY_space && self.features.system_ui.selected_date().is_some();
+            if !locked
+                && (clipboard_action_key
+                    || wallpaper_action_key
+                    || calendar_action_key
+                    || layout_comparison_key
+                    || !(clean_state & key_mods).is_empty())
+            {
                 let toggle = self
                     .key_bindings
                     .iter()
@@ -4273,6 +4414,12 @@ impl Jwm {
                     }
                     return Ok(());
                 }
+            }
+            if layout_comparison_key {
+                if !repeat {
+                    self.compare_layout_picker(backend, None);
+                }
+                return Ok(());
             }
             if clean_state == Mods::CONTROL
                 && matches!(keysym, keys::KEY_Return | keys::KEY_KP_Enter)
@@ -4838,6 +4985,9 @@ impl Jwm {
             }
             if self.features.system_ui.is_wallpaper_picker() {
                 use crate::jwm::features::wallpaper_controls::HEIC_DAY;
+                if wallpaper_action_key && !clean_state.is_empty() {
+                    return Ok(());
+                }
                 // Only a newly adopted scan can retarget activation. Clock
                 // ticks, navigation and search continue between repaints.
                 if self.features.wallpaper_listing_dirty
@@ -4948,11 +5098,24 @@ impl Jwm {
             }
             if let Some(selected) = self.features.system_ui.selected_date() {
                 use crate::backend::api::CalendarAction;
+                let anchor = self.features.system_ui.calendar_anchor();
+                if keysym == keys::KEY_space && clean_state.is_empty() {
+                    if !repeat {
+                        self.activate_calendar(
+                            backend,
+                            CalendarAction::ToggleRange { selected, anchor },
+                        );
+                    }
+                    return Ok(());
+                }
                 if (keysym == keys::KEY_Return && clean_state.is_empty())
                     || (keysym == keys::KEY_c && clean_state == Mods::CONTROL)
                 {
                     if !repeat {
-                        self.activate_calendar(backend, CalendarAction::Copy(selected));
+                        self.activate_calendar(
+                            backend,
+                            CalendarAction::copy_selection(selected, anchor),
+                        );
                     }
                     return Ok(());
                 }
@@ -8146,6 +8309,31 @@ mod tests {
     }
 
     #[test]
+    fn layout_picker_comparison_works_with_locks_and_ignores_repeats() {
+        use crate::core::layout::LayoutEnum;
+        use crate::jwm::features::{LayoutPickerState, SystemUiState};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui =
+            SystemUiState::LayoutPicker(LayoutPickerState::new(&LayoutEnum::TILE));
+        let locks = Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, repeat, layout, paused) in [
+            (keys::KEY_c, locks, false, LayoutEnum::TILE, false),
+            (keys::KEY_5, locks, false, LayoutEnum::GRID, false),
+            (keys::KEY_c, locks, false, LayoutEnum::TILE, true),
+            (keys::KEY_c, locks, true, LayoutEnum::TILE, true),
+            (keys::KEY_c, Mods::ALT, false, LayoutEnum::TILE, true),
+            (keys::KEY_Tab, Mods::CONTROL, false, LayoutEnum::GRID, true),
+            (keys::KEY_Tab, Mods::CONTROL, true, LayoutEnum::GRID, true),
+            (keys::KEY_p, locks, false, LayoutEnum::GRID, false),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            let picker = jwm.features.system_ui.layout_picker().unwrap();
+            assert_eq!(picker.selected_layout(), &layout);
+            assert_eq!(picker.paused(), paused);
+        }
+    }
+
+    #[test]
     fn layout_picker_digits_preview_without_commit_and_pause_ignores_key_repeat() {
         use crate::core::layout::LayoutEnum;
         use crate::jwm::features::{SystemUiState, layout_picker::LayoutPickerState};
@@ -9836,6 +10024,35 @@ mod tests {
             jwm.features.system_ui.selected_wallpaper(),
             Some("/walls/flat.png")
         );
+    }
+
+    #[test]
+    fn wallpaper_function_keys_defer_to_custom_panels_without_starting_an_action() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::WMKey;
+        for key in [keys::KEY_F5, keys::KEY_F6] {
+            let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+            backend.compositor_enabled = true;
+            jwm.features.system_ui =
+                SystemUiState::wallpaper_picker(&["/day.heic".into()], "/day.heic", "/");
+            jwm.key_bindings.push(
+                WMKey::new(
+                    Mods::empty(),
+                    key,
+                    Some(Jwm::session_menu),
+                    WMArgEnum::Int(0),
+                )
+                .with_repeatable(false),
+            );
+            for (mods, repeat) in [(Mods::SHIFT, false), (Mods::NUMLOCK, true)] {
+                dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+                assert!(jwm.features.system_ui.is_wallpaper_picker());
+                assert!(jwm.features.wallpaper_listing.is_none());
+            }
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CAPS, false);
+            assert!(jwm.features.system_ui.is_session_menu());
+            assert!(jwm.features.wallpaper_listing.is_none());
+        }
     }
 
     #[test]
@@ -13257,6 +13474,95 @@ mod tests {
             jwm.features.system_ui.selected_switcher_window(),
             Some(survivor.raw())
         );
+    }
+
+    #[test]
+    fn calendar_space_defers_to_a_custom_panel_toggle() {
+        use crate::jwm::types::WMKey;
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        jwm.key_bindings.push(
+            WMKey::new(
+                Mods::empty(),
+                keys::KEY_space,
+                Some(Jwm::session_menu),
+                WMArgEnum::Int(0),
+            )
+            .with_repeatable(false),
+        );
+        jwm.calendar(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        let mut space = |jwm: &mut Jwm, repeat| {
+            dispatch_shell_test_key(
+                jwm,
+                &mut backend,
+                &input,
+                keys::KEY_space,
+                Mods::CAPS,
+                repeat,
+            );
+        };
+        space(&mut jwm, true);
+        assert!(jwm.features.system_ui.is_calendar());
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        space(&mut jwm, false);
+        assert!(jwm.features.system_ui.is_session_menu());
+    }
+
+    #[test]
+    fn calendar_range_anchor_survives_month_changes_and_space_does_not_repeat() {
+        use crate::jwm::features::SystemUiState;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let first = chrono::NaiveDate::from_ymd_opt(2024, 1, 31).unwrap();
+        jwm.features.system_ui = SystemUiState::calendar(first.and_hms_opt(12, 0, 0).unwrap());
+        for (mods, repeat, anchor) in [
+            (Mods::SHIFT, false, None),
+            (Mods::NUMLOCK | Mods::CAPS, false, Some(first)),
+            (Mods::empty(), true, Some(first)),
+        ] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_space,
+                mods,
+                repeat,
+            );
+            assert_eq!(jwm.features.system_ui.calendar_anchor(), anchor);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Right,
+            Mods::empty(),
+            false,
+        );
+        let end = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(end));
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(first));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Return,
+            Mods::empty(),
+            true,
+        );
+        assert!(matches!(
+            jwm.features.system_ui,
+            SystemUiState::Calendar { copied: None, .. }
+        ));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_space,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(end));
     }
 
     #[test]

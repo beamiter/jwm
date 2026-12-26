@@ -11019,7 +11019,8 @@ fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
     });
     const SCALE: f32 = 1.5;
     let today = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
-    let month = CalendarGrid::new([800., 600.], 18., today, today, None).unwrap();
+    let anchor = chrono::NaiveDate::from_ymd_opt(2024, 2, 19).unwrap();
+    let month = CalendarGrid::new([800., 600.], 18., today, today, Some(anchor), None).unwrap();
     let overlay = SystemUiOverlay {
         items: vec!["Thursday, 29 February 2024 • 12:00".into()],
         calendar: Some(month),
@@ -11060,6 +11061,87 @@ fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
             );
             assert_eq!(hit, Hit::Calendar(action));
         }
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
+#[test]
+fn wayland_wallpaper_timeline_uses_the_submitted_footer_at_fractional_scale() {
+    use crate::backend::api::{
+        SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport, TimelineAction,
+        WallpaperTimeline,
+    };
+    use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const SCALE: f32 = 1.5;
+    let timeline = WallpaperTimeline::new([800., 600.], 18., 7, 420, true, 60).unwrap();
+    let mut overlay = SystemUiOverlay {
+        title: "Images".into(),
+        items: vec!["day.heic".into()],
+        wallpaper_timeline: Some(timeline),
+        hint: "Preview".into(),
+        viewport: SystemUiViewport::fullscreen(1200, 900),
+        content_scale: Some(SCALE),
+        ..Default::default()
+    };
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, 1200, 900, false).unwrap();
+        let draw = |c: &mut super::WaylandCompositor| {
+            c.force_full_redraw();
+            assert!(c.render_frame(&gl, &[], None, false, false, false, None, false));
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        draw(&mut compositor);
+        let dims = |i: usize| {
+            let (_, w, h) = compositor.sysui_textures[i].unwrap();
+            (w as f32 / SCALE, h as f32 / SCALE)
+        };
+        let raw = panel::SectionSizes {
+            title: dims(0),
+            items: dims(2),
+            hint: dims(3),
+            ..Default::default()
+        };
+        let (w, h) = panel::target_size(&raw, 800., 0.);
+        compositor
+            .system_ui_island
+            .advance_with_motion(std::time::Instant::now(), w, h, false);
+        draw(&mut compositor);
+        let frame = IslandDock::for_bar(None, [0., 0., 800., 600.]).contained_rect(w, h, 0.);
+        let [left, top] = panel::contents(frame, &raw, 1, None, None).hint.unwrap();
+        let point = |action| {
+            let [x, y, w, h] = timeline.button(action);
+            (
+                f64::from((left + x + w * 0.5) * SCALE),
+                f64::from((top + y + h * 0.5) * SCALE),
+            )
+        };
+        for action in (0..24)
+            .map(TimelineAction::Hour)
+            .chain([TimelineAction::Live, TimelineAction::Speed])
+        {
+            let (x, y) = point(action);
+            assert_eq!(
+                compositor.system_ui_hit_test(x, y),
+                Hit::Timeline(7, action)
+            );
+        }
+        overlay.wallpaper_timeline = None;
+        compositor.set_system_ui(Some(overlay));
+        draw(&mut compositor);
+        let (x, y) = point(TimelineAction::Hour(9));
+        assert!(!matches!(
+            compositor.system_ui_hit_test(x, y),
+            Hit::Timeline(..)
+        ));
         assert!(
             compositor
                 .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)

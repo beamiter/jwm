@@ -5,7 +5,7 @@ use super::{
     ControlKind, LaunchEntry, LauncherControl, LauncherReturn, LauncherRow, OverlayParts,
     SystemUiState,
 };
-use crate::backend::api::{LauncherScope, PickerDetail};
+use crate::backend::api::{ClockAnswer, LauncherScope, PickerDetail};
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +17,7 @@ pub enum LauncherInline {
         result: String,
         unit: Option<&'static str>,
         weekday: Option<chrono::Weekday>,
+        clock: Option<Box<ClockAnswer>>,
         detail: Option<Box<PickerDetail>>,
     },
     CalculatorHint(&'static str),
@@ -52,6 +53,10 @@ impl LauncherInline {
             }),
             result,
             unit,
+            clock: match mode {
+                QueryMode::WorldTime(answer) => Some(Box::new(answer.clone())),
+                _ => None,
+            },
             weekday: match mode {
                 QueryMode::Date(date) => Some(chrono::Datelike::weekday(date)),
                 _ => None,
@@ -60,6 +65,10 @@ impl LauncherInline {
         match mode {
             QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
             QueryMode::Date(date) => Some(calculation(date.to_string(), None)),
+            QueryMode::WorldTime(answer) => Some(calculation(
+                format!("{} {}", answer.time.format("%F %H:%M"), answer.offset),
+                None,
+            )),
             QueryMode::DateSpan(days) => Some(calculation(
                 days.to_string(),
                 Some(if days.abs() == 1 { "day" } else { "days" }),
@@ -98,6 +107,15 @@ impl LauncherInline {
         let (title, item, hint) = match self {
             Self::Calculation {
                 result,
+                clock: Some(_),
+                ..
+            } => (
+                "World clock",
+                format!("=  {result}"),
+                "Click/Enter  copy time    Esc  close",
+            ),
+            Self::Calculation {
+                result,
                 weekday: Some(weekday),
                 ..
             } => (
@@ -122,7 +140,11 @@ impl LauncherInline {
                 "Click/Enter  copy number    Esc  close",
             ),
             Self::CalculatorHint(reason) => (
-                "\u{f1ec}  Calculator",
+                if super::super::launcher::time_query_body(query).is_some() {
+                    "World clock"
+                } else {
+                    "\u{f1ec}  Calculator"
+                },
                 format!("  {reason}"),
                 "Ctrl+U  clear    Esc  close",
             ),
@@ -345,6 +367,18 @@ impl SystemUiState {
             return None;
         };
         launcher_return.take()
+    }
+
+    pub(crate) fn launcher_clock(&self) -> Option<ClockAnswer> {
+        let Self::Launcher {
+            inline: Some(LauncherInline::Calculation { clock, .. }),
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        clock.as_deref().cloned()
     }
 
     /// Details follow the selected typed result without resolving icons or reading files.
@@ -688,6 +722,16 @@ impl SystemUiState {
         let previous = matches.get(*selected).copied();
         let inactive = *selected == usize::MAX;
         let editing = matches!(source, RefreshSource::Edit);
+        // A catalog refresh must never update a clock query between
+        // painting its answer and copying it. Only edits resample "now".
+        if !editing
+            && matches!(
+                inline,
+                Some(LauncherInline::Calculation { clock: Some(_), .. })
+            )
+        {
+            return;
+        }
         *selected = 0;
         let (mode, details) = if restore_targets.is_some() {
             (

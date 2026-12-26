@@ -45,6 +45,26 @@ pub struct StripGeometry {
 }
 
 impl StripGeometry {
+    /// Reserve a stable pair of targets, independent of translated names or
+    /// which side is active. Leave space for at least a short timer status.
+    pub(crate) fn comparison_buttons(&self) -> Option<[Rect; 2]> {
+        let [x, y] = self.title;
+        let width = self.strip[2];
+        if width < 268. || self.strip[1] - y < 34. {
+            return None;
+        }
+        let w = (width * 0.27).clamp(92., 212.).floor();
+        let right = x + width;
+        Some([[right - 2. * w - 6., y, w, 30.], [right - w, y, w, 30.]])
+    }
+
+    pub(crate) fn comparison_at(&self, pair: [usize; 2], x: f32, y: f32) -> Option<usize> {
+        self.comparison_buttons()?
+            .into_iter()
+            .zip(pair)
+            .find_map(|(rect, index)| rect_contains(rect, x, y).then_some(index))
+    }
+
     pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
         rect_contains(self.panel, x, y)
     }
@@ -434,6 +454,29 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn layout_picker_comparison_buttons_follow_the_monitor_and_avoid_thumbnails() {
+        for viewport in [[-1600., 70., 1600., 900.], [420., -575., 400., 570.]] {
+            let geo = strip_geometry(viewport, 13);
+            let pair = [6, 3];
+            let buttons = geo.comparison_buttons().unwrap();
+            for (index, rect) in pair.into_iter().zip(buttons) {
+                let [x, y] = center(rect);
+                assert_eq!(geo.comparison_at(pair, x, y), Some(index));
+                assert!(geo.contains(x, y));
+                assert!(cell_at(&geo, Some(3), x, y).is_none());
+                assert!(rect[1] + rect[3] < geo.strip[1]);
+            }
+            let [x, y, w, _] = buttons[0];
+            assert!(geo.comparison_at(pair, x + w + 1., y + 10.).is_none());
+        }
+        assert!(
+            strip_geometry([0., 0., 240., 380.], 13)
+                .comparison_buttons()
+                .is_none()
+        );
     }
 
     #[test]

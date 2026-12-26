@@ -6,6 +6,7 @@
 //! over usage counts, one over the query itself — so both live here, pure and
 //! tested, rather than tangled into the panel that draws them.
 
+mod clock;
 mod conversion;
 mod dates;
 mod pins;
@@ -851,6 +852,8 @@ pub enum QueryMode {
     /// An ISO calendar date or the signed number of days between two dates.
     Date(chrono::NaiveDate),
     DateSpan(i64),
+    /// An explicit snapshot or time-zone conversion.
+    WorldTime(crate::backend::api::ClockAnswer),
     /// Display the target unit but copy only the number.
     Conversion {
         value: f64,
@@ -908,6 +911,13 @@ pub(super) fn query_scope(query: &str) -> (LauncherScope, &str) {
     (LauncherScope::All, query)
 }
 
+/// Keep a clock query in its own heading even while an offset or
+/// a city name is incomplete.
+pub(super) fn time_query_body(query: &str) -> Option<&str> {
+    let (prefix, text) = query.trim_start().split_once([':', '：'])?;
+    (prefix.eq_ignore_ascii_case("time") || matches!(prefix, "时间" | "时区")).then_some(text)
+}
+
 fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<CalculationDetails>) {
     let (scope, rest) = query_scope(query);
     let needle = || rest.trim().to_lowercase();
@@ -921,6 +931,9 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
         LauncherScope::All => {}
     }
     let trimmed = query.trim();
+    if let Some(response) = clock::parse(trimmed, explain) {
+        return response;
+    }
     if let Some(response) = dates::parse(trimmed, explain) {
         return response;
     }
@@ -1190,6 +1203,7 @@ pub(super) fn rank_rows_with_controls(
         QueryMode::Answer(_)
         | QueryMode::Date(_)
         | QueryMode::DateSpan(_)
+        | QueryMode::WorldTime(_)
         | QueryMode::Conversion { .. }
         | QueryMode::CalculatorHint(_)
         | QueryMode::Scenes(_)

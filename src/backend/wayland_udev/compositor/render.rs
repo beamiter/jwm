@@ -8927,6 +8927,14 @@ impl WaylandCompositor {
                     self.paint_panel_control(gl, control);
                 }
             }
+            let timeline = overlay
+                .wallpaper_timeline
+                .and_then(|strip| strip.place(card, &layout, raw_sizes.hint));
+            if let Some(strip) = timeline {
+                for control in strip.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(gl, control);
+                }
+            }
             let tabs = overlay
                 .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
@@ -9308,6 +9316,7 @@ impl WaylandCompositor {
             );
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_timeline(timeline)
                     .with_search_tabs(tabs)
                     .with_clipboard_buttons(detail.clipboard_buttons)
                     .with_quiet_bar(quiet_bar)

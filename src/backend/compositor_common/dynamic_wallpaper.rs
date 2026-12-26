@@ -213,7 +213,10 @@ fn watch(path: &str) -> Option<SharedSchedule> {
 #[derive(Debug)]
 struct Preview {
     schedule: SharedSchedule,
+    /// Decoder sample stays stable between keyframes. The cursor still moves
+    /// through sparse schedules, so a step begins at the displayed hour.
     time: Playback,
+    cursor: u32,
     pinned: bool,
     timed: bool,
 }
@@ -230,6 +233,8 @@ fn is_timed(schedule: &SharedSchedule) -> bool {
 pub(crate) struct Clock {
     wallpapers: Vec<SharedSchedule>,
     preview: Option<Preview>,
+    // Do not let a held gesture follow the selection into another file.
+    preview_revision: u64,
     check: Option<(Instant, Playback)>,
 }
 
@@ -258,10 +263,13 @@ impl Clock {
                     .as_ref()
                     .is_some_and(|p| Arc::ptr_eq(&p.schedule, &schedule)) =>
             {
+                self.preview_revision = self.preview_revision.wrapping_add(1);
+                let time = Playback::now();
                 self.preview = Some(Preview {
                     timed: is_timed(&schedule),
                     schedule,
-                    time: Playback::now(),
+                    time,
+                    cursor: time.second,
                     pinned: false,
                 });
             }
@@ -274,7 +282,28 @@ impl Clock {
     /// Scrubbing belongs only to the highlighted thumbnail. Enter still applies
     /// the original path using the live HEIC clock.
     pub(crate) fn step_preview(&mut self, hours: i32) {
-        if let Some(preview) = &mut self.preview {
+        if let Some(preview) = &self.preview {
+            let hour = (preview.cursor / 3600) as i32;
+            self.seek_preview((hour + hours.rem_euclid(24)).rem_euclid(24) as u8);
+        }
+    }
+
+    pub(crate) fn timeline_time(&self) -> Option<(u64, u16, bool)> {
+        let preview = self.preview.as_ref()?;
+        if !(preview.timed || preview.pinned) || !is_timed(&preview.schedule) {
+            return None;
+        }
+        Some((
+            self.preview_revision,
+            (preview.cursor / 60) as u16,
+            preview.pinned,
+        ))
+    }
+
+    pub(crate) fn seek_preview(&mut self, hour: u8) {
+        if hour < 24
+            && let Some(preview) = &mut self.preview
+        {
             if preview
                 .schedule
                 .lock()
@@ -284,8 +313,8 @@ impl Clock {
             {
                 return;
             }
-            let hour = (preview.time.second / 3600) as i32;
-            preview.time.second = (hour + hours).rem_euclid(24) as u32 * 3600;
+            preview.cursor = u32::from(hour) * 3600;
+            preview.time.second = preview.cursor;
             preview.pinned = true;
         }
     }
@@ -309,7 +338,7 @@ impl Clock {
 
     pub(crate) fn preview_hint(&self) -> Option<String> {
         let preview = self.preview.as_ref()?;
-        if !preview.timed && !preview.pinned {
+        if !preview.timed && !(preview.pinned && is_timed(&preview.schedule)) {
             return None;
         }
         let status = if preview.pinned {
@@ -322,11 +351,7 @@ impl Clock {
                     .wallpaper_heic_day_minutes,
             )
         };
-        let t = if preview.pinned {
-            preview.time.second
-        } else {
-            Playback::now().second
-        };
+        let t = preview.cursor;
         Some(format!(
             "{status}  {:02}:{:02}    F6 speed    ← → hour    F5 live    Enter apply",
             t / 3600,
@@ -335,7 +360,7 @@ impl Clock {
     }
 
     fn arm(&mut self, now: Instant) {
-        if self.wallpapers.is_empty() && self.preview.as_ref().is_none_or(|p| p.pinned) {
+        if self.wallpapers.is_empty() && self.preview.as_ref().is_none_or(|p| p.pinned && p.timed) {
             self.check = None;
         } else if self.check.is_none() {
             self.check = Some((now + Duration::from_secs(1), Playback::now()));
@@ -371,13 +396,31 @@ impl Clock {
         let wallpapers = self.wallpapers.iter().any(|table| changed(table, previous));
         let mut preview = false;
         if let Some(p) = &mut self.preview
+            && p.pinned
+            && !p.timed
+        {
+            // A keypress can beat the HEIC decoder. Keep the requested hour
+            // for a timed file, but discard the cursor for a still image.
+            if let Some(schedule) = p
+                .schedule
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                p.timed = schedule.0.len() > 1;
+                p.pinned = p.timed;
+                preview = true;
+            }
+        }
+        if let Some(p) = &mut self.preview
             && !p.pinned
         {
             let timed = is_timed(&p.schedule);
             // The worker can discover a time table after the picker opens.
             // Updating the label alone must not restart the thumbnail decoder.
-            preview = p.timed != timed || (timed && previous.second / 60 != time.second / 60);
+            preview |= p.timed != timed || (timed && previous.second / 60 != time.second / 60);
             p.timed = timed;
+            p.cursor = time.second;
             if changed(&p.schedule, p.time) {
                 p.time = time;
                 preview = true;
@@ -436,6 +479,83 @@ mod tests {
                 playback_second(later, period)
             );
         }
+    }
+
+    #[test]
+    fn stepping_before_decode_waits_for_the_schedule_without_moving_the_requested_hour() {
+        for (path, schedule, timed) in [
+            ("/test/cold-dynamic.heic", hourly(), true),
+            ("/test/cold-still.heic", Schedule::default(), false),
+        ] {
+            let mut clock = Clock::default();
+            let now = Instant::now();
+            clock.set_preview(Some(path), now);
+            clock.step_preview(1);
+            let requested = clock.preview_second();
+            clock.set_preview(Some(path), now);
+            assert!(clock.next_wakeup(now).is_some());
+            assert!(clock.preview_hint().is_none());
+            *schedule_for(Path::new(path)).lock().unwrap() = Some(Arc::new(schedule));
+            let later = now + Duration::from_secs(2);
+            assert!(clock.poll(later).preview);
+            clock.set_preview(Some(path), later);
+            assert_eq!(clock.preview_hint().is_some(), timed);
+            assert_eq!(clock.timeline_time().is_some(), timed);
+            assert_eq!(clock.preview.as_ref().unwrap().pinned, timed);
+            if timed {
+                assert_eq!(clock.preview_second(), requested);
+                assert!(clock.next_wakeup(later).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_steps_from_clock_even_when_the_sample_is_unchanged() {
+        let path = "/test/sparse-clock.heic";
+        *schedule_for(Path::new(path)).lock().unwrap() =
+            Some(Arc::new(Schedule(vec![(0, 0), (43200, 1)])));
+        let mut clock = Clock::default();
+        clock.set_preview(Some(path), Instant::now());
+        clock.preview.as_mut().unwrap().time = at(1800);
+        assert!(clock.advance(at(1800), at(27000)).preview);
+        assert_eq!(clock.preview_second(), Some(1800));
+        assert_eq!(clock.timeline_time().unwrap().1, 450);
+        assert!(clock.preview_hint().unwrap().contains("07:30"));
+        clock.step_preview(1);
+        assert_eq!(clock.preview_second(), Some(8 * 3600));
+    }
+
+    #[test]
+    fn timeline_steps_only_the_selected_timed_source_and_invalidates_stale_releases() {
+        let mut clock = Clock::default();
+        let now = Instant::now();
+        let paths = ["/test/timeline-a.heic", "/test/timeline-b.heic"];
+        clock.set_preview(Some(paths[0]), now);
+        assert_eq!(clock.timeline_time(), None);
+        for path in paths {
+            *schedule_for(Path::new(path)).lock().unwrap() = Some(Arc::new(hourly()));
+        }
+        assert!(clock.advance(at(0), at(1)).preview);
+        let (id, _, pinned) = clock.timeline_time().unwrap();
+        assert!(!pinned);
+        for hour in [23, 0, 17, 5] {
+            clock.seek_preview(hour);
+            assert_eq!(
+                clock.timeline_time(),
+                Some((id, u16::from(hour) * 60, true))
+            );
+            assert_eq!(clock.preview_second(), Some(u32::from(hour) * 3600));
+        }
+        clock.seek_preview(24);
+        assert_eq!(clock.preview_second(), Some(5 * 3600));
+        clock.set_preview(Some(paths[0]), now);
+        assert_eq!(clock.timeline_time(), Some((id, 300, true)));
+        clock.set_preview(Some(paths[1]), now);
+        let (next, _, pinned) = clock.timeline_time().unwrap();
+        assert_ne!(id, next);
+        assert!(!pinned);
+        clock.set_preview(None, now);
+        assert_eq!(clock.timeline_time(), None);
     }
 
     #[test]

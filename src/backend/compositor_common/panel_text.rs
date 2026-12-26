@@ -4,6 +4,7 @@
 
 mod activities;
 mod calendar;
+mod clock;
 mod detail;
 mod filmstrip;
 mod hub;
@@ -13,6 +14,7 @@ mod search;
 mod shortcuts;
 mod surface;
 mod switcher;
+mod timeline;
 mod wallpapers;
 
 pub(crate) use detail::{Detail, selected_image};
@@ -186,8 +188,12 @@ fn row_pitch(overlay: &SystemUiOverlay, height: f32, size: f32, ui: &ui_theme::U
         hint: !overlay.hint.is_empty(),
     }
     .available_height(height, size, ui);
+    let available = available
+        - overlay
+            .wallpaper_timeline
+            .map_or(0., |strip| strip.extra_height(size));
     ui.semantic_tokens()
-        .list_row_height(size, available, rows)
+        .list_row_height(size, available.max(0.), rows)
         .max(1.0)
 }
 
@@ -208,9 +214,15 @@ pub(crate) fn invalidations(
                     .map(|grid| (grid.cells.len(), grid.cols))
             };
             let film_shape = |ui: &SystemUiOverlay| {
-                ui.filmstrip
-                    .as_ref()
-                    .map(|strip| (strip.cells.len(), strip.selected))
+                ui.filmstrip.as_ref().map(|strip| {
+                    (
+                        strip.cells.len(),
+                        strip.selected,
+                        strip.comparison,
+                        strip.comparison_press,
+                        strip.paused,
+                    )
+                })
             };
             let full = viewport_changed
                 || old.title != new.title
@@ -227,11 +239,13 @@ pub(crate) fn invalidations(
                 || old.picker_metrics() != new.picker_metrics()
                 || old.picker_detail.is_some() != new.picker_detail.is_some()
                 || old.reserved_digits != new.reserved_digits
+                || old.wallpaper_timeline != new.wallpaper_timeline
                 || old.wallpaper_rows != new.wallpaper_rows
                 || old.activity_rows != new.activity_rows
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
+                || old.clock_answer != new.clock_answer
                 || old.calendar != new.calendar
                 || old.shortcuts != new.shortcuts
                 || grid_shape(old) != grid_shape(new)
@@ -322,9 +336,12 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         (size, size, size)
     };
     let mut content_width = panel::max_content_width(viewport[2]);
+    let mut film_title = None;
     let film_caption = overlay.filmstrip.as_ref().and_then(|strip| {
         let geometry = super::layout_strip::strip_geometry(viewport, strip.cells.len());
         content_width = geometry.strip[2].floor() as u32;
+        film_title =
+            filmstrip::heading(strip, &geometry, &overlay.title, &description, size, scale);
         filmstrip::caption(
             strip,
             &geometry,
@@ -358,7 +375,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     if !overlay.wallpaper_rows.is_empty() || wallpapers::has_tabs(overlay) {
         // Keep the frame still as the highlighted image and its badges change.
         let tabs = overlay.search_tabs.map_or(0., |t| t.size.0);
-        content_width = content_width.min((size * 25.).clamp(440., 640.).max(tabs).ceil() as u32);
+        content_width = panel::timeline::content_width(content_width, size, tabs);
         query_width = query_width.min(content_width.saturating_sub(24));
     }
     let clear = has_clear(overlay) && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32;
@@ -384,7 +401,8 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             overlay.quiet_bar.as_deref().and_then(|bar| {
                 notices::quiet_title(bar, &overlay.title, &description, size, scale)
             })
-        });
+        })
+        .or(film_title);
     if overlay.tags_grid.is_some()
         && let Some(query) = overlay.query.as_deref()
     {
@@ -463,7 +481,11 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         && panes.detail_width().is_some()
         && let Some(detail) = overlay.picker_detail.as_ref()
     {
-        grid_bitmap = detail::answer(&detail.title, panes, &description, size, scale, ui);
+        grid_bitmap = overlay
+            .clock_answer
+            .as_ref()
+            .and_then(|answer| clock::raster(answer, panes, &description, size, scale, ui))
+            .or_else(|| detail::answer(&detail.title, panes, &description, size, scale, ui));
     }
     if let Some(bitmap) = activities::raster(overlay, viewport, &description, size, scale) {
         grid_bitmap = Some(bitmap);
@@ -550,7 +572,19 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.
-        let mut text = overlay.hint.as_str();
+        // Leave room for Escape alongside Compare, Pause and Enter on
+        // compact strips. Keep any shortcuts hidden by user bindings hidden.
+        let compact;
+        let mut text = if overlay.filmstrip.is_some() && content_width < 420 {
+            compact = overlay
+                .hint
+                .replace("  compare", "  swap")
+                .replace("Enter  apply", "Enter  OK")
+                .replace("Esc  cancel", "Esc  undo");
+            compact.as_str()
+        } else {
+            overlay.hint.as_str()
+        };
         while font::measure_ui_text_width(text, &description, hint_size) > content_width {
             let gap = if overlay.notices().is_some()
                 || overlay.quiet_bar.is_some()
@@ -571,6 +605,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     } else {
         fit(&overlay.hint, hint_size, content_width)
     };
+    let mut timeline_bitmap = overlay
+        .wallpaper_timeline
+        .and_then(|strip| timeline::raster(strip, &description, scale));
     let has_query = query.is_some();
     let password = overlay.password_prompt.is_some();
     [
@@ -590,6 +627,10 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             bitmap
         } else if slot == 2
             && let Some(bitmap) = grid_bitmap.take()
+        {
+            bitmap
+        } else if slot == 3
+            && let Some(bitmap) = timeline_bitmap.take()
         {
             bitmap
         } else if slot == 1 && has_query {

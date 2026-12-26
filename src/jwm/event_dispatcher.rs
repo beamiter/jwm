@@ -792,6 +792,13 @@ impl WMController for Jwm {
         if self.release_switcher_pointer(backend, detail) {
             return;
         }
+        if self.features.system_ui.is_layout_picker() {
+            if detail == 1 {
+                let (x, y) = self.last_mouse_root;
+                self.release_layout_comparison(backend, x, y);
+            }
+            return;
+        }
         if self.features.system_ui.is_tags_overview() {
             // Only the left press can arm the gesture. Wheel and secondary
             // releases are swallowed without settling the held click or drag.
@@ -813,9 +820,12 @@ impl WMController for Jwm {
                 let (x, y) = self.last_mouse_root;
                 let end = backend.compositor_system_ui_hit_test(x, y).button();
                 backend.compositor_set_system_ui_buttons(Default::default());
-                if end == Some(origin) {
+                if let Some(target) = origin.release_target(end) {
                     use crate::backend::api::PromptAction;
-                    match origin {
+                    match target {
+                        SystemUiButton::Timeline(id, action) => {
+                            self.activate_wallpaper_timeline(backend, id, action)
+                        }
                         SystemUiButton::Prompt(PromptAction::Submit) => {
                             if self.features.system_ui.is_prompting_wifi_passphrase() {
                                 self.join_selected_wifi(backend);
@@ -2090,6 +2100,14 @@ impl Jwm {
             return PointerPressDisposition::Consumed;
         }
         if self.features.system_ui.is_layout_picker() {
+            if self
+                .features
+                .system_ui
+                .layout_picker()
+                .is_some_and(|picker| picker.comparison_press.is_some())
+            {
+                return PointerPressDisposition::Consumed;
+            }
             // A live query can already see a later motion over a different cell.
             let (x, y) = self.last_mouse_root;
             match detail {
@@ -2269,6 +2287,7 @@ impl Jwm {
                     | SystemUiHitTarget::Calendar(_)
                     | SystemUiHitTarget::Prompt(_)
                     | SystemUiHitTarget::PreviewAction(_)
+                    | SystemUiHitTarget::Timeline(..)
                     | SystemUiHitTarget::SearchScope(_)
                     | SystemUiHitTarget::QueryClear => {
                         let pressed = hit.button();
@@ -8770,6 +8789,59 @@ mod tests {
     }
 
     #[test]
+    fn calendar_copy_range_uses_both_pressed_endpoints_and_orders_dates() {
+        use crate::backend::api::CalendarAction::{Copy, CopyRange, Select, ToggleRange};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let selected = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let anchor = selected.succ_opt().unwrap();
+        jwm.features.system_ui = SystemUiState::calendar(anchor.and_hms_opt(8, 30, 0).unwrap());
+
+        let mark = ToggleRange {
+            selected: anchor,
+            anchor: None,
+        };
+        backend.system_ui_hit = SystemUiHitTarget::Calendar(mark);
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        backend.system_ui_hit = SystemUiHitTarget::Calendar(Select(selected));
+        capture_release(&mut jwm, &mut backend, 30., 12.);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+
+        backend.system_ui_hit = SystemUiHitTarget::Calendar(mark);
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        capture_release(&mut jwm, &mut backend, 10., 12.);
+        jwm.activate_calendar(&mut backend, Select(selected));
+        let copy = CopyRange { anchor, selected };
+        backend.system_ui_hit = SystemUiHitTarget::Calendar(copy);
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        capture_release(&mut jwm, &mut backend, 10., 12.);
+        assert_eq!(backend.clipboard_offers, ["2026-12-31/2027-01-01"]);
+
+        // Even if the previous frame still reports CopyRange, a new
+        // single-day selection must not silently replace the clipboard.
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        jwm.activate_calendar(
+            &mut backend,
+            ToggleRange {
+                selected,
+                anchor: Some(anchor),
+            },
+        );
+        capture_release(&mut jwm, &mut backend, 10., 12.);
+        assert_eq!(backend.clipboard_offers.len(), 1);
+        assert!(matches!(
+            jwm.features.system_ui,
+            SystemUiState::Calendar { copied: None, .. }
+        ));
+        jwm.activate_calendar(&mut backend, Copy(selected));
+        assert_eq!(
+            backend.clipboard_offers,
+            ["2026-12-31/2027-01-01", "2026-12-31"]
+        );
+    }
+
+    #[test]
     fn calendar_press_can_be_cancelled_and_does_not_follow_a_new_date() {
         use crate::backend::api::CalendarAction;
         let mut jwm = empty_jwm();
@@ -13127,6 +13199,99 @@ mod tests {
             .unwrap();
         jwm.layout_picker(&mut backend, &WMArgEnum::Int(0)).unwrap();
         (jwm, backend, monitor)
+    }
+
+    #[test]
+    fn layout_picker_comparison_defers_to_panel_bindings_and_restores_history() {
+        use crate::core::layout::LayoutEnum;
+        use crate::jwm::types::WMKey;
+        for (mods, key) in [(Mods::empty(), keys::KEY_c), (Mods::CONTROL, keys::KEY_Tab)] {
+            let (mut jwm, mut backend, monitor) = picker_with_tile_and_grid_history();
+            jwm.key_bindings = vec![WMKey::new(
+                Mods::empty(),
+                keys::KEY_c,
+                Some(Jwm::control_center),
+                WMArgEnum::Int(0),
+            )];
+            if key == keys::KEY_Tab {
+                jwm.key_bindings.push(WMKey::new(
+                    mods,
+                    key,
+                    Some(Jwm::control_center),
+                    WMArgEnum::Int(0),
+                ));
+            }
+            jwm.preview_layout_picker_cell(&mut backend, LayoutEnum::DECK.cycle_index());
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert_eq!(
+                overlay.hint.contains("Ctrl+Tab  compare"),
+                key == keys::KEY_c
+            );
+            assert!(!overlay.hint.contains("C  compare"));
+            backend.key_ops.release_keysym = Some(key);
+            let state = (mods | Mods::CAPS | Mods::NUMLOCK).bits();
+            jwm.on_key_press_internal_with_repeat(&mut backend, 1, state, true)
+                .unwrap();
+            assert_eq!(current_layout(&jwm), LayoutEnum::DECK);
+            assert!(jwm.features.system_ui.is_layout_picker());
+            jwm.on_key_press_internal(&mut backend, 1, state).unwrap();
+            assert!(jwm.features.system_ui.is_control_center());
+            assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+            assert_eq!(*jwm.state.monitors[monitor].prev_lt, LayoutEnum::GRID);
+        }
+    }
+
+    #[test]
+    fn layout_picker_comparison_restores_history_and_never_crosses_a_tag_change() {
+        use crate::core::layout::LayoutEnum;
+        let (mut jwm, mut backend, monitor) = picker_with_tile_and_grid_history();
+        jwm.preview_layout_picker_cell(&mut backend, LayoutEnum::DECK.cycle_index());
+        jwm.compare_layout_picker(&mut backend, None);
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        assert_eq!(*jwm.state.monitors[monitor].prev_lt, LayoutEnum::GRID);
+        assert!(
+            jwm.layout_picker_wakeup(std::time::Instant::now())
+                .is_none()
+        );
+        jwm.compare_layout_picker(&mut backend, None);
+        assert_eq!(current_layout(&jwm), LayoutEnum::DECK);
+        jwm.view(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        let destination = current_layout(&jwm);
+        jwm.compare_layout_picker(&mut backend, None);
+        assert!(!jwm.features.system_ui.is_layout_picker());
+        assert_eq!(current_layout(&jwm), destination);
+        jwm.view(&mut backend, &WMArgEnum::UInt(1)).unwrap();
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        assert_eq!(*jwm.state.monitors[monitor].prev_lt, LayoutEnum::GRID);
+    }
+
+    #[test]
+    fn layout_picker_comparison_requires_a_matching_release() {
+        use crate::backend::compositor_common::layout_strip;
+        use crate::core::layout::LayoutEnum;
+        let (mut jwm, mut backend, monitor) = picker_with_tile_and_grid_history();
+        jwm.state.monitors[monitor].geometry.m_w = 1280;
+        jwm.state.monitors[monitor].geometry.m_h = 800;
+        jwm.preview_layout_picker_cell(&mut backend, LayoutEnum::DECK.cycle_index());
+        let geo =
+            layout_strip::strip_geometry(jwm.system_ui_viewport().rect(), LayoutEnum::all().len());
+        let [a, b] = geo.comparison_buttons().unwrap().map(layout_strip::center);
+        let (x, y) = (a[0] as f64, a[1] as f64);
+        jwm.click_layout_picker(&mut backend, x, y);
+        let [cx, cy] = layout_strip::center(geo.cells[2].cell);
+        jwm.hover_layout_picker(&mut backend, cx as f64, cy as f64);
+        jwm.release_layout_comparison(&mut backend, b[0] as f64, b[1] as f64);
+        assert_eq!(current_layout(&jwm), LayoutEnum::DECK);
+        jwm.click_layout_picker(&mut backend, x, y);
+        jwm.preview_layout_picker_cell(&mut backend, LayoutEnum::GRID.cycle_index());
+        jwm.release_layout_comparison(&mut backend, x, y);
+        assert_eq!(current_layout(&jwm), LayoutEnum::GRID);
+        jwm.click_layout_picker(&mut backend, x, y);
+        jwm.release_layout_comparison(&mut backend, x, y);
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        assert!(jwm.features.system_ui.is_layout_picker());
+        jwm.confirm_layout_picker(&mut backend);
+        assert_eq!(*jwm.state.monitors[monitor].prev_lt, LayoutEnum::GRID);
     }
 
     #[test]

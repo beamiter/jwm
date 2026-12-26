@@ -123,6 +123,12 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Compare a layout preview with the original using **C** or **Ctrl+Tab**
+  in **Alt+Space**. The countdown pauses until you resume or decide.
+- Mark a date with **Space** in **Alt+F9**, extend the selection in
+  either direction and copy the range with **Enter**.
+- Click or drag the 24-hour timeline in **Ctrl+Alt+W** to preview a timed
+  wallpaper. Click **Live** to follow the clock again.
 - In **Ctrl+Alt+V**, select multiline text and use **F1** to join lines
   or **F2** to remove shared indentation. **Enter** copies the original.
   The picker respects custom panel bindings for its function keys.
@@ -177,6 +183,9 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Check local times and convert a meeting across cities in **Alt+R**.
+  Try `time: 2026-07-14 17:30 Los Angeles to Tokyo`. **Enter** copies
+  the destination date, time and UTC offset.
 - Try `title:"sales report" -draft` in **Alt+Tab**, **Alt+E**, **Alt+O**
   or the Windows scope of **Alt+R**. Quotes match a phrase within a
   single field. A minus sign excludes a term or field, including launcher

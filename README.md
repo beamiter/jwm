@@ -69,6 +69,7 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
+| [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 17:30 Los Angeles to Tokyo` or `时间：明天 09:00 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
@@ -76,6 +77,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
 | [Find the Orion Nebula](docs/astronomy-wallpaper.md#find-a-constellation-or-nebula) | Press **Ctrl+Alt+W**, type `M42` and choose **Orion Nebula**. Close the picker, drag to orbit the 3D model and right-click to see its place in the Milky Way panorama. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
+| [Preview a time of day](docs/wallpaper.md#preview-a-time-of-day) | Open **Ctrl+Alt+W** and highlight a timed HEIC image. Click or drag along the timeline to preview an hour. Click **Live** to return to the running clock. |
 | [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and enter `date: today + 2w` or `日期：今天到明天`. **Enter** copies the result. |
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
@@ -83,9 +85,10 @@ not a new tiling paradigm and not a feature-count race.
 | [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type `title:"sales report" -draft` and use **Tab** to choose a workspace. **Ctrl+Tab** previews its matching windows. **Ctrl+Enter** restores and focuses your choice. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
+| [Copy a date range](docs/calendar.md#copy-a-date-range) | In **Alt+F9**, press **Space** to mark a date, then use **Shift** with the arrow keys to extend the range. **Enter** copies both dates in chronological order. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |
 | [Browse one app’s windows](docs/expose.md#seeing-one-application) | In **Alt+E**, highlight a window and press **Ctrl+Tab**. Press **Ctrl+Tab** again to restore your search and selection. |
-| [Compare window layouts](docs/layout-picker.md#controls) | Press **Alt+Space**, release **Alt** and press **P** to pause the countdown. Use **1–9** to preview layouts and **Enter** to apply one. |
+| [Compare window layouts](docs/layout-picker.md#compare-two-layouts) | Press **Alt+Space**, release **Alt** and try **1–9**. Press **C** or **Ctrl+Tab** to pause and switch between the original and the preview. **Esc** restores the original. |
 | [Browse occupied workspaces](docs/tags-overview.md) | Press **Alt+O**, then **Tab** to skip empty workspaces. Press **Enter** to switch. |
 | [Change search scope](docs/launcher.md#search-scopes) | In **Alt+R**, type a name and press **Ctrl+Tab** to cycle through applications, windows and other results. |
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |

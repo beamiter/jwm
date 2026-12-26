@@ -85,6 +85,19 @@ applies immediately to all timed HEIC and HEIF wallpapers in this session.
 It leaves static images, celestial scenes, the system clock and daily file
 rotation unchanged. The preview shows the selected speed and scene time.
 
+### Preview a time of day
+
+With **All screens** selected in **Display**, highlight a timed image in
+**Images**. Click an hour on the timeline or drag to a different hour and
+release there. Release outside the track to cancel the drag. The time above
+the track shows the selected hour. Where space permits, the side preview
+shows the scene while the desktop keeps its current wallpaper.
+
+Click **Live** to resume the running clock without rescanning the library.
+The button beside it changes the playback speed for this session, just
+like **F6**. Small panels keep the keyboard controls when the timeline
+cannot fit. Static images have no timeline.
+
 **←** and **→** step only the preview by an hour and wrap at midnight.
 **F5** refreshes the library and resumes the selected clock. Changing speed,
 moving to another file or closing the picker clears the preview time.
@@ -94,6 +107,8 @@ With **Global image transitions** on, JWM blends adjacent hourly frames,
 including 23:00 to midnight. At 1 h/day each virtual minute takes 2.5 seconds.
 The clock checks for changes once per real second, so faster settings can
 skip intermediate blends. Sparse schedules switch at their specified times.
+
+### Create a timed wallpaper
 
 To create your own HEIC, open **Alt+Ctrl+W → Import 24-hour wallpaper folder…**
 and choose your image folder. When packing finishes, reopen the picker and select the new

@@ -119,6 +119,7 @@ impl PanelState {
             Hit::QueryClear => SystemUiHitTarget::QueryClear,
             Hit::Prompt(action) => SystemUiHitTarget::Prompt(action),
             Hit::Calendar(action) => SystemUiHitTarget::Calendar(action),
+            Hit::Timeline(id, action) => SystemUiHitTarget::Timeline(id, action),
             Hit::SearchScope(scope) => SystemUiHitTarget::SearchScope(scope),
             Hit::PreviewAction(action) => SystemUiHitTarget::PreviewAction(action),
             Hit::CopyClipboard(id, format) => SystemUiHitTarget::CopyClipboard(id, format),

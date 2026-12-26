@@ -1615,6 +1615,15 @@ impl ClipboardPreview {
     }
 }
 
+/// Destination shown in a launcher clock answer. The timestamp and
+/// offset are local to that destination and fixed for the current edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockAnswer {
+    pub city: String,
+    pub time: chrono::NaiveDateTime,
+    pub offset: chrono::FixedOffset,
+}
+
 /// Bounded content for the current picker selection. Image
 /// pixels stay in the compositor's icon cache or window textures.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1725,12 +1734,14 @@ pub struct SystemUiOverlay {
     /// Friendly labels for exactly the visible shortcut lines and scroll guard.
     pub shortcuts: Vec<ShortcutRow>,
     pub wallpaper_rows: Vec<WallpaperRow>,
+    pub wallpaper_timeline: Option<WallpaperTimeline>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
     /// Shift+Enter can restore the selected minimized pair.
     pub switcher_can_restore_pair: bool,
     pub picker_detail: Option<PickerDetail>,
+    pub clock_answer: Option<ClockAnswer>,
     pub activity_rows: Vec<ActivityRow>,
     pub quiet_bar:
         Option<Box<crate::backend::compositor_common::system_ui_panel::notices::QuietHeader>>,
@@ -1896,11 +1907,15 @@ pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButto
 pub use crate::backend::compositor_common::system_ui_panel::scopes::{
     AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs, WallpaperScope,
 };
+pub use crate::backend::compositor_common::system_ui_panel::timeline::{
+    TimelineAction, WallpaperTimeline,
+};
 
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
+    Timeline(u64, TimelineAction),
     CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
@@ -1909,6 +1924,21 @@ pub enum SystemUiButton {
     QueryClear,
     Prompt(PromptAction),
     Preview(PreviewAction),
+}
+
+impl SystemUiButton {
+    /// Only the hour slider can transfer a press to a different endpoint.
+    /// The selected wallpaper must still be the same.
+    pub(crate) fn release_target(self, end: Option<Self>) -> Option<Self> {
+        match (self, end?) {
+            (
+                Self::Timeline(a, TimelineAction::Hour(_)),
+                target @ Self::Timeline(b, TimelineAction::Hour(_)),
+            ) if a == b => Some(target),
+            (start, target) if start == target => Some(target),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1920,10 +1950,9 @@ pub struct SystemUiButtonState {
 impl SystemUiButtonState {
     pub fn interaction(self, button: SystemUiButton) -> xbar_core::components::Interaction {
         use xbar_core::components::Interaction;
-        // During a drag only the button that began it can look pressed.
-        // Passing over another button must not advertise a transfer.
+        // Press feedback follows the action that a release would commit.
         match (self.hovered, self.pressed) {
-            (Some(h), Some(p)) if h == button && p == button => Interaction::Press,
+            (_, Some(p)) if p.release_target(self.hovered) == Some(button) => Interaction::Press,
             (Some(h), None) if h == button => Interaction::Hover,
             _ => Interaction::Rest,
         }
@@ -1938,6 +1967,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
+    Timeline(u64, TimelineAction),
     CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
@@ -1976,6 +2006,7 @@ impl SystemUiHitTarget {
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::Prompt(action) => Some(SystemUiButton::Prompt(action)),
+            Self::Timeline(id, action) => Some(SystemUiButton::Timeline(id, action)),
             Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
             Self::Calendar(action) => Some(SystemUiButton::Calendar(action)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
@@ -2245,6 +2276,10 @@ pub struct ScrollWindow {
 pub struct LayoutFilmstrip {
     pub cells: Vec<LayoutFilmCell>,
     pub selected: usize,
+    /// The original layout and the most recently browsed alternative.
+    pub comparison: Option<[usize; 2]>,
+    pub comparison_press: Option<usize>,
+    pub paused: bool,
     /// Fraction of the auto-confirm delay already elapsed, `0.0..=1.0`.
     pub countdown: f32,
 }

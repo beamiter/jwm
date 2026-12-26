@@ -51,6 +51,10 @@ pub struct LayoutPickerState {
     pub selected: usize,
     /// The layout that was current when the picker opened, restored on cancel.
     pub origin: usize,
+    /// Last distinct preview. Visiting the original leaves it available.
+    pub(crate) candidate: Option<usize>,
+    /// An armed heading button owns the pointer until released or cancelled.
+    pub(crate) comparison_press: Option<usize>,
     /// The monitor and per-tag slot that own this live preview. Pure picker
     /// construction leaves it unset; the JWM opener supplies the context.
     pub(crate) owner: Option<(crate::core::models::MonitorKey, usize)>,
@@ -84,6 +88,8 @@ impl LayoutPickerState {
             estimates: Vec::new(),
             selected,
             origin: selected,
+            candidate: None,
+            comparison_press: None,
             owner: None,
             origin_previous: None,
             preview_previous: None,
@@ -154,9 +160,9 @@ impl LayoutPickerState {
 
     pub(crate) fn hint(&self) -> &'static str {
         if self.paused() {
-            "P  resume    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Click  apply    Right-click  cancel    Home / End  jump"
+            "C  compare    P  resume    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Click  apply    Right-click  cancel    Home / End  jump"
         } else {
-            "P  pause    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Hover  pause    Click  apply    Right-click  cancel    Home / End  jump"
+            "C  compare    P  pause    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Hover  pause    Click  apply    Right-click  cancel    Home / End  jump"
         }
     }
 
@@ -205,8 +211,7 @@ impl LayoutPickerState {
     pub fn step(&mut self, delta: i32) -> &'static LayoutEnum {
         let len = self.layouts.len() as i64;
         let next = (self.selected as i64 + i64::from(delta)).rem_euclid(len);
-        self.selected = next as usize;
-        self.touch();
+        self.select(next as usize);
         self.selected_layout()
     }
 
@@ -221,6 +226,9 @@ impl LayoutPickerState {
             return None;
         }
         self.selected = index;
+        if index != self.origin {
+            self.candidate = Some(index);
+        }
         Some(self.selected_layout())
     }
 
@@ -252,7 +260,17 @@ impl LayoutPickerState {
     /// Restart the auto-confirm delay. Every interaction does this: someone
     /// still driving the picker has not finished choosing.
     pub fn touch(&mut self) {
+        self.comparison_press = None;
         self.touched = Instant::now();
+    }
+
+    pub(crate) fn comparison(&self) -> Option<[usize; 2]> {
+        self.candidate.map(|candidate| [self.origin, candidate])
+    }
+
+    pub(crate) fn compare(&mut self, index: usize) {
+        self.timer = Timer::Paused;
+        self.select(index);
     }
 
     pub(crate) fn paused(&self) -> bool {

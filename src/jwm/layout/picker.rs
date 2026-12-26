@@ -228,6 +228,64 @@ impl Jwm {
         true
     }
 
+    /// An explicit comparison is sticky. Returning to the opening side also
+    /// restores its original bar preference and layout history. In particular,
+    /// confirming this side must not save the preview in lastlayout.
+    pub(crate) fn compare_layout_picker(
+        &mut self,
+        backend: &mut dyn Backend,
+        target: Option<usize>,
+    ) {
+        if self.dismiss_stale_layout_picker(backend) {
+            return;
+        }
+        let Some(picker) = self.features.system_ui.layout_picker() else {
+            return;
+        };
+        let Some([original, candidate]) = picker.comparison() else {
+            return;
+        };
+        let index = target.unwrap_or(if picker.selected == original {
+            candidate
+        } else {
+            original
+        });
+        if index == original {
+            self.restore_layout_picker_origin(backend);
+        } else if index != candidate {
+            return;
+        }
+        let Some(picker) = self.features.system_ui.layout_picker_mut() else {
+            return;
+        };
+        picker.compare(index);
+        // Also resnapshot the history on the original side, where the real
+        // layout has already been restored and the apply itself is a no-op.
+        let layout = picker.selected_layout();
+        self.apply_picked_layout(backend, layout);
+        self.sync_system_ui(backend);
+    }
+
+    pub(crate) fn release_layout_comparison(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
+        let Some(armed) = self
+            .features
+            .system_ui
+            .layout_picker_mut()
+            .and_then(|p| p.comparison_press.take())
+        else {
+            return;
+        };
+        let (inside, _, target) = self.layout_picker_hit(x, y);
+        if target == Some(armed) {
+            self.compare_layout_picker(backend, target);
+        } else {
+            if let Some(picker) = self.features.system_ui.layout_picker_mut() {
+                picker.pointer_inside(inside);
+            }
+            self.sync_system_ui(backend);
+        }
+    }
+
     pub(crate) fn toggle_layout_picker_pause(&mut self, backend: &mut dyn Backend) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
@@ -256,10 +314,13 @@ impl Jwm {
         if self.dismiss_stale_layout_picker(backend) {
             return;
         }
-        let (inside, cell) = self.layout_picker_hit(x, y);
+        let (inside, cell, _) = self.layout_picker_hit(x, y);
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
             return;
         };
+        if picker.comparison_press.is_some() {
+            return;
+        }
         let changed = picker.pointer_inside(inside);
         if let Some(target) = cell.and_then(|index| picker.select(index)) {
             self.apply_picked_layout(backend, target);
@@ -269,13 +330,22 @@ impl Jwm {
         self.sync_system_ui(backend);
     }
 
-    /// A click commits. Clicking a cell picks that one first; clicking
-    /// anywhere else commits what is highlighted.
+    /// Heading buttons wait for a matching release. Cell presses and clicks
+    /// outside the strip retain their existing immediate commit behavior.
     pub(crate) fn click_layout_picker(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
         }
-        if let (_, Some(index)) = self.layout_picker_hit(x, y) {
+        let (_, cell, comparison) = self.layout_picker_hit(x, y);
+        if let Some(index) = comparison {
+            if let Some(picker) = self.features.system_ui.layout_picker_mut() {
+                picker.pointer_inside(true);
+                picker.comparison_press = Some(index);
+                self.sync_system_ui(backend);
+            }
+            return;
+        }
+        if let Some(index) = cell {
             if let Some(picker) = self.features.system_ui.layout_picker_mut() {
                 if let Some(target) = picker.select(index) {
                     self.apply_picked_layout(backend, target);
@@ -505,9 +575,9 @@ impl Jwm {
     /// (`layout_strip::presented_cell`). Passing the selection is what keeps
     /// a press on the lifted card from being tested against the film's
     /// resting place twelve percent smaller.
-    fn layout_picker_hit(&self, x: f64, y: f64) -> (bool, Option<usize>) {
+    fn layout_picker_hit(&self, x: f64, y: f64) -> (bool, Option<usize>, Option<usize>) {
         let Some(picker) = self.features.system_ui.layout_picker() else {
-            return (false, None);
+            return (false, None, None);
         };
         let geometry =
             layout_strip::strip_geometry(self.system_ui_viewport().rect(), picker.layouts.len());
@@ -515,6 +585,9 @@ impl Jwm {
         (
             geometry.contains(x, y),
             layout_strip::cell_at(&geometry, Some(picker.selected), x, y),
+            picker
+                .comparison()
+                .and_then(|pair| geometry.comparison_at(pair, x, y)),
         )
     }
 

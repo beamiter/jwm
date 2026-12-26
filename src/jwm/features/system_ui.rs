@@ -426,6 +426,8 @@ pub enum SystemUiState {
         view: crate::jwm::features::CalendarView,
         /// Retain 31 when browsing through a shorter month.
         preferred_day: u32,
+        /// Fixed endpoint until Space or the range button releases it.
+        anchor: Option<chrono::NaiveDate>,
         copied: Option<bool>,
         /// The clock line above the grid, captured when the card opened.
         clock: String,
@@ -1671,9 +1673,11 @@ impl Clone for SystemUiState {
                 view,
                 clock,
                 preferred_day,
+                anchor,
                 copied,
             } => Self::Calendar {
                 preferred_day: *preferred_day,
+                anchor: *anchor,
                 copied: *copied,
                 view: *view,
                 clock: clock.clone(),
@@ -2328,6 +2332,7 @@ impl SystemUiState {
         Self::Calendar {
             view: crate::jwm::features::CalendarView::new(now.date()),
             preferred_day: chrono::Datelike::day(&now),
+            anchor: None,
             copied: None,
             clock: crate::jwm::features::calendar::clock_line(&now),
         }
@@ -2363,6 +2368,13 @@ impl SystemUiState {
         };
         let length = super::calendar::days_in_month(view.year, view.month);
         chrono::NaiveDate::from_ymd_opt(view.year, view.month, (*preferred_day).min(length))
+    }
+
+    pub(crate) fn calendar_anchor(&self) -> Option<chrono::NaiveDate> {
+        match self {
+            Self::Calendar { anchor, .. } => *anchor,
+            _ => None,
+        }
     }
 
     pub(crate) fn select_date(&mut self, date: chrono::NaiveDate) {
@@ -14248,6 +14260,40 @@ Keywords=action-only;
         assert!(state.selected_window().is_none());
         state.push_char('n');
         assert_eq!(state.computed_result(), Some("120"));
+    }
+
+    #[test]
+    fn launcher_clock_is_one_copy_target_and_invalid_edits_leave_none() {
+        let mut state = launcher_with_windows(
+            &[("time:", false)],
+            &[test_window(
+                "time: 2026-07-14 17:30 San Francisco to Tokyo",
+                "clock",
+            )],
+            "",
+        );
+        for ch in "time: 2026-07-14 17:30 San Francisco to Tokyo".chars() {
+            state.push_char(ch);
+        }
+        let preview = state.launcher_detail().unwrap();
+        assert_eq!(preview.title, "2026-07-15 09:30 +09:00");
+        assert!(preview.body.contains("Next day"));
+        let answer = state.launcher_clock().unwrap();
+        assert_eq!(answer.city, "Tokyo");
+        state.set_launcher_entries(Arc::from([]));
+        assert_eq!(state.launcher_clock(), Some(answer));
+        assert_eq!(state.computed_result(), Some(preview.title.as_str()));
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert!(!state.launcher_shortcuts_enabled());
+        assert!(state.selected_launch().is_none());
+        assert!(state.selected_window().is_none());
+        assert!(state.launcher_command().is_none());
+        state.backspace();
+        assert_eq!(state.overlay_parts().title, "World clock");
+        assert!(state.launcher_clock().is_none());
+        assert!(state.launcher_detail().is_none());
+        assert!(state.computed_result().is_none());
+        assert_eq!(state.select_visible_row(0), None);
     }
 
     #[test]

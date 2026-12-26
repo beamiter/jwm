@@ -28,6 +28,7 @@ pub(crate) mod calendar;
 pub(crate) mod hub;
 pub(crate) mod notices;
 pub(crate) mod scopes;
+pub(crate) mod timeline;
 
 /// A rectangle in screen pixels: `[x, y, w, h]`.
 pub(crate) type Rect = [f32; 4];
@@ -1145,6 +1146,7 @@ pub(crate) struct HitGeometry {
     query_clear: bool,
     footer_buttons: Option<FooterButtons>,
     clipboard_buttons: Option<ClipboardButtons>,
+    timeline: Option<timeline::PlacedTimeline>,
     search_tabs: Option<scopes::PlacedTabs>,
     quiet_bar: Option<notices::QuietBar>,
     calendar: Option<(calendar::CalendarGrid, [f32; 2])>,
@@ -1156,6 +1158,7 @@ pub(crate) struct HitGeometry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
+    Timeline(u64, timeline::TimelineAction),
     CopyClipboard(u64, crate::backend::api::ClipboardAction),
     SearchScope(scopes::SearchScope),
     Calendar(calendar::CalendarAction),
@@ -1226,6 +1229,7 @@ impl HitGeometry {
             query_clear: false,
             footer_buttons: None,
             clipboard_buttons: None,
+            timeline: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,
@@ -1261,6 +1265,11 @@ impl HitGeometry {
     #[must_use]
     pub(crate) fn with_clipboard_buttons(mut self, buttons: Option<ClipboardButtons>) -> Self {
         self.clipboard_buttons = buttons;
+        self
+    }
+
+    pub(crate) fn with_timeline(mut self, timeline: Option<timeline::PlacedTimeline>) -> Self {
+        self.timeline = timeline;
         self
     }
 
@@ -1378,6 +1387,9 @@ impl HitGeometry {
             return month
                 .hit(x - left, y - top)
                 .map_or(Hit::Panel, Hit::Calendar);
+        }
+        if let Some((id, action)) = self.timeline.and_then(|strip| strip.hit(x, y)) {
+            return Hit::Timeline(id, action);
         }
         if let Some(tabs) = self.search_tabs
             && let Some(scope) = tabs.hit(x, y)
@@ -3346,6 +3358,7 @@ mod query_clear_tests {
             query_clear: false,
             footer_buttons: None,
             clipboard_buttons: None,
+            timeline: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,

@@ -264,6 +264,38 @@ Arithmetic requires an operator, so `42` remains a search. Queries like
 incomplete or invalid calculation, including division by zero, shows a
 hint and disables activation. Clear with `Ctrl+U` to search again.
 
+## World clock
+
+Open `Alt+R` and type `time: Tokyo` to see the time there now. To schedule
+a call, enter a date, a 24-hour time, the starting city and a destination.
+Click the answer or press `Enter` to copy the destination date, time and
+UTC offset. The clock takes a snapshot on each edit, so the minute you
+copy always matches the card. Add a space to refresh a current-time query.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `time: 2026-07-14 17:30 San Francisco to Tokyo` | `2026-07-15 09:30 +09:00` |
+| `time: 2026-07-14 09:00 Europe/London to Shanghai` | `2026-07-14 16:00 +08:00` |
+| `时间：２０２４－０２－２９ ２３：４５ 北京到东京` | `2024-03-01 00:45 +09:00` |
+| `time: 2024-12-31 19:00 UTC to UTC+05:45` | `2025-01-01 00:45 +05:45` |
+
+Omit the date for today in the starting city, or use `today`, `tomorrow`
+or `yesterday` (`今天`, `明天`, `昨天`). Try `时间：明天 09:00 北京到纽约`.
+Use `to`, `->`, `→`, `到` or `至` between places. Without a time,
+`time: London to Sydney` compares the two cities at the current instant.
+
+Use a region and city such as `America/New_York`, a unique city such as
+`New York`, or an explicit UTC offset up to ±14:00. English zone names
+ignore case. The clock also understands common aliases such as `Beijing`,
+`NYC`, `旧金山`, `香港` and `伦敦`. JWM uses the time zone data bundled
+with `chrono-tz` and works offline for years 1970–2099. Changes in local
+law after the bundled database was released may affect future times.
+
+When the starting clock skips or repeats a time during a daylight saving
+transition, the launcher shows a hint and leaves the clipboard unchanged.
+For a repeated hour, give the offset you mean. For example, New York's
+`2025-11-02 01:30` occurs at both `UTC-04:00` and `UTC-05:00`.
+
 ## Calendar dates
 
 In `Alt+R`, start with `date:` or `日期：` to look up a weekday, shift a

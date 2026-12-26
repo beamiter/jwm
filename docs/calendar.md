@@ -12,6 +12,21 @@ Monday first, so the controls stay put as you browse. A ring marks today
 and a filled circle marks your selection. The dimmer dates belong to
 adjacent months. Selecting one takes you to that date.
 
+## Copy a date range
+
+Choose a date and press **Space** or click **Range** to mark one end.
+Click another day, use **Shift** with an arrow key, or change months or
+years to move the other end. The highlighted interval includes both dates.
+The footer counts calendar days and, when space permits, weekdays
+(Monday through Friday, including any holidays).
+
+Press **Enter**, **Ctrl+C** or the copy button to copy an ISO 8601 interval.
+For example, starting on January 1, 2027 and pressing **Shift+Left** selects
+two days. Copying gives `2026-12-31/2027-01-01`, with the earlier date first.
+The range stays selected so you can adjust it. **Space** or **Clear** returns
+to a single day without changing the clipboard. Closing the card discards
+the range.
+
 ## Keyboard
 
 | Key | Action |
@@ -21,7 +36,8 @@ adjacent months. Selecting one takes you to that date.
 | `Left` / `Right` | Browse the previous or next month. |
 | `Up` / `Down`, `Page Up` / `Page Down` | Browse the previous or next year. |
 | `t`, `Home` or `End` | Select today. |
-| `Enter` or `Ctrl+C` | Copy the selected date in ISO format. |
+| `Space` | Mark the current day as a range endpoint, or clear that mark. |
+| `Enter` or `Ctrl+C` | Copy the selected day or range in ISO format. |
 | `Esc` | Return to Control Center if you opened the calendar there, or close the card. |
 | `Alt+F9` | Toggle the calendar. |
 
