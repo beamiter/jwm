@@ -27,7 +27,7 @@ test ! -e "$report/outcomes.tsv"
     awk '/^model name/ { print; exit }' /proc/cpuinfo
     /usr/bin/python3 --version
     dpkg-query -W -f='${binary:Package} ${Version}\n' \
-        libgtk-4-1 libjpeg-turbo8 xvfb xdotool x11-utils x11-apps python3-pil python3-xlib dbus-daemon
+        libgtk-4-1 libjpeg-turbo8 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 xvfb xdotool x11-utils x11-apps python3-pil python3-xlib dbus-daemon
     sha256sum "$binary" "$fixture/manifest.json" "$pilot"
     ldd "$binary"
 } > "$report/environment.txt"
