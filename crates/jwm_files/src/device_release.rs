@@ -1,9 +1,10 @@
 //! Release this process's idle handles before handing a mount back to GIO.
 use crate::{
-    Browser, Shared, checksum_ui, comparison, copy_ui, directory_usage_ui, grid_thumbnails,
-    index_search_ui, knowledge_ui, permissions_ui, preview_ui, row_model::FileRowModel, trash_ui,
+    Browser, Shared, checksum_ui, comparison, copy_ui, grid_thumbnails, index_search_ui,
+    knowledge_ui, permissions_ui, preview_ui, row_model::FileRowModel, trash_ui, wake::Completion,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_file_core::Cancellation;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -20,7 +21,59 @@ pub(super) const PREPARING: &str = "此设备正在卸载或弹出，请稍后�
 thread_local! {
     static WINDOWS: RefCell<Vec<Weak<Registered>>> = const { RefCell::new(Vec::new()) };
     static DETACHING: RefCell<HashMap<PathBuf, HashSet<PathBuf>>> = RefCell::new(HashMap::new());
+    static ACTIVE_READS: RefCell<Vec<Weak<ActiveRead>>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_TRANSFERS: RefCell<Vec<Weak<[PathBuf]>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shared registration for local read-only workers. Keep this alive
+/// until the worker has dropped its descriptors, even if its window closed.
+pub(super) struct ActiveRead {
+    path: PathBuf,
+    pub(super) cancel: Cancellation,
+    completion: Completion,
+}
+
+impl ActiveRead {
+    pub(super) fn track(path: &Path, cancel: Cancellation) -> Rc<Self> {
+        let work = Rc::new(Self {
+            path: path.to_owned(),
+            cancel,
+            completion: Completion::default(),
+        });
+        ACTIVE_READS.with_borrow_mut(|active| {
+            active.retain(|work| work.strong_count() > 0);
+            active.push(Rc::downgrade(&work));
+        });
+        work
+    }
+
+    pub(super) fn finish(&self) {
+        self.completion.finish();
+    }
+}
+
+fn read_paths() -> Vec<PathBuf> {
+    ACTIVE_READS.with_borrow(|active| {
+        active
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|work| work.path.clone())
+            .collect()
+    })
+}
+
+pub(super) fn release_reads(under: &dyn Fn(&Path) -> bool) -> Vec<mpsc::Receiver<()>> {
+    ACTIVE_READS.with_borrow(|active| {
+        active
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|work| under(&work.path))
+            .map(|work| {
+                work.cancel.cancel();
+                work.completion.wait()
+            })
+            .collect()
+    })
 }
 
 pub(super) struct TransferGuard {
@@ -302,7 +355,7 @@ fn paths(windows: &[Rc<Registered>]) -> HashSet<PathBuf> {
         .flat_map(|window| window.paths())
         .chain(trash_ui::device_paths())
         .chain(index_search_ui::device_paths())
-        .chain(directory_usage_ui::device_paths())
+        .chain(read_paths())
         .chain(checksum_ui::device_paths())
         .chain(permissions_ui::device_paths())
         .chain(transfer_paths())
@@ -403,7 +456,7 @@ pub(super) async fn prepare(root: PathBuf, cancel: gio::Cancellable) -> Result<L
     lease.include_aliases(&scope);
     trash_ui::release_on_mount(&under);
     index_search_ui::release_on_mount(&under);
-    let mut releases = directory_usage_ui::release_on_mount(&under);
+    let mut releases = release_reads(&under);
     releases.extend(checksum_ui::release_on_mount(&under));
     releases.extend(permissions_ui::release_on_mount(&under));
     for browser in browsers {

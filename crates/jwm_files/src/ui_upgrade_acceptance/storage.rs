@@ -231,7 +231,7 @@ fn native_storage_tools_filter_all_rows_and_reveal_verified_native_names() {
     refresh.emit_clicked();
     // A device detach cancels on the GTK thread. Its acknowledgement
     // must not arrive until the worker has released its directory FDs.
-    let mut waits = crate::directory_usage_ui::release_on_mount(&|path| path == root);
+    let mut waits = crate::device_release::release_reads(&|path| path == root);
     assert_eq!(waits.len(), 1);
     let released = waits.pop().unwrap();
     assert_eq!(

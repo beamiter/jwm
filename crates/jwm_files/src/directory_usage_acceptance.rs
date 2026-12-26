@@ -187,7 +187,7 @@ fn native_properties_measure_nested_directory_without_following_links() {
     );
 
     calculate.emit_clicked();
-    let released = crate::directory_usage_ui::release_on_mount(&|path| path == folder.as_path());
+    let released = crate::device_release::release_reads(&|path| path == folder.as_path());
     assert_eq!(released.len(), 1);
     until(
         || released[0].try_recv().is_ok(),

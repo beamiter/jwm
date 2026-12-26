@@ -1,7 +1,7 @@
 //! Worker registration, scan status and progress shared by both storage tools.
 use super::{Language, Panel, Tool};
 use crate::{
-    directory_usage_ui, duplicate_finder_ui as duplicates, space_analyzer_ui as space,
+    device_release, duplicate_finder_ui as duplicates, space_analyzer_ui as space,
     transfer_progress::format_bytes,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -190,7 +190,7 @@ impl Panel {
         let progress_view = loading.clone();
         let slot = Arc::new(Mutex::new(Progress::Entries(0)));
         let cancel = Cancellation::default();
-        let work = directory_usage_ui::Work::track(&root.path, cancel.clone());
+        let work = device_release::ActiveRead::track(&root.path, cancel.clone());
         self.scan.replace(Some(cancel.clone()));
         let weak = Rc::downgrade(self);
         let progress = slot.clone();

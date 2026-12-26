@@ -1,5 +1,5 @@
 //! On-demand, cancellable usage summaries in the file properties window.
-use crate::{device_release, wake::Completion};
+use crate::device_release::{self, ActiveRead};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{
     Cancellation, DirectoryUsage, DirectoryUsageError, FileIdentity, directory_usage,
@@ -7,64 +7,8 @@ use jwm_file_core::{
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    rc::{Rc, Weak},
-    sync::mpsc,
+    rc::Rc,
 };
-
-/// Shared registration for local, read-only tree scans. Keep this alive
-/// until the worker has dropped its descriptors, even if its window closed.
-pub(super) struct Work {
-    path: PathBuf,
-    cancel: Cancellation,
-    completion: Completion,
-}
-
-impl Work {
-    pub(super) fn track(path: &Path, cancel: Cancellation) -> Rc<Self> {
-        let work = Rc::new(Self {
-            path: path.to_owned(),
-            cancel,
-            completion: Completion::default(),
-        });
-        ACTIVE.with_borrow_mut(|active| {
-            active.retain(|work| work.strong_count() > 0);
-            active.push(Rc::downgrade(&work));
-        });
-        work
-    }
-
-    pub(super) fn finish(&self) {
-        self.completion.finish();
-    }
-}
-
-thread_local! {
-    static ACTIVE: RefCell<Vec<Weak<Work>>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(super) fn device_paths() -> Vec<PathBuf> {
-    ACTIVE.with_borrow(|active| {
-        active
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|work| work.path.clone())
-            .collect()
-    })
-}
-
-pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) -> Vec<mpsc::Receiver<()>> {
-    ACTIVE.with_borrow(|active| {
-        active
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|work| under(&work.path))
-            .map(|work| {
-                work.cancel.cancel();
-                work.completion.wait()
-            })
-            .collect()
-    })
-}
 
 fn display_bytes(bytes: u64) -> String {
     if bytes >= 1024 {
@@ -107,7 +51,7 @@ fn summarize(usage: DirectoryUsage) -> String {
 pub(super) struct Section {
     path: PathBuf,
     identity: Cell<Option<FileIdentity>>,
-    active: RefCell<Option<Rc<Work>>>,
+    active: RefCell<Option<Rc<ActiveRead>>>,
     closed: Cell<bool>,
     container: gtk::Box,
     button: gtk::Button,
@@ -196,13 +140,13 @@ impl Section {
             self.status.set_visible(true);
             return;
         }
-        let work = Work::track(&self.path, Cancellation::default());
+        let work = ActiveRead::track(&self.path, Cancellation::default());
         self.active.replace(Some(work.clone()));
         self.button.set_label("取消计算");
         self.status.set_text("正在计算文件夹大小…");
         self.status.set_visible(true);
         let section = Rc::downgrade(self);
-        let (path, cancel) = (work.path.clone(), work.cancel.clone());
+        let (path, cancel) = (self.path.clone(), work.cancel.clone());
         glib::spawn_future_local(async move {
             let result =
                 gio::spawn_blocking(move || directory_usage(&path, identity, &cancel)).await;
