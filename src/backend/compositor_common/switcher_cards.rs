@@ -246,7 +246,20 @@ fn layout_page(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
         let ordinal_left = image[0] + preview_width - ordinal_width;
         let subtitle_left = image[0] + icon_size + text_gap;
         let key_width = (secondary * 1.2).min(preview_width * 0.18);
-        let key_height = secondary.min(preview_height * 0.25);
+        // A short preview can still carry a readable digit. Move a status
+        // badge beside it if stacking the two would hide the shortcut.
+        let key_top = (preview_height * 0.1).min(5.);
+        let key_height = secondary
+            .min((preview_height * 0.25).max(22.))
+            .min(preview_height - 2. * key_top);
+        let edge = (preview_height * 0.1).min(6.);
+        let status_height = secondary.min(preview_height - 2. * edge);
+        let status_top = preview_height - status_height - edge;
+        let status_left = if status_top < key_top + key_height + 4. {
+            5. + key_width + 6.
+        } else {
+            6.
+        };
         cards.push(Card {
             index,
             rect: [left, top, card_width, card_height],
@@ -259,13 +272,13 @@ fn layout_page(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
                 subtitle_height,
             ],
             icon: [image[0], subtitle_y, icon_size, icon_size],
-            keycap: [image[0] + 5., image[1] + 5., key_width, key_height],
+            keycap: [image[0] + 5., image[1] + key_top, key_width, key_height],
             ordinal: [ordinal_left, subtitle_y, ordinal_width, subtitle_height],
             status: [
-                image[0] + 6.,
-                image[1] + (preview_height - secondary - 6.).max(0.),
-                (preview_width - 12.).max(0.),
-                secondary.min(preview_height),
+                image[0] + status_left,
+                image[1] + status_top,
+                (preview_width - status_left - 6.).max(0.),
+                status_height,
             ],
         });
     }
@@ -649,6 +662,31 @@ mod tests {
                         }
                     }
                     assert!(layout([0., 0., w, h], capacity + 1, m).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_and_digit_remain_separate_on_short_large_text_outputs() {
+        for density in [0.8, 1., 1.25] {
+            for font in [14., 18., 24., 32.] {
+                let metrics = metrics(density, font);
+                for width in [180., 320., 640., 800.] {
+                    for height in [160., 200., 240., 360., 480.] {
+                        let view = [10., -height, width, height];
+                        let page = layout(view, metrics.capacity(width), metrics).unwrap();
+                        for card in &page.cards {
+                            let key = card.keycap;
+                            let status = status_rect(card, font);
+                            assert!(inside(card.preview, key));
+                            assert!(inside(card.preview, status));
+                            assert!(key[1] + key[3] <= status[1] || key[0] + key[2] <= status[0]);
+                            if card.preview[3] >= 32. {
+                                assert!(key[3] >= 19.);
+                            }
+                        }
+                    }
                 }
             }
         }

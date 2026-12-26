@@ -9,6 +9,7 @@ use crate::backend::{
     },
     compositor_font,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy)]
 enum Align {
@@ -34,6 +35,21 @@ fn application_label(raw: &str) -> &str {
         leaf
     } else {
         name
+    }
+}
+
+/// Keep accents attached and avoid expanding one glyph into several
+/// letters on the small fallback icon.
+fn monogram(app: &str) -> String {
+    let letter = app
+        .graphemes(true)
+        .find(|glyph| glyph.chars().any(char::is_alphanumeric))
+        .unwrap_or("W");
+    let upper = letter.to_uppercase();
+    if upper.graphemes(true).nth(1).is_some() {
+        letter.to_owned()
+    } else {
+        upper
     }
 }
 
@@ -96,12 +112,14 @@ fn navigation_hint(
         format!("{commit} to switch · {filter} · Tab next · Shift+Tab previous · Esc cancel"),
         format!("{commit} to switch · {filter} · Esc cancel"),
         format!("{commit} · {filter} · Esc"),
+        format!("{commit} · Esc cancel"),
+        format!("{commit} · Esc"),
     ] {
         if fits(&text) {
             return text;
         }
     }
-    format!("{commit} · Esc cancel")
+    commit
 }
 
 fn label(
@@ -117,6 +135,10 @@ fn label(
     if text.is_empty() || w < 2. || h < 2. {
         return;
     }
+    // Fit to the line before measuring width. At large font sizes a
+    // single icon letter can otherwise be ellipsized to an empty bitmap
+    // before the height adjustment gets a chance to shrink it.
+    let px = px.min((h - 2. * super::panel::TEXT_PAD).max(1.));
     let mut image = surface.label(text, px, w, ink);
     let height = image.2 as f32 / surface.scale;
     if height > h + 1. && height > 4. && h > 4. {
@@ -393,12 +415,7 @@ pub(super) fn raster(
                         alpha,
                     );
                 }
-                let letter = app
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .unwrap_or('W')
-                    .to_uppercase()
-                    .to_string();
+                let letter = monogram(app);
                 let glyph = surface.label(&letter, side * 0.56, side * 0.9, ui.panel_title_ink);
                 let glyph_left = center[0] - glyph.1 as f32 / (2. * scale);
                 surface.over(glyph, glyph_left, center[1]);
@@ -452,16 +469,11 @@ pub(super) fn raster(
             .and_then(Option::as_deref)
             .is_some_and(&uploaded);
         if !image_ready {
-            let letter = app
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .unwrap_or('W')
-                .to_uppercase()
-                .to_string();
+            let letter = monogram(app);
             label(
                 &mut surface,
                 &letter,
-                secondary,
+                secondary.min((card.icon[2] - 5.).max(1.)),
                 card.icon,
                 origin,
                 ui.item_ink,
@@ -589,6 +601,27 @@ mod tests {
     }
 
     #[test]
+    fn compact_monograms_fit_their_slot_before_width_truncation() {
+        assert_eq!(monogram("-e\u{301}diteur"), "E\u{301}");
+        assert_eq!(monogram("ßeta"), "ß");
+        assert_eq!(monogram("画板"), "画");
+        assert_eq!(monogram(""), "W");
+        for scale in [1., 1.25, 2.] {
+            let mut surface = Surface::new(24., 24., "DejaVu Sans 18", scale).unwrap();
+            label(
+                &mut surface,
+                "X",
+                29.,
+                [2., 2., 19., 19.],
+                [0., 0.],
+                [255; 4],
+                Align::Center,
+            );
+            assert!(surface.image.0.chunks_exact(4).any(|p| p[3] != 0));
+        }
+    }
+
+    #[test]
     fn switcher_navigation_hints_fit_without_dropping_the_commit_key() {
         let font = "DejaVu Sans 11";
         for (width, px) in [(280., 12.), (440., 16.), (920., 14.)] {
@@ -603,6 +636,9 @@ mod tests {
             }
         }
         assert!(!navigation_hint("Alt", false, None, 1200., font, 14.).contains("Backtick"));
+        let short = navigation_hint("Alt", true, None, 166., font, 20.);
+        assert!(short.starts_with("Release Alt"));
+        assert_eq!(compositor_font::fit_ui_text(&short, font, 20., 166), short);
     }
 
     #[test]
