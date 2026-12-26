@@ -310,24 +310,42 @@ enum GlyphSource {
 
 /// Decide which font draws `ch`, pulling in a fallback the first time a
 /// script turns up.
-fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -> GlyphSource {
-    if primary.glyph_id(ch).0 != 0 {
-        return GlyphSource::Primary;
+fn glyph_for_char(
+    primary: &FontArc,
+    ch: char,
+    budget: &mut FontLookupBudget,
+) -> (GlyphSource, GlyphId) {
+    // Keep the glyph ID found during coverage checks. Looking it up again
+    // is particularly costly when a label alternates between scripts.
+    let id = primary.glyph_id(ch);
+    if id.0 != 0 {
+        (GlyphSource::Primary, id)
+    } else if let Some((index, id)) = fallback_glyph(ch, budget) {
+        (GlyphSource::Fallback(index), id)
+    } else {
+        (GlyphSource::Missing, primary.glyph_id('?'))
     }
-    let fallback_cache_full = match FALLBACK_FONTS.lock() {
-        Ok(fonts) => {
-            if let Some(index) = fonts.iter().position(|font| font.glyph_id(ch).0 != 0) {
-                return GlyphSource::Fallback(index);
-            }
-            fonts.len() >= MAX_FALLBACK_FONT_CACHE_ENTRIES
+}
+
+fn fallback_glyph(ch: char, budget: &mut FontLookupBudget) -> Option<(usize, GlyphId)> {
+    let cached = |fonts: &[FontArc]| {
+        fonts.iter().enumerate().find_map(|(index, font)| {
+            let id = font.glyph_id(ch);
+            (id.0 != 0).then_some((index, id))
+        })
+    };
+    let fallback_cache_full = {
+        let fonts = FALLBACK_FONTS.lock().ok()?;
+        if let Some(found) = cached(&fonts) {
+            return Some(found);
         }
-        Err(_) => return GlyphSource::Missing,
+        fonts.len() >= MAX_FALLBACK_FONT_CACHE_ENTRIES
     };
     if FALLBACK_MISSES
         .lock()
         .is_ok_and(|misses| misses.contains(&(ch as u32)))
     {
-        return GlyphSource::Missing;
+        return None;
     }
     // Entries cannot be evicted: a GlyphSource index may be in use by a
     // concurrent resolve. Once the small cache is full, remember the miss and
@@ -335,37 +353,34 @@ fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -
     // files or repeatedly invoking fontconfig.
     if fallback_cache_full {
         remember_fallback_miss(ch);
-        return GlyphSource::Missing;
+        return None;
     }
     // Budget exhaustion is not evidence that no installed font covers this
     // character. Do not poison the persistent miss cache for later labels.
-    let Some(timeout) = budget.next_timeout() else {
-        return GlyphSource::Missing;
-    };
+    let timeout = budget.next_timeout()?;
     let font = match load_fallback_font(ch, timeout) {
         Ok(Some(font)) => font,
         Ok(None) => {
             remember_fallback_miss(ch);
-            return GlyphSource::Missing;
+            return None;
         }
         // A helper timeout / transient file error is not a persistent miss.
-        Err(()) => return GlyphSource::Missing,
+        Err(()) => return None,
     };
-    let Ok(mut fonts) = FALLBACK_FONTS.lock() else {
-        return GlyphSource::Missing;
-    };
+    let mut fonts = FALLBACK_FONTS.lock().ok()?;
     // Another renderer may have resolved the same script while fontconfig was
     // running. Reuse its entry and re-check the hard limit under the lock.
-    if let Some(index) = fonts.iter().position(|font| font.glyph_id(ch).0 != 0) {
-        return GlyphSource::Fallback(index);
+    if let Some(found) = cached(&fonts) {
+        return Some(found);
     }
     if fonts.len() >= MAX_FALLBACK_FONT_CACHE_ENTRIES {
         drop(fonts);
         remember_fallback_miss(ch);
-        return GlyphSource::Missing;
+        return None;
     }
+    let id = font.glyph_id(ch);
     fonts.push(font);
-    GlyphSource::Fallback(fonts.len() - 1)
+    Some((fonts.len() - 1, id))
 }
 
 /// Resolve the compositor-owned decorations of one panel with one fallback
@@ -375,7 +390,7 @@ pub(crate) fn ui_glyph_coverage(font_description: &str) -> impl FnMut(char) -> b
     let mut budget = FontLookupBudget::new();
     move |ch| {
         font.as_ref()
-            .is_some_and(|font| source_for_char(font, ch, &mut budget) != GlyphSource::Missing)
+            .is_some_and(|font| glyph_for_char(font, ch, &mut budget).0 != GlyphSource::Missing)
     }
 }
 
@@ -397,41 +412,41 @@ fn font_for_source(primary: &FontArc, source: GlyphSource) -> Option<FontArc> {
 ///
 /// Resolving up front means the width pass and the draw pass agree on which
 /// font drew what, which is what keeps advances and kerning consistent.
+#[derive(Default)]
 struct ResolvedLine {
     glyphs: Vec<(usize, GlyphId)>,
 }
 
-fn resolve_line(
-    fonts: &mut Vec<FontArc>,
-    sources: &mut Vec<GlyphSource>,
-    primary: &FontArc,
-    line: &str,
-    budget: &mut FontLookupBudget,
-) -> ResolvedLine {
-    let mut glyphs = Vec::with_capacity(line.chars().count());
-    for ch in line.chars() {
-        let source = source_for_char(primary, ch, budget);
-        // Sources are compared, not font handles: `FontArc` has no pointer
-        // identity to compare, and the source *is* the identity.
-        let index = if let Some(index) = sources.iter().position(|known| *known == source) {
-            index
-        } else {
-            let Some(font) = font_for_source(primary, source) else {
-                continue;
+impl ResolvedLine {
+    fn resolve(
+        &mut self,
+        fonts: &mut Vec<FontArc>,
+        sources: &mut Vec<GlyphSource>,
+        primary: &FontArc,
+        line: &str,
+        budget: &mut FontLookupBudget,
+    ) {
+        self.glyphs.clear();
+        if line.len() > self.glyphs.capacity() {
+            self.glyphs.reserve(line.chars().count());
+        }
+        for ch in line.chars() {
+            let (source, id) = glyph_for_char(primary, ch, budget);
+            // Sources are compared, not font handles: `FontArc` has no pointer
+            // identity to compare, and the source *is* the identity.
+            let index = if let Some(index) = sources.iter().position(|known| *known == source) {
+                index
+            } else {
+                let Some(font) = font_for_source(primary, source) else {
+                    continue;
+                };
+                fonts.push(font);
+                sources.push(source);
+                fonts.len() - 1
             };
-            fonts.push(font);
-            sources.push(source);
-            fonts.len() - 1
-        };
-        let id = match source {
-            // Nothing installed covers it: a question mark in the primary
-            // font is still better than a blank.
-            GlyphSource::Missing => primary.glyph_id('?'),
-            _ => fonts[index].glyph_id(ch),
-        };
-        glyphs.push((index, id));
+            self.glyphs.push((index, id));
+        }
     }
-    ResolvedLine { glyphs }
 }
 
 /// Extract the conventional trailing point size from a fontconfig pattern.
@@ -494,7 +509,7 @@ pub(crate) fn ui_glyphs_available_for_test(description: &str, text: &str) -> boo
     };
     let mut budget = FontLookupBudget::new();
     text.chars()
-        .all(|ch| source_for_char(&primary, ch, &mut budget) != GlyphSource::Missing)
+        .all(|ch| glyph_for_char(&primary, ch, &mut budget).0 != GlyphSource::Missing)
 }
 
 /// Transparent margin the rasterizer leaves on every side, so an overhanging
@@ -528,31 +543,32 @@ fn resolved_line_width(fonts: &[FontArc], line: &ResolvedLine, pixel_size: f32) 
 /// candidate after another, and outlining every glyph of each would cost far
 /// more than the search.
 pub(crate) fn measure_ui_text_width(text: &str, font_description: &str, pixel_size: f32) -> u32 {
-    measure_ui_text_width_with_budget(
-        text,
-        font_description,
-        pixel_size,
-        &mut FontLookupBudget::new(),
-    )
-}
-
-fn measure_ui_text_width_with_budget(
-    text: &str,
-    font_description: &str,
-    pixel_size: f32,
-    budget: &mut FontLookupBudget,
-) -> u32 {
     if text.is_empty() {
         return 0;
     }
-    let Some(font) = load_ui_font(font_description) else {
-        // Matches the bitmap fallback the rasterizer drops to.
-        return text.chars().count() as u32 * GLYPH_W * 2;
-    };
-    let mut fonts: Vec<FontArc> = Vec::with_capacity(2);
-    let mut sources: Vec<GlyphSource> = Vec::with_capacity(2);
-    let line = resolve_line(&mut fonts, &mut sources, &font, text, budget);
-    (resolved_line_width(&fonts, &line, pixel_size).ceil() as u32).saturating_add(TEXT_PAD * 2)
+    width_measurer(font_description, pixel_size, &mut FontLookupBudget::new())(text)
+}
+
+/// A fitting search measures several candidates in the same font. Keep the
+/// font handles and glyph storage local to that search, including its budget.
+/// No text or fallback decision is cached across labels.
+fn width_measurer(
+    font_description: &str,
+    pixel_size: f32,
+    budget: &mut FontLookupBudget,
+) -> impl FnMut(&str) -> u32 {
+    let font = load_ui_font(font_description);
+    let mut fonts = Vec::new();
+    let mut sources = Vec::new();
+    let mut line = ResolvedLine::default();
+    move |text| {
+        let Some(font) = &font else {
+            // Matches the bitmap fallback the rasterizer drops to.
+            return text.chars().count() as u32 * GLYPH_W * 2;
+        };
+        line.resolve(&mut fonts, &mut sources, font, text, budget);
+        (resolved_line_width(&fonts, &line, pixel_size).ceil() as u32).saturating_add(TEXT_PAD * 2)
+    }
 }
 
 /// The longest prefix of `text` that fits `max_width` pixels, with an ellipsis
@@ -712,7 +728,7 @@ pub(crate) fn wrap_paragraph(
     let mut width = (TEXT_PAD * 2) as f32;
     let mut previous: Option<(usize, GlyphId)> = None;
     for ch in text.chars() {
-        let source = source_for_char(&primary, ch, &mut budget);
+        let (source, id) = glyph_for_char(&primary, ch, &mut budget);
         let index = if let Some(index) = sources.iter().position(|known| *known == source) {
             index
         } else {
@@ -720,11 +736,6 @@ pub(crate) fn wrap_paragraph(
             fonts.push(font);
             sources.push(source);
             fonts.len() - 1
-        };
-        let id = if source == GlyphSource::Missing {
-            primary.glyph_id('?')
-        } else {
-            fonts[index].glyph_id(ch)
         };
         let scaled = fonts[index].as_scaled(pixel_size);
         // Unknown glyphs may resolve on a later frame. Reserve two ems so
@@ -774,23 +785,46 @@ pub(crate) fn wrap_paragraph(
     lines
 }
 
-/// Find an upper bound for the visible suffix, or return None if the entire
-/// input fits. Measuring the hidden prefix first can exhaust the shared font
-/// lookup budget before a CJK glyph near the caret is reached. Use the same
-/// monotonic width assumption as the binary search below.
-fn overflowing_tail(text: &str, mut fits: impl FnMut(&str) -> bool) -> Option<&str> {
-    let mut count = 64;
+/// Bound the search from the visible edge. A long title's hidden suffix
+/// must not consume the lookup budget shared by subsequent rows. Queries
+/// keep their suffix instead, so probe from the caret in that case.
+fn overflowing_span(
+    text: &str,
+    keep_tail: bool,
+    pixel_size: f32,
+    max_width: u32,
+    mut fits: impl FnMut(&str) -> bool,
+) -> Option<&str> {
+    // A wide title can fit hundreds of narrow glyphs. Size the initial
+    // probe for quarter-em glyphs so it usually fits in a single pass.
+    // Only measured advances decide the cut. Keep query probes small to
+    // prioritize missing glyphs near the caret.
+    let mut count = if keep_tail {
+        64
+    } else {
+        ((max_width as f32 / (pixel_size * 0.25)) as usize).max(64)
+    };
     loop {
-        let start = text
-            .char_indices()
-            .rev()
-            .nth(count - 1)
-            .map_or(0, |(i, _)| i);
-        let tail = &text[start..];
-        if !fits(tail) {
-            return Some(tail);
+        let probe = if text.len() <= count {
+            text
+        } else if keep_tail {
+            let start = text
+                .char_indices()
+                .rev()
+                .nth(count - 1)
+                .map_or(0, |(i, _)| i);
+            &text[start..]
+        } else {
+            let end = text
+                .char_indices()
+                .nth(count)
+                .map_or(text.len(), |(i, _)| i);
+            &text[..end]
+        };
+        if !fits(probe) {
+            return Some(probe);
         }
-        if start == 0 {
+        if probe.len() == text.len() {
             return None;
         }
         count *= 2;
@@ -812,52 +846,54 @@ fn fit_ui_line(
     if text.is_empty() || max_width == 0 {
         return String::new();
     }
-    let mut fits = |s: &str| {
-        measure_ui_text_width_with_budget(s, font_description, pixel_size, budget) <= max_width
-    };
-    let overflow = if keep_tail {
-        overflowing_tail(text, &mut fits)
-    } else {
-        (!fits(text)).then_some(text)
-    };
-    let Some(text) = overflow else {
+    // Exposé compares fitted labels to an unbounded, normalized title.
+    // A u32 width always fits this budget, even after saturating the padding.
+    if max_width == u32::MAX {
+        return text.to_owned();
+    }
+    let mut measure = width_measurer(font_description, pixel_size, budget);
+    let mut fits = |s: &str| measure(s) <= max_width;
+    let Some(text) = overflowing_span(text, keep_tail, pixel_size, max_width, &mut fits) else {
         return text.to_owned();
     };
 
-    let starts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    let characters = starts.len();
+    let starts: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let characters = starts.len() - 1;
 
     // Binary search the longest side that still fits once the ellipsis is on
     // it. `fits` is monotone in the number of retained characters, so this
     // converges in a handful of measurements.
     let mut low = 0usize;
     let mut high = characters;
-    let mut best = ELLIPSIS.to_string();
-    if !fits(&best) {
+    let mut candidate = ELLIPSIS.to_string();
+    if !fits(&candidate) {
         return String::new();
     }
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if middle == 0 {
-            break;
-        }
-        let mut candidate = String::new();
+    let write_candidate = |candidate: &mut String, retained: usize| {
+        candidate.clear();
         if keep_tail {
             candidate.push(ELLIPSIS);
-            candidate.push_str(&text[starts[characters - middle]..]);
+            candidate.push_str(&text[starts[characters - retained]..]);
         } else {
-            let end = starts.get(middle).copied().unwrap_or(text.len());
-            candidate.push_str(text[..end].trim_end());
+            candidate.push_str(text[..starts[retained]].trim_end());
             candidate.push(ELLIPSIS);
         }
+    };
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        write_candidate(&mut candidate, middle);
         if fits(&candidate) {
-            best = candidate;
             low = middle;
         } else {
             high = middle - 1;
         }
     }
-    best
+    write_candidate(&mut candidate, low);
+    candidate
 }
 
 /// Render UTF-8 UI text with the configured TrueType/OpenType font. This path
@@ -960,7 +996,11 @@ pub(crate) fn render_aligned_rows(
     let mut budget = FontLookupBudget::new();
     let resolved: Vec<ResolvedLine> = lines
         .iter()
-        .map(|line| resolve_line(&mut fonts, &mut sources, &font, line, &mut budget))
+        .map(|line| {
+            let mut resolved = ResolvedLine::default();
+            resolved.resolve(&mut fonts, &mut sources, &font, line, &mut budget);
+            resolved
+        })
         .collect();
 
     let advance =
@@ -1587,10 +1627,50 @@ mod tests {
     }
 
     #[test]
+    fn title_probes_stop_before_the_hidden_suffix_and_keep_utf8_boundaries() {
+        let input = format!("标题{}{}", "界".repeat(126), "hidden ".repeat(4000));
+        let mut measured = Vec::new();
+        let prefix = overflowing_span(&input, false, 16., 160, |probe| {
+            assert!(probe.starts_with("标题"));
+            assert!(!probe.contains("hidden"));
+            let n = probe.chars().count();
+            measured.push(n);
+            n <= 64
+        });
+        assert_eq!(measured, [64, 128]);
+        assert_eq!(prefix.unwrap().chars().count(), 128);
+
+        let font = "x".repeat(MAX_FONT_DESCRIPTION_BYTES + 1);
+        let text = format!("标题{}", "界".repeat(127));
+        for columns in [1, 63, 64, 65, 127, 128, 129, 130] {
+            let fitted = fit_ui_text(&text, &font, 64., columns * GLYPH_W * 2);
+            let expected = match columns {
+                1 => "…".to_owned(),
+                129.. => text.clone(),
+                _ => format!("标题{}…", "界".repeat(columns as usize - 3)),
+            };
+            assert_eq!(fitted, expected);
+        }
+    }
+
+    #[test]
+    fn reused_measurements_match_standalone_widths_for_shrinking_and_growing_labels() {
+        let mut budget = FontLookupBudget::new();
+        let mut measure = width_measurer("DejaVu Sans 11", 17.5, &mut budget);
+        for text in ["AVTo WiFi", "…", "AV…", "…To WiFi", "i", "a longer title"] {
+            assert_eq!(
+                measure(text),
+                measure_ui_text_width(text, "DejaVu Sans 11", 17.5),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn long_queries_measure_only_the_suffix_needed_to_bound_the_search() {
         let input = format!("{}搜索", "hidden ".repeat(4000));
         let mut measured = Vec::new();
-        let tail = overflowing_tail(&input, |probe| {
+        let tail = overflowing_span(&input, true, 16., 160, |probe| {
             assert!(probe.ends_with("搜索"));
             let n = probe.chars().count();
             measured.push(n);
