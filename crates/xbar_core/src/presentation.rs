@@ -3096,6 +3096,10 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
         if available <= 0.0 {
             return String::new();
         }
+        // Intersecting a reserved cell and subtracting its padding can lose a
+        // few f32 ULPs. Use the same subpixel tolerance as slot_capacity for
+        // all fit decisions, without changing the clip or hit geometry.
+        let available = available + 0.001;
         if self.measurer.measure(text, size).width <= available {
             return text.to_owned();
         }
@@ -5070,6 +5074,24 @@ mod tests {
                 Some(UserAction::VolumeUp)
             );
         }
+    }
+
+    #[test]
+    fn text_fit_tolerates_fractional_roundoff_but_still_truncates() {
+        let pass = LayoutPass {
+            config: &PresentationConfig::default(),
+            measurer: &ApproximateTextMeasurer { width_factor: 1.0 },
+            network_metrics: Default::default(),
+            clock_metrics: Default::default(),
+            percent_metrics: Default::default(),
+        };
+        let fit = |text, width| pass.fit_text_sized(text, width, 0.0, 10.0);
+        assert_eq!(fit("3", 10.0_f32.next_down()), "3");
+        assert_eq!(fit("CPU", 20.0_f32.next_down()), "C…");
+        assert_eq!(fit("CPU", 10.0_f32.next_down()), "…");
+        assert_eq!(fit("CPU", 19.9), "…");
+        assert_eq!(fit("3", 9.9), "");
+        assert_eq!(fit("3", 0.0), "");
     }
 
     #[test]

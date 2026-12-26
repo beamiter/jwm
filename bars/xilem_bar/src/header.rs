@@ -27,25 +27,43 @@ fn font_family(family: &str) -> FontFamilyName<'_> {
         "fantasy" => Some(GenericFamily::Fantasy),
         _ => None,
     };
-    generic.map_or_else(
-        || FontFamilyName::Named(std::borrow::Cow::Borrowed(family)),
-        FontFamilyName::Generic,
-    )
+    generic.map_or(FontFamilyName::named(family), FontFamilyName::Generic)
 }
 
-struct Metrics {
-    family: String,
+struct HeaderFont {
+    families: Vec<FontFamilyName<'static>>,
 }
-impl TextMeasurer for Metrics {
+
+impl HeaderFont {
+    fn new(family: &str) -> Self {
+        let mut families: Vec<_> = family
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| font_family(name).into_owned())
+            .collect();
+        // A missing named face can leave Parley without a Latin run, so even
+        // the hit map can lose its label. Keep the configured families first.
+        let fallback = FontFamilyName::Generic(GenericFamily::SansSerif);
+        if !families.contains(&fallback) {
+            families.push(fallback);
+        }
+        Self { families }
+    }
+
+    fn family(&self) -> FontFamily<'_> {
+        self.families.as_slice().into()
+    }
+}
+
+impl TextMeasurer for &HeaderFont {
     fn measure(&self, text: &str, size: f32) -> xbar_core::presentation::Size {
         METRICS.with(|metrics| {
             let mut metrics = metrics.borrow_mut();
             let (fonts, context) = &mut *metrics;
             let mut builder = context.ranged_builder(fonts, text, 1.0, true);
             builder.push_default(StyleProperty::FontSize(size));
-            builder.push_default(StyleProperty::FontFamily(FontFamily::Single(font_family(
-                &self.family,
-            ))));
+            builder.push_default(StyleProperty::FontFamily(self.family()));
             let mut layout = builder.build(text);
             layout.break_all_lines(None);
             xbar_core::presentation::Size::new(layout.width(), layout.height())
@@ -171,13 +189,12 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         presentation.pill_horizontal_padding *= density;
         presentation.corner_radius *= density;
     }
-    let mut scene = LayoutEngine::new(
-        presentation,
-        Metrics {
-            family: family.clone(),
-        },
-    )
-    .build(state.runtime.view(), viewport, &InteractionState::default());
+    let font = HeaderFont::new(&family);
+    let mut scene = LayoutEngine::new(presentation, &font).build(
+        state.runtime.view(),
+        viewport,
+        &InteractionState::default(),
+    );
     if let Some(transport) = state.runtime.transport() {
         transport.report_header(state.runtime.view(), &scene);
     }
@@ -263,9 +280,7 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
                         let (fonts, layouts) = ctx.text_contexts();
                         let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
                         builder.push_default(StyleProperty::FontSize(*size));
-                        builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
-                            font_family(&family),
-                        )));
+                        builder.push_default(StyleProperty::FontFamily(font.family()));
                         let mut layout = builder.build(text);
                         layout.break_all_lines(None);
                         let alignment = match align {
@@ -386,12 +401,8 @@ mod tests {
         snapshot.tags[3].urgent = true;
         let mut config = xbar_core::presentation::PresentationConfig::default();
         config.apply_desktop_header_profile();
-        let engine = LayoutEngine::new(
-            config,
-            Metrics {
-                family: "Sans".into(),
-            },
-        );
+        let font = HeaderFont::new("Sans");
+        let engine = LayoutEngine::new(config, &font);
         let scene = engine.build(
             snapshot.view(),
             xbar_core::presentation::Size::new(1280.0, 42.0),
@@ -442,10 +453,65 @@ mod tests {
     }
 
     #[test]
+    fn header_keeps_configured_families_before_the_generic_fallback() {
+        let sans = FontFamilyName::Generic(GenericFamily::SansSerif);
+        assert_eq!(
+            HeaderFont::new("Custom UI, Monospace").families,
+            [
+                FontFamilyName::Named("Custom UI".into()),
+                FontFamilyName::Generic(GenericFamily::Monospace),
+                sans.clone()
+            ]
+        );
+        assert_eq!(HeaderFont::new("Sans").families, [sans]);
+    }
+
+    #[test]
+    fn missing_inherited_family_keeps_labels_and_agent_summary_measurable() {
+        let missing = &HeaderFont::new("JWM Absent Test Family");
+        let fallback = &HeaderFont::new("Sans");
+        for text in ["CPU", "1", "Agents 0 run · 1 wait"] {
+            let expected = fallback.measure(text, 14.0);
+            assert!(
+                expected.width > 0.0 && expected.height > 0.0,
+                "{text}: {expected:?}"
+            );
+            assert_eq!(missing.measure(text, 14.0), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn fractional_font_size_keeps_every_workspace_label() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.wm_available = true;
+        snapshot.tags[0].selected = true;
+        let mut config = xbar_core::presentation::PresentationConfig::default();
+        config.apply_desktop_header_profile();
+        config.font_size = 11.0 * 96.0 / 72.0;
+        let font = HeaderFont::new("JWM Absent Test Family");
+        let scene = LayoutEngine::new(config, &font).build(
+            snapshot.view(),
+            xbar_core::presentation::Size::new(1270.0, 42.0),
+            &InteractionState::default(),
+        );
+        let labels: Vec<_> = scene
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                SceneNode::Text {
+                    id: NodeId::Tag(_),
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    }
+
+    #[test]
     fn default_header_font_measures_digits_and_status_text() {
-        let metrics = Metrics {
-            family: "Sans".into(),
-        };
+        let metrics = &HeaderFont::new("Sans");
         for text in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CPU"] {
             let size = metrics.measure(text, 12.0);
             assert!(
