@@ -46,7 +46,8 @@ The optional 8192 × 4096 detail asset uses the same NASA SVS 2025 LROC/LOLA
 colour composite as the startup map, retaining four times its width and height.
 Credit and scientific limitations are the same as above: source camera coverage
 extends from 70°S to 70°N, with lower-resolution LOLA albedo filling polar gaps.
-This remains a processed colour visualization, not metre-scale terrain geometry.
+The JPEG supplies surface colour. The separate [Moon relief](#moon-relief)
+grid supplies heights for lighting.
 
 - Source: https://svs.gsfc.nasa.gov/4720/
 - Original RGB16 sRGB TIFF: https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_16bit_srgb_8k.tif
@@ -65,6 +66,41 @@ This remains a processed colour visualization, not metre-scale terrain geometry.
   supported texture dimension. Failure retains the startup image. No runtime
   download occurs. Optional shader material grain is artistic microcontrast,
   separate from the geographic features supplied by this image.
+
+## Moon relief
+
+NASA's Scientific Visualization Studio provides the lunar elevation grid in
+the [CGI Moon Kit, visualization 4720](https://svs.gsfc.nasa.gov/4720/).
+Ernie Wright (USRA) and Noah Petro (NASA/GSFC) are credited for the
+visualization and science respectively. The grid comes from the Lunar
+Orbiter Laser Altimeter (LOLA) aboard Lunar Reconnaissance Orbiter, using
+the gridded data available in spring 2019. The [SVS reuse policy](https://science.nasa.gov/svs/svs-faq/)
+places SVS content in the public domain unless otherwise marked. The
+elevation map carries no exception.
+
+- [Original unsigned 16-bit TIFF](https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004700/a004720/ldem_16_uint.tif), 5760 × 2880 at 16 pixels per degree, 33,201,026 bytes
+- TIFF SHA256 `45a2b32d56e81ed30db07fead8abc842b249b6511219d9ca2c53f81bc2dc5d62`
+- Bundled `moon-nasa-lola.png`, 4096 × 2048 single-channel, 2,436,538 bytes
+- PNG SHA256 `fdd125f184f960f9b566fd82da5fd0a160d4a0fb4a1897ff3a42ce1d35b2b713`
+- Decoded row-major grid SHA256 `1a203cabcffbe22f69faa12dbb6e52e8d46e8f001781f19110523279a7bd76c0`
+
+Both the elevation grid and LROC colour maps use north-up cylindrical
+coordinates centred on 0° longitude, with east to the right. The TIFF stores
+heights in half metres with an offset of 20,000 units relative to a sphere
+of radius 1,737.4 km. The converter averages the source samples by exact
+pixel overlap in map coordinates and rounds once to the nearest 88 metres.
+The PNG stores linear data. Decode a byte as `(value - 128) * 88` metres.
+The grid occupies values 26 through 248. JWM reserves 255 for missing relief.
+
+The equatorial spacing is about 2.67 km. Quantization contributes at most
+44 m of error relative to each filtered sample. These are display data.
+Surface lighting can reveal crater relief without changing the lunar outline.
+
+To reproduce from the repository root, supply the original TIFF to
+`python3 scripts/prepare-astronomy-moon-relief.py /path/to/ldem_16_uint.tif`.
+Add `--check` to verify the decoded grid without replacing the PNG.
+The bundled file used NumPy 2.3.5 and Pillow 13.0.0 with zlib 1.3.1.
+Different compressors can encode the same grid with different bytes.
 
 ## Earth at night
 

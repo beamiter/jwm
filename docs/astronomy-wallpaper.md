@@ -622,12 +622,34 @@ detail image is missing, invalid or cannot be uploaded. This is progressive
 image resolution, not an unlimited streaming terrain system.
 
 An explicit Earth or Moon texture path remains authoritative at every zoom
-level. JWM reads additional detail from that same source when available; it does
-not replace a custom map with a bundled NASA close-up. Bundled detail is likewise
-not substituted for a user data override. High-resolution images use mipmaps
-and stable longitude/pole gradients. Illustrative presentation may reveal
-artistic material grain as the body grows; no mode infers measured elevation
-or creates a displaced terrain mesh.
+level. JWM reads additional detail from that same source when available.
+User data overrides also take precedence over bundled detail. High-resolution
+images use mipmaps and stable longitude and pole gradients. Illustrative
+presentation may add fine material grain as the body grows.
+
+### Crater shadows on the Moon
+
+Press **Ctrl+Alt+W**, search for **Moon**, select the scene and close the
+picker. Scroll up over the Moon, then drag the boundary between light and
+dark into view. Look for a bright rim opposite a dark crater wall. The
+effect is easiest to see around first or last quarter. Rotating the Moon
+moves the shadows with the terrain. The Sun direction follows UTC even
+when rotation is paused.
+
+![Low sunlight across the walls and central peak of Tycho crater](images/moon-relief.png)
+
+*Tycho at 43.3° S, 11.36° W. JWM rendered this 8× close-up at a simulated
+2026-10-19 10:19 UTC using NASA SVS LROC colour and LOLA elevation.*
+
+A background worker packs the optional elevation grid into the colour map's
+fourth channel. Elevation affects lighting and leaves the outline spherical.
+A missing or invalid grid restores smooth-sphere lighting. JWM only looks for
+`moon-nasa-lola.png` beside the selected catalogue image, so a user data
+override never picks up terrain from a different installation. Setting
+`wallpaper_moon_texture` explicitly disables elevation, including for images
+with transparency. See [lunar lighting limits](astronomy-science.md#lunar-relief).
+
+### Sky zoom
 
 Scroll over empty sky to narrow or widen the panorama's perspective lens,
 independently of globe scale. Astronomy starts at a **60° vertical field of
@@ -777,6 +799,10 @@ SHA256: `f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170`.
 The optional `moon-nasa-lroc-8k.jpg` supplies 8192×4096 close-up detail from
 the same NASA SVS 2025 LROC/LOLA map family. Its derivation, checksum and source
 are recorded in the [asset attribution](../assets/astronomy/README.md#moon-close-up-detail).
+The [4096×2048 LOLA grid](../assets/astronomy/README.md#moon-relief) supplies
+lunar heights at about 2.67 km spacing along the equator. Both the 2K and
+8K colour maps use the same geographic coordinates.
+
 The optional cloud mask is NASA Goddard / Reto Stöckli’s 2002 Blue Marble
 composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`.
 A background worker packs its density in red and inverse Black Marble

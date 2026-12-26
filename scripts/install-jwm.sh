@@ -1106,6 +1106,8 @@ build_and_install_jwm() {
         /usr/local/share/jwm/astronomy/moon-nasa-lroc.jpg
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/moon-nasa-lroc-8k.jpg" \
         /usr/local/share/jwm/astronomy/moon-nasa-lroc-8k.jpg
+    sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/moon-nasa-lola.png" \
+        /usr/local/share/jwm/astronomy/moon-nasa-lola.png
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/earth-nasa-clouds.jpg" \
         /usr/local/share/jwm/astronomy/earth-nasa-clouds.jpg
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/earth-nasa-night.jpg" \

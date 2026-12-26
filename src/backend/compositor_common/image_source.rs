@@ -92,6 +92,25 @@ pub(crate) fn open_regular_image_bounded(
     )
 }
 
+/// A native 8192 × 4096 LROC close-up needs exactly 128 MiB as RGBA8.
+/// Keep this exception out of ordinary maps and explicit wallpaper overrides.
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) fn open_lroc_detail(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    if image::ImageFormat::from_path(path)? != image::ImageFormat::Jpeg {
+        return Err(invalid_source("expected LROC JPEG"));
+    }
+    open_image_source_with_format_policy(
+        path,
+        8192,
+        4096,
+        16 * 1024 * 1024,
+        128 * 1024 * 1024,
+        128 * 1024 * 1024,
+        SourcePolicy::LrocDetail,
+    )
+    .map(|(image, _)| image)
+}
+
 fn invalid_source(message: &'static str) -> image::ImageError {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
 }
@@ -143,6 +162,8 @@ fn open_image_source_with_limits(
 }
 
 enum SourcePolicy {
+    #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+    LrocDetail,
     Extension,
     Detect,
     Preview(u32),
@@ -213,6 +234,10 @@ fn open_image_source_with_format_policy(
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     limits.check_dimensions(width, height)?;
+    #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+    if matches!(policy, SourcePolicy::LrocDetail) && (width, height) != (8192, 4096) {
+        return Err(invalid_source("expected 8192 × 4096 LROC detail"));
+    }
     let output_bytes = decoder.total_bytes();
     // u32 dimensions fit this multiplication in u64; multiply by channels
     // saturatingly so even malicious dimensions cannot wrap into a small limit.

@@ -232,6 +232,78 @@ float cloud_opacity(vec3 q, vec3 dx, vec3 dy) {
     return smoothstep(0.025,0.955,mask);
 }
 
+// LROC RGB and a body-fixed LOLA height in alpha share the same UV and
+// mip chain. An opaque alpha channel is the original, unmodified sphere.
+// The macro normal alone determines the illuminated hemisphere and limb.
+const float MOON_RADIUS_M = 1737400.0;
+const float MOON_HEIGHT_SCALE = 255.0 * 88.0 / MOON_RADIUS_M;
+
+// Approximate the local horizon only at low solar elevations. Sample along
+// the great circle to the Sun, including the drop below the tangent plane.
+// The finite taps soften at distance to avoid flickering between ridges.
+float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angle,
+                       float lod) {
+    if (mu >= 0.38) return 1.0;
+    vec3 tangent = normalize(sun - n * mu);
+    float solar_slope = mu * inversesqrt(1.0 - mu * mu);
+    float distance = step_angle * 1.5;
+    float horizon = 0.0;
+    // Widen the penumbra at close range by up to one height code.
+    float upper = 0.022 + min(0.028, MOON_HEIGHT_SCALE / (255.0 * step_angle));
+    for (int i = 0; i < 5; ++i) {
+        // Even the highest possible ridge is below the ray from here on.
+        if ((1.0 - height) * MOON_HEIGHT_SCALE <= distance * (solar_slope + 0.5 * distance + 0.002)
+            || horizon >= solar_slope + upper) break;
+        vec3 q = normalize(n + tangent * distance);
+        float h = textureLod(earth_map, earth_uv(q), lod + 0.42 * float(i)).a;
+        float slope = (h - height) * MOON_HEIGHT_SCALE / distance - 0.5 * distance;
+        horizon = max(horizon, slope);
+        distance *= 1.75;
+    }
+    float shadow = smoothstep(0.002, upper, horizon - solar_slope);
+    return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
+}
+
+float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
+                    vec2 uv, vec2 dx, vec2 dy) {
+    float visibility = 1.0;
+    float incidence = mu;
+    float emission = view_cos;
+    float latitude_cos = length(n.xz);
+    if (mu > 0.0 && height < 0.999 && latitude_cos > 0.01) {
+        vec2 size = vec2(textureSize(earth_map, 0));
+        // Stop at the native elevation grid even for the 8K colour map.
+        // Meridians converge near the poles. Compensate their spacing in
+        // both the LOD and the east-west baseline to avoid radial streaks.
+        float polar = mix(latitude_cos, 1.0, smoothstep(0.15, 0.4, latitude_cos));
+        vec2 metric = size * vec2(polar, 1.0);
+        float footprint = max(length(dx * metric), length(dy * metric));
+        float texels = max(max(1.0, size.x / 4096.0), footprint);
+        vec2 step_uv = vec2(texels) / size;
+        float lod = log2(max(1.0, footprint));
+        if (polar < 1.0 && mu < 0.38) height = textureLod(earth_map, uv, lod).a;
+        vec2 u = vec2(step_uv.x / polar, 0.0), v = vec2(0.0, step_uv.y);
+        float east = textureLod(earth_map, uv+u, lod).a - textureLod(earth_map, uv-u, lod).a;
+        float south = textureLod(earth_map, uv+v, lod).a - textureLod(earth_map, uv-v, lod).a;
+        float angle = 2.0 * PI * step_uv.x;
+        vec3 e = vec3(n.z,0.0,-n.x) / latitude_cos;
+        vec3 north = cross(n,e);
+        vec3 tilt = (south * north - (east * polar / latitude_cos) * e) * (0.5 * MOON_HEIGHT_SCALE / angle);
+        // At the pole longitude is undefined, and unresolved features
+        // disappear as the footprint grows. Keep silhouette coverage fixed.
+        float resolved = smoothstep(0.01,0.10,latitude_cos) * smoothstep(0.0,0.12,view_cos)
+                       * (1.0-smoothstep(0.04,0.16,angle));
+        tilt *= resolved;
+        float norm = inversesqrt(1.0 + dot(tilt,tilt));
+        float local_mu = clamp((mu + dot(tilt,sun)) * norm,0.0,1.0);
+        incidence = mix(mu,local_mu,smoothstep(0.0,0.018,mu));
+        emission = clamp((view_cos + dot(tilt,view_to_body[2])) * norm,0.0,1.0);
+        visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod),resolved);
+    }
+    float lommel = incidence / max(incidence + emission,0.08);
+    return visibility * (0.48 * incidence + 0.52 * lommel);
+}
+
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
     if (motion_pass == 2) {
@@ -308,7 +380,8 @@ void main() {
         frag_color = vec4(color,1.0);
         return;
     }
-    vec3 surface = textureGrad(earth_map,uv,uv_dx,uv_dy).rgb;
+    vec4 material = textureGrad(earth_map,uv,uv_dx,uv_dy);
+    vec3 surface = material.rgb;
     vec3 albedo = pow(surface, vec3(2.2));
     float grain = surface_grain(earth_n, normal_dx, normal_dy);
     vec3 sun = normalize(sun_direction);
@@ -318,11 +391,10 @@ void main() {
     // Airless regolith has strong backscatter and a softly modelled limb.
     // The LROC mosaic supplies real maria/craters; no invented bump geography.
     if (moon_material) {
-        // Fine regolith contrast is subtle and cannot move the physical
-        // terminator; the new optional 8K LROC image supplies actual detail.
+        // Fine grain modulates albedo only. The topography in A is
+        // independent of the phase and uses the same map coordinates.
         albedo *= 1.0 + 0.065 * grain;
-        float lommel = mu / max(mu + view_cos, 0.08);
-        float diffuse = 0.48 * mu + 0.52 * lommel;
+        float diffuse = lunar_diffuse(earth_n,sun,mu,view_cos,material.a,uv,uv_dx,uv_dy);
         vec3 color = pow(albedo * (0.014 + 1.20*diffuse), vec3(1.0/2.2));
         // Opaque lunar pixels must not evaluate a panorama or procedural stars.
         if (coverage < 1.0) color = mix(background,color,coverage);

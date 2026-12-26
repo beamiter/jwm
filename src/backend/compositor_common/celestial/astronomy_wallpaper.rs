@@ -462,6 +462,125 @@ fn open_celestial_map(
     Some(img)
 }
 
+/// One worker owns both the colour map and the optional topography. This
+/// preserves the existing atomic swap of base/detail textures on full frames.
+fn load_moon_map(path: String, edge: u32, configured: &str) -> wallpaper::DeferredWallpaperLoad {
+    let catalogue = configured.is_empty();
+    wallpaper::DeferredWallpaperLoad::new(move |cancelled| {
+        decode_moon_map(&path, edge, catalogue, cancelled)
+    })
+}
+
+fn moon_relief(surface: &std::path::Path) -> Option<image::GrayImage> {
+    use crate::backend::compositor_common::image_source;
+    // An XDG user map may override just the colour image. Only accept its
+    // sibling, never a different installation's topography.
+    let path = surface.with_file_name("moon-nasa-lola.png");
+    let image::DynamicImage::ImageLuma8(grid) =
+        image_source::open_regular_image_bounded(path, 4096, 2048, 8 * 1024 * 1024).ok()?
+    else {
+        return None;
+    };
+    (grid.dimensions() == (4096, 2048) && !grid.as_raw().contains(&255)).then_some(grid)
+}
+
+fn decode_moon_map(
+    path: &str,
+    edge: u32,
+    catalogue: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<WallpaperImageData> {
+    use crate::backend::compositor_common::image_source;
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) || edge < 2 {
+        return None;
+    }
+    // A user-owned base image can also win the detail lookup. Give only
+    // the named 8K catalogue JPEG the larger decode budget.
+    let surface = std::path::Path::new(path);
+    let mut map = if catalogue && surface.ends_with("moon-nasa-lroc-8k.jpg") {
+        let img = image_source::open_lroc_detail(surface).ok()?;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        // Downsample to the GPU limit without creating an 8K float work buffer.
+        let width = img.width().min(edge) & !1;
+        let img = if width < img.width() {
+            img.thumbnail_exact(width, width / 2)
+        } else {
+            img
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        WallpaperImageData {
+            width,
+            height: width / 2,
+            rgba: img.into_rgba8().into_raw().into(),
+            mode: WallpaperMode::Stretch,
+        }
+    } else {
+        decode_celestial_map(path, edge, 8192, cancelled)?
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let elevation = if catalogue {
+        moon_relief(surface)
+    } else {
+        None
+    };
+    // Alpha is height data, never transparency. Custom images can have
+    // arbitrary alpha, so explicitly mark every unsupported sample flat.
+    let pixels = std::sync::Arc::get_mut(&mut map.rgba)?;
+    if let Some(grid) = elevation {
+        pack_moon_relief(pixels, map.width, &grid, cancelled)?;
+    } else {
+        for a in pixels.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    }
+    (!cancelled.load(Ordering::Acquire)).then_some(map)
+}
+
+/// Bilinear sampling at texel centres is an exact 2 × 2 box for the 2K base.
+/// Wrap longitude and clamp latitude. Filter directly into the colour texture,
+/// with no 4K/8K staging texture or RGBA32F resampling buffer.
+fn pack_moon_relief(
+    rgba: &mut [u8],
+    width: u32,
+    grid: &image::GrayImage,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<()> {
+    let stride = grid.width() as usize;
+    let scale = grid.width() as f64 / f64::from(width);
+    let sample = |index: usize| (index as f64 + 0.5) * scale - 0.5;
+    let columns: Vec<_> = (0..width as usize)
+        .map(|x| {
+            let u = sample(x);
+            let left = (u.floor() as isize).rem_euclid(stride as isize) as usize;
+            (left, (left + 1) % stride, (u - u.floor()) as f32)
+        })
+        .collect();
+    let last = grid.height() as usize - 1;
+    for (y, row) in rgba.chunks_exact_mut(width as usize * 4).enumerate() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let v = sample(y).clamp(0., last as f64);
+        let top = v as usize;
+        let bottom = (top + 1).min(last);
+        let fy = (v - top as f64) as f32;
+        let rows = |i| &grid.as_raw()[i * stride..(i + 1) * stride];
+        let (a, b) = (rows(top), rows(bottom));
+        for (pixel, &(left, right, fx)) in row.chunks_exact_mut(4).zip(&columns) {
+            let lerp = |row: &[u8]| f32::from(row[left]) * (1. - fx) + f32::from(row[right]) * fx;
+            pixel[3] = (lerp(a) * (1. - fy) + lerp(b) * fy).round() as u8;
+        }
+    }
+    Some(())
+}
+
 fn decode_celestial_map(
     path: &str,
     max_edge: u32,
@@ -2529,15 +2648,15 @@ impl AstronomyWallpaper {
                     }));
             }
         }
-        if moon_zoom > 1.3 && !self.moon_detail.attempted {
+        // A zoom can be admitted before the first base upload sets moon_width.
+        // The next visible lunar tick will retry once that width is known.
+        if moon_zoom > 1.3 && self.moon_width != 0 && !self.moon_detail.attempted {
             self.moon_detail.attempted = true;
-            if edge > self.moon_width
+            if edge > self.moon_width.max(2048)
                 && let Some(path) = resolve_moon_detail_texture(&self.moon_configured_path)
             {
                 self.moon_detail.pending =
-                    Some(wallpaper::DeferredWallpaperLoad::new(move |cancelled| {
-                        decode_celestial_map(&path, edge, 8192, cancelled)
-                    }));
+                    Some(load_moon_map(path, edge, &self.moon_configured_path));
             }
         }
     }
@@ -3142,7 +3261,7 @@ impl CelestialWallpapers {
             }
             if enabled && dual {
                 if let Some(path) = resolve_moon_texture(moon_configured) {
-                    a.moon_pending = Some(Self::load_celestial_map_async(path, 2048));
+                    a.moon_pending = Some(load_moon_map(path, 2048, moon_configured));
                 } else {
                     a.failed = true;
                     log::warn!(
@@ -4991,6 +5110,29 @@ mod tests {
     }
 
     #[test]
+    fn moon_detail_waits_for_the_base_and_skips_a_2k_gpu() {
+        let custom = tempfile::NamedTempFile::new().unwrap();
+        for edge in [2048, 8192] {
+            let mut a = draggable_wallpaper();
+            a.dual_material = true;
+            a.bodies = vec![CelestialBody::Moon];
+            a.moon_configured_path = custom.path().to_str().unwrap().to_owned();
+            a.moon_zoom.request(4.0);
+            a.moon_zoom.admit();
+            a.max_texture_edge = edge;
+            a.request_details();
+            assert!(!a.moon_detail.attempted);
+            assert!(a.moon_detail.pending.is_none());
+            assert!(a.frame_interval().is_some());
+
+            a.moon_width = 2048;
+            a.request_details();
+            assert!(a.moon_detail.attempted);
+            assert_eq!(a.moon_detail.pending.is_some(), edge > 2048);
+        }
+    }
+
+    #[test]
     fn terminal_material_failure_releases_optional_detail_textures_too() {
         let earth = glow::NativeTexture(std::num::NonZeroU32::new(101).unwrap());
         let moon = glow::NativeTexture(std::num::NonZeroU32::new(102).unwrap());
@@ -5045,6 +5187,87 @@ mod tests {
         }
         cancelled.store(true, Ordering::Release);
         assert!(decode(cloud, night).is_none());
+    }
+
+    #[test]
+    fn moon_relief_filters_at_texel_centres_across_the_seam_and_clamps_the_poles() {
+        use std::sync::atomic::AtomicBool;
+        let grid =
+            image::GrayImage::from_raw(4, 2, vec![0, 40, 80, 120, 160, 180, 200, 220]).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut pixels = vec![17; 8 * 4 * 4];
+        pack_moon_relief(&mut pixels, 8, &grid, &cancelled).unwrap();
+        assert_eq!(pixels[3], 30); // 1/4 of the last column, 3/4 of the first
+        assert_eq!(pixels[31], 90);
+        assert_eq!(pixels[99], 175); // clamp the southern edge
+        assert!(pixels.chunks_exact(4).all(|p| p[..3] == [17; 3]));
+        pack_moon_relief(&mut pixels[..8], 2, &grid, &cancelled).unwrap();
+        assert_eq!((pixels[3], pixels[7]), (95, 155));
+        assert!(pack_moon_relief(&mut pixels, 8, &grid, &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn lunar_height_is_optional_and_never_comes_from_custom_alpha() {
+        use std::sync::atomic::AtomicBool;
+        let cancelled = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("custom.png");
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([32, 90, 160, 8]))
+            .save(&fixture)
+            .unwrap();
+        let path = fixture.to_str().unwrap();
+        let map = decode_moon_map(path, 2048, false, &cancelled).unwrap();
+        assert!(map.rgba.chunks_exact(4).all(|p| p == [32, 90, 160, 255]));
+        assert!(decode_moon_map(path, 2048, false, &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn moon_override_keeps_its_own_geography_at_both_levels_of_detail() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("moon-nasa-lroc.jpg");
+        let relief = dir.path().join("moon-nasa-lola.png");
+        let detail = dir.path().join("moon-nasa-lroc-8k.jpg");
+        image::RgbImage::new(8, 4).save(&base).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let decode = |edge, catalogue| {
+            decode_moon_map(base.to_str().unwrap(), edge, catalogue, &cancelled).unwrap()
+        };
+        let flat = |data: &WallpaperImageData| data.rgba.chunks_exact(4).all(|p| p[3] == 255);
+        assert!(flat(&decode(2048, true))); // no sibling
+        image::GrayImage::new(8, 4).save(&relief).unwrap();
+        assert!(flat(&decode(8192, true))); // wrong grid
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/astronomy/moon-nasa-lola.png"
+            ),
+            &relief,
+        )
+        .unwrap();
+        assert!(!flat(&decode(2048, true)));
+        assert!(!flat(&decode(8192, true)));
+        assert!(flat(&decode(8192, false))); // explicit path
+        std::fs::copy(&base, &detail).unwrap();
+        assert!(decode_moon_map(detail.to_str().unwrap(), 8192, true, &cancelled).is_none());
+    }
+
+    #[test]
+    fn lroc_closeup_fits_only_the_narrow_detail_budget_and_keeps_lola_registration() {
+        use crate::backend::compositor_common::image_source;
+        use std::sync::atomic::AtomicBool;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/astronomy/");
+        let detail = format!("{dir}moon-nasa-lroc-8k.jpg");
+        assert!(
+            image_source::open_regular_image_bounded(&detail, 8192, 4096, 128 * 1024 * 1024)
+                .is_err()
+        );
+        let map = decode_moon_map(&detail, 4096, true, &AtomicBool::new(false)).unwrap();
+        assert_eq!((map.width, map.height), (4096, 2048));
+        let height = |x: usize, y: usize| map.rgba[4 * (y * 4096 + x) + 3];
+        assert_eq!(height(1918, 1516), 106); // Tycho
+        assert_eq!(height(1819, 914), 91); // Copernicus
+        assert_eq!(height(2719, 830), 87); // Mare Crisium
     }
 
     #[test]

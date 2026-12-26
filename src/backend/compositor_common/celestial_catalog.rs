@@ -204,7 +204,7 @@ pub(crate) const BODIES: [CelestialBody; 10] = [
         source_url: "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
         physical_source_url: "https://nssdc.gsfc.nasa.gov/planetary/factsheet/moonfact.html",
         material_label: "NASA LROC/LOLA composite",
-        material_note: "NASA's 2025 CGI Moon Kit uses measured LROC colour with lower-resolution polar albedo and processing for visualisation; it is not a terrain mesh.",
+        material_note: "NASA LROC colour and LOLA elevation reveal crater shadows at low Sun angles. Shadows are approximate and polar colour has lower resolution.",
         texture_source_url: Some("https://svs.gsfc.nasa.gov/4720/"),
     },
 ];

@@ -238,7 +238,7 @@ clamping. They do not claim a terrain, weather or photometric validation.
 | --- | --- | --- |
 | Mercury | [MESSENGER PIA16298](https://science.nasa.gov/photojournal/a-world-view/) | Monochrome observed surface mosaic; inherited illumination, seams and small polar no-data regions; not calibrated albedo or true colour |
 | Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 historical surface composite; the cloud layer is a separate historical composite, not current weather |
-| Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC/LOLA colour visualization; lower-resolution polar coverage; no elevation mesh |
+| Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC colour with lower-resolution polar coverage. A 2019 LOLA elevation grid supplies relief lighting on the Moon globe. |
 | Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical processed global surface mosaic, retained at native resolution; colours and added lighting are not calibrated radiance |
 | Jupiter | [Cassini PIA07782](https://www.jpl.nasa.gov/images/pia07782-cassinis-best-maps-of-jupiter-cylindrical-map/) | Clouds observed in December 2000; a near-visible reconstruction from two filters; historical storm positions |
 | Sky | [NASA SVS 2020 star maps](https://svs.gsfc.nasa.gov/4851/) | Gaia DR2 faint stars plus Hipparcos/Tycho foreground; a distant catalogue panorama, not a navigable stellar volume |
@@ -258,6 +258,23 @@ excluded from observed materials. An image hosted by a scientific institution
 still needs its own provenance check. Likewise, Venus radar surface imagery
 would require a labelled radar mode; it cannot serve as visible-light cloud
 colour through an opaque atmosphere.
+
+### Lunar relief
+
+The Astronomy Moon globe samples [LOLA heights](../assets/astronomy/README.md#moon-relief)
+in the same lunar coordinates as the LROC colour mosaic. Central differences
+estimate east and north slopes relative to the 1,737.4 km reference sphere.
+Sampling follows the screen footprint and accounts for the convergence of
+meridians near the poles. A higher resolution colour map cannot add spatial
+information to the 4096 × 2048 height grid.
+
+At low solar elevations the shader looks toward the Sun along a great circle.
+It samples up to five points at increasing distances, accounting for the
+curvature of the reference sphere. A ridge above this estimated line of sight
+attenuates the direct light. Narrow ridges or distant peaks can be missed.
+The limb and day/night boundary stay spherical. Local relief does not alter
+the phase calculation, move geometry or predict illumination inside
+permanently shadowed regions.
 
 ## Visible-light geometry and lighting
 

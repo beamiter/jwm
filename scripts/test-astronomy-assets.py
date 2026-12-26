@@ -14,6 +14,7 @@ ASSET_DIR = Path("share/jwm/astronomy")
 JANUARY = "earth-nasa-january.jpg"
 OCTOBER = "earth-nasa-october.jpg"
 ASSETS = {
+    "moon-nasa-lola.png": "fdd125f184f960f9b566fd82da5fd0a160d4a0fb4a1897ff3a42ce1d35b2b713",
     OCTOBER: "ccfd9b7a5e5ee601e1466556716bba50ea418f3a8e068ab0194ae0425815b1b0",
     JANUARY: "99f5faad74efe985fbf1714c8be7296ca9999759a1215b65f99b7f1df278dde5",
     "moon-nasa-lroc.jpg": "f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170",
@@ -53,8 +54,14 @@ HISTORICAL_ASSETS = {
         "mercury-nasa-messenger.jpg", "mars-nasa-viking.jpg", "jupiter-nasa-cassini.jpg",
         "deep-sky-atlas.jpg", "deep-sky-catalog.json",
     ),
+    "astronomy-earth-lights": (
+        OCTOBER, JANUARY, "moon-nasa-lroc.jpg", "moon-nasa-lroc-8k.jpg",
+        "earth-nasa-clouds.jpg", "milkyway-nasa-gaia.jpg", "galaxy-nasa-4k.png",
+        "mercury-nasa-messenger.jpg", "mars-nasa-viking.jpg", "jupiter-nasa-cassini.jpg",
+        "deep-sky-atlas.jpg", "deep-sky-catalog.json", "earth-nasa-night.jpg",
+    ),
 }
-VERSION = "astronomy-earth-lights"
+VERSION = "astronomy-moon-relief"
 VERSION_DIR = Path("usr/local/lib/jwm/versions")
 
 
@@ -197,6 +204,6 @@ with tempfile.TemporaryDirectory(prefix="jwm-astronomy-assets-") as tmp:
         assert not active_payload.exists()
         check_preserved()
 
-print("test-astronomy-assets: PASS (Earth/Moon/8K/cloud/night/panorama/Mercury/Mars/Jupiter hashes/modes; "
+print("test-astronomy-assets: PASS (Earth/Moon/8K/LOLA/cloud/night/panorama/Mercury/Mars/Jupiter hashes/modes; "
       f"{len(HISTORICAL_ASSETS)} historical upgrade/rollback/uninstall + fresh install/uninstall cases; "
       "user overrides and explicit January paths)")

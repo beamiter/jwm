@@ -141,6 +141,45 @@ assert '// JWM_' not in source
 vert='#version 330 core\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }'
 def prepare(s,es):
  return '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n'+s.lstrip().split('\n',1)[1] if es else s
+# Filter colour and height independently, just as the worker does. Never
+# rescale the packed RGBA image as premultiplied colour.
+relief_path=REPO/'assets/astronomy/moon-nasa-lola.png'
+with Image.open(relief_path) as grid:
+ assert grid.mode=='L' and grid.size==(4096,2048) and grid.getextrema()[1]<255
+ relief=grid.copy()
+# Measured LOLA relief. Exclude central peaks and compare mirrored positions.
+def check_moon_registration(grid):
+ from statistics import median
+ def depth(lon,lat,radius_km):
+  x,y=(180+lon)*grid.width/360,(90-lat)*grid.height/180
+  scale=2*math.pi*1737.4/grid.width/radius_km
+  cos_lat=math.cos(math.radians(lat))
+  floor,rim=[],[]
+  for j in range(int(y)-30,int(y)+31):
+   for i in range(int(x)-30,int(x)+31):
+    r=scale*math.hypot((i+.5-x)*cos_lat,j+.5-y)
+    if .35<r<.62:floor.append(grid.getpixel((i,j)))
+    if .91<r<1.09:rim.append(grid.getpixel((i,j)))
+  return 88*(median(rim)-median(floor))
+ for name,lon,lat,radius in [('Tycho',-11.36,-43.3,42.5),('Copernicus',-20.08,9.62,46.5)]:
+  d=[depth(lon*s,lat*t,radius) for s,t in [(1,1),(-1,1),(1,-1),(-1,-1)]]
+  assert d[0]>2400 and max(d[1:])<1400,(name,'LOLA rim minus floor in metres',d)
+check_moon_registration(relief)
+
+def attach_relief(texture):
+ if texture.width==2048:
+  heights=relief.convert('F').resize(texture.size,Image.Resampling.BOX)
+ else:
+  assert texture.width==8192
+  # Wrap the columns at the antimeridian before bilinear magnification.
+  padded=Image.new('L',(4098,2048))
+  padded.paste(relief,(1,0))
+  padded.paste(relief.crop((4095,0,4096,2048)),(0,0))
+  padded.paste(relief.crop((0,0,1,2048)),(4097,0))
+  heights=padded.convert('F').resize(texture.size,Image.Resampling.BILINEAR,box=(1,0,4097,2048))
+ # Round once after both axes, as in the Rust worker.
+ texture.putalpha(heights.point(lambda h:h+.5).convert('L'))
+
 for es in (False,True):
  kind='gles300' if es else 'gl330'
  assert bind(0x30A0 if es else 0x30A2)
@@ -180,7 +219,9 @@ for es in (False,True):
  for body,asset in [('earth',os.environ.get('ASTRONOMY_TEST_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-october.jpg'))),('moon',str(REPO/'assets/astronomy/moon-nasa-lroc.jpg'))]:
   tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex));gl('glBindTexture',None,[U,U])(0x0DE1,tex)
   for key,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
-  texture=Image.open(asset).convert('RGBA');data=C.create_string_buffer(texture.tobytes())
+  texture=Image.open(asset).convert('RGBA')
+  if body=='moon':attach_relief(texture)
+  data=C.create_string_buffer(texture.tobytes())
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
   textures[body]=tex.value
@@ -493,6 +534,74 @@ for es in (False,True):
   gl('glGenerateMipmap',None,[U])(0x0DE1)
   assert gl('glGetError',U,[])()==0
   return tex.value
+ # At disc centre and zero roll, +X is east and +Y is north. Increasing
+ # ground height eastward tips the local normal westward (and conversely).
+ # RGB stays constant so neither albedo nor a baked brightness can pass.
+ def probe_moon_relief():
+  size=(2048,1024)
+  original=textures['moon']
+  def frame(alpha,lights):
+   image=Image.new('RGBA',size,(160,160,160,255))
+   image.putalpha(alpha)
+   texture=upload_filter_fixture(image)
+   textures['moon']=texture
+   try:
+    return [layout_image(161,161,[(0,0,161,161)],materials={(0,0):'moon'},
+      body_frames={'moon':(light,(1,0,0,0,1,0,0,0,1))},body_zoom=8,sky_enabled=False)[0].convert('RGB')
+      for light in lights]
+   finally:
+    textures['moon']=original
+    assert current(d,surf,surf,ctx)
+    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(texture)))
+  east,west,north,south=(1,0,.24),(-1,0,.24),(0,1,.24),(0,-1,.24)
+  below=(-1,0,-.025)
+  plain,dark=frame(255,[east,below])
+  flat,=frame(128,[east])
+  assert ImageChops.difference(plain,flat).getbbox() is None,'a constant lunar height changed the shading'
+  def ramp(length,sign):
+   return bytes(max(0,min(254,128+sign*8*(2*i+1-length))) for i in range(length))
+  rising_east=Image.frombytes('L',size,ramp(size[0],1)*size[1])
+  # Texture rows run south, so a northward ascent needs a falling row value.
+  rising_north=Image.frombytes('L',size,b''.join(bytes([v])*size[0] for v in ramp(size[1],-1)))
+  e,w,night=frame(rising_east,[east,west,below])
+  n,s=frame(rising_north,[north,south])
+  lit=[img.getpixel((80,80))[0] for img in (e,w,n,s)]
+  baseline=plain.getpixel((80,80))[0]
+  assert lit[0]<baseline<lit[1] and lit[2]<baseline<lit[3],('lunar slope response',lit,baseline)
+  # The image straddles the terminator. This patch is wholly on the dark
+  # side but its synthetic slope faces the Sun. Never relight the far side.
+  assert not ImageChops.difference(dark,night).crop((78,78,83,83)).getbbox(),'relief lit the night side'
+  # A 7.744 km ridge 3–6 texels east leaves the central normal flat. It
+  # occludes only the low eastern Sun. Local bump shading alone must fail.
+  wall=Image.new('L',size,128)
+  wall.paste(216,(1027,0,1030,size[1]))
+  lights=[(1,0,.10),(-1,0,.10),(1,0,1.134)] # low east, low west, high east
+  def centre_red(alpha):
+   return [im.getpixel((80,80))[0] for im in frame(alpha,lights)]
+  clear,blocked=centre_red(128),centre_red(wall)
+  assert blocked[0]+8<clear[0],('lunar ridge casts no shadow',clear,blocked)
+  assert max(abs(clear[i]-blocked[i]) for i in (1,2))<=1,('spurious lunar shadow',clear,blocked)
+  results[kind]['moon_shadows']={'flat_red':clear,'ridge_red':blocked}
+  return {'flat_red':baseline,'east_west_north_south_red':lit,'dark_side_unchanged':True}
+ results[kind]['moon_relief']=probe_moon_relief()
+ # Radial streaks near the pole vary rapidly across spokes but little along
+ # them. Measure both gradients in the sunlit half-annulus of the real map.
+ def probe_moon_pole():
+  view=celestial_frame(BASE,body='moon',latitude=90,longitude=0)[1]
+  pole=layout_image(289,289,[(0,0,289,289)],materials={(0,0):'moon'},body_zoom=8,
+    body_frames={'moon':((1,.1,0),view)},sky_enabled=False)[0].convert('L').load()
+  radial=tangent=count=0
+  for x in range(141):
+   for y in range(-140,141):
+    r=math.hypot(x,y)
+    if not 80<=r<=140:continue
+    gx=pole[145+x,144+y]-pole[143+x,144+y]
+    gy=pole[144+x,145+y]-pole[144+x,143+y]
+    radial+=abs(x*gx+y*gy)/r;tangent+=abs(y*gx-x*gy)/r;count+=1
+  assert radial>2*count and tangent<1.7*radial,('blurred or streaked lunar pole',radial/count,tangent/count)
+  return {'radial':radial/count,'tangential':tangent/count}
+ results[kind]['moon_pole']=probe_moon_pole()
+
  # Use an exact RGBA8 mean of 128. Drivers may round a black/white
  # pair's half-integer mean in either direction during mipmap generation.
  checker=Image.frombytes('RGBA',(1024,512),b''.join((bytes((1,1,1,255,255,255,255,255))*512 if y%2==0 else bytes((255,255,255,255,1,1,1,255))*512) for y in range(512)))
@@ -1212,6 +1321,8 @@ void main() {
   actual=Image.open(path).convert('RGBA')
   base_size=(4096,2048) if body=='earth' else (2048,1024)
   low=actual.resize(base_size,Image.Resampling.LANCZOS)
+  if body=='moon':
+   attach_relief(low);attach_relief(actual)
   low_texture=upload_filter_fixture(low);high_texture=upload_filter_fixture(actual)
   textures[body]=low_texture
   lit_instant=BASE+4*3600 if body=='earth' else BASE+11*86400+16*3600
@@ -1223,6 +1334,27 @@ void main() {
   assert delta.getbbox() is not None,'high-resolution map was not actually sampled'
   assert max(v[1] for v in delta.getextrema())>=2,'near LOD contains no additional texture information'
   assert ImageChops.difference(high_image,grain_image).getbbox() is not None,'filtered material LOD was not reached'
+  if body=='moon':
+   # Lock the same UTC, albedo, view and zoom for both images. A dual
+   # pass catches disabled relief or a broken height channel on real data.
+   def tycho(label):
+    image=layout_image(480,270,[(0,0,480,270)],materials={(0,0):'moon'},
+      instant=BASE+4.43*86400,moon_rotating=False,moon_latitude=-43.3,moon_longitude=-11.36,
+      body_zoom=8,sky_enabled=False)[0].convert('RGB')
+    filename=f'{kind}-lola-{label}.png'
+    image.save(ROOT/filename)
+    results[kind]['moon_relief'].setdefault('frames',[]).append({'file':filename})
+    return image
+   shaded=tycho('tycho')
+   actual.putalpha(255)
+   flat_texture=upload_filter_fixture(actual)
+   textures[body]=flat_texture
+   flat=tycho('control')
+   assert current(d,surf,surf,ctx)
+   gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(flat_texture)))
+   difference=ImageStat.Stat(ImageChops.difference(shaded,flat)).mean[0]
+   assert difference>3,('no visible relief near Tycho',difference)
+   results[kind]['moon_relief']['tycho_mean_abs_red']=difference
   detail_metrics.append({'body':body,'native_size':actual.size,'base_size':low.size,'mean_difference':sum(ImageStat.Stat(delta).mean)/3,'max_difference':max(v[1] for v in delta.getextrema()),'file_sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
   textures[body]=original
   assert current(d,surf,surf,ctx)
@@ -1246,6 +1378,7 @@ if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
  (ROOT/'celestial-surfaces-metrics.json').write_text(json.dumps(results,indent=2))
  print(json.dumps({'result':'PASS','output':str(ROOT),'apis':list(results)[:2],'gl_gles_max_channel_difference':max_error}))
  raise SystemExit(0)
+results['lola_sha256']=hashlib.sha256(relief_path.read_bytes()).hexdigest()
 results['source_sha256']=hashlib.sha256(source.encode()).hexdigest()
 results['production_astronomy_source_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/animated_wallpaper.rs').read_bytes()).hexdigest()
 results['production_panorama_source_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/panorama.rs').read_bytes()).hexdigest()
@@ -1265,7 +1398,7 @@ for a,b in zip(results['gl330']['dual_materials']['frames'],results['gles300']['
  delta=ImageChops.difference(Image.open(ROOT/a['file']).convert('RGB'),Image.open(ROOT/b['file']).convert('RGB'))
  api_max_error=max(api_max_error,max(v[1] for v in delta.getextrema()))
  assert api_max_error <= 1, (a['file'],delta.getextrema())
-for group in ('fixed_earth','seasonal_earth','rotating_earth','lunar_phases','sky_motion','texture_filtering','all_direction_rotation','mouse_drag_rotation','cosmic_exploration'):
+for group in ('fixed_earth','seasonal_earth','rotating_earth','lunar_phases','moon_relief','sky_motion','texture_filtering','all_direction_rotation','mouse_drag_rotation','cosmic_exploration'):
  for a,b in zip(results['gl330'][group]['frames'],results['gles300'][group]['frames']):
   delta=ImageChops.difference(Image.open(ROOT/a['file']).convert('RGB'),Image.open(ROOT/b['file']).convert('RGB'))
   api_max_error=max(api_max_error,max(v[1] for v in delta.getextrema()))

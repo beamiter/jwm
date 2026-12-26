@@ -150,7 +150,7 @@ pointer motion does not perform file I/O or decode a new image each frame.
 | Material | Initial image bound | Additional detail |
 | --- | --- | --- |
 | Astronomy Earth | 4096×2048 | The bundled October map's native 5400×2700, requested above 1.3× body scale |
-| Astronomy Moon | 2048×1024 | Optional 8192×4096 LROC map, requested above 1.3× body scale |
+| Astronomy Moon | 2048×1024 | Optional 8192×4096 LROC colour above 1.3× body scale. Both levels use the 4096×2048 LOLA elevation grid when available. |
 | Solar Earth | 2048×1024 | Up to native 5400×2700 when an Earth close-up opens |
 | Shared sky atlas | Up to 4096×2048 | Mip levels select catalogue detail appropriate to the lens and screen footprint |
 
@@ -159,7 +159,9 @@ optional detail request leaves the current base image visible. A smaller source
 is not enlarged to pretend it has more detail. Explicit custom Earth/Moon paths
 remain authoritative when magnified; user data overrides are preserved too.
 An optional user Moon 8K map can accompany a user base map, while a base-only
-override keeps its own content. All images are installed data; JWM downloads
+override keeps its own content. [Crater shadows](astronomy-wallpaper.md#crater-shadows-on-the-moon)
+use only a matching grid beside the catalogue image. Explicit image paths
+keep smooth lighting. All images are installed data. JWM downloads
 nothing while running. Sources, checksums and reproduction scripts are listed
 in the [asset attribution](../assets/astronomy/README.md).
 
