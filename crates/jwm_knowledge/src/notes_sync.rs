@@ -48,9 +48,9 @@ mod desktop_preview;
 mod summary;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use desktop_preview::{
-    BoundPreviewOffers, DesktopPreviewError, DesktopPullError, PairConfigWitness,
-    SelectedDesktopOffer, run_desktop_bound_offers, run_desktop_offers, run_desktop_preview,
-    run_desktop_selected_pull,
+    BoundPreviewOffers, DesktopPreviewError, DesktopPullCompletion, DesktopPullError,
+    DesktopPullJob, PairConfigWitness, SelectedDesktopOffer, run_desktop_bound_offers,
+    run_desktop_offers, run_desktop_preview, run_desktop_selected_pull,
 };
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use summary::{

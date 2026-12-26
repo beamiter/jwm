@@ -444,6 +444,33 @@ automatic selection, remote write, or completed two-way synchronization.
 An explicit confirmation action, draft/scope guard, independent operation
 ownership, and native desktop acceptance remain necessary before exposing it.
 
+## Desktop operation owner (development checkpoint)
+
+`DesktopPullJob::start_confirmed` owns the exact selected offer and starts the
+existing selected-pull worker off the GUI thread. Each eligibility checkpoint
+issues a distinct one-use request. The owner must check the original live
+notebook, draft and operation scope on each poll; a non-serviced or expired
+request fails closed within one second and never authorizes a subsequent
+checkpoint. Cancellation is a request, not a publication receipt. The owner
+retains the terminal outcome independently of the dialog, including a
+successful publication with failed release, uncertain publication, and worker
+loss. In particular the window must not close or start another operation while
+this one is pending, and the UI must not mutate the original scope behind an
+in-flight permit. The worker still enforces the original 30-second transport
+budget and ordered replica locks. There is no automatic retry.
+
+The opt-in real loopback integration is
+`cargo test --manifest-path crates/jwm_knowledge/Cargo.toml --features local --test notes_sync_desktop_job_ssh -- --ignored --nocapture`
+on a non-root Linux test environment with OpenSSH server installed. This
+generates private keys and roots, exercises both lock orders, denies all six
+checkpoints independently, tests cancellation, missed polling, changed pair,
+and a failed post-publication release, and verifies original bytes and both
+locks. It is not a physical two-computer or desktop-input test.
+
+This owner is not yet connected to an actionable import control. The desktop
+preview remains read-only. Real transport, cancellation and desktop acceptance
+must be checked at the product boundary before enabling the operation.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite

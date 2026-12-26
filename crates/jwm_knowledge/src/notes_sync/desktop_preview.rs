@@ -421,6 +421,9 @@ pub enum DesktopPullError {
     Transfer(SelectedPullError),
 }
 
+mod pull_job;
+pub use pull_job::{DesktopPullCompletion, DesktopPullJob};
+
 /// Background worker for one explicitly confirmed immutable offer. No
 /// process-group cancellation: publication may have happened. The operation
 /// owner must keep the returned outcome even if its dialog has been closed.
