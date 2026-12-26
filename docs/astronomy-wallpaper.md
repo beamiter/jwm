@@ -245,7 +245,11 @@ consistency before publishing a file.
 
 ## Mouse interaction
 
-Close the configurator and use an uncovered part of the desktop:
+Close the configurator and use an uncovered part of the desktop.
+Middle-click to enter or leave the [immersive tour](celestial-explorer.md#immersive-mouse-controls).
+While immersed, scroll up or down within the left or right 6% of the display
+to step through the scenes and all twelve deep-sky fields. Scroll farther
+inside the display to zoom as usual.
 
 | Gesture | Result |
 | --- | --- |

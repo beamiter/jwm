@@ -89,6 +89,36 @@ impl Jwm {
     }
 }
 
+/// The renderer owns the temporary scene. The WM owns only the output and
+/// view on which the shell is withdrawn and navigation gestures are accepted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CelestialTour {
+    pub(super) output: MonitorKey,
+    tags: u32,
+}
+
+impl CelestialTour {
+    /// Only wheel steps in the side margins navigate. Side buttons work
+    /// across the output. The rest of the wallpaper keeps its camera controls.
+    fn step_forward(
+        self,
+        output: MonitorKey,
+        button: u8,
+        local_x: f64,
+        width: f64,
+    ) -> Option<bool> {
+        if self.output != output {
+            return None;
+        }
+        let edge = (width * 0.06).max(32.0);
+        match button {
+            8 | 9 => Some(button == 9),
+            4 | 5 if local_x < edge || local_x >= width - edge => Some(button == 4),
+            _ => None,
+        }
+    }
+}
+
 /// A desktop gesture owns its starting output until release. The compositor
 /// captures the presented body or panorama and its original projection, so
 /// crossing another output/window cannot retarget or rescale a gesture.
@@ -172,14 +202,38 @@ impl Jwm {
             && !self.features.system_ui.is_active()
     }
 
-    fn wallpaper_pointer_clear(&self, x: f64, y: f64) -> bool {
-        self.wallpaper_pointer_unowned()
-            && !self.point_is_locked(x, y)
-            && self.window_tab_at(x, y).is_none()
-            && self.state.monitors.values().any(|m| {
-                let g = &m.geometry;
-                WallpaperDrag::contains((g.m_x, g.m_y, g.m_w, g.m_h), (x, y))
-            })
+    pub(super) fn exit_celestial_tour(&mut self, backend: &mut dyn Backend) {
+        let Some(tour) = self.features.celestial_tour.take() else {
+            return;
+        };
+        if self
+            .wallpaper_drag
+            .is_some_and(|drag| drag.output == tour.output)
+        {
+            self.cancel_wallpaper_drag(backend);
+        }
+        let (x, y) = self.last_mouse_root;
+        // Restoration cannot depend on the old compositor still existing.
+        backend.compositor_celestial_tour(x, y, false);
+        self.sync_celestial_tour_bar(backend, tour.output);
+    }
+
+    pub(super) fn reconcile_celestial_tour(&mut self, backend: &mut dyn Backend) {
+        let Some(tour) = self.features.celestial_tour else {
+            return;
+        };
+        if self.state.sel_mon != Some(tour.output)
+            || self
+                .state
+                .monitors
+                .get(tour.output)
+                .is_none_or(|m| m.get_active_tags() != tour.tags)
+            || self.monitor_key_is_locked(tour.output)
+            || !backend.has_compositor()
+            || !backend.compositor_celestial_touring()
+        {
+            self.exit_celestial_tour(backend);
+        }
     }
 
     fn wallpaper_drag_output_valid(&self, drag: WallpaperDrag) -> bool {
@@ -205,7 +259,7 @@ impl Jwm {
     /// Called only after configured mouse bindings and ordinary surface/tab/UI
     /// dispatch have declined an unmodified background press.
     pub(crate) fn try_wallpaper_press(&mut self, backend: &mut dyn Backend, button: u8) {
-        if self.wallpaper_drag.is_some() || !matches!(button, 1 | 3 | 4 | 5) {
+        if self.wallpaper_drag.is_some() || !matches!(button, 1..=5 | 8 | 9) {
             return;
         }
         // This is the press event itself. The server may already have
@@ -213,18 +267,48 @@ impl Jwm {
         // uses the original Background target, which already accounts for
         // X11 children, rather than the live pointer's future child/position.
         let (x, y) = self.last_mouse_root;
-        if !self.wallpaper_pointer_clear(x, y) {
+        if !self.wallpaper_pointer_unowned()
+            || self.point_is_locked(x, y)
+            || self.window_tab_at(x, y).is_some()
+        {
+            return;
+        }
+        let Some((output, bounds)) = self.state.monitors.iter().find_map(|(key, m)| {
+            let g = &m.geometry;
+            let bounds = (g.m_x, g.m_y, g.m_w, g.m_h);
+            WallpaperDrag::contains(bounds, (x, y)).then_some((key, bounds))
+        }) else {
+            return;
+        };
+        if button == 2 {
+            if self.state.sel_mon != Some(output) {
+                return;
+            }
+            if self.features.celestial_tour.is_some() {
+                self.exit_celestial_tour(backend);
+            } else if backend.compositor_celestial_tour(x, y, true) {
+                self.features.celestial_tour = Some(CelestialTour {
+                    output,
+                    tags: self.state.monitors[output].get_active_tags(),
+                });
+                self.sync_celestial_tour_bar(backend, output);
+            }
+            return;
+        }
+        // A focus or tag change and the next press may be in one native batch.
+        self.reconcile_celestial_tour(backend);
+        if let Some(forward) = self.features.celestial_tour.and_then(|tour| {
+            tour.step_forward(output, button, x - f64::from(bounds.0), f64::from(bounds.2))
+        }) {
+            // A rate-limited step must not fall through to camera zoom.
+            backend.compositor_celestial_step(x, y, forward);
+            return;
+        }
+        if matches!(button, 8 | 9) {
             return;
         }
         let solar = backend.compositor_solar_system_interactive();
         if button == 1 {
-            let Some((output, bounds)) = self.state.monitors.iter().find_map(|(key, m)| {
-                let g = &m.geometry;
-                let bounds = (g.m_x, g.m_y, g.m_w, g.m_h);
-                WallpaperDrag::contains(bounds, (x, y)).then_some((key, bounds))
-            }) else {
-                return;
-            };
             let kind = if solar && backend.compositor_solar_system_begin_drag(x, y) {
                 WallpaperDragKind::SolarSystem
             } else if backend.compositor_astronomy_begin_drag(x, y) {

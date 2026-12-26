@@ -97,13 +97,82 @@ vec3 planet_cloud_albedo(int body, vec3 n, float footprint, vec3 neutral) {
     return mix(neutral, color, resolved);
 }
 
+// Approximate zonal reflectance of an unmapped cloud deck. These broad
+// latitude profiles have no longitude-dependent features or weather history.
+// Filter the narrower belts separately as a body recedes or turns edge-on.
+vec3 planet_zonal_reflectance(int body, vec3 n, float footprint) {
+    if (body != 2 && (body < 6 || body > 8)) return vec3(1.0);
+    float latitude = abs(asin(clamp(n.y, -1.0, 1.0)));
+    float resolved = 1.0 - smoothstep(0.06, 0.22, footprint);
+    float pole = smoothstep(0.57, 1.36, latitude);
+    float broad = cos(14.0 * latitude + 0.75 * sin(5.0 * latitude))
+                * (1.0 - smoothstep(0.15, 1.1, 14.0 * footprint));
+    float fine = cos(47.0 * latitude + sin(9.0 * latitude))
+               * solar_optics_detail(footprint,56.0);
+    // Narrow latitude strata in the gas giants' broad cloud belts. The
+    // spacings are illustrative; keep the no-map model axisymmetric.
+    float strata = cos(109.0*latitude+1.6*sin(18.0*latitude))
+                 * solar_optics_detail(footprint,138.0);
+    strata += 0.58*cos(261.0*latitude+1.3*sin(47.0*latitude))
+              * solar_optics_detail(footprint,323.0);
+    vec3 profile;
+    if (body == 2) {
+        profile = mix(vec3(1.03,1.00,0.93), vec3(0.91,0.92,0.95), pole);
+        profile += vec3(0.018,0.023,0.032) * broad;
+    } else if (body == 6) {
+        float equator = 1.0 - smoothstep(0.14, 0.32, latitude);
+        profile = mix(vec3(0.96,0.86,0.75), vec3(0.49,0.68,0.96), pole);
+        profile += vec3(0.11,0.17,0.24) * equator
+                 + vec3(0.084,0.11,0.15) * (broad + 0.61*fine + 0.37*strata);
+    } else if (body == 7) {
+        profile = mix(vec3(0.88,0.99,1.03), vec3(1.23,1.12,1.07), pole);
+        profile += vec3(0.052,0.040,0.035) * (broad + 0.43*fine + 0.24*strata);
+    } else {
+        profile = mix(vec3(0.84,0.93,1.03), vec3(1.24,1.11,1.0), pole);
+        profile += vec3(0.14,0.092,0.062) * (broad + 0.53*fine + 0.29*strata);
+    }
+    return mix(vec3(1.0), profile, resolved);
+}
+
 vec3 planet_display_albedo(int body, vec3 n, float footprint, bool scientific) {
     vec3 neutral = planet_neutral_albedo(body);
     if (body == 0) return neutral*solar_granulation(n,footprint,scientific);
-    if (scientific) return neutral;
+    if (scientific) return neutral * planet_zonal_reflectance(body, n, footprint);
     if (body == 2 || (body >= 5 && body <= 8))
         return planet_cloud_albedo(body, n, footprint, neutral);
     return neutral;
+}
+
+// Reuse the observed mosaic at two mip footprints. Restore local contrast in
+// the cloud belts without adding synthetic weather to the Cassini image.
+vec3 planet_mapped_color(int body, sampler2D surface, vec2 uv, vec2 dx, vec2 dy) {
+    vec3 rgb = textureGrad(surface,uv,dx,dy).rgb;
+    if (body != 5) return rgb;
+    vec2 size = vec2(textureSize(surface,0));
+    float width = max(length(dx*size),length(dy*size));
+    float resolved = 1.0-smoothstep(2.0,6.0,width);
+    if (resolved <= 0.0) return rgb;
+    vec2 span = 3.2*max(1.0,width)/size;
+    vec3 mean = textureGrad(surface,uv,vec2(span.x,0),vec2(0,span.y)).rgb;
+    float contrast = dot(rgb-mean,vec3(0.2126,0.7152,0.0722));
+    return clamp(rgb+0.65*resolved*clamp(contrast,-0.07,0.07),0.0,1.0);
+}
+
+// Extra optical depth relative to a face-on sunlit cloud deck. Bound the
+// slant paths at the limb and terminator to account for curvature. This
+// shapes the diffuse response, separate from the thin outer atmosphere.
+vec3 planet_cloud_light(int body, vec3 albedo, float mu, float view_cos) {
+    float view_path = 1.0/sqrt(0.04+0.96*view_cos*view_cos)-1.0;
+    float sun_path = 1.0/sqrt(0.04+0.96*mu*mu)-1.0;
+    float path = 0.18*view_path+0.10*sun_path;
+    vec3 depth = body>=7 ? vec3(1.25,1.00,0.77) : vec3(0.84,0.98,1.19);
+    vec3 transmission = exp(-path*depth);
+    vec3 haze = body>=7 ? vec3(0.076,0.17,0.30) : vec3(0.28,0.27,0.26);
+    vec3 deck=mix(haze,albedo,transmission);
+    // At near-tangency a longer illuminated column of haze scatters light
+    // above the darker cloud deck. Leave the unlit limb dark.
+    vec3 scatter=body>=7 ? vec3(0.19,0.51,0.75) : vec3(0.54,0.60,0.66);
+    return mu*(deck+scatter*0.15*exp(-26.0*view_cos*view_cos));
 }
 
 float planet_ring_optical_depth(float radius) {
@@ -112,12 +181,12 @@ float planet_ring_optical_depth(float radius) {
     return solar_ring_tau(radius,0.006);
 }
 
-vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo) {
+vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo, bool scientific) {
     if (body == 0) {
         // The albedo caller already filtered the granulation. Preserve the
         // public gamma-output API while sharing the solar scene's HDR emitter.
         vec3 modulation=albedo/max(planet_neutral_albedo(0),vec3(0.01));
-        vec3 linear=solar_photosphere(normal,view_cos,1.0,true)*modulation*0.52;
+        vec3 linear=solar_photosphere(normal,view_cos,1.0,scientific)*modulation*0.52;
         return pow(solar_optics_tone(linear),vec3(1.0/2.2));
     }
     vec3 sun = normalize(light);
@@ -136,30 +205,28 @@ vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo
             ring_shadow = exp(-opacity/max(abs(sun.y),0.025));
         }
     }
-    vec3 linear = albedo*(0.004+1.06*diffuse*ring_shadow);
-    // Smooth aerial scattering models a cloud envelope; never terrain relief.
-    if (body == 2 || (body>=5 && body<=8)) {
-        vec3 tint = (body>=7) ? vec3(0.035,0.12,0.20) : vec3(0.18,0.14,0.08);
-        linear += tint*pow(1.0-view_cos,4.0)*mu*0.16;
-    }
+    vec3 direct = (body==2 || (body>=5 && body<=8))
+        ? planet_cloud_light(body,albedo,mu,view_cos) : albedo*diffuse;
+    vec3 linear = albedo*0.004+1.06*direct*ring_shadow;
     return pow(max(linear,vec3(0.0)),vec3(1.0/2.2));
+}
+
+// The orthographic viewer has no perspective depth. Its caller masks the
+// disc; this is a local display glow, not coronal photometry.
+vec3 planet_solar_glow(float radius2, bool scientific) {
+    float altitude = max(0.0,sqrt(radius2)-1.0);
+    if(altitude>1.8)return vec3(0.0);
+    vec3 lobe=solar_glow_profile(altitude*42.0,altitude*12.0,altitude*4.5,scientific);
+    return pow(solar_optics_tone(lobe*(1.0-smoothstep(1.3,1.8,altitude))),vec3(1.0/2.2));
 }
 
 vec3 planet_halo(int body, vec3 limb, vec3 light, float radius2) {
     if (body==1 || body==9) return vec3(0.0);
     float altitude = max(0.0,sqrt(radius2)-1.0);
-    if (body==0) {
-        // The orthographic legacy API has no perspective depth. Its caller
-        // masks the disc; this is a local display glow, not coronal photometry.
-        if(altitude>1.8)return vec3(0.0);
-        float lobe=(0.32*exp(-altitude*16.0)+0.05*exp(-altitude*5.0))
-                    *(1.0-smoothstep(1.3,1.8,altitude));
-        return pow(solar_optics_tone(vec3(1.0,0.93,0.82)*lobe),vec3(1.0/2.2));
-    }
     if (body!=2 && body<5) return vec3(0.0);
     float sunlight = smoothstep(-0.04,0.22,dot(limb,normalize(light)));
-    vec3 tint = body>=7 ? vec3(0.012,0.038,0.055) : vec3(0.032,0.025,0.013);
-    return tint*exp(-altitude*48.0)*sunlight;
+    vec3 tint = body>=7 ? vec3(0.037,0.10,0.16) : vec3(0.067,0.077,0.091);
+    return tint*(0.78*exp(-altitude*244.0)+0.22*exp(-altitude*57.0))*sunlight;
 }
 
 // Orthographic ray/plane intersection in units of Saturn's equatorial radius.
@@ -178,7 +245,10 @@ vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
     vec3 origin_dy=camera_to_body[1]*pixel_width;
     vec3 point_dx=origin_dx-direction*(origin_dx.y/direction.y);
     vec3 point_dy=origin_dy-direction*(origin_dy.y/direction.y);
-    float footprint=max(length(point_dx),length(point_dy));
+    // Foreshortening along the tangent does not blur radial strata. Only
+    // project the pixel footprint onto the density gradient across the rings.
+    vec3 radial=point/max(length(point),0.00001);
+    float footprint=length(vec2(dot(radial,point_dx),dot(radial,point_dy)));
     // The isolated viewer still draws a unit sphere, so its occulting shape
     // uses k=1. The solar scene passes Saturn's oblate polar/equatorial ratio.
     vec4 ring=solar_ring_scatter(point,vec3(0,1,0),-direction,light,

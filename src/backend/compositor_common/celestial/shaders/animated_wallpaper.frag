@@ -366,22 +366,20 @@ float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angl
     vec3 tangent = normalize(sun - n * mu);
     float solar_slope = mu * inversesqrt(1.0 - mu * mu);
     float distance = step_angle * 1.5;
-    float horizon = 0.0;
-    // Widen the penumbra at close range by up to one height code.
-    float upper = 0.022 + min(0.028, MOON_HEIGHT_SCALE / (255.0 * step_angle));
-    for (int i = 0; i < 5; ++i) {
-        // Once a ridge enters the penumbra even a taller distant peak
-        // must beat its apparent slope to change the shadow.
-        float below = max(solar_slope + 0.002, horizon);
-        if ((254.25 / 255.0 - height) * MOON_HEIGHT_SCALE <= distance * (below + 0.5 * distance)
-            || horizon >= solar_slope + upper) break;
+    float shadow = 0.0;
+    for (int i = 0; i < 7; ++i) {
+        // A nearby ridge has a larger angular uncertainty from the LOLA
+        // height quantisation. Keep the finite solar disc for distant
+        // peaks. Flat terrain must never shadow itself at grazing light.
+        float width = 0.00465 + (0.5*MOON_HEIGHT_SCALE/255.0)/distance;
+        if ((254.25 / 255.0 - height) * MOON_HEIGHT_SCALE <= distance * (solar_slope + 0.5 * distance)
+            || shadow >= 1.0) break;
         vec3 q = normalize(n + tangent * distance);
         float h = textureLod(earth_map, earth_uv(q), lod + 0.42 * float(i)).a;
         float slope = (h - height) * MOON_HEIGHT_SCALE / distance - 0.5 * distance;
-        horizon = max(horizon, slope);
-        distance *= 1.75;
+        shadow = max(shadow,smoothstep(0.0,2.0*width,slope-solar_slope));
+        distance *= 1.60;
     }
-    float shadow = smoothstep(0.002, upper, horizon - solar_slope);
     return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
 }
 
@@ -478,6 +476,12 @@ void main() {
     if (body == 10 || coverage < 1.0) {
         background = galaxy_background(pixel);
         if (body == 3) background = earth_sky(background,p,radius2);
+        // Partial solar pixels need the glow behind the disc as well. Using
+        // bare sky here produces a dark seam between photosphere and halo.
+        if (body == 0) {
+            vec3 glow = planet_solar_glow(radius2,cosmic_scientific!=0);
+            background = mix(background,vec3(1.0),glow);
+        }
     }
     if (body == 10) {
         frag_color = vec4(background,1.0);
@@ -507,10 +511,10 @@ void main() {
     vec2 uv_dy = equirect_gradient(earth_n,normal_dy);
     if (body != 3 && body != 9) {
         vec3 albedo = surface_mapped
-            ? pow(textureGrad(earth_map,uv,uv_dx,uv_dy).rgb,vec3(2.2))
+            ? pow(planet_mapped_color(body,earth_map,uv,uv_dx,uv_dy),vec3(2.2))
             : planet_display_albedo(body,earth_n,max(length(normal_dx),length(normal_dy)),cosmic_scientific!=0);
         float surface_z = sqrt(max(0.0,1.0-radius2));
-        vec3 color = planet_shade(body,earth_n,sun_direction,surface_z,albedo);
+        vec3 color = planet_shade(body,earth_n,sun_direction,surface_z,albedo,cosmic_scientific!=0);
         if (coverage < 1.0) color = mix(background,color,coverage);
         if (body == 6) {
             vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
@@ -533,10 +537,15 @@ void main() {
         // Fine grain modulates albedo only. The topography in A is
         // independent of the phase and uses the same map coordinates.
         float diffuse = lunar_diffuse(earth_n,sun,mu,view_cos,material.a,uv,uv_dx,uv_dy);
-        // The lighting is achromatic. Fold the inverse display transfer
-        // into one scalar and keep the original encoded albedo intact.
-        float gain = (1.0 + 0.065 * grain) * (0.014 + 1.20 * diffuse);
-        vec3 color = surface * pow(gain, 1.0 / 2.2);
+        // The illuminated fraction of Earth seen from the Moon is the
+        // complement of lunar phase. Use it for a softly limb-darkened
+        // earthshine exposure, independent of decorative map rotation.
+        // Direct sunlight remains confined to the geometric dayside.
+        float phase = clamp(dot(view_to_body[2],sun),-1.0,1.0);
+        float earth_fraction = 0.5-0.5*phase;
+        float fill = (0.010+0.007*earth_fraction*earth_fraction)*(0.68+0.32*view_cos);
+        vec3 gain = vec3(0.82,0.93,1.10)*fill + 1.20*diffuse;
+        vec3 color = surface * pow(gain*(1.0+0.065*grain),vec3(1.0/2.2));
         // Opaque lunar pixels must not evaluate a panorama or procedural stars.
         if (coverage < 1.0) color = mix(background,color,coverage);
         frag_color = vec4(color, 1.0);
@@ -559,8 +568,8 @@ void main() {
     float grazing = 1.0-smoothstep(0.0,0.26,mu);
     vec3 direct_tint = mix(vec3(1.0),vec3(1.0,0.66,0.39),grazing);
     vec3 sky_tint = mix(vec3(0.32,0.51,1.0),vec3(0.87,0.94,1.0),daylight);
-    vec3 irradiance = vec3(0.0018,0.003,0.006)
-        + 0.94*mu*direct_tint*(1.0-0.65*shadow) + 0.14*daylight*sky_tint;
+    vec3 irradiance = vec3(0.0035,0.006,0.012)
+        + 0.94*mu*direct_tint*(1.0-0.76*shadow) + 0.14*daylight*sky_tint;
     vec3 color_linear = albedo*irradiance;
     if (clouds_enabled && light < -0.018) {
         color_linear += earth_mapped_lights(uv,uv_dx,uv_dy,light,view_cos);

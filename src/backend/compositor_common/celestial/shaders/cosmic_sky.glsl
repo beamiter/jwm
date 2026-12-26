@@ -183,6 +183,47 @@ vec3 cosmic_map_radiance(vec3 e) {
     return 0.50*e*(e*(e*0.305306011+0.682171111)+0.012522878);
 }
 
+// Low-amplitude optical wings around catalogue stars. Isolate small
+// sources on the sphere before adding scattered light: the guide is in
+// alpha, and a uniform sky contributes nothing, even at a longitude seam.
+vec3 cosmic_star_wings(vec2 uv, vec3 surround, float pitch) {
+    float lod=log2(max(2.55,pitch));
+    vec3 core=cosmic_map_radiance(textureLod(sky_map,uv,lod).rgb);
+    vec3 wing=max(vec3(0.0),core-surround);
+    return wing*(0.62*smoothstep(0.0007,0.008,dot(wing,vec3(0.25,0.6,0.15))));
+}
+
+// When one atlas texel spans tens of pixels, recover a compact source
+// at each resolved local maximum. A parabola through the adjacent samples
+// locates the peak between texel centres. Fit in RGB only: the constellation
+// coverage stored in alpha must never produce a light source.
+vec3 cosmic_stellar_core(vec2 uv, float pitch) {
+    vec2 size=vec2(textureSize(sky_map,0));
+    vec2 texel=uv*size;
+    vec2 delta=fract(texel)-0.5;
+    vec2 centre=(floor(texel)+0.5)/size;
+    vec3 rgb=textureLod(sky_map,centre,0.0).rgb;
+    vec3 luma=vec3(0.25,0.6,0.15);
+    float peak=dot(luma,rgb);
+    if (peak<=0.085) return vec3(0.0);
+    vec2 dx=vec2(1.0/size.x,0.0), dy=vec2(0.0,1.0/size.y);
+    vec2 lo=vec2(dot(luma,textureLod(sky_map,centre-dx,0.0).rgb),
+                 dot(luma,textureLod(sky_map,centre-dy,0.0).rgb));
+    vec2 hi=vec2(dot(luma,textureLod(sky_map,centre+dx,0.0).rgb),
+                 dot(luma,textureLod(sky_map,centre+dy,0.0).rgb));
+    vec2 shoulder=max(lo,hi);
+    float prominence=peak-max(shoulder.x,shoulder.y);
+    if (prominence<=0.006) return vec3(0.0);
+    vec2 offset=clamp(0.5*(hi-lo)/(2.0*peak-lo-hi),-0.31,0.31);
+    vec2 d=delta-offset;
+    float width2=0.0016+0.60*pitch*pitch;
+    float r2=dot(d,d)/width2;
+    float wing=1.0/(1.0+0.12*r2);
+    float psf=(exp(-r2)+0.14*wing*wing)*0.0016/width2;
+    psf*=1.0-smoothstep(0.36,0.50,max(abs(delta.x),abs(delta.y)));
+    return cosmic_map_radiance(rgb)*(psf*22.0*smoothstep(0.006,0.082,prominence));
+}
+
 // Half-ray integrals through Gaussian thin and thick discs from (-0.58,0,0).
 // With density exp2(-3.8*r^2-k*y^2), substitute t=s*sqrt(a) in the integral
 // along the ray, a=3.8+(k-3.8)*q.y^2. The remaining normal CDF times exp2(x*x)
@@ -215,7 +256,7 @@ vec4 cosmic_galaxy_volume(vec3 q) {
 
 // Catalogue dark lanes attenuate the disc. Separate compact peaks before
 // tinting the diffuse light to avoid turning any guide into a bright star.
-vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, vec3 rgb) {
+vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, float narrow, vec3 rgb) {
     float lod=log2(max(8.0,pitch*2.0));
     vec3 diffuse=cosmic_map_radiance(textureLod(sky_map,uv,lod).rgb);
     vec3 base=cosmic_map_radiance(rgb);
@@ -223,7 +264,7 @@ vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, vec3 
     float local=dot(diffuse,vec3(0.28,0.58,0.14));
     float clarity=brightness/(brightness+0.027);
     float window=smoothstep(0.0,0.012,local);
-    float clear=0.004+2.38*clarity*window;
+    float clear=0.004+3.05*clarity*window;
     vec3 stars=max(vec3(0.0),base-diffuse);
     float contrast=brightness-local;
     float peak=smoothstep(0.0005,0.025,contrast);
@@ -231,8 +272,13 @@ vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, vec3 
     // roll off the highlights so even the brightest stars retain colour.
     float focus=smoothstep(0.02,0.235,contrast);
     vec3 gas=volume.rgb*clear*mix(volume.a,1.0,clarity);
-    vec3 tint=mix(vec3(0.64,1.3,2.75),vec3(1.68,1.95,2.38),clarity);
+    vec3 tint=mix(vec3(0.68,1.38,2.88),vec3(1.74,2.15,2.70),clarity);
     vec3 color=base*tint+stars*peak*(5.0+zoom*(14.8*focus-4.85))+gas;
+    color+=cosmic_star_wings(uv,diffuse,pitch)*(1.0-zoom);
+    if (narrow>0.0) {
+        vec3 ambient=0.095*(min(base,diffuse)*tint+gas);
+        color=mix(color,ambient+cosmic_stellar_core(uv,pitch),narrow);
+    }
     return color/(1.0+(0.80+0.19*zoom)*color);
 }
 
@@ -278,11 +324,12 @@ vec3 cosmic_foreground(vec3 sky, vec3 q, float footprint, float lens) {
         vec3 p=middle*vec3(9.0,23.0,10.0)+vec3(2.2,0.3,18.1);
         float coarse=nebula_noise(p);
         float grain=nebula_noise(p.yzx*3.4+coarse*1.8);
-        float x=(0.72*coarse+0.28*grain-0.48)*7.0;
+        float wisps=nebula_noise(p.zxy*14.0+vec3(3.2,-2.5,1.7)*grain);
+        float x=(0.64*coarse+0.25*grain+0.11*wisps-0.48)*8.0;
         float veil=wide*band/(1.0+x*x);
         // Blue light is absorbed more strongly behind nearby dust.
-        sky*=1.0-vec3(0.33,0.41,0.51)*veil;
-        sky+=vec3(0.0017,0.0034,0.0074)*(veil*grain);
+        sky*=1.0-vec3(0.32,0.43,0.56)*veil;
+        sky+=vec3(0.0025,0.0047,0.0105)*(veil*grain*(0.3+1.4*wisps));
     }
     // The nearer grains shift about three times as far as the veil.
     vec3 close=cosmic_shell(q,eye*0.094);
@@ -314,13 +361,14 @@ vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped
             uv_dx.x = 0.5; uv_dy.x = 0.5;
         }
         vec2 size=vec2(1.0);
-        float pitch=0.0, zoom=0.0, cubic=0.0;
+        float pitch=0.0, zoom=0.0, cubic=0.0, narrow=0.0;
         if (galaxy) {
             size=vec2(textureSize(sky_map,0));
             vec2 span=vec2(length(uv_dx*size),length(uv_dy*size));
             pitch=max(span.x,span.y);
             vec2 native_span=span*native_scale;
             zoom=1.0-smoothstep(0.22,0.56,max(native_span.x,native_span.y));
+            narrow=1.0-smoothstep(0.035,0.165,max(native_span.x,native_span.y));
             // Never replace a minified sample with a level-zero kernel.
             cubic=zoom*(1.0-smoothstep(0.80,1.0,pitch));
         }
@@ -333,7 +381,7 @@ vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped
         if (galaxy) {
             if (cubic>0.0)
                 sample_value=mix(sample_value,cosmic_magnified_map(uv,size),cubic);
-            vec3 layer=cosmic_galaxy_exposure(disc,uv,pitch,zoom,sample_value.rgb);
+            vec3 layer=cosmic_galaxy_exposure(disc,uv,pitch,zoom,narrow,sample_value.rgb);
             layer=cosmic_foreground(layer,q,footprint,lens);
             sky=mix(layer,sky,nebula_blend);
         }
@@ -386,8 +434,7 @@ uniform vec2 nebula_observer;
 const float NEBULA_RADIUS_SQUARED=0.90;
 
 // Continuous model-space gas, dust and ionization. These are illustrative
-// three-dimensional structures, not a recovered gas distribution. The source
-// images only supply a colour palette; no photograph is extruded along an axis.
+// three-dimensional structures, not a recovered gas distribution.
 
 // Hash four corners at a time. Using integer lattice keys keeps adjacent cells
 // continuous on either side of zero and avoids trigonometric hash noise in the
@@ -418,8 +465,12 @@ float nebula_ridge(float x) {
 }
 
 // Match the tilted stellar and interstellar layers of each disc.
+vec2 nebula_disc_slope(int target) {
+    return vec2(0.030,target==4 ? -0.25 : -0.08);
+}
+
 float nebula_disc_height(vec3 p, int target) {
-    return p.z+p.y*(target==4 ? 0.25 : 0.08)-0.030*p.x;
+    return p.z-dot(p.xy,nebula_disc_slope(target));
 }
 
 // x and y carry emitting and absorbing density. z is the excitation of the
@@ -574,6 +625,7 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
 // camera turns. Each centre stays inside the middle of its 1/7-wide cell:
 // even the longest possible step in scaled space (2/24) sees its own centre.
 // The assigned depth fraction also attenuates each source by foreground dust.
+const float STAR_WING_BOUND=24.0;
 vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
                   float angular_pixel, vec3 extinction, int target) {
     vec3 grid=q*7.0;
@@ -592,10 +644,10 @@ vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
     if (range<=0.0) return vec3(0.0);
     // The core is unresolved. Limit the angular size in close flybys
     // so nearby stars never expand into discs filling the field.
-    width=min(width,0.0021*range);
+    width=min(width,0.00172*range);
     float pixel=range*angular_pixel;
     float width2=width*width+pixel*pixel*0.35;
-    if (distance2>width2*12.0) return vec3(0.0);
+    if (distance2>width2*STAR_WING_BOUND) return vec3(0.0);
     vec3 source=q+offset/7.0;
     float envelope=1.0-smoothstep(0.29,0.78,dot(source,source));
     if (target==4 || target==5) {
@@ -603,10 +655,12 @@ vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
         envelope*=exp(-z*z*68.0);
     }
     float norm=distance2/width2;
-    // A compact point-spread core plus a weaker, broader halo.
-    float core=exp(-norm*1.65)*2.65+0.135*exp(-norm*0.22);
+    // Narrow Gaussian core and soft Moffat wings. Fade the very faint
+    // tails before the source search bound, retaining the subpixel flux.
+    float wing=1.0/(1.0+norm*0.20);
+    float core=exp(-norm*1.55)*2.80+0.11*wing*wing;
     core*=width*width/width2;
-    core*=1.0-smoothstep(7.0,12.0,norm);
+    core*=1.0-smoothstep(12.0,STAR_WING_BOUND,norm);
     vec3 transmission=exp(-extinction*(along+0.5*step_size));
     float amber=smoothstep(0.65,1.0,fract(random.x*7.0));
     vec3 tint=mix(vec3(4.6,4.85,6.4),vec3(6.8,3.9,1.65),amber);
@@ -626,6 +680,76 @@ vec3 cosmic_nebula_palette(int target, vec2 uv) {
     return linear/(0.025+luminance)*0.16;
 }
 
+// Keep the observed filaments on a curved ionization front within the
+// volume. Its depth is illustrative. Resolve the intersection analytically:
+// repeating the same star in every depth sample makes streaks on a dolly.
+// The two spiral fields follow their own tilted stellar discs.
+vec3 nebula_front(vec3 closest, vec3 direction, float eye_depth, float pixel,
+                  int target, vec4 rect, vec2 size, out float offset) {
+    offset=0.0;
+    float visibility=smoothstep(0.10,0.67,abs(direction.z));
+    if (visibility==0.0) return vec3(0.0);
+    bool disc=target==4 || target==5;
+    // z = dot(slope,xy) + curvature*(0.32-r^2). Always solve from +z to
+    // select the same physical surface when seen through the rear dust.
+    vec2 slope=disc ? nebula_disc_slope(target) : vec2(-0.15,0.12);
+    float curvature=disc ? 0.0 : 0.42;
+    vec3 d=direction*(-sign(direction.z));
+    float a=curvature*dot(d.xy,d.xy);
+    float b=d.z+dot(2.0*curvature*closest.xy-slope,d.xy);
+    float c=closest.z-dot(slope,closest.xy)+curvature*(dot(closest.xy,closest.xy)-0.32);
+    float discriminant=b*b-4.0*a*c;
+    if (discriminant<=0.04) return vec3(0.0);
+    float incidence=sqrt(discriminant);
+    if (incidence-b<=0.01) return vec3(0.0);
+    offset=-sign(direction.z)*2.0*c/(incidence-b);
+    vec3 hit=closest+direction*offset;
+    float r2=dot(hit,hit);
+    if (r2>=NEBULA_RADIUS_SQUARED) return vec3(0.0);
+    // Taper into the surrounding star field along wispy, broken edges.
+    // Both noise bands are fixed in the cloud as the observer travels.
+    vec3 seed=vec3(float(target)*3.2,0.0,float(target)*5.7);
+    float eddy=nebula_noise(hit*4.8+seed);
+    float lace=nebula_noise(hit.zxy*17.0+eddy*2.7+seed);
+    float wisps=0.66*(eddy-0.42)+0.29*(lace-0.45)
+               +0.15*(nebula_noise(hit*62.0+lace*3.1+seed)-0.45);
+    visibility*=smoothstep(0.20,0.60,incidence)
+              *(1.0-smoothstep(0.06,0.84,r2+wisps*smoothstep(0.02,0.40,r2)))
+              *(1.0-smoothstep(0.39,NEBULA_RADIUS_SQUARED,r2));
+    if (visibility<=0.0) return vec3(0.0);
+    // Leave room for both trilinear taps. The Helix and Bubble shells
+    // are smaller and lower in their source fields than the other fronts.
+    float footprint=max(1.0,pixel*(eye_depth+offset)*size.y*0.50/incidence);
+    float lod=min(log2(footprint),4.0);
+    vec2 inset=min(vec2(0.49),24.0/size); // 1.5 texels at the coarsest level (4)
+    // Fit the whole front into the usable region. Clamping a sampling
+    // coordinate to a bright border texel paints it across a long streak.
+    vec2 uv=vec2(0.5,0.475)+hit.xy*vec2(0.515,-0.50);
+    if (disc) {
+        // The caption takes up a large fraction of the narrow M31 crop.
+        // Keep the remaining stellar cores round in model space.
+        vec2 visible=size*(1.0-2.0*inset);
+        float aspect=DEEP_SKY_HALF_SIZE_LY[target].x/DEEP_SKY_HALF_SIZE_LY[target].y;
+        uv.x=0.5+hit.x*0.50*min(1.0,aspect*visible.y/visible.x);
+    }
+    if (target==9) uv=vec2(0.50,0.56)+hit.xy*vec2(0.41,-0.44);
+    if (target==11) uv=vec2(0.56,0.60)+hit.xy*vec2(0.41,-0.44);
+    vec2 coord=rect.xy+mix(inset,1.0-inset,uv)*rect.zw;
+    vec3 rgb=textureLod(deep_sky_map,coord,lod).rgb;
+    vec3 local=textureLod(deep_sky_map,coord,max(lod,3.0)).rgb;
+    if (disc) {
+        // The observed fields cover only part of each galaxy. Keep their
+        // resolved stellar populations without inventing a second bulge.
+        rgb=clamp((rgb-local)*3.8,0.0,1.0);
+    } else {
+        rgb=clamp(rgb+0.38*(rgb-local),0.0,1.0);
+    }
+    vec3 linear=rgb*(rgb*(rgb*0.305306011+0.682171111)+0.012522878);
+    // The common shoulder acts on the entire integrated column, including
+    // the near dust and embedded stars. Reserve headroom for the bright cores.
+    return linear/(1.0-0.84*linear)*(2.3*visibility*visibility);
+}
+
 // Single scattering of the cluster light by interstellar dust.
 // Approximate its finite extent by softening the forward lobe near the
 // source. Distances and directions use the same model as the gas light.
@@ -642,6 +766,37 @@ vec3 nebula_reflection(float dust, float axial, float excitation) {
     return DUST_CROSS_SECTION*vec3(0.30,0.39,0.54)*(dust*shield*phase*excitation);
 }
 
+// A much thinner, dusty envelope surrounds the bright field. Project
+// onto the closest points to two displaced cloud centres. They have
+// independent parallax and fade as the eye enters the cloud. Evaluate
+// this once per ray, without extending the denser 24-cell march.
+vec3 nebula_envelope(vec3 closest, vec3 direction, float eye_depth, int target,
+                     vec3 background) {
+    float r2=dot(closest,closest);
+    if (r2>=2.56 || eye_depth<=-1.6 || target==4 || target==5) return background;
+    vec3 seed=vec3(13.3,1.8,27.1)*float(target+1);
+    float depth=dot(direction,vec3(-0.15,0.21,0.48));
+    vec3 near_point=closest+direction*depth;
+    vec3 far_point=closest-direction*depth;
+    float eddy=nebula_noise(near_point*3.1+seed);
+    float knots=nebula_noise(near_point.yzx*13.0+seed+2.6*eddy);
+    float fine=nebula_noise(near_point*51.0+seed+2.1*knots);
+    float dust=smoothstep(0.24,0.78,0.47*eddy+0.32*knots+0.21*fine);
+    float ridge=nebula_noise(far_point*5.7+seed.zxy);
+    float billow=nebula_noise(far_point.yzx*23.0+seed+3.1*ridge);
+    float veil=nebula_noise(far_point.zxy*81.0+seed+2.6*billow);
+    float cloud=smoothstep(0.26,0.85,0.42*ridge+0.34*billow+0.24*veil);
+    float column=exp2(-2.60*r2)*(1.0-smoothstep(1.0,2.56,r2));
+    vec4 rect=DEEP_SKY_ATLAS_RECT[target];
+    rect.w=DEEP_SKY_CREDIT_RECT[target].y-rect.y;
+    vec2 uv=vec2(0.5)+vec2(0.22,-0.22)*far_point.xy;
+    vec3 gas=textureLod(deep_sky_map,rect.xy+uv*rect.zw,2.7).rgb;
+    float glow=column*smoothstep(-0.7,0.7,eye_depth-depth)*cloud*cloud;
+    float opacity=column*smoothstep(-0.7,0.7,eye_depth+depth)*dust*dust;
+    vec3 light=gas*gas*(glow*(cosmic_scientific!=0 ? 0.21 : 0.31));
+    return (background+light)*exp(-opacity*DUST_CROSS_SECTION);
+}
+
 // Integrate a soft ellipsoidal volume with independent gas emission and dust
 // extinction. Stable, ray-aligned steps need no frame-dependent jitter, so the
 // wallpaper rests without grain flicker when the pointer stops moving.
@@ -655,6 +810,8 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // distances when rendering a physically tiny nebula in the overview.
     float closest_t=-dot(scaled_origin,direction);
     vec3 closest=scaled_origin+direction*closest_t;
+    bool resolved=embedded_sources && deep_sky_mapped;
+    if (resolved) background=nebula_envelope(closest,direction,closest_t,target,background);
     float half_interval2=NEBULA_RADIUS_SQUARED-dot(closest,closest);
     if (half_interval2<=0.0) return background;
     float half_interval=sqrt(half_interval2);
@@ -698,6 +855,36 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
     if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
+    bool disc=target==4 || target==5;
+    float front_offset=0.0, colour_lod=0.0;
+    vec3 front=vec3(0.0);
+    vec4 colour_rect=vec4(0.0);
+    vec2 density=vec2(1.0);
+    if (resolved) {
+        // Keep the baked credit outside both the emitting surface and the
+        // diffuse material. The native credit pass still uses its full rect.
+        colour_rect=DEEP_SKY_ATLAS_RECT[target];
+        colour_rect.w=DEEP_SKY_CREDIT_RECT[target].y-colour_rect.y;
+        vec2 size=colour_rect.zw*vec2(textureSize(deep_sky_map,0));
+        float pixel=angular_pixel*length_scale;
+        front=nebula_front(closest,direction,closest_t,pixel,target,colour_rect,size,front_offset);
+        colour_lod=clamp(log2(max(1.0,pixel*closest_t*size.y*0.5)),0.0,3.0);
+        // A 12-texel guard keeps the diffuse taps clear at level 3 on
+        // downsampled atlases too. Inset the rect just once per ray.
+        vec2 guard=min(vec2(0.49),12.0/size)*colour_rect.zw;
+        colour_rect.xy+=guard;
+        colour_rect.zw-=2.0*guard;
+        // The observed colours already include extinction and scattered
+        // light. Restore the full model towards a grazing line of sight.
+        if (!disc) {
+            float observed=smoothstep(0.15,0.77,abs(direction.z));
+            density.x=mix(0.68,cosmic_scientific!=0 ? 0.048 : 0.092,observed);
+            density.y=1.0-observed*((target==3 || target==10) ? 0.98 : 0.80);
+        }
+    }
+    // Partition a finite thickness between adjacent cells continuously.
+    // Foreground dust, gas and stars retain their own paths and parallax.
+    float entered=smoothstep(-0.11,0.11,-closest_t-front_offset);
     // Round to cell midpoints for gas. A filtered star can reach past
     // that sphere, but its centre is inside sqrt(0.78). Bound the
     // displacement from sample to centre two ways. In scaled space the
@@ -706,7 +893,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // Either bound can exclude the outer cells without losing a source.
     float limit=half_interval*cells_per_radius;
     float far_pixel=(closest_t+half_interval+stride)*length_scale*angular_pixel;
-    float halo2=12.0*(0.00375*0.00375+0.35*far_pixel*far_pixel);
+    float halo2=STAR_WING_BOUND*(0.00375*0.00375+0.35*far_pixel*far_pixel);
     float shortest=min(extent.x,extent.z);
     float margin=sqrt(NEBULA_RADIUS_SQUARED)-sqrt(0.78);
     float gap=(margin-0.5*stride)*shortest;
@@ -728,15 +915,19 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
+        field.xy*=density;
         // Neutral absorption by the gas plus stronger blue extinction
         // by the dust. These broad-band coefficients are display estimates.
         vec3 extinction=field.x*1.6+field.y*DUST_CROSS_SECTION;
         // Evaluate the star kernel at one site, even in hollow cells.
         // A zero extinction then leaves only the foreground attenuation.
         vec3 light=vec3(0.0);
-        if (deep_sky_mapped && embedded_sources) {
+        if (resolved) {
             float depth=(closest_t+offset)*length_scale;
             light=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
+            float portion=smoothstep(-0.11,0.11,end-front_offset);
+            light+=front*(portion-entered);
+            entered=portion;
         }
         if (field.x==0.0 && field.y==0.0) {
             emission+=transmission*light;
@@ -749,18 +940,37 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         // dust lane without any glowing gas in that cell.
         vec3 reflection=vec3(0.0);
         vec3 illumination=vec3(1.07)+field.z*vec3(1.35,2.00,2.95);
-        if (target==4 || target==5) {
+        if (disc) {
             tint=mix(cool,warm,smoothstep(0.04,0.55,field.z));
             illumination=mix(vec3(2.1,2.0,2.3),vec3(6.6,5.4,4.2),field.z*field.z);
             if (deep_sky_mapped) tint+=vec3(0.15,0.013,0.042)*smoothstep(0.34,1.0,field.w);
+            if (resolved) {
+                // Compact stellar populations in a smooth central bulge.
+                // Recover the mean before the knots shrink below a pixel.
+                vec3 physical=q*extent;
+                float radius2=dot(physical,physical);
+                float clusters=nebula_noise(physical*77.0);
+                float visibility=1.0-smoothstep(0.35,1.0,angular_pixel*length_scale*(closest_t+offset)*77.0);
+                illumination*=mix(1.0,0.49+clusters*clusters*1.83,visibility);
+                illumination+=vec3(72.0,61.0,48.0)*exp2(-radius2*330.0);
+            }
         } else {
             float excitation=1.0/(falloff.x+offset*(falloff.y+18.0*offset));
             if (deep_sky_mapped && field.y>0.0)
                 reflection=nebula_reflection(field.y,axial+offset,excitation);
             illumination*=vec3(0.58,0.63,0.73)+excitation*vec3(3.7,3.9,4.5);
         }
+        if (resolved) {
+            // Uneven excitation through the depth of the gas. Twist the
+            // colour field with depth so side views retain the fine
+            // structure of the original field without extruded streaks.
+            vec2 uv=vec2(0.5)+vec2(0.43,-0.43)*
+                (q.xy+0.38*q.z*(vec2(0.53,0.31)+vec2(-q.y,q.x)));
+            vec3 material=textureLod(deep_sky_map,colour_rect.xy+uv*colour_rect.zw,colour_lod).rgb;
+            illumination*=vec3(0.14)+material*material*5.2;
+        }
         // Bound filament contrast while retaining a smooth background glow.
-        illumination*=0.49+field.w*((target==4 || target==5) ? 0.96 : 1.86);
+        illumination*=0.49+field.w*(disc ? 0.96 : 1.86);
         // Integrate uniform emission within the cell with the same
         // wavelength-dependent extinction as the sources behind it.
         vec3 source=tint*illumination*(6.1*field.x)+reflection;
@@ -802,8 +1012,12 @@ vec3 nebula_sky(vec3 ray, int target, vec3 background) {
     vec2 dv=cosmic_gradient(q,dy)*(step_px.y*pitch);
     float pole=0.5*pitch*max(step_px.x,step_px.y);
     if (dot(q.xz,q.xz)<pole*pole) du.x=0.5;
-    vec3 sky=cosmic_map_radiance(textureGrad(sky_map,cosmic_uv(q),du,dv).rgb);
-    vec3 stars=sky*(vec3(0.28,0.41,0.67)+sky*4.7);
+    vec2 uv=cosmic_uv(q);
+    vec3 sky=cosmic_map_radiance(textureGrad(sky_map,uv,du,dv).rgb);
+    vec2 size=vec2(textureSize(sky_map,0));
+    float span=max(length(du*size),length(dv*size));
+    vec3 diffuse=cosmic_map_radiance(textureLod(sky_map,uv,log2(max(8.0,span))).rgb);
+    vec3 stars=sky*(vec3(0.31,0.45,0.73)+sky*4.7)+cosmic_star_wings(uv,diffuse,span);
     return vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
 }
 
@@ -880,8 +1094,10 @@ vec3 cosmic_deep_sky(vec3 world, vec3 world_dx, vec3 world_dy, vec3 background) 
             float pixels=length(q-direction)/footprint;
             float radius=max(deep_sky_locator_radius,5.5);
             float ring=1.0-smoothstep(0.65,1.65,abs(pixels-radius));
-            float centre=1.0-smoothstep(0.6,1.4,pixels);
-            color+=vec3(0.025,0.12,0.18)*(ring*0.65+centre*0.4)*(1.0-nebula_blend);
+            // Cover the nearest pixel centres even between samples on a
+            // warm dust lane. Keep the angular ring and hit radius unchanged.
+            float centre=1.0-smoothstep(0.70,1.70,pixels);
+            color+=vec3(0.025,0.12,0.18)*(ring*0.65+centre*0.48)*(1.0-nebula_blend);
         }
     }
     return color;

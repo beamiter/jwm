@@ -1912,7 +1912,12 @@ impl Jwm {
         let Some(monitor) = self.state.monitors.get(mon_key) else {
             return true;
         };
-        monitor.wants_status_bar() && !self.monitor_has_visible_fullscreen(mon_key)
+        monitor.wants_status_bar()
+            && self
+                .features
+                .celestial_tour
+                .is_none_or(|tour| tour.output != mon_key)
+            && !self.monitor_has_visible_fullscreen(mon_key)
     }
 
     fn is_bar_visible_on_mon(&self, mon_key: MonitorKey) -> bool {

@@ -38,26 +38,35 @@ float solar_optics_detail(float footprint,float frequency) {
 }
 
 float solar_granulation(vec3 body_normal,float footprint,bool scientific) {
-    // Small, low-contrast convection cells, fixed to the solar surface. A
-    // distant disc averages to its mean; it never becomes an orange lava field.
-    float primary=solar_optics_detail(footprint,580.0);
-    float secondary=solar_optics_detail(footprint,1130.0);
-    float grain=0.0;
-    if(primary>0.001)
-        grain+=(solar_optics_noise(body_normal*580.0)-0.5)*primary;
-    if(secondary>0.001)
-        grain+=(solar_optics_noise(body_normal*1130.0+vec3(13.7,8.1,21.3))-0.5)*secondary*0.42;
-    // Two weaker, larger-scale convective brightness components remain
-    // resolvable before individual granules do. They describe generic spatial
-    // contrast, not observed cells, sunspots or current solar magnetic activity.
-    float convection=0.0;
-    float large=solar_optics_detail(footprint,24.0);
-    float small=solar_optics_detail(footprint,74.0);
-    if(large>0.001)
-        convection+=(solar_optics_noise(body_normal*24.0+vec3(8.1,13.2,4.7))-0.5)*large*0.18;
-    if(small>0.001)
-        convection+=(solar_optics_noise(body_normal*74.0+vec3(2.7,31.4,7.1))-0.5)*small*0.12;
-    return clamp(1.0+convection*(scientific?1.0:1.15)+(scientific?0.54:0.64)*grain,0.70,1.30);
+    // Generic, body-fixed convection. Resolve the broad mottling first,
+    // then the fine granules and their darker intergranular lanes. Rotate
+    // the sampling frame between scales to break up lattice alignment.
+    float coarse=solar_optics_detail(footprint,17.0);
+    if(coarse<=0.001)return 1.0;
+    vec3 n=body_normal;
+    vec3 q=n-dot(n,vec3(2.0/3.0));
+    float broad=solar_optics_noise(n*17.0+vec3(8.1,13.2,4.7))-0.5;
+    float detail=0.25*broad*coarse;
+    float weight=solar_optics_detail(footprint,58.0);
+    if(weight>0.001){
+        float flow=solar_optics_noise(q*58.0+vec3(2.7,31.4,7.1))-0.5;
+        detail+=0.36*weight*flow;
+        weight=solar_optics_detail(footprint,168.0);
+        if(weight>0.001){
+            // Warp the small-scale pattern along the larger convective field.
+            vec3 warp=vec3(flow,-broad,flow+broad);
+            float cells=solar_optics_noise(n*139.0+warp)-0.5;
+            float lanes=smoothstep(0.01,0.22,abs(cells))-0.65;
+            detail+=weight*(0.49*cells+0.23*lanes*solar_optics_detail(footprint,350.0));
+            weight=solar_optics_detail(footprint,490.0);
+            if(weight>0.001)
+                detail+=0.60*weight*(solar_optics_noise(q*460.0+warp)-0.5);
+            weight=solar_optics_detail(footprint,1080.0);
+            if(weight>0.001)
+                detail+=0.35*weight*(solar_optics_noise(n*1030.0+warp)-0.5);
+        }
+    }
+    return clamp(1.0+detail*(scientific?1.05:1.32),0.46,1.54);
 }
 
 vec3 solar_photosphere(vec3 body_normal,float view_cos,float footprint,bool scientific) {
@@ -66,9 +75,23 @@ vec3 solar_photosphere(vec3 body_normal,float view_cos,float footprint,bool scie
     // Bounded quadratic limb darkening; the subtly warmer limb is visible
     // light, not a narrowband H-alpha/EUV false-colour image. Exposure is a
     // display choice, independent of the compressed scene's geometric scales.
-    vec3 limb=vec3(1.0)-vec3(0.43,0.48,0.53)*edge
-                              -vec3(0.18,0.20,0.21)*edge*edge;
-    return vec3(3.15,3.06,2.92)*limb*solar_granulation(body_normal,footprint,scientific);
+    vec3 limb=vec3(1.0)-vec3(0.44,0.54,0.62)*edge
+                              -vec3(0.18,0.21,0.22)*edge*edge;
+    // Leave room under the filmic shoulder for the resolved bright granules.
+    // The illustrative display has a warmer white balance.
+    vec3 emission=scientific?vec3(1.96,1.68,1.43):vec3(2.26,1.27,0.55);
+    return emission*limb*solar_granulation(body_normal,footprint,scientific);
+}
+
+vec3 solar_glow_tint(bool scientific) {
+    return scientific?vec3(1.0,0.84,0.66):vec3(1.0,0.60,0.25);
+}
+
+// Three image-space scales keep the immediate shoulder compact and give
+// the outer glow a gradual, dim tail. Both views use the same exposure.
+vec3 solar_glow_profile(float core,float shoulder,float tail,bool scientific) {
+    float lobe=0.14*exp(-core)+0.115*exp(-shoulder)+0.038*exp(-tail);
+    return solar_glow_tint(scientific)*lobe;
 }
 
 float solar_corona_column(float z,float impact) {
@@ -124,9 +147,9 @@ vec3 solar_imaging_glow(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
     if(edge_angle>=extent)return vec3(0.0);
     float narrow=max(min(source_angle*0.09,0.012),max(angular_pixel*0.5,0.0002));
     float broad=max(min(source_angle*0.32,0.034),max(angular_pixel*0.8,0.0004));
-    float lobe=0.32*exp(-edge_angle/narrow)+0.050*exp(-edge_angle/broad);
     float support=1.0-smoothstep(extent*0.70,extent,edge_angle);
-    return vec3(1.0,0.93,0.82)*lobe*support*(scientific?1.0:1.30);
+    return solar_glow_profile(3.0*edge_angle/narrow,edge_angle/narrow,
+                              edge_angle/broad,scientific)*support;
 }
 
 vec3 solar_ring_zones(float r,float radial_footprint) {
@@ -144,21 +167,34 @@ float solar_ring_wave(float r,float frequency,float phase,float footprint) {
     return sin(r*frequency+phase)*solar_optics_detail(abs(footprint),frequency);
 }
 
-float solar_ring_tau(float radius_in_saturn_radii,float radial_footprint) {
-    float r=radius_in_saturn_radii;
-    if(r<=1.24 || r>=2.269 || (r>=1.951 && r<=2.027))return 0.0;
+// Linear ice colour and normal optical depth. Keep scattering and shadow
+// density on the same radial profile, including the empty Cassini division.
+vec4 solar_ring_material(float r,float radial_footprint) {
+    if(r<=1.24 || r>=2.269 || (r>=1.951 && r<=2.027))return vec4(0.0);
     vec3 zones=solar_ring_zones(r,radial_footprint);
-    // Broad density terraces and progressively filtered ringlets provide
-    // structure in BOTH presentations. Values are plausible optical depths,
-    // not an attempt to reconstruct the observed radial occultation profile.
+    // Broad terraces and narrower ringlets. Bend the phase to avoid a
+    // repeating grating and filter at the fastest local spatial frequency.
     float broad=solar_ring_wave(r,31.0,0.7,radial_footprint);
-    float medium=solar_ring_wave(r,109.0,2.1,radial_footprint);
-    float fine=solar_ring_wave(r,353.0,1.3,radial_footprint);
-    float micro=solar_ring_wave(r,1037.0,0.4,radial_footprint);
-    float c=0.13+0.037*broad+0.020*medium+0.010*fine;
-    float b=1.50+0.34*broad+0.19*medium+0.095*fine+0.035*micro;
-    float a=0.54+0.11*broad+0.075*medium+0.035*fine+0.014*micro;
-    return dot(zones,max(vec3(c,b,a),vec3(0.025)));
+    float medium=solar_ring_wave(r,91.0,1.5+0.65*broad,1.23*radial_footprint);
+    float fine=solar_ring_wave(r,207.0,1.3+0.60*medium,1.33*radial_footprint);
+    float finer=solar_ring_wave(r,472.0,2.6+0.73*broad,1.05*radial_footprint);
+    float micro=solar_ring_wave(r,1037.0,0.4+0.44*fine,1.12*radial_footprint);
+    float strata=0.43*medium+0.34*fine+0.20*finer+0.13*micro;
+    float c=0.13+0.043*broad+0.085*strata;
+    float b=1.42+0.34*broad+0.69*strata;
+    float a=0.51+0.12*broad+0.24*strata;
+    float tau=dot(zones,max(vec3(c,b,a),vec3(0.025)));
+    // In the opaque parts a change in optical depth alone is invisible.
+    // Model a darker, dustier inner B ring and a lighter outer rim.
+    vec3 ice=mix(vec3(0.71,0.64,0.55),vec3(0.94,0.90,0.82),smoothstep(1.53,1.89,r));
+    vec3 srgb=(vec3(0.55,0.50,0.44)*zones.x+ice*zones.y
+               +vec3(0.78,0.75,0.70)*zones.z)/max(dot(zones,vec3(1.0)),0.00001);
+    srgb*=0.93+0.055*broad+0.16*strata;
+    return vec4(pow(min(srgb,vec3(1.0)),vec3(2.2)),tau);
+}
+
+float solar_ring_tau(float r,float radial_footprint) {
+    return solar_ring_material(r,radial_footprint).a;
 }
 
 float solar_ring_body_shadow(vec3 point,vec3 axis,vec3 sun,
@@ -171,7 +207,8 @@ float solar_ring_body_shadow(vec3 point,vec3 axis,vec3 sun,
     float quadratic=dot(sun,metric_sun);
     float projection=dot(point,metric_sun);
     if(projection>=0.0)return 1.0;
-    float metric2=dot(point,point)+flatten*pow(dot(point,axis),2.0);
+    float axial=dot(point,axis);
+    float metric2=dot(point,point)+flatten*axial*axial;
     float miss=sqrt(max(0.0,metric2-projection*projection/quadratic));
     float distance=-projection/quadratic;
     float softness=clamp(max(abs(footprint)*1.15,max(sun_angle,0.00001)*distance)/k,
@@ -184,24 +221,15 @@ vec4 solar_ring_scatter(vec3 relative_point_in_saturn_radii,vec3 ring_normal,
                        float radial_footprint,float sun_angular_radius,
                        bool scientific,float polar_ratio) {
     float r=length(relative_point_in_saturn_radii);
-    float tau=solar_ring_tau(r,radial_footprint);
+    vec4 ring_material=solar_ring_material(r,radial_footprint);
+    float tau=ring_material.a;
     if(tau<0.00001)return vec4(0.0);
     vec3 axis=normalize(ring_normal);
     vec3 view=normalize(direction_to_viewer),sun=normalize(direction_to_sun);
     float signed_view=dot(axis,view),signed_sun=dot(axis,sun);
     float mu=max(abs(signed_view),0.008),mu0=max(abs(signed_sun),0.0005);
     float alpha=1.0-exp(-tau/mu);
-    vec3 zones=solar_ring_zones(r,radial_footprint);
-    vec3 srgb=(vec3(0.57,0.54,0.48)*zones.x+vec3(0.92,0.88,0.79)*zones.y
-               +vec3(0.85,0.82,0.75)*zones.z)/max(dot(zones,vec3(1.0)),0.00001);
-    // Optically thick lit rings saturate in tau: their remaining subtle radial
-    // variation comes from an explicitly analytic icy/dusty albedo profile.
-    // This preserves readable strata on the bright face without whitening it.
-    float patina=0.93+0.040*solar_ring_wave(r,31.0,1.9,radial_footprint)
-                     +0.025*solar_ring_wave(r,109.0,0.8,radial_footprint)
-                     +0.012*solar_ring_wave(r,353.0,2.2,radial_footprint);
-    srgb*=patina;
-    vec3 albedo=pow(srgb,vec3(2.2));
+    vec3 albedo=ring_material.rgb;
     float phase_cos=clamp(dot(view,sun),-1.0,1.0);
     float scatter;
     if(signed_view*signed_sun>=0.0) {

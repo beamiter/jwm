@@ -2,6 +2,24 @@
 //! operations to the desktop. Always deliver cancellation, even mid-transition.
 macro_rules! delegate_celestial_controls {
     () => {
+        fn compositor_celestial_tour(&mut self, x: f64, y: f64, active: bool) -> bool {
+            self.compositor.as_mut().is_some_and(|c| {
+                (!active || c.celestial_input_ready()) && c.celestial.set_tour([x, y], active)
+            })
+        }
+
+        fn compositor_celestial_touring(&self) -> bool {
+            self.compositor
+                .as_ref()
+                .is_some_and(|c| c.celestial.touring())
+        }
+
+        fn compositor_celestial_step(&mut self, x: f64, y: f64, forward: bool) -> bool {
+            self.compositor.as_mut().is_some_and(|c| {
+                c.celestial_input_ready() && c.celestial.step_tour([x, y], forward)
+            })
+        }
+
         fn compositor_astronomy_begin_drag(&mut self, root_x: f64, root_y: f64) -> bool {
             self.compositor.as_mut().is_some_and(|c| {
                 c.celestial_input_ready() && c.celestial.astronomy_begin_drag(root_x, root_y)

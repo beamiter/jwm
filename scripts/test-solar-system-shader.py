@@ -470,10 +470,67 @@ void main(){
    assert gl('glGetError',U,[])()==0,'GL error during solar optics probes'
    results[kind]['solar_optics_probes']=32*16
 
+   # Probe the same patch at two pixel footprints. Red and green carry
+   # granulation and ring brightness, blue flags an invalid lighting result.
+   detail_source=source[:source.index('void main(){')]+r"""
+void main(){
+ float footprint=gl_FragCoord.y<1. ? .0005 : .16;
+ vec3 n=normalize(vec3((gl_FragCoord.x-48.)*.0015,.08,1.));
+ float grain=solar_granulation(n,footprint,true);
+ float r=1.56+gl_FragCoord.x*.0037;
+ vec3 axis=vec3(0,1,0);
+ vec4 ring=solar_ring_scatter(vec3(r,0,0),axis,axis,axis,footprint,.0005,true,.90203756);
+ float ice=solar_optics_tone(ring.rgb*ring.a).g;
+ vec3 base=vec3(.70,.65,.51);
+ vec3 direct=planet_cloud_light(5,base,1.,1.);
+ vec3 night=planet_cloud_light(5,base,0.,.04);
+ vec3 limb=planet_cloud_light(5,base,1.,.04);
+ bool valid=distance(direct,base)<.0001 && night==vec3(0)
+         && all(lessThan(limb,direct)) && all(greaterThan(limb,vec3(0)));
+ frag_color=vec4(grain*.5,ice,valid?0.:1.,1.);
+}
+"""
+   diagnostic_program(detail_source)
+   gl('glViewport',None,[I,I,I,I])(0,0,96,2)
+   gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   pixels=(C.c_ubyte*(96*2*4))();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,96,2,0x1908,0x1401,pixels)
+   assert gl('glGetError',U,[])()==0,'GL error during filtered optical detail probes'
+   assert not any(pixels[2::4]),'cloud lighting lost its unlit side or limb attenuation'
+   assert max(pixels[384::4])-min(pixels[384::4])<=1,'unresolved solar grain did not average away'
+   assert statistics.pstdev(pixels[:384:4])>8,'resolved solar granulation disappeared'
+   assert statistics.pstdev(pixels[1:384:4])>statistics.pstdev(pixels[385::4])+2,'ringlets lost detail or alias at distance'
+
+  # Put all eight tracks on a single known ellipse and move the bodies out
+  # of view. Check contrast and width in the actual tone-mapped framebuffer.
+  # Edge-on, the projected guide must still end at the orbit, not span the sky.
+  gl('glUseProgram',None,[U])(prog)
+  gl('glViewport',None,[I,I,I,I])(0,0,96,54)
+  guide_camera=next(values for name,values in exploration_values if name=='dated-2026')
+  exploration_uniforms(prog,guide_camera)
+  unif2(loc(prog,b'resolution'),96,54)
+  unif3(loc(prog,b'camera_eye'),0.,0.,28.)
+  unif1i(loc(prog,b'camera_basis_enabled'),0)
+  unif1i(loc(prog,b'sky_enabled'),0)
+  for i in range(9):unif3(loc(prog,f'body_centers[{i}]'.encode()),100.+10.*i,0.,0.)
+  for tilt in (1.,.001):
+   for i in range(8):
+    unif3(loc(prog,f'ellipse_centers[{i}]'.encode()),0.,0.,0.)
+    unif3(loc(prog,f'ellipse_u[{i}]'.encode()),7.,0.,0.)
+    unif3(loc(prog,f'ellipse_v[{i}]'.encode()),0.,7.*tilt,7.*math.sqrt(1.-tilt*tilt))
+   gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   pixels=(C.c_ubyte*(96*54*4))();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,96,54,0x1908,0x1401,pixels)
+   image=Image.frombytes('RGBA',(96,54),bytes(pixels)).convert('L')
+   guide={(x,y) for x in range(96) for y in range(54) if image.getpixel((x,y))>30}
+   if tilt==1.:
+    # 7 units at distance 28 with a 1.5 lens on the 54-pixel short side.
+    assert 105<len(guide)<280 and all(abs(math.hypot(x-47.5,y-26.5)-20.25)<1.5 for x,y in guide),'missing or imprecise face-on guide'
+   else:
+    assert len(guide)>30 and all(abs(x-47.5)<23 and abs(y-26.5)<2.5 for x,y in guide),'unbounded or missing edge-on guide'
+
   # A real foreground globe must erase the Sun behind it, including the Sun's
   # corona. Compare the actual production frame against an isolated foreground
   # frame; retain a Sun-only control so a missing/black Sun cannot pass the test.
-  fixture=list(next(values for name,values in exploration_values if name=='dated-2026'))
+  fixture=list(guide_camera)
   fixture[:3]=[0.,0.,8.]
   fixture[20:29]=[1.,0.,0.,0.,1.,0.,0.,0.,-1.]
   fixture[29]=1.5

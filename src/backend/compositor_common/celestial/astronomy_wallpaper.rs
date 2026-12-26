@@ -94,6 +94,7 @@ fn galaxy_target_orientation(target: u8) -> Option<CelestialRotation> {
 struct AstronomyZoom {
     requested_log: f64,
     admitted_log: f64,
+    motion: Option<ZoomMotion>,
     presented: Option<f32>,
 }
 
@@ -111,7 +112,28 @@ impl AstronomyZoom {
         true
     }
 
+    fn ease(&mut self, now: Instant) {
+        let target = self.requested_log.exp() as f32;
+        if self.motion.is_some_and(|motion| motion.to == target)
+            || (self.motion.is_none() && self.requested_log == self.admitted_log)
+        {
+            return;
+        }
+        self.motion = Some(ZoomMotion::retarget(self.motion, self.scale(), target, now));
+    }
+
+    fn sample(&mut self, now: Option<Instant>) {
+        if let (Some(motion), Some(now)) = (self.motion, now)
+            && now.saturating_duration_since(motion.started) < ZoomMotion::DURATION
+        {
+            self.admitted_log = motion.sample(now).0;
+        } else {
+            self.admit();
+        }
+    }
+
     fn admit(&mut self) {
+        self.motion = None;
         self.admitted_log = self.requested_log;
     }
 
@@ -279,7 +301,7 @@ impl GalaxyFlight {
 }
 
 #[derive(Clone, Copy)]
-struct NebulaDolly {
+struct ZoomMotion {
     started: Instant,
     to: f32,
     from_log: f64,
@@ -287,7 +309,7 @@ struct NebulaDolly {
     slope: f64,
 }
 
-impl NebulaDolly {
+impl ZoomMotion {
     const DURATION: Duration = Duration::from_millis(180);
 
     fn retarget(previous: Option<Self>, from: f32, to: f32, now: Instant) -> Self {
@@ -328,7 +350,7 @@ impl NebulaDolly {
 /// the tour so decorative rotation continues through a wheel gesture.
 #[derive(Clone, Copy)]
 struct GalaxyLens {
-    motion: NebulaDolly,
+    motion: ZoomMotion,
     target: PanoramaView,
     anchor: [f64; 2],
     aim: [CelestialRotation; 2],
@@ -344,7 +366,7 @@ impl GalaxyLens {
     ) -> Self {
         let from = previous.map_or(current, |lens| lens.sample(now));
         let tangent = |view: PanoramaView| (view.fov_degrees() * 0.5).to_radians().tan();
-        let motion = NebulaDolly::retarget(
+        let motion = ZoomMotion::retarget(
             previous.map(|lens| lens.motion),
             tangent(from),
             tangent(target),
@@ -365,11 +387,11 @@ impl GalaxyLens {
     fn sample(self, now: Instant) -> PanoramaView {
         let mut view = self.target;
         let motion = self.motion;
-        if now.saturating_duration_since(motion.started) < NebulaDolly::DURATION {
+        if now.saturating_duration_since(motion.started) < ZoomMotion::DURATION {
             let log = motion.sample(now).0;
             let t = if motion.delta.abs() < 1e-8 {
                 now.saturating_duration_since(motion.started).as_secs_f64()
-                    / NebulaDolly::DURATION.as_secs_f64()
+                    / ZoomMotion::DURATION.as_secs_f64()
             } else {
                 (log - motion.from_log) / motion.delta
             };
@@ -407,7 +429,7 @@ struct NebulaNavigation {
     blend: f32,
     field_fov: f32,
     fitted_distance: f32,
-    dolly: Option<NebulaDolly>,
+    dolly: Option<ZoomMotion>,
 }
 
 impl NebulaNavigation {
@@ -415,7 +437,7 @@ impl NebulaNavigation {
         let Some((remaining, last)) = self.turn_remaining.take() else {
             return steps;
         };
-        if now.saturating_duration_since(last) >= NebulaDolly::DURATION
+        if now.saturating_duration_since(last) >= ZoomMotion::DURATION
             || steps.signum() != remaining.signum()
         {
             return steps;
@@ -464,7 +486,7 @@ impl NebulaNavigation {
         if !target.zoom(steps) {
             return false;
         }
-        self.dolly = Some(NebulaDolly::retarget(
+        self.dolly = Some(ZoomMotion::retarget(
             self.dolly,
             self.view.distance,
             target.distance,
@@ -492,7 +514,7 @@ impl NebulaNavigation {
     /// then restores its tour offset and retires the focused navigation state.
     fn advance(&mut self, now: Instant, panorama: &mut PanoramaView) -> bool {
         if let Some(dolly) = self.dolly {
-            if now.saturating_duration_since(dolly.started) >= NebulaDolly::DURATION {
+            if now.saturating_duration_since(dolly.started) >= ZoomMotion::DURATION {
                 self.view.distance = dolly.to;
                 self.dolly = None;
             } else {
@@ -1224,7 +1246,7 @@ fn motion_capacity(frames: &[AstronomyFrame]) -> Option<[u32; 2]> {
 
 #[derive(Default)]
 pub(super) struct AstronomyWallpaper {
-    cache: procedural_wallpaper_cache::ProceduralFrameCache,
+    pub(super) cache: procedural_wallpaper_cache::ProceduralFrameCache,
     cached_frames: Vec<AstronomyFrame>,
     cache_refresh: bool,
     motion_buffer: procedural_wallpaper_cache::ProceduralFrameCache,
@@ -1317,6 +1339,58 @@ pub(super) struct AstronomyWallpaper {
 }
 
 impl AstronomyWallpaper {
+    pub(super) fn tour_at(&self, point: [f64; 2]) -> Option<(&CelestialCanvas, Option<u8>)> {
+        let index = self.pointer_canvas(point)?;
+        let canvas = self.scene_plan.get(index)?;
+        let focus = if canvas.group_key == self.active_navigation {
+            self.presented_sky?;
+            self.galaxy_focus
+        } else {
+            let navigation = self.navigation_states.get(&canvas.group_key)?;
+            navigation.presented_sky?;
+            navigation.galaxy_focus
+        };
+        Some((canvas, focus))
+    }
+
+    pub(super) fn tour_canvases(&self) -> impl Iterator<Item = &CelestialCanvas> {
+        self.scene_plan
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.canvas_visible(*i))
+            .map(|(_, c)| c)
+    }
+
+    pub(super) fn settled_field(&self, group: &str) -> Option<Option<u8>> {
+        let (focus, nebula) = if group == self.active_navigation {
+            (self.galaxy_focus, &self.nebula)
+        } else {
+            let navigation = self.navigation_states.get(group)?;
+            (navigation.galaxy_focus, &navigation.nebula)
+        };
+        nebula.flight.is_none().then_some(focus)
+    }
+
+    pub(super) fn tour_plan(&self) -> &[CelestialCanvas] {
+        &self.scene_plan
+    }
+
+    pub(super) fn tour_destination(&mut self, field: Option<(String, usize)>) {
+        self.destination = field.map(|(name, i)| (Some(name), Destination::DeepSky(i)));
+    }
+
+    pub(super) fn sky_texture(&self) -> Option<glow::Texture> {
+        self.sky_texture
+    }
+
+    pub(super) fn tour_ready(&self) -> bool {
+        self.cache.valid() && !self.visible_material_pending()
+    }
+
+    pub(super) fn tour_visible(&self) -> bool {
+        self.enabled && self.powered && !self.failed && self.any_canvas_visible()
+    }
+
     fn canvas_group(&self, index: usize) -> &str {
         self.scene_plan
             .get(index)
@@ -2072,6 +2146,7 @@ impl AstronomyWallpaper {
         // abort_drag restores that step if native pointer acquisition fails.
         zoom.admitted_log = f64::from(zoom.presented_scale()).ln();
         zoom.requested_log = zoom.admitted_log;
+        zoom.motion = None;
         self.drag = Some(AstronomyDrag {
             group,
             body,
@@ -2365,7 +2440,7 @@ impl AstronomyWallpaper {
             self.panorama
                 .set_orientation(panorama_rotation(unix, self.sky_period).compose(self.sky_offset));
             if now.is_none_or(|time| {
-                time.saturating_duration_since(lens.motion.started) >= NebulaDolly::DURATION
+                time.saturating_duration_since(lens.motion.started) >= ZoomMotion::DURATION
             }) {
                 self.nebula.lens = None;
             }
@@ -2660,7 +2735,7 @@ impl AstronomyWallpaper {
             self.track_sky_motion(now);
         }
         self.commit_releases();
-        self.admit_navigation();
+        self.visit_navigation(|a| a.admit_active_navigation((!a.reduced_motion).then_some(now)));
         if let Some(drag) = self.drag.as_mut()
             && let Some(orientation) = drag.arcball.orientation_at(drag.pending_point)
         {
@@ -2688,7 +2763,10 @@ impl AstronomyWallpaper {
                 a.sample_galaxy_lens(unix, Some(now));
             }
             a.advance_glide(now, unix);
-            flying |= a.nebula.animated() || a.glide.is_some();
+            flying |= a.nebula.animated()
+                || a.glide.is_some()
+                || a.earth_zoom.motion.is_some()
+                || a.moon_zoom.motion.is_some();
         });
         self.interaction_pending = flying;
         self.last_interaction_frame = Some(now);
@@ -2715,10 +2793,10 @@ impl AstronomyWallpaper {
     }
 
     fn admit_navigation(&mut self) {
-        self.visit_navigation(Self::admit_active_navigation);
+        self.visit_navigation(|a| a.admit_active_navigation(None));
     }
 
-    fn admit_active_navigation(&mut self) {
+    fn admit_active_navigation(&mut self, now: Option<Instant>) {
         if self.reset_requested {
             self.reset_requested = false;
             self.reset_active_orientation(CelestialBody::Earth);
@@ -2732,8 +2810,8 @@ impl AstronomyWallpaper {
             self.galaxy_focus = None;
             self.nebula = NebulaNavigation::default();
         }
-        self.earth_zoom.admit();
-        self.moon_zoom.admit();
+        self.earth_zoom.sample(now);
+        self.moon_zoom.sample(now);
         if let Some(view) = self.requested_panorama.take()
             && self.nebula.lens.is_none()
         {
@@ -2783,7 +2861,7 @@ impl AstronomyWallpaper {
                 visible_pending |= a.active_navigation_pending();
             } else {
                 a.commit_active_releases();
-                a.admit_active_navigation();
+                a.admit_active_navigation(None);
                 a.nebula.turn_remaining = None;
                 a.settle_nebula_navigation(unix);
             }
@@ -3158,6 +3236,24 @@ impl AstronomyWallpaper {
         self.powered = powered;
         self.last_power_query = Some(now);
         changed
+    }
+
+    // Keep only successfully uploaded base maps for a return trip. A tour
+    // must not pin the much larger close-up maps or start offscreen decodes.
+    fn retain_base_maps(&mut self, keep_earth: bool, keep_moon: bool) {
+        self.pending = None;
+        self.moon_pending = None;
+        if !keep_earth || self.texture.is_none() {
+            self.earth_width = 0;
+            self.path.clear();
+            self.cloud_pending = None;
+            self.retired.extend(self.cloud_texture.take());
+            self.retired.extend(self.texture.take());
+        }
+        if !keep_moon {
+            self.moon_width = 0;
+            self.retired.extend(self.moon_texture.take());
+        }
     }
 
     /// Reserve worker slots only when their first consumer becomes visible.
@@ -3549,19 +3645,20 @@ impl AstronomyWallpaper {
 impl CelestialWallpapers {
     pub(crate) fn astronomy_locate(&mut self, connector: Option<&str>, key: &str) {
         if let Some(target) = sky_catalog::destination(key) {
+            self.end_tour();
             self.astronomy_wallpaper.destination = Some((connector.map(str::to_owned), target));
             self.needs_render = true;
         }
     }
 
-    fn astronomy_interaction_available(&self) -> bool {
+    pub(super) fn astronomy_interaction_available(&self) -> bool {
         let a = &self.astronomy_wallpaper;
         a.enabled
             && !a.failed
             && a.powered
             && !a.identities_changed
             && a.layout_screen == (self.screen_w, self.screen_h)
-            && a.config_matches(crate::config::CONFIG.load().behavior())
+            && a.config_matches(self.effective_behavior(crate::config::CONFIG.load().behavior()))
             && (!matches!(
                 a.layout.as_str(),
                 "per-output" | "earth-moon" | "mirror" | "independent"
@@ -3606,8 +3703,18 @@ impl CelestialWallpapers {
     /// Positive wheel detents approach the globe under the pointer. Texture
     /// loading, ordinary desktop bindings and active grabs keep their priority.
     pub(crate) fn astronomy_zoom(&mut self, root_x: f64, root_y: f64, steps: f64) -> bool {
-        self.astronomy_interaction_available()
-            && self.astronomy_wallpaper.zoom([root_x, root_y], steps)
+        if !self.astronomy_interaction_available()
+            || !self.astronomy_wallpaper.zoom([root_x, root_y], steps)
+        {
+            return false;
+        }
+        let a = &mut self.astronomy_wallpaper;
+        if self.tour.is_some() && !a.reduced_motion {
+            let now = a.interaction_now();
+            a.earth_zoom.ease(now);
+            a.moon_zoom.ease(now);
+        }
+        true
     }
 
     /// Reset the scene under the pointer, including every output in its group.
@@ -3709,6 +3816,7 @@ impl CelestialWallpapers {
         if a.output_identities != identities {
             a.output_identities = identities;
             a.identities_changed = true;
+            self.end_tour();
             self.needs_render = true;
         }
     }
@@ -3719,6 +3827,7 @@ impl CelestialWallpapers {
         behavior: &crate::config::BehaviorConfig,
         power: &mut impl FnMut() -> Option<bool>,
         opaque_rects: &[(i32, i32, u32, u32)],
+        touring: bool,
     ) -> bool {
         let now = Instant::now();
         let enabled = behavior.wallpaper_effect == "astronomy";
@@ -3791,7 +3900,10 @@ impl CelestialWallpapers {
             || a.configured_path != *configured
             || a.moon_configured_path != *moon_configured
             || a.dual_material != dual
-            || a.earth_material != earth_required;
+            || a.earth_material != earth_required
+            || (!touring
+                && ((!earth_required && a.texture.is_some())
+                    || (!dual && a.moon_texture.is_some())));
         if changed {
             a.end_drag(sample_unix);
             a.clear_presented();
@@ -3805,28 +3917,33 @@ impl CelestialWallpapers {
                     a.retired.extend(map.texture);
                 }
             }
+            a.retain_base_maps(
+                enabled
+                    && !a.failed
+                    && (earth_required || touring)
+                    && a.configured_path == *configured,
+                enabled
+                    && !a.failed
+                    && (dual || touring)
+                    && a.moon_configured_path == *moon_configured,
+            );
             a.configured_path = configured.clone();
             a.moon_configured_path = moon_configured.clone();
             a.dual_material = dual;
             a.earth_material = earth_required;
-            a.moon_pending = None;
-            a.retired.extend(a.moon_texture.take());
-            a.cloud_pending = None;
-            a.retired.extend(a.cloud_texture.take());
-            a.sky_pending = None;
-            a.retired.extend(a.sky_texture.take());
-            a.sky_path.clear();
-            a.sky_attempted = false;
+            // The all-sky atlas is independent of Earth and Moon materials.
+            // Keep a successful decode when switching between celestial bodies.
+            if !enabled || a.failed || a.sky_texture.is_none() {
+                a.sky_pending = None;
+                a.retired.extend(a.sky_texture.take());
+                a.sky_path.clear();
+                a.sky_attempted = false;
+            }
             a.retired.extend(a.earth_detail.texture.take());
             a.retired.extend(a.moon_detail.texture.take());
             a.earth_detail = AstronomyDetail::default();
             a.moon_detail = AstronomyDetail::default();
-            a.earth_width = 0;
-            a.moon_width = 0;
-            a.path.clear();
             a.failed = false;
-            a.pending = None;
-            a.retired.extend(a.texture.take());
             a.last_power_query = None;
             a.clock = WallpaperClock::default();
         }
@@ -4377,6 +4494,10 @@ impl CelestialWallpapers {
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
                 if frame.body == CelestialBody::Galaxy
+                    // The tour uses a transient caption in place of the fixed
+                    // field name. Keep the sky overview and credits intact.
+                    && !(frame.galaxy_focus.is_some() && self.tour.as_ref().is_some_and(|t|
+                        a.scene_plan.iter().any(|c| c.connector == t.connector && c.canvas.clip == canvas.clip)))
                     && let (Some(labels), Some(shader)) = (&a.sky_labels, program.label_program)
                 {
                     labels.draw(
@@ -4435,6 +4556,53 @@ impl CelestialWallpapers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tour_returns_to_earth_without_decoding_or_leaving_unused_moon_maps() {
+        let texture = |n| glow::NativeTexture(std::num::NonZeroU32::new(n).unwrap());
+        let mut a = AstronomyWallpaper {
+            texture: Some(texture(1)),
+            cloud_texture: Some(texture(2)),
+            moon_texture: Some(texture(3)),
+            earth_width: 4096,
+            moon_width: 2048,
+            ..Default::default()
+        };
+        a.retain_base_maps(true, true);
+        assert!(a.retired.is_empty());
+        a.retain_base_maps(true, false);
+        assert_eq!(a.retired, vec![texture(3)]);
+        assert_eq!(a.earth_width, 4096);
+        assert_eq!(a.moon_width, 0);
+        assert_eq!(a.texture, Some(texture(1)));
+        assert_eq!(a.cloud_texture, Some(texture(2)));
+        a.retain_base_maps(false, false);
+        assert_eq!(a.retired, vec![texture(3), texture(2), texture(1)]);
+    }
+
+    #[test]
+    fn tour_globe_zoom_retargets_from_current_motion_and_settles_exactly() {
+        let mut zoom = AstronomyZoom::default();
+        let start = Instant::now();
+        assert!(zoom.request(3.));
+        zoom.ease(start);
+        let half = start + ZoomMotion::DURATION / 2;
+        zoom.sample(Some(half));
+        let mid = zoom.scale();
+        assert!(mid > 1. && mid < zoom.requested_log.exp() as f32);
+        assert!(zoom.request(-3.));
+        zoom.ease(half);
+        zoom.sample(Some(half));
+        assert_eq!(zoom.scale(), mid);
+        zoom.sample(Some(half + ZoomMotion::DURATION));
+        assert_eq!(zoom.scale(), 1.);
+        assert!(zoom.motion.is_none());
+        assert!(zoom.request(1.));
+        zoom.ease(half);
+        zoom.sample(None);
+        assert_eq!(zoom.admitted_log, zoom.requested_log);
+        assert!(zoom.motion.is_none());
+    }
 
     fn close_matrix(actual: [f32; 9], expected: [f32; 9]) {
         assert!(

@@ -190,6 +190,32 @@ impl DesktopShellSupervisor {
 }
 
 impl Jwm {
+    /// Refresh the top bar and the shell's input strips together. The saved
+    /// tag preference remains authoritative when the tour ends.
+    pub(super) fn sync_celestial_tour_bar(
+        &mut self,
+        backend: &mut dyn Backend,
+        key: super::MonitorKey,
+    ) {
+        let Some(id) = self.state.monitors.get(key).map(|monitor| monitor.num) else {
+            return;
+        };
+        if self.monitor_shows_status_bar(key) {
+            self.mark_bar_update_needed_if_visible(Some(id));
+        } else {
+            self.clear_minimized_dock_for_monitor(backend, id);
+        }
+        self.arrange(backend, Some(key));
+        self.broadcast_visible_window_states_on_monitor(backend, key);
+        self.broadcast_monitor_bar_ipc(backend, key);
+        // Do not wait for the next periodic snapshot to withdraw hot edges.
+        let now = Instant::now();
+        self.reconcile_dock_hover(backend, now);
+        self.desktop_shell.next_state = None;
+        self.publish_desktop_shell_state(backend, now);
+        backend.request_render();
+    }
+
     /// Toggle companion exposure without changing workspace bar visibility or
     /// replacing the supervised process. The persisted edit is committed
     /// before the normal configuration reconciliation sees the new modes.

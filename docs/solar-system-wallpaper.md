@@ -251,7 +251,9 @@ The wallpaper uses analytic body/ring intersections and at most six integration
 samples through the nearest visible atmosphere, never unbounded ray marching.
 Body silhouettes and visible rings receive four subpixel rays; filtered
 interiors and smooth sky use one shading ray, and soft orbit guides have
-analytic coverage. Both presentations include the optical layers described
+analytic coverage based on their projected width in pixels. The orbit guides
+follow the same tilted planes as their planets, including in the illustrative
+view. Both presentations include the optical layers described
 above; Scientific presentation retains restrained materials and night-side fill.
 Idle animation is capped at 15 frames
 per second and pauses when fully covered or displays are asleep. Pointer-driven

@@ -197,12 +197,21 @@ for es in (False, True):
     assert eye >= 0 and local_eye >= 0, (api, "missing observer controls")
     shift_sky = gl("glUniform3f", None, [I, F, F, F])
     shift_local = gl("glUniform2f", None, [I, F, F])
+    # Unit 3 still contains the source atlas. Hide its finest three levels
+    # without changing its palette samples, sky, stars or camera. A shader
+    # using only broad colour swatches must fail this comparison.
+    set_texture = gl("glTexParameteri", None, [U, U, I])
     rows = []
     for index, target in enumerate(targets):
         geometry = prepare.geometry(target)
         distance = target["distance_ly"]
         fov = math.degrees(2 * math.atan(max(geometry["half_size_ly"][1], geometry["half_size_ly"][0] / (W / H)) * 1.12 / distance))
         focus = render(index, fov)
+        set_texture(0x0DE1, 0x813A, 3)  # GL_TEXTURE_MIN_LOD
+        coarse = render(index, fov)
+        set_texture(0x0DE1, 0x813A, -1000)
+        detail = volume_difference(focus, coarse)
+        assert detail > 0.20, (api, target["id"], "source filaments unresolved", detail)
         empty = render(index, fov, mapped=False)
         difference = volume_difference(focus, empty)
         assert difference > 2, (api, target["id"], "observed source palette absent", difference)
@@ -240,7 +249,27 @@ for es in (False, True):
             assert ImageChops.difference(focus, shifted).crop(credit).getbbox() is None, "credit moved"
             shifted.save(args.output / f"{api}-orion-shift.png")
         rows.append({"target": target["id"], "fov_degrees": fov, "distance_ly": distance,
+                     "mean_source_detail_difference": detail,
                      "mean_source_palette_difference": difference, "observer_difference": depth})
+    # Turn each credit strip white. The gas must never sample a letter
+    # or its backing, even in Andromeda's very short image rectangle.
+    patch = gl("glTexSubImage2D", None, [U, I, I, I, I, I, U, U, P])
+    with Image.open(ROOT / "assets/astronomy/deep-sky-atlas.jpg") as original:
+        for blank in (True, False):
+            for target in targets:
+                rect = prepare.geometry(target)["credit_rect"]
+                x, y, w, h = [round(a*b) for a, b in zip(rect, original.size * 2)]
+                data = (b"\xff" * (w*h*4) if blank else
+                        original.crop((x, y, x + w, y + h)).convert("RGBA").tobytes())
+                patch(0x0DE1, 0, x, y, w, h, 0x1908, 0x1401, C.create_string_buffer(data))
+            gl("glGenerateMipmap", None, [U])(0x0DE1)
+            if blank:
+                for index, target in enumerate(targets):
+                    image = render(index, rows[index]["fov_degrees"])
+                    with Image.open(args.output / f"{api}-{target['id']}.png") as focus:
+                        difference = ImageChops.difference(image, focus).getbbox()
+                        assert difference and difference[1] >= H - 90, (
+                            api, target["id"], "credit leaked into gas", difference)
     overview = render(1, 60, overview=True)
     overview.save(args.output / f"{api}-overview.png")
     # In a wide view this Hubble field is subpixel. Its centre must still have
@@ -249,6 +278,12 @@ for es in (False, True):
     assert pixel[2] > pixel[0] + 10, (api, "missing blue target locator", pixel)
     enlarged = render(1, 2, overview=True)
     unmarked = render(1, 2, overview=True, markers=False)
+    # Inspect the catalogue to the right of M8, outside the cloud itself.
+    # At maximum magnification the bright stars should still have cores,
+    # without spreading their light across hundreds of adjacent pixels.
+    stars = unmarked.crop((5 * W // 8, 0, W, H)).convert("L")
+    bright_pixels = sum(stars.histogram()[120:])
+    assert 0 < bright_pixels < 300, (api, "unresolved or bloated star cores", bright_pixels)
     ring_difference = ImageChops.difference(enlarged, unmarked)
     radius = 5.5 * math.tan(math.radians(30)) / math.tan(math.radians(1))
     ring_x = W // 2 + int(round(radius))
@@ -265,6 +300,7 @@ for es in (False, True):
     # from steady draws; timings still include synchronous framebuffer readback.
     steady = timings[1:]
     metrics[api] = {"targets": rows, "first_frame_ms": timings[0],
+                    "magnified_star_pixels": bright_pixels,
                     "mean_frame_ms": sum(steady) / len(steady),
                     "p95_frame_ms": sorted(steady)[int(len(steady) * 0.95)]}
 
@@ -422,8 +458,12 @@ void main() {
     vec3 ray=normalize(nebula_orbit*vec3(plane+vec2(.06,-.03),-1.));
     vec3 q=ray.x*DEEP_SKY_RIGHT[0]+ray.y*DEEP_SKY_UP[0]
            -ray.z*normalize(DEEP_SKY_POSITION_LY[0]);
-    vec3 sky=cosmic_map_radiance(texture(sky_map,cosmic_uv(q)).rgb);
-    vec3 stars=sky*(vec3(0.28,0.41,0.67)+sky*4.7);
+    vec2 uv=cosmic_uv(q);
+    vec2 px=uv*vec2(textureSize(sky_map,0));
+    float span=max(length(dFdx(px)),length(dFdy(px)));
+    vec3 sky=cosmic_map_radiance(texture(sky_map,uv).rgb);
+    vec3 surround=cosmic_map_radiance(textureLod(sky_map,uv,log2(max(8.0,span))).rgb);
+    vec3 stars=sky*(vec3(0.31,0.45,0.73)+sky*4.7)+cosmic_star_wings(uv,surround,span);
     vec3 expected=vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
     vec3 actual=nebula_sky(ray,0,vec3(0.));
     frag_color=vec4(min(vec3(1.),64.*abs(actual-expected)),1.);

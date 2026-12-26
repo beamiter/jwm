@@ -283,35 +283,43 @@ impl SkyLabels {
             return;
         }
         unsafe {
-            let blend = gl.is_enabled(glow::BLEND);
-            let [src, dst, src_a, dst_a, eq, eq_a] = [
-                glow::BLEND_SRC_RGB,
-                glow::BLEND_DST_RGB,
-                glow::BLEND_SRC_ALPHA,
-                glow::BLEND_DST_ALPHA,
-                glow::BLEND_EQUATION_RGB,
-                glow::BLEND_EQUATION_ALPHA,
-            ]
-            .map(|key| gl.get_parameter_i32(key) as u32);
-            gl.enable(glow::BLEND);
-            gl.blend_equation(glow::FUNC_ADD);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.use_program(Some(program));
-            gl.bind_texture(glow::TEXTURE_2D, Some(atlas));
-            let loc = |name| gl.get_uniform_location(program, name);
-            gl.uniform_1_i32(loc("atlas").as_ref(), 0);
-            gl.uniform_1_i32(loc("field_count").as_ref(), FIELDS.len() as i32);
-            gl.uniform_2_f32(loc("tile_size").as_ref(), TILE[0] as f32, TILE[1] as f32);
-            gl.uniform_2_f32(loc("canvas_origin").as_ref(), origin[0], origin[1]);
-            gl.uniform_2_f32(loc("screen").as_ref(), screen.0 as f32, screen.1 as f32);
-            gl.uniform_1_f32(loc("scale").as_ref(), camera.scale());
-            gl.uniform_4_f32_slice(loc("labels[0]").as_ref(), labels.as_flattened());
-            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, labels.len() as i32);
-            gl.blend_equation_separate(eq, eq_a);
-            gl.blend_func_separate(src, dst, src_a, dst_a);
-            if !blend {
-                gl.disable(glow::BLEND);
-            }
+            with_premultiplied_blend(gl, || {
+                gl.use_program(Some(program));
+                gl.bind_texture(glow::TEXTURE_2D, Some(atlas));
+                let loc = |name| gl.get_uniform_location(program, name);
+                gl.uniform_1_i32(loc("atlas").as_ref(), 0);
+                gl.uniform_1_i32(loc("field_count").as_ref(), FIELDS.len() as i32);
+                gl.uniform_2_f32(loc("tile_size").as_ref(), TILE[0] as f32, TILE[1] as f32);
+                gl.uniform_2_f32(loc("canvas_origin").as_ref(), origin[0], origin[1]);
+                gl.uniform_2_f32(loc("screen").as_ref(), screen.0 as f32, screen.1 as f32);
+                gl.uniform_1_f32(loc("scale").as_ref(), camera.scale());
+                gl.uniform_4_f32_slice(loc("labels[0]").as_ref(), labels.as_flattened());
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, labels.len() as i32);
+            });
+        }
+    }
+}
+
+pub(super) unsafe fn with_premultiplied_blend(gl: &glow::Context, draw: impl FnOnce()) {
+    unsafe {
+        let blend = gl.is_enabled(glow::BLEND);
+        let [src, dst, src_a, dst_a, eq, eq_a] = [
+            glow::BLEND_SRC_RGB,
+            glow::BLEND_DST_RGB,
+            glow::BLEND_SRC_ALPHA,
+            glow::BLEND_DST_ALPHA,
+            glow::BLEND_EQUATION_RGB,
+            glow::BLEND_EQUATION_ALPHA,
+        ]
+        .map(|key| gl.get_parameter_i32(key) as u32);
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+        draw();
+        gl.blend_equation_separate(eq, eq_a);
+        gl.blend_func_separate(src, dst, src_a, dst_a);
+        if !blend {
+            gl.disable(glow::BLEND);
         }
     }
 }

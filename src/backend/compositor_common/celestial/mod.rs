@@ -8,6 +8,9 @@ mod sky_kinetics;
 mod sky_labels;
 mod sky_motion;
 mod solar_system_wallpaper;
+mod tour;
+mod tour_titles;
+mod tour_transition;
 
 use super::{
     gl_material,
@@ -31,6 +34,9 @@ pub(crate) struct CelestialWallpapers {
     monitor_rects: Vec<Rect>,
     needs_render: bool,
     configured: bool,
+    tour: Option<Box<tour::Tour>>,
+    transition: tour_transition::Transition,
+    title: tour_titles::Title,
 }
 
 impl CelestialWallpapers {
@@ -69,14 +75,34 @@ impl CelestialWallpapers {
             self.needs_render = false;
             return false;
         }
+        if self.tour.as_ref().is_some_and(|t| {
+            !t.matches(behavior) || !self.matches_layout(screen, monitors.iter().copied())
+        }) {
+            self.end_tour();
+        }
         self.configured = configured;
         (self.screen_w, self.screen_h) = screen;
         self.monitor_rects.clear();
         self.monitor_rects
             .extend(monitors.iter().take(129).copied());
-        let astronomy = self.prepare_astronomy_wallpaper(behavior, &mut power, occluders);
+        let tour = self.tour.take();
+        let behavior = tour.as_ref().map_or(behavior, |t| &t.view);
+        let astronomy =
+            self.prepare_astronomy_wallpaper(behavior, &mut power, occluders, tour.is_some());
         let solar = self.prepare_solar_system_wallpaper(behavior, &mut power, occluders);
-        std::mem::take(&mut self.needs_render) || astronomy || solar
+        self.tour = tour;
+        self.prepare_transition();
+        if self.tour.is_none()
+            || !(self.astronomy_wallpaper.tour_visible()
+                || self.solar_system_wallpaper.tour_visible())
+        {
+            self.title.suspend();
+        }
+        std::mem::take(&mut self.needs_render)
+            || astronomy
+            || solar
+            || self.transition.due()
+            || self.title.due()
     }
 
     pub(crate) fn deadline(&self, now: Instant) -> Option<Duration> {
@@ -86,6 +112,8 @@ impl CelestialWallpapers {
         [
             self.astronomy_wallpaper.deadline(now),
             self.solar_system_wallpaper.deadline(now),
+            self.transition.deadline(now),
+            self.title.deadline(now),
         ]
         .into_iter()
         .flatten()
@@ -93,7 +121,11 @@ impl CelestialWallpapers {
     }
 
     pub(crate) fn due(&self) -> bool {
-        self.needs_render || self.astronomy_wallpaper.due() || self.solar_system_wallpaper.due()
+        self.needs_render
+            || self.transition.due()
+            || self.title.due()
+            || self.astronomy_wallpaper.due()
+            || self.solar_system_wallpaper.due()
     }
 
     pub(crate) fn bar_metric_source(&self) -> ((u64, u64), bool) {
@@ -118,12 +150,16 @@ impl CelestialWallpapers {
     ) {
         self.draw_astronomy_wallpaper(gl, quad, ten_bit, repair);
         self.draw_solar_system_wallpaper(gl, quad, ten_bit, repair);
+        self.draw_transition(gl, quad, repair);
+        self.draw_title(gl, quad, repair);
     }
 
     /// # Safety
     /// The context that created these GL objects must be current.
     pub(crate) unsafe fn cleanup(&mut self, gl: &glow::Context) {
         unsafe {
+            self.transition.cleanup(gl);
+            self.title.cleanup(gl);
             self.astronomy_wallpaper.cleanup(gl);
             self.solar_system_wallpaper.cleanup(gl);
         }

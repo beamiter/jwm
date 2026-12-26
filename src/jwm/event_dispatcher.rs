@@ -3530,6 +3530,8 @@ mod tests {
         astronomy_motion_fails: bool,
         astronomy_gestures: Vec<AstronomyGestureEvent>,
         astronomy_zooms: Vec<(f64, f64, f64)>,
+        celestial_touring: bool,
+        celestial_steps: Vec<(f64, f64, bool)>,
         solar_ready: bool,
         solar_hit: bool,
         solar_active: bool,
@@ -3615,6 +3617,8 @@ mod tests {
                 astronomy_motion_fails: false,
                 astronomy_gestures: Vec::new(),
                 astronomy_zooms: Vec::new(),
+                celestial_touring: false,
+                celestial_steps: Vec::new(),
                 solar_ready: false,
                 solar_hit: true,
                 solar_active: false,
@@ -3670,6 +3674,25 @@ mod tests {
     impl CompositorBenchmark for RenderSpyBackend {}
     impl BackendDiagnostics for RenderSpyBackend {}
     impl CompositorControl for RenderSpyBackend {
+        fn compositor_celestial_tour(&mut self, _: f64, _: f64, active: bool) -> bool {
+            if active && !(self.astronomy_ready || self.solar_ready) {
+                return false;
+            }
+            self.celestial_touring = active;
+            true
+        }
+
+        fn compositor_celestial_touring(&self) -> bool {
+            self.celestial_touring
+        }
+
+        fn compositor_celestial_step(&mut self, x: f64, y: f64, forward: bool) -> bool {
+            assert!(self.celestial_touring);
+            self.celestial_steps.push((x, y, forward));
+            // Simulate a throttled request after the first step.
+            self.celestial_steps.len() == 1
+        }
+
         fn compositor_astronomy_begin_drag(&mut self, x: f64, y: f64) -> bool {
             if !self.astronomy_ready || !self.astronomy_hit || self.astronomy_active {
                 return false;
@@ -11235,6 +11258,152 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    fn desktop_press(jwm: &mut Jwm, backend: &mut RenderSpyBackend, detail: u8, x: f64) {
+        jwm.handle_event(
+            backend,
+            BackendEvent::ButtonPress {
+                target: HitTarget::Background { output: None },
+                state: 0,
+                detail,
+                time: 1000,
+                root_x: x,
+                root_y: 500.0,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn celestial_tour_hides_only_its_output_without_saving_a_tag_preference() {
+        let (mut jwm, left, right) = jwm_with_two_monitors();
+        let mut backend = RenderSpyBackend::new();
+        jwm.state.sel_mon = Some(right);
+        desktop_press(&mut jwm, &mut backend, 2, 2400.);
+        assert!(jwm.monitor_shows_status_bar(right), "no live wallpaper");
+        backend.astronomy_ready = true;
+        for preference in [true, false] {
+            let tags = jwm.state.monitors[right].pertag.as_mut().unwrap();
+            tags.show_bars[tags.cur_tag] = preference;
+            let saved = tags.show_bars.clone();
+            desktop_press(&mut jwm, &mut backend, 2, 2400.);
+            assert!(backend.celestial_touring);
+            assert!(jwm.monitor_shows_status_bar(left));
+            let info = jwm.query_show_bar_for_monitor(&backend, right);
+            assert_eq!(info["show_bar"], preference);
+            assert_eq!(info["bar_visible"], false);
+            assert_eq!(
+                jwm.desktop_shell_snapshot_json(&backend)["outputs"][1]["visible"],
+                false
+            );
+            desktop_press(&mut jwm, &mut backend, 2, 2400.);
+            assert!(!backend.celestial_touring);
+            assert_eq!(jwm.monitor_shows_status_bar(right), preference);
+            assert_eq!(
+                jwm.state.monitors[right].pertag.as_ref().unwrap().show_bars,
+                saved
+            );
+            assert!(jwm.layout_persist_dirty.is_none());
+        }
+    }
+
+    #[test]
+    fn celestial_tour_routes_edge_wheel_and_side_buttons_without_stealing_zoom_or_drag() {
+        let (mut jwm, _, right) = jwm_with_two_monitors();
+        jwm.state.sel_mon = Some(right);
+        let mut backend = RenderSpyBackend::new();
+        backend.solar_ready = true;
+        desktop_press(&mut jwm, &mut backend, 9, 2500.);
+        desktop_press(&mut jwm, &mut backend, 4, 1921.);
+        desktop_press(&mut jwm, &mut backend, 2, 2500.);
+        desktop_press(&mut jwm, &mut backend, 4, 2035.);
+        desktop_press(&mut jwm, &mut backend, 5, 3725.);
+        desktop_press(&mut jwm, &mut backend, 4, 2036.);
+        desktop_press(&mut jwm, &mut backend, 5, 3724.);
+        desktop_press(&mut jwm, &mut backend, 8, 2550.);
+        desktop_press(&mut jwm, &mut backend, 9, 2600.);
+        desktop_press(&mut jwm, &mut backend, 3, 2400.);
+        desktop_press(&mut jwm, &mut backend, 1, 2000.);
+        desktop_press(&mut jwm, &mut backend, 9, 2000.);
+        desktop_press(&mut jwm, &mut backend, 2, 2000.);
+        assert!(backend.celestial_touring && jwm.wallpaper_drag.is_some());
+        capture_release(&mut jwm, &mut backend, 2000., 500.);
+        assert_eq!(backend.solar_returns, [(2400., 500.)]);
+        assert_eq!(
+            backend.solar_zooms,
+            [(1921., 500., 1.), (2036., 500., 1.), (3724., 500., -1.)]
+        );
+        assert_eq!(
+            backend.celestial_steps,
+            [
+                (2035., 500., true),
+                (3725., 500., false),
+                (2550., 500., false),
+                (2600., 500., true),
+            ]
+        );
+    }
+
+    #[test]
+    fn celestial_tour_accepts_whole_wheel_steps_in_the_minimum_edge_band() {
+        use crate::backend::scroll::{PointerScroll, ScrollSource};
+        let (mut jwm, mut backend) = astronomy_input_fixture();
+        let key = jwm.state.sel_mon.unwrap();
+        jwm.state.monitors[key].geometry.m_w = 400;
+        desktop_press(&mut jwm, &mut backend, 2, 200.);
+        desktop_press(&mut jwm, &mut backend, 4, 31.);
+        desktop_press(&mut jwm, &mut backend, 4, 32.);
+        for _ in 0..2 {
+            send_test_scroll(
+                &mut jwm,
+                &mut backend,
+                PointerScroll {
+                    source: ScrollSource::Wheel,
+                    v120: Some((0., 60.)),
+                    delta: (0., 7.5),
+                    device: "wheel".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            backend.celestial_steps,
+            [(31., 500., true), (10., 10., false)]
+        );
+        assert_eq!(backend.astronomy_zooms, [(32., 500., 1.)]);
+    }
+
+    #[test]
+    fn celestial_tour_releases_the_bar_on_view_or_renderer_loss() {
+        for condition in 0..5 {
+            let (mut jwm, mut backend) = astronomy_input_fixture();
+            let key = jwm.state.sel_mon.unwrap();
+            desktop_press(&mut jwm, &mut backend, 2, 800.);
+            assert!(!jwm.monitor_shows_status_bar(key));
+            match condition {
+                0 => {
+                    jwm.state.monitors[key].view_tag(2, false);
+                }
+                1 => jwm.state.sel_mon = None,
+                2 => backend.compositor_enabled = false,
+                3 => backend.celestial_touring = false,
+                _ => jwm
+                    .handle_event(
+                        &mut backend,
+                        BackendEvent::OutputPowerSet {
+                            output_name: "test".into(),
+                            on: false,
+                        },
+                    )
+                    .unwrap(),
+            }
+            jwm.reconcile_celestial_tour(&mut backend);
+            assert!(jwm.monitor_shows_status_bar(key));
+            assert!(jwm.features.celestial_tour.is_none());
+            assert!(!backend.celestial_touring);
+            assert!(jwm.layout_persist_dirty.is_none());
+        }
     }
 
     #[test]
@@ -19927,9 +20096,14 @@ impl EventHandler for Jwm {
                 | BackendEvent::OutputRemoved(_)
                 | BackendEvent::OutputChanged(_)
                 | BackendEvent::ScreenLayoutChanged
-                | BackendEvent::WindowCreated(_)
-                | BackendEvent::WindowMapped(_)
                 | BackendEvent::OutputPowerSet { .. }
+        ) {
+            self.cancel_wallpaper_drag(backend);
+            self.exit_celestial_tour(backend);
+        } else if matches!(
+            &event,
+            BackendEvent::WindowCreated(_)
+                | BackendEvent::WindowMapped(_)
                 | BackendEvent::KeyPress { .. }
         ) {
             self.cancel_wallpaper_drag(backend);
@@ -20287,6 +20461,7 @@ impl EventHandler for Jwm {
         self.process_ipc(backend);
         self.poll_config_reload(backend, now);
         self.poll_wallpaper_rotation(backend, now);
+        self.reconcile_celestial_tour(backend);
         // After the reload poll: a pending edit of the user's gets to land
         // before JWM writes its own per-tag layouts over the same file.
         self.flush_layout_persistence(backend, now);

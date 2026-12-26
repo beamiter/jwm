@@ -316,8 +316,18 @@ impl SolarCamera {
             self.azimuth = view[0].atan2(view[2]);
             self.elevation = view[1].asin();
         }
-        self.distance = radius * if body == 6 { 8.8 } else { 4.0 };
+        self.distance = Self::portrait_distance(body, radius);
         true
+    }
+
+    fn portrait_distance(body: u8, radius: f32) -> f32 {
+        radius * if body == 6 { 8.8 } else { 4.0 }
+    }
+
+    pub(crate) fn at_portrait_distance(&self, body: u8) -> bool {
+        BODY_RADII.get(usize::from(body)).is_some_and(|&radius| {
+            self.distance >= Self::portrait_distance(body, radius) * (1.0 - 1e-5)
+        })
     }
 
     pub(crate) fn zoom_body(&mut self, body: u8, steps: f64) -> bool {

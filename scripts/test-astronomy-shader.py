@@ -357,6 +357,32 @@ for es in (False,True):
  assert max(high for _,high in ImageChops.difference(neutral_a,neutral_b).getextrema())<=1,'scientific fallback invented cloud geography'
  # Compare the interiors only. Changing the presentation also changes the sky.
  interior=(int(W*.5-H*.12),int(H*.38),int(W*.5+H*.12),int(H*.62))
+ # An unmapped cloud deck has latitude bands, with no features tied to
+ # a particular longitude. Moving over a pole must change the profile.
+ for planet in (2,6,7,8):
+  equator=catalogue_image(planet,mapped=False,latitude=0).crop(interior)
+  spun=catalogue_image(planet,mapped=False,latitude=0,longitude=91).crop(interior)
+  polar=catalogue_image(planet,mapped=False,latitude=73).crop(interior)
+  spin_delta=max(ImageStat.Stat(ImageChops.difference(equator,spun)).mean)
+  tilt_delta=max(ImageStat.Stat(ImageChops.difference(equator,polar)).mean)
+  assert spin_delta<0.25 and tilt_delta>2.,('zonal reflectance',planet,spin_delta,tilt_delta)
+ # The close-up must retain rotating detail after tone mapping, while the
+ # scientific disc stays near white and the illustrative display runs warmer.
+ sun=catalogue_images[0]
+ warm=catalogue_image(0,scientific=False)
+ warm.save(ROOT/f'{kind}-illustrative-sun.png')
+ red,green,blue=ImageStat.Stat(sun.crop(interior)).mean
+ assert 190<blue<=green<=red<245 and red-blue<15,('solar exposure',red,green,blue)
+ assert ImageStat.Stat(warm.crop(interior)).mean[2]<blue-12,'solar presentation was ignored'
+ if H>=240:
+  rotated=catalogue_image(0,longitude=91)
+  delta=ImageStat.Stat(ImageChops.difference(sun,rotated).crop(interior)).mean[1]
+  assert delta>1.5,('resolved granulation did not follow the solar surface',delta)
+  # Include fractional silhouette coverage; a blend against bare sky leaves
+  # one dark pixel between the photosphere and the otherwise bright halo.
+  limb=[sun.getpixel((x,int(H/2+math.sqrt((H*.42)**2-(x+.5-W/2)**2))))[1]
+        for x in range(W) if abs(x+.5-W/2)<H*.42]
+  assert min(limb)>115,('dark seam at solar limb',min(limb))
  for planet in (2,5,6,7,8):
   art_a=catalogue_image(planet,scientific=False,mapped=False,longitude=0)
   art_b=catalogue_image(planet,scientific=False,mapped=False,longitude=91)
@@ -681,14 +707,14 @@ for es in (False,True):
  def probe_moon_relief():
   size=(2048,1024)
   original=textures['moon']
-  def frame(alpha,lights):
+  def frame(alpha,lights,zoom=8):
    image=Image.new('RGBA',size,(160,160,160,255))
    image.putalpha(alpha)
    texture=upload_filter_fixture(image)
    textures['moon']=texture
    try:
     return [layout_image(161,161,[(0,0,161,161)],materials={(0,0):'moon'},
-      body_frames={'moon':(light,(1,0,0,0,1,0,0,0,1))},body_zoom=8,sky_enabled=False)[0].convert('RGB')
+      body_frames={'moon':(light,(1,0,0,0,1,0,0,0,1))},body_zoom=zoom,sky_enabled=False)[0].convert('RGB')
       for light in lights]
    finally:
     textures['moon']=original
@@ -722,7 +748,22 @@ for es in (False,True):
   clear,blocked=centre_red(128),centre_red(wall)
   assert blocked[0]+8<clear[0],('lunar ridge casts no shadow',clear,blocked)
   assert max(abs(clear[i]-blocked[i]) for i in (1,2))<=1,('spurious lunar shadow',clear,blocked)
-  results[kind]['moon_shadows']={'flat_red':clear,'ridge_red':blocked}
+  # A distant crest ~25 samples away only intercepts the grazing ray.
+  # A higher Sun clears it and a light from the west never sees it.
+  distant=Image.new('L',size,128)
+  distant.paste(254,(1044,0,1056,size[1]))
+  grazing=[(1,0,.020),(-1,0,.020),(1,0,.12)]
+  flat_rays,ridge_rays=[[im.getpixel((80,80))[0] for im in frame(alpha,grazing)]
+                        for alpha in (128,distant)]
+  assert ridge_rays[0]+5<flat_rays[0] and ridge_rays[1:]==flat_rays[1:],('distant lunar ridge',flat_rays,ridge_rays)
+  # Both centres are on the night side. Earthshine strengthens toward
+  # new Moon, remains dimmer than direct illumination and fades at the limb.
+  phase_frame,new_frame=frame(255,[(1,0,-.08),(0,0,-1)],zoom=1)
+  quarter=phase_frame.getpixel((80,80))
+  new=new_frame.getpixel((80,80))
+  assert 0<quarter[2]<new[2]<baseline and new[0]<new[2],('lunar earthshine',quarter,new)
+  assert 0<new_frame.getpixel((142,80))[2]<new[2],'flat or clipped lunar earthshine at the limb'
+  results[kind]['moon_shadows']={'flat_red':clear,'ridge_red':blocked,'distant_red':ridge_rays,'earthshine_rgb':[quarter,new]}
   return {'flat_red':baseline,'east_west_north_south_red':lit,'dark_side_unchanged':True}
  results[kind]['moon_relief']=probe_moon_relief()
  # Radial streaks near the pole vary rapidly across spokes but little along
@@ -1046,8 +1087,20 @@ void main() {
     vec3 unused,blocked;
     air_sources(.04,0.,along,3.*AIR_H,exp(-3.),vec3(0.),0.,unused,blocked);
     value=(high-blocked)*12.;
- } else {
+ } else if(i<49) {
     value=vec3(air_mass(.01*float(i-38))/36.);
+ } else if(i<54) {
+    float z=i==49?1.:0.;
+    float altitude=i<51?0.:i==51?.004:i==52?.014:.019;
+    value=128.*earth_air(vec3(0.),z,-.8,0.,altitude,i<51,vec4(0.),0.);
+ } else {
+    // At -2 degrees a high deck is still lit. At -5 degrees it is
+    // entirely inside the shadow. Sample its source before extinction.
+    float mu=i==54?-.035:-.087;
+    vec3 fill,sunlight;
+    cloud_lighting(vec3(0.,0.,1.),vec3(0.,0.,1.),vec3(sqrt(1.-mu*mu),0.,mu),mu,
+                   vec2(0.),vec4(0.,1.,0.,1.),fill,sunlight);
+    value=12.*(fill+sunlight);
  }
  frag_color=vec4(value,1.);
 }
@@ -1060,12 +1113,14 @@ void main() {
  disable(0x0C11)
  change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
  unif1i(loc(atm_program,b'cloud_map'),1)
- probe_count=49
+ probe_count=56
  gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
  pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
  air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
  change_layers(clouds)
  assert air[24][0]>35 and max(air[25])<=1,('night cloud extinction',air[24:26])
+ assert 0<air[49][1]<air[50][1]<air[51][1]<air[52][1]<255 and max(air[53])==0,('nightglow shell',air[49:54])
+ assert air[54][0]>air[54][2]+40 and 0<air[55][0]<air[55][2]<air[54][2],('cloud sunset',air[54:56])
  # Walk both directions from each midpoint and accumulate 32 orders
  # independently of the shader's closed-form three-layer solution.
  def cloud_orders(column,beam):
@@ -1174,7 +1229,8 @@ void main() {
  gl('glUseProgram',None,[U])(prog)
  results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
    'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:26],
-   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35],'tangent_exchange':air[35:38],'spherical_column':air[38:49]}
+   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35],'tangent_exchange':air[35:38],'spherical_column':air[38:49],
+   'nightglow_scaled':air[49:54],'cloud_sunset_scaled':air[54:56]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.
@@ -1826,6 +1882,15 @@ void main() {
   lit_instant=BASE+4*3600 if body=='earth' else BASE+11*86400+16*3600
   low_image=cosmos_image(body+'-zoom-base',poses['centre'],body=body,zoom=8,detail=0,instant=lit_instant)
   textures[body]=high_texture
+  # Include both limbs and the terminator in the same near-field
+  # comparison. The production sky is visible through the atmosphere.
+  near_instant=BASE+34*3600 if body=='earth' else BASE+4.43*86400
+  near_pose=panorama_frame(width=1280,height=800)
+  near=layout_image(1280,800,[(0,0,1280,800)],materials={(0,0):body},instant=near_instant,
+                    panorama=near_pose,body_zoom=1.6,moon_rotating=False)[0]
+  filename=f'{kind}-{body}-terminator.png'
+  near.save(ROOT/filename)
+  cosmos_frames.append({'file':filename,'body':body,'body_zoom':1.6,'fov_degrees':near_pose[0],'mapped':True})
   high_image=cosmos_image(body+'-zoom-detail',poses['centre'],body=body,zoom=8,detail=0,instant=lit_instant)
   grain_image=cosmos_image(body+'-zoom-material',poses['centre'],body=body,zoom=8,instant=lit_instant)
   delta=ImageChops.difference(low_image,high_image)

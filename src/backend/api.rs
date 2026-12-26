@@ -4478,6 +4478,19 @@ pub trait CompositorControl: Send {
         self.compositor_refresh_wallpapers();
     }
 
+    /// Start a temporary scene override at the pointer, or discard it.
+    fn compositor_celestial_tour(&mut self, _x: f64, _y: f64, _active: bool) -> bool {
+        false
+    }
+
+    fn compositor_celestial_touring(&self) -> bool {
+        false
+    }
+
+    fn compositor_celestial_step(&mut self, _x: f64, _y: f64, _forward: bool) -> bool {
+        false
+    }
+
     /// Begin a gesture on a rendered, powered Earth/Moon or its sky panorama.
     /// The compositor captures the displayed target; the WM owns the grab and
     /// routes ordered pointer events without re-targeting during the gesture.

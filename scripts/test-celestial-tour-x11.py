@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Exercise JWM's celestial tour with XTEST and read back the composited Xvfb screen.
+
+Requires a built jwm, Xvfb/GLX, Mesa, xdotool, xmessage, dbus-run-session,
+Pillow with XCB, cc and X11/Xext headers. Only the monitor's power report is
+stubbed, since Xvfb lacks DPMS. JWM manages a cyan X11 test bar in place of
+a separately built frontend. No login display, session bus or config is used.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from PIL import Image, ImageChops, ImageGrab, ImageStat
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("private_desktop", ROOT / "eva/tests/desktop-ipc.py")
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
+ASSETS = ROOT / "assets/astronomy"
+
+# Production fails closed on unknown power. Give just the test compositor
+# a powered display, without changing production policy or the X server.
+POWER_ON = b"""
+#include <X11/Xlib.h>
+#include <X11/extensions/dpms.h>
+Bool DPMSQueryExtension(Display *d, int *event, int *error) {
+    *event = *error = 0;
+    return True;
+}
+Bool DPMSCapable(Display *d) { return True; }
+Status DPMSInfo(Display *d, CARD16 *level, BOOL *enabled) {
+    *level = DPMSModeOn;
+    *enabled = True;
+    return 1;
+}
+"""
+
+
+def difference(a, b):
+    return sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3
+
+
+def bright_area(image):
+    # The self-luminous Sun is independent of the test host's date and timezone.
+    return sum(image.getchannel("R").histogram()[160:])
+
+
+def run_case(args, backend, work, children):
+    env = FIXTURE.isolated_environment()
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME",
+                 "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        (work / name).mkdir(mode=0o700)
+        env[name] = str(work / name)
+    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx", JWM_DESKTOP_CLOCK="0",
+               DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
+    env["DISPLAY"] = children.display("Xvfb", env, work)
+    (work / "XDG_DATA_HOME/jwm").mkdir()
+    (work / "XDG_DATA_HOME/jwm/astronomy").symlink_to(ASSETS)
+    ipc = work / "XDG_RUNTIME_DIR/jwm-ipc.sock"
+    power = work / "power-on.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", power, "-x", "c", "-"],
+                   input=POWER_ON, env=env, check=True, timeout=30)
+    bar = work / "tour-test-bar"
+    bar.write_text('#!/bin/sh\nunset LD_PRELOAD\nexec xmessage -name tour-test-bar '
+                   '-title tour-test-bar -geometry 1280x42+0+0 -background cyan -buttons "" "JWM"\n')
+    bar.chmod(0o700)
+    env["PATH"] = str(work) + os.pathsep + env["PATH"]
+    jwm = [args.jwm.resolve(), "--backend", backend]
+    subprocess.run([*jwm, "--gen-config"], env=env, check=True, timeout=10)
+    config = work / "XDG_CONFIG_HOME/jwm/config_x11.toml"
+    text = FIXTURE.disable_desktop_shell(config.read_text())
+    for section, key, value in [
+        ("status_bar", "name", bar.name),
+        ("status_bar", "show_bar", True),
+        ("behavior", "compositor_api", "glx"),
+        ("behavior", "wallpaper_effect", "astronomy"),
+        ("behavior", "wallpaper_astronomy_scene", "sun"),
+        ("behavior", "wallpaper_colors", False),
+    ]:
+        text = FIXTURE.edit_setting(text, section, key, json.dumps(value))
+    config.write_text(text)
+    wm = children.spawn(["dbus-run-session", "--", "env", f"LD_PRELOAD={power}", *jwm],
+                        env, work / "jwm.log")
+    evidence = args.evidence_dir and args.evidence_dir / backend
+    if evidence:
+        evidence.mkdir(parents=True, exist_ok=True)
+
+    def click(x, button):
+        subprocess.run(["xdotool", "mousemove", str(x), "400", "click", str(button)],
+                       env=env, check=True, timeout=10)
+
+    def has_caption(frame):
+        # The short gold rule precedes the title, independent of host fonts.
+        region = frame.crop((66, 600, 114, 616))
+        return sum(1 for r, g, b in region.getdata()
+                   if r > 210 and r > g + 25 and g > b + 40) > 30
+
+    def sample(label, matches, bar_visible=False, delay=0, caption=None):
+        # Exclude the bar, edges and corners from scene comparisons. Require
+        # several settled samples so a fade cannot count as a second scene.
+        time.sleep(delay)
+        previous = None
+        stable = 0
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and wm.poll() is None:
+            frame = ImageGrab.grab(xdisplay=env["DISPLAY"]).convert("RGB")
+            red, green, blue = ImageStat.Stat(frame.crop((250, 16, 1030, 35))).mean
+            cyan = min(green, blue) > red + 90
+            image = frame.crop((240, 80, 1040, 720)).resize((160, 128), Image.Resampling.BOX)
+            settled = previous is not None and difference(image, previous) < 1.0
+            previous = image
+            identified = caption is None or has_caption(frame) == caption
+            stable = stable + 1 if cyan == bar_visible and settled and identified and matches(image) else 0
+            if stable >= 3 and ipc.is_socket():
+                try:
+                    state = FIXTURE.query(ipc, "get_show_bar")
+                except (ConnectionRefusedError, TimeoutError):
+                    continue
+                if state["bar_visible"] == bar_visible and state["show_bar"]:
+                    if evidence:
+                        frame.save(evidence / f"{label}.png")
+                    print(f"{backend} {label}  bright={bright_area(image)}  bar={cyan}", flush=True)
+                    return image
+            time.sleep(.16)
+        raise AssertionError(f"{backend} failed to display {label} with bar={bar_visible}")
+
+    sun = sample("00-start", lambda image: bright_area(image) > 8000, True)
+    if FIXTURE.query(ipc, "get_version")["backend"] != backend:
+        raise AssertionError("unexpected backend")
+    click(640, 2)
+    sample("01-immersive", lambda image: difference(sun, image) < 5, caption=True)
+    if args.all:
+        sample("01-clean", lambda image: difference(sun, image) < 5, caption=False)
+    click(640, 4)
+    sample("02-zoom", lambda image: bright_area(image) > bright_area(sun) * 1.12)
+    click(640, 5)
+    sample("03-unzoom", lambda image: difference(sun, image) < 5)
+    click(1270, 4)
+    mercury = sample("04-forward", lambda image: difference(sun, image) > 50
+                     and ImageStat.Stat(image.convert("L")).stddev[0] > 4)
+    click(10, 5)
+    sample("05-back", lambda image: difference(sun, image) < 5)
+
+    if args.all:
+        # Start at Sun, walk the remaining catalogue and verify the wrap.
+        fields = [row["id"] for row in json.loads((ASSETS / "deep-sky-catalog.json").read_text())]
+        names = ["mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune",
+                 "galaxy", *fields, "earth", "solar-system", "moon", "sun"]
+        previous = sun
+        for index, name in enumerate(names, 1):
+            click(1270, 4)
+            current = sample(f"tour-{index:02}-{name}",
+                             lambda image: difference(previous, image) > 2.0,
+                             delay=1.6 if name in fields else .55, caption=True)
+            if (name == "sun") != (difference(sun, current) < 5):
+                raise AssertionError(f"unexpected wrap at {name}")
+            if name == "solar-system":
+                # The default camera points at the Sun. Approach the body
+                # under that pixel, then back out to the original system.
+                click(640, 4)
+                # A crossfade or a cut does not progressively expand the disc.
+                # Capture a genuine intermediate view with a resolved limb.
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    frame = ImageGrab.grab(xdisplay=env["DISPLAY"]).convert("RGB")
+                    red = frame.getchannel("R")
+                    if red.getpixel((740, 400)) > 170 and red.getpixel((890, 400)) < 60:
+                        if evidence:
+                            frame.save(evidence / "solar-approach.png")
+                        break
+                    time.sleep(.025)
+                else:
+                    raise AssertionError("no intermediate solar approach")
+                sample("solar-focus", lambda image: difference(current, image) > 6, caption=True)
+                click(640, 5)
+                sample("solar-return", lambda image: difference(current, image) < 5, delay=1.4, caption=True)
+            previous = current
+
+    # Leave from a different scene. This checks restoration independent of
+    # the backward wheel action and exercises a mouse side button too.
+    click(640, 9)
+    sample("06-side-button", lambda image: difference(mercury, image) < 5)
+    click(640, 2)
+    sample("07-restored", lambda image: difference(sun, image) < 5, True, caption=False)
+    FIXTURE.command(ipc, "quit", {})
+    if wm.wait(timeout=10) != 0 or config.read_text() != text:
+        raise AssertionError("WM did not quit cleanly or rewrote the configuration")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jwm", type=Path, default=ROOT / "target/debug/jwm")
+    parser.add_argument("--backend", choices=("x11rb", "xcb", "both"), default="both")
+    parser.add_argument("--all", action="store_true", help="walk the complete scene and deep-sky catalogue")
+    parser.add_argument("--evidence-dir", type=Path, help="save full Xvfb frames by backend")
+    args = parser.parse_args()
+    for backend in ("x11rb", "xcb") if args.backend == "both" else (args.backend,):
+        with tempfile.TemporaryDirectory(prefix="jwm-tour-") as directory:
+            work = Path(directory)
+            children = FIXTURE.Children()
+            try:
+                run_case(args, backend, work, children)
+                print(f"PASS {backend} celestial tour", flush=True)
+            except Exception:
+                log = work / "jwm.log"
+                if log.exists():
+                    print(log.read_text(errors="replace")[-3000:])
+                raise
+            finally:
+                children.close()
+
+
+if __name__ == "__main__":
+    main()

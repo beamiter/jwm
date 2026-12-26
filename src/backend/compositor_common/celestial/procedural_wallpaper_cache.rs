@@ -177,6 +177,12 @@ impl ProceduralFrameCache {
         }
     }
 
+    pub(super) fn texture(&self) -> Option<glow::Texture> {
+        self.target
+            .filter(|_| self.valid)
+            .map(|(_, texture)| texture)
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.valid && self.target.is_some()
     }

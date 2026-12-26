@@ -6679,6 +6679,19 @@ fn x11_presented_scene_preserves_drawable_precision_and_partial_repairs() {
         )
         .expect("8-bit EGL pbuffer");
         assert!(egl::make_current(h.display, surface, surface, h.context));
+        // A desktop context first bound without a surface can retain GL_NONE
+        // on NVIDIA after the pbuffer is attached. Enable its colour buffer
+        // before testing the actual snapshot blit and partial repairs.
+        if matches!(api, GlApi::GlCore33) {
+            unsafe {
+                if h.gl.get_parameter_i32(glow::DRAW_BUFFER) as u32 == glow::NONE {
+                    h.gl.draw_buffer(glow::BACK);
+                }
+                if h.gl.get_parameter_i32(glow::READ_BUFFER) as u32 == glow::NONE {
+                    h.gl.read_buffer(glow::BACK);
+                }
+            }
+        }
         // EGL defers destruction while the pbuffer is current. The harness
         // unbinds it even if the assertions below unwind.
         assert!(egl::destroy_surface(h.display, surface));

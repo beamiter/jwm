@@ -1,4 +1,6 @@
 //! Fixed-cost solar system; optional bundled surface/cloud/sky maps load off-thread.
+#[path = "solar_flight.rs"]
+mod solar_flight;
 use super::*;
 use crate::backend::compositor_common::{
     animated_wallpaper::{
@@ -17,6 +19,7 @@ use crate::backend::compositor_common::{
     },
 };
 use glow::HasContext;
+use solar_flight::Flight;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 const VERTEX: &str = "#version 330 core\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
@@ -79,6 +82,14 @@ impl SolarNavigation {
         projection.centers = centers;
         projection.body_axes = geometry.map(|g| g.axes);
         projection.focus = self.focus;
+        if self.focus.is_none() {
+            // At the home distance the outer orbit plus Neptune subtends
+            // ~29 degrees. Leave room at both edges on narrower displays.
+            // Apply this before the user's lens multiplier so zoom stays
+            // continuous and picking uses the same fitted projection.
+            let aspect = viewport[0] as f32 / viewport[1].max(1) as f32;
+            projection.focal = (0.84 * aspect.max(1.)).min(1.5) * (default_lens / lens);
+        }
         projection
     }
 }
@@ -153,7 +164,7 @@ struct SolarProgram {
 }
 #[derive(Default)]
 pub(super) struct SolarSystemWallpaper {
-    cache: procedural_wallpaper_cache::ProceduralFrameCache,
+    pub(super) cache: procedural_wallpaper_cache::ProceduralFrameCache,
     enabled: bool,
     powered: bool,
     failed: bool,
@@ -184,6 +195,7 @@ pub(super) struct SolarSystemWallpaper {
     sky_pending: Option<wallpaper::DeferredWallpaperLoad>,
     sky_texture: Option<glow::Texture>,
     sky_path: Option<String>,
+    using_shared_sky: bool,
     planet_requested: bool,
     planet_pending: [Option<wallpaper::DeferredWallpaperLoad>; 7],
     planet_textures: [Option<glow::Texture>; 7],
@@ -192,6 +204,7 @@ pub(super) struct SolarSystemWallpaper {
 }
 #[derive(Default)]
 struct SolarView {
+    flight: Option<Flight>,
     navigation: SolarNavigation,
     frame_navigation: SolarNavigation,
     overview: Option<SolarNavigation>,
@@ -227,12 +240,30 @@ impl SolarView {
             return false;
         }
         self.frame_navigation = self.navigation;
-        self.interaction_pending = false;
+        if self
+            .flight
+            .as_mut()
+            .is_some_and(|flight| flight.advance(now))
+        {
+            self.flight = None;
+        }
+        self.interaction_pending = self.flight.is_some();
         self.interaction_after = Some(now + INTERACTION_INTERVAL);
         true
     }
 
+    fn reverse_flight(&mut self) {
+        if let Some(flight) = &mut self.flight {
+            flight.reverse(Instant::now());
+            (self.navigation, self.overview) = flight.destination();
+            self.request_interaction();
+        }
+    }
+
     fn begin_drag(&mut self, point: [f64; 2]) -> bool {
+        if self.flight.is_some() {
+            return false;
+        }
         let Some(presented) = self.presented else {
             return false;
         };
@@ -403,6 +434,36 @@ impl SolarView {
         }
     }
 
+    // In a tour the wheel can enter a pointed body and back out through
+    // its initial portrait distance, preserving the exact overview camera.
+    fn wheel_focus(&mut self, point: [f64; 2], steps: f64) -> bool {
+        let Some(shown) = self.presented else {
+            return false;
+        };
+        if !steps.is_finite() || self.drag.is_some() {
+            return false;
+        }
+        // A second tick may beat presentation even with motion disabled.
+        // Never feed that tick to ordinary zoom on the previous projection.
+        if self.navigation.focus != shown.navigation.focus {
+            return true;
+        }
+        let Some(body) = shown.projection.pick(point[0], point[1]) else {
+            return false;
+        };
+        match shown.navigation.focus {
+            None if steps > 0. => self.focus_body(body, &shown.projection.phases),
+            Some(focus)
+                if steps < 0.
+                    && focus == body
+                    && self.navigation.camera.at_portrait_distance(body) =>
+            {
+                self.leave_closeup()
+            }
+            _ => false,
+        }
+    }
+
     fn zoom(&mut self, point: [f64; 2], steps: f64) -> bool {
         if !steps.is_finite()
             || self.drag.is_some()
@@ -457,6 +518,7 @@ impl SolarView {
     }
 
     fn suspend_interaction(&mut self) {
+        self.flight = None;
         self.drag = None;
         self.frame_navigation = self.navigation;
         self.interaction_pending = false;
@@ -569,6 +631,44 @@ impl SolarSystemWallpaper {
         for view in self.views.values_mut() {
             view.suspend_interaction();
         }
+    }
+
+    pub(super) fn tour_at(&self, point: [f64; 2]) -> Option<&CelestialCanvas> {
+        let entry = self.presented_at(point)?;
+        self.tour_canvases()
+            .find(|c| c.group_key == entry.group_key && c.canvas.clip == entry.draw.clip)
+    }
+
+    pub(super) fn tour_canvases(&self) -> impl Iterator<Item = &CelestialCanvas> {
+        self.canvases
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.canvas_visible(*i))
+            .map(|(_, c)| c)
+    }
+
+    pub(super) fn settled_focus(&self, group: &str) -> Option<Option<u8>> {
+        let view = self.views.get(group)?;
+        view.flight.is_none().then_some(view.frame_navigation.focus)
+    }
+
+    pub(super) fn stop_flights(&mut self) {
+        for view in self.views.values_mut() {
+            if view.flight.take().is_some() {
+                view.request_interaction();
+            }
+        }
+    }
+
+    pub(super) fn tour_ready(&self) -> bool {
+        self.cache.valid()
+            && self.rendered
+            && self.sky_pending.is_none()
+            && self.planet_pending.iter().all(Option::is_none)
+    }
+
+    pub(super) fn tour_visible(&self) -> bool {
+        self.enabled && self.powered && !self.failed && !self.fully_occluded()
     }
 
     fn presented_at(&self, point: [f64; 2]) -> Option<&SolarCanvasPresentation> {
@@ -809,7 +909,7 @@ impl CelestialWallpapers {
             == SolarSystemWallpaper::resolve_canvases(
                 (self.screen_w, self.screen_h),
                 &a.output_identities,
-                cfg.behavior(),
+                self.effective_behavior(cfg.behavior()),
             )
             && a.enabled
             && a.powered
@@ -819,7 +919,12 @@ impl CelestialWallpapers {
             && a.layout_screen == (self.screen_w, self.screen_h)
     }
     pub(crate) fn solar_system_begin_drag(&mut self, x: f64, y: f64) -> bool {
-        self.solar_system_interactive() && self.solar_system_wallpaper.begin_drag([x, y])
+        self.solar_system_interactive()
+            && !self
+                .solar_system_wallpaper
+                .presented_at([x, y])
+                .is_some_and(|e| self.transition.covers(e.draw.clip))
+            && self.solar_system_wallpaper.begin_drag([x, y])
     }
     pub(crate) fn solar_system_abort_drag(&mut self) {
         self.solar_system_wallpaper.abort_drag();
@@ -836,13 +941,104 @@ impl CelestialWallpapers {
     }
     pub(crate) fn solar_system_end_drag(&mut self, activate_click: bool) {
         let activate_click = activate_click && self.solar_system_interactive();
+        let clicked = activate_click
+            .then(|| {
+                self.solar_system_wallpaper
+                    .active_drag
+                    .as_ref()
+                    .map(|(key, _)| key.clone())
+            })
+            .flatten();
         self.solar_system_wallpaper.end_drag(activate_click);
+        if let Some(key) = clicked {
+            self.fly_to_solar_view(&key);
+        }
     }
+    fn fly_to_solar_view(&mut self, key: &str) {
+        let Some(tour) = &self.tour else { return };
+        let a = &mut self.solar_system_wallpaper;
+        if !tour.motion_enabled()
+            || !a
+                .canvases
+                .iter()
+                .any(|c| c.group_key == key && c.connector == tour.connector)
+        {
+            return;
+        }
+        let fade = tour.fade_duration().min(Duration::from_millis(240));
+        let Some(view) = a.views.get_mut(key) else {
+            return;
+        };
+        let Some(shown) = view.presented else { return };
+        if let Some(flight) = Flight::new(shown.navigation, view.navigation, shown.projection, fade)
+        {
+            view.flight = Some(flight);
+            if !flight.returning && !fade.is_zero() {
+                self.start_transition(key, true, true, fade);
+            }
+            self.needs_render = true;
+        }
+    }
+
     pub(crate) fn solar_system_zoom(&mut self, x: f64, y: f64, steps: f64) -> bool {
-        self.solar_system_interactive() && self.solar_system_wallpaper.zoom([x, y], steps)
+        if !self.solar_system_interactive() {
+            return false;
+        }
+        let a = &mut self.solar_system_wallpaper;
+        if let Some(tour) = self.tour.as_ref()
+            && a.active_drag.is_none()
+            && let Some(entry) = a.presented_at([x, y]).cloned()
+            && a.canvases
+                .iter()
+                .any(|c| c.connector == tour.connector && c.group_key == entry.group_key)
+        {
+            let point = a.local_point(&entry.draw, [x, y]);
+            if let Some(view) = a.views.get_mut(&entry.group_key) {
+                if let Some(flight) = view.flight {
+                    if steps.is_finite() && steps != 0. && (steps > 0.) == flight.returning {
+                        view.reverse_flight();
+                    }
+                    return true;
+                }
+                if self.transition.covers(entry.draw.clip) {
+                    return true;
+                }
+                view.presented = Some(entry.presented);
+                if view.wheel_focus(point, steps) {
+                    self.fly_to_solar_view(&entry.group_key);
+                    return true;
+                }
+            }
+        }
+        a.zoom([x, y], steps)
     }
     pub(crate) fn solar_system_leave_closeup(&mut self, x: f64, y: f64) -> bool {
-        self.solar_system_interactive() && self.solar_system_wallpaper.leave_closeup_at([x, y])
+        if !self.solar_system_interactive() {
+            return false;
+        }
+        let a = &mut self.solar_system_wallpaper;
+        let Some((key, clip)) = a
+            .presented_at([x, y])
+            .map(|e| (e.group_key.clone(), e.draw.clip))
+        else {
+            return false;
+        };
+        if let Some(view) = a.views.get_mut(&key)
+            && let Some(flight) = view.flight
+        {
+            if !flight.returning {
+                view.reverse_flight();
+            }
+            return true;
+        }
+        if self.transition.covers(clip) {
+            return true;
+        }
+        if !a.leave_closeup_at([x, y]) {
+            return false;
+        }
+        self.fly_to_solar_view(&key);
+        true
     }
 
     pub(crate) fn solar_system_camera_delta(
@@ -862,6 +1058,7 @@ impl CelestialWallpapers {
         for view in self.solar_system_wallpaper.views.values_mut() {
             if view.navigation.camera.delta(azimuth, elevation, zoom_steps) {
                 view.navigation.orbit = None;
+                view.flight = None;
                 view.camera_dirty = true;
                 self.needs_render = true;
             }
@@ -971,8 +1168,16 @@ impl CelestialWallpapers {
             if enabled && a.cloud_texture.is_none() {
                 a.cloud_pending = Self::load_earth_layers_async();
             }
+        }
+        // Both shaders use the same packed atlas. Borrow its current binding,
+        // never its ownership. Fall back to the Solar loader for legacy setups.
+        let shared_sky =
+            enabled && a.sky_texture.is_none() && self.astronomy_wallpaper.sky_texture().is_some();
+        if toggled || a.using_shared_sky != shared_sky {
+            a.using_shared_sky = shared_sky;
             a.sky_pending = None;
-            if enabled && a.sky_texture.is_none() {
+            changed = true;
+            if enabled && !shared_sky && a.sky_texture.is_none() {
                 if let Some(path) =
                     crate::backend::compositor_common::animated_wallpaper::resolve_sky_texture()
                 {
@@ -1008,13 +1213,22 @@ impl CelestialWallpapers {
             spin_rate,
         );
         changed |= a.update_frame_clock(now);
-        for view in a.views.values_mut() {
+        let mut returning = None;
+        for (key, view) in &mut a.views {
             if std::mem::take(&mut view.camera_dirty) {
                 view.frame_navigation = view.navigation;
                 changed = true;
             }
             if a.powered && !occluded {
+                let active = view.flight;
                 changed |= view.advance_interaction(now);
+                if let Some(flight) = active
+                    && flight.returning
+                    && view.flight.is_none()
+                    && !flight.fade.is_zero()
+                {
+                    returning = Some((key.clone(), flight.fade));
+                }
             }
         }
         let unix = crate::backend::compositor_common::animated_wallpaper::wall_clock_seconds(
@@ -1033,10 +1247,15 @@ impl CelestialWallpapers {
         }
         a.frame_changed = changed;
         a.sample_spin_for_frame();
-        if a.frame_changed {
-            a.cache.invalidate();
+        // Restore the neighbouring planets and orbit guides only after the
+        // isolated body has reached its original place in the overview.
+        if let Some((key, fade)) = returning {
+            self.start_transition(&key, true, true, fade);
         }
-        a.frame_changed
+        if changed {
+            self.solar_system_wallpaper.cache.invalidate();
+        }
+        changed
     }
     pub(super) fn draw_solar_system_wallpaper(
         &mut self,
@@ -1353,7 +1572,13 @@ impl CelestialWallpapers {
                     p.cloud_enabled.as_ref(),
                     a.cloud_texture,
                 ),
-                (2, p.sky_map.as_ref(), p.sky_enabled.as_ref(), a.sky_texture),
+                (
+                    2,
+                    p.sky_map.as_ref(),
+                    p.sky_enabled.as_ref(),
+                    a.sky_texture
+                        .or_else(|| self.astronomy_wallpaper.sky_texture()),
+                ),
             ] {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, texture);
@@ -1381,7 +1606,9 @@ impl CelestialWallpapers {
                 };
                 let draw = entry.canvas.clone();
                 let viewport = draw.size.map(|v| v as u32);
-                let projection = if geometry.is_some() {
+                let projection = if let Some(flight) = view.flight {
+                    flight.projection(viewport, phases, geometry)
+                } else if geometry.is_some() {
                     view.frame_navigation
                         .projection_with_geometry(viewport, phases, geometry)
                 } else {
@@ -1575,6 +1802,25 @@ mod tests {
         assert!(a.fully_occluded());
         assert!(!a.views["left"].interaction_pending);
         assert!(a.active_drag.is_none());
+    }
+
+    #[test]
+    fn overview_leaves_room_for_neptune_across_display_shapes() {
+        for viewport in [[1920, 1080], [1280, 800], [800, 600], [640, 920]] {
+            let navigation = SolarNavigation::default();
+            for step in 0..96 {
+                let phases = [step as f32 * std::f32::consts::TAU / 96.; 8];
+                let p = navigation.projection(viewport, phases);
+                let center = p.center(8).unwrap();
+                for side in [-1., 1.] {
+                    let edge =
+                        std::array::from_fn(|i| center[i] + side * p.basis[i] * BODY_RADII[8]);
+                    let [x, y] = p.project(edge).unwrap();
+                    let [w, h] = viewport.map(f64::from);
+                    assert!(x > 0.02 * w && x < 0.98 * w && y > 0. && y < h);
+                }
+            }
+        }
     }
 
     fn visible_scene() -> SolarView {
@@ -1969,6 +2215,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tour_burst_does_not_cancel_an_unpresented_entry_or_return() {
+        let mut view = visible_scene();
+        let overview = view.navigation;
+        let point = [399.5, 299.5];
+        assert!(view.wheel_focus(point, 1.));
+        let closeup = view.navigation;
+        assert!(closeup.focus.is_some());
+        assert!(view.wheel_focus(point, 1.));
+        assert_eq!(view.navigation, closeup);
+        show_navigation(&mut view, Instant::now(), 0.);
+        assert!(view.wheel_focus(point, -1.));
+        assert!(view.wheel_focus(point, -1.));
+        assert_eq!(view.navigation, overview);
+    }
+
+    #[test]
+    fn tour_wheel_focus_uses_presented_body_and_restores_overview_after_zoom() {
+        let mut view = visible_scene();
+        let overview = view.navigation;
+        let point = [399.5, 299.5];
+        assert!(!view.wheel_focus([5., 5.], 1.));
+        assert!(view.wheel_focus(point, 1.));
+        assert!(view.navigation.focus.is_some());
+        let now = Instant::now();
+        show_navigation(&mut view, now, 0.);
+        assert!(view.zoom(point, 2.));
+        assert!(!view.wheel_focus(point, -1.));
+        assert!(view.zoom(point, -2.));
+        assert!(view.wheel_focus(point, -1.));
+        assert_eq!(view.navigation, overview);
     }
 
     #[test]

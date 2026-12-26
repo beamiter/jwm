@@ -159,7 +159,7 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  if(body==1&&mercury_enabled!=0)return textureGrad(mercury_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==2&&venus_enabled!=0)return textureGrad(venus_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==4&&mars_enabled!=0)return textureGrad(mars_map,mapped_uv,mapped_dx,mapped_dy).rgb;
- if(body==5&&jupiter_enabled!=0)return textureGrad(jupiter_map,mapped_uv,mapped_dx,mapped_dy).rgb;
+ if(body==5&&jupiter_enabled!=0)return planet_mapped_color(body,jupiter_map,mapped_uv,mapped_dx,mapped_dy);
  if(body==6&&saturn_enabled!=0)return textureGrad(saturn_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==7&&uranus_enabled!=0)return textureGrad(uranus_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==8&&neptune_enabled!=0)return textureGrad(neptune_map,mapped_uv,mapped_dx,mapped_dy).rgb;
@@ -168,16 +168,13 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
   // Until an observed map is available, expose an approximate mean appearance
   // instead of inventing named terrain, storms or crater geometry.
   if(body==1)return vec3(.44,.42,.40);
-  if(body==2)return vec3(.91,.87,.75);
   if(body==4)return vec3(.57,.30,.16);
   if(body==5)return vec3(.78,.68,.54);
-  // Low-contrast zonal cloud reflectance is an analytic display material, not
-  // a synthetic storm map. Missing observations never acquire named terrain.
-  float latitude=asin(clamp(q.y,-1.,1.));
-  float zonal=cos(latitude*14.)*(1.-smoothstep(.15,.7,footprint*14.));
-  if(body==6)return vec3(.85,.80,.68)*(1.+.035*zonal);
-  if(body==7)return vec3(.61,.78,.80)*(1.+.010*zonal);
-  return vec3(.46,.67,.77)*(1.+.020*zonal);
+  // Keep the solar view's exposure while sharing the globe's latitude
+  // profile. The solar material path expects encoded reflectance.
+  vec3 mean=body==2 ? vec3(.91,.87,.75) : body==6 ? vec3(.85,.80,.68)
+           : body==7 ? vec3(.61,.78,.80) : vec3(.46,.67,.77);
+  return mean*pow(planet_zonal_reflectance(body,q,footprint),vec3(1./2.2));
  }
  float fine=body==1?fbm(q*12.):0.;
  if(body==1){float rocks=fbm(q*5.);float craters=crater_detail(q,footprint);return mix(vec3(.20,.18,.17),vec3(.55,.50,.43),rocks)*(.88+.18*fine+.27*detail+.45*craters);}
@@ -376,6 +373,40 @@ bool body_candidate(int body,vec3 offset,vec3 ray,float angular_pixel){
  vec3 miss=cross(offset,ray);
  return dot(miss,miss)<=bound*bound+2e-5*distance2;
 }
+// Filter each guide in framebuffer pixels. A fixed world-space band vanishes
+// at grazing angles and changes thickness as the camera lens moves.
+float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float pixels){
+ float width=max(1.,pixels/1080.);
+ float coverage=0.;
+ for(int i=0;i<8;i++){
+  // Match center() in both modes, including the small illustrative tilt.
+  vec3 u=ephemeris_enabled!=0?ellipse_u[i]:vec3(orbit[i],0.,0.);
+  vec3 v=ephemeris_enabled!=0?ellipse_v[i]:vec3(0.,.025*float(i+1),orbit[i]);
+  vec3 eye=camera_eye-(ephemeris_enabled!=0?ellipse_centers[i]:vec3(0));
+  // An edge-on conic approaches a double line. Reject rays outside the
+  // orbit's bounding sphere so its filter cannot run past the two ends.
+  float radius2=max(dot(u,u),dot(v,v));
+  float bound=sqrt(radius2)+1.5*width*angular_pixel*length(eye);
+  vec3 miss=cross(eye,ray);
+  if(dot(miss,miss)>bound*bound)continue;
+  vec3 normal=cross(u,v);
+  float den=dot(ray,normal),height=-dot(eye,normal);
+  if(den*height<=0.)continue;
+  // Evaluate the projected ellipse implicitly. Multiplying the intersection
+  // point by den avoids dividing by a near-zero ray/plane cosine. The ellipse
+  // basis is orthogonal, so the two dual vectors give unit-circle coordinates.
+  vec3 point=eye*den+ray*height;
+  vec3 du=u/dot(u,u),dv=v/dot(v,v);
+  vec2 q=vec2(dot(point,du),dot(point,dv));
+  float f=dot(q,q)-den*den;
+  vec3 radial=q.x*du+q.y*dv;
+  vec3 gradient=2.*(height*radial+normal*(dot(eye,radial)-den));
+  vec2 slope=vec2(dot(gradient,ray_dx),dot(gradient,ray_dy));
+  float support2=1.8*width*width*dot(slope,slope);
+  if(f*f<support2)coverage=max(coverage,1.-f*f/support2);
+ }
+ return coverage*coverage;
+}
 vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  needs_aa=false;
  vec3 ring_normal=body_axis(6);
@@ -423,24 +454,8 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  vec4 upper_cloud=vec4(0.);
  float cloud_shadow=0.;
  vec3 color=body<0?stars(ray,ray_dx,ray_dy):vec3(0);
- // Each ellipse uses the same date-derived plane, apsides and display scale
- // as its planet. This avoids circular guides beneath inclined true positions.
- if(focus_enabled!=0){}else if(ephemeris_enabled!=0){
-  float guide=0.;
-  for(int i=0;i<8;i++){
-   vec3 u=ellipse_u[i],v=ellipse_v[i],normal=normalize(cross(u,v));
-   float denominator=dot(ray,normal);
-   if(abs(denominator)<.00001)continue;
-   float t=dot(ellipse_centers[i]-camera_eye,normal)/denominator;
-   if(t<=0.||t>=nearest)continue;
-   vec3 q=camera_eye+ray*t-ellipse_centers[i];
-   vec2 elliptic=vec2(dot(q,u)/dot(u,u),dot(q,v)/dot(v,v));
-   float separation=abs(length(elliptic)-1.)*min(length(u),length(v));
-   float width=max(.004,t/pixels*.38);
-   guide=max(guide,exp(-pow(separation/width,2.)));
-  }
-  color+=vec3(.003,.005,.008)*guide;
- }else if(abs(ray.y)>.0001){float t=-camera_eye.y/ray.y;if(t>0.&&t<nearest){vec3 p=camera_eye+ray*t;float r=length(p.xz);float width=max(.004,t/pixels*.38);float guide=0.;for(int i=0;i<8;i++)guide=max(guide,exp(-pow((r-orbit[i])/width,2.)));color+=vec3(.003,.005,.008)*guide;}}
+ if(body<0&&focus_enabled==0)
+  color+=vec3(.026,.050,.081)*orbit_coverage(ray,ray_dx,ray_dy,angular_pixel,pixels);
  if(body>=0){
   vec3 c=center(body),p=camera_eye+ray*nearest,offset=p-c;
   vec3 n=normalize(spheroid_metric(offset,body_axis(body),polar_ratio[body]));
@@ -484,7 +499,10 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
    }
    vec3 albedo=material(body,direction,direction_dx,direction_dy);
    float ambient=scientific_mode!=0?.0012:.018;
-   color=solar_linear(albedo)*(ambient+1.40*diffuse*ring_shadow);
+   vec3 base=solar_linear(albedo);
+   if(body==2||body>=5)
+    color=base*ambient+1.40*planet_cloud_light(body,base,diffuse,view_cos)*ring_shadow;
+   else color=base*(ambient+1.40*diffuse*ring_shadow);
    if(body==3)color=earth_layers(color,albedo,p,n,light,ray,ray_dx,ray_dy,direction_dx,direction_dy,upper_cloud,cloud_shadow);
   }
  }

@@ -225,6 +225,8 @@ pub struct FeatureStates {
     pub themed_wallpaper: String,
     /// Last observed local date and the enabled daily rotation check deadline.
     pub wallpaper_rotation: wallpaper_rotation::WallpaperRotationState,
+    /// Session-only ownership of a celestial tour. Never part of the tag layout.
+    pub(crate) celestial_tour: Option<crate::jwm::mouse_handler::CelestialTour>,
     pub(crate) dynamic_wallpaper: crate::backend::compositor_common::dynamic_wallpaper::Clock,
     pub(crate) dynamic_theme_cadence: wallpaper_colors::DynamicThemeCadence,
     /// The palette in use and the wallpaper it came from, published over IPC

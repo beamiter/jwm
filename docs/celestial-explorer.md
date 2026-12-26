@@ -28,8 +28,8 @@ The full settings and examples are in
 [wallpaper.toml](examples/wallpaper.toml).
 
 Start with a visible patch of desktop. A window, bar, modal panel or configured
-mouse binding receives the input before the wallpaper. Use the plain left or
-right button and the ordinary vertical wheel; no modifier is needed.
+mouse binding receives the input before the wallpaper. The wallpaper uses unmodified
+mouse buttons and the vertical wheel.
 
 | Where the pointer starts | Action | What changes |
 | --- | --- | --- |
@@ -54,6 +54,57 @@ copies share navigation state; Span uses one desktop canvas. The legacy
 Solar System follows the same connector/group assignment and owns its camera
 and focused-body state per scene. Orbital time and presentation settings are
 global, so independent navigation does not give each screen a different date.
+
+## Immersive mouse controls
+
+Middle-click an uncovered part of a live celestial wallpaper on the active
+display. JWM hides that display's status bar. The pointer stays visible and
+the scene stays interactive throughout the tour.
+
+| Gesture while immersed | Result |
+| --- | --- |
+| Wheel up at either side edge | Advance one scene |
+| Wheel down at either side edge | Go back one scene |
+| Wheel up over a body in the Solar System overview | Open that body's close-up |
+| Wheel down over a Solar System body at its initial close-up distance | Return to the overview |
+| Wheel elsewhere inside the margins | Zoom the body, camera or sky under the pointer |
+| Mouse forward / back buttons | Step in either direction anywhere on the wallpaper |
+| Middle-click again | Restore the configured scene and the current workspace's bar preference |
+
+Each side margin covers 6% of the display width, with a minimum of 32 pixels.
+Move into the margin and scroll once, then move back over the scene to
+explore. Globe zoom eases towards the requested scale over 180 ms. Reversing
+the wheel changes direction from the current scale. Rapid ticks during a scene
+transition are absorbed. Drag, click and right-click retain the controls above.
+
+In the Solar System overview, point at a planet or the Sun and scroll up.
+The camera follows the moving target, centres it and moves in over 1.28 seconds.
+Scroll the other way during the approach to reverse the move from the current
+position. Right-click also takes you back. The overview keeps its orientation
+and field of view while the planets continue along their orbits.
+
+With `wallpaper_galaxy_guide = "atlas"`, the tour identifies each new subject
+in English and Chinese on the active display. A body gets its approximate
+mean radius, a telescope field gets its catalogue ID and approximate distance
+from the Sun. These come from the [installed catalogues](astronomy-science.md).
+The identification clears after 4.7 seconds. Staying on the same subject,
+dragging it or zooming it keeps the view clear. The image credits remain
+visible. Use `"lines"` or `"off"` for a tour without these titles. With reduced
+motion, each new view opens directly and the title appears without a fade.
+
+From Earth, forward steps visit Solar System, Moon, Sun, Mercury, Venus, Mars,
+Jupiter, Saturn, Uranus, Neptune and the Milky Way. Continue to enter each of
+the [twelve telescope fields](#sky-catalogue-and-nebulae) in catalogue order,
+from Orion through Bubble. The next step returns to Earth. Every stop lasts
+until you navigate away. You can pick a field directly and resume from there.
+
+The tour uses the current display's scene group. Displays in a shared canvas
+or mirror follow that group. Other independent scenes keep their settings.
+Changing the active display or workspace, locking the display, reconfiguring
+outputs or reloading settings ends the tour. The tour never saves a scene
+choice or a bar preference. It respects reduced motion and the wallpaper
+crossfade setting. When a material takes time to load, the compositor holds
+the outgoing wallpaper during the handoff.
 
 ## A short tour
 
@@ -231,6 +282,12 @@ Image credits remain attached to each field and are collected in the
 These are historical multi-filter observations, including infrared images and
 assigned-colour composites; their colours are not a naked-eye simulation.
 
+Close-ups preserve the observed filaments on a curved surface inside each
+modelled cloud. The two spiral galaxies use tilted stellar discs. When you
+orbit a field, foreground dust moves across that detail and absorbs light.
+The depth is illustrative. If the atlas is unavailable, the gas model still
+renders on its own.
+
 The renderer takes up to 24 samples along each ray through the model.
 Rays that graze the edge or meet dense dust can use fewer samples.
 Near the boundary the renderer checks how far a filtered star can
@@ -301,6 +358,11 @@ The [Astronomy](astronomy-wallpaper.md#validation-and-limits) and
 sections describe the production math, native input and GL/GLES regressions.
 Headless Mesa checks support correctness and regression comparison; they do
 not establish a frame rate, power saving or driver result on a particular GPU.
+
+Run `python3 scripts/test-celestial-tour-x11.py --all` after building the
+debug JWM binary to exercise the gestures on both X11 backends. The test
+uses private Xvfb displays, simulated monitor power and a managed test bar.
+Add `--evidence-dir /tmp/jwm-tour` to save a frame at every stop.
 
 The deep-sky renderer can be checked independently with
 `python3 scripts/test-deep-sky.py`. It compiles the actual GL330/GLES300 shader

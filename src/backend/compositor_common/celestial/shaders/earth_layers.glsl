@@ -88,19 +88,27 @@ vec3 cloud_sources(float column, float beam) {
     return vec3(mean+odd,middle,mean-odd);
 }
 
-const vec3 CLOUD_NIGHT = vec3(0.00065,0.0011,0.0020);
+// Display exposure for the unlit deck. Keep the same source radiance
+// across the limb, with optical depth still supplied by the cloud map.
+const vec3 CLOUD_NIGHT = vec3(0.00145,0.00265,0.0051);
 void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
                     vec4 axis, out vec3 fill, out vec3 sunlight) {
-    float twilight = smoothstep(-0.066,0.085,light);
-    vec3 tint = mix(vec3(1.0,0.35,0.115),vec3(0.92,0.96,1.0),
-                    smoothstep(-0.02,0.20,light));
+    // At sunset the top of the deck still sees the Sun. Integrate the
+    // fraction above the spherical shadow and give the long, reddened
+    // beam a separate colour from the diffuse skylight.
+    float below = min(light,0.0);
+    float lit = 1.0-smoothstep(CLOUD_BASE,CLOUD_TOP,0.5*below*below);
+    float twilight = smoothstep(-0.066,0.10,light);
+    vec3 tint = mix(vec3(1.0,0.29,0.09),vec3(0.92,0.96,1.0),
+                    smoothstep(-0.02,0.21,light));
     // Henyey–Greenstein forward lobe at a backlit edge.
     const float g = 0.76;
     float q = 1.0+g*g+2.0*g*clamp(dot(view,sun),-1.0,1.0);
     float forward = (1.0-g*g)/(q*sqrt(q));
     float face = cloud_incidence(normal,sun,light,slope,axis);
-    fill = CLOUD_NIGHT + tint*0.115*twilight;
-    sunlight = tint*(0.94*max(face,0.0) + 0.009*forward*twilight);
+    fill = CLOUD_NIGHT + vec3(0.090,0.100,0.115)*twilight;
+    float horizon = 0.057*lit*(1.0-smoothstep(0.0,0.13,light));
+    sunlight = tint*(0.94*max(face,0.0) + horizon + 0.009*forward*twilight);
 }
 
 // A ray that misses the ground can still graze the upper deck. Intersect
@@ -243,8 +251,10 @@ vec3 earth_mapped_lights(vec2 uv, vec2 dx, vec2 dy, float mu, float view_cos) {
     float lod = max(2.4, 1.35 + 0.5*log2(max(footprint2,1.0)));
     float spill = max(0.0, 1.0 - textureLod(cloud_map, uv, lod).a - 0.009);
     float fade = (1.0 - smoothstep(-0.208, -0.018, mu)) * smoothstep(0.0, 0.32, view_cos);
-    return earth_night_emission(inverse_lights, mu, view_cos)
-         + vec3(0.42, 0.13, 0.024) * spill * fade;
+    // Suppress broad, saturated plateaus in dense urban cores. The faint
+    // surrounding spill still follows the coarser observation footprint.
+    vec3 core = earth_night_emission(inverse_lights, mu, view_cos);
+    return core + vec3(0.52,0.195,0.05)*spill*fade*(1.0-core.r);
 }
 
 // GGX water reflection with Schlick Fresnel and Smith masking.
@@ -355,6 +365,24 @@ void air_sources(float mu, float view_cos, float along, float altitude,
     air_multiple(phase,l,h,low,high);
 }
 
+// A faint, optically thin nightglow layer above the scattering column.
+// Approximate the slant factor with the cosine at ~90 km, softened over
+// the layer thickness to keep the tangent finite. The tint and exposure
+// are illustrative. No geographically varying emission is invented.
+vec3 earth_nightglow(float view_cos, float mu, float along, float altitude) {
+    const float height = 90.0/6371.0;
+    // At the limb the emitting point can lie almost ten degrees from
+    // the tangent. The far side can still be sunlit when the near side
+    // enters darkness, so project the Sun onto each half-ray in turn.
+    float rise = max(height-altitude,0.0);
+    float z2 = view_cos*view_cos+2.0*rise;
+    float zenith = (mu+along*(sqrt(z2)-view_cos))/(1.0+rise);
+    float dark = 1.0-smoothstep(-0.21,-0.05,zenith);
+    float extent = 1.0-smoothstep(height,AIR_TOP,altitude);
+    float slant = inversesqrt(z2+0.003);
+    return vec3(0.000060,0.000175,0.000138)*(dark*extent*slant);
+}
+
 // Integrate the two constant sources in ray order. The upper mass starts
 // at the shell intersection, where the ray is steeper than at the tangent.
 // mu is the solar zenith cosine at the surface or tangent, phase_cos is
@@ -364,17 +392,21 @@ vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
     if (altitude >= AIR_TOP) return color;
     float density = exp(-altitude/AIR_H);
     float mass = density*air_mass(view_cos);
-    if (ground && mu < -0.16 && upper_cloud.a == 0.0) return color*exp(-AIR_TAU*mass);
+    vec3 glow = earth_nightglow(view_cos,mu,-phase_cos,altitude);
+    if (ground && mu < -0.16 && upper_cloud.a == 0.0) return glow + color*exp(-AIR_TAU*mass);
     float split_cos = sqrt(view_cos*view_cos+2.0*max(AIR_SPLIT-altitude,0.0));
     float upper = min(density,AIR_UPPER)*air_mass(split_cos);
     vec3 tl = exp(-AIR_TAU*(mass-upper));
     vec3 th = exp(-AIR_TAU*upper);
-    if (ground && mu < -0.16) return mix(upper_cloud.rgb,color,tl)*th;
+    if (ground && mu < -0.16) return glow + mix(upper_cloud.rgb,color,tl)*th;
     float grazing = 1.0-smoothstep(0.0,0.39,view_cos);
     vec3 exposure = mix(vec3(0.155,0.142,0.176), vec3(0.068,0.295,0.65), grazing);
     vec3 phase = air_phase(phase_cos);
     vec3 low, high;
     if (!ground) {
+        // Only a ray that misses the globe crosses the far side of the
+        // emitting shell. Both halves of the lower air screen that side.
+        color += earth_nightglow(view_cos,mu,phase_cos,altitude);
         air_sources(mu,view_cos,phase_cos,altitude,density,phase,1.0,low,high);
         color = mix(high*exposure,color,th);
         color = mix(low*exposure,color,tl);
@@ -391,5 +423,5 @@ vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
     // that same fraction of lower-air inscattering. Apply high air last.
     vec3 below = low*exposure*(1.0-upper_cloud.a) + upper_cloud.rgb;
     color = mix(below,color,tl);
-    return mix(high*exposure,color,th);
+    return glow + mix(high*exposure,color,th);
 }

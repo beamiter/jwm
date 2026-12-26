@@ -333,6 +333,12 @@ casts its oblate shadow onto its rings. Display radii and orbital distances
 still have separate scale factors; this shape refinement does not make the
 whole scene a common-scale physical model.
 
+When a map is unavailable for Venus, Saturn, Uranus or Neptune, the globe
+and Solar System views use the same latitude-dependent cloud reflectance.
+Narrow bands fade as their projected width falls below a pixel. These profiles
+illustrate colour differences across latitudes. They encode no measured
+weather or localized storms.
+
 The near-white solar photosphere uses limb darkening and pixel-filtered
 analytic granulation, following the qualitative features described by
 [NASA's solar-physics reference](https://solarscience.msfc.nasa.gov/surface.shtml).
@@ -448,6 +454,19 @@ Their reference sources were checked on 2026-10-18.
 
 ## Rendering fidelity that remains a presentation choice
 
+The immersive tour uses catalogue values for mean radii and approximate
+distances. The camera moves through the compressed scene. The duration of a
+move has no physical interpretation.
+
+The renderer approximates twilight scattering above Earth's shadow, airglow
+on the night limb and phase-dependent Earthshine on the lunar surface.
+Shadows close to the lunar terminator sample the installed elevation grid.
+Fine solar granulation, contrast in the cloud belts and the brightness
+variations across Saturn's rings depend on how much detail a pixel can resolve.
+These effects change the displayed light and leave the source maps intact.
+The colour of the airglow, brightness of Earthshine and small-scale ring
+structure are illustrative.
+
 Reference spheroids, surface reflection, tone mapping, atmospheric layers, the
 solar luminous surface and Saturn's ring optical depth remain approximations.
 Outside the Moon globe the renderer uses smooth reference surfaces. It omits
@@ -491,10 +510,11 @@ Neither the labels nor the lines define official IAU constellation boundaries.
 For the [twelve telescope fields](celestial-explorer.md#sky-catalogue-and-nebulae),
 the published J2000 coordinates, angular extents and image north angles set
 the framing. A field can cover only part of the named object. Approximate
-distances set the physical scale. Both presentation modes use broad colour
-samples from the source images. In close-ups, modelled dust absorbs more
-blue light than red. Gas depth, turbulent filaments and embedded lights
-are illustrative. The lights have no catalogue identifiers. Views from
+distances set the physical scale. Both presentation modes use the images for
+gas colour and local detail. Close-ups place observed features along a
+modelled curved ionization front or a tilted galaxy disc. Intervening dust
+absorbs more blue light than red. The depth of each feature, turbulent
+gas and embedded lights are illustrative. The lights have no catalogue identifiers. Views from
 the side or rear show the model beyond what the observations can establish.
 
 In close-ups the camera orbits the centre of the model. A small lateral

@@ -1500,6 +1500,8 @@ impl Jwm {
     }
 
     pub(crate) fn apply_config_changes(&mut self, backend: &mut dyn Backend) {
+        // A new wallpaper or binding can remove the gesture that started the tour.
+        self.exit_celestial_tour(backend);
         let cfg = CONFIG.load();
 
         // 1. Rebind keys
