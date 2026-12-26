@@ -819,6 +819,14 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Wallpaper library and scene controls
 
+- Search **Ctrl+Alt+W** for any of the 88 constellations or 12 deep-sky
+  fields. Try `Orion`, `猎户座` or `M42`. JWM saves the Milky Way scene for
+  the selected displays and keeps the camera position for this session.
+- Use **Milky Way guide** to show names, keep only figures and locator
+  rings, or hide the guides. Search works in all three modes.
+- Follow a locator into a 3D close-up and reverse the flight with the
+  wheel. Orbit the Eagle Nebula's dust pillars or turn the Andromeda
+  Galaxy edge-on to see its modelled dust lanes.
 - Explore Earth after dark with NASA's 2016 Black Marble night lights.
   Clouds now cast shadows and move against the ground as you turn the
   globe. Both layers load offline and respect a custom Earth map.

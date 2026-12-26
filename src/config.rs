@@ -1410,6 +1410,9 @@ pub struct BehaviorConfig {
     /// Solar-system distances are compressed and body sizes enlarged in both.
     #[serde(default = "default_wallpaper_astronomy_presentation")]
     pub wallpaper_astronomy_presentation: String,
+    /// Milky Way only. "atlas" labels objects, "lines" hides names, "off" hides all guides.
+    #[serde(default = "default_wallpaper_galaxy_guide")]
+    pub wallpaper_galaxy_guide: String,
     /// "ephemeris" uses approximate JPL positions; "illustrative" is a tour.
     #[serde(default = "default_wallpaper_solar_orbit_mode")]
     pub wallpaper_solar_orbit_mode: String,
@@ -1920,6 +1923,10 @@ fn default_wallpaper_astronomy_layout() -> String {
 
 fn default_wallpaper_astronomy_scene() -> String {
     "earth".into()
+}
+
+fn default_wallpaper_galaxy_guide() -> String {
+    "atlas".into()
 }
 
 fn default_wallpaper_astronomy_presentation() -> String {
@@ -2651,6 +2658,7 @@ impl Default for Config {
                     wallpaper_astronomy_scene: default_wallpaper_astronomy_scene(),
                     wallpaper_astronomy_outputs: std::collections::BTreeMap::new(),
                     wallpaper_astronomy_presentation: default_wallpaper_astronomy_presentation(),
+                    wallpaper_galaxy_guide: default_wallpaper_galaxy_guide(),
                     wallpaper_solar_orbit_mode: default_wallpaper_solar_orbit_mode(),
                     wallpaper_solar_time_scale: default_wallpaper_solar_time_scale(),
                     wallpaper_solar_time_offset_days: 0.0,
@@ -5570,6 +5578,10 @@ impl Config {
                 "# uranus, neptune, solar-system, or galaxy. Requires a live wallpaper effect.\n",
                 "# Independent outputs without an assignment inherit this scene.\n",
             )),
+            ("behavior", "wallpaper_galaxy_guide") => Some(concat!(
+                "# Milky Way guide. \"atlas\" shows names, figures and locators (default).\n",
+                "# \"lines\" omits names. \"off\" hides all guide graphics. Search still works.\n",
+            )),
             ("behavior", "wallpaper_astronomy_presentation") => Some(concat!(
                 "# \"scientific\" (default) or \"illustrative\" lighting/material presentation.\n",
                 "# Both modes compress solar-system distances and enlarge visible bodies; the display is not to scale.\n",
@@ -6151,6 +6163,13 @@ impl Config {
                     return Err(format!("{key}: {error}"));
                 }
                 self.inner.behavior.wallpaper_astronomy_outputs = outputs;
+            }
+            "behavior.wallpaper_galaxy_guide" => {
+                let mode = as_string()?;
+                if !astronomy::GALAXY_GUIDES.contains(&mode.as_str()) {
+                    return Err(format!("{key} must be atlas, lines or off"));
+                }
+                self.inner.behavior.wallpaper_galaxy_guide = mode;
             }
             "behavior.wallpaper_astronomy_presentation" => {
                 let mode = as_string()?;
@@ -10699,6 +10718,7 @@ argument = ["duplicate"]
             "wallpaper_astronomy_scene",
             "wallpaper_astronomy_outputs",
             "wallpaper_astronomy_presentation",
+            "wallpaper_galaxy_guide",
             "wallpaper_solar_orbit_mode",
             "wallpaper_solar_time_scale",
             "wallpaper_solar_time_offset_days",

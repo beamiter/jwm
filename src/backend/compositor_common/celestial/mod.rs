@@ -4,6 +4,7 @@
 mod astronomy_wallpaper;
 mod controls;
 mod procedural_wallpaper_cache;
+mod sky_labels;
 mod solar_system_wallpaper;
 
 use super::{

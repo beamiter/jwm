@@ -63,12 +63,10 @@ scans preserve the selected target. If that target is unplugged while the panel
 is open, a write is refused until another target is chosen; JWM never silently
 redirects it to a different display.
 
-Layout, lighting/presentation, Earth/planet and Moon view modes, solar orbit mode,
-orbital clock and surface-spin settings are global. **Apply to** scopes scene
-selection and group membership;
-the clock controls update every Solar System scene together. Their rows are
-labelled **Global** so selecting one output does not imply a separate date or
-lighting model for it.
+Layout, lighting/presentation, Earth/planet and Moon view modes, the Milky Way
+guide, solar orbit mode, orbital clock and surface-spin settings are global.
+**Apply to** scopes scene selection, sky destinations and group membership.
+The clock controls update every Solar System scene together.
 
 **Global Earth / planets view** and **Global Moon view** toggle Fixed and
 Rotating independently. They change the corresponding configured view mode;
@@ -76,6 +74,38 @@ the configured coordinates, axis/period settings and current-UTC illumination
 remain in force. Fixed mode uses that configured view rather than saving the
 current dragged pose. These actions use the same persistent configuration path
 as celestial scene selection.
+
+## Find a constellation or nebula
+
+1. Press **Ctrl+Alt+W** and check **Apply to**. In **All** or **Scenes**,
+   type `Orion` and select **Orion · 猎户座 · Constellation**. Press **Esc**
+   to close the picker.
+2. With the default guide, look below Orion's belt for **M42**. Click its
+   ring to approach the Orion Nebula, then drag to orbit the model.
+   Right-click to return to your view of Orion.
+3. To go straight to a close-up, choose `M42` in the picker. This
+   starts from a wide view centred on the field. Right-clicking returns
+   to that view.
+
+Type to reveal the sky destinations. Clearing the query hides them. Search
+accepts Latin constellation names, abbreviations such as `UMa`, Chinese names
+such as `大熊座`, and object names or codes such as `Helix` or `NGC7293`.
+All 88 constellations are available, with separate entries for Serpens Caput
+and Serpens Cauda, plus [12 deep-sky fields](celestial-explorer.md#sky-catalogue-and-nebulae).
+
+Choosing a destination saves the `galaxy` scene for the selected display,
+shared group or all screens. The destination, camera and zoom last only for
+this session. A restart opens the configured scene at its normal starting view.
+
+Search for **Milky Way guide** in **All** or **Motion** to cycle the saved
+setting for every Milky Way view. In `[behavior]`, set `wallpaper_galaxy_guide`
+to one of these values.
+
+| Value | Visible guides |
+| --- | --- |
+| `"atlas"` (default) | Constellation lines and names, locator rings and catalogue codes. Close-ups show the object's name and code. |
+| `"lines"` | Constellation lines and locator rings. |
+| `"off"` | No guides. Search still works. To click or zoom into a field, point directly at it. Hidden rings no longer attract the zoom. |
 
 ## Earth after sunset
 
@@ -212,9 +242,11 @@ Close the configurator and use an uncovered part of the desktop:
 | Left-drag the sky | Turn the panorama through 360°, with its own camera orientation. |
 | Wheel over a body | Zoom that body; loaded detail is bounded by the source and GPU limits. |
 | Wheel over sky | Change the sky's perspective field of view. |
+| Click a Milky Way field or locator | Fly into a [3D close-up](celestial-explorer.md#milky-way-close-ups). Drag to orbit and scroll to move closer or farther away. |
+| Right-click in a Milky Way close-up | Fly back to the overview. |
 | Click a Solar System body | Enter an isolated close-up of that body against the sky. |
 | Right-click in a Solar System close-up | Return to the system view. |
-| Right-click an Astronomy canvas | Reset the pointed scene/group's interactive view. |
+| Right-click outside a close-up | Reset the pointed scene/group's interactive view. |
 
 Window operations, bars, modals and lock screens keep input priority. A drag is
 anchored to the scene where it began; crossing an output boundary does not select
@@ -731,13 +763,11 @@ are missing, the globe retains its surface and atmospheric shading.
 
 The shared sky now prefers `galaxy-nasa-4k.png`, a 4096×2048 atlas derived from
 [NASA SVS's full star maps](https://svs.gsfc.nasa.gov/4851/), including
-Gaia, Hipparcos and Tycho stars. The fourth channel carries faint constellation
-figures as data, so catalogue and figure overlay use one RGBA texture lookup.
-These figures are conventional patterns, not official constellation boundaries.
+Gaia, Hipparcos and Tycho stars. The fourth channel stores conventional
+constellation figures separately from the stars.
 The prior `milkyway-nasa-gaia.jpg` remains installed as a compatibility fallback.
-The new atlas is GPU-size bounded and optional; a procedural sky keeps navigation
-available if no sky map can be loaded. Four fixed-direction procedural nebula
-landmarks add artistic structure around sourced celestial directions; see the
+Both maps are optional. Without a map, navigation remains available and the
+constellation lines disappear. For field positions and image sources, see the
 [coordinate and rendering notes](celestial-explorer.md#sky-catalogue-and-nebulae).
 
 The renderer uses linear-light surface shading, a restrained ocean glint and
@@ -839,12 +869,9 @@ continue their separate illumination updates throughout.
 A perspective ray samples the distant celestial sphere. Full-axis camera
 orientation can pass through both poles and wrap around longitude without
 clamping latitude, stretching a screen-sized image or leaving a flat backdrop
-behind the globe. Catalogue stars, constellation figures and nebula landmarks
-use that same direction. If the catalogue is unavailable, fallback stars and dust
-come from a seamless spatial field; the nebula artwork is fixed in space rather
-than animated noise. The catalogue and its constellation channel share one
-lookup per visible background pixel. Nebula detail uses a bounded number of
-noise layers and fades unresolved frequencies at wide views.
+behind the globe. Catalogue stars, constellation figures and deep-sky fields
+use that same direction. The Milky Way renderer filters the star map as the
+lens narrows and fades the guide lines to keep stars visible.
 
 Automatic frames retain the existing maximum 15 Hz schedule and power/occlusion
 gates; interactive sky changes use the separate 60 Hz cap. There is no runtime

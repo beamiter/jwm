@@ -74,6 +74,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
+| [Find the Orion Nebula](docs/astronomy-wallpaper.md#find-a-constellation-or-nebula) | Press **Ctrl+Alt+W**, type `M42` and choose **Orion Nebula**. Close the picker, drag to orbit the 3D model and right-click to see its place in the Milky Way panorama. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
 | [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and enter `date: today + 2w` or `日期：今天到明天`. **Enter** copies the result. |
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |

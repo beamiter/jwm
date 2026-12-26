@@ -32,8 +32,9 @@ Both presentations retain finite map resolution and enlarged display bodies.
 Changing appearance does not turn a processed mosaic into a calibrated albedo,
 elevation, atmospheric, or live-observation product. If an image is unavailable,
 scientific mode uses an explicitly simplified material rather than assigning
-another world's geography to that body. Without a sky atlas it uses a plain
-background. User-provided images retain their own provenance; the catalogue's
+another world's geography to that body. Without a sky atlas it omits the
+catalogue stars and figures. The Milky Way model remains visible.
+User-provided images retain their own provenance. The catalogue's
 image credits describe the installed defaults.
 
 ## Reference facts in the catalogue
@@ -346,21 +347,29 @@ their longitude at a selected date is not a current observation. Gallery
 dragging is a camera/presentation action, not a change to the body's physical
 rotation or the time driving Earth and Moon illumination.
 
-The catalogue atlas provides a full surrounding sky with recognizable stellar
-patterns. Conventional constellation stick figures are not official IAU
-constellation boundaries. The Milky Way scene places twelve observed telescope
-fields at published directions and approximate distances, with the source image
-north angles and angular extents. Both modes use those observations for source
-field geometry and broad colour references. Gas morphology, volumetric depth, turbulence, emission and dust
-absorption are independent three-dimensional visual models. The
-interactive close-up camera orbits and dollies through that 3D field. These
-internal structures and the schematic Milky Way disc are visual models, not
-measured tomography. Other scenes retain their existing 3D sphere/ring geometry.
-The distant star catalogue still has no per-star distance or parallax. This is
-not a measured reconstruction of the whole Milky Way or a prediction of the changing sky above a user's horizon.
-See [observed field sources](celestial-explorer.md#sky-catalogue-and-nebulae).
+## Milky Way geometry
 
-Sources, image provenance and regression references were checked on
-2026-10-17. Any future replacement map, expanded epoch interval or stronger
+The star atlas records directions on a distant sphere. It supplies no
+per-star distances or parallax. The renderer combines that light with a
+schematic Galactic disc, spiral arms, central bulge and dust. The resulting
+brightness and colour are display choices. The view is independent of the
+observer's location and local horizon.
+
+Constellation searches start with celestial north up and increasing right
+ascension to the left. [D3-Celestial](../assets/astronomy/README.md#constellation-labels)
+supplies the label positions and initial framing. The lines come from the
+[NASA star atlas](../assets/astronomy/README.md#full-sky-star-and-constellation-atlas).
+Neither the labels nor the lines define official IAU constellation boundaries.
+
+For the [twelve telescope fields](celestial-explorer.md#sky-catalogue-and-nebulae),
+the published J2000 coordinates, angular extents and image north angles set
+the framing. A field can cover only part of the named object. Approximate
+distances set the physical scale. Both presentation modes use broad colour
+samples from the source images. The renderer models the depth of the gas,
+embedded lights, turbulence, emission and dust absorption. Views from the
+side or rear show that model beyond what the observations can establish.
+
+Solar System sources, image provenance and regression references were checked
+on 2026-10-17. Any future replacement map, expanded epoch interval or stronger
 accuracy claim should update its source record and independent validation
 together with the implementation.

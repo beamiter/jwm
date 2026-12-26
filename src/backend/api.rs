@@ -4281,6 +4281,9 @@ pub trait CompositorControl: Send {
         false
     }
 
+    /// Centre a session-only destination when the chosen Galaxy scene is ready.
+    fn compositor_astronomy_locate(&mut self, _connector: Option<&str>, _choice: &str) {}
+
     /// Restore the celestial view under the pointer without changing other outputs.
     fn compositor_astronomy_reset(&mut self, _root_x: f64, _root_y: f64) -> bool {
         false

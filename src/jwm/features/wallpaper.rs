@@ -9,6 +9,7 @@
 //! the ordering, and the "which directory" decision are unit tested without
 //! touching the user's pictures.
 
+use crate::backend::compositor_common::sky_catalog;
 use std::path::{Path, PathBuf};
 
 pub use crate::backend::compositor_common::wallpaper::expand_home;
@@ -298,6 +299,29 @@ pub(crate) fn astronomy_controls(
             format!("\u{f021} Global solar spin: {label}"),
         ));
     }
+    let guide = match behavior.wallpaper_galaxy_guide.as_str() {
+        "lines" => "Lines → off",
+        "off" => "Off → atlas",
+        _ => "Atlas → lines",
+    };
+    controls.push((
+        format!("{CONTROL_PREFIX}guide"),
+        format!("\u{f005} Milky Way guide · {guide}"),
+    ));
+    // Keep the ordinary picker short. The searchable catalogue is revealed
+    // on the first non-blank query and survives asynchronous library rescans.
+    for (id, name, zh, ..) in sky_catalog::CONSTELLATIONS {
+        controls.push((
+            format!("{}{id}", sky_catalog::PREFIX),
+            format!("{name} · {zh} · Constellation"),
+        ));
+    }
+    for (id, name, zh, code) in sky_catalog::FIELDS {
+        controls.push((
+            format!("{}{id}", sky_catalog::PREFIX),
+            format!("{code} · {name} · {zh}"),
+        ));
+    }
     controls
 }
 
@@ -343,7 +367,8 @@ pub(crate) fn astronomy_changes(
     let mut set = |field: &str, value: serde_json::Value| {
         changes.push((format!("behavior.{field}"), value));
     };
-    if let Some(scene) = choice_scene(choice) {
+    let destination = sky_catalog::destination(choice);
+    if let Some(scene) = choice_scene(choice).or(destination.map(|_| "galaxy")) {
         match target {
             WallpaperTarget::All => {
                 set("wallpaper_astronomy_scene", serde_json::json!(scene));
@@ -463,6 +488,14 @@ pub(crate) fn astronomy_changes(
                     serde_json::json!("independent"),
                 );
             }
+            "jwm-wallpaper:guide" => set(
+                "wallpaper_galaxy_guide",
+                serde_json::json!(match behavior.wallpaper_galaxy_guide.as_str() {
+                    "atlas" => "lines",
+                    "lines" => "off",
+                    _ => "atlas",
+                }),
+            ),
             "jwm-wallpaper:presentation" => set(
                 "wallpaper_astronomy_presentation",
                 serde_json::json!(
@@ -1022,15 +1055,38 @@ fn select_wallpapers_counted(
 /// Search both the filename/path and the human-readable effect name. Tokens
 /// are normalized once per query; a multiword search can match in any order.
 pub(crate) fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
+    if let Some(id) = key.strip_prefix(sky_catalog::PREFIX) {
+        if words.is_empty() {
+            return false;
+        }
+        let folded = label.to_lowercase();
+        let compact = folded.replace(' ', "");
+        return words.iter().all(|word| {
+            id.get(..word.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+                || folded.contains(word)
+                || compact.contains(word)
+                || ("星座".contains(word) && folded.contains("constellation"))
+        });
+    }
     // Lowercase and non-cased paths often match directly. Only normalize
     // the display label when the path cannot satisfy a token on its own.
-    if words.iter().all(|word| key.contains(word)) {
+    let aliases = match key {
+        "jwm-effect:galaxy" => "银河系",
+        "jwm-wallpaper:guide" => "星图 引导",
+        _ => "",
+    };
+    if words
+        .iter()
+        .all(|word| key.contains(word) || aliases.contains(word))
+    {
         return true;
     }
     let key = key.to_lowercase();
     let mut folded_label = None;
     words.iter().all(|word| {
         key.contains(word)
+            || aliases.contains(word)
             || folded_label
                 .get_or_insert_with(|| label.to_lowercase())
                 .contains(word)
@@ -1584,6 +1640,47 @@ mod tests {
         }
         assert_eq!(config.behavior().wallpaper_solar_time_scale, 1.0);
         assert_eq!(config.behavior().wallpaper_solar_time_offset_days, 0.0);
+    }
+
+    #[test]
+    fn galaxy_destinations_use_normal_scene_persistence_and_a_separate_guide() {
+        let mut config = crate::config::Config::default();
+        let apply = |config: &mut crate::config::Config, choice: &str| {
+            let changes =
+                astronomy_changes(config.behavior(), &WallpaperTarget::All, &[], choice).unwrap();
+            config.set_values(&changes).unwrap();
+        };
+        assert!(matches_query("jwm-effect:galaxy", "Milky Way", &["银河系"]));
+        assert!(matches_query(
+            "jwm-wallpaper:guide",
+            "Milky Way guide",
+            &["星图"]
+        ));
+        assert!(
+            config
+                .set_values(&[(
+                    "behavior.wallpaper_galaxy_guide".into(),
+                    serde_json::json!("unknown")
+                )])
+                .is_err()
+        );
+        apply(&mut config, "jwm-wallpaper:sky:veil");
+        assert_eq!(config.behavior().wallpaper_astronomy_scene, "galaxy");
+        for guide in ["lines", "off", "atlas"] {
+            apply(&mut config, "jwm-wallpaper:guide");
+            assert_eq!(config.behavior().wallpaper_galaxy_guide, guide);
+            assert_eq!(config.behavior().wallpaper_astronomy_scene, "galaxy");
+        }
+        for &(id, name, ..) in &sky_catalog::CONSTELLATIONS {
+            let key = format!("{}{id}", sky_catalog::PREFIX);
+            assert!(!matches_query(&key, name, &[]));
+            for i in 1..=id.len() {
+                assert!(
+                    matches_query(&key, name, &[&id[..i].to_lowercase()]),
+                    "{id}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -5375,12 +5375,35 @@ impl SystemUiState {
                 // lowercase mapping can change earlier characters (ΟΣ → ΟΣΑ),
                 // so fall through to a full search if the prefix changed.
                 let normalized = query.to_lowercase();
-                if source_rows.is_some() && normalized.starts_with(&query[..end].to_lowercase()) {
+                if let Some(source) = source_rows.as_deref()
+                    && normalized.starts_with(&query[..end].to_lowercase())
+                {
                     *list_scroll = None;
                     if !ch.is_whitespace()
                         && let Some(word) = normalized.split_whitespace().next_back()
                     {
+                        use crate::backend::api::WallpaperScope;
+                        // The unfiltered picker omits sky destinations. Add
+                        // only those rows on the first letter, retaining all
+                        // existing image path buffers as the search narrows.
+                        if matches!(
+                            kind,
+                            ListKind::Wallpaper {
+                                scope: WallpaperScope::All | WallpaperScope::Scenes,
+                                ..
+                            }
+                        ) && query[..end].trim().is_empty()
+                        {
+                            use crate::backend::compositor_common::sky_catalog;
+                            rows.extend(
+                                source
+                                    .iter()
+                                    .filter(|row| row.key.starts_with(sky_catalog::PREFIX))
+                                    .cloned(),
+                            );
+                        }
                         filter_library_rows(rows, selected, None, &[word], *kind);
+                        self.select_exact_sky_destination();
                     }
                     return;
                 }
@@ -5412,6 +5435,7 @@ impl SystemUiState {
             | Self::SessionMenu { .. } => return,
         }
         self.refresh_matches();
+        self.select_exact_sky_destination();
     }
 
     pub fn backspace(&mut self) {
@@ -5461,6 +5485,7 @@ impl SystemUiState {
             | Self::SessionMenu { .. } => return,
         }
         self.refresh_matches();
+        self.select_exact_sky_destination();
     }
 
     /// Keep rows and trailing labels aligned when a confirmation temporarily

@@ -366,3 +366,29 @@ Andromeda uses [NASA's 2.5-million-ly reference](https://science.nasa.gov/missio
 Rosette uses the [ESO article estimate of 4,700 ly](https://www.eso.org/public/images/b12/).
 Helix uses 650 ly from its source article text, whose object-metadata table has a
 conflicting value. All derivation/source records were checked on 2026-10-21.
+
+## Constellation labels
+
+The 88 constellation names, anchor points and initial framing in
+`sky_catalog.rs` are adapted from Olaf Frohn's
+[D3-Celestial data](https://github.com/ofrohn/d3-celestial/blob/master/data/constellations.json)
+(SHA256 `ab4ae692027cbc042c0d6791a84456a65eb7c55656107fd00c58ff6e55d4d8b2`).
+These equatorial coordinates place the text on the sky. They do not trace
+IAU boundaries. The two parts of Serpens have separate labels. The lines
+come from the NASA atlas described above. The following notice applies
+to the D3-Celestial data.
+
+```text
+Copyright (c) 2015, Olaf Frohn
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

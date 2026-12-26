@@ -2147,6 +2147,13 @@ impl Jwm {
             }
             CONFIG.store(std::sync::Arc::new(updated));
             self.apply_config_changes(backend);
+            if crate::backend::compositor_common::sky_catalog::destination(&path).is_some() {
+                let output = match &target {
+                    wallpaper::WallpaperTarget::All => None,
+                    wallpaper::WallpaperTarget::Output(connector) => Some(connector.as_str()),
+                };
+                backend.compositor_astronomy_locate(output, &path);
+            }
             self.observe_config_reload(std::time::Instant::now(), "pre-save celestial settings");
             let persisted = CONFIG.load().persist_wallpaper_changes(
                 &changes,

@@ -39,6 +39,12 @@ macro_rules! delegate_celestial_controls {
             })
         }
 
+        fn compositor_astronomy_locate(&mut self, connector: Option<&str>, choice: &str) {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.celestial.astronomy_locate(connector, choice);
+            }
+        }
+
         fn compositor_astronomy_reset(&mut self, root_x: f64, root_y: f64) -> bool {
             self.compositor.as_mut().is_some_and(|c| {
                 c.celestial_input_ready() && c.celestial.astronomy_reset(root_x, root_y)

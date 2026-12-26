@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render 3D nebula geometry, palette, orbit and dolly on desktop GL and GLES."""
+"""Render 3D nebulae, constellation guides and instanced labels on GL and GLES."""
 
 import argparse
 import ctypes as C
@@ -24,7 +24,21 @@ helper = args.output / "galaxy_shader_id.rs"
 helper.write_text(
     "".join('#[path=' + json.dumps(str(ROOT / "src/backend/compositor_common" / (name + ".rs")))
             + '] mod ' + name + ';\n' for name in ("animated_wallpaper", "panorama", "deep_sky"))
-    + 'fn main() { let distances: Vec<_> = deep_sky::DEEP_SKY_TARGETS.iter().map(|t| deep_sky::NebulaView::fitted(*t, 4.0/3.0).distance).collect(); '
+    + '''
+fn main() {
+    let size: Vec<f64> = std::env::args().skip(1).map(|s| s.parse().unwrap()).collect();
+    if let [w, h] = size[..] {
+        let view = panorama::PanoramaView::default();
+        let points = [1, 3].map(|i| {
+            let direction = deep_sky::galactic_to_world(deep_sky::DEEP_SKY_TARGETS[i].direction());
+            view.project(direction, [w, h]).unwrap()
+        });
+        println!("{:?}", points);
+        return;
+    }
+    let distances: Vec<_> = deep_sky::DEEP_SKY_TARGETS.iter()
+        .map(|t| deep_sky::NebulaView::fitted(*t, 4.0/3.0).distance).collect();
+'''
     + 'println!("[{}, {:?}]", animated_wallpaper::CelestialBody::Galaxy.shader_id() + 1, distances); }\n'
 )
 subprocess.run(["rustc", "--edition=2024", "-Awarnings", str(helper), "-o", str(args.output / "galaxy_shader_id")], check=True)
@@ -234,6 +248,108 @@ for es in (False, True):
     metrics[api] = {"targets": rows, "first_frame_ms": timings[0],
                     "mean_frame_ms": sum(steady) / len(steady),
                     "p95_frame_ms": sorted(steady)[int(len(steady) * 0.95)]}
+
+    # Compare the same catalogue rays with only the independent alpha guide
+    # toggled. Do not depend on a particular line colour or exposure.
+    assert location("hide_figures") >= 0
+    guides = render(0, 60, overview=True, markers=False)
+    integer("hide_figures", 1)
+    plain = render(0, 60, overview=True, markers=False)
+    red, green, blue = ImageChops.difference(guides, plain).split()
+    mask = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    changed = W * H - mask.histogram()[0]
+    assert 0 < changed < W * H // 3, (api, "missing or full-frame constellation overlay", changed)
+    plain.save(args.output / f"{api}-guide-off.png")
+    guides.save(args.output / f"{api}-guide-on.png")
+    identity = (F * 9)(1, 0, 0, 0, 1, 0, 0, 0, 1)
+    matrix = gl("glUniformMatrix3fv", None, [I, I, C.c_ubyte, C.POINTER(F)])
+    integer("celestial_body", 1)  # Sun with the same panorama behind it
+    number("sphere_radius", H * 0.21)
+    matrix(location("view_to_body"), 1, 0, identity)
+    gl("glUniform3f", None, [I, F, F, F])(location("sun_direction"), 0, 0, 1)
+    sun = render(0, 60, overview=True)
+    integer("hide_figures", 0)
+    assert ImageChops.difference(sun, render(0, 60, overview=True)).getbbox() is None, (api, "guide leaked into Sun")
+    assert ImageChops.difference(plain, sun).getbbox(), (api, "missing non-galaxy control")
+    integer("celestial_body", GALAXY_SHADER_ID)
+
+    # Coordinates stay in GL's lower-left convention for both the viewport
+    # and the scissor. Check Rust's actual projection against the GLSL rings.
+    def read_rgb():
+        pixels = (C.c_ubyte * (W * H * 4))()
+        gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, W, H, 0x1908, 0x1401, pixels)
+        assert gl("glGetError", U, [])() == 0, (api, "sky guide render error")
+        return Image.frombytes("RGBA", (W, H), bytes(pixels)).convert("RGB")
+
+    projected = json.loads(subprocess.check_output([str(args.output / "galaxy_shader_id"), str(W), str(H)]))
+    anchors = [(round(x), round(y)) for x, y in projected]
+    matrix(location("panorama_view"), 1, 0, identity)
+    sky_frames = []
+    for radius in (-1, 5.5):
+        number("deep_sky_locator_radius", radius)
+        gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+        sky_frames.append(read_rgb())
+    locators = ImageChops.difference(*sky_frames)
+    for x, y in anchors:
+        assert max(locators.getpixel((x, y))) > 0, (api, "CPU/GPU projection mismatch", x, y)
+
+    # Render two asymmetric coverage masks in different atlas rows. Their
+    # ink lies in opposite quadrants so a UV flip or duplicate instance fails.
+    label_program = gl("glCreateProgram", U, [])()
+    for filename, stage in (("sky_labels.vert", 0x8B31), ("sky_labels.frag", 0x8B30)):
+        shader = compile_shader((shaders / filename).read_text(), stage)
+        gl("glAttachShader", None, [U, U])(label_program, shader)
+    gl("glLinkProgram", None, [U])(label_program)
+    gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(label_program, 0x8B82, C.byref(good))
+    assert good.value, (api, "sky label link failure")
+    gl("glUseProgram", None, [U])(label_program)
+
+    def label_uniform(name):
+        loc = gl("glGetUniformLocation", I, [U, C.c_char_p])(label_program, name.encode())
+        assert loc >= 0, (api, "missing sky label uniform", name)
+        return loc
+
+    tile = len(targets) * 2 + 1
+    glyphs = Image.new("RGBA", (4 * 64, (tile // 4 + 1) * 32))
+    glyphs.paste("white", (8, 4, 32, 16))
+    u, v = tile % 4 * 64, tile // 4 * 32
+    glyphs.paste("white", (u + 32, v + 16, u + 56, v + 28))
+    probe = args.output / "glyph-coverage.png"
+    glyphs.save(probe)
+    upload(probe, 0)
+    origin = (43, 27)
+    for name, pair in (("screen", (W, H)), ("tile_size", (64, 32)), ("canvas_origin", origin)):
+        gl("glUniform2f", None, [I, F, F])(label_uniform(name), *pair)
+    gl("glUniform1i", None, [I, I])(label_uniform("atlas"), 0)
+    gl("glUniform1i", None, [I, I])(label_uniform("field_count"), len(targets))
+    gl("glUniform1f", None, [I, F])(label_uniform("scale"), 0.5)
+    instances = (F * 8)(*anchors[0], 0, 1, *anchors[1], tile, 0.75)
+    gl("glUniform4fv", None, [I, I, C.POINTER(F)])(label_uniform("labels[0]"), 2, instances)
+    gl("glEnable", None, [U])(0x0BE2)  # premultiplied blending
+    gl("glBlendFunc", None, [U, U])(1, 0x0303)
+    draw = gl("glDrawArraysInstanced", None, [U, I, I, I])
+    clear = gl("glClear", None, [U])
+    gl("glClearColor", None, [F, F, F, F])(0.08, 0.12, 0.16, 1)
+    clear(0x4000)
+    untouched = read_rgb()
+    draw(0x0005, 0, 4, 2)
+    labels = read_rgb()
+    ink = ImageChops.difference(untouched, labels)
+    (x, y), (a, b) = [(x + origin[0], y + origin[1]) for x, y in anchors]
+    for hit, miss in (((x - 6, y + 3), (x + 6, y - 3)), ((a + 6, b - 3), (a - 6, b + 3))):
+        assert max(ink.getpixel(hit)) > 32 and not any(ink.getpixel(miss)), (api, "misplaced sky label", hit)
+    # A damage repair crosses the first glyph and excludes the second.
+    clear(0x4000)
+    clip = (x - 6, y - 8, x + 6, y + 8)
+    gl("glEnable", None, [U])(0x0C11)
+    gl("glScissor", None, [I, I, I, I])(clip[0], clip[1], 12, 16)
+    draw(0x0005, 0, 4, 2)
+    repaired = read_rgb()
+    expected = untouched.copy()
+    expected.paste(labels.crop(clip), clip)
+    assert ImageChops.difference(repaired, expected).getbbox() is None, (api, "label repair exceeded scissor")
+    metrics[api]["guides"] = {"figure_pixels": changed, "projected_anchors": anchors, "instances": 2,
+                              "non_galaxy_unchanged": True, "scissor_preserved": True}
     assert egl("eglMakeCurrent", U, [P, P, P, P])(display, None, None, None)
     egl("eglDestroySurface", U, [P, P])(display, surface)
     egl("eglDestroyContext", U, [P, P])(display, context)
@@ -244,4 +360,4 @@ for target in targets:
     difference = sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3
     assert difference < 0.1, (target["id"], "GL/GLES disagreement", difference)
 (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-print(f"PASS: 12 source-independent 3D volumes, full orbit/dolly, growing locators, crossfade and back-facing rejection on GL330/GLES300; {args.output}")
+print(f"PASS: 12 source-independent 3D volumes, orbit/dolly, locators, crossfade, back-facing rejection, constellation guides and instanced label repairs on GL330/GLES300; {args.output}")
