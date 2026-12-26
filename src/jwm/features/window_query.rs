@@ -60,7 +60,10 @@ fn contains_term(field: &str, folded: &mut Option<String>, needle: &str) -> bool
     }
     // Queries arrive lowercase and nonempty. Bound the cost of checking
     // repeated prefixes and use the standard search for longer terms.
-    if (1..=32).contains(&needle.len()) {
+    // Rust can lowercase long ASCII fields in bulk faster than a byte scan.
+    // Sample only the prefix to avoid a second full pass over long titles.
+    if (1..=32).contains(&needle.len()) && (field.len() <= 64 || !field.as_bytes()[..64].is_ascii())
+    {
         if needle.is_ascii() {
             let bytes = needle.as_bytes();
             // Reject both ends before comparing a common prefix byte by byte.
@@ -185,6 +188,11 @@ mod tests {
         assert!(!matches("title:sketching", "SKetchİng", "", ""));
         assert!(!matches("-class:sky", "title", "SKy", ""));
         assert!(matches("标题：项目 title:note", "项目 Note", "", ""));
+        for n in [63, 64, 65] {
+            let title = format!("{}A", "B".repeat(n - 1));
+            assert!(matches("title:ba -title:ab", &title, "", ""));
+            assert!(matches("title:ak", &format!("{title}K"), "", ""));
+        }
         for n in [31, 32, 33] {
             let query = "a".repeat(n);
             assert!(matches(&query, &format!("中文{}", "A".repeat(n)), "", ""));
