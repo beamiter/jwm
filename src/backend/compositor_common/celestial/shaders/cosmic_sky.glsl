@@ -451,13 +451,23 @@ vec4 nebula_random(uint key) {
     return vec4(v>>8u)/16777216.0;
 }
 
-float nebula_noise(vec3 p) {
+float nebula_noise(vec3 p, out float gradient) {
     uint key=nebula_cell(p);
-    vec3 t=fract(p);
-    t=t*t*(3.0-2.0*t);
+    vec3 f=fract(p);
+    vec3 t=f*f*(3.0-2.0*f);
     vec4 corners=mix(nebula_random(key),nebula_random(key+NEBULA_STRIDE.z),t.z);
     vec2 row=mix(corners.xz,corners.yw,t.x);
+    // Differentiate the same interpolant in a fixed local direction.
+    // This resolves a lit edge without another octave of lattice reads.
+    vec2 d=6.0*f.xy*(1.0-f.xy);
+    d*=vec2(mix(corners.y-corners.x,corners.w-corners.z,t.y),row.y-row.x);
+    gradient=dot(d,vec2(0.7,-0.7));
     return mix(row.x,row.y,t.y);
+}
+
+float nebula_noise(vec3 p) {
+    float unused;
+    return nebula_noise(p,unused);
 }
 
 float nebula_ridge(float x) {
@@ -473,17 +483,30 @@ float nebula_disc_height(vec3 p, int target) {
     return p.z-dot(p.xy,nebula_disc_slope(target));
 }
 
+// Reflect along the cube diagonal. Giving each octave a different
+// orientation prevents aligned cell edges in grazing views of the gas.
+vec3 nebula_reflect_axis(vec3 p) {
+    return p-dot(p,vec3(2.0/3.0));
+}
+
 // x and y carry emitting and absorbing density. z is the excitation of the
 // gas and w is a fine filament mask. All distances here are model units.
-vec4 cosmic_nebula_field(vec3 q, int target) {
+vec4 cosmic_nebula_field(vec3 q, int target, float visibility) {
     vec3 seed=vec3(float(target)*7.13+3.0,19.3,float(target)*3.71);
     // Nested domain distortion. A coarse eddy shears the smaller curl and
     // the fine grain, keeping thin ridges locked to the parent cloud.
-    float coarse=nebula_noise(q*3.9+seed);
+    bool galaxy=target==4 || target==5;
+    vec3 n=galaxy ? q : nebula_reflect_axis(q);
+    float coarse=nebula_noise(n*3.9+seed);
     vec3 warp=q+q.zxy*q.yzx*0.36+(coarse-0.5)*vec3(0.17,-0.12,0.14);
-    float middle=nebula_noise(warp*10.7+seed.zxy);
-    float fine=nebula_noise(warp*32.3+seed.yzx+(middle-0.5)*vec3(-1.8,2.1,1.75));
-    float turbulence=0.55*coarse+0.30*middle+0.15*fine-0.5;
+    vec3 u=galaxy ? warp : nebula_reflect_axis(warp*vec3(1.0,-1.0,1.0));
+    float middle=nebula_noise(u*10.7+seed.zxy);
+    vec3 v=galaxy ? warp : nebula_reflect_axis(warp.yzx*vec3(-1.0,1.0,1.0));
+    float gradient;
+    float fine=nebula_noise(v*32.3+seed.yzx+(middle-0.5)*vec3(-1.8,2.1,1.75),gradient);
+    float edge_light=clamp(0.5+0.57*gradient*visibility,0.0,1.0);
+    float turbulence=galaxy ? 0.55*coarse+0.30*middle+0.15*fine-0.5 :
+          0.49*coarse+0.30*middle+0.17*fine+0.04*edge_light-0.5;
     float r2=dot(q,q);
     float boundary=1.0-smoothstep(0.53,NEBULA_RADIUS_SQUARED,r2);
     if (target<4 || target==6 || target==10) {
@@ -492,10 +515,12 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
     // The turbulent edge depends only on the common noise. Skip the
     // target-specific field evaluation outside it, including the pillars.
     if (boundary<=0.0) return vec4(0.0);
-    float filaments=nebula_ridge((middle+0.29*fine-0.64)*11.5);
+    float drift=0.57*middle+0.33*fine+0.1*edge_light;
+    float filaments=galaxy ? nebula_ridge((middle+0.29*fine-0.64)*11.5)
+            : nebula_ridge((drift-0.54)*17.0)*(0.21+1.47*edge_light*edge_light);
     float gas,dust,ionization;
 
-    if (target==4 || target==5) {
+    if (galaxy) {
         // Stellar bulge and spiral density waves. Displaced dust lanes trace
         // the inside of each arm instead of filling all the inter-arm sky.
         float radius2=dot(q.xy,q.xy);
@@ -551,7 +576,7 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
         float shock=radius-0.69+turbulence*0.35;
         float rim=nebula_ridge(shock*17.0);
         float strands=nebula_ridge((shock+0.10)*25.0);
-        float arc=target==7 ? smoothstep(-0.46,0.57,q.x+q.z*0.65+0.16*q.y) : 1.0;
+        float arc=target==7 ? smoothstep(-0.2,0.48,q.x+q.z*0.83+0.44*q.y+0.42*turbulence) : 1.0;
         gas=(rim+0.63*strands)*arc*(0.05+filaments*2.3+fine*0.29);
         if (target==8) gas+=exp(-r2*6.3)*(0.33+filaments*0.91);
         dust=rim*smoothstep(0.04,0.26,turbulence);
@@ -827,6 +852,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     if (half_interval2<=0.0) return background;
     float half_interval=sqrt(half_interval2);
     if (closest_t<=-half_interval) return background;
+    bool disc=target==4 || target==5;
     vec3 warm=cosmic_nebula_palette(target,vec2(0.32,0.38));
     vec3 cool=cosmic_nebula_palette(target,vec2(0.65,0.58));
     vec3 middle=cosmic_nebula_palette(target,vec2(0.51,0.23));
@@ -839,9 +865,9 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         if (target==2 || target==3) warm_phase=vec3(0.31,0.11,0.012);
         if (target==8) warm_phase=vec3(0.34,0.042,0.012);
         if (target==9 || target==11) cool_phase=vec3(0.012,0.16,0.21);
-        if (target==4 || target==5) warm_phase=vec3(0.21,0.155,0.095);
-        warm=mix(warm_phase,warm,0.28);
-        cool=mix(cool_phase,cool,0.28);
+        if (disc) warm_phase=vec3(0.21,0.155,0.095);
+        warm=mix(warm_phase,warm,disc ? 0.28 : 0.52);
+        cool=mix(cool_phase,cool,disc ? 0.28 : 0.47);
     }
     // Exciting stars within the volume carve bright faces into the gas.
     // Distances are measured in the local field, not in the image plane.
@@ -866,7 +892,6 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
     if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
-    bool disc=target==4 || target==5;
     float front_offset=0.0, colour_lod=0.0;
     vec3 front=vec3(0.0);
     vec4 colour_rect=vec4(0.0);
@@ -889,7 +914,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         // light. Restore the full model towards a grazing line of sight.
         if (!disc) {
             float observed=smoothstep(0.15,0.77,abs(direction.z));
-            density.x=mix(0.68,cosmic_scientific!=0 ? 0.048 : 0.092,observed);
+            density.x=mix(0.42,cosmic_scientific!=0 ? 0.048 : 0.092,observed);
             density.y=1.0-observed*((target==3 || target==10) ? 0.98 : 0.80);
         }
     }
@@ -906,6 +931,9 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     float far_pixel=(closest_t+half_interval+stride)*length_scale*angular_pixel;
     float halo2=STAR_WING_BOUND*(0.00375*0.00375+0.35*far_pixel*far_pixel);
     float shortest=min(extent.x,extent.z);
+    // A slope change spans roughly 0.4 of a fine noise cell. Fade its
+    // contrast before it shrinks below a pixel, including the motion grid.
+    float slope_scale=angular_pixel*length_scale*84.0/shortest;
     float margin=sqrt(NEBULA_RADIUS_SQUARED)-sqrt(0.78);
     float gap=(margin-0.5*stride)*shortest;
     float half_depth=0.5*stride*length_scale;
@@ -925,7 +953,8 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float offset=end-0.5*span;
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
-        vec4 field=cosmic_nebula_field(q,target);
+        float slope_visibility=resolved ? 1.0-smoothstep(0.38,1.12,(closest_t+offset)*slope_scale) : 0.0;
+        vec4 field=cosmic_nebula_field(q,target,slope_visibility);
         field.xy*=density;
         // Neutral absorption by the gas plus stronger blue extinction
         // by the dust. These broad-band coefficients are display estimates.
@@ -978,7 +1007,13 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
             vec2 uv=vec2(0.5)+vec2(0.43,-0.43)*
                 (q.xy+0.38*q.z*(vec2(0.53,0.31)+vec2(-q.y,q.x)));
             vec3 material=textureLod(deep_sky_map,colour_rect.xy+uv*colour_rect.zw,colour_lod).rgb;
-            illumination*=vec3(0.14)+material*material*5.2;
+            // The same photographed gas informs both broad colour and
+            // local emission. Avoid applying its saturation twice.
+            if (!disc) {
+                float luminance=dot(tint,vec3(0.2126,0.7152,0.0722));
+                tint=mix(tint,vec3(luminance),0.38);
+            }
+            illumination*=disc ? vec3(0.14)+material*material*5.2 : vec3(0.10)+material*material*5.6;
         }
         // Bound filament contrast while retaining a smooth background glow.
         illumination*=0.49+field.w*(disc ? 0.96 : 1.86);

@@ -314,7 +314,7 @@ for es in (False, True):
     # uniform density inside a known slab, keeping the production integrator,
     # ray bounds, partial first cell and embedded source kernel.
     probe_source = source.split("void main() {", 1)[0]
-    field = "vec4 cosmic_nebula_field(vec3 q, int target) {"
+    field = "vec4 cosmic_nebula_field(vec3 q, int target, float visibility) {"
     assert field in probe_source
     probe_source = probe_source.replace(field, field + """
     if (target==0) return vec4(0.,abs(q.z)<.5 ? .4 : 0.,0.,0.);
