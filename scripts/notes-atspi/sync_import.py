@@ -75,6 +75,34 @@ def private_env(root):
     return env
 
 
+PRIVATE_DIRS = ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_STATE_HOME", "XDG_RUNTIME_DIR")
+
+
+def require_fresh_private(root, env):
+    require(root is not None and root.is_absolute() and not root.is_symlink()
+            and root.is_dir() and root.stat().st_uid == os.getuid()
+            and root.stat().st_mode & 0o077 == 0, "private state root required")
+    for key in PRIVATE_DIRS:
+        path = root / key
+        require(env.get(key) == str(path) and not path.is_symlink() and path.is_dir()
+                and path.stat().st_uid == os.getuid()
+                and path.stat().st_mode & 0o077 == 0 and not any(path.iterdir()),
+                "test must use explicitly fresh private " + key)
+
+
+def private_session_command(root, env, command):
+    # The D-Bus daemon can create its own runtime service directories during
+    # startup. Keep those outside the application's fresh runtime directory
+    # instead of accepting pre-existing files or clearing the daemon's state.
+    require_fresh_private(root, env)
+    bus_runtime = root / "bus-runtime"
+    bus_runtime.mkdir(mode=0o700)
+    bus_env = dict(env, XDG_RUNTIME_DIR=str(bus_runtime))
+    return bus_env, ["dbus-run-session", "--", "env",
+                     "XDG_RUNTIME_DIR=" + env["XDG_RUNTIME_DIR"], *command]
+
+
 class SSHFixture:
     def __init__(self, work, binaries, stack, log):
         self.work = work
@@ -454,17 +482,10 @@ def main():
             if args.fixture_only:
                 command.append("--fixture-only")
             else:
-                command = ["dbus-run-session", "--", *command]
+                env, command = private_session_command(Path(directory), env, command)
             return subprocess.call(command, env=env)
     private = args.private_root
-    require(private is not None and private.is_absolute() and private.is_dir()
-            and private.stat().st_uid == os.getuid() and private.stat().st_mode & 0o077 == 0,
-            "private state root required")
-    for key in ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
-        path = private / key
-        require(os.environ.get(key) == str(path) and path.is_dir() and not any(path.iterdir()),
-                "test must use explicitly fresh private " + key)
+    require_fresh_private(private, os.environ)
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="jwm-native-import-") as directory, ExitStack() as stack:
         work = Path(directory)

@@ -2,6 +2,8 @@
 from pathlib import Path
 import os
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -51,6 +53,46 @@ class NativeImportGateTest(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(list(path.iterdir()), [])
             self.assertEqual(env["WINIT_UNIX_BACKEND"], "x11")
+
+    def test_bus_runtime_is_private_and_app_runtime_remains_fresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = sync_import.private_env(root)
+            # Execute the exact inner env command with a simulated daemon
+            # startup residue. Real D-Bus/GUI startup remains a CI gate.
+            child = [sys.executable, "-c",
+                     "import os, pathlib; p=pathlib.Path(os.environ['XDG_RUNTIME_DIR']); "
+                     "assert not list(p.iterdir()); print(p)"]
+            bus_env, command = sync_import.private_session_command(root, env, child)
+            self.assertEqual(command[:3], ["dbus-run-session", "--", "env"])
+            bus_runtime = Path(bus_env["XDG_RUNTIME_DIR"])
+            self.assertEqual(bus_runtime.parent, root)
+            self.assertEqual(bus_runtime.stat().st_mode & 0o777, 0o700)
+            self.assertNotEqual(bus_runtime, Path(env["XDG_RUNTIME_DIR"]))
+            (bus_runtime / "dbus-1").mkdir()
+            result = subprocess.run(command[2:], env=bus_env, text=True, capture_output=True,
+                                    check=True, timeout=5)
+            self.assertEqual(result.stdout.strip(), env["XDG_RUNTIME_DIR"])
+            sync_import.require_fresh_private(root, env)
+            self.assertTrue((bus_runtime / "dbus-1").is_dir())
+            (Path(env["XDG_RUNTIME_DIR"]) / "unexpected").touch()
+            with self.assertRaises(probe.ProbeError):
+                sync_import.require_fresh_private(root, env)
+
+    def test_fresh_validation_rejects_symlink_and_wrong_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = sync_import.private_env(root)
+            path = Path(env["XDG_RUNTIME_DIR"])
+            path.chmod(0o755)
+            with self.assertRaises(probe.ProbeError):
+                sync_import.require_fresh_private(root, env)
+            path.rmdir()
+            other = root / "other"
+            other.mkdir(mode=0o700)
+            path.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(probe.ProbeError):
+                sync_import.require_fresh_private(root, env)
 
 
 if __name__ == "__main__":
