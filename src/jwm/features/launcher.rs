@@ -730,22 +730,14 @@ pub fn session_rows(mode: &QueryMode, sessions: &[AgentEntry]) -> Vec<LauncherRo
         _ => return Vec::new(),
     };
     let query = SearchQuery::new(needle);
-    let mut matches: Vec<_> = sessions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let fields = entry.search_fields();
-            query
-                .score(fields.iter().map(|s| s.as_ref()), &[])
-                .map(|score| (index, score))
-        })
-        .collect();
-    sort_best(&mut matches, |&(index, score)| {
-        (Reverse(score), &sessions[index].session_id, index)
+    let matches = sessions.iter().enumerate().filter_map(|(index, entry)| {
+        let fields = entry.search_fields();
+        let score = query.score(fields.iter().map(|s| s.as_ref()), &[])?;
+        Some(((Reverse(score), &entry.session_id), index))
     });
-    matches
+    best_matches(matches)
         .into_iter()
-        .map(|(index, _)| LauncherRow::Session(index))
+        .map(|(_, index)| LauncherRow::Session(index))
         .collect()
 }
 
@@ -1173,15 +1165,27 @@ impl<'a> SearchQuery<'a> {
     }
 }
 
-/// Select only the rows that can survive the final merge. The input index
-/// breaks exact ties so partial selection preserves MRU and catalog order
-/// even when the result limit splits a group of equally ranked entries.
-fn sort_best<T, K: Ord>(rows: &mut Vec<T>, key: impl Fn(&T) -> K + Copy) {
-    if rows.len() > MAX_RESULTS {
-        rows.select_nth_unstable_by_key(MAX_RESULTS, key);
-        rows.truncate(MAX_RESULTS);
+/// Keep at most two batches of candidates. The original index breaks ties
+/// even across batches, preserving MRU, pin and catalog order at the cutoff.
+fn best_matches<K: Ord + Copy>(matches: impl Iterator<Item = (K, usize)>) -> Vec<(K, usize)> {
+    let mut rows = Vec::new();
+    let mut cutoff = None;
+    for row in matches {
+        // A row worse than the last winner cannot enter the top results
+        // as more matches arrive. Skip it before growing the next batch.
+        if cutoff.is_some_and(|limit| row >= limit) {
+            continue;
+        }
+        rows.push(row);
+        if rows.len() == MAX_RESULTS * 2 {
+            let (_, last, _) = rows.select_nth_unstable(MAX_RESULTS - 1);
+            cutoff = Some(*last);
+            rows.truncate(MAX_RESULTS);
+        }
     }
-    rows.sort_unstable_by_key(key);
+    rows.sort_unstable();
+    rows.truncate(MAX_RESULTS);
+    rows
 }
 
 /// Rank open windows and applications into one list.
@@ -1262,22 +1266,14 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         (needle.into(), Vec::new())
     };
     let query = SearchQuery::new(&text);
-    let mut ranked_windows: Vec<_> = if want_windows {
-        windows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                query
-                    .window_score(entry, &filters)
-                    .map(|score| (index, score))
-            })
-            .collect()
+    let ranked_windows = if want_windows {
+        best_matches(windows.iter().enumerate().filter_map(|(index, entry)| {
+            let score = query.window_score(entry, &filters)?;
+            Some((Reverse(score), index))
+        }))
     } else {
         Vec::new()
     };
-    sort_best(&mut ranked_windows, |&(index, score)| {
-        (Reverse(score), index)
-    });
 
     let app_score = |app| {
         if needle.is_empty() {
@@ -1289,43 +1285,33 @@ pub(super) fn rank_rows_with_controls<'a, T>(
     if matches!(mode, QueryMode::Pinned(_)) {
         // In the manually arranged list a query only filters. Keep the
         // stored order even when two names have different match scores.
-        let mut pinned: Vec<_> = apps
-            .iter()
-            .enumerate()
-            .filter_map(|(index, app)| {
-                let slot = pin_order(app)?;
-                app_score(app)?;
-                Some((slot, index))
-            })
-            .collect();
-        sort_best(&mut pinned, |&row| row);
-        return pinned
+        let pinned = apps.iter().enumerate().filter_map(|(index, app)| {
+            let slot = pin_order(app)?;
+            app_score(app)?;
+            Some((slot, index))
+        });
+        return best_matches(pinned)
             .into_iter()
             .map(|(_, index)| LauncherRow::App(index))
             .collect();
     }
     let prefer_desktop = needle.is_empty() && matches!(mode, QueryMode::Search(_));
-    let mut ranked_apps: Vec<_> = if want_apps {
-        apps.iter()
-            .enumerate()
-            .filter_map(|(index, app)| {
-                let score = app_score(app)?;
-                let (usage, desktop, name) = preference(app);
-                let tie = (
-                    pin_order(app).is_none(),
-                    Reverse(usage),
-                    prefer_desktop && !desktop,
-                    name,
-                );
-                Some((index, score, tie))
-            })
-            .collect()
+    let ranked_apps = if want_apps {
+        best_matches(apps.iter().enumerate().filter_map(|(index, app)| {
+            let score = app_score(app)?;
+            let (usage, desktop, name) = preference(app);
+            let rank = (
+                Reverse(score),
+                pin_order(app).is_none(),
+                Reverse(usage),
+                prefer_desktop && !desktop,
+                name,
+            );
+            Some((rank, index))
+        }))
     } else {
         Vec::new()
     };
-    sort_best(&mut ranked_apps, |&(index, score, tie)| {
-        (Reverse(score), tie, index)
-    });
 
     let mut rows = Vec::with_capacity((ranked_windows.len() + ranked_apps.len()).min(MAX_RESULTS));
     let (mut window_at, mut app_at) = (0, 0);
@@ -1335,15 +1321,15 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         let take_window = match (window, app) {
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            // Ties go to the window: rule 2.
-            (Some((_, window_score)), Some((_, app_score, _))) => window_score >= app_score,
+            // Both keys wrap the score in Reverse. Ties go to the window.
+            (Some((window_score, _)), Some(((app_score, ..), _))) => window_score <= app_score,
             (None, None) => break,
         };
         if take_window {
-            rows.push(LauncherRow::Window(ranked_windows[window_at].0));
+            rows.push(LauncherRow::Window(ranked_windows[window_at].1));
             window_at += 1;
         } else {
-            rows.push(LauncherRow::App(ranked_apps[app_at].0));
+            rows.push(LauncherRow::App(ranked_apps[app_at].1));
             app_at += 1;
         }
     }
@@ -2700,6 +2686,33 @@ mod tests {
                 LauncherRow::Window(0)
             ]
         );
+    }
+
+    #[test]
+    fn successive_result_batches_preserve_late_winners_and_catalog_ties() {
+        for count in [0, MAX_RESULTS - 1, MAX_RESULTS * 2, MAX_RESULTS * 12 + 1] {
+            // Ordered, reverse ordered, tied and mixed ranks exercise both
+            // immediate rejection and repeated replacement of the cutoff.
+            for mode in 0..4 {
+                let candidates = (0..count).map(|index| {
+                    let rank = match mode {
+                        0 => index,
+                        1 => count - index,
+                        2 => 0,
+                        _ => index * 37 % 17,
+                    };
+                    (rank, index)
+                });
+                let mut expected: Vec<_> = candidates.clone().collect();
+                expected.sort_by_key(|&(rank, _)| rank);
+                expected.truncate(MAX_RESULTS);
+                assert_eq!(
+                    best_matches(candidates),
+                    expected,
+                    "{count} rows, mode {mode}"
+                );
+            }
+        }
     }
 
     #[test]
