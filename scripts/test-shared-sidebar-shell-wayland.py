@@ -337,7 +337,12 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             record("physical pointer enters the real native panel and changes workspace")
             sockets = wait_for(lambda: list((work / "runtime").glob("wayland-*")), "native Wayland socket")
             wayland = next(path.name for path in sockets if path.is_socket())
-            native = spawn(args.client_bin, extra_env={"WAYLAND_DISPLAY": wayland, "GDK_BACKEND": "wayland", "JWM_TEST_KEYBOARD_LOG": str(work / "keyboard.log")})
+            event_log = work / "native-events.log"
+            keyboard_log = work / "keyboard.log"
+            client_env = {"WAYLAND_DISPLAY": wayland, "GDK_BACKEND": "wayland"}
+            if args.keyboard_mode:
+                client_env.update(JWM_TEST_KEYBOARD_LOG=str(keyboard_log), JWM_TEST_EVENT_LOG=str(event_log))
+            native = spawn(args.client_bin, extra_env=client_env)
             native_row = wait_for(lambda: next((row for row in msg("get_windows") if row["name"] == "SharedShellNativeTask"), None), "real native xdg task")
             native_id = native_row["id"]
             if args.agent_summary:
@@ -389,9 +394,25 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 result["agent_summary_fixture"] = {"kind":"synthetic registered metadata bound to a real native window; no provider reveal claim", "waiting_notice_id":notices[0]["id"]}
                 record("registered Agent summary/collapse and quiet waiting deduplication respect backend picker capability")
             if args.keyboard_mode:
-                keyboard_log = work / "keyboard.log"
                 def app_keys():
                     return [int(key) for key in keyboard_log.read_text().splitlines()] if keyboard_log.exists() else []
+
+                def focus_events():
+                    return re.findall(r"^\d+ \d+ keyboard_(enter|leave) \d+$", event_log.read_text(), re.M)
+
+                def key_and_wait_for_focus(key, expected):
+                    # The first key routes to the exclusive layer. On dismissal
+                    # the application regains focus only after the layer commits
+                    # its policy. Observe that transition before sending more keys.
+                    previous = len(focus_events())
+                    run("xdotool", "key", key)
+
+                    def focus_changed():
+                        events = focus_events()
+                        return len(events) > previous and events[-1] == expected
+
+                    wait_for(focus_changed, f"{key} sends keyboard_{expected} to the native client")
+
                 msg("focus_window", {"id": native_id})
                 pointer(40, height / 2)
                 run("xdotool", "key", "b")
@@ -401,13 +422,14 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                     left = next(row for row in inspected_controls() if row["output"] == 0 and row["edge"] == "left")
                     return next(row["rect"] for row in left["controls"] if row["kind"] == "keyboard_mode")
                 rect = wait_for(keyboard_control, "explicit native keyboard control")
-                pointer(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2, True)
-                run("xdotool", "key", "Tab")
-                time.sleep(0.2)
+                def click_keyboard_control():
+                    pointer(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2, True)
+
+                click_keyboard_control()
+                key_and_wait_for_focus("Tab", "leave")
                 assert 15 not in app_keys(), "Tab escaped the explicit sidebar keyboard owner"
                 capture("native-keyboard-focus")
-                run("xdotool", "key", "Escape")
-                time.sleep(0.2) # allow the client policy commit to round-trip before the next key
+                key_and_wait_for_focus("Escape", "enter")
                 run("xdotool", "key", "c")
                 wait_for(lambda: 46 in app_keys(), "Escape returns real keyboard delivery to native application")
                 assert 1 not in app_keys(), "sidebar Escape leaked into the application"
@@ -415,14 +437,17 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 pointer(width / 2, height / 2)
                 pointer(0, height / 2)
                 time.sleep(0.3)
-                pointer(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2, True)
+                click_keyboard_control()
                 # First control -> previous is Keyboard mode, previous is Hide.
-                run("xdotool", "key", "Up", "Up", "Return")
-                time.sleep(0.2)
+                key_and_wait_for_focus("Up", "leave")
+                run("xdotool", "key", "Up")
+                key_and_wait_for_focus("Return", "enter")
                 run("xdotool", "key", "d")
                 wait_for(lambda: 32 in app_keys(), "Enter dismissal restores application keyboard focus")
                 assert 28 not in app_keys(), "sidebar Enter leaked into the application"
+                assert 103 not in app_keys(), "sidebar Up leaked into the application"
                 result["native_application_keys"] = app_keys()
+                result["native_keyboard_focus_events"] = focus_events()
                 record("arrows and Enter activate sidebar dismissal without leaking keys")
             if args.theme_transitions:
                 from PIL import Image
