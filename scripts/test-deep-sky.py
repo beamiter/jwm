@@ -192,6 +192,11 @@ for es in (False, True):
         difference = ImageChops.difference(a, b).crop((0, 0, W, H - 120))
         return sum(ImageStat.Stat(difference).mean) / 3
 
+    eye = location("sky_observer")
+    local_eye = location("nebula_observer")
+    assert eye >= 0 and local_eye >= 0, (api, "missing observer controls")
+    shift_sky = gl("glUniform3f", None, [I, F, F, F])
+    shift_local = gl("glUniform2f", None, [I, F, F])
     rows = []
     for index, target in enumerate(targets):
         geometry = prepare.geometry(target)
@@ -222,7 +227,20 @@ for es in (False, True):
         reverse.save(args.output / f"{api}-{target['id']}-rear.png")
         if index in (0, 3, 4, 9, 11):
             render(index, fov, orbit=math.pi / 4).save(args.output / f"{api}-{target['id']}-diagonal.png")
-        rows.append({"target": target["id"], "fov_degrees": fov, "distance_ly": distance, "mean_source_palette_difference": difference})
+        # Keep the orientation fixed. The camera must be able to look around
+        # foreground filaments without rotating the model or its credit.
+        shift_local(local_eye, 0.6, -0.2)
+        shifted = render(index, fov)
+        shift_local(local_eye, 0, 0)
+        depth = volume_difference(focus, shifted)
+        assert depth > 0.15, (api, target["id"], "no off-axis depth", depth)
+        assert ImageChops.difference(focus, render(index, fov)).getbbox() is None, "return drift"
+        if index == 0:
+            credit = (W // 4, H - 39, 3 * W // 4, H - 14)
+            assert ImageChops.difference(focus, shifted).crop(credit).getbbox() is None, "credit moved"
+            shifted.save(args.output / f"{api}-orion-shift.png")
+        rows.append({"target": target["id"], "fov_degrees": fov, "distance_ly": distance,
+                     "mean_source_palette_difference": difference, "observer_difference": depth})
     overview = render(1, 60, overview=True)
     overview.save(args.output / f"{api}-overview.png")
     # In a wide view this Hubble field is subpixel. Its centre must still have
@@ -272,6 +290,9 @@ for es in (False, True):
     integer("hide_figures", 0)
     assert ImageChops.difference(sun, render(0, 60, overview=True)).getbbox() is None, (api, "guide leaked into Sun")
     assert ImageChops.difference(plain, sun).getbbox(), (api, "missing non-galaxy control")
+    shift_sky(eye, 0.5, 0, 0)
+    assert ImageChops.difference(sun, render(0, 60, overview=True)).getbbox() is None, "parallax leaked into Sun"
+    shift_sky(eye, 0, 0, 0)
     integer("celestial_body", GALAXY_SHADER_ID)
 
     # Coordinates stay in GL's lower-left convention for both the viewport
@@ -294,6 +315,31 @@ for es in (False, True):
     for x, y in anchors:
         assert max(locators.getpixel((x, y))) > 0, (api, "CPU/GPU projection mismatch", x, y)
 
+    # Correlate successive signed differences. Fixed catalogue light cancels
+    # out, and the two depths should produce distinct horizontal displacements.
+    def from_eye(x):
+        shift_sky(eye, x, 0, 0)
+        gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+        return read_rgb()
+
+    left, right, centre = from_eye(-0.55), from_eye(0.55), from_eye(0)
+    assert ImageChops.difference(centre, sky_frames[1]).getbbox() is None, "observer drift"
+    for x, y in anchors:
+        assert right.getpixel((x, y))[2] > right.getpixel((x, y))[0], "locator drift"
+    region = (W // 3, H // 4, W - W // 3, H - H // 4)
+    samples = [im.crop(region).convert("L").tobytes() for im in (left, centre, right)]
+    first, second = ([v - u for u, v in zip(a, b)] for a, b in zip(samples, samples[1:]))
+    width = region[2] - region[0]
+    # Same interior columns for every lag. Exclude row boundaries.
+    points = [i for i in range(len(first)) if i % width < width - 40]
+    scores = [sum(first[i + lag] * second[i] for i in points) / len(points) for lag in range(40)]
+    peaks = [i for i in range(1, 39) if scores[i] > max(0., scores[i-1], scores[i+1])]
+    assert any(4 <= p <= 13 for p in peaks) and any(22 <= p <= 34 for p in peaks), (api, peaks, scores)
+    metrics[api]["parallax_peaks_px"] = peaks
+    number("panorama_fov", 2)
+    assert ImageChops.difference(from_eye(0.55), from_eye(0)).getbbox() is None, "narrow-field obstruction"
+    number("panorama_fov", 60)
+
     # Omitting fields outside the frustum must produce the same pixels,
     # including the outer edge of each locator ring.
     assert 0 < omitted < (1 << len(targets)) - 1 and location("omitted_fields") >= 0
@@ -304,6 +350,7 @@ for es in (False, True):
 
     # Force the software motion path. Use a grid with unequal scale factors
     # inside a larger scratch texture. Only the initialized region is valid.
+    shift_local(local_eye, -0.32, 0.27)
     native = render(0, 0.56)
     cols, lines = 343, 257
     texture, scratch = U(), U()
@@ -345,6 +392,7 @@ for es in (False, True):
     credit = ImageChops.difference(native, motion).crop((W // 4, H - 39, 3 * W // 4, H - 14))
     assert max(high for _, high in credit.getextrema()) <= 1, (api, "credit resampled")
     assert ImageChops.difference(native, render(0, 0.56)).getbbox() is None, (api, "native frame not restored")
+    shift_local(local_eye, 0, 0)
     metrics[api]["motion"] = {"grid": [cols, lines], "mean_channel_difference": mean,
                               "native_credit": True, "omitted_mask": omitted, "settled_exactly": True}
 
@@ -415,4 +463,4 @@ for target in targets:
     difference = sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3
     assert difference < 0.1, (target["id"], "GL/GLES disagreement", difference)
 (args.output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-print(f"PASS: 12 source-independent 3D volumes, orbit/dolly, locators, crossfade, back-facing rejection, constellation guides and instanced label repairs on GL330/GLES300; {args.output}")
+print(f"PASS: 12 source-independent 3D volumes, layered parallax, orbit/dolly, locators, crossfade, back-facing rejection, constellation guides and instanced label repairs on GL330/GLES300; {args.output}")

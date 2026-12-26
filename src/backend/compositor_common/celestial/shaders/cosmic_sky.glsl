@@ -10,6 +10,9 @@ const float COSMIC_TAU = 6.283185307179586;
 // observed catalogue positions with explicitly illustrative internal geometry.
 uniform int cosmic_scientific;
 uniform bool hide_figures;
+// World-space displacement of the local viewer, bounded to a unit sphere.
+// The distant atlas, guides and deep-sky catalogue retain their directions.
+uniform vec3 sky_observer;
 
 // One fixed, right-handed framing in every mode. Camera-forward initially
 // faces the Galactic centre with a 22-degree roll. Manual orientation then
@@ -233,6 +236,62 @@ vec3 cosmic_galaxy_exposure(vec4 volume, vec2 uv, float pitch, float zoom, vec3 
     return color/(1.0+(0.80+0.19*zoom)*color);
 }
 
+// Shared integer-lattice helpers defined alongside the nebula volumes.
+uint nebula_cell(vec3 p);
+vec4 nebula_random(uint key);
+float nebula_noise(vec3 p);
+
+// Far root of |eye + t*ray| = 1. The observer is inside every shell.
+// The two intersections use the same world ray even at the poles.
+vec3 cosmic_shell(vec3 ray, vec3 eye) {
+    float along=dot(eye,ray);
+    return eye+ray*(sqrt(1.0-dot(eye,eye)+along*along)-along);
+}
+
+// Illustrative scattering centres in local dust. A cell contributes only
+// inside its inscribed sphere. Tangential filtering widens subpixel cores
+// while the radial envelope keeps their brightness stable across zoom.
+vec3 cosmic_glints(vec3 n, float footprint) {
+    vec3 p=n*58.0;
+    vec4 v=nebula_random(nebula_cell(p));
+    if (v.w<=0.84) return vec3(0.0);
+    vec3 d=fract(p)-0.5+(v.xyz-0.5)*0.36;
+    float rr=dot(d,d);
+    if (rr>=0.098) return vec3(0.0);
+    float height=dot(d,n);
+    float radius2=max(0.0,rr-height*height);
+    float weight=(1.0-smoothstep(0.013,0.098,rr))*smoothstep(0.84,1.0,v.w);
+    float width2=0.0026+1050.0*footprint*footprint;
+    float psf=width2/(width2+radius2);
+    vec3 tint=mix(vec3(0.23,0.58,1.0),vec3(1.0,0.69,0.38),smoothstep(0.18,0.82,v.x));
+    return tint*(weight*0.0026*psf*psf/width2);
+}
+
+vec3 cosmic_foreground(vec3 sky, vec3 q, float footprint) {
+    // Match the angular fade on native and temporarily reduced grids.
+    float pitch=footprint*resolution.y;
+    if (motion_pass==1) pitch*=motion_grid.y/motion_rect.w;
+    float wide=smoothstep(0.07,0.32,pitch);
+    if (wide==0.0) return sky;
+    vec3 eye=cosmic_galactic(sky_observer);
+    vec3 middle=cosmic_shell(q,eye*0.028);
+    float band=1.0-smoothstep(0.02,0.44,abs(middle.y));
+    if (band>0.0) {
+        vec3 p=middle*vec3(9.0,23.0,10.0)+vec3(2.2,0.3,18.1);
+        float coarse=nebula_noise(p);
+        float grain=nebula_noise(p.yzx*3.4+coarse*1.8);
+        float x=(0.72*coarse+0.28*grain-0.48)*7.0;
+        float veil=wide*band/(1.0+x*x);
+        // Blue light is absorbed more strongly behind nearby dust.
+        sky*=1.0-vec3(0.33,0.41,0.51)*veil;
+        sky+=vec3(0.0017,0.0034,0.0074)*(veil*grain);
+    }
+    // The nearer grains shift about three times as far as the veil.
+    vec3 close=cosmic_shell(q,eye*0.094);
+    return sky+wide*(cosmic_glints(close,footprint)
+                    +0.35*cosmic_glints(middle.yzx,footprint));
+}
+
 // Single atlas sample outside Milky Way mode. No per-star traversal.
 vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped, bool observed) {
     vec3 q = cosmic_galactic(world);
@@ -266,6 +325,7 @@ vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped
             if (zoom>0.0)
                 sample_value=mix(sample_value,cosmic_magnified_map(uv,size),zoom);
             vec3 layer=cosmic_galaxy_exposure(disc,uv,pitch,zoom,sample_value.rgb);
+            layer=cosmic_foreground(layer,q,footprint);
             sky=mix(layer,sky,nebula_blend);
         }
         color=vec3(0.00035,0.00055,0.0010)+sky;
@@ -309,6 +369,12 @@ uniform bool deep_sky_mapped;
 uniform float deep_sky_locator_radius;
 uniform mat3 nebula_orbit;
 uniform float nebula_distance;
+// Camera-plane displacement in local +right, +up coordinates (length <= 1).
+uniform vec2 nebula_observer;
+
+// Taper the outer gas to zero at the same radius used by the ray bounds.
+// The embedded sources have a smaller radius to leave room for their halos.
+const float NEBULA_RADIUS_SQUARED=0.90;
 
 // Continuous model-space gas, dust and ionization. These are illustrative
 // three-dimensional structures, not a recovered gas distribution. The source
@@ -360,7 +426,7 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
     float turbulence=0.55*coarse+0.30*middle+0.15*fine-0.5;
     float filaments=nebula_ridge((middle+0.29*fine-0.64)*11.5);
     float r2=dot(q,q);
-    float boundary=1.0-smoothstep(0.48,1.0,r2);
+    float boundary=1.0-smoothstep(0.53,NEBULA_RADIUS_SQUARED,r2);
     float gas,dust,ionization;
 
     if (target==4 || target==5) {
@@ -509,20 +575,20 @@ vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
     float distance2=dot(separation,separation);
     float intensity=(random.w-0.60)*2.5;
     intensity*=intensity;
-    float width=0.0008+0.0026*intensity;
+    float width=0.0009+0.00285*intensity;
     float pixel=(depth+along)*angular_pixel;
     float width2=width*width+pixel*pixel*0.35;
-    if (distance2>width2*10.0) return vec3(0.0);
+    if (distance2>width2*12.0) return vec3(0.0);
     vec3 source=q+offset/7.0;
-    float envelope=1.0-smoothstep(0.18,0.84,dot(source,source));
+    float envelope=1.0-smoothstep(0.29,0.78,dot(source,source));
     if (target==4 || target==5) {
         float z=nebula_disc_height(source,target);
         envelope*=exp(-z*z*68.0);
     }
     float norm=distance2/width2;
-    float core=exp(-norm)+0.15*exp(-norm*0.25);
+    float core=exp(-norm)*1.55+0.18*exp(-norm*0.19);
     core*=width*width/width2;
-    core*=1.0-smoothstep(6.0,10.0,norm);
+    core*=1.0-smoothstep(7.0,12.0,norm);
     float transmission=exp(-extinction*(along+0.5*step_size));
     float amber=smoothstep(0.65,1.0,fract(random.x*7.0));
     vec3 tint=mix(vec3(4.6,4.85,6.4),vec3(6.8,3.9,1.65),amber);
@@ -555,7 +621,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // distances when rendering a physically tiny nebula in the overview.
     float closest_t=-dot(scaled_origin,direction);
     vec3 closest=scaled_origin+direction*closest_t;
-    float half_interval2=1.0-dot(closest,closest);
+    float half_interval2=NEBULA_RADIUS_SQUARED-dot(closest,closest);
     if (half_interval2<=0.0) return background;
     float half_interval=sqrt(half_interval2);
     if (closest_t<=-half_interval) return background;
@@ -575,6 +641,17 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         warm=mix(warm_phase,warm,0.28);
         cool=mix(cool_phase,cool,0.28);
     }
+    // Exciting stars within the volume carve bright faces into the gas.
+    // Distances are measured in the local field, not in the image plane.
+    vec3 light_centre=vec3(-0.17,0.11,0.10);
+    if (target==3) light_centre=vec3(-0.11,0.34,0.12);
+    if (target==10) light_centre=vec3(-0.12,0.23,-0.31);
+    if (target==7 || target==8 || target==9 || target==11)
+        light_centre=vec3(-0.27,0.42,0.21);
+    // Expand 1 + 18 * |from_light + offset * direction|^2 once per ray,
+    // leaving just a quadratic per sample for softened inverse-square light.
+    vec3 from_light=closest-light_centre;
+    vec2 falloff=vec2(1.0+18.0*dot(from_light,from_light),36.0*dot(from_light,direction));
     // Keep the sampling lattice centred at closest approach, including
     // grazing chords. Moving the first sample with the sphere's edge would
     // sweep rings through thin shock fronts as the camera turns.
@@ -598,7 +675,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
-        float extinction=field.x*1.6+field.y*2.8;
+        float extinction=field.x*1.6+field.y*3.3;
         float opacity=1.0-exp(-extinction*step_size);
         vec3 tint=mix(warm,cool,smoothstep(0.15,0.82,field.z));
         tint=mix(tint,middle,field.w*0.23);
@@ -609,9 +686,12 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
             tint=mix(cool,warm,smoothstep(0.04,0.55,field.z));
             illumination=mix(vec3(2.1,2.0,2.3),vec3(6.6,5.4,4.2),field.z*field.z);
             if (deep_sky_mapped) tint+=vec3(0.15,0.013,0.042)*smoothstep(0.34,1.0,field.w);
+        } else {
+            float excitation=1.0/(falloff.x+offset*(falloff.y+18.0*offset));
+            illumination*=vec3(0.58,0.63,0.73)+excitation*vec3(3.7,3.9,4.5);
         }
         // Bound filament contrast while retaining a smooth background glow.
-        illumination*=0.57+field.w*((target==4 || target==5) ? 0.74 : 1.53);
+        illumination*=0.49+field.w*((target==4 || target==5) ? 0.96 : 1.86);
         float albedo=field.x/max(extinction,0.0001);
         // Blue wavelengths are more strongly extinguished in foreground
         // dust. A bounded approximation reuses the accumulated optical loss.
@@ -636,10 +716,33 @@ vec3 cosmic_nebula_integrate(vec3 origin, vec3 ray, int target, vec3 background)
     return nebula_march(origin,ray,target,background,false);
 }
 
+// The local camera sees a wide field around the target. Turn the distant
+// stars with its orbit, using the same east/north frame as the field. This
+// is a backdrop, not a prediction of the sky from another solar system.
+vec3 nebula_sky(vec3 ray, int target, vec3 background) {
+    if (!bool(sky_enabled)) return background*0.15;
+    vec3 q=ray.x*DEEP_SKY_RIGHT[target]+ray.y*DEEP_SKY_UP[target]
+           -ray.z*normalize(DEEP_SKY_POSITION_LY[target]);
+    // Filter the longitude footprint near the poles, where a single pixel
+    // can touch every meridian. Avoid derivatives inside the orbit branch.
+    float pitch=0.932615316/max(resolution.y,1.0);
+    if (motion_pass==1) pitch*=motion_rect.w/motion_grid.y;
+    float texels=pitch*float(textureSize(sky_map,0).x)/COSMIC_TAU;
+    float lod=log2(texels*inversesqrt(max(dot(q.xz,q.xz),1e-9)));
+    vec3 sky=cosmic_map_radiance(textureLod(sky_map,cosmic_uv(q),lod).rgb);
+    vec3 stars=sky*(vec3(0.28,0.41,0.67)+sky*4.7);
+    return vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
+}
+
 vec3 cosmic_nebula_volume(vec2 screen, int target, vec3 background) {
-    vec3 origin=nebula_orbit*vec3(0.0,0.0,max(nebula_distance,0.7));
-    vec3 ray=normalize(nebula_orbit*vec3(screen*0.932615316,-1.0));
-    return nebula_march(origin,ray,target,background*0.15,true);
+    // An off-axis frustum keeps the plane through the target fixed. Features
+    // in front and behind move in opposite directions as the eye travels.
+    // Ease the baseline inside the cloud to limit near-camera crossings.
+    float camera_z=max(nebula_distance,0.7);
+    vec2 eye=nebula_observer*(min(0.44,0.088*camera_z)*smoothstep(0.0,1.84,camera_z));
+    vec3 origin=nebula_orbit*vec3(eye,camera_z);
+    vec3 ray=normalize(nebula_orbit*vec3(screen*0.932615316-eye/camera_z,-1.0));
+    return nebula_march(origin,ray,target,nebula_sky(ray,target,background),true);
 }
 
 // Preserve the original baked image credit as a readable, camera-independent

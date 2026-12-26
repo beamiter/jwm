@@ -125,6 +125,14 @@ Right-click to fly back to the saved overview. A full return takes
 to retrace just the part you've travelled. Hold the left button to pause
 either flight and release to resume.
 
+Drag slowly across the Milky Way. The closest specks of light move
+faster than the dust lanes, while names and rings follow their catalogue
+directions. Zoom in for a clear view as the foreground fades away.
+In a close-up, drag sideways to look around a cloud. The centre stays
+in focus while structures in front and behind move in opposite directions.
+Flick and release to coast briefly, or grab again to stop. For precise
+framing, hold still for a moment before letting go.
+
 Try orbiting **M16** to see the dust pillars pass in front of each other,
 or **M31** to see a spiral disc edge-on. The wheel moves the camera between
 **0.7 and 30 model half-heights**, close enough to look through the gas.
@@ -265,6 +273,8 @@ geometry without a source texture, camera dolly, an inside-volume view, growing
 locators, transition frames and rejection of targets behind the observer.
 It also compares projected marker positions with the rendered rings, checks
 label orientation and clipping, and verifies that the guide setting leaves
-the Sun scene unchanged.
-Image comparisons exclude the source-credit strip. Render timings and previews
-are written alongside the metrics; software timings are not desktop FPS claims.
+the Sun scene unchanged. Horizontal camera steps must reveal two distinct
+foreground displacements in the wide field and none at 2°. Each volume must
+show a change when the camera moves sideways and return to the original
+pixels when it recentres. The test checks the credit strip separately from
+the gas. Software render timings and preview frames accompany the metrics.

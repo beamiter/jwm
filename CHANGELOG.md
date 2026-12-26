@@ -827,8 +827,12 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 - Follow a locator into a 3D close-up. Reverse a flight with the wheel
   to retrace just the distance travelled. Continuous scrolling now moves
   the camera smoothly even when several wheel events arrive per frame.
-- Look for dark lanes across the Milky Way, orbit the Eagle Nebula's
-  dust pillars or turn the Andromeda Galaxy edge-on.
+- Drag through the Milky Way to see light and dust at different depths.
+  Orbit a nebula to watch clouds cross in front of embedded stars as
+  the distant sky turns behind them.
+- Flick the Milky Way to glide, then grab again to stop. Pause before
+  releasing for a precise angle. Turning off animations disables the
+  glide and sideways camera shift.
 - Reduce CPU work during Milky Way navigation on software renderers.
   Labels and credits stay sharp as the sky moves. The sky returns to
   native resolution when the camera settles.

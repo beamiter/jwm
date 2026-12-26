@@ -111,7 +111,11 @@ vec3 galaxy_background(vec2 pixel) {
         // The catalogue mip footprint follows the sample grid. Locator
         // radii and camera coordinates always use physical screen pixels.
         vec2 step_px = motion_pass == 1 ? motion_rect.zw/motion_grid : vec2(1.0);
-        vec3 color = cosmic_sky_background(ray,dx*step_px.x,dy*step_px.y,sky_enabled,celestial_body == 11);
+        // A fully entered volume samples its own orbiting star field. Keep
+        // the catalogue view through the transition and on missing maps.
+        bool local_sky = celestial_body == 11 && cosmic_focus_target > 0 && nebula_blend >= 1.0 && sky_enabled;
+        vec3 color = local_sky ? vec3(0.0)
+            : cosmic_sky_background(ray,dx*step_px.x,dy*step_px.y,sky_enabled,celestial_body == 11);
         if (celestial_body == 11) {
             vec3 background = color;
             if (nebula_blend < 1.0) color = cosmic_deep_sky(ray,dx,dy,color);

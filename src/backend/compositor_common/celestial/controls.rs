@@ -26,10 +26,14 @@ macro_rules! delegate_celestial_controls {
                 .is_some_and(|c| c.celestial_input_ready() && c.celestial.astronomy_drag_active())
         }
 
-        fn compositor_astronomy_end_drag(&mut self, activate_click: bool) {
+        fn compositor_astronomy_end_drag(&mut self, end: $crate::backend::api::AstronomyDragEnd) {
             if let Some(compositor) = self.compositor.as_mut() {
-                let activate_click = activate_click && compositor.celestial_input_ready();
-                compositor.celestial.astronomy_end_drag(activate_click);
+                let end = if compositor.celestial_input_ready() {
+                    end
+                } else {
+                    $crate::backend::api::AstronomyDragEnd::Cancel
+                };
+                compositor.celestial.astronomy_end_drag(end);
             }
         }
 

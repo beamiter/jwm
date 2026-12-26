@@ -81,8 +81,9 @@ as celestial scene selection.
    type `Orion` and select **Orion · 猎户座 · Constellation**. Press **Esc**
    to close the picker.
 2. With the default guide, look below Orion's belt for **M42**. Click its
-   ring to approach the Orion Nebula, then drag to orbit the model.
-   Right-click to return to your view of Orion.
+   ring to approach the Orion Nebula. Drag sideways and hold still.
+   Watch the nearby gas cross the more distant filaments, then release
+   to see the camera settle. Right-click to return to your view of Orion.
 3. To go straight to a close-up, choose `M42` in the picker. This
    starts from a wide view centred on the field. Right-clicking returns
    to that view.
@@ -576,6 +577,17 @@ The native input queue retains left-button motion samples so an out-and-back
 drag cannot become a Solar System click. Event processing has bounded batches;
 a high-polling-rate mouse can still produce more CPU input work than the rendering
 cadence. The pointer-grab watchdog remains active while a gesture is held.
+
+In the Milky Way, a quick flick continues in the release direction and
+brakes over 300 ms. Pause briefly before releasing to keep the exact
+angle. A new grab stops the glide at the displayed pose. The wheel
+stops angular travel before applying zoom. Losing a grab or hiding
+the view cancels the glide. Independent displays keep separate motion.
+
+The global animation controls also apply to the sideways camera shift
+and glide. Setting `enabled = false`, `duration_ms = 0` or `speed = "instant"`
+under `[animation]` disables both. Direct rotation, field selection and
+manual zoom remain available.
 
 On software renderers, large Milky Way views may look softer during a
 drag, zoom or flight. JWM temporarily shades fewer sky pixels and restores

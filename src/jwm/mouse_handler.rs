@@ -6,7 +6,7 @@
 //! 按下后指针位移未超过阈值前，窗口不浮动也不移动；一次没有位移的
 //! 单击不放不会破坏平铺布局。越过阈值后按 [`DragMode`] 升级。
 
-use crate::backend::api::{Backend, InteractionAction, ResizeEdge};
+use crate::backend::api::{AstronomyDragEnd, Backend, InteractionAction, ResizeEdge};
 use crate::backend::common_define::{Mods, WindowId};
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
@@ -147,7 +147,13 @@ impl Jwm {
         if let Some(drag) = self.wallpaper_drag.take() {
             match drag.kind {
                 WallpaperDragKind::Astronomy => {
-                    backend.compositor_astronomy_end_drag(released && !drag.moved);
+                    backend.compositor_astronomy_end_drag(if !released {
+                        AstronomyDragEnd::Cancel
+                    } else if drag.moved {
+                        AstronomyDragEnd::Release
+                    } else {
+                        AstronomyDragEnd::Click
+                    });
                 }
                 WallpaperDragKind::SolarSystem => {
                     backend.compositor_solar_system_end_drag(released && !drag.moved);

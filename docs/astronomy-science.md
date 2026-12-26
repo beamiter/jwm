@@ -357,6 +357,13 @@ The model adds a central bulge and extra light in the directions of spiral
 arms. Dark lanes in the atlas dim that light. Colours and brightness are
 display choices, independent of the observer's location and local horizon.
 
+The wide view adds two local layers of modelled light and dust. During a
+drag, the renderer intersects each viewing ray with two spheres from a
+moving eye. This gives the two layers different apparent speeds. The
+effect fades at narrow fields of view. The catalogue stars, constellation
+lines, labels and locator rings keep their sky directions. No distances
+are assigned to individual catalogue stars.
+
 Constellation searches start with celestial north up and increasing right
 ascension to the left. [D3-Celestial](../assets/astronomy/README.md#constellation-labels)
 supplies the label positions and initial framing. The lines come from the
@@ -371,6 +378,14 @@ samples from the source images. In close-ups, modelled dust absorbs more
 blue light than red. Gas depth, turbulent filaments and embedded lights
 are illustrative. The lights have no catalogue identifiers. Views from
 the side or rear show the model beyond what the observations can establish.
+
+In close-ups the camera orbits the centre of the model. A small lateral
+offset changes the ray origin and direction together to keep the plane
+through the centre fixed. The baseline decreases inside the gas. In
+nebulae, the model approximates illumination from a stellar group with a
+softened inverse-square falloff. The distant panorama turns with the
+orbit using the field's image orientation. It provides visual context and
+cannot predict the view of the stars from inside that nebula.
 
 Solar System sources, image provenance and regression references were checked
 on 2026-10-17. Any future replacement map, expanded epoch interval or stronger
