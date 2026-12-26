@@ -1003,15 +1003,22 @@ fn matched_preview(text: &str, hit: usize, needle: &str) -> String {
     preview_chars(std::iter::once('…').chain(tail.chars()))
 }
 
+// A history full of text can hold 12.5 MiB. Try an exact hit in a
+// preview-sized prefix before lowercasing. A byte limit inside a
+// multibyte character must not discard the entire prefix.
+fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
+    let mut end = text.len().min(4 * MAX_PREVIEW_CHARS);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].find(needle)
+}
+
 fn text_match(text: &str, needle: &str) -> Option<usize> {
-    // A history full of text can hold 12.5 MiB. Check only a preview-sized
-    // prefix for a cheap hit before lowercasing. On a miss (or a byte limit
-    // inside a UTF-8 scalar) the full search still runs exactly once.
     if !needle.is_ascii() && text.is_ascii() {
         return None;
     }
-    let prefix_len = text.len().min(4 * MAX_PREVIEW_CHARS);
-    if let Some(at) = text.get(..prefix_len).and_then(|s| s.find(needle)) {
+    if let Some(at) = prefix_hit(text, needle) {
         return Some(at);
     }
     let lower = text.to_lowercase();
@@ -1972,6 +1979,21 @@ mod tests {
         }
         let literal = text_entry("type:link is:multiline");
         assert!(ClipboardQuery::parse("原文：type:link is:multiline").matches(&literal, false));
+    }
+
+    #[test]
+    fn split_utf8_at_the_preview_limit_keeps_early_hits_and_deep_search() {
+        for ch in ['é', '界', '🌈'] {
+            for split in 1..ch.len_utf8() {
+                let end = 4 * MAX_PREVIEW_CHARS - split;
+                let text = format!("{}{}tail", "p".repeat(end), ch);
+                assert_eq!(prefix_hit(&text, "pp"), Some(0));
+                let across = format!("p{ch}t");
+                assert_eq!(prefix_hit(&text, &across), None);
+                assert_eq!(text_match(&text, &across), Some(end - 1));
+                assert_eq!(text_match(&text, "tail"), Some(end + ch.len_utf8()));
+            }
+        }
     }
 
     #[test]
