@@ -6,6 +6,19 @@ use crate::backend::compositor_common::system_ui_panel::notices::{
     Metrics, NoticeBoard, NoticeDetail, NoticeRow, QuietBar, QuietHeader,
 };
 use crate::jwm::features::notifications::{self, NotificationCenter, NotificationRecord};
+use std::sync::Arc;
+
+/// The query inside a sender is independent. Keep the opening selection
+/// and action identity, never a stale copy of the history itself.
+#[derive(Clone, Debug)]
+pub struct NoticeScope {
+    pub(super) app: String,
+    query: Option<String>,
+    id: u32,
+    actions: Vec<notifications::NotificationAction>,
+    cursor: usize,
+    expanded: Option<(u32, String)>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoticeView {
@@ -76,6 +89,117 @@ impl SystemUiState {
         }
     }
 
+    pub(super) fn notice_scope(&self) -> Option<&Arc<NoticeScope>> {
+        match self {
+            Self::ListPanel { notice_scope, .. } => notice_scope.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn notice_scope_app(&self) -> Option<&str> {
+        self.notice_scope().map(|scope| scope.app.as_str())
+    }
+
+    pub(crate) fn notice_scope_title(&self) -> Option<String> {
+        Some(format!(
+            "{}  ·  {}",
+            self.notice_scope_app()?,
+            self.list_panel()?.1.len()
+        ))
+    }
+
+    pub(crate) fn notice_sender_target(&self) -> Option<u32> {
+        if self.notice_scope().is_some() || self.notice_clear_pending().is_some() {
+            return None;
+        }
+        match &self.selected_notification_row()?.data {
+            RowData::Notification {
+                id,
+                sender: Some(_),
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn enter_notice_scope(&mut self, center: &NotificationCenter, id: u32) {
+        if self.notice_sender_target() != Some(id) {
+            return;
+        }
+        let Some(ListRow {
+            data:
+                RowData::Notification {
+                    sender: Some(sender),
+                    actions,
+                    cursor,
+                    ..
+                },
+            ..
+        }) = self.selected_notification_row()
+        else {
+            return;
+        };
+        // A press that outlives a sender replacement must be inert.
+        if center.get(id).is_none_or(|r| r.app != sender.sender_name()) {
+            return;
+        }
+        let Some(mut view) = self.notice_view() else {
+            return;
+        };
+        let scope = NoticeScope {
+            app: sender.sender_name().to_owned(),
+            query: self.search_query().map(str::to_owned),
+            id,
+            actions: actions.clone(),
+            cursor: *cursor,
+            expanded: view
+                .expanded
+                .take()
+                .and_then(|i| center.get(i).map(|r| (i, r.app.clone()))),
+        };
+        let mut next = Self::build_notices(
+            center,
+            notifications::now_unix_ms(),
+            Some(String::new()),
+            view,
+            Some(id),
+            Some(Arc::new(scope)),
+        );
+        next.restore_notification_cursor(id, *cursor);
+        *self = next;
+    }
+
+    pub(super) fn leave_notice_scope(&mut self, center: &NotificationCenter) -> bool {
+        let (Some(scope), Some(mut view)) = (self.notice_scope(), self.notice_view()) else {
+            return false;
+        };
+        view.expanded = scope
+            .expanded
+            .as_ref()
+            .and_then(|(id, app)| center.get(*id).filter(|r| r.app == *app).map(|_| *id));
+        let original = center.get(scope.id).filter(|r| r.app == scope.app);
+        let mut next = Self::build_notices(
+            center,
+            notifications::now_unix_ms(),
+            scope.query.clone(),
+            view,
+            original.map(|r| r.id),
+            None,
+        );
+        // Don't arm a neighbour if the old selection left the history or
+        // was changed so that it no longer satisfies the original query.
+        if let Self::ListPanel { rows, selected, .. } = &mut next {
+            *selected = rows.len().max(1);
+        }
+        if let Some(r) = original {
+            let cursor =
+                notifications::refreshed_action_index(&scope.actions, scope.cursor, &r.actions);
+            next.restore_notification_cursor(scope.id, cursor);
+        }
+        *self = next;
+        true
+    }
+
     pub(crate) fn prepare_quiet_bar(
         &self,
         parts: &mut super::OverlayParts,
@@ -97,6 +221,9 @@ impl SystemUiState {
         if !self.searching_notifications() {
             let command = if until.is_some() {
                 "Q  end quiet"
+            } else if self.notice_view()?.capacity.is_none() && width < 22. * font {
+                // Leave space for the sender shortcut in the compact list.
+                "F1–F3  quiet"
             } else {
                 "F1–F3  quiet 15m / 30m / 1h"
             };
@@ -350,6 +477,7 @@ impl SystemUiState {
             current,
             grouped,
             searching,
+            scoped: self.notice_scope().is_some(),
             confirming,
             urgent: count(notifications::SearchTerm::Critical),
             actionable: count(notifications::SearchTerm::Actions),
@@ -449,6 +577,90 @@ mod tests {
     }
 
     #[test]
+    fn sender_scope_uses_exact_names_and_restores_search_group_and_action() {
+        use crate::backend::api::NoticeButton;
+        let mut center = NotificationCenter::new();
+        let older = post(&mut center, "Work Mail", 0);
+        post(&mut center, "Work Mail Pro", 0);
+        post(&mut center, "work mail", 0);
+        let id = post(&mut center, "Work Mail", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+        panel.toggle_notice_groups(&center, Some(id));
+        panel.edit_notification_query(&center, NotificationEdit::Search("app:mail "));
+        panel.move_notification_action(1);
+        panel.enter_notice_scope(&center, id);
+        assert_eq!(panel.search_query(), Some(""));
+        let board = panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+        assert_eq!(
+            board.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [id, older]
+        );
+        assert!(board.scoped && board.searching && !board.grouped);
+        assert_eq!(
+            board.toolbar_buttons().next().unwrap().0,
+            NoticeButton::LeaveSender
+        );
+        assert!(board.sender_slot().is_none());
+        panel.move_selection(1);
+        panel.edit_notification_query(&center, NotificationEdit::Type('z'));
+        assert!(panel.selected_notification().is_none());
+        let arrival = post(&mut center, "Work Mail", 0);
+        let mut update = NotificationRequest {
+            app: "Work Mail".into(),
+            summary: "Updated".into(),
+            replaces_id: id,
+            actions: center.get(id).unwrap().actions.clone(),
+            ..Default::default()
+        };
+        update.actions.swap(1, 4);
+        center.push(&update, 3000, false);
+        panel.refresh_notification_center(&center, 3000);
+        panel.edit_notification_query(&center, NotificationEdit::Clear);
+        assert_eq!(panel.selected_notification_cursor(), Some((arrival, 0)));
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert_eq!(panel.search_query(), Some("app:mail "));
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 4)));
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        let board = panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+        assert!(board.grouped && board.current.unwrap().expanded);
+        assert_eq!(board.rows.len(), 5);
+    }
+
+    #[test]
+    fn sender_scope_never_redirects_to_a_renamed_or_missing_message() {
+        let mut center = NotificationCenter::new();
+        let first = post(&mut center, "Files", 0);
+        let id = post(&mut center, "Files", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        post(&mut center, "Other", id);
+        panel.enter_notice_scope(&center, id);
+        assert!(panel.notice_scope_app().is_none(), "stale press");
+        post(&mut center, "Files", id);
+        panel.enter_notice_scope(&center, id);
+        post(&mut center, "Other", id);
+        panel.refresh_notification_center(&center, 3000);
+        assert_eq!(panel.notice_scope_app(), Some("Files"));
+        assert!(panel.selected_notification().is_none());
+        assert_eq!(panel.list_panel().unwrap().1.len(), 1);
+        center.close(first);
+        panel.refresh_notification_center(&center, 3000);
+        assert_eq!(panel.list_panel().unwrap().1.len(), 0);
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert!(panel.selected_notification().is_none());
+        post(&mut center, "More", 0);
+        panel.refresh_notification_center(&center, 4000);
+        assert!(panel.selected_notification().is_none());
+        for app in ["", &"x".repeat(2048)] {
+            let id = post(&mut center, app, 0);
+            let mut p = SystemUiState::notification_center(&center, 3000);
+            assert!(p.notice_sender_target().is_none());
+            p.enter_notice_scope(&center, id);
+            assert!(!p.searching_notifications());
+        }
+    }
+
+    #[test]
     fn group_clear_excludes_search_and_cancels_for_live_changes() {
         let mut center = NotificationCenter::new();
         let older = post(&mut center, "Build", 0);
@@ -471,8 +683,8 @@ mod tests {
         assert!(board.searching);
         assert_eq!(
             board.detail_buttons().count(),
-            7,
-            "six offered actions and dismiss"
+            8,
+            "six actions, sender filter and dismiss"
         );
         assert_eq!(board.toolbar_buttons().count(), 1, "only end search");
         assert_eq!(center.len(), 3);

@@ -2536,7 +2536,7 @@ impl Jwm {
 
     /// Resolve the selected history ID again on release. A stale frame must
     /// never turn a click into a copy of the next item in the list.
-    pub(crate) fn copy_clipboard_variant(
+    pub(crate) fn apply_clipboard_action(
         &mut self,
         backend: &mut dyn Backend,
         expected: u64,
@@ -2548,12 +2548,49 @@ impl Jwm {
             self.sync_system_ui(backend);
             return;
         }
-        let (literal, count) = if let Some(selection) = self.features.system_ui.clipboard_marks() {
-            if action != ClipboardAction::CopyMarked || expected != selection.revision() {
+        let count = self
+            .features
+            .system_ui
+            .clipboard_marks()
+            .map_or(0, |marks| marks.len());
+        let (title, error) = match action {
+            ClipboardAction::SetSeparator(separator) => {
+                self.features.system_ui.set_clipboard_separator(
+                    expected,
+                    separator,
+                    &self.features.clipboard,
+                );
+                self.sync_system_ui(backend);
+                return;
+            }
+            ClipboardAction::Color(format) => (
+                format!("Color copied as {}", format.name()),
+                "Could not copy color",
+            ),
+            ClipboardAction::CleanLink => ("Clean link copied".into(), "Could not copy link"),
+            ClipboardAction::Host => ("Host copied".into(), "Could not copy link"),
+            ClipboardAction::JoinLines => ("Copied as one line".into(), "Could not copy text"),
+            ClipboardAction::Dedent => (
+                "Copied without shared indentation".into(),
+                "Could not copy text",
+            ),
+            ClipboardAction::CopyMarked(_) => (
+                if count == 1 {
+                    "Copied 1 item".into()
+                } else {
+                    format!("Copied {count} items")
+                },
+                "Could not copy text",
+            ),
+        };
+        let literal = if let Some(selection) = self.features.system_ui.clipboard_marks() {
+            if action != ClipboardAction::CopyMarked(selection.separator())
+                || expected != selection.revision()
+            {
                 return;
             }
             match selection.joined(&self.features.clipboard) {
-                Ok(text) => (text, selection.len()),
+                Ok(text) => text,
                 Err(reason) => {
                     self.features.system_ui.set_clipboard_message(reason);
                     self.sync_system_ui(backend);
@@ -2574,7 +2611,7 @@ impl Jwm {
             let Some(literal) = variant(text, action) else {
                 return;
             };
-            (literal, 1)
+            literal
         };
         if backend.set_clipboard_text(&literal) {
             self.record_clipboard(&literal);
@@ -2582,29 +2619,13 @@ impl Jwm {
             self.push_system_toast(
                 backend,
                 crate::backend::api::ToastNotification {
-                    title: match action {
-                        ClipboardAction::Color(format) => {
-                            format!("Color copied as {}", format.name())
-                        }
-                        ClipboardAction::CleanLink => "Clean link copied".into(),
-                        ClipboardAction::Host => "Host copied".into(),
-                        ClipboardAction::JoinLines => "Copied as one line".into(),
-                        ClipboardAction::Dedent => "Copied without shared indentation".into(),
-                        ClipboardAction::CopyMarked if count == 1 => "Copied 1 item".into(),
-                        ClipboardAction::CopyMarked => format!("Copied {count} items"),
-                    },
+                    title,
                     timeout_ms: 1800,
                     ..Default::default()
                 },
             );
         } else {
-            self.features.system_ui.set_clipboard_message(match action {
-                ClipboardAction::Color(_) => "Could not copy color",
-                ClipboardAction::CleanLink | ClipboardAction::Host => "Could not copy link",
-                ClipboardAction::JoinLines
-                | ClipboardAction::Dedent
-                | ClipboardAction::CopyMarked => "Could not copy text",
-            });
+            self.features.system_ui.set_clipboard_message(error);
             self.sync_system_ui(backend);
         }
     }
@@ -2621,10 +2642,10 @@ impl Jwm {
     /// Put the selection back on the clipboard and close the picker.
     pub(crate) fn copy_selected_clipboard(&mut self, backend: &mut dyn Backend) {
         if let Some(selection) = self.features.system_ui.clipboard_marks() {
-            self.copy_clipboard_variant(
+            self.apply_clipboard_action(
                 backend,
                 selection.revision(),
-                crate::backend::api::ClipboardAction::CopyMarked,
+                crate::backend::api::ClipboardAction::CopyMarked(selection.separator()),
             );
             return;
         }

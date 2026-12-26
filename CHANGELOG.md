@@ -123,6 +123,12 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Browse the windows on one workspace in **Alt+O**. Press **F2** or
+  right-click an occupied cell, then choose a window or return to the grid.
+- In **Alt+F11**, use **F4** to search just the selected sender.
+  **Esc** restores the earlier search, grouping and selection.
+- Join marked clipboard entries with newlines, spaces or commas. Preview
+  the result with **F1**, **F2** or **F3** before copying.
 - Jump to a month in **Alt+F9** with **Y**, preview a range across
   months and select a numbered day directly on larger screens.
 - Press **F2** in **Alt+Tab** to isolate the highlighted app. Toggle
@@ -189,6 +195,9 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Compare up to six cities in **Alt+R**. Type
+  `time: 09:00 New York to London, Tokyo` and press **Enter** to copy
+  the local time, date and UTC offset for each city.
 - Check a foreground and background pair in **Alt+R** with
   `contrast: #172554 on #dbeafe`. Preview the colors, check WCAG text
   thresholds and press **Enter** to copy the ratio.

@@ -487,6 +487,8 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             .calculator_visual
             .as_ref()
             .and_then(|visual| match visual {
+                // Meeting plans use a single full-width comparison below.
+                CalculatorVisual::Meeting(_) => None,
                 CalculatorVisual::Clock(answer) => {
                     clock::raster(answer, panes, &description, size, scale, ui)
                 }
@@ -495,6 +497,19 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
                 }
             })
             .or_else(|| detail::answer(&detail.title, panes, &description, size, scale, ui));
+    } else if let Some(crate::backend::api::CalculatorVisual::Meeting(rows)) =
+        &overlay.calculator_visual
+        && !overlay.locked
+        && overlay.items.len() == 1
+    {
+        grid_bitmap = clock::meeting(
+            rows,
+            [items_width as f32, viewport[3]],
+            &description,
+            size,
+            scale,
+            ui,
+        );
     } else if let Some(crate::backend::api::CalculatorVisual::Contrast(answer)) =
         &overlay.calculator_visual
         && !overlay.locked

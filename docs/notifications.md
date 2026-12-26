@@ -172,6 +172,7 @@ Press `Esc` once to return to the full history and its shortcuts below.
 | `Enter` | invoke the button under the cursor, or dismiss when there is none |
 | `d` / `Delete` / middle click | dismiss the selected (or pointed) notification |
 | `m` | mute the selected sender for one hour or unmute it early |
+| `F4` | see only the selected sender or return to the previous view |
 | `u` / `a` | start a search for `is:critical` / `has:actions` |
 | `c` | clear the whole history |
 | `Esc` or `Alt+F11` | close the panel — the key that opened it also dismisses it |
@@ -214,6 +215,24 @@ in the file's oldest-first order. Closing that identifier therefore cannot
 leave an older duplicate behind.
 Identifier allocation skips both zero and every identifier still in the
 64-record history when the counter wraps, including after restoring a snapshot.
+
+## Browse one sender
+
+In **Alt+F11**, highlight a message and press **F4** or choose
+**Only this app** beside the sender in the reading pane. This opens all
+messages from that exact sender, including older ones hidden by grouping
+or search. For example, opening **Work Mail** excludes **Work Mail Pro**.
+Messages with unknown or truncated sender names have no filter.
+
+Type to search within the sender. **Ctrl+U** clears only these search
+words. New messages from that sender appear as they arrive. **F4**,
+**Esc** or **Back to results** restores the previous search or grouping,
+the original selection and its action. If the original has disappeared
+or no longer matches, use the arrow keys to select a message before
+invoking or dismissing it.
+
+On compact panels use **F4** or **Esc** to go back. A custom panel
+shortcut on **F4** takes precedence.
 
 ## Mute one sender
 

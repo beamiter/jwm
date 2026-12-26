@@ -134,6 +134,7 @@ impl SystemUiState {
                 focus: None,
             },
             source_rows: Some(rows.clone().into()),
+            notice_scope: None,
             clipboard_selection: None,
             rows,
             row_icons: Vec::new(),

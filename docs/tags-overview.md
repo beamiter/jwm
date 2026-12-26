@@ -34,6 +34,7 @@ like the other shell cards.
 | `Tab` / `Shift+Tab` | highlight the next / previous occupied workspace, restricted to matches during search |
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
+| `F2` or right-click a cell | [browse windows](#browse-windows-on-one-workspace) on that workspace, including minimized windows |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` during search | preview the next / previous matching window on the highlighted workspace |
 | `Ctrl+Enter` / `Ctrl+keypad Enter` during search | focus the chosen match on the highlighted workspace, restoring it if minimized |
@@ -97,6 +98,30 @@ workspace with **Enter**. **Ctrl+Enter** restores the chosen match.
 The search excludes
 sticky windows, windows on every workspace, swallowed parents, docks and
 desktop layers. Each workspace containing a match counts once.
+
+## Browse windows on one workspace
+
+Open **Alt+O**, highlight an occupied workspace and press **F2**, or
+right-click the cell. The cards start with the most recently used window.
+If you have already searched for a title or app, the cards show only
+matches and start on your **Ctrl+Tab** choice. An empty search shows all
+local windows. Empty cells and cells with no matches stay in the grid.
+
+- Press **Tab**, **Shift+Tab**, an arrow key or scroll to browse.
+  **Home** and **End** select the first and last windows.
+  **Page Up** and **Page Down** move by a page.
+- Press **Enter** to focus the selection, click a card, or press its
+  number. Numbers belong to the visible page. A minimized window is
+  restored only when you choose it.
+- Press **Esc** or **F2**, right-click, or choose **Back to grid** on
+  larger displays to return with the original search and highlight.
+  Pressing a card and releasing outside it cancels the click.
+
+The active workspace can show live previews. Inactive workspaces use
+application initials and titles. Sticky windows and windows on locked
+displays are excluded. If a window closes or moves away, its slot becomes
+unavailable. Return to the grid and reopen the cards to refresh the order.
+A custom panel shortcut on **F2** keeps priority.
 
 ## Move a window with the keyboard
 

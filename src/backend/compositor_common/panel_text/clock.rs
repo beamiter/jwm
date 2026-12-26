@@ -97,10 +97,213 @@ pub(super) fn raster(
     Some(sheet.image)
 }
 
+/// One fitted bitmap for the whole plan keeps selection, click and copy
+/// atomic. Short outputs lose decoration before they lose a city.
+pub(super) fn meeting(
+    rows: &[ClockAnswer],
+    [width, height]: [f32; 2],
+    desc: &str,
+    size: f32,
+    scale: f32,
+    ui: &ui_theme::UiPalette,
+) -> Option<Bitmap> {
+    let source = rows.first()?;
+    let w = width.min((size * 48.).clamp(780., 1040.));
+    let available = panel::ListBands {
+        title: true,
+        query: true,
+        preview_actions: false,
+        hint: true,
+    }
+    .available_height(height, size, ui);
+    let n = rows.len() as f32;
+    let wide = w >= 37. * size && available > (3.3 * n + 2.) * size;
+    let top = if wide { size * 2. } else { 0. };
+    // On a short, wide output wrap in reading order before falling back to
+    // the launcher's single text line. Keep the entire plan one copy target.
+    let min_pitch = (size * 1.4).ceil();
+    let capacity = ((available - top) / min_pitch).floor() as usize;
+    let columns = rows.len().div_ceil(capacity.max(1));
+    let cell = w / columns as f32;
+    if capacity == 0 || cell < size * if columns > 1 { 15. } else { 9. } {
+        return None;
+    }
+    let lines = rows.len().div_ceil(columns) as f32;
+    let pitch = ((available - top) / lines)
+        .min(if wide { 4.1 } else { 3.45 } * size)
+        .floor();
+    let mut sheet = Surface::new(w, top + lines * pitch, desc, scale)?;
+    let pad = 0.55 * size;
+    let small = (size * 0.82).round().max(12.).min(size);
+    let muted = ui.hint_ink;
+    let ink = ui.panel_title_ink;
+    let city = pad + 3.25 * size;
+    let time = w * 0.336;
+    let date = time + size * 5.6;
+    let track = date + size * 8.5;
+    let step = (w - track - size) / 24.;
+    if wide {
+        for (label, left) in [("City", city), ("Local time", time), ("Date", date)] {
+            let text = sheet.label(label, small, size * 5.3, muted);
+            sheet.put(text, left, top * 0.55);
+        }
+        for hour in [0, 9, 18, 24] {
+            let text = sheet.label(&format!("{hour:02}"), small, size * 2., muted);
+            sheet.centered(text, track + hour as f32 * step, top * 0.55);
+        }
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let left = (i % columns) as f32 * cell;
+        let cy = top + ((i / columns) as f32 + 0.5) * pitch;
+        if i % columns == 0 && (i != 0 || wide) {
+            sheet.rounded_label([pad, cy - pitch / 2., w - 2. * pad, 1.], 0., ink, [32, 32]);
+        }
+        if left > 0. {
+            sheet.rounded_label(
+                [left, cy - pitch * 0.33, 1., pitch * 0.66],
+                0.,
+                ink,
+                [48, 48],
+            );
+        }
+        let stacked = columns == 1 && pitch >= size * 2.9;
+        let stamp = if wide || stacked {
+            row.time.format("%H:%M").to_string()
+        } else {
+            row.short_time(source)
+        };
+        let zone = format!("UTC{}", row.offset);
+        let upper = cy - 0.65 * size;
+        let lower = cy + 0.67 * size;
+        if wide {
+            let d = 2.55 * size;
+            sheet.centered(dial(row, d, scale, ink)?, pad + d / 2., cy);
+            let room = time - city - pad;
+            let name = sheet.label(&row.city, size, room, ink);
+            sheet.put(name, city, upper);
+            let offset = sheet.label(&zone, small, room, muted);
+            sheet.put(offset, city, lower);
+            let value = sheet.label(&stamp, size * 1.5, date - time - pad, ink);
+            sheet.put(value, time, cy);
+            let local = row.time.format("%a, %b %-d").to_string();
+            let note = match (row.time.date() - source.time.date()).num_days() {
+                -2 => "2 days earlier",
+                -1 => "Previous day",
+                0 if i == 0 => "Start",
+                0 => "Same day",
+                1 => "Next day",
+                _ => "2 days later",
+            };
+            let label = sheet.label(&local, size, track - date - pad, ui.item_ink);
+            sheet.put(label, date, upper);
+            let label = sheet.label(note, small, track - date - pad, muted);
+            sheet.put(label, date, lower);
+            // A fixed local hour scale avoids implying an elapsed-time axis
+            // on days when clocks jump or repeat. Larger marks span 09–18.
+            for hour in 0..24 {
+                let x = track + (hour as f32 + 0.5) * step;
+                let work = (9..18).contains(&hour);
+                let mut color = muted;
+                color[3] = if work { 190 } else { 85 };
+                sheet.dot([x, cy], step * if work { 0.61 } else { 0.36 }, color);
+            }
+            let x = track + (row.time.hour() as f32 + row.time.minute() as f32 / 60.) * step;
+            let marker = size * 0.38;
+            sheet.rounded_label(
+                [x - marker / 2., cy - size * 0.64, marker, size * 1.28],
+                marker * 0.5,
+                ink,
+                [255, 255],
+            );
+        } else {
+            // Reserve the actual right-hand glyphs first. A fixed width can
+            // clip the day suffix or offset on wider monospaced UI fonts.
+            let title = if stacked { upper } else { cy };
+            let value = sheet.label(&stamp, size, cell - 2. * pad, ink);
+            let x = cell - pad - value.1 as f32 / scale;
+            sheet.put(value, left + x, title);
+            let name = sheet.label(&row.city, size, x - 2. * pad, ink);
+            sheet.put(name, left + pad, title);
+            if stacked {
+                let offset = sheet.label(&zone, small, w - 2. * pad, muted);
+                let x = w - pad - offset.1 as f32 / scale;
+                sheet.put(offset, x, lower);
+                let room = x - 2. * pad;
+                let mut local = row.time.format("%a, %b %-d %Y").to_string();
+                if font::measure_ui_text_width(&local, desc, small) as f32 > room - 1. {
+                    local = row.time.format("%F").to_string();
+                }
+                let stamp = sheet.label(&local, small, room, muted);
+                sheet.put(stamp, pad, lower);
+            }
+        }
+    }
+    Some(sheet.image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{FixedOffset, NaiveDate};
+
+    #[test]
+    fn meeting_preserves_every_row_on_compact_and_fractional_outputs() {
+        let rows: Vec<_> = (0..6)
+            .map(|i| ClockAnswer {
+                city: "San Francisco".into(),
+                time: NaiveDate::from_ymd_opt(2026, 7, 14)
+                    .unwrap()
+                    .and_hms_opt(i * 4, 30, 0)
+                    .unwrap(),
+                offset: FixedOffset::east_opt(3600).unwrap(),
+            })
+            .collect();
+        for scale in [1., 1.25, 1.5, 2.] {
+            for theme in [ui_theme::UiTheme::Glass, ui_theme::UiTheme::GlassDark] {
+                let ui = theme.palette();
+                let card =
+                    |width, height| meeting(&rows, [width, height], "Sans 12", 16., scale, ui);
+                assert!(card(280., 90.).is_none());
+                // The wide, short card fits two rows of three. Check for
+                // both a city and a time in every cell, excluding the rules.
+                let desc = "DejaVu Sans Mono 13";
+                let (rgba, w, h) = meeting(
+                    &rows,
+                    [1156., 320.],
+                    desc,
+                    font::ui_font_pixel_size(desc),
+                    scale,
+                    ui,
+                )
+                .unwrap();
+                let (w, h) = (w as usize, h as usize);
+                for row in 0..2 {
+                    for half in 0..6 {
+                        let mut ys = row * h / 2 + 3..(row + 1) * h / 2 - 3;
+                        let xs = half * w / 6 + 3..(half + 1) * w / 6 - 3;
+                        assert!(ys.any(|y| xs.clone().any(|x| rgba[(y * w + x) * 4 + 3] > 150)));
+                    }
+                }
+                for (width, height) in [(280., 570.), (1000., 800.)] {
+                    let (rgba, w, h) = card(width, height).unwrap();
+                    assert!(w as f32 <= width * scale + 1.);
+                    assert!((h as f32) < height * scale);
+                    let top = if width > 600. {
+                        (32. * scale) as usize
+                    } else {
+                        0
+                    };
+                    let pitch = (h as usize - top) / rows.len();
+                    for i in 0..rows.len() {
+                        let y = top + i * pitch;
+                        let stride = w as usize * 4;
+                        let pixels = &rgba[(y + 3) * stride..(y + pitch - 3) * stride];
+                        assert!(pixels.chunks_exact(4).any(|p| p[3] > 150));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn clock_hands_follow_copied_minutes_on_fractional_scale() {

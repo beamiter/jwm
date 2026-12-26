@@ -69,12 +69,13 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
+| [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. **Enter** copies the full schedule. |
 | [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 17:30 Los Angeles to Tokyo` or `时间：明天 09:00 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Isolate an app while switching](docs/window-switcher.md#isolate-the-highlighted-app) | Hold **Alt** in **Alt+Tab**. Highlight a window and press **F2** to see only that app. Press **F2** again to restore all matches. |
-| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **Enter** copies them in the order marked, with a newline between entries. |
+| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **F1**, **F2** and **F3** choose newlines, spaces or commas. **Enter** copies the marked texts in order. |
 | [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
@@ -85,7 +86,9 @@ not a new tiling paradigm and not a feature-count race.
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
+| [Browse a workspace’s windows](docs/tags-overview.md#browse-windows-on-one-workspace) | In **Alt+O**, highlight a workspace and press **F2**, or right-click its cell. **Enter** focuses a window and **Esc** returns to the grid. |
 | [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type `title:"sales report" -draft` and use **Tab** to choose a workspace. **Ctrl+Tab** previews its matching windows. **Ctrl+Enter** restores and focuses your choice. |
+| [Read one sender’s notifications](docs/notifications.md#browse-one-sender) | In **Alt+F11**, press **F4** on a message, then type to search that sender. **Esc** restores the previous view. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
 | [Browse a year](docs/calendar.md#browse-a-year) | In **Alt+F9**, press **Y** or click the month heading. Move with the arrow keys, use **Enter** to open a month or **Esc** to go back. |

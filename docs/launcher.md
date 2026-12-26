@@ -76,6 +76,7 @@ and the separate restore picker keep their own controls.
 | `scenes: work` or `场景：work` | Saved work scenes |
 | `5 km to mi` or `5公里转英里` | Convert a quantity and copy the number with Enter |
 | `contrast: #172554 on #DBEAFE` or `对比度：#777 #fff` | Preview [text contrast](#color-contrast) and copy the ratio with Enter |
+| `time: 09:00 New York to Paris, Tokyo` or `时间：北京、伦敦、纽约` | Compare cities in the [meeting planner](#meeting-planner) and copy all local times |
 | `date: today + 2w` or `日期：今天加2周` | Find a [calendar date](#calendar-dates) and copy it with Enter |
 | `> xterm` | Run a program directly |
 
@@ -320,6 +321,33 @@ When the starting clock skips or repeats a time during a daylight saving
 transition, the launcher shows a hint and leaves the clipboard unchanged.
 For a repeated hour, give the offset you mean. For example, New York's
 `2025-11-02 01:30` occurs at both `UTC-04:00` and `UTC-05:00`.
+
+### Meeting planner
+
+To compare the current time in several cities, type `time: Tokyo, London, Beijing`.
+To plan a meeting, add the date, time and starting city before `to`. Try
+`time: 2026-07-14 17:30 San Francisco to Tokyo, London, Beijing`
+or `时间：2026-07-14 17:30 旧金山到东京、伦敦，北京`.
+
+The first city sets the meeting time. Wide panels show each destination's
+date relative to the starting city and mark local time on a 24-hour
+scale. Larger dots highlight the hours from 09:00 up to 18:00. Compact
+panels show local dates or day changes such as `+1d` for the next day.
+
+Click the result or press **Enter** to copy the whole plan in query
+order. This example copies four lines.
+
+```text
+San Francisco 2026-07-14 17:30 -07:00
+Tokyo 2026-07-15 09:30 +09:00
+London 2026-07-15 01:30 +01:00
+Beijing 2026-07-15 08:30 +08:00
+```
+
+Compare up to six places including the starting city. A trailing comma,
+unrecognized place or ambiguous starting time leaves the clipboard
+untouched. A single destination after `to` keeps the world clock's
+one-line result.
 
 ## Calendar dates
 

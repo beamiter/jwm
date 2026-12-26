@@ -1095,6 +1095,7 @@ impl Jwm {
                         })
                     }));
         Some(SwitcherCards {
+            workspace: None,
             app_filter,
             isolated_app: isolated.map(|app| app.label.clone()),
             app_shortcut: app_filter && self.switcher_app_shortcut(held),
@@ -1588,6 +1589,7 @@ mod tests {
             }],
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 0,
             message: String::new(),

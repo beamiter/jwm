@@ -50,7 +50,7 @@ impl TagsOverviewState {
         self.workspace_match().is_some()
     }
 
-    fn matches_in_cell(&self) -> &[ClientKey] {
+    pub(super) fn matches_in_cell(&self) -> &[ClientKey] {
         self.window_matches
             .get(self.selected)
             .map_or(&[], Vec::as_slice)
@@ -66,7 +66,7 @@ impl TagsOverviewState {
         }
     }
 
-    fn window_choice(&self) -> Option<(ClientKey, usize)> {
+    pub(super) fn window_choice(&self) -> Option<(ClientKey, usize)> {
         let (target, key) = self.search.as_ref()?.choice?;
         if self.targets.get(self.selected) != Some(&target) {
             return None;

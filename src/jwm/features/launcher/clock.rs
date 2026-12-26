@@ -1,11 +1,11 @@
-//! Offline clock queries. Resolve both sides from a single instant so
+//! Offline clock queries. Resolve every city from a single instant so
 //! midnight, a DST transition or a slow edit cannot split the answer.
 use super::{CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, dates, math_char};
 use crate::backend::api::ClockAnswer;
 use chrono::{DateTime, Datelike, FixedOffset, LocalResult, NaiveTime, TimeZone, Utc};
 use chrono_tz::{TZ_VARIANTS, Tz};
 
-const EXAMPLE: &str = "Try Tokyo or 09:00 London to Tokyo";
+const EXAMPLE: &str = "Try 09:00 London to Tokyo, Paris";
 const ZONE: &str = "Use a city, IANA zone or UTC+05:30";
 const CLOCK: &str = "Use 24-hour time, e.g. 09:30";
 const YEARS: &str = "Use a date from 1970 to 2099";
@@ -25,6 +25,20 @@ pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<Cal
         evaluate(&text, Utc::now(), explain)
             .unwrap_or_else(|reason| (QueryMode::CalculatorHint(reason), None)),
     )
+}
+
+impl ClockAnswer {
+    /// Compact cards and text fallbacks must convey a day boundary even
+    /// when there is no space for the full date or UTC offset.
+    pub(crate) fn short_time(&self, source: &Self) -> String {
+        let day = (self.time.date() - source.time.date()).num_days();
+        let clock = self.time.format("%H:%M");
+        if day == 0 {
+            clock.to_string()
+        } else {
+            format!("{clock} {day:+}d")
+        }
+    }
 }
 
 enum Zone {
@@ -204,7 +218,10 @@ fn evaluate(
         .split_once(" to ")
         .or_else(|| text.split_once("->"))
         .or_else(|| text.split_once(['→', '到', '至']));
-    let (source, start, dest) = if let Some((from, to)) = pair {
+    // A plain list compares current times. An explicit "to" additionally
+    // lets the first city specify the wall clock for a scheduled meeting.
+    let separators = [',', '、'];
+    let (source, start, destinations) = if let Some((from, to)) = pair {
         // Consume at most a date and a time. Preserve multiword city names.
         let from = from.trim();
         let (first, rest) = from.split_once(' ').unwrap_or((from, ""));
@@ -224,23 +241,43 @@ fn evaluate(
         };
         let source = Zone::parse(place)?;
         let start = source.resolve(from[..from.len() - place.len()].trim(), now)?;
-        (source, start, Zone::parse(to)?)
+        (source, start, to)
     } else {
-        let source = Zone::parse("utc")?;
-        let dest = Zone::parse(
-            text.strip_prefix("now ")
-                .or_else(|| text.strip_prefix("现在 "))
-                .unwrap_or(text),
-        )?;
+        let places = text
+            .strip_prefix("now ")
+            .or_else(|| text.strip_prefix("现在 "))
+            .unwrap_or(text);
+        let (from, rest) = places.split_once(separators).unwrap_or(("utc", places));
+        let source = Zone::parse(from)?;
         let start = source.at(now);
-        (source, start, dest)
+        (source, start, rest)
     };
-    let end = dest.at(start.to_utc());
-    if ![start, end]
-        .iter()
-        .all(|dt| (1970..=2099).contains(&dt.year()) && dt.offset().local_minus_utc() % 60 == 0)
-    {
-        return Err(YEARS);
+    let check = |dt: DateTime<FixedOffset>| {
+        if (1970..=2099).contains(&dt.year()) && dt.offset().local_minus_utc() % 60 == 0 {
+            Ok(dt)
+        } else {
+            Err(YEARS)
+        }
+    };
+    check(start)?;
+    let mut places = destinations.split(separators);
+    let dest = Zone::parse(places.next().ok_or(EXAMPLE)?)?;
+    let end = check(dest.at(start.to_utc()))?;
+    let answer = |zone: &Zone, dt: DateTime<FixedOffset>| ClockAnswer {
+        city: zone.name(),
+        time: dt.naive_local(),
+        offset: *dt.offset(),
+    };
+    if text.contains(separators) {
+        let mut rows = vec![answer(&source, start), answer(&dest, end)];
+        for place in places {
+            if rows.len() == 6 {
+                return Err("Compare up to six cities");
+            }
+            let zone = Zone::parse(place)?;
+            rows.push(answer(&zone, check(zone.at(start.to_utc()))?));
+        }
+        return Ok((QueryMode::Meeting(rows.into()), None));
     }
     let details = explain.then(|| {
         let delta = (end.offset().local_minus_utc() - start.offset().local_minus_utc()) / 60;
@@ -280,14 +317,7 @@ fn evaluate(
             ],
         }
     });
-    Ok((
-        QueryMode::WorldTime(ClockAnswer {
-            city: dest.name(),
-            time: end.naive_local(),
-            offset: *end.offset(),
-        }),
-        details,
-    ))
+    Ok((QueryMode::WorldTime(answer(&dest, end)), details))
 }
 
 #[cfg(test)]
@@ -367,6 +397,81 @@ mod tests {
         assert!(details.lines[0].contains("San Francisco"));
         assert!(details.lines[2].contains("Next day"));
         assert!(details.lines[3].ends_with("08:30"));
+    }
+
+    #[test]
+    fn meeting_uses_one_source_instant_and_retains_query_order() {
+        let q = "time: 2026-07-14 17:30 San Francisco to Tokyo, London, Beijing";
+        let mode = parse_query(q);
+        let cjk = "时间：２０２６－０７－１４ １７：３０ 旧金山到东京、伦敦，北京";
+        assert_eq!(mode, parse_query(cjk));
+        let QueryMode::Meeting(rows) = mode else {
+            panic!("{q}")
+        };
+        assert_eq!(rows.len(), 4);
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 0, 30, 0).unwrap();
+        for (row, name) in rows
+            .iter()
+            .zip(["San Francisco", "Tokyo", "London", "Beijing"])
+        {
+            assert_eq!(row.city, name);
+            assert_eq!(
+                row.time.and_local_timezone(row.offset).unwrap().to_utc(),
+                now
+            );
+        }
+        let (current, _) = evaluate("san francisco,tokyo,london,beijing", now, false).unwrap();
+        assert_eq!(current, QueryMode::Meeting(rows));
+    }
+
+    #[test]
+    fn meeting_accounts_for_date_lines_and_both_occurrences_of_a_repeated_hour() {
+        for (utc, expected) in [("05:30", "-04:00"), ("06:30", "-05:00")] {
+            let q = format!("time: 2025-11-02 {utc} UTC to New York, UTC+05:45");
+            let QueryMode::Meeting(rows) = parse_query(&q) else {
+                panic!("{q}")
+            };
+            assert_eq!(rows[1].time.format("%H:%M").to_string(), "01:30");
+            assert_eq!(rows[1].offset.to_string(), expected);
+            assert_eq!(rows[2].offset.to_string(), "+05:45");
+        }
+        let q = "time: 2027-01-01 01:30 UTC+14 to UTC-14, UTC, Tokyo, New York, Paris";
+        let QueryMode::Meeting(rows) = parse_query(q) else {
+            panic!("{q}")
+        };
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[1].short_time(&rows[0]), "21:30 -2d");
+        assert_eq!(rows[0].short_time(&rows[0]), "01:30");
+        assert_eq!(
+            rows[1].time.format("%F %H:%M").to_string(),
+            "2026-12-30 21:30"
+        );
+    }
+
+    #[test]
+    fn invalid_meeting_edits_never_offer_a_partial_copy() {
+        for body in [
+            "UTC to Tokyo,",
+            "Paris, ,UTC",
+            ",Beijing",
+            "2026-11-01 01:30 New York to Paris,Tokyo",
+            "2026-03-08 02:30 New York to Paris,Tokyo",
+            "UTC to Tokyo,America/Unknown",
+            "2099-12-31 20:00 UTC to London,Beijing",
+            "UTC to Tokyo,London,Paris,New York,Beijing,UTC+01",
+        ] {
+            assert!(
+                matches!(
+                    parse_for_panel(&format!("time: {body}")),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{body}"
+            );
+        }
+        assert!(matches!(
+            parse_query("apps:time:Tokyo,Paris"),
+            QueryMode::Apps(_)
+        ));
     }
 
     #[test]

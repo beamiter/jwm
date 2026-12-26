@@ -357,6 +357,9 @@ def run_case(binary, backend, work, children):
     require(query("get_monitors")[0]["active_tags"] == original_view, "move changed the view")
     require(any(w["id"] == moved and w["tags"] == 4 for w in query("get_windows")),
             "window did not move to tag 3")
+    xdo("key", "F2", "Tab")
+    require(panel() == "tags_overview" and query("get_monitors")[0]["active_tags"] == original_view,
+            "inspecting a workspace changed focus before confirmation")
     xdo("key", "Return")
     # A single window on tag 3 has no tab strip, so check focus directly.
     wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 4
@@ -450,6 +453,9 @@ def run_case(binary, backend, work, children):
     require(query("get_monitors")[0]["active_tags"] == 1 and
             any(w["id"] == workbox and w["is_minimized"] for w in query("get_windows")),
             "browsing workspace matches restored a window")
+    xdo("key", "F2", "Escape")
+    require(panel() == "tags_overview" and query("get_monitors")[0]["active_tags"] == 1,
+            "returning from window cards discarded the search")
     xdo("key", "ctrl+Return")
     wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 4
          and any(w["id"] == workbox and w["is_focused"] and not w["is_minimized"]
@@ -471,8 +477,23 @@ def run_case(binary, backend, work, children):
     xdo("key", "Escape", "Escape")
     wait(lambda: not panel(), "close settings search")
 
+    def notify(sender, title):
+        return FIXTURE.command(ipc, "notify", {
+            "app": sender, "title": title, "timeout_ms": 800
+        })["data"]["id"]
+
+    earlier = notify("Work Mail", "Thread start")
+    unrelated = notify("Work Mail Pro", "Separate sender")
+    latest = notify("Work Mail", "New reply")
     xdo("key", "alt+F11")
     wait(lambda: panel() == "notification_center", "notification center")
+    wait(lambda: query("get_notifications")["selected_id"] == latest, "latest sender")
+    xdo("key", "F4", "Down")
+    wait(lambda: query("get_notifications")["selected_id"] == earlier, "exact sender")
+    xdo("key", "F4")
+    wait(lambda: query("get_notifications")["selected_id"] == latest, "restore notification")
+    xdo("key", "Down")
+    wait(lambda: query("get_notifications")["selected_id"] == unrelated, "all senders")
     xdo("key", "F1")
     wait(lambda: query("get_dnd")["enabled"], "timed quiet period")
     xdo("key", "q")
@@ -557,6 +578,14 @@ def run_case(binary, backend, work, children):
     wait(lambda: not panel() and newest() == "2026-07-15 09:30 +09:00", "world clock across midnight")
 
     xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "meeting planner")
+    xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-01-03 9:00 UTC to Tokyo, Paris")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest().startswith(
+        "UTC 2026-01-03 09:00 +00:00 Tokyo 2026-01-03 18:00 +09:00 Paris"
+    ), "meeting cities in query order")
+
+    xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "color contrast")
     xdo("type", "--clearmodifiers", "--delay", 40, "contrast: #777 on #fff")
     xdo("key", "Return")
@@ -570,6 +599,13 @@ def run_case(binary, backend, work, children):
     require(newest() == "First", "marking a copy changed the clipboard")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "First Third Second", "clipboard selection order")
+
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "choose a separator")
+    xdo("key", "Down", "ctrl+space", "Down", "ctrl+space", "F3")
+    require(newest() == "First Third Second", "separator change copied the selection early")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "First, Second", "comma-separated copies")
 
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
@@ -626,9 +662,9 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
-                print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
-                      "app isolation, launcher, controls, layout comparison, timed quiet, year view, "
-                      "date ranges, world clock, color contrast, clipboard selection, shortcuts, "
+                print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose, "
+                      "app isolation, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
+                      "date ranges, world clock, meetings, color contrast, clipboard separators, shortcuts, "
                       "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"

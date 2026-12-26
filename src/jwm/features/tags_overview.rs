@@ -30,6 +30,7 @@ use crate::jwm::types::WMArgEnum;
 use std::collections::HashMap;
 
 mod search;
+mod windows;
 
 /// One client's slice of the snapshot, narrow enough for the cell builder to
 /// be tested without a window manager.
@@ -107,6 +108,7 @@ pub struct TagsOverviewState {
     /// Unlike the opening highlight, this selection can switch the view.
     selection_explicit: bool,
     search: Option<search::Search>,
+    windows: Option<Box<windows::WorkspaceWindows>>,
     /// Stack order per matching workspace, including minimized clients.
     /// Generational keys stay on the WM side, even while browsing titles.
     window_matches: Vec<Vec<ClientKey>>,
@@ -173,6 +175,7 @@ impl TagsOverviewState {
             selected: 0,
             selection_explicit: false,
             search: None,
+            windows: None,
             window_matches: Vec::new(),
             keyboard_source: None,
             pending: None,
@@ -1147,6 +1150,9 @@ impl Jwm {
                         == Some(key)
                 })
         });
+        if same_layout && rebuilt.selected == overview.selected {
+            rebuilt.windows = overview.windows.clone();
+        }
         rebuilt.dismiss_on_release = overview.dismiss_on_release;
         rebuilt.drag_target = overview.drag_target.filter(|target| {
             rebuilt
@@ -1554,6 +1560,122 @@ mod tests {
         let grid = jwm.features.system_ui.tags_overview().unwrap();
         assert_eq!(grid.workspace_heading(), "0 workspaces");
         assert!(grid.targets.iter().all(|(m, _)| *m == left));
+    }
+
+    #[test]
+    fn workspace_cards_browse_inactive_windows_and_restore_the_original_search() {
+        use crate::backend::common_define::{Mods, keys};
+        use crate::jwm::features::system_ui::OverlayParts;
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        for (id, name) in [(41, "Q1"), (42, "Q2"), (43, "Unrelated")] {
+            let key = attach_window(&mut jwm, right, id);
+            let c = &mut jwm.state.clients[key];
+            c.name = name.into();
+            c.state.tags = 2;
+            c.state.is_hidden = id == 41;
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, 'q' as u32, Mods::empty()));
+        jwm.cycle_workspace_window(&mut backend, false);
+        let original = jwm.workspace_window_caption().unwrap();
+        jwm.inspect_workspace(&mut backend, None);
+        let mut parts = OverlayParts::default();
+        let strip = jwm.workspace_cards(&mut parts, 1280.).unwrap();
+        assert_eq!(strip.cards.len(), 2);
+        assert_eq!(parts.selected, Some(1));
+        assert!(strip.cards[1].minimized);
+        assert!(strip.cards.iter().all(|card| card.window.is_none()));
+        assert_eq!(parts.items, ["Q2", "Q1"]);
+        jwm.workspace_cards_key(&mut backend, keys::KEY_Tab, Mods::empty(), false, None)
+            .unwrap();
+        jwm.workspace_cards_key(&mut backend, keys::KEY_Escape, Mods::empty(), false, None)
+            .unwrap();
+        assert!(!jwm.browsing_workspace_windows());
+        assert_eq!(
+            jwm.workspace_window_caption().as_deref(),
+            Some(original.as_str())
+        );
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 1);
+        jwm.inspect_workspace(&mut backend, None);
+        jwm.workspace_cards_key(&mut backend, keys::KEY_Return, Mods::empty(), false, None)
+            .unwrap();
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.state.sel_mon, Some(right));
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 2);
+        let key = jwm.get_selected_client_key().unwrap();
+        assert_eq!(jwm.state.clients[key].win.raw(), 41);
+        assert!(!jwm.state.clients[key].state.is_hidden);
+    }
+
+    #[test]
+    fn workspace_cards_keep_digits_local_and_reject_a_window_moved_before_confirmation() {
+        use crate::backend::common_define::{Mods, keys};
+        use crate::jwm::features::system_ui::OverlayParts;
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        let first = attach_window(&mut jwm, left, 41);
+        let other = attach_window(&mut jwm, left, 42);
+        let sticky = attach_window(&mut jwm, left, 43);
+        jwm.state.clients[sticky].state.is_sticky = true;
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.inspect_workspace(&mut backend, None);
+        jwm.workspace_cards_key(&mut backend, keys::KEY_End, Mods::empty(), false, None)
+            .unwrap();
+        let mut parts = OverlayParts::default();
+        let strip = jwm.workspace_cards(&mut parts, 320.).unwrap();
+        assert_eq!(parts.scroll.unwrap().total, 2);
+        assert_eq!(parts.selected, Some(0));
+        assert_eq!(strip.cards.len(), 1);
+        assert_eq!(strip.cards[0].window, Some(jwm.state.clients[first].win));
+        jwm.state.clients[first].state.tags = 2;
+        jwm.workspace_cards_key(&mut backend, keys::KEY_1, Mods::empty(), false, Some(0))
+            .unwrap();
+        assert!(jwm.browsing_workspace_windows());
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        let strip = jwm.workspace_cards(&mut parts, 320.).unwrap();
+        assert!(strip.cards[0].window.is_none());
+        assert_eq!(strip.cards[0].title, "Unavailable window");
+        jwm.workspace_cards_key(&mut backend, keys::KEY_Home, Mods::empty(), false, None)
+            .unwrap();
+        jwm.workspace_cards_key(&mut backend, keys::KEY_1, Mods::empty(), false, Some(0))
+            .unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(other));
+    }
+
+    #[test]
+    fn workspace_cards_leave_empty_cells_and_held_drag_alone() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.inspect_workspace(&mut backend, None);
+        assert!(!jwm.browsing_workspace_windows());
+        attach_window(&mut jwm, left, 81);
+        jwm.refresh_tags_overview();
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        let geo =
+            tags_grid::grid_geometry(jwm.system_ui_viewport().rect(), grid.cells.len(), grid.cols);
+        let [x, y, w, h] = geo.cells[0].cell;
+        let (x, y) = ((x + w / 2.) as f64, (y + h / 2.) as f64);
+        jwm.press_tags_overview(&mut backend, x, y);
+        jwm.inspect_workspace(&mut backend, None);
+        assert!(!jwm.browsing_workspace_windows());
+        assert!(jwm.cancel_tags_overview_drag(&mut backend));
+        use crate::backend::common_define::{Mods, keys};
+        assert!(jwm.edit_workspace_search(&mut backend, keys::KEY_slash, Mods::empty()));
+        jwm.inspect_workspace(&mut backend, Some((x, y)));
+        assert!(jwm.browsing_workspace_windows());
     }
 
     #[test]

@@ -1568,6 +1568,35 @@ impl ColorFormat {
     }
 }
 
+/// Left-to-right order is also the order of the F1–F3 shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardSeparator {
+    #[default]
+    Lines,
+    Space,
+    Comma,
+}
+
+impl ClipboardSeparator {
+    pub(crate) const ALL: [Self; 3] = [Self::Lines, Self::Space, Self::Comma];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Lines => "Lines",
+            Self::Space => "Space",
+            Self::Comma => "Comma",
+        }
+    }
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Lines => "\n",
+            Self::Space => " ",
+            Self::Comma => ", ",
+        }
+    }
+}
+
 /// The action and entry ID together identify a button across panel repaints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardAction {
@@ -1576,7 +1605,8 @@ pub enum ClipboardAction {
     Host,
     JoinLines,
     Dedent,
-    CopyMarked,
+    CopyMarked(ClipboardSeparator),
+    SetSeparator(ClipboardSeparator),
 }
 
 impl ClipboardAction {
@@ -1587,7 +1617,8 @@ impl ClipboardAction {
             Self::Host => "Host",
             Self::JoinLines => "Join lines",
             Self::Dedent => "Dedent",
-            Self::CopyMarked => "Copy selection",
+            Self::CopyMarked(_) => "Copy selection",
+            Self::SetSeparator(separator) => separator.label(),
         }
     }
 }
@@ -1598,12 +1629,20 @@ pub struct ClipboardPreview {
     pub swatch: Option<[f32; 4]>,
     /// Bounded preview of the result. Never used as clipboard data.
     pub cleaned_link: Option<String>,
-    /// One slot per physical shortcut, F1 to F3. An absent slot has no hit target.
+    /// Single-copy variants use one slot per F-key. A marked selection uses
+    /// the first slot for Enter and all three F-keys for the separator strip.
     pub actions: [Option<(ClipboardAction, String)>; 3],
     pub shortcuts: [bool; 3],
 }
 
 impl ClipboardPreview {
+    pub(crate) fn separator(&self) -> Option<ClipboardSeparator> {
+        match self.actions[0] {
+            Some((ClipboardAction::CopyMarked(separator), _)) => Some(separator),
+            _ => None,
+        }
+    }
+
     pub(crate) fn color(id: u64, rgba: [f32; 4], literals: [String; 3]) -> Self {
         let mut names = literals.into_iter();
         Self {
@@ -1629,6 +1668,8 @@ pub struct ContrastAnswer {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalculatorVisual {
     Clock(ClockAnswer),
+    /// One copy target containing the source and destinations in input order.
+    Meeting(std::sync::Arc<[ClockAnswer]>),
     Contrast(ContrastAnswer),
 }
 
@@ -1683,6 +1724,8 @@ pub struct SwitcherCard {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwitcherCards {
+    /// A workspace inspection uses the same window strip with a return path.
+    pub workspace: Option<String>,
     pub cards: Vec<SwitcherCard>,
     /// Optional app isolation on top of the ordinary Alt+Tab snapshot.
     pub app_filter: bool,

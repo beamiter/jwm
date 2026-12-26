@@ -129,11 +129,14 @@ pub(super) fn detail(board: &NoticeBoard, description: &str, size: f32, scale: f
         } else {
             row.app.clone()
         };
-        let age = surface.label(&row.age, small, width * 0.3, ui.hint_ink);
+        let header = board
+            .sender_slot()
+            .map_or(width, |(_, rect)| rect[0] - left - 12.);
+        let age = surface.label(&row.age, small, header * 0.3, ui.hint_ink);
         let age_width = age.1 as f32 / scale;
-        let sender = surface.label(&sender, small, width - age_width - 12., ui.hint_ink);
+        let sender = surface.label(&sender, small, header - age_width - 12., ui.hint_ink);
         surface.put(sender, left, top + small * 0.6);
-        surface.put(age, left + width - age_width, top + small * 0.6);
+        surface.put(age, left + header - age_width, top + small * 0.6);
         top += small + 18.;
         let title = excerpt(&row.title, description, heading, width.max(0.) as u32, 2);
         let title =

@@ -1118,7 +1118,7 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipboardButtons {
     pub(crate) id: u64,
-    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 3],
+    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 4],
 }
 
 /// The input geometry paired with one painted card frame.

@@ -176,6 +176,8 @@ pub(super) fn raster(
         } else {
             "Fill the left side"
         }
+    } else if let Some(workspace) = &switcher.workspace {
+        workspace
     } else if let Some(app) = &switcher.isolated_app {
         application_label(app)
     } else if switcher.application_only {
@@ -217,11 +219,15 @@ pub(super) fn raster(
         let fits = |s: &&str| {
             compositor_font::measure_ui_text_width(s, font, size) as f32 <= rect[2] - 12.
         };
-        let labels = match (switcher.isolated_app.is_some(), switcher.app_shortcut) {
-            (false, true) => ["F2 · Only this app", "F2 · This app", "F2 App", "F2"],
-            (false, false) => ["Only this app", "This app", "App", "App"],
-            (true, true) => ["F2 · Show all", "F2 · All", "F2 All", "F2"],
-            (true, false) => ["Show all windows", "Show all", "All", "All"],
+        let labels = if switcher.workspace.is_some() {
+            ["Esc · Back to grid", "Back to grid", "Back", "Esc"]
+        } else {
+            match (switcher.isolated_app.is_some(), switcher.app_shortcut) {
+                (false, true) => ["F2 · Only this app", "F2 · This app", "F2 App", "F2"],
+                (false, false) => ["Only this app", "This app", "App", "App"],
+                (true, true) => ["F2 · Show all", "F2 · All", "F2 All", "F2"],
+                (true, false) => ["Show all windows", "Show all", "All", "All"],
+            }
         };
         label(
             &mut surface,
@@ -286,6 +292,18 @@ pub(super) fn raster(
         } else {
             "Tab chooses · [ ] ratio · Enter fills · Esc skips".into()
         }
+    } else if switcher.workspace.is_some() {
+        [
+            "Enter to focus · Tab next · Shift+Tab previous · Esc back to grid",
+            "Enter to focus · Tab next · Esc back",
+            "Enter focus · Esc back",
+        ]
+        .into_iter()
+        .find(|s| {
+            compositor_font::measure_ui_text_width(s, font, secondary) as f32 <= geo.footer[2]
+        })
+        .unwrap_or("Enter · Esc")
+        .to_string()
     } else if overlay.switcher_can_restore_pair {
         pair_restore_hint(release, geo.footer[2], font, secondary)
     } else {
@@ -342,6 +360,38 @@ pub(super) fn raster(
             data.title.as_str()
         };
         let app = application_label(&data.application);
+        // Show a stacked app monogram instead of an empty preview for
+        // windows on an inactive workspace. No parked pixels are sampled.
+        if switcher.workspace.is_some() && data.window.is_none() && !data.application.is_empty() {
+            let [left, top, width, height] = card.preview;
+            let side = (height * 0.44).min(width * 0.52).min(96.);
+            if side >= 24. {
+                let center = [left - x + width * 0.5, top - y + height * 0.48];
+                for (offset, alpha) in [(0.09, [18, 55]), (0., [42, 105])] {
+                    let n = side * offset;
+                    surface.rounded_label(
+                        [
+                            center[0] - side * 0.5 + n,
+                            center[1] - side * 0.5 - n,
+                            side,
+                            side,
+                        ],
+                        side * 0.225,
+                        ui.query_ink,
+                        alpha,
+                    );
+                }
+                let letter = app
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .unwrap_or('W')
+                    .to_uppercase()
+                    .to_string();
+                let glyph = surface.label(&letter, side * 0.56, side * 0.9, ui.panel_title_ink);
+                let glyph_left = center[0] - glyph.1 as f32 / (2. * scale);
+                surface.over(glyph, glyph_left, center[1]);
+            }
+        }
         let location = data.other_screen.map(|n| format!("Screen {n} · {app}"));
         label(
             &mut surface,
@@ -410,6 +460,8 @@ pub(super) fn raster(
             let rect = switcher_cards::status_rect(card, px);
             let state = if data.minimized {
                 "Minimized"
+            } else if switcher.workspace.is_some() && !data.application.is_empty() {
+                "Inactive"
             } else {
                 "Unavailable"
             };
@@ -450,6 +502,7 @@ mod tests {
             picker: Some(crate::backend::api::SystemUiPicker::Switcher),
             items: vec!["Design review".into(), "Project notes".into()],
             switcher: Some(SwitcherCards {
+                workspace: None,
                 cards: vec![
                     SwitcherCard {
                         window: Some(WindowId::from_raw(7)),

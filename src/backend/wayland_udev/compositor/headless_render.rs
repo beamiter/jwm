@@ -10902,6 +10902,7 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
         }),
         metrics: Metrics::new([1280., 800.], px, false, 1).unwrap(),
         searching: false,
+        scoped: false,
         grouped: false,
         confirming: false,
         urgent: 0,
@@ -10961,10 +10962,12 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
         let cached = compositor.sysui_textures[2];
         let mut targets = [None, None];
         let mut filter = false;
+        let mut sender = false;
         for y in 0..H {
             for x in 0..W {
                 match compositor.system_ui_hit_test(x as f64, y as f64) {
                     Hit::Notice(NoticeButton::Actionable) => filter = true,
+                    Hit::Notice(NoticeButton::OnlySender(actual)) if actual == id => sender = true,
                     Hit::Notice(NoticeButton::Action(actual, index))
                         if actual == id && index < 2 =>
                     {
@@ -10975,6 +10978,7 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
             }
         }
         assert!(filter, "the Actions filter has its own hit region");
+        assert!(sender, "the sender filter has its own hit region");
         let (x, y) = targets[0].expect("first action target");
         let (other, _) = targets[1].expect("second action target");
         let mut gap = false;

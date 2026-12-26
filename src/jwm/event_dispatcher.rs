@@ -800,6 +800,12 @@ impl WMController for Jwm {
             return;
         }
         if self.features.system_ui.is_tags_overview() {
+            if self.browsing_workspace_windows() {
+                if let Err(err) = self.workspace_cards_pointer(backend, detail, true) {
+                    error!("Workspace window release: {err}");
+                }
+                return;
+            }
             // Only the left press can arm the gesture. Wheel and secondary
             // releases are swallowed without settling the held click or drag.
             if detail == 1 {
@@ -837,7 +843,7 @@ impl WMController for Jwm {
                             }
                         }
                         SystemUiButton::CopyClipboard(id, format) => {
-                            self.copy_clipboard_variant(backend, id, format)
+                            self.apply_clipboard_action(backend, id, format)
                         }
                         SystemUiButton::Calendar(action) => self.activate_calendar(backend, action),
                         SystemUiButton::SwitcherApp => {
@@ -1282,7 +1288,9 @@ impl WMController for Jwm {
                 }
             } else if self.features.system_ui.is_tags_overview() {
                 // A stationary notification on open is not a tag choice.
-                if pointer_moved {
+                if self.browsing_workspace_windows() {
+                    self.hover_workspace_cards(backend);
+                } else if pointer_moved {
                     self.hover_tags_overview(backend, root_x, root_y);
                 }
             } else {
@@ -2135,6 +2143,12 @@ impl Jwm {
             return PointerPressDisposition::Consumed;
         }
         if self.features.system_ui.is_tags_overview() {
+            if self.browsing_workspace_windows() {
+                if let Err(err) = self.workspace_cards_pointer(backend, detail, false) {
+                    error!("Workspace window press: {err}");
+                }
+                return PointerPressDisposition::Consumed;
+            }
             // The compositors register no hit map for the grid, so — like the
             // film strip — the WM hit-tests the shared geometry itself. Left
             // button arms a pending press; vertical wheel browses the
@@ -2156,10 +2170,11 @@ impl Jwm {
                     let (x, y) = self.last_mouse_root;
                     self.press_tags_overview(backend, x, y);
                 }
-                // A secondary press only cancels the held gesture. The
-                // overview stays available for another attempt.
+                // During a drag, cancellation takes precedence over inspection.
                 3 => {
-                    self.cancel_tags_overview_drag(backend);
+                    if !self.cancel_tags_overview_drag(backend) {
+                        self.inspect_workspace(backend, Some(self.last_mouse_root));
+                    }
                 }
                 // Middle confirms the overview just like Enter.
                 2 => {
@@ -5119,7 +5134,10 @@ mod tests {
 
     #[test]
     fn clipboard_shift_click_marks_in_order_and_requires_a_live_copy_button() {
-        use crate::backend::api::ClipboardAction::CopyMarked;
+        use crate::backend::api::{
+            ClipboardAction::{CopyMarked, SetSeparator},
+            ClipboardSeparator::{Comma, Lines},
+        };
         use crate::jwm::features::SystemUiState;
         let mut jwm = empty_jwm();
         let mut backend = RenderSpyBackend::new();
@@ -5136,7 +5154,7 @@ mod tests {
             capture_release(&mut jwm, &mut backend, 60., 10.);
         }
         let rev = jwm.features.system_ui.clipboard_marks().unwrap().revision();
-        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(rev, CopyMarked);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(rev, CopyMarked(Lines));
         capture_press(&mut jwm, &mut backend, 60., 10.);
         jwm.toggle_clipboard_mark(&mut backend);
         jwm.toggle_clipboard_mark(&mut backend);
@@ -5144,10 +5162,28 @@ mod tests {
         assert!(backend.clipboard_offers.is_empty());
         let fresh = jwm.features.system_ui.clipboard_marks().unwrap().revision();
         assert_ne!(rev, fresh);
-        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(fresh, CopyMarked);
+        let separator = SystemUiHitTarget::CopyClipboard(fresh, SetSeparator(Comma));
+        backend.system_ui_hit = separator;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(fresh, CopyMarked(Lines));
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(
+            jwm.features.system_ui.clipboard_marks().unwrap().revision(),
+            fresh
+        );
+        backend.system_ui_hit = separator;
         capture_press(&mut jwm, &mut backend, 60., 10.);
         capture_release(&mut jwm, &mut backend, 60., 10.);
-        assert_eq!(backend.clipboard_offers, ["second\nfirst"]);
+        let changed = jwm.features.system_ui.clipboard_marks().unwrap().revision();
+        assert_ne!(fresh, changed);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(fresh, CopyMarked(Lines));
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(backend.clipboard_offers.is_empty());
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(changed, CopyMarked(Comma));
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(backend.clipboard_offers, ["second, first"]);
         assert!(!jwm.features.system_ui.is_active());
         let reopened = SystemUiState::clipboard_picker(&jwm.features.clipboard);
         assert!(reopened.clipboard_marks().is_none());
@@ -7177,6 +7213,34 @@ mod tests {
             2_000,
         );
         id
+    }
+
+    #[test]
+    fn sender_filter_needs_a_matching_release_and_back_restores_the_action() {
+        use crate::backend::api::NoticeButton;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let id = notification_center_with_chips(&mut jwm);
+        let button = SystemUiHitTarget::Notice(NoticeButton::OnlySender(id));
+        backend.system_ui_hit = button;
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        backend.system_ui_hit = SystemUiHitTarget::Notice(NoticeButton::Dismiss(id));
+        capture_release(&mut jwm, &mut backend, 40., 100.);
+        assert!(jwm.features.system_ui.notice_scope_app().is_none());
+        backend.system_ui_hit = button;
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        capture_release(&mut jwm, &mut backend, 40., 30.);
+        assert_eq!(jwm.features.system_ui.notice_scope_app(), Some("updater"));
+        jwm.features.system_ui.move_notification_action(-1);
+        backend.system_ui_hit = SystemUiHitTarget::Notice(NoticeButton::LeaveSender);
+        capture_press(&mut jwm, &mut backend, 120., 20.);
+        capture_release(&mut jwm, &mut backend, 120., 20.);
+        assert_eq!(jwm.features.system_ui.search_query(), None);
+        assert_eq!(
+            jwm.features.system_ui.selected_notification_cursor(),
+            Some((id, 1))
+        );
+        assert!(jwm.features.notifications.get(id).is_some());
     }
 
     #[test]

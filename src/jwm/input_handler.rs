@@ -1173,6 +1173,11 @@ impl Jwm {
                     "Control Center".into()
                 };
             }
+            let workspace_cards = self.workspace_cards(
+                &mut parts,
+                viewport.width as f32 / content_scale.unwrap_or(1.),
+            );
+            let browsing_windows = workspace_cards.is_some();
             // The side band is keyed by the exact rendered rows, including
             // replacements for unavailable icon glyphs.
             if let Some(icons) = &parts.icons {
@@ -1187,7 +1192,7 @@ impl Jwm {
             if show_time && let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
                 parts.hint = hint;
             }
-            let switcher = self.switcher_cards();
+            let switcher = workspace_cards.or_else(|| self.switcher_cards());
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             } else if let Some(cards) = &switcher
@@ -1304,7 +1309,24 @@ impl Jwm {
                         })
                 })
             };
-            if self.features.system_ui.is_tags_overview() {
+            if let Some(title) = self.features.system_ui.notice_scope_title() {
+                parts.title = title;
+                if notice_board.is_none() {
+                    parts.hint = "Esc back   Ctrl+U clear filter".into();
+                }
+            } else if self.features.system_ui.notice_sender_target().is_some()
+                && !bound(keys::KEY_F4, Mods::empty())
+            {
+                parts.hint = format!("F4  only this app    {}", parts.hint);
+            }
+            if self.features.system_ui.is_tags_overview() && !browsing_windows {
+                if self.features.system_ui.tags_overview().is_some_and(|grid| {
+                    grid.pending.is_none() && grid.cells.get(grid.selected).is_some_and(|cell| {
+                        cell.summary.matches.unwrap_or(cell.summary.count) > 0
+                    })
+                }) && !bound(keys::KEY_F2, Mods::empty()) {
+                    parts.hint.insert_str(0, "F2  windows    ");
+                }
                 if bound(keys::KEY_Return, Mods::CONTROL) {
                     parts.hint = parts.hint.replace("Ctrl+Enter  focus window    ", "");
                 }
@@ -1325,7 +1347,23 @@ impl Jwm {
                 "Ctrl+Space mark"
             };
             if let Some(selection) = self.features.system_ui.clipboard_marks() {
-                parts.hint = format!("Enter copy {}   Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
+                let shortcuts = std::array::from_fn(|i| !bound(keys::KEY_F1 + i as u32, Mods::empty()));
+                if let Some(preview) = clipboard_detail.as_mut().and_then(|detail| detail.clipboard.as_mut()) {
+                    preview.shortcuts = shortcuts;
+                }
+                let label = selection.separator().label();
+                let keys = if shortcuts == [true; 3] {
+                    "F1–3".to_string()
+                } else {
+                    shortcuts.iter().enumerate().filter(|(_, enabled)| **enabled)
+                        .map(|(i, _)| format!("F{}", i + 1)).collect::<Vec<_>>().join("/")
+                };
+                let mode = if keys.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label} ({keys})")
+                };
+                parts.hint = format!("Enter copy {}   {mode}   Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -1527,8 +1565,8 @@ impl Jwm {
                     Some(SystemUiPicker::Launcher)
                 } else if self.features.system_ui.computed_result().is_some() {
                     Some(SystemUiPicker::Calculator)
-                } else if self.features.system_ui.is_window_switcher()
-                    && !self.touchpad_switcher_active()
+                } else if browsing_windows
+                    || (self.features.system_ui.is_window_switcher() && !self.touchpad_switcher_active())
                 {
                     Some(SystemUiPicker::Switcher)
                 } else if self.features.system_ui.is_clipboard_picker() {
@@ -1569,6 +1607,7 @@ impl Jwm {
                     .features
                     .system_ui
                     .tags_overview()
+                    .filter(|_| !browsing_windows)
                     .map(|overview| TagsGrid {
                         cells: overview.cells.clone(),
                         cols: overview.cols,
@@ -2993,7 +3032,22 @@ impl Jwm {
             EndQuiet(until) if !self.features.system_ui.searching_notifications() => {
                 self.end_notification_quiet(backend, until);
             }
-            Search | Urgent | Actionable => {
+            OnlySender(id) if current == Some(id) => {
+                self.features
+                    .system_ui
+                    .enter_notice_scope(&self.features.notifications, id);
+                self.system_ui_query_replace = false;
+            }
+            LeaveSender if self.features.system_ui.notice_scope_app().is_some() => {
+                self.features.system_ui.edit_notification_query(
+                    &self.features.notifications,
+                    NotificationEdit::Cancel,
+                );
+                self.system_ui_query_replace = false;
+            }
+            Search | Urgent | Actionable
+                if self.features.system_ui.notice_scope_app().is_none() =>
+            {
                 let edit = match button {
                     Urgent => NotificationEdit::Search("is:critical "),
                     Actionable => NotificationEdit::Search("has:actions "),
@@ -4351,7 +4405,7 @@ impl Jwm {
             // live in the dispatcher's motion and button branches. Unhandled
             // keys fall through so the panel's own toggle binding can still
             // close it.
-            if self.features.system_ui.is_tags_overview() {
+            if self.features.system_ui.is_tags_overview() && !self.browsing_workspace_windows() {
                 let handled = match keysym {
                     keys::KEY_Escape => {
                         if !repeat {
@@ -4437,8 +4491,14 @@ impl Jwm {
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
             let calendar_action_key = matches!(keysym, keys::KEY_space | keys::KEY_y)
                 && self.features.system_ui.selected_date().is_some();
+            let notice_action_key =
+                keysym == keys::KEY_F4 && self.features.system_ui.is_notification_center();
+            let workspace_action_key =
+                keysym == keys::KEY_F2 && self.features.system_ui.is_tags_overview();
             if !locked
-                && (clipboard_action_key
+                && (workspace_action_key
+                    || clipboard_action_key
+                    || notice_action_key
                     || wallpaper_action_key
                     || calendar_action_key
                     || layout_comparison_key
@@ -4467,6 +4527,22 @@ impl Jwm {
                     }
                     return Ok(());
                 }
+            }
+            if self.browsing_workspace_windows() {
+                self.workspace_cards_key(
+                    backend,
+                    keysym,
+                    clean_state,
+                    repeat,
+                    numbered_row_shortcut(keysym),
+                )?;
+                return Ok(());
+            }
+            if workspace_action_key && clean_state.is_empty() {
+                if !repeat {
+                    self.inspect_workspace(backend, None);
+                }
+                return Ok(());
             }
             if layout_comparison_key {
                 if !repeat {
@@ -4586,6 +4662,22 @@ impl Jwm {
                 self.control_slider_drag = None;
                 self.cancel_pointer_scroll(backend);
                 self.sync_system_ui(backend);
+                return Ok(());
+            }
+            if self.features.system_ui.is_notification_center()
+                && keysym == keys::KEY_F4
+                && clean_state.is_empty()
+            {
+                use crate::backend::api::NoticeButton;
+                let ui = &self.features.system_ui;
+                let button = if ui.notice_scope_app().is_some() {
+                    Some(NoticeButton::LeaveSender)
+                } else {
+                    ui.notice_sender_target().map(NoticeButton::OnlySender)
+                };
+                if !repeat && let Some(button) = button {
+                    self.activate_notice_button(backend, button);
+                }
                 return Ok(());
             }
             if self.features.system_ui.is_notification_center()
@@ -4953,20 +5045,23 @@ impl Jwm {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
                     }
-                } else if plain
-                    && !repeat
-                    && clipboard_action_key
-                    && self.features.system_ui.clipboard_marks().is_none()
-                {
+                } else if plain && !repeat && clipboard_action_key {
                     let slot = (keysym - keys::KEY_F1) as usize;
-                    if let Some(preview) = self
+                    if let Some(selection) = self.features.system_ui.clipboard_marks() {
+                        use crate::backend::api::{ClipboardAction, ClipboardSeparator};
+                        self.apply_clipboard_action(
+                            backend,
+                            selection.revision(),
+                            ClipboardAction::SetSeparator(ClipboardSeparator::ALL[slot]),
+                        );
+                    } else if let Some(preview) = self
                         .features
                         .system_ui
                         .clipboard_detail(&self.features.clipboard)
                         .and_then(|detail| detail.clipboard)
                         && let Some((action, _)) = &preview.actions[slot]
                     {
-                        self.copy_clipboard_variant(backend, preview.id, *action);
+                        self.apply_clipboard_action(backend, preview.id, *action);
                     }
                 } else if keysym == keys::KEY_p && clean_state == Mods::CONTROL {
                     if !repeat {
@@ -8890,6 +8985,45 @@ mod tests {
     }
 
     #[test]
+    fn notification_sender_scope_respects_shortcuts_and_repeat_in_search() {
+        use crate::jwm::features::{SystemUiState, notifications::NotificationRequest};
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.notifications.push(
+            &NotificationRequest {
+                app: "Updates".into(),
+                summary: "Ready".into(),
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1000);
+        let mut press = |jwm: &mut Jwm, key, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, Mods::empty(), repeat);
+        };
+        press(&mut jwm, keys::KEY_slash, false);
+        press(&mut jwm, keys::KEY_r, false);
+        press(&mut jwm, keys::KEY_F4, false);
+        press(&mut jwm, keys::KEY_F4, true);
+        assert_eq!(jwm.features.system_ui.notice_scope_app(), Some("Updates"));
+        press(&mut jwm, keys::KEY_c, false);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("c"));
+        press(&mut jwm, keys::KEY_Escape, false);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("r"));
+        assert_eq!(jwm.features.notifications.len(), 1);
+        jwm.key_bindings.push(WMKey::new(
+            Mods::empty(),
+            keys::KEY_F4,
+            Some(Jwm::notification_center),
+            WMArgEnum::Int(0),
+        ));
+        press(&mut jwm, keys::KEY_F4, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
     fn notification_shortcuts_filter_before_typing_and_never_run_an_action() {
         use crate::jwm::features::{
             SystemUiState,
@@ -9084,6 +9218,53 @@ mod tests {
         assert_eq!(jwm.clipboard_json(), before);
         press(&mut jwm, keys::KEY_Escape, Mods::empty(), false);
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_separator_shortcuts_keep_the_filter_and_defer_to_custom_bindings() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let press = |jwm: &mut Jwm, backend: &mut _, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, backend, &input, key, mods, repeat);
+        };
+        for (key, mods) in [
+            (keys::KEY_space, Mods::CONTROL),
+            (keys::KEY_c, Mods::empty()),
+            (keys::KEY_space, Mods::CONTROL),
+            (keys::KEY_x, Mods::empty()),
+        ] {
+            press(&mut jwm, &mut backend, key, mods, false);
+        }
+        for (key, mods, repeat, expected) in [
+            (keys::KEY_F3, Mods::empty(), false, "other text, cd drafts"),
+            (keys::KEY_F2, Mods::empty(), true, "other text, cd drafts"),
+            (keys::KEY_F1, Mods::SHIFT, false, "other text, cd drafts"),
+            (keys::KEY_F2, Mods::empty(), false, "other text cd drafts"),
+            (keys::KEY_F1, Mods::empty(), false, "other text\ncd drafts"),
+        ] {
+            press(&mut jwm, &mut backend, key, mods, repeat);
+            assert_eq!(
+                jwm.features
+                    .system_ui
+                    .clipboard_marks()
+                    .unwrap()
+                    .joined(&jwm.features.clipboard)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cx"));
+            assert_eq!(before, jwm.clipboard_json());
+        }
+        jwm.key_bindings.push(WMKey::new(
+            Mods::empty(),
+            keys::KEY_F2,
+            Some(Jwm::clipboard_picker),
+            WMArgEnum::Int(0),
+        ));
+        press(&mut jwm, &mut backend, keys::KEY_F2, Mods::empty(), false);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(before, jwm.clipboard_json());
     }
 
     #[test]

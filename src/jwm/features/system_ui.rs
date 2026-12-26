@@ -8,7 +8,7 @@ mod appearance;
 mod hub;
 pub use hub::{HubSearch, LauncherControl};
 mod notices;
-pub use notices::NoticeView;
+pub use notices::{NoticeScope, NoticeView};
 mod launcher_results;
 pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
@@ -403,6 +403,8 @@ pub enum SystemUiState {
         /// Other lists source their rows from live feature state and leave it
         /// empty. Sharing the catalog keeps render snapshots inexpensive.
         source_rows: Option<Arc<[ListRow]>>,
+        /// Exact sender and return context during a notification drill-down.
+        notice_scope: Option<Arc<NoticeScope>>,
         /// Clipboard selection belongs to this picker instance, never to the
         /// shared history, IPC snapshot or a future visit to the picker.
         clipboard_selection: Option<Box<super::clipboard::ClipboardSelection>>,
@@ -1657,6 +1659,7 @@ impl Clone for SystemUiState {
                 kind,
                 rows,
                 source_rows,
+                notice_scope,
                 clipboard_selection,
                 row_icons,
                 selected,
@@ -1669,6 +1672,7 @@ impl Clone for SystemUiState {
                 kind: *kind,
                 rows: rows.clone(),
                 source_rows: source_rows.clone(),
+                notice_scope: notice_scope.clone(),
                 clipboard_selection: clipboard_selection.clone(),
                 row_icons: row_icons.clone(),
                 selected: *selected,
@@ -2581,6 +2585,7 @@ impl SystemUiState {
             rows: Vec::new(),
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 0,
             message: message.into(),
@@ -2609,7 +2614,14 @@ impl SystemUiState {
         now_unix_ms: u64,
         search: Option<String>,
     ) -> Self {
-        Self::build_notices(center, now_unix_ms, search, NoticeView::default(), None)
+        Self::build_notices(
+            center,
+            now_unix_ms,
+            search,
+            NoticeView::default(),
+            None,
+            None,
+        )
     }
 
     fn build_notices(
@@ -2618,6 +2630,7 @@ impl SystemUiState {
         search: Option<String>,
         view: NoticeView,
         keep: Option<u32>,
+        notice_scope: Option<Arc<NoticeScope>>,
     ) -> Self {
         let records = view.records(center, search.is_some(), keep);
         let kind = if search.is_some() {
@@ -2634,6 +2647,11 @@ impl SystemUiState {
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = records
             .into_iter()
+            .filter(|record| {
+                notice_scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.app == record.app)
+            })
             .filter(|record| super::notifications::matches_search(record, &terms))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
@@ -2662,6 +2680,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            notice_scope,
             clipboard_selection: None,
             selected: 0,
             message: String::new(),
@@ -2692,6 +2711,9 @@ impl SystemUiState {
         center: &crate::jwm::features::NotificationCenter,
         edit: NotificationEdit,
     ) {
+        if matches!(edit, NotificationEdit::Cancel) && self.leave_notice_scope(center) {
+            return;
+        }
         let Self::ListPanel { kind, query, .. } = self else {
             return;
         };
@@ -2764,13 +2786,14 @@ impl SystemUiState {
             self.search_query().map(str::to_owned),
             view,
             keep,
+            self.notice_scope().cloned(),
         );
         // A replacement can move the selected message out of a search.
         // Keep Enter and Delete inactive through later arrivals until the
         // user picks another result or edits the filter.
         if refreshing
-            && (self.searching_notifications() || self.notifications_grouped())
             && let Some((_, rows, old)) = self.list_panel()
+            && (self.searching_notifications() || self.notifications_grouped() || old >= rows.len())
             && (!rows.is_empty() || old != 0)
             && let Self::ListPanel { rows, selected, .. } = &mut next
         {
@@ -3136,6 +3159,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: Some(Box::default()),
             selected: 0,
             message: String::new(),
@@ -3272,6 +3296,28 @@ impl SystemUiState {
             return true;
         }
         false
+    }
+
+    pub(crate) fn set_clipboard_separator(
+        &mut self,
+        expected: u64,
+        separator: crate::backend::api::ClipboardSeparator,
+        history: &super::ClipboardHistory,
+    ) {
+        if let Self::ListPanel {
+            clipboard_selection: Some(selection),
+            message,
+            prompt: None,
+            ..
+        } = self
+            && selection.len() > 0
+            && selection.revision() == expected
+        {
+            message.clear();
+            if let Err(reason) = selection.set_separator(separator, history) {
+                message.push_str(reason);
+            }
+        }
     }
 
     pub(crate) fn toggle_clipboard_mark(&mut self, history: &super::ClipboardHistory) {
@@ -3508,6 +3554,10 @@ impl SystemUiState {
                 kind: ListKind::Clipboard,
                 ..
             } => "Search clipboard · type:link guide",
+            Self::ListPanel {
+                kind: ListKind::NotificationSearch(_),
+                ..
+            } if self.notice_scope().is_some() => "Search this app · title:  body:  has:actions",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
                 ..
@@ -4017,6 +4067,7 @@ impl SystemUiState {
             },
             rows,
             source_rows,
+            notice_scope: None,
             clipboard_selection: None,
             row_icons: Vec::new(),
             selected: 0,
@@ -4154,6 +4205,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows,
+            notice_scope: None,
             clipboard_selection: None,
             selected,
             message: String::new(),
@@ -4404,6 +4456,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected,
             message: "Global appearance · Enter saves; Ctrl+Enter changes this session only".into(),
@@ -4458,6 +4511,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected,
             message: String::new(),
@@ -4555,6 +4609,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected,
             message: String::new(),
@@ -4631,6 +4686,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected,
             message: String::new(),
@@ -8777,6 +8833,7 @@ mod tests {
             kind: ListKind::Notifications(Default::default()),
             rows,
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             row_icons: (0..30).map(|i| Some(format!("icon-{i}"))).collect(),
             selected: 2,
@@ -10135,6 +10192,7 @@ mod tests {
             ],
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 0,
             message: String::new(),
@@ -10194,6 +10252,7 @@ mod tests {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 15,
             message: String::new(),
@@ -13747,6 +13806,7 @@ Keywords=action-only;
             rows,
             row_icons: icons,
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 15,
             message: String::new(),
@@ -13842,6 +13902,7 @@ Keywords=action-only;
             rows: vec![row(3), row(2), row(1)],
             row_icons: vec![None, None, None],
             source_rows: None,
+            notice_scope: None,
             clipboard_selection: None,
             selected: 1,
             message: String::new(),
@@ -14531,6 +14592,35 @@ Keywords=action-only;
         assert!(state.launcher_detail().is_none());
         assert!(state.computed_result().is_none());
         assert_eq!(state.select_visible_row(0), None);
+    }
+
+    #[test]
+    fn launcher_meeting_copies_a_single_snapshot_and_cancels_incomplete_edits() {
+        let mut state = launcher_with(&[], "");
+        for ch in "time: 2026-01-03 9:00 UTC to Tokyo, Paris".chars() {
+            state.push_char(ch);
+        }
+        let parts = state.overlay_parts();
+        assert_eq!(parts.title, "Meeting planner");
+        assert_eq!(parts.items.len(), 1);
+        assert_eq!(parts.selected, Some(0));
+        let answer = state.calculator_visual().unwrap();
+        assert!(
+            matches!(&answer, crate::backend::api::CalculatorVisual::Meeting(rows) if rows.len() == 3)
+        );
+        state.set_launcher_entries(Arc::from([]));
+        assert_eq!(state.calculator_visual(), Some(answer));
+        let plan = "UTC 2026-01-03 09:00 +00:00\nTokyo 2026-01-03 18:00 +09:00\nParis 2026-01-03 10:00 +01:00";
+        assert_eq!(state.computed_result(), Some(plan));
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert_eq!(state.select_visible_row(1), None);
+        assert!(!state.launcher_shortcuts_enabled());
+        state.push_char(',');
+        assert!(state.computed_result().is_none());
+        assert!(state.calculator_visual().is_none());
+        assert_eq!(state.select_visible_row(0), None);
+        state.backspace();
+        assert_eq!(state.computed_result(), Some(plan));
     }
 
     #[test]

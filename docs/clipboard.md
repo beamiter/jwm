@@ -26,6 +26,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
 | `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
+| `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
@@ -50,11 +51,20 @@ reading pane shows the order, a short preview and a **Copy selection**
 button. **Enter** works at every width, even if the current filter hides
 all the marked entries.
 
-JWM places one line feed between the full original texts and keeps their
-existing spaces and line endings. It adds the result to clipboard history
-just like an ordinary copy. A mark that would take the result over 256 KiB
-is refused. Images cannot be marked. Removing a history entry removes its
-mark too.
+With marks active, choose what goes between entries. Press **F1** for
+**Lines** (one line feed, the default), **F2** for **Space** or **F3**
+for **Comma** (a comma and a space). On wider displays you can click the
+same choices and check the preview. A custom panel shortcut keeps its key.
+Changing the separator leaves the clipboard untouched until you copy.
+
+For example, mark `Paris`, `Tokyo` and `Lima`, then press **F3** followed
+by **Enter** to copy `Paris, Tokyo, Lima`. All spaces and line endings
+inside each original are preserved. JWM adds the result to clipboard
+history just like an ordinary copy. If a mark or a separator change would
+put the result over 256 KiB, the previous selection and separator stay
+in effect. Images cannot be marked. Removing a history entry removes its
+mark too. Once the last mark is gone, the next selection starts with
+**Lines**.
 
 **Esc** resets the marks and keeps the current search. This restores
 single-entry actions such as **F1** for cleaning a link. Closing the

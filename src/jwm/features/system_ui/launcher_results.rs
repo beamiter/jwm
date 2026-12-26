@@ -58,6 +58,7 @@ impl LauncherInline {
                     Some(Box::new(CalculatorVisual::Clock(answer.clone())))
                 }
                 QueryMode::Contrast(answer) => Some(Box::new(CalculatorVisual::Contrast(*answer))),
+                QueryMode::Meeting(rows) => Some(Box::new(CalculatorVisual::Meeting(rows.clone()))),
                 _ => None,
             },
             weekday: match mode {
@@ -71,6 +72,20 @@ impl LauncherInline {
             QueryMode::Contrast(answer) => Some(calculation(answer.result(), None)),
             QueryMode::WorldTime(answer) => Some(calculation(
                 format!("{} {}", answer.time.format("%F %H:%M"), answer.offset),
+                None,
+            )),
+            QueryMode::Meeting(rows) => Some(calculation(
+                rows.iter()
+                    .map(|row| {
+                        format!(
+                            "{} {} {}",
+                            row.city,
+                            row.time.format("%F %H:%M"),
+                            row.offset
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 None,
             )),
             QueryMode::DateSpan(days) => Some(calculation(
@@ -118,6 +133,14 @@ impl LauncherInline {
                     "World clock",
                     format!("=  {result}"),
                     "Click/Enter  copy time    Esc  close",
+                ),
+                CalculatorVisual::Meeting(rows) => (
+                    "Meeting planner",
+                    rows.iter()
+                        .map(|row| format!("{} {}", row.city, row.short_time(&rows[0])))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    "Click/Enter  copy all    Esc  close",
                 ),
                 CalculatorVisual::Contrast(answer) => (
                     "Color contrast",

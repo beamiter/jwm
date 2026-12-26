@@ -856,6 +856,8 @@ pub enum QueryMode {
     DateSpan(i64),
     /// An explicit snapshot or time-zone conversion.
     WorldTime(crate::backend::api::ClockAnswer),
+    /// Multiple clocks resolved from the same instant, source first.
+    Meeting(std::sync::Arc<[crate::backend::api::ClockAnswer]>),
     Contrast(crate::backend::api::ContrastAnswer),
     /// Display the target unit but copy only the number.
     Conversion {
@@ -1210,6 +1212,7 @@ pub(super) fn rank_rows_with_controls(
         | QueryMode::Date(_)
         | QueryMode::DateSpan(_)
         | QueryMode::WorldTime(_)
+        | QueryMode::Meeting(_)
         | QueryMode::Contrast(_)
         | QueryMode::Conversion { .. }
         | QueryMode::CalculatorHint(_)

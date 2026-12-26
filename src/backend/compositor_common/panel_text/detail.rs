@@ -5,7 +5,9 @@
 use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
 #[cfg(test)]
 use crate::backend::api::ColorFormat;
-use crate::backend::api::{SystemUiButton, SystemUiButtonState, SystemUiPicker};
+use crate::backend::api::{
+    ClipboardAction, ClipboardSeparator, SystemUiButton, SystemUiButtonState, SystemUiPicker,
+};
 use panel::{Control, ControlStyle, Rect, Size};
 use ui_theme::UiPalette;
 
@@ -91,6 +93,19 @@ pub(super) fn answer(
     Some(surface.image)
 }
 
+/// Share the same gaps and label centres between the texture and hit map.
+fn separator_buttons([left, top, width, height]: Rect) -> [(ClipboardSeparator, Rect); 3] {
+    let step = (width + 6.) / 3.;
+    std::array::from_fn(|i| {
+        let x = (step * i as f32).round();
+        let end = (step * (i + 1) as f32).round();
+        (
+            ClipboardSeparator::ALL[i],
+            [left + x, top, end - x - 6., height],
+        )
+    })
+}
+
 pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -> [Bitmap; SLOTS] {
     if let Some(board) = overlay.notices() {
         let config = crate::config::CONFIG.load();
@@ -153,7 +168,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 return Default::default();
             };
             let mut left = 10.;
-            if preview.shortcuts[i] {
+            if preview.separator().is_none() && preview.shortcuts[i] {
                 let glyph = row.label(&format!("F{}", i + 1), small, width * 0.2, ui.item_ink);
                 let w = (glyph.1 as f32 / scale).ceil() + 10.;
                 let h = (small + 8.).min(row_h - 4.);
@@ -177,13 +192,41 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         // Links and multiline text use the third, unbound slot for the
         // original excerpt. The other slots remain independent button labels.
         if preview.actions[2].is_none() {
-            let count = preview.actions.iter().flatten().count() as f32;
-            let room = (pane_height - height - 40. - count * (row_h + 6.)).floor();
+            let separator = preview.separator();
+            let count = preview.actions.iter().flatten().count() + usize::from(separator.is_some());
+            let room = (pane_height - height - 40. - count as f32 * (row_h + 6.)).floor();
             let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
-            if matches!(
-                preview.actions[0],
-                Some((crate::backend::api::ClipboardAction::CopyMarked, _))
-            ) {
+            if let Some(separator) = separator {
+                let Some(mut choices) = super::surface::Surface::new(width, row_h, desc, scale)
+                else {
+                    return Default::default();
+                };
+                for (i, (option, [x, _, w, _])) in separator_buttons([0., 0., width, row_h])
+                    .into_iter()
+                    .enumerate()
+                {
+                    let name = option.label();
+                    let with_key = format!("F{}  {name}", i + 1);
+                    let budget = w - 8.;
+                    let label = if preview.shortcuts[i]
+                        && font::measure_ui_text_width(&with_key, desc, small) as f32 <= budget - 1.
+                    {
+                        &with_key
+                    } else {
+                        name
+                    };
+                    let text = choices.label(label, small, budget, ui.item_ink);
+                    choices.centered(text, x + w * 0.5, row_h * 0.5);
+                }
+                slots[2] = choices.image;
+                if separator != ClipboardSeparator::Lines {
+                    // Only the bounded, sanitised excerpts reach the renderer.
+                    let limit = ((room - 4.) / pitch).floor().clamp(0., 10.) as usize;
+                    let text = excerpt(&detail.body, desc, size, inner, limit);
+                    slots[3] =
+                        font::render_ui_rows(&text, desc, size, scale, ui.panel_title_ink, pitch);
+                    return slots;
+                }
                 let stride = (size * 1.95).ceil().max(pitch + 6.);
                 let lines = detail.body.lines().count();
                 let count = lines.min((room / stride) as usize);
@@ -194,7 +237,10 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                     let badge = (stride - 8.).min(small + 12.);
                     for (i, line) in detail.body.lines().take(count).enumerate() {
                         let y = stride * (i as f32 + 0.5);
-                        let number = if i + 1 == count && count < lines {
+                        // When only one row fits, keep the first excerpt.
+                        // The header already reports the full selection count.
+                        let more = count > 1 && i + 1 == count && count < lines;
+                        let number = if more {
                             "…".into()
                         } else {
                             (i + 1).to_string()
@@ -208,11 +254,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                             super::picker::KEYCAP_ALPHA,
                         );
                         list.over(marker, x, y);
-                        let text = if i + 1 == count && count < lines {
-                            "More selected items"
-                        } else {
-                            line
-                        };
+                        let text = if more { "More selected items" } else { line };
                         let label =
                             list.label(text, size * 0.92, width - badge - 16., ui.panel_title_ink);
                         list.put(label, badge + 12., y);
@@ -309,7 +351,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
 #[derive(Default)]
 pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
-    pub(crate) controls: [Option<Control>; 7],
+    pub(crate) controls: [Option<Control>; 8],
     pub(crate) clipboard_buttons: Option<panel::ClipboardButtons>,
     pub(crate) image: Option<Rect>,
     pub(crate) window: Option<Rect>,
@@ -361,8 +403,9 @@ impl Detail {
             let sizes = [caption, title, body];
             let mut count = 0;
             let mut row_h = 0.0_f32;
+            let separator = preview.separator();
             for (i, slot) in preview.actions.iter().enumerate() {
-                if slot.is_none() {
+                if slot.is_none() && !(i == 1 && separator.is_some()) {
                     continue;
                 }
                 let (w, h) = sizes[i];
@@ -409,19 +452,33 @@ impl Detail {
                 out.positions[3] = Some((left, (content_y + (room - body.1) * 0.5).round()));
             }
             let mut next = first;
-            let targets = std::array::from_fn(|i| {
-                let (action, _) = preview.actions[i].as_ref()?;
+            let mut targets = [None; 4];
+            let mut add = |i: usize, rect, action, selected| {
+                let key = SystemUiButton::CopyClipboard(preview.id, action);
+                out.controls[4 + i] =
+                    Some(style.choice_button(rect, selected, buttons.interaction(key)));
+                targets[i] = Some((rect, action));
+            };
+            if let Some(current) = separator {
+                let strip = [left, first, title.0.floor(), row_h];
+                out.positions[2] = Some((left, first));
+                for (i, (option, rect)) in separator_buttons(strip).into_iter().enumerate() {
+                    add(
+                        i + 1,
+                        rect,
+                        ClipboardAction::SetSeparator(option),
+                        current == option,
+                    );
+                }
+                next += stride;
+            }
+            for (i, slot) in preview.actions.iter().enumerate() {
+                let Some((action, _)) = slot else { continue };
                 let rect = [left, next, width, row_h];
                 next += stride;
-                let key = SystemUiButton::CopyClipboard(preview.id, *action);
-                out.controls[4 + i] = Some(style.choice_button(
-                    rect,
-                    *action == crate::backend::api::ClipboardAction::CopyMarked,
-                    buttons.interaction(key),
-                ));
+                add(i, rect, *action, separator.is_some());
                 out.positions[1 + i] = Some((left, rect[1]));
-                Some((rect, *action))
-            });
+            }
             out.clipboard_buttons = Some(panel::ClipboardButtons {
                 id: preview.id,
                 targets,
@@ -637,6 +694,64 @@ mod tests {
                     panel::Hit::Panel
                 );
                 assert!(y + h <= frame[1] + frame[3]);
+            }
+            for separator in ClipboardSeparator::ALL {
+                let mut marks = overlay.clone();
+                let detail = marks.picker_detail.as_mut().unwrap();
+                detail.body = ["North", "South"].join(separator.text());
+                let preview = detail.clipboard.as_mut().unwrap();
+                preview.swatch = None;
+                preview.actions = [
+                    Some((ClipboardAction::CopyMarked(separator), "2 items".into())),
+                    None,
+                    None,
+                ];
+                preview.shortcuts = [true, false, true];
+                let mut sizes = rasterize(&marks, viewport, scale)
+                    .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
+                let view = Detail::layout(
+                    &layout,
+                    &marks,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                let hit = panel::HitGeometry::new(card, &layout, 3)
+                    .with_clipboard_buttons(view.clipboard_buttons);
+                assert!(view.positions.iter().all(Option::is_some));
+                let button = view.controls[4].as_ref().unwrap().rect;
+                for (i, option) in ClipboardSeparator::ALL.into_iter().enumerate() {
+                    let [x, y, w, h] = view.controls[i + 5].as_ref().unwrap().rect;
+                    assert!(y + h < button[1]);
+                    assert_eq!(
+                        hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                        panel::Hit::CopyClipboard(42, ClipboardAction::SetSeparator(option))
+                    );
+                    assert_eq!(
+                        hit.hit_test((x + w + 2.) as f64, (y + h * 0.5) as f64),
+                        panel::Hit::Panel
+                    );
+                }
+                assert_eq!(
+                    hit.hit_test(
+                        (button[0] + button[2] * 0.5) as f64,
+                        (button[1] + button[3] * 0.5) as f64
+                    ),
+                    panel::Hit::CopyClipboard(42, ClipboardAction::CopyMarked(separator))
+                );
+                sizes[2] = (0., 0.);
+                let missing = Detail::layout(
+                    &layout,
+                    &marks,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                assert!(missing.clipboard_buttons.is_none());
             }
             // A link uses slot three for text. Suppressing clean must not
             // hide the host action, move its shortcut or leave ghost hits.

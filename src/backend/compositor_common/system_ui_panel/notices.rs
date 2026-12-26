@@ -16,6 +16,8 @@ pub enum NoticeButton {
     Actionable,
     Group,
     Search,
+    OnlySender(u32),
+    LeaveSender,
     Read(u32),
     Expand(u32),
     Dismiss(u32),
@@ -150,6 +152,7 @@ pub struct NoticeBoard {
     pub current: Option<NoticeDetail>,
     pub metrics: Metrics,
     pub searching: bool,
+    pub scoped: bool,
     pub grouped: bool,
     pub confirming: bool,
     /// Whole-history counts, including messages in folded groups.
@@ -237,6 +240,7 @@ impl NoticeBoard {
     pub(crate) fn same_detail(&self, other: &Self) -> bool {
         self.grouped == other.grouped
             && self.searching == other.searching
+            && self.scoped == other.scoped
             && self.confirming == other.confirming
             && self.urgent == other.urgent
             && self.actionable == other.actionable
@@ -261,6 +265,16 @@ impl NoticeBoard {
         }
         if !self.message.is_empty() {
             return self.message.clone();
+        }
+        if self.scoped {
+            return if self.current.as_ref().is_some_and(|d| !d.actions.is_empty()) {
+                "Esc  back    Type to search    ← / →  action    Enter  invoke    Del  dismiss"
+            } else if self.current.is_some() {
+                "Esc  back    Type to search    Enter / Del  dismiss    Ctrl+U  clear filter"
+            } else {
+                "Esc  back    ↑ / ↓  select    Ctrl+U  clear filter"
+            }
+            .into();
         }
         if self.searching {
             return if self.current.as_ref().is_some_and(|d| !d.actions.is_empty()) {
@@ -319,7 +333,9 @@ impl NoticeBoard {
             (browsing && self.urgent > 0).then_some((Urgent, [urgent, 0., pitch - GAP, h])),
             (browsing && self.actionable > 0).then_some((Actionable, [pitch, 0., pitch - GAP, h])),
             browsing.then_some((Group, [group, 0., search - group - GAP, h])),
-            (!self.confirming).then_some((Search, [search, 0., w - search, h])),
+            (!self.confirming && !self.scoped).then_some((Search, [search, 0., w - search, h])),
+            self.scoped
+                .then_some((LeaveSender, [group, 0., w - group, h])),
         ]
         .into_iter()
         .flatten()
@@ -340,12 +356,31 @@ impl NoticeBoard {
         self.metrics.height - PAD - (1 + rows) as f32 * (self.button_height() + GAP)
     }
 
+    // Share the header slot between raster, feedback and hit-testing.
+    // Keep this browse-only action separate from dismiss and clear.
+    pub(crate) fn sender_slot(&self) -> Option<(NoticeButton, Rect)> {
+        let detail = self.current.as_ref()?;
+        if self.confirming || self.scoped || detail.group_size == 0 {
+            return None;
+        }
+        let w = (self.metrics.font * 7.0).ceil().max(112.);
+        Some((
+            NoticeButton::OnlySender(detail.row.id),
+            [
+                self.metrics.detail_width - PAD - w,
+                PAD - 4.,
+                w,
+                self.metrics.toolbar[1],
+            ],
+        ))
+    }
+
     fn detail_slots(&self) -> impl Iterator<Item = (NoticeButton, Rect)> + '_ {
         use NoticeButton::*;
         let h = self.button_height();
         let width = self.metrics.detail_width - PAD * 2.;
         let bottom = self.metrics.height - PAD - h;
-        self.current.iter().flat_map(move |detail| {
+        let actions = self.current.iter().flat_map(move |detail| {
             let id = detail.row.id;
             let footer = if self.confirming {
                 [Some(Cancel(id)), Some(Confirm(id)), None]
@@ -384,7 +419,8 @@ impl NoticeBoard {
                     .enumerate()
                     .map(move |(i, button)| (button, [PAD + i as f32 * (fw + GAP), bottom, fw, h])),
             )
-        })
+        });
+        self.sender_slot().into_iter().chain(actions)
     }
 
     pub(crate) fn toolbar_buttons(&self) -> impl Iterator<Item = Button> + '_ {
@@ -392,6 +428,7 @@ impl NoticeBoard {
             let label = match button {
                 NoticeButton::Urgent => format!("Urgent  {}", self.urgent),
                 NoticeButton::Actionable => format!("Actions  {}", self.actionable),
+                NoticeButton::LeaveSender => "Back to results".into(),
                 NoticeButton::Group if self.grouped => "Recent".into(),
                 NoticeButton::Group => "Group by app".into(),
                 _ if self.searching => "Done".into(),
@@ -410,6 +447,7 @@ impl NoticeBoard {
                 .expect("detail slot requires a selection");
             let label = match button {
                 Action(_, i) => format!("{}  {}", i + 1, detail.actions[i]),
+                OnlySender(_) => "Only this app".into(),
                 Expand(_) if detail.expanded => "Collapse".into(),
                 Expand(_) => format!("Show {}", detail.group_size),
                 Clear(_) => "Clear group".into(),
@@ -471,7 +509,11 @@ impl NoticeBoard {
                     }
                     .choice_button(rect, true, interaction);
                 }
-                NoticeButton::Actionable | NoticeButton::Group | NoticeButton::Search => {
+                NoticeButton::LeaveSender => return style.choice_button(rect, true, interaction),
+                NoticeButton::Actionable
+                | NoticeButton::Group
+                | NoticeButton::Search
+                | NoticeButton::OnlySender(_) => {
                     return style.choice_button(rect, false, interaction);
                 }
                 _ => {}
