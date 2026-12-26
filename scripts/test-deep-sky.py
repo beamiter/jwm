@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes as C
+import hashlib
 import json
 import math
 import os
@@ -142,7 +143,9 @@ for es in (False, True):
         gl("glBindTexture", None, [U, U])(0x0DE1, texture)
         data = C.create_string_buffer(image.tobytes())
         gl("glTexImage2D", None, [U, I, I, I, I, I, U, U, P])(0x0DE1, 0, 0x8058, image.width, image.height, 0, 0x1908, 0x1401, data)
-        for key, value in ((0x2800, 0x2601), (0x2801, 0x2703), (0x2802, 0x812F), (0x2803, 0x812F)):
+        # Match prepare_equirectangular_texture. Clamping longitude made
+        # a catalogue star blink as the seam crossed an Orion camera ray.
+        for key, value in ((0x2800, 0x2601), (0x2801, 0x2703), (0x2802, 0x2901), (0x2803, 0x812F)):
             gl("glTexParameteri", None, [U, U, I])(0x0DE1, key, value)
         gl("glGenerateMipmap", None, [U])(0x0DE1)
         return texture
@@ -299,7 +302,10 @@ for es in (False, True):
     # Driver JIT may defer compilation to the first draw. Report it separately
     # from steady draws; timings still include synchronous framebuffer readback.
     steady = timings[1:]
-    metrics[api] = {"targets": rows, "first_frame_ms": timings[0],
+    metrics[api] = {"renderer": gl("glGetString", C.c_char_p, [U])(0x1F01).decode(),
+                    "version": gl("glGetString", C.c_char_p, [U])(0x1F02).decode(),
+                    "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    "targets": rows, "first_frame_ms": timings[0],
                     "magnified_star_pixels": bright_pixels,
                     "mean_frame_ms": sum(steady) / len(steady),
                     "p95_frame_ms": sorted(steady)[int(len(steady) * 0.95)]}
