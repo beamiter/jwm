@@ -2846,6 +2846,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "udev",
+ "unicode-segmentation",
  "url",
  "wayland-client",
  "wayland-protocols",

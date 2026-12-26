@@ -21,6 +21,7 @@ use crate::jwm::features::clipboard::ClipboardClearScope;
 use crate::jwm::features::connectivity::BackgroundJob;
 use crate::jwm::features::launcher::{LauncherRow, QueryMode, WindowEntry};
 use crate::jwm::features::shell_hub::ShellHubRoute;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Longest interactive filter accepted by shell panels.
 ///
@@ -31,12 +32,29 @@ use crate::jwm::features::shell_hub::ShellHubRoute;
 /// any query the single-line panels can display usefully.
 const MAX_SHELL_QUERY_CHARS: usize = 256;
 
+/// XKB delivers one scalar at a time. Erase the entire last displayed
+/// character, including its combining marks, modifiers and joiners.
+pub(super) fn pop_shell_query(query: &mut String) -> bool {
+    let Some((start, _)) = query.grapheme_indices(true).next_back() else {
+        return false;
+    };
+    query.truncate(start);
+    true
+}
+
 pub(super) fn delete_last_query_word(query: &mut String) {
-    let keep = query
-        .trim_end()
-        .trim_end_matches(|ch: char| !ch.is_whitespace())
-        .len();
-    query.truncate(keep);
+    // Keep the shell's whitespace rule even for paths and CJK phrases.
+    // A space with a combining mark is one separator, never two edits.
+    let mut start = 0;
+    let mut after_space = true;
+    for (index, grapheme) in query.grapheme_indices(true) {
+        let space = grapheme.starts_with(char::is_whitespace);
+        if after_space && !space {
+            start = index;
+        }
+        after_space = space;
+    }
+    query.truncate(start);
 }
 
 pub(super) fn push_shell_query(query: &mut String, ch: char) -> bool {
@@ -2734,7 +2752,7 @@ impl SystemUiState {
                 }
             }
             NotificationEdit::Backspace => {
-                if query.pop().is_none() {
+                if !pop_shell_query(query) {
                     return;
                 }
             }
@@ -3554,10 +3572,9 @@ impl SystemUiState {
             let Self::ListPanel { kind, query, .. } = self else {
                 return;
             };
-            if *kind != ListKind::Clipboard || query.is_empty() {
+            if *kind != ListKind::Clipboard || !pop_shell_query(query) {
                 return;
             }
-            query.pop();
         }
         self.resume_keyboard_viewport();
         self.rebuild_clipboard_rows(history, false);
@@ -5766,7 +5783,7 @@ impl SystemUiState {
                 prompt: None,
                 ..
             } => {
-                if query.pop().is_none() {
+                if !pop_shell_query(query) {
                     return;
                 }
             }
@@ -9034,6 +9051,43 @@ mod tests {
     }
 
     #[test]
+    fn shell_backspace_erases_one_extended_grapheme_and_keeps_the_scalar_limit() {
+        let mut query = String::new();
+        let units = ["界", "e\u{301}", "葛\u{e0100}", "👩🏽‍💻", "🇨🇳", "🇦🇺", "1️⃣"];
+        for unit in units {
+            for ch in unit.chars() {
+                assert!(push_shell_query(&mut query, ch));
+            }
+        }
+        for i in (0..units.len()).rev() {
+            assert!(pop_shell_query(&mut query));
+            assert_eq!(query, units[..i].concat());
+        }
+        assert!(!pop_shell_query(&mut query));
+        query.push('a');
+        for _ in 1..MAX_SHELL_QUERY_CHARS {
+            assert!(push_shell_query(&mut query, '\u{301}'));
+        }
+        assert!(!push_shell_query(&mut query, '\u{301}'));
+        assert!(pop_shell_query(&mut query));
+        assert!(query.is_empty());
+    }
+
+    #[test]
+    fn shell_word_edit_keeps_separators_whole() {
+        let mut query = "左\u{3000}\u{301}右/👩🏽‍💻  ".to_owned();
+        delete_last_query_word(&mut query);
+        assert_eq!(query, "左\u{3000}\u{301}");
+        delete_last_query_word(&mut query);
+        assert!(query.is_empty());
+        for empty in ["", "  ", "\u{3000}\u{301}"] {
+            let mut query = empty.to_owned();
+            delete_last_query_word(&mut query);
+            assert!(query.is_empty());
+        }
+    }
+
+    #[test]
     fn word_edit_refreshes_info_wallpaper_and_media_results() {
         use crate::jwm::features::media_library::MediaKind;
 
@@ -9050,6 +9104,12 @@ mod tests {
             }
             assert!(!panel.overlay_text().contains("Indigo"));
             panel.delete_search_word(&history);
+            assert_eq!(panel.search_query(), Some("indigo "));
+            assert!(panel.overlay_text().contains("Indigo"));
+            for ch in "👩🏽‍💻".chars() {
+                panel.push_char(ch);
+            }
+            panel.backspace();
             assert_eq!(panel.search_query(), Some("indigo "));
             assert!(panel.overlay_text().contains("Indigo"));
         }

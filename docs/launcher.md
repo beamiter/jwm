@@ -29,8 +29,9 @@ their numbers.
 Calculator results, commands typed with `>` and restore previews still
 require explicit confirmation. Digits without Ctrl remain search text.
 
-Search and command input accept up to 256 Unicode characters. Further typing
-is ignored until characters are removed; multibyte characters count as one.
+Search and command input accept up to 256 Unicode code points. Press
+`Backspace` once to remove a whole character, including a letter with
+combining accents or an emoji made of several code points.
 
 Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
 whitespace. Press `Ctrl+U` or click the × at the right of a nonempty field to

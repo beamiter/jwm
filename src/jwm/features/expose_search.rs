@@ -323,19 +323,9 @@ impl Jwm {
                 return true;
             }
             if mods.contains(Mods::CONTROL) {
-                while search.query.ends_with(char::is_whitespace) {
-                    search.query.pop();
-                }
-                while search
-                    .query
-                    .chars()
-                    .last()
-                    .is_some_and(|ch| !ch.is_whitespace())
-                {
-                    search.query.pop();
-                }
+                super::system_ui::delete_last_query_word(&mut search.query);
             } else {
-                search.query.pop();
+                super::system_ui::pop_shell_query(&mut search.query);
             }
         } else {
             if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)

@@ -21,7 +21,7 @@ to [combine several text copies](#combine-text-copies).
 | `Up` / `Down` or `Shift+Tab` / `Tab` | move the selection |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
 | type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
-| `BackSpace` | delete one character from the filter |
+| `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |

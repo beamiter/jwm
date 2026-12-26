@@ -9369,6 +9369,36 @@ mod tests {
     }
 
     #[test]
+    fn shared_search_keys_erase_emoji_without_leaving_a_modifier_or_joiner() {
+        use crate::jwm::features::SystemUiState;
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let originals = jwm.clipboard_json();
+        for panel in [
+            SystemUiState::clipboard_picker(&jwm.features.clipboard),
+            repeat_test_launcher(),
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000),
+        ] {
+            jwm.features.system_ui = panel;
+            let mut press = |jwm: &mut Jwm, key, repeat| {
+                dispatch_shell_test_key(jwm, &mut backend, &input, key, Mods::empty(), repeat);
+            };
+            if jwm.features.system_ui.is_notification_center() {
+                press(&mut jwm, keys::KEY_slash, false);
+            }
+            for ch in "字e\u{301}👩🏽‍💻".chars() {
+                press(&mut jwm, 0x0100_0000 | ch as u32, false);
+            }
+            assert_eq!(jwm.features.system_ui.search_query(), Some("字e\u{301}👩🏽‍💻"));
+            for (repeat, expected) in [(false, "字e\u{301}"), (true, "字"), (true, ""), (true, "")]
+            {
+                press(&mut jwm, keys::KEY_BackSpace, repeat);
+                assert_eq!(jwm.features.system_ui.search_query(), Some(expected));
+            }
+        }
+        assert_eq!(jwm.clipboard_json(), originals);
+    }
+
+    #[test]
     fn search_shortcuts_repeat_by_word_and_respect_query_selection() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
         jwm.features.system_ui = repeat_test_launcher();
@@ -11919,6 +11949,21 @@ mod tests {
     }
 
     #[test]
+    fn tags_overview_search_removes_the_entire_last_character() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for key in [keys::KEY_r, keys::KEY_e, 0x0100_0301, keys::KEY_BackSpace] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+        }
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("r")
+        );
+    }
+
+    #[test]
     fn tags_overview_query_cycles_matching_cells_and_restores_selection() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
         backend.compositor_enabled = true;
@@ -14308,10 +14353,19 @@ mod tests {
         jwm.features.window_switcher_mods = Mods::SUPER;
         jwm.install_window_cards(&mut backend, &entries, true, 1);
 
+        for key in [
+            keys::KEY_slash,
+            keys::KEY_2,
+            0x0100_0301,
+            keys::KEY_BackSpace,
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::SUPER, false);
+        }
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("")
+        );
         for (key, repeat) in [
-            (keys::KEY_slash, false),
-            (keys::KEY_2, false),
-            (keys::KEY_BackSpace, false),
             (keys::KEY_BackSpace, true),
             (keys::KEY_Delete, false),
             (keys::KEY_Delete, true),
@@ -14906,6 +14960,21 @@ mod tests {
         for ch in query.chars() {
             assert!(jwm.edit_expose_search(backend, ch as u32, Mods::empty()));
         }
+    }
+
+    #[test]
+    fn expose_search_edits_a_whole_emoji_and_reuses_shell_word_deletion() {
+        let (mut jwm, mut backend, _) = expose_drag_fixture(2);
+        let original = backend.expose_windows.clone();
+        enter_expose_query(&mut jwm, &mut backend, "");
+        for ch in "👩🏽‍💻　查找".chars() {
+            assert!(jwm.edit_expose_search(&mut backend, 0x0100_0000 | ch as u32, Mods::empty()));
+        }
+        for mods in [Mods::CONTROL, Mods::empty(), Mods::empty()] {
+            assert!(jwm.edit_expose_search(&mut backend, keys::KEY_BackSpace, mods));
+        }
+        assert_eq!(backend.expose_windows, original);
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
     }
 
     #[test]

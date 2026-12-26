@@ -155,7 +155,7 @@ impl SystemUiState {
         };
         let changed = match ch {
             Some(ch) => push_shell_query(&mut search.query, ch),
-            None => search.query.pop().is_some(),
+            None => pop_shell_query(&mut search.query),
         };
         if changed {
             self.filter_hub();
@@ -680,7 +680,9 @@ mod tests {
         state.update_control(ControlKind::Volume, 71, false);
         state.update_control_label(ControlKind::AudioInput, "Studio microphone".into());
         state.update_control(ControlKind::DoNotDisturb, 0, true);
-        state.edit_hub_search(Some('x'));
+        for ch in "e\u{301}".chars() {
+            state.edit_hub_search(Some(ch));
+        }
         assert_eq!(state.selected_control(), None);
         assert_eq!(state.overlay_parts().selected, None);
         assert_eq!(state.visible_row_target(0), None);

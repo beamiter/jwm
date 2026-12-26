@@ -871,7 +871,7 @@ impl Jwm {
     /// Edit within the opening MRU snapshot. The gesture's modifier is
     /// already spoken for, so only additional modifiers select edit commands.
     pub(crate) fn edit_switcher_search(&mut self, key: u32, mods: Mods) -> bool {
-        use super::system_ui::{delete_last_query_word, push_shell_query};
+        use super::system_ui::{delete_last_query_word, pop_shell_query, push_shell_query};
 
         if self.features.snap_assist.is_some()
             || self.touchpad_switcher_active()
@@ -906,7 +906,7 @@ impl Jwm {
             if extra.contains(Mods::CONTROL) {
                 delete_last_query_word(query);
             } else {
-                query.pop();
+                pop_shell_query(query);
             }
         } else if editing && extra == Mods::CONTROL && matches!(key, keys::KEY_w | keys::KEY_u) {
             if key == keys::KEY_w {

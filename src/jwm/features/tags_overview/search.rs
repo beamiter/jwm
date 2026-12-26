@@ -355,7 +355,7 @@ impl Jwm {
             } else if mods.contains(Mods::CONTROL) {
                 system_ui::delete_last_query_word(&mut search.query);
             } else {
-                search.query.pop();
+                system_ui::pop_shell_query(&mut search.query);
             }
         } else if let Some(ch) = insert
             && !system_ui::push_shell_query(&mut search.query, ch)
