@@ -4,6 +4,7 @@
 //! leases, and geometry reporting identical while each frontend remains free
 //! to paint the resulting shelf with its native toolkit.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::presentation::{
@@ -159,8 +160,11 @@ impl DockBridge {
             self.retry_not_before = None;
             self.state_key = next_key;
         }
-        self.windows.clone_from(&snapshot.minimized_windows);
-        self.overflow = snapshot.minimized_overflow;
+        // Pointer frames usually reuse the same window list. Compare the
+        // full projection: a title or preview flag can change in place.
+        if self.windows != snapshot.minimized_windows {
+            self.windows.clone_from(&snapshot.minimized_windows);
+        }
 
         let scale = sane_scale(scale_factor);
         let logical_width = snapshot
@@ -186,7 +190,7 @@ impl DockBridge {
         };
         let total = self.windows.len();
         let mut visible_count =
-            if crate::presentation::DockMetrics::new(&dock_presentation(self.edge), bar_height)
+            if crate::presentation::DockMetrics::new(dock_presentation(self.edge), bar_height)
                 .is_some()
             {
                 total
@@ -207,10 +211,12 @@ impl DockBridge {
         self.overflow = snapshot.minimized_overflow || visible_count < total;
         // The WM list is stable oldest-to-newest. Retain its newest tail when
         // a narrow bar cannot display every card, without disturbing order.
-        self.visible_tokens = self.windows[total.saturating_sub(visible_count)..]
-            .iter()
-            .map(|window| window.token)
-            .collect();
+        self.visible_tokens.clear();
+        self.visible_tokens.extend(
+            self.windows[total.saturating_sub(visible_count)..]
+                .iter()
+                .map(|window| window.token),
+        );
         if self
             .hovered
             .is_some_and(|token| !self.visible_tokens.contains(&token))
@@ -265,7 +271,7 @@ impl DockBridge {
             monitor_geometry: snapshot.geometry,
             minimized_windows: &self.windows,
             scene: &scene,
-            presentation: &presentation,
+            presentation,
             hovered: self.hovered.map(NodeId::MinimizedWindow),
             scale_factor: scale,
         });
@@ -440,7 +446,7 @@ impl DockBridge {
         let layout = self.layout?;
         let axis = crate::presentation::BarAxis::from_rect(layout.edge, layout.shelf);
         let metrics = crate::presentation::DockMetrics::new(
-            &dock_presentation(layout.edge),
+            dock_presentation(layout.edge),
             axis.cross_len(),
         )?;
         let bounds = if layout.edge.is_vertical() {
@@ -470,7 +476,7 @@ impl DockBridge {
             .and_then(|layout| {
                 let axis = crate::presentation::BarAxis::from_rect(self.edge, layout.shelf);
                 crate::presentation::DockMetrics::new(
-                    &dock_presentation(self.edge),
+                    dock_presentation(self.edge),
                     axis.cross_len(),
                 )
             })
@@ -486,7 +492,7 @@ impl DockBridge {
             .and_then(|layout| {
                 let axis = crate::presentation::BarAxis::from_rect(self.edge, layout.shelf);
                 crate::presentation::DockMetrics::new(
-                    &dock_presentation(self.edge),
+                    dock_presentation(self.edge),
                     axis.cross_len(),
                 )
             })
@@ -511,7 +517,7 @@ impl DockBridge {
             .and_then(|layout| {
                 let axis = crate::presentation::BarAxis::from_rect(self.edge, layout.shelf);
                 crate::presentation::DockMetrics::new(
-                    &dock_presentation(self.edge),
+                    dock_presentation(self.edge),
                     axis.cross_len(),
                 )
                 .map(|metrics| metrics.peak_scale)
@@ -768,7 +774,7 @@ fn shelf_extent(
     item_count: usize,
     show_overflow: bool,
 ) -> f32 {
-    let Some(metrics) = crate::presentation::DockMetrics::new(&dock_presentation(edge), thickness)
+    let Some(metrics) = crate::presentation::DockMetrics::new(dock_presentation(edge), thickness)
     else {
         return 0.0;
     };
@@ -791,8 +797,24 @@ fn shelf_extent(
         }
 }
 
-fn dock_presentation(edge: crate::placement::BarEdge) -> PresentationConfig {
-    PresentationConfig {
+// Retained adapters use a fixed profile per edge. Constructing the whole
+// bar configuration for every card/slot query also allocates the unrelated
+// tag, layout and status labels. Share only these immutable defaults. The
+// live dimensions and hover transform still come from the current layout.
+fn dock_presentation(edge: crate::placement::BarEdge) -> &'static PresentationConfig {
+    use crate::placement::BarEdge;
+    static TOP: OnceLock<PresentationConfig> = OnceLock::new();
+    static BOTTOM: OnceLock<PresentationConfig> = OnceLock::new();
+    static LEFT: OnceLock<PresentationConfig> = OnceLock::new();
+    static RIGHT: OnceLock<PresentationConfig> = OnceLock::new();
+
+    let profile = match edge {
+        BarEdge::Top => &TOP,
+        BarEdge::Bottom => &BOTTOM,
+        BarEdge::Left => &LEFT,
+        BarEdge::Right => &RIGHT,
+    };
+    profile.get_or_init(|| PresentationConfig {
         edge,
         dock_item_size: DOCK_ITEM_HEIGHT,
         dock_item_aspect_ratio: DOCK_ITEM_WIDTH / DOCK_ITEM_HEIGHT,
@@ -801,7 +823,7 @@ fn dock_presentation(edge: crate::placement::BarEdge) -> PresentationConfig {
         dock_hover_scale: DOCK_HOVER_SCALE,
         dock_separator_width: DOCK_SEPARATOR_WIDTH,
         ..PresentationConfig::default()
-    }
+    })
 }
 
 fn dock_item_scale(
@@ -832,7 +854,7 @@ fn dock_item_visual_rect(
 ) -> Rect {
     let axis = crate::presentation::BarAxis::from_rect(edge, shelf);
     let Some(metrics) =
-        crate::presentation::DockMetrics::new(&dock_presentation(edge), axis.cross_len())
+        crate::presentation::DockMetrics::new(dock_presentation(edge), axis.cross_len())
     else {
         return Rect::default();
     };
@@ -842,8 +864,7 @@ fn dock_item_visual_rect(
 
 fn dock_item_slot_rect(shelf: Rect, edge: crate::placement::BarEdge, index: usize) -> Option<Rect> {
     let axis = crate::presentation::BarAxis::from_rect(edge, shelf);
-    let metrics =
-        crate::presentation::DockMetrics::new(&dock_presentation(edge), axis.cross_len())?;
+    let metrics = crate::presentation::DockMetrics::new(dock_presentation(edge), axis.cross_len())?;
     metrics.slot_rect(axis, index).intersection(shelf)
 }
 
@@ -952,6 +973,48 @@ mod tests {
                 && inner.bottom() <= outer.bottom() + EPSILON,
             "{outer:?} must contain {inner:?}"
         );
+    }
+
+    #[test]
+    fn shared_profiles_recompute_live_dimensions_and_keep_edge_identity() {
+        use crate::placement::BarEdge;
+        let mut bridge = DockBridge::new();
+        let mut model = snapshot(10);
+        model.geometry.as_mut().unwrap().height = 1200;
+        for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+            bridge.set_edge(edge);
+            let profile = dock_presentation(edge);
+            assert_eq!(profile.edge, edge);
+            bridge.synchronize(&model, 1, 1.0, 42.0, 6.0);
+            let full = bridge.item_size();
+            bridge.synchronize(&model, 1, 2.0, 21.0, 6.0);
+            assert!(std::ptr::eq(profile, dock_presentation(edge)));
+            assert!(bridge.item_size().width < full.width);
+            assert!(bridge.item_size().height < full.height);
+        }
+    }
+
+    #[test]
+    fn repeated_frames_reuse_storage_and_notice_same_generation_content_changes() {
+        let mut bridge = DockBridge::new();
+        let mut model = snapshot(11);
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        let title = bridge.visible_windows().next().unwrap().title.as_ptr();
+        let slots = bridge.visible_tokens.as_ptr();
+        let binding = bridge.item_binding(WindowToken(7)).unwrap();
+        assert!(bridge.enter(binding));
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        assert_eq!(
+            bridge.visible_windows().next().unwrap().title.as_ptr(),
+            title
+        );
+        assert_eq!(bridge.visible_tokens.as_ptr(), slots);
+        assert!(bridge.leave(binding));
+        model.minimized_windows[0].title = "新标题".into();
+        model.minimized_windows[0].flags = 0;
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        assert_eq!(bridge.visible_windows().next().unwrap().title, "新标题");
+        assert!(!bridge.enter(binding));
     }
 
     #[test]
