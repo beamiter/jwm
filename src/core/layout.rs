@@ -100,6 +100,18 @@ fn fitting_inner_gap(extent: i32, count: usize, requested: i32) -> i32 {
     requested.max(0).min(spare / (count - 1))
 }
 
+// Keep both edges of a master/stack pair flush with the usable area.
+// Callers position the stack from the far edge, so a single remaining
+// pixel can safely be shared without moving either client outside.
+fn split_master_stack(extent: i32, gap: i32, ratio: f32) -> (i32, i32) {
+    if extent <= 1 {
+        return (1, 1);
+    }
+    let content = extent - fitting_inner_gap(extent, 2, gap);
+    let master = ((content as f32 * ratio) as i32).clamp(1, content - 1);
+    (master, content - master)
+}
+
 fn distribute_length(
     total: i32,
     gap: i32,
@@ -128,6 +140,37 @@ fn distribute_length(
     proportional.clamp(1, maximum)
 }
 
+// A row and a column divide the same one-dimensional span. Borrowed
+// iterators also let alternating side columns skip clients without copying
+// either half into a temporary vector.
+fn factor_segments<'a, K: 'a>(
+    clients: impl ExactSizeIterator<Item = &'a LayoutClient<K>> + Clone,
+    extent: i32,
+    gap: i32,
+) -> impl Iterator<Item = (&'a LayoutClient<K>, i32, i32)> {
+    let count = clients.len() as i32;
+    let gap = fitting_inner_gap(extent, clients.len(), gap);
+    let mut remaining_factor: f32 = clients.clone().map(|c| c.factor.max(0.0)).sum();
+    let mut used = 0;
+    clients.enumerate().map(move |(i, c)| {
+        let length = distribute_length(
+            extent,
+            gap,
+            used,
+            i as i32,
+            count,
+            c.factor,
+            remaining_factor,
+        );
+        // More clients than pixels: share the last pixel instead of
+        // walking off the edge of this output and into its neighbour.
+        let offset = (used + i as i32 * gap).min(extent - 1);
+        used += length;
+        remaining_factor -= c.factor.max(0.0);
+        (c, offset, length)
+    })
+}
+
 fn push_factor_row<K: Copy>(
     results: &mut Vec<LayoutResult<K>>,
     clients: &[LayoutClient<K>],
@@ -137,52 +180,28 @@ fn push_factor_row<K: Copy>(
     h: i32,
     gap: i32,
 ) {
-    let count = clients.len() as i32;
-    if count == 0 {
-        return;
-    }
-
-    let gap = fitting_inner_gap(w, clients.len(), gap);
-    let mut used_w = 0;
-    let mut remaining_factor: f32 = clients.iter().map(|c| c.factor.max(0.0)).sum();
-
-    for (i, c) in clients.iter().enumerate() {
-        let cw = distribute_length(w, gap, used_w, i as i32, count, c.factor, remaining_factor);
+    for (c, offset, cw) in factor_segments(clients.iter(), w, gap) {
         results.push(LayoutResult {
             key: c.key,
-            rect: client_rect(x + used_w + i as i32 * gap, y, cw, h, c.border_w),
+            rect: client_rect(x.saturating_add(offset), y, cw, h, c.border_w),
         });
-        used_w += cw;
-        remaining_factor -= c.factor.max(0.0);
     }
 }
 
-fn push_factor_column<K: Copy>(
+fn push_factor_column<'a, K: Copy + 'a>(
     results: &mut Vec<LayoutResult<K>>,
-    clients: &[LayoutClient<K>],
+    clients: impl IntoIterator<Item = &'a LayoutClient<K>, IntoIter: ExactSizeIterator + Clone>,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     gap: i32,
 ) {
-    let count = clients.len() as i32;
-    if count == 0 {
-        return;
-    }
-
-    let gap = fitting_inner_gap(h, clients.len(), gap);
-    let mut used_h = 0;
-    let mut remaining_factor: f32 = clients.iter().map(|c| c.factor.max(0.0)).sum();
-
-    for (i, c) in clients.iter().enumerate() {
-        let ch = distribute_length(h, gap, used_h, i as i32, count, c.factor, remaining_factor);
+    for (c, offset, ch) in factor_segments(clients.into_iter(), h, gap) {
         results.push(LayoutResult {
             key: c.key,
-            rect: client_rect(x, y + used_h + i as i32 * gap, w, ch, c.border_w),
+            rect: client_rect(x, y.saturating_add(offset), w, ch, c.border_w),
         });
-        used_h += ch;
-        remaining_factor -= c.factor.max(0.0);
     }
 }
 
@@ -202,8 +221,8 @@ fn push_deck_previews<K: Copy>(
         results.push(LayoutResult {
             key: c.key,
             rect: client_rect(
-                x + preview_offset,
-                y + preview_offset,
+                x.saturating_add(preview_offset),
+                y.saturating_add(preview_offset),
                 w - preview_offset,
                 h - preview_offset,
                 c.border_w,
@@ -526,23 +545,21 @@ pub fn calculate_tile<K: Copy>(
     let area = usable_area(*screen_area, gap);
     let (wx, wy, ww, wh) = (area.x, area.y, area.w, area.h);
 
-    let has_stack = n > *n_master && *n_master > 0;
-
-    if *n_master == 0 {
+    if *n_master == 0 || *n_master >= n {
         push_factor_column(&mut results, clients, wx, wy, ww, wh, gap);
         return results;
     }
 
-    if has_stack && wh > ww {
-        let mh = ((wh - gap) as f32 * m_fact.clamp(0.05, 0.95)) as i32;
-        let sh = (wh - mh - gap).max(1);
+    let ratio = m_fact.clamp(0.05, 0.95);
+    if wh > ww {
+        let (mh, sh) = split_master_stack(wh, gap, ratio);
         let master_end = (*n_master as usize).min(clients.len());
         push_factor_row(&mut results, &clients[..master_end], wx, wy, ww, mh, gap);
         push_factor_row(
             &mut results,
             &clients[master_end..],
             wx,
-            wy + mh + gap,
+            wy.saturating_add(wh - sh),
             ww,
             sh,
             gap,
@@ -550,20 +567,13 @@ pub fn calculate_tile<K: Copy>(
         return results;
     }
 
-    // Master 和 Stack 列之间留 gap
-    let mw = if has_stack {
-        ((ww - gap) as f32 * m_fact.clamp(0.05, 0.95)) as i32
-    } else {
-        ww
-    };
-    let stack_w = (ww - mw - gap).max(1);
-
+    let (mw, stack_w) = split_master_stack(ww, gap, ratio);
     let master_end = (*n_master as usize).min(clients.len());
     push_factor_column(&mut results, &clients[..master_end], wx, wy, mw, wh, gap);
     push_factor_column(
         &mut results,
         &clients[master_end..],
-        wx + mw + gap,
+        wx.saturating_add(ww - stack_w),
         wy,
         stack_w,
         wh,
@@ -612,87 +622,41 @@ pub fn calculate_fibonacci<K: Copy>(
     let area = usable_area(*screen_area, gap);
     let (wx, wy, ww, wh) = (area.x, area.y, area.w, area.h);
 
-    let has_stack = n > *n_master;
-    let mw = if has_stack {
-        ((ww - gap) as f32 * m_fact.clamp(0.05, 0.95)) as i32
+    let (masters, stack) = clients.split_at(clients.len().min(*n_master as usize));
+    let (mw, mut sw) = if masters.is_empty() || stack.is_empty() {
+        (ww, ww)
     } else {
-        ww
+        split_master_stack(ww, gap, m_fact.clamp(0.05, 0.95))
     };
+    push_factor_column(&mut results, masters, wx, wy, mw, wh, gap);
 
-    let n_master_count = n.min(*n_master) as i32;
-    let master_gap = fitting_inner_gap(wh, clients.len().min(*n_master as usize), gap);
-    let total_m_fact: f32 = clients
-        .iter()
-        .take(*n_master as usize)
-        .map(|c| c.factor.max(0.0))
-        .sum();
-    let mut mi = 0i32;
-    let mut my = 0;
-    let mut remaining_m_fact = total_m_fact;
-
-    // Stack 区域的初始状态
-    let mut sx = if *n_master > 0 { wx + mw + gap } else { wx };
+    let mut sx = wx.saturating_add(ww - sw);
     let mut sy = wy;
-    let mut sw = if *n_master > 0 { ww - mw - gap } else { ww };
     let mut sh = wh;
     let mut splitting_stopped = false;
 
-    for (i, c) in clients.iter().enumerate() {
-        let is_master = (i as u32) < *n_master;
-        if is_master {
-            let h = distribute_length(
-                wh,
-                master_gap,
-                my,
-                mi,
-                n_master_count,
-                c.factor,
-                remaining_m_fact,
-            );
-
-            let res_y = wy + my + mi * master_gap;
-            my += h;
-            mi += 1;
-            remaining_m_fact -= c.factor.max(0.0);
-
-            results.push(LayoutResult {
-                key: c.key,
-                rect: client_rect(wx, res_y, mw, h, c.border_w),
-            });
+    for (i, c) in stack.iter().enumerate() {
+        // Once a split cannot leave a positive pixel on both sides,
+        // overlap all remaining clients in this last usable area.
+        let split_extent = if i % 2 == 0 { sh } else { sw };
+        splitting_stopped |= split_extent < gap.saturating_add(2);
+        let (w, h) = if splitting_stopped || i == stack.len() - 1 {
+            (sw, sh)
+        } else if i % 2 == 0 {
+            (sw, (sh - gap) / 2)
         } else {
-            let stack_idx = (i as u32) - *n_master;
-            let stack_count = n - *n_master;
-
-            // Once a split cannot leave a positive pixel on both sides,
-            // overlap all remaining clients in this last usable area.
-            let split_extent = if stack_idx % 2 == 0 { sh } else { sw };
-            splitting_stopped |= split_extent < gap.saturating_add(2);
-            if splitting_stopped || stack_idx == stack_count - 1 {
-                results.push(LayoutResult {
-                    key: c.key,
-                    rect: client_rect(sx, sy, sw, sh, c.border_w),
-                });
-            } else {
-                if stack_idx % 2 == 0 {
-                    // 水平分割
-                    let h = (sh - gap) / 2;
-                    results.push(LayoutResult {
-                        key: c.key,
-                        rect: client_rect(sx, sy, sw, h, c.border_w),
-                    });
-                    sy += h + gap;
-                    sh -= h + gap;
-                } else {
-                    // 垂直分割
-                    let w = (sw - gap) / 2;
-                    results.push(LayoutResult {
-                        key: c.key,
-                        rect: client_rect(sx, sy, w, sh, c.border_w),
-                    });
-                    sx += w + gap;
-                    sw -= w + gap;
-                }
-            }
+            ((sw - gap) / 2, sh)
+        };
+        results.push(LayoutResult {
+            key: c.key,
+            rect: client_rect(sx, sy, w, h, c.border_w),
+        });
+        if w < sw {
+            sx = sx.saturating_add(w + gap);
+            sw -= w + gap;
+        } else if h < sh {
+            sy = sy.saturating_add(h + gap);
+            sh -= h + gap;
         }
     }
 
@@ -719,7 +683,6 @@ fn centered_columns<K: Copy>(
         return calculate_grid(params, clients);
     }
 
-    let mut results = Vec::with_capacity(clients.len());
     let gap = bounded_gap(params.screen_area, params.gap);
 
     let area = usable_area(params.screen_area, gap);
@@ -727,14 +690,15 @@ fn centered_columns<K: Copy>(
 
     let n_stack = n.saturating_sub(n_master).min(i32::MAX as u32) as i32;
 
+    if n_stack > 0 && wh > ww {
+        return calculate_bstack(params, clients);
+    }
+
+    let mut results = Vec::with_capacity(clients.len());
     if n_stack == 0 {
         // 全部是 master：纵向排满，与其他布局一样尊重 client_fact
         push_factor_column(&mut results, clients, wx, wy, ww, wh, gap);
         return results;
-    }
-
-    if wh > ww {
-        return calculate_bstack(params, clients);
     }
 
     let mfact = params.m_fact.clamp(0.25, 0.75);
@@ -745,13 +709,12 @@ fn centered_columns<K: Copy>(
         // reserving both side columns would leave one of them as bare
         // wallpaper. Split master | stack across the whole width instead, the
         // way dwm's centeredmaster and xmonad's ThreeCol handle this case.
-        let mw = ((ww - gap) as f32 * mfact).max(1.0) as i32;
-        let sw = (ww - mw - gap).max(1);
+        let (mw, sw) = split_master_stack(ww, gap, mfact);
         push_factor_column(&mut results, &clients[..master_end], wx, wy, mw, wh, gap);
         push_factor_column(
             &mut results,
             &clients[master_end..],
-            wx + mw + gap,
+            wx.saturating_add(ww - sw),
             wy,
             sw,
             wh,
@@ -774,13 +737,13 @@ fn centered_columns<K: Copy>(
     let left_w = (side_w_total / 2).max(1);
     let right_w = (side_w_total - left_w).max(1);
 
-    let master_x = wx + left_w + column_gap;
-    let right_x = master_x + mw + column_gap;
+    let master_x = wx.saturating_add((left_w + column_gap).min(ww - 1));
+    let right_x = wx.saturating_add(ww - right_w);
 
     // Stack 交替分到左右两列
     let stack = &clients[master_end..];
-    let left_clients: Vec<_> = stack.iter().step_by(2).copied().collect();
-    let right_clients: Vec<_> = stack.iter().skip(1).step_by(2).copied().collect();
+    let left_clients = stack.iter().step_by(2);
+    let right_clients = stack.iter().skip(1).step_by(2);
 
     push_factor_column(
         &mut results,
@@ -791,8 +754,8 @@ fn centered_columns<K: Copy>(
         wh,
         gap,
     );
-    push_factor_column(&mut results, &left_clients, wx, wy, left_w, wh, gap);
-    push_factor_column(&mut results, &right_clients, right_x, wy, right_w, wh, gap);
+    push_factor_column(&mut results, left_clients, wx, wy, left_w, wh, gap);
+    push_factor_column(&mut results, right_clients, right_x, wy, right_w, wh, gap);
 
     results
 }
@@ -815,19 +778,19 @@ pub fn calculate_bstack<K: Copy>(
         return Vec::new();
     }
 
+    let n_master = params.n_master;
+    if n_master == 0 {
+        return calculate_grid(params, clients);
+    }
+
     let mut results = Vec::with_capacity(clients.len());
     let gap = bounded_gap(params.screen_area, params.gap);
 
     let area = usable_area(params.screen_area, gap);
     let (wx, wy, ww, wh) = (area.x, area.y, area.w, area.h);
 
-    let n_master = params.n_master;
     let n_master_count = n.min(n_master) as i32;
     let n_stack = n.saturating_sub(n_master).min(i32::MAX as u32) as i32;
-
-    if n_master == 0 {
-        return calculate_grid(params, clients);
-    }
 
     let has_stack = n_stack > 0 && n_master_count > 0;
     let stack_rows: i32 = if n_stack > 4 { 2 } else { 1 };
@@ -880,7 +843,7 @@ pub fn calculate_bstack<K: Copy>(
             &mut results,
             &stack_clients[row_start..row_end],
             wx,
-            wy + mh + row_gap + row * (stack_cell_h + row_gap),
+            wy.saturating_add((mh + row_gap + row * (stack_cell_h + row_gap)).min(wh - 1)),
             ww,
             row_h,
             gap,
@@ -960,24 +923,25 @@ pub fn calculate_deck<K: Copy>(
 
     let n_master = params.n_master;
 
-    let has_stack = n > n_master && n_master > 0;
-
     if n_master == 0 {
         push_deck_previews(&mut results, clients, wx, wy, ww, wh, gap);
         return results;
     }
 
-    if has_stack && wh > ww {
-        let mfact = params.m_fact.clamp(0.25, 0.75);
-        let mh = ((wh - gap) as f32 * mfact).max(1.0) as i32;
-        let sh = (wh - mh - gap).max(1);
+    if n <= n_master {
+        push_factor_column(&mut results, clients, wx, wy, ww, wh, gap);
+        return results;
+    }
+
+    if wh > ww {
+        let (mh, sh) = split_master_stack(wh, gap, params.m_fact.clamp(0.25, 0.75));
         let master_end = (n_master as usize).min(clients.len());
         push_factor_row(&mut results, &clients[..master_end], wx, wy, ww, mh, gap);
         push_deck_previews(
             &mut results,
             &clients[master_end..],
             wx,
-            wy + mh + gap,
+            wy.saturating_add(wh - sh),
             ww,
             sh,
             gap,
@@ -985,20 +949,15 @@ pub fn calculate_deck<K: Copy>(
         return results;
     }
 
-    let mw = if has_stack {
-        ((ww - gap) as f32 * params.m_fact) as i32
-    } else {
-        ww
-    };
-
+    let (mw, sw) = split_master_stack(ww, gap, params.m_fact);
     let master_end = (n_master as usize).min(clients.len());
     push_factor_column(&mut results, &clients[..master_end], wx, wy, mw, wh, gap);
     push_deck_previews(
         &mut results,
         &clients[master_end..],
-        wx + mw + gap,
+        wx.saturating_add(ww - sw),
         wy,
-        ww - mw - gap,
+        sw,
         wh,
         gap,
     );
@@ -1024,12 +983,12 @@ pub fn calculate_tatami<K: Copy>(
         return Vec::new();
     }
 
-    let mut results = Vec::with_capacity(n);
-    let gap = bounded_gap(params.screen_area, params.gap);
-
     if n > 10 {
         return calculate_grid(params, clients);
     }
+
+    let mut results = Vec::with_capacity(n);
+    let gap = bounded_gap(params.screen_area, params.gap);
 
     // Preserve the outer inset. Interior splits fit their own gap budget;
     // genuinely sub-pixel cells still use client_rect's one-pixel fallback.
@@ -1294,44 +1253,31 @@ pub fn calculate_scrolling<K: Copy>(
     columns: &[Vec<LayoutClient<K>>],
     focus_col: usize,
 ) -> (Vec<LayoutResult<K>>, f32) {
-    let mut results = Vec::new();
     if columns.is_empty() {
-        return (results, 0.0);
+        return (Vec::new(), 0.0);
     }
 
     let gap = bounded_gap(params.screen_area, params.gap);
     let screen = &params.screen_area;
-    let base_col_w = (screen.w as f32 * params.column_width_ratio) as i32;
-    let base_col_w = base_col_w.max(1);
-
-    // Outer margin
-    let outer_gap = gap;
-    let avail_h = screen.h.saturating_sub(outer_gap.saturating_mul(2)).max(0);
-
-    // Calculate total strip width and per-column x positions (in strip space, starting at 0)
-    let mut col_positions: Vec<i32> = Vec::with_capacity(columns.len());
-    let mut col_widths: Vec<i32> = Vec::with_capacity(columns.len());
-    let mut x_cursor = 0i32;
-    for (i, _col) in columns.iter().enumerate() {
-        let width_factor = params
+    let area = usable_area(*screen, gap);
+    let base_col_w = ((screen.w as f32 * params.column_width_ratio) as i32).max(1);
+    let column_width = |index: usize| {
+        let factor = params
             .column_width_factors
-            .get(i)
+            .get(index)
             .copied()
             .unwrap_or(1.0)
             .clamp(0.25, 2.5);
-        let col_w = ((base_col_w as f32) * width_factor) as i32;
-        let col_w = col_w.max(1);
-        col_positions.push(x_cursor);
-        col_widths.push(col_w);
-        x_cursor = x_cursor.saturating_add(col_w);
-        if i + 1 < columns.len() {
-            x_cursor = x_cursor.saturating_add(gap);
-        }
-    }
+        ((base_col_w as f32 * factor) as i32).max(1)
+    };
 
-    // Center focused column in viewport
+    // Only the focused column needs its position before placement. Measure
+    // its prefix without allocating a width and position table for the strip.
     let focus_col = focus_col.min(columns.len() - 1);
-    let focus_col_center = col_positions[focus_col] as f32 + col_widths[focus_col] as f32 / 2.0;
+    let focus_x = (0..focus_col).fold(0i32, |x, i| {
+        x.saturating_add(column_width(i)).saturating_add(gap)
+    });
+    let focus_col_center = focus_x as f32 + column_width(focus_col) as f32 / 2.0;
     let new_viewport_x = focus_col_center - screen.w as f32 / 2.0;
 
     // One integer shift for every column: strip positions are integers, so
@@ -1341,50 +1287,14 @@ pub fn calculate_scrolling<K: Copy>(
     // x = 0, so the spacing depended on the output's absolute position.
     let viewport_shift = (f64::from(screen.x) - f64::from(new_viewport_x)).floor();
 
-    // Layout each column
+    let mut results = Vec::with_capacity(columns.iter().map(Vec::len).sum());
+    let mut strip_x = 0i32;
     for (col_idx, col) in columns.iter().enumerate() {
-        if col.is_empty() {
-            continue;
-        }
-        let strip_x = col_positions[col_idx];
-        let col_w = col_widths[col_idx];
-        // Screen x = strip_x - viewport_x + screen.x
+        let col_w = column_width(col_idx);
         let screen_x = (f64::from(strip_x) + viewport_shift)
             .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-
-        let column_gap = fitting_inner_gap(avail_h, col.len(), gap);
-        let count = i32::try_from(col.len()).unwrap_or(i32::MAX);
-        let mut remaining_fact: f32 = col.iter().map(|client| client.factor.max(0.0)).sum();
-
-        let mut y_cursor = 0;
-        for (win_idx, client) in col.iter().enumerate() {
-            let index = i32::try_from(win_idx).unwrap_or(i32::MAX);
-            let client_fact = client.factor.max(0.0);
-            let h = distribute_length(
-                avail_h,
-                column_gap,
-                y_cursor,
-                index,
-                count,
-                client_fact,
-                remaining_fact,
-            );
-
-            let window_offset = index.saturating_mul(column_gap);
-            let win_y = screen
-                .y
-                .saturating_add(outer_gap)
-                .saturating_add(y_cursor)
-                .saturating_add(window_offset);
-
-            results.push(LayoutResult {
-                key: client.key,
-                rect: client_rect(screen_x, win_y, col_w, h, client.border_w),
-            });
-
-            y_cursor = y_cursor.saturating_add(h);
-            remaining_fact -= client_fact;
-        }
+        push_factor_column(&mut results, col, screen_x, area.y, col_w, area.h, gap);
+        strip_x = strip_x.saturating_add(col_w).saturating_add(gap);
     }
 
     (results, new_viewport_x)
@@ -2680,6 +2590,76 @@ mod tests {
     }
 
     #[test]
+    fn master_stack_splits_fit_large_gaps_on_offset_outputs() {
+        let clients = borderless_clients(2);
+        for (w, h) in [(86, 84), (84, 86), (81, 81)] {
+            let p = LayoutParams {
+                screen_area: Rect::new(-100, -250, w, h),
+                gap: 40,
+                ..params(w, h)
+            };
+            let area = usable_area(p.screen_area, p.gap);
+            for results in [
+                calculate_tile(&p, &clients),
+                calculate_deck(&p, &clients),
+                calculate_fibonacci(&p, &clients),
+                calculate_centered_master(&p, &clients),
+                calculate_three_col(&p, &clients),
+                calculate_bstack(&p, &clients),
+            ] {
+                let (master, stack) = (results[0].rect, results[1].rect);
+                assert_inside(master, area);
+                assert_inside(stack, area);
+                assert_eq!((master.x, master.y), (area.x, area.y));
+                assert_eq!(stack.x + stack.w, area.x + area.w);
+                assert_eq!(stack.y + stack.h, area.y + area.h);
+                if area.w > 1 && area.h > 1 {
+                    assert!(master.x + master.w <= stack.x || master.y + master.h <= stack.y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_layouts_overlap_inside_remaining_pixels() {
+        let clients = borderless_clients(12);
+        for (w, h) in [(43, 42), (42, 43), (41, 41)] {
+            let p = LayoutParams {
+                screen_area: Rect::new(-200, 100, w, h),
+                n_master: 5,
+                gap: 20,
+                ..params(w, h)
+            };
+            let area = usable_area(p.screen_area, p.gap);
+            for results in [
+                calculate_tile(&p, &clients),
+                calculate_deck(&p, &clients),
+                calculate_fibonacci(&p, &clients),
+                calculate_centered_master(&p, &clients),
+                calculate_three_col(&p, &clients),
+                calculate_bstack(&p, &clients),
+            ] {
+                assert_eq!(results.len(), clients.len());
+                for result in results {
+                    assert_inside(result.rect, area);
+                }
+            }
+            let scrolling = ScrollingParams {
+                screen_area: p.screen_area,
+                column_width_ratio: 0.5,
+                column_width_factors: Vec::new(),
+                gap: p.gap,
+                viewport_x: 0.0,
+            };
+            // Scrolling can exceed the output horizontally, but not vertically.
+            let (results, _) = calculate_scrolling(&scrolling, std::slice::from_ref(&clients), 0);
+            assert_eq!(results.len(), clients.len());
+            let last = results.last().unwrap().rect;
+            assert_eq!(last.y + last.h, area.y + area.h);
+        }
+    }
+
+    #[test]
     fn fitting_inner_gap_reserves_content_and_handles_extremes() {
         assert_eq!(fitting_inner_gap(880, 14, 100), 66);
         assert_eq!(fitting_inner_gap(100, 3, 8), 8);
@@ -2912,6 +2892,23 @@ mod tests {
                 Rect::new(152, 64, 40, 48),
             ]
         );
+    }
+
+    #[test]
+    fn scrolling_preserves_empty_columns_and_clamps_focus_to_the_last_column() {
+        let p = ScrollingParams {
+            screen_area: Rect::new(-1000, 100, 1000, 600),
+            column_width_ratio: 0.4,
+            column_width_factors: vec![1.0, 0.5, 1.5],
+            gap: 10,
+            viewport_x: 0.0,
+        };
+        let columns = vec![vec![client(1, 1.0)], vec![], vec![client(2, 1.0)]];
+        let (results, viewport_x) = calculate_scrolling(&p, &columns, usize::MAX);
+        assert_eq!(results.len(), 2);
+        assert_eq!(viewport_x, 420.0);
+        assert_eq!(results[0].rect, Rect::new(-1420, 110, 398, 578));
+        assert_eq!(results[1].rect, Rect::new(-800, 110, 598, 578));
     }
 
     #[test]
