@@ -9,8 +9,7 @@ use crate::backend::compositor_common::{
         WallpaperClock, resolve_planet_texture,
     },
     celestial_layout::{
-        CelestialCanvas, CelestialOutput, MAX_CELESTIAL_OCCLUSION_CLIPS,
-        celestial_clip_fully_covered, resolve_celestial_canvases,
+        CelestialCanvas, CelestialOutput, resolve_celestial_canvases, update_clip_visibility,
     },
     panorama::{PanoramaDrag, PanoramaView},
     solar_ephemeris::{SolarDateClock, SolarEphemeris},
@@ -163,6 +162,35 @@ struct SolarProgram {
     planet_maps: [Option<glow::UniformLocation>; 7],
     planet_enabled: [Option<glow::UniformLocation>; 7],
 }
+
+/// Only these settings can change the solar part of a resolved canvas plan.
+/// Connector moves invalidate the key separately. Legacy body assignments
+/// choose only between Earth and Moon, never a solar canvas.
+struct SolarLayoutKey {
+    effect: String,
+    layout: String,
+    scene: String,
+    assignments: BTreeMap<String, crate::config::AstronomyOutputConfig>,
+}
+
+impl SolarLayoutKey {
+    fn new(b: &crate::config::BehaviorConfig) -> Self {
+        Self {
+            effect: b.wallpaper_effect.clone(),
+            layout: b.wallpaper_astronomy_layout.clone(),
+            scene: b.wallpaper_astronomy_scene.clone(),
+            assignments: b.wallpaper_astronomy_outputs.clone(),
+        }
+    }
+
+    fn matches(&self, b: &crate::config::BehaviorConfig) -> bool {
+        self.effect == b.wallpaper_effect
+            && self.layout == b.wallpaper_astronomy_layout
+            && self.scene == b.wallpaper_astronomy_scene
+            && self.assignments == b.wallpaper_astronomy_outputs
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SolarSystemWallpaper {
     pub(super) cache: procedural_wallpaper_cache::ProceduralFrameCache,
@@ -177,6 +205,7 @@ pub(super) struct SolarSystemWallpaper {
     presentations: Vec<SolarCanvasPresentation>,
     output_identities: Vec<CelestialOutput>,
     layout_screen: (u32, u32),
+    layout_key: Option<SolarLayoutKey>,
     active_drag: Option<(String, AstronomyDraw)>,
     date_clock: SolarDateClock,
     ephemeris: Option<SolarEphemeris>,
@@ -603,17 +632,41 @@ impl SolarSystemWallpaper {
         behavior: &crate::config::BehaviorConfig,
     ) -> Vec<CelestialCanvas> {
         let mut canvases = match behavior.wallpaper_effect.as_str() {
-            "solar-system" => {
-                let mut legacy = behavior.clone();
-                legacy.wallpaper_astronomy_scene = "solar-system".into();
-                legacy.wallpaper_astronomy_layout = "span".into();
-                resolve_celestial_canvases(screen, outputs, &legacy)
-            }
-            "astronomy" => resolve_celestial_canvases(screen, outputs, behavior),
+            "solar-system" | "astronomy" => resolve_celestial_canvases(screen, outputs, behavior),
             _ => Vec::new(),
         };
         canvases.retain(|canvas| canvas.scene == "solar-system");
         canvases
+    }
+
+    fn update_layout(
+        &mut self,
+        screen: (u32, u32),
+        behavior: &crate::config::BehaviorConfig,
+    ) -> bool {
+        if self.layout_screen == screen
+            && self
+                .layout_key
+                .as_ref()
+                .is_some_and(|key| key.matches(behavior))
+        {
+            return false;
+        }
+        let canvases = Self::resolve_canvases(screen, &self.output_identities, behavior);
+        self.layout_key = Some(SolarLayoutKey::new(behavior));
+        if self.layout_screen == screen && self.canvases == canvases {
+            return false;
+        }
+        self.suspend_interaction();
+        self.presentations.clear();
+        self.views
+            .retain(|key, _| canvases.iter().any(|canvas| &canvas.group_key == key));
+        for canvas in &canvases {
+            self.views.entry(canvas.group_key.clone()).or_default();
+        }
+        self.canvases = canvases;
+        self.layout_screen = screen;
+        true
     }
 
     fn canvas_visible(&self, index: usize) -> bool {
@@ -632,21 +685,12 @@ impl SolarSystemWallpaper {
     }
 
     fn update_visibility(&mut self, occluders: &[(i32, i32, u32, u32)]) -> bool {
-        let bounded = self.canvases.len() <= MAX_CELESTIAL_OCCLUSION_CLIPS;
-        let visible: Vec<_> = self
-            .canvases
-            .iter()
-            .map(|entry| {
-                !bounded
-                    || !celestial_clip_fully_covered(
-                        self.layout_screen,
-                        entry.canvas.clip,
-                        occluders,
-                    )
-            })
-            .collect();
-        let changed = self.visible_clips != visible;
-        self.visible_clips = visible;
+        let changed = update_clip_visibility(
+            &mut self.visible_clips,
+            self.layout_screen,
+            self.canvases.iter().map(|entry| entry.canvas.clip),
+            occluders,
+        );
         // A captured scene may disappear while another independent scene is
         // still exposed. Drop only hidden groups' pending input deadlines.
         for (key, view) in &mut self.views {
@@ -967,19 +1011,28 @@ impl SolarSystemWallpaper {
 impl CelestialWallpapers {
     pub(crate) fn solar_system_interactive(&self) -> bool {
         let a = &self.solar_system_wallpaper;
+        if !a.enabled
+            || !a.powered
+            || a.failed
+            || !a.rendered
+            || a.presentations.is_empty()
+            || a.layout_screen != (self.screen_w, self.screen_h)
+        {
+            return false;
+        }
         let cfg = crate::config::CONFIG.load();
-        a.canvases
-            == SolarSystemWallpaper::resolve_canvases(
-                (self.screen_w, self.screen_h),
-                &a.output_identities,
-                self.effective_behavior(cfg.behavior()),
-            )
-            && a.enabled
-            && a.powered
-            && !a.failed
-            && a.rendered
-            && !a.presentations.is_empty()
-            && a.layout_screen == (self.screen_w, self.screen_h)
+        let behavior = self.effective_behavior(cfg.behavior());
+        // Between a config edit and the next prepare, retain interaction
+        // only if the replacement still yields the exact presented plan.
+        a.layout_key
+            .as_ref()
+            .is_some_and(|key| key.matches(behavior))
+            || a.canvases
+                == SolarSystemWallpaper::resolve_canvases(
+                    a.layout_screen,
+                    &a.output_identities,
+                    behavior,
+                )
     }
     pub(crate) fn solar_system_begin_drag(&mut self, x: f64, y: f64) -> bool {
         self.solar_system_interactive()
@@ -1131,32 +1184,12 @@ impl CelestialWallpapers {
         true
     }
 
-    pub(crate) fn set_solar_output_identities(
-        &mut self,
-        outputs: &[crate::backend::api::OutputInfo],
-    ) {
-        let mut identities: Vec<_> = outputs
-            .iter()
-            .take(128)
-            .filter(|o| o.width > 0 && o.height > 0)
-            .map(|o| {
-                (
-                    if o.identity.connector.is_empty() {
-                        o.name.clone()
-                    } else {
-                        o.identity.connector.clone()
-                    },
-                    o.x,
-                    o.y,
-                    o.width as u32,
-                    o.height as u32,
-                )
-            })
-            .collect();
-        identities.sort_unstable();
+    pub(super) fn set_solar_output_identities(&mut self, identities: &[CelestialOutput]) {
         let a = &mut self.solar_system_wallpaper;
         if a.output_identities != identities {
-            a.output_identities = identities;
+            a.output_identities.clear();
+            a.output_identities.extend_from_slice(identities);
+            a.layout_key = None;
             a.presentations.clear();
             a.suspend_interaction();
             a.cache.invalidate();
@@ -1173,22 +1206,10 @@ impl CelestialWallpapers {
         let now = Instant::now();
         let a = &mut self.solar_system_wallpaper;
         let screen = (self.screen_w, self.screen_h);
-        let canvases =
-            SolarSystemWallpaper::resolve_canvases(screen, &a.output_identities, behavior);
-        let enabled = !canvases.is_empty();
+        let mut changed = a.update_layout(screen, behavior);
+        let enabled = !a.canvases.is_empty();
         let toggled = a.enabled != enabled;
-        let mut changed = toggled || a.canvases != canvases || a.layout_screen != screen;
-        if a.canvases != canvases || a.layout_screen != screen {
-            a.suspend_interaction();
-            a.presentations.clear();
-            a.views
-                .retain(|key, _| canvases.iter().any(|canvas| &canvas.group_key == key));
-            for canvas in &canvases {
-                a.views.entry(canvas.group_key.clone()).or_default();
-            }
-            a.canvases = canvases;
-            a.layout_screen = screen;
-        }
+        changed |= toggled;
         changed |= a.update_visibility(occluders);
         let occluded = a.fully_occluded();
         let scientific = behavior.wallpaper_astronomy_presentation == "scientific";
@@ -1746,6 +1767,128 @@ impl CelestialWallpapers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::compositor_common::celestial_layout::MAX_CELESTIAL_OCCLUSION_CLIPS;
+
+    /// Run alone. The optional allocator counts calls from every test thread.
+    #[cfg(feature = "alloc-counter")]
+    #[test]
+    #[ignore = "isolated CPU benchmark; use --release --ignored --test-threads=1"]
+    fn solar_preparation_allocation_profile() {
+        use crate::config::{AstronomyOutputConfig, Config};
+        use std::hint::black_box;
+        const ITERATIONS: u64 = 20_000;
+        for (case, effect, layout, scene) in [
+            ("earth", "astronomy", "span", "earth"),
+            ("legacy", "solar-system", "span", "earth"),
+            ("mixed", "astronomy", "independent", "earth"),
+            ("mirrored", "astronomy", "mirror", "solar-system"),
+        ] {
+            let mut config = Config::default().behavior().clone();
+            config.wallpaper_effect = effect.into();
+            config.wallpaper_astronomy_layout = layout.into();
+            config.wallpaper_astronomy_scene = scene.into();
+            config.wallpaper_astronomy_outputs.insert(
+                "DP-2".into(),
+                AstronomyOutputConfig::independent("solar-system"),
+            );
+            let mut wm = CelestialWallpapers {
+                screen_w: 3840,
+                screen_h: 1080,
+                solar_system_wallpaper: SolarSystemWallpaper {
+                    // Start already enabled to avoid spawning asset workers.
+                    enabled: case != "earth",
+                    output_identities: vec![
+                        ("DP-1".into(), 0, 0, 1920, 1080),
+                        ("DP-2".into(), 1920, 0, 1920, 1080),
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let windows = [
+                (0, 0, 1920, 1080),
+                (1920, 0, 900, 1080),
+                (2840, 0, 1000, 1080),
+            ];
+            let mut run = || {
+                black_box(wm.prepare_solar_system_wallpaper(
+                    black_box(&config),
+                    &mut || Some(true),
+                    black_box(&windows),
+                ));
+            };
+            for _ in 0..100 {
+                run();
+            }
+            let start = Instant::now();
+            let before = crate::alloc_counter::current().unwrap();
+            for _ in 0..ITERATIONS {
+                run();
+            }
+            let count = crate::alloc_counter::current().unwrap() - before;
+            let ns = start.elapsed().as_nanos() / u128::from(ITERATIONS);
+            eprintln!(
+                "{case}: {ns} ns/prepare, {:.2} allocations/prepare",
+                count as f64 / ITERATIONS as f64
+            );
+        }
+    }
+
+    #[test]
+    fn solar_layout_reuse_honours_selection_group_topology_and_screen_changes() {
+        let mut wm = CelestialWallpapers::default();
+        let mut config = crate::config::Config::default().behavior().clone();
+        config.wallpaper_effect = "astronomy".into();
+        config.wallpaper_astronomy_layout = "independent".into();
+        config.wallpaper_astronomy_scene = "mars".into();
+        config.wallpaper_astronomy_outputs.insert(
+            "DP-2".into(),
+            crate::config::AstronomyOutputConfig::independent("solar-system"),
+        );
+        let mut outputs = [
+            ("DP-1".into(), 0, 0, 400, 300),
+            ("DP-2".into(), 400, 0, 400, 300),
+        ];
+        wm.set_solar_output_identities(&outputs);
+        let a = &mut wm.solar_system_wallpaper;
+        let screen = (800, 300);
+        assert!(a.update_layout(screen, &config));
+        assert_eq!(a.canvases.len(), 1);
+        assert_eq!(a.canvases[0].connector, "DP-2");
+        let storage = a.canvases.as_ptr();
+        a.views.values_mut().next().unwrap().interaction_pending = true;
+        config.wallpaper_solar_spin_speed = 2.;
+        assert!(!a.update_layout(screen, &config));
+        assert_eq!(a.canvases.as_ptr(), storage);
+        assert!(a.views.values().next().unwrap().interaction_pending);
+        config
+            .wallpaper_astronomy_outputs
+            .get_mut("DP-2")
+            .unwrap()
+            .group = "desk".into();
+        assert!(a.update_layout(screen, &config));
+        assert!(a.views.contains_key("group:desk:solar-system"));
+        config.wallpaper_astronomy_scene = "solar-system".into();
+        assert!(a.update_layout(screen, &config));
+        assert_eq!(a.canvases.len(), 2);
+        config.wallpaper_astronomy_layout = "mirror".into();
+        assert!(a.update_layout(screen, &config));
+        assert_eq!(a.views.len(), 1);
+        assert_eq!(a.canvases[0].canvas.size, [400., 300.]);
+        config.wallpaper_effect = "solar-system".into();
+        assert!(a.update_layout(screen, &config));
+        assert_eq!(a.canvases[0].canvas.size, [800., 300.]);
+        assert!(a.update_layout((750, 300), &config));
+        assert_eq!(a.canvases[1].canvas.clip, (400, 0, 350, 300));
+        outputs[1].1 = 500;
+        wm.set_solar_output_identities(&outputs);
+        let a = &mut wm.solar_system_wallpaper;
+        assert!(a.update_layout((750, 300), &config));
+        assert_eq!(a.canvases[1].canvas.clip, (500, 0, 250, 300));
+        config.wallpaper_effect = "none".into();
+        assert!(a.update_layout((750, 300), &config));
+        assert!(a.views.is_empty() && a.canvases.is_empty());
+    }
 
     fn visibility_wallpaper() -> SolarSystemWallpaper {
         let canvases: Vec<_> = ["left", "right"]

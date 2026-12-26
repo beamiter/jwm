@@ -2072,48 +2072,78 @@ mod fixed_earth_solar_tests {
     }
 }
 
-/// Conservative bounded union coverage, including adjacent opaque monitors.
-/// Rounded, translucent, shaped or transformed clients must be filtered out.
-pub(crate) fn fully_covered(width: u32, height: u32, rects: &[(i32, i32, u32, u32)]) -> bool {
-    if width == 0 || height == 0 || rects.len() > 128 {
-        return false;
+const MAX_OCCLUDERS: usize = 128;
+
+/// A single top-to-bottom order suffices for every visible clip. The desktop
+/// supplies only opaque, untransformed rectangles. Excess input must never
+/// make a visible wallpaper go to sleep.
+pub(super) struct OpaqueCoverage<'a> {
+    rects: &'a [(i32, i32, u32, u32)],
+    order: Option<[u8; MAX_OCCLUDERS]>,
+}
+
+impl<'a> OpaqueCoverage<'a> {
+    pub(super) fn new(rects: &'a [(i32, i32, u32, u32)]) -> Self {
+        if !(2..=MAX_OCCLUDERS).contains(&rects.len()) {
+            return Self { rects, order: None };
+        }
+        let mut order = [0; MAX_OCCLUDERS];
+        let indices = &mut order[..rects.len()];
+        for (i, index) in indices.iter_mut().enumerate() {
+            *index = i as u8;
+        }
+        indices.sort_unstable_by_key(|&i| rects[usize::from(i)].1);
+        Self {
+            rects,
+            order: Some(order),
+        }
     }
-    let (w, h) = (i64::from(width), i64::from(height));
-    let clipped: Vec<_> = rects
-        .iter()
-        .filter_map(|&(x, y, rw, rh)| {
-            let (x, y) = (i64::from(x), i64::from(y));
-            let r = (
-                x.max(0),
-                y.max(0),
-                (x + i64::from(rw)).min(w),
-                (y + i64::from(rh)).min(h),
-            );
-            (r.0 < r.2 && r.1 < r.3).then_some(r)
-        })
-        .collect();
-    let mut edges = vec![0, w];
-    for r in &clipped {
-        edges.extend([r.0, r.2]);
-    }
-    edges.sort_unstable();
-    edges.dedup();
-    edges.windows(2).all(|edge| {
-        let mut spans: Vec<_> = clipped
-            .iter()
-            .filter(|r| r.0 <= edge[0] && r.2 >= edge[1])
-            .map(|r| (r.1, r.3))
-            .collect();
-        spans.sort_unstable();
-        let mut end = 0;
-        for (start, next) in spans {
-            if start > end {
+
+    /// Half-open desktop coordinates. At each x, extend an unbroken vertical
+    /// chain from the top. That chain covers the entire strip up to its first
+    /// right edge, so skip directly there. Every iteration consumes at least
+    /// one of the bounded input's right edges. No per-strip or per-clip heap.
+    pub(super) fn covers(&self, mut x: i64, top: i64, right: i64, bottom: i64) -> bool {
+        if x >= right || top >= bottom {
+            return false;
+        }
+        let Some(order) = &self.order else {
+            // A single maximized client is common. Empty and over-budget
+            // lists leave all clips visible without allocating a sort buffer.
+            return matches!(self.rects, &[(ox, oy, w, h)]
+                if i64::from(ox) <= x && i64::from(oy) <= top
+                    && i64::from(ox) + i64::from(w) >= right
+                    && i64::from(oy) + i64::from(h) >= bottom);
+        };
+        while x < right {
+            let mut end = top;
+            let mut next = right;
+            for &i in &order[..self.rects.len()] {
+                let (ox, oy, w, h) = self.rects[usize::from(i)];
+                let (left, y) = (i64::from(ox), i64::from(oy));
+                if y > end {
+                    return false;
+                }
+                let (r, b) = (left + i64::from(w), y + i64::from(h));
+                if left <= x && x < r && b > end {
+                    next = next.min(r);
+                    end = b;
+                    if end >= bottom {
+                        break;
+                    }
+                }
+            }
+            if end < bottom {
                 return false;
             }
-            end = end.max(next);
+            x = next;
         }
-        end >= h
-    })
+        true
+    }
+}
+
+pub(crate) fn fully_covered(width: u32, height: u32, rects: &[(i32, i32, u32, u32)]) -> bool {
+    OpaqueCoverage::new(rects).covers(0, 0, i64::from(width), i64::from(height))
 }
 
 /// Whether every animated canvas pixel is hidden. Span (including the draw
@@ -2126,10 +2156,19 @@ pub(crate) fn astronomy_fully_covered(
     per_output: bool,
     occluders: &[(i32, i32, u32, u32)],
 ) -> bool {
-    if occluders.len() > 128 {
+    if occluders.is_empty() || occluders.len() > MAX_OCCLUDERS {
         return false;
     }
     if !per_output || outputs.is_empty() || outputs.len() > 128 {
+        return fully_covered(screen.0, screen.1, occluders);
+    }
+    // The usual single full-screen output needs neither a draw plan nor
+    // the union of multiple target rectangles. Keep invalid GL sizes hidden
+    // from the fast path, matching astronomy_draw_plan.
+    if outputs == [(0, 0, screen.0, screen.1)]
+        && screen.0 <= i32::MAX as u32
+        && screen.1 <= i32::MAX as u32
+    {
         return fully_covered(screen.0, screen.1, occluders);
     }
     let plan = astronomy_draw_plan(screen, outputs, true, None);

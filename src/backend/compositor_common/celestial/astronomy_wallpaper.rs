@@ -13,8 +13,7 @@ use crate::backend::compositor_common::animated_wallpaper::{
     transform_direction, wall_clock_seconds,
 };
 use crate::backend::compositor_common::celestial_layout::{
-    CelestialCanvas, MAX_CELESTIAL_OCCLUSION_CLIPS, celestial_clip_fully_covered,
-    resolve_celestial_canvases,
+    CelestialCanvas, resolve_celestial_canvases, update_clip_visibility,
 };
 use crate::backend::compositor_common::deep_sky::{
     DEEP_SKY_TARGETS, GALAXY_ENTRY_FOV, NebulaView, galactic_to_world, locator_radius,
@@ -2870,22 +2869,12 @@ impl AstronomyWallpaper {
     }
 
     fn update_visibility(&mut self, opaque_rects: &[(i32, i32, u32, u32)]) -> bool {
-        // Layout overlap subtraction can legally produce thousands of clips.
-        // Bound coverage work independently of that geometry complexity; extra
-        // drawing is preferable to delaying input or falsely hiding a scene.
-        let visible: Vec<_> = if self.draw_plan.len() > MAX_CELESTIAL_OCCLUSION_CLIPS {
-            vec![true; self.draw_plan.len()]
-        } else {
-            self.draw_plan
-                .iter()
-                .map(|canvas| {
-                    !celestial_clip_fully_covered(self.layout_screen, canvas.clip, opaque_rects)
-                })
-                .collect()
-        };
-        let changed = self.visible_canvases != visible;
-        self.visible_canvases = visible;
-        changed
+        update_clip_visibility(
+            &mut self.visible_canvases,
+            self.layout_screen,
+            self.draw_plan.iter().map(|canvas| canvas.clip),
+            opaque_rects,
+        )
     }
 
     fn canvas_panorama(&self, index: usize) -> PanoramaView {
@@ -3745,7 +3734,6 @@ impl CelestialWallpapers {
         &mut self,
         outputs: &[crate::backend::api::OutputInfo],
     ) {
-        self.set_solar_output_identities(outputs);
         let mut identities: Vec<_> = outputs
             .iter()
             .take(128)
@@ -3761,6 +3749,7 @@ impl CelestialWallpapers {
             .collect();
         // Mirrors with different connector names choose the first name consistently.
         identities.sort_unstable();
+        self.set_solar_output_identities(&identities);
         let a = &mut self.astronomy_wallpaper;
         if a.output_identities != identities {
             a.output_identities = identities;

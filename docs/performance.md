@@ -274,6 +274,28 @@ area when extended to cover the change. This trades CPU work for a smaller
 swap region. The driver may handle these regions differently. Use a live
 `damage_redraw` recording to assess the effect on the desktop.
 
+## Celestial wallpaper preparation
+
+Measure the Solar System controller's CPU work separately from drawing. Run
+the test alone because the optional allocator counts the entire process.
+
+```sh
+cargo test --locked --release --lib --features alloc-counter \
+  solar_preparation_allocation_profile -- --ignored --nocapture --test-threads=1
+```
+
+Each case warms up for 100 iterations and times 20,000 calls with two
+1920×1080 outputs. One output is fully covered and the other has a narrow
+gap between opaque windows. The cases cover Earth alone, standalone Solar
+System, independent Earth and Solar System outputs, and mirrored Solar
+System. The first case measures the work of ruling out a solar view.
+
+The test reports time and heap allocations per preparation. With steady
+topology and selection, the controller should reuse the resolved canvas plan
+and visibility mask without heap allocations. Output changes and the first
+frame of a new scene may allocate. Texture workers and GPU rendering are
+outside the measurement.
+
 ## Wallpaper selection microbenchmark
 
 The wallpaper picker retains at most 400 candidates while selecting the first

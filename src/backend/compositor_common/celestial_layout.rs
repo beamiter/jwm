@@ -1,6 +1,8 @@
 //! One deterministic canvas/picking contract for all celestial wallpaper renderers.
 //! Output identities are connector names; geometry only determines visible pixels.
-use super::animated_wallpaper::{AstronomyDraw, astronomy_draw_plan, celestial_assignments};
+use super::animated_wallpaper::{
+    AstronomyDraw, OpaqueCoverage, astronomy_draw_plan, celestial_assignments,
+};
 use crate::config::BehaviorConfig;
 use std::collections::BTreeMap;
 
@@ -23,50 +25,48 @@ const MAX_CLIPS: usize = 4096;
 /// instead of multiplying client-union coverage work by that fragmentation.
 pub(crate) const MAX_CELESTIAL_OCCLUSION_CLIPS: usize = 128;
 
-/// Coverage of one resolved GL clip by conservative X11 client rectangles.
-/// Resolve the current topology first: shared groups and overlapping outputs
-/// can have clips smaller than their complete navigation canvas.
-pub(crate) fn celestial_clip_fully_covered(
+/// Reuse the visibility mask across frames. Both renderers must agree on
+/// clip coordinates, conservative work limits and changes on reveal.
+pub(super) fn update_clip_visibility(
+    visible: &mut Vec<bool>,
     screen: (u32, u32),
-    clip: (i32, i32, i32, i32),
+    clips: impl ExactSizeIterator<Item = (i32, i32, i32, i32)>,
     occluders: &[(i32, i32, u32, u32)],
 ) -> bool {
+    let count = clips.len();
+    let mut changed = visible.len() != count;
+    visible.resize(count, true);
+    if count == 0 || count > MAX_CELESTIAL_OCCLUSION_CLIPS || occluders.is_empty() {
+        if visible.contains(&false) {
+            visible.fill(true);
+            return true;
+        }
+        return changed;
+    }
+    let coverage = OpaqueCoverage::new(occluders);
+    for (slot, clip) in visible.iter_mut().zip(clips) {
+        let show = !clip_covered(screen, clip, &coverage);
+        changed |= *slot != show;
+        *slot = show;
+    }
+    changed
+}
+
+/// GL clips start at the bottom left, desktop rectangles at the top left.
+fn clip_covered(
+    screen: (u32, u32),
+    clip: (i32, i32, i32, i32),
+    coverage: &OpaqueCoverage<'_>,
+) -> bool {
     let (x, y, w, h) = clip;
-    if w <= 0 || h <= 0 || x < 0 || y < 0 || occluders.is_empty() || occluders.len() > 128 {
+    if w <= 0 || h <= 0 || x < 0 || y < 0 {
         return false;
     }
-    let (left, top) = (
-        i64::from(x),
-        i64::from(screen.1) - i64::from(y) - i64::from(h),
-    );
-    let (width, height) = (i64::from(w), i64::from(h));
-    if top < 0 || left + width > i64::from(screen.0) {
-        return false;
-    }
-    if occluders.iter().any(|&(ox, oy, ow, oh)| {
-        i64::from(ox) <= left
-            && i64::from(oy) <= top
-            && i64::from(ox) + i64::from(ow) >= left + width
-            && i64::from(oy) + i64::from(oh) >= top + height
-    }) {
-        return true;
-    }
-    let covers: Vec<_> = occluders
-        .iter()
-        .filter_map(|&(ox, oy, ow, oh)| {
-            let x0 = (i64::from(ox) - left).max(0);
-            let y0 = (i64::from(oy) - top).max(0);
-            let x1 = (i64::from(ox) + i64::from(ow) - left).min(width);
-            let y1 = (i64::from(oy) + i64::from(oh) - top).min(height);
-            (x0 < x1 && y0 < y1).then_some((
-                x0 as i32,
-                y0 as i32,
-                (x1 - x0) as u32,
-                (y1 - y0) as u32,
-            ))
-        })
-        .collect();
-    super::animated_wallpaper::fully_covered(w as u32, h as u32, &covers)
+    let left = i64::from(x);
+    let bottom = i64::from(screen.1) - i64::from(y);
+    let top = bottom - i64::from(h);
+    let right = left + i64::from(w);
+    top >= 0 && right <= i64::from(screen.0) && coverage.covers(left, top, right, bottom)
 }
 
 fn global_canvas(screen: (u32, u32), scene: &str) -> Vec<CelestialCanvas> {
@@ -90,11 +90,13 @@ pub(crate) fn resolve_celestial_canvases(
     outputs: &[CelestialOutput],
     behavior: &BehaviorConfig,
 ) -> Vec<CelestialCanvas> {
-    let scene = if matches!(
-        behavior.wallpaper_astronomy_layout.as_str(),
-        "per-output" | "earth-moon"
-    ) {
-        // These pre-catalogue layouts never selected the new global scene.
+    let mut layout = behavior.wallpaper_astronomy_layout.as_str();
+    let scene = if behavior.wallpaper_effect == "solar-system" {
+        // The standalone effect predates per-output selection. Resolve its
+        // original spanning view without cloning unrelated behavior settings.
+        layout = "span";
+        "solar-system"
+    } else if matches!(layout, "per-output" | "earth-moon") {
         "earth"
     } else {
         behavior.wallpaper_astronomy_scene.as_str()
@@ -111,9 +113,12 @@ pub(crate) fn resolve_celestial_canvases(
     // connector name deterministically, independent of XRandR enumeration.
     outputs.sort_unstable_by_key(|o| (o.1, o.2, o.3, o.4, &o.0));
     outputs.dedup_by(|a, b| (a.1, a.2, a.3, a.4) == (b.1, b.2, b.3, b.4));
-    let names: Vec<_> = outputs.iter().map(|o| o.0.clone()).collect();
-    let legacy = celestial_assignments(&names, &behavior.wallpaper_astronomy_bodies);
-    let layout = behavior.wallpaper_astronomy_layout.as_str();
+    let legacy = if layout == "earth-moon" {
+        let names = outputs.iter().map(|o| o.0.clone()).collect::<Vec<_>>();
+        celestial_assignments(&names, &behavior.wallpaper_astronomy_bodies)
+    } else {
+        Vec::new()
+    };
     let mut result = Vec::new();
     let mut group_bounds: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     for (index, output) in outputs.iter().enumerate() {
@@ -243,6 +248,14 @@ fn subtract_clip(
 mod tests {
     use super::*;
 
+    fn celestial_clip_fully_covered(
+        screen: (u32, u32),
+        clip: (i32, i32, i32, i32),
+        occluders: &[(i32, i32, u32, u32)],
+    ) -> bool {
+        clip_covered(screen, clip, &OpaqueCoverage::new(occluders))
+    }
+
     #[test]
     fn coverage_follows_resolved_scene_clips_not_other_outputs() {
         let screen = (3840, 2160);
@@ -286,6 +299,65 @@ mod tests {
             (0, 0, 8, 8),
             &[(i32::MIN, i32::MIN, u32::MAX, u32::MAX)]
         ));
+    }
+
+    #[test]
+    fn visibility_mask_reuses_storage_and_detects_one_pixel_and_count_changes() {
+        let clips = [(0, 0, 100, 100), (100, 0, 100, 100)];
+        let mut visible = Vec::new();
+        let screen = (200, 100);
+        let covered = [(100, 0, 100, 100), (0, 35, 100, 65), (0, 0, 100, 35)];
+        assert!(update_clip_visibility(
+            &mut visible,
+            screen,
+            clips.into_iter(),
+            &covered
+        ));
+        let storage = visible.as_ptr();
+        assert_eq!(visible, [false, false]);
+        assert!(!update_clip_visibility(
+            &mut visible,
+            screen,
+            clips.into_iter(),
+            &covered
+        ));
+        let mut slit = covered;
+        slit[2].2 = 99;
+        assert!(update_clip_visibility(
+            &mut visible,
+            screen,
+            clips.into_iter(),
+            &slit
+        ));
+        assert_eq!(visible, [true, false]);
+        assert!(update_clip_visibility(
+            &mut visible,
+            screen,
+            clips.into_iter(),
+            &[]
+        ));
+        assert_eq!(visible, [true, true]);
+        assert!(update_clip_visibility(
+            &mut visible,
+            screen,
+            clips.into_iter().take(1),
+            &[]
+        ));
+        assert_eq!(visible, [true]);
+        assert_eq!(visible.as_ptr(), storage);
+    }
+
+    #[test]
+    fn opaque_union_accounts_for_every_right_edge_in_reverse_input_order() {
+        let strips: Vec<_> = (0..128).rev().map(|x| (x, 0, 1, 128)).collect();
+        let coverage = OpaqueCoverage::new(&strips);
+        assert!(coverage.covers(0, 0, 128, 128));
+        assert!(!coverage.covers(0, 0, 129, 128));
+        let mut shuffled = strips;
+        shuffled[53].3 -= 1;
+        let coverage = OpaqueCoverage::new(&shuffled);
+        assert!(!coverage.covers(0, 0, 128, 128));
+        assert!(coverage.covers(0, 0, 128, 127));
     }
 
     #[test]
