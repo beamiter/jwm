@@ -72,7 +72,7 @@ impl ScrollImage {
         if self.full {
             return Ok(true);
         }
-        if alignment_error(&self.previous, &frame, 0, 96, 96) < 0.25 {
+        if alignment_error(&self.previous, &frame, 0, 96, 96, 0.25) < 0.25 {
             return Ok(true); // paused, at the bottom, or returned to the last viewport
         }
         let Some(offset) = scroll_offset(&self.previous, &frame) else {
@@ -112,50 +112,87 @@ impl ScrollImage {
     }
 }
 
+const MAX_ALIGNMENT_ERROR: f64 = 2.0;
+const AMBIGUITY_MARGIN: f64 = 0.5;
+
 /// Trim the sides for scrollbar/edge noise. A clipped per-pixel RGB distance
 /// tolerates small rendering changes while rejecting unrelated page content.
-fn alignment_error(old: &RgbaImage, new: &RgbaImage, offset: u32, cols: u32, rows: u32) -> f64 {
+/// Scores above `limit` are indistinguishable to the caller.
+fn alignment_error(
+    old: &RgbaImage,
+    new: &RgbaImage,
+    offset: u32,
+    cols: u32,
+    rows: u32,
+    limit: f64,
+) -> f64 {
     let margin = old.width() / 20;
     let width = old.width() - margin * 2;
     let overlap = old.height() - offset;
     let mut error = 0u64;
     let cols = cols.min(width);
     let rows = rows.min(overlap);
+    let samples = cols * rows;
+    let budget = (limit * f64::from(samples)) as u64;
     for row in 0..rows {
         let y = row * overlap / rows;
         for col in 0..cols {
             let x = margin + col * width / cols;
             let a = old.get_pixel(x, y + offset).0;
             let b = new.get_pixel(x, y).0;
+            if a == b {
+                continue;
+            }
             let distance: u32 = (0..3).map(|c| u32::from(a[c].abs_diff(b[c]))).sum();
             error += u64::from(distance.min(96));
         }
+        // Later rows can only add error. Equality can still produce a valid
+        // match or an ambiguous neighbour, so keep it in the search.
+        if error > budget {
+            return f64::INFINITY;
+        }
     }
-    error as f64 / f64::from(cols * rows)
+    error as f64 / f64::from(samples)
+}
+
+/// Score displacements in increasing order, ignoring the two neighbours on
+/// either side of the winner when testing for a second plausible alignment.
+fn unique_offset(scores: impl Iterator<Item = f64>) -> Option<u32> {
+    let mut best = (f64::INFINITY, 0);
+    let mut competitor = f64::INFINITY;
+    let mut recent = [f64::INFINITY; 2];
+    let mut earlier = f64::INFINITY;
+    for (offset, score) in (1..).zip(scores) {
+        if score < best.0 {
+            best = (score, offset);
+            // All previous candidates except the last two are now far
+            // enough from the new winner to compete with it.
+            competitor = earlier;
+        } else if offset - best.1 > 2 {
+            competitor = competitor.min(score);
+        }
+        // Two distant matches already lie within the margin of zero. No
+        // later winner can be close to both, even if its score is perfect.
+        if competitor <= AMBIGUITY_MARGIN {
+            return None;
+        }
+        earlier = earlier.min(recent[0]);
+        recent = [recent[1], score];
+    }
+    (best.0 <= MAX_ALIGNMENT_ERROR && competitor > best.0 + AMBIGUITY_MARGIN).then_some(best.1)
 }
 
 fn scroll_offset(old: &RgbaImage, new: &RgbaImage) -> Option<u32> {
     let min_overlap = (old.height() / 4).max(32);
     let max_offset = old.height().checked_sub(min_overlap)?;
-    let mut best = (f64::INFINITY, 0);
-    let mut scores = Vec::with_capacity(max_offset as usize);
-    for offset in 1..=max_offset {
-        let score = alignment_error(old, new, offset, 32, 24);
-        scores.push((score, offset));
-        if score < best.0 {
-            best = (score, offset);
-        }
-    }
-    // Blank or repeating content has no unique alignment. Do not invent a
-    // displacement that would silently duplicate or omit part of the page.
-    if best.0 > 2.0
-        || scores
-            .iter()
-            .any(|&(score, offset)| offset.abs_diff(best.1) > 2 && score <= best.0 + 0.5)
-    {
-        return None;
-    }
-    (alignment_error(old, new, best.1, 96, 96) <= 2.0).then_some(best.1)
+    // A candidate slightly above the acceptance threshold can still make
+    // another match ambiguous. Only prune beyond the full margin.
+    let limit = MAX_ALIGNMENT_ERROR + AMBIGUITY_MARGIN;
+    let offset = unique_offset(
+        (1..=max_offset).map(|offset| alignment_error(old, new, offset, 32, 24, limit)),
+    )?;
+    (alignment_error(old, new, offset, 96, 96, MAX_ALIGNMENT_ERROR) <= MAX_ALIGNMENT_ERROR)
+        .then_some(offset)
 }
 
 fn decode_frame(png: Vec<u8>) -> Result<RgbaImage, String> {
@@ -486,6 +523,32 @@ mod tests {
 
     fn viewport(page: &RgbaImage, y: u32) -> RgbaImage {
         image::imageops::crop_imm(page, 0, y, page.width(), 240).to_image()
+    }
+
+    #[test]
+    fn streaming_alignment_keeps_the_exact_margin_and_both_neighbourhoods() {
+        let pick = |scores: &[f64]| unique_offset(scores.iter().copied());
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[2.01]), None);
+        assert_eq!(pick(&[2.0, 4.0, 2.0, 2.51]), Some(1));
+        assert_eq!(pick(&[2.0, 4.0, 4.0, 2.5]), None);
+        assert_eq!(pick(&[2.5, 4.0, 4.0, 2.0]), None);
+        assert_eq!(pick(&[2.51, 4.0, 2.1, 2.0, 4.0, 2.0]), Some(4));
+        // A late winner can resolve an earlier tie unless both contenders
+        // are already within the ambiguity margin of a perfect match.
+        assert_eq!(pick(&[0.51, 1.0, 1.0, 0.51, 0.0]), Some(5));
+        assert_eq!(pick(&[0.5, 1.0, 1.0, 0.5, 0.0]), None);
+    }
+
+    #[test]
+    fn alignment_prunes_only_after_exceeding_the_whole_sample_budget() {
+        let old = RgbaImage::new(8, 4);
+        // One changed row uses exactly the entire 2.5-per-pixel budget.
+        let mut new =
+            RgbaImage::from_fn(8, 4, |_, y| Rgba([if y == 0 { 10 } else { 0 }, 0, 0, 255]));
+        assert_eq!(alignment_error(&old, &new, 0, 32, 24, 2.5), 2.5);
+        new.put_pixel(0, 0, Rgba([11, 0, 0, 255]));
+        assert!(alignment_error(&old, &new, 0, 32, 24, 2.5).is_infinite());
     }
 
     #[test]
