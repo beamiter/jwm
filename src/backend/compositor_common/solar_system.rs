@@ -48,20 +48,24 @@ fn spheroid_distance(
     polar_ratio: f32,
 ) -> Option<f32> {
     let q = sub(eye, center);
-    let flattening = polar_ratio.recip().powi(2) - 1.0;
+    let flattening = (polar_ratio * polar_ratio).recip() - 1.0;
     let metric = |v: [f32; 3]| {
         let axial = dot(v, axis) * flattening;
         std::array::from_fn(|i| v[i] + axis[i] * axial)
     };
-    let a = dot(ray, metric(ray));
-    let b = dot(q, metric(ray));
-    let c = dot(q, metric(q)) - radius * radius;
-    let discriminant = b * b - a * c;
-    if discriminant < 0.0 {
+    // Match spheroid_interval in solar_system.frag. At a distant limb the
+    // old quadratic subtracted two squared camera distances to recover a
+    // sub-pixel chord. Measure the miss distance at closest approach instead.
+    let direction = metric(ray);
+    let inv_a = dot(ray, direction).recip();
+    let along = -dot(q, direction) * inv_a;
+    let closest = std::array::from_fn(|i| ray[i].mul_add(along, q[i]));
+    let chord_squared = (radius * radius - dot(closest, metric(closest))) * inv_a;
+    if !chord_squared.is_finite() || chord_squared < 0.0 {
         return None;
     }
-    let root = discriminant.sqrt();
-    [(-b - root) / a, (-b + root) / a]
+    let half_chord = chord_squared.sqrt();
+    [along - half_chord, along + half_chord]
         .into_iter()
         .find(|distance| *distance > 0.0 && distance.is_finite())
 }
@@ -386,6 +390,44 @@ mod tests {
     use super::*;
 
     const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+    #[test]
+    fn distant_limbs_keep_distinct_inside_and_outside_rays() {
+        for (radius, ratio) in BODY_RADII.into_iter().zip(BODY_POLAR_RATIOS) {
+            for tilt in [0.0_f32, 0.37, 1.2] {
+                let (sin, cos) = tilt.sin_cos();
+                let axis = [0.0, cos, sin];
+                // Project the tilted ellipse onto Y. With parallel Z rays
+                // this silhouette cannot depend on the distance to the eye.
+                let limb = radius * (ratio * ratio * cos * cos + sin * sin).sqrt();
+                for z in [3.0, 27.5, 35.0, 60.0] {
+                    let pick = |scale| {
+                        spheroid_distance(
+                            [0.0, limb * scale, z],
+                            [0.0, 0.0, -1.0],
+                            [0.0; 3],
+                            radius,
+                            axis,
+                            ratio,
+                        )
+                    };
+                    for sign in [-1.0_f32, 1.0] {
+                        assert!(pick(sign * 0.9999).is_some());
+                        assert!(pick(sign * 1.0001).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limb_picking_uses_a_forward_root_only() {
+        let pick = |eye, ray| spheroid_distance(eye, ray, [0.0; 3], 1.0, [0., 1., 0.], 1.0);
+        assert_eq!(pick([0.0; 3], [0., 0., 2.]), Some(0.5));
+        assert_eq!(pick([0., 0., 3.], [0., 0., 1.]), None);
+        assert_eq!(pick([1., 0., 3.], [0., 0., -1.]), Some(3.0));
+        assert_eq!(pick([1., 0., 3.], [0.; 3]), None);
+    }
 
     #[test]
     fn tilted_oblate_silhouette_does_not_pick_the_old_spherical_polar_cap() {
