@@ -1067,22 +1067,66 @@ vec3 nebula_sky(vec3 ray, int target, vec3 background) {
     return vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
 }
 
-bool nebula_credit_uv(vec2 pixel, vec2 size, int target, out vec2 local) {
-    vec4 rect=DEEP_SKY_CREDIT_RECT[target];
-    vec2 native_size=rect.zw*vec2(textureSize(deep_sky_map,0));
-    float scale=min(1.0,size.x*0.88/native_size.x);
-    vec2 credit_size=native_size*scale;
-    local=(pixel-vec2((size.x-credit_size.x)*0.5,12.0))/credit_size;
-    return all(greaterThanEqual(local,vec2(0.0))) && all(lessThanEqual(local,vec2(1.0)));
+// The credit is sampled once, in physical pixels, after motion filtering.
+// Wrap only at word gaps measured from the bundled atlas. The original
+// title and all credit lines keep their lettering and opaque backing.
+vec4 cosmic_nebula_credit(vec2 pixel, vec2 size, int target) {
+    // At most six 17-pixel lines, plus a 20px inset and a 24px penumbra.
+    if (!deep_sky_mapped || pixel.y>146.0) return vec4(0.0);
+    vec4 line=DEEP_SKY_CREDIT_LAYOUT[target];
+    vec3 split=DEEP_SKY_CREDIT_SPLITS[target];
+    // Even the longest credit fits at native size in 320x240. Very
+    // short previews reserve a 14px line height to keep the galaxy clear.
+    bool compact=size.y<240.0;
+    float limit=compact ? 14.0/17.0 : 1.0;
+    float available=max(1.0,(size.x-(compact ? 16.0 : 32.0))/limit);
+    float half_width=max(split.y,line.y-split.y);
+    int parts=line.y<=available ? 1 : half_width<=available ? 2 : 3;
+    int tail=line.z==0.0 ? 0 : line.z<=available ? 1 : 2;
+    vec4 edges=parts==1 ? vec4(0.0,line.y,line.y,line.y) :
+               parts==2 ? vec4(0.0,split.y,line.y,line.y) :
+                          vec4(0.0,split.x,split.z,line.y);
+    vec3 spans=edges.yzw-edges.xyz;
+    float width=max(max(line.x,spans.x),max(spans.y,spans.z));
+    width=max(width,tail==2 ? max(line.w,line.z-line.w) : line.z);
+    float height=17.0*float(1+parts+tail);
+    float scale=clamp(min((size.x-12.0)/width,(size.y-12.0)/height),0.01,limit);
+    float bottom=floor(clamp((size.y-height*scale)*0.5,0.0,compact ? 5.0 : 20.0));
+    vec2 p=(pixel-vec2(floor((size.x-width*scale)*0.5),bottom))/scale;
+    p.y=height-p.y;
+    // Black directly under every pixel of ink, fading smoothly outwards
+    // in display space. Keep the much shorter title's backdrop local.
+    vec2 d=max(vec2(0.0,17.0)-p,p-vec2(width,height));
+    vec2 title=max(-p,p-vec2(line.x,17.0));
+    vec2 reach=(compact ? vec2(30.0,9.0) : vec2(60.0,24.0))/scale;
+    vec2 edge=max(d,vec2(0.0))/reach;
+    vec2 header=max(title,vec2(0.0))/reach;
+    float fade=smoothstep(0.0,1.0,sqrt(min(dot(edge,edge),dot(header,header))));
+    if (fade>=1.0) return vec4(0.0);
+    float opacity=1.0-fade*fade;
+    if (d.x>0.0 || p.y<0.0 || p.y>=height)
+        return vec4(0.0,0.0,0.0,opacity*nebula_blend);
+    int row=int(floor(p.y/17.0));
+    vec2 source=vec2(6.0+p.x,8.0+mod(p.y,17.0));
+    vec2 band=vec2(0.0,line.x);
+    if (row>parts) {
+        source.y+=34.0;
+        band=vec2(row==parts+1 ? 0.0 : line.w,row==parts+tail ? line.z : line.w);
+    } else if (row>0) {
+        source.y+=17.0;
+        band=row==1 ? edges.xy : row==2 ? edges.yz : edges.zw;
+    }
+    vec3 ink=vec3(0.0);
+    if (p.x<band.y-band.x) {
+        source.x+=band.x;
+        vec2 uv=DEEP_SKY_CREDIT_RECT[target].xy+source*DEEP_SKY_CREDIT_TEXEL;
+        vec3 encoded=textureLod(deep_sky_map,uv,0.0).rgb;
+        ink=encoded*(encoded*(encoded*0.305306011+0.682171111)+0.012522878);
+    }
+    return vec4(ink*0.65,opacity)*nebula_blend;
 }
 
 vec3 cosmic_nebula_volume(vec2 screen, int target, vec3 background) {
-    // A fully opaque credit covers the entire ray in a native draw.
-    // The motion pass needs its neighbours for the subsequent resolve.
-    vec2 local;
-    if (motion_pass==0 && deep_sky_mapped && nebula_blend>=1.0 &&
-        nebula_credit_uv(gl_FragCoord.xy-canvas_origin,resolution,target,local))
-        return vec3(0.0);
     // An off-axis frustum keeps the plane through the target fixed. Features
     // in front and behind move in opposite directions as the eye travels.
     // Ease the baseline inside the cloud to limit near-camera crossings.
@@ -1091,20 +1135,6 @@ vec3 cosmic_nebula_volume(vec2 screen, int target, vec3 background) {
     vec3 origin=nebula_orbit*vec3(eye,camera_z);
     vec3 ray=normalize(nebula_orbit*vec3(screen*0.932615316-eye/camera_z,-1.0));
     return nebula_march(origin,ray,target,nebula_sky(ray,target,background),true);
-}
-
-// Preserve the original baked image credit as a readable, camera-independent
-// strip; letters never become luminous streaks inside the gas model.
-vec3 cosmic_nebula_credit(vec2 pixel, vec2 size, int target, vec3 color) {
-    if (!deep_sky_mapped) return color;
-    vec2 local;
-    if (nebula_credit_uv(pixel,size,target,local)) {
-        vec4 rect=DEEP_SKY_CREDIT_RECT[target];
-        vec3 encoded=textureLod(deep_sky_map,rect.xy+vec2(local.x,1.0-local.y)*rect.zw,0.0).rgb;
-        vec3 linear=encoded*(encoded*(encoded*0.305306011+0.682171111)+0.012522878);
-        return mix(color,linear*0.65,nebula_blend);
-    }
-    return color;
 }
 
 // Off-screen fields are rejected once per camera. A zero mask (also

@@ -48,6 +48,36 @@ GALAXY_SHADER_ID, CAMERA_DISTANCES = json.loads(subprocess.check_output([str(arg
 spec = importlib.util.spec_from_file_location("nebula_assets", ROOT / "scripts/prepare-astronomy-nebulae.py")
 prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
+
+
+def credit_rows(atlas, target, width, height):
+    """Read continuous source runs, in order, at the expected native positions."""
+    entry = prepare.geometry(target)
+    (title, main, tail, tail_split), (left, centre, right) = prepare.credit_layout(atlas, entry)
+    capacity = width - 32
+    cuts = [0, main]
+    if main > capacity:
+        cuts[1:1] = [centre] if max(centre, main - centre) <= capacity else [left, right]
+    runs = [(0, 0, title)] + [(1, a, b) for a, b in zip(cuts, cuts[1:])]
+    if tail:
+        runs += [(2, 0, tail)] if tail <= capacity else [(2, 0, tail_split), (2, tail_split, tail)]
+    longest = max(b - a for _, a, b in runs)
+    x, y = [round(a * n) for a, n in zip(entry["credit_rect"], atlas.size)]
+    left = (width - longest) // 2
+    top = height - 20 - len(runs) * 17
+    assert left >= 6 and top >= 0
+    for i, (row, a, b) in enumerate(runs):
+        src = (x + 6 + a, y + 8 + row*17, x + 6 + b, y + 8 + (row+1)*17)
+        dst = (left, top + i*17, left + b - a, top + (i+1)*17)
+        yield dst, atlas.crop(src)
+
+
+def encoded_credit(channel):
+    v = channel / 255
+    linear = v * (v * (v * .305306011 + .682171111) + .012522878)
+    return round(255 * (.65 * linear)**(1 / 2.2))
+
+
 targets = json.loads((ROOT / "assets/astronomy/deep-sky-catalog.json").read_text())
 shaders = ROOT / "src/backend/compositor_common/celestial/shaders"
 source = (shaders / "animated_wallpaper.frag").read_text()
@@ -248,7 +278,7 @@ for es in (False, True):
         assert depth > 0.15, (api, target["id"], "no off-axis depth", depth)
         assert ImageChops.difference(focus, render(index, fov)).getbbox() is None, "return drift"
         if index == 0:
-            credit = (W // 4, H - 39, 3 * W // 4, H - 14)
+            credit = (W // 3, H - 36, 2 * W // 3, H - 21)
             assert ImageChops.difference(focus, shifted).crop(credit).getbbox() is None, "credit moved"
             shifted.save(args.output / f"{api}-orion-shift.png")
         rows.append({"target": target["id"], "fov_degrees": fov, "distance_ly": distance,
@@ -310,6 +340,46 @@ for es in (False, True):
                     "mean_frame_ms": sum(steady) / len(steady),
                     "p95_frame_ms": sorted(steady)[int(len(steady) * 0.95)]}
 
+    # Reassemble the ordered title, credit and continuation pixels from
+    # every source. Native 13px glyphs must survive every wrap without
+    # clipping, reordering, fading or subpixel resampling. Restrict draws
+    # to the lower strip to keep this inexpensive on software GLES.
+    peak = lines = 0
+    lut = list(map(encoded_credit, range(256))) * 3
+    with Image.open(ROOT / "assets/astronomy/deep-sky-atlas.jpg") as original:
+        gl("glEnable", None, [U])(0x0C11)
+        for width, height in ((640, 360), (360, 600), (320, 240)):
+            gl("glViewport", None, [I, I, I, I])(0, 0, width, height)
+            gl("glScissor", None, [I, I, I, I])(0, 0, width, 146)
+            gl("glUniform2f", None, [I, F, F])(location("resolution"), width, height)
+            for i, target in enumerate(targets):
+                frame = render(i, rows[i]["fov_degrees"]).crop((0, H - height, width, H))
+                for box, source_run in credit_rows(original, target, width, height):
+                    expected = source_run.point(lut)
+                    delta = ImageChops.difference(frame.crop(box), expected)
+                    peak = max(peak, max(v for _, v in delta.getextrema()))
+                    assert peak <= 1, (api, target["id"], width, box, "credit changed", peak)
+                    lines += 1
+        # The longest strip on a 180px preview must leave its centre clear.
+        gl("glViewport", None, [I, I, I, I])(0, 0, 320, 180)
+        gl("glUniform2f", None, [I, F, F])(location("resolution"), 320, 180)
+        compact = render(4, rows[4]["fov_degrees"])
+        integer("motion_pass", 1)
+        gl("glUniform4f", None, [I, F, F, F, F])(location("motion_rect"), 0, 0, 320, 180)
+        gl("glUniform2f", None, [I, F, F])(location("motion_grid"), 320, 180)
+        clean = render(4, rows[4]["fov_degrees"])
+        integer("motion_pass", 0)
+        changed = ImageChops.difference(compact, clean).getbbox()
+        assert changed and changed[1] >= H - 84, (api, "credit obscured M31", changed)
+        for j in range(5):
+            y = H - 5 - (j+1)*14
+            ink = compact.crop((15, y, 305, y+14)).convert("L")
+            assert sum(ink.histogram()[100:]) > 50, (api, "missing compact credit", j)
+        gl("glDisable", None, [U])(0x0C11)
+        gl("glViewport", None, [I, I, I, I])(0, 0, W, H)
+        gl("glUniform2f", None, [I, F, F])(location("resolution"), W, H)
+    metrics[api]["credit"] = {"native_lines": lines, "max_channel_error": peak, "compact_bounds": changed}
+
     # A foreground screen must redden the distant sky itself. Inject a
     # uniform density inside a known slab, keeping the production integrator,
     # ray bounds, partial first cell and embedded source kernel.
@@ -330,7 +400,12 @@ for es in (False, True):
 void main() {
     int i=int(gl_FragCoord.x);
     vec3 light;
-    if(i>=12) {
+    if(i>=17) {
+        // The middle of M42's second line has no title above it. Walk
+        // from the opaque backing to the untouched sky in four-pixel steps.
+        vec2 p=vec2(640.,37.+4.*float(i-17));
+        light=vec3(cosmic_nebula_credit(p,vec2(1280.,800.),0).a);
+    } else if(i>=12) {
         // A neutral core on a red field, a blue point on a still bluer
         // field, a flat disc, the wing of a star and a coloured filament.
         // Per-channel high-pass filters invent complementary colours here.
@@ -373,12 +448,14 @@ void main() {
     gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(probe, 0x8B82, C.byref(good))
     assert good.value
     gl("glUseProgram", None, [U])(probe)
-    columns = 17
+    columns = 24
     gl("glViewport", None, [I, I, I, I])(0, 0, columns, 1)
 
     def screen(mapped):
         uniform = gl("glGetUniformLocation", I, [U, C.c_char_p])(probe, b"deep_sky_mapped")
         gl("glUniform1i", None, [I, I])(uniform, int(mapped))
+        blend = gl("glGetUniformLocation", I, [U, C.c_char_p])(probe, b"nebula_blend")
+        gl("glUniform1f", None, [I, F])(blend, 1)
         gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
         data = (C.c_ubyte * (4 * columns))()
         gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, columns, 1, 0x1908, 0x1401, data)
@@ -386,7 +463,7 @@ void main() {
 
     rgb = screen(False)
     assert rgb[7:10] == [[0, 0, 0]] * 3, (api, "unexpected reflection without map", rgb)
-    neutral, blue, flat, wing, filament = rgb[12:]
+    neutral, blue, flat, wing, filament = rgb[12:17]
     assert 100 < min(neutral) and max(neutral) - min(neutral) <= 1, (api, "false colour", neutral)
     assert blue[2] > blue[1] > blue[0] > 0, (api, "stellar hue", blue)
     assert max(flat) == 0 and 0 < min(wing) <= max(wing) < min(neutral), (api, "stellar wing", flat, wing)
@@ -410,7 +487,13 @@ void main() {
         assert abs(behind - far * math.exp(-.04 * coeff)) <= 1, (api, "stellar extinction", rgb)
     # Integrate one 1/12-wide cell independently. The cluster is offset
     # from the line of sight, so reversing the ray changes only the phase.
-    reflection = screen(True)[7:10]
+    mapped = screen(True)
+    opacity = [v[0] for v in mapped[17:]]
+    assert not any(v[0] for v in rgb[17:]), (api, "credit without atlas")
+    assert opacity[0] == 255 and opacity[-1] == 0 and all(
+        a > b for a, b in zip(opacity, opacity[1:])), (api, "hard credit edge", opacity)
+    metrics[api]["credit"]["edge_opacity"] = opacity
+    reflection = mapped[7:10]
     # The light at z=.10 is in front of z=1/24 for a +z observer.
     # Looking from -z instead puts the sheet between the light and eye.
     back, forward, shielded = reflection
@@ -447,7 +530,7 @@ void main() {
     integer("motion_pass", 1)
     uncovered = render(10, 0.5, distance=.7, orbit=.3)
     integer("motion_pass", 0)
-    credit = (W // 4, H - 39, 3 * W // 4, H - 14)
+    credit = (W // 3, H - 36, 2 * W // 3, H - 21)
     assert sum(ImageStat.Stat(uncovered.crop(credit)).mean) > 1, (api, "empty motion rays under credit")
     assert ImageChops.difference(inside, uncovered).crop(credit).getbbox(), (api, "credit baked into motion")
     assert volume_difference(inside, uncovered) < 0.01, (api, "credit affected visible gas")
@@ -640,7 +723,7 @@ void main() {
     mean = volume_difference(native, motion)
     assert 0.01 < mean < 8, (api, "motion changed framing", mean)
     assert max(motion.getpixel((W - 1, 0))) < 64, (api, "uninitialized texture edge")
-    credit = ImageChops.difference(native, motion).crop((W // 4, H - 39, 3 * W // 4, H - 14))
+    credit = ImageChops.difference(native, motion).crop((W // 3, H - 36, 2 * W // 3, H - 21))
     assert max(high for _, high in credit.getextrema()) <= 1, (api, "credit resampled")
     assert ImageChops.difference(native, render(0, 0.56)).getbbox() is None, (api, "native frame not restored")
     shift_local(local_eye, 0, 0)

@@ -120,10 +120,15 @@ vec3 galaxy_background(vec2 pixel) {
             vec3 background = color;
             if (nebula_blend < 1.0) color = cosmic_deep_sky(ray,dx,dy,color);
             if (cosmic_focus_target > 0 && nebula_blend > 0.0) {
-                vec3 volume = cosmic_nebula_volume((pixel-resolution*0.5)/max(resolution.y,1.0),cosmic_focus_target-1,background);
-                color = mix(color,volume,nebula_blend);
-                if (motion_pass == 0)
-                    color = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1,color);
+                int target = cosmic_focus_target-1;
+                vec4 credit = motion_pass == 0 ? cosmic_nebula_credit(pixel,resolution,target) : vec4(0.0);
+                // Only a fully opaque native credit can skip its volume ray.
+                if (credit.a < 1.0) {
+                    vec2 screen = (pixel-resolution*0.5)/max(resolution.y,1.0);
+                    vec3 volume = cosmic_nebula_volume(screen,target,background);
+                    color = mix(color,volume,nebula_blend);
+                }
+                color = color*(1.0-credit.a)+credit.rgb;
             }
         }
         return pow(max(color,vec3(0.0)),vec3(1.0/2.2));
@@ -433,10 +438,9 @@ void main() {
         pos = clamp(pos,vec2(0.5),motion_grid-0.5);
         vec3 rgb = textureLod(earth_map,pos/vec2(textureSize(earth_map,0)),0.0).rgb;
         if (celestial_body == 11 && cosmic_focus_target > 0 && nebula_blend > 0.0 && deep_sky_mapped) {
-            int i = cosmic_focus_target-1;
-            float height = DEEP_SKY_CREDIT_RECT[i].w*float(textureSize(deep_sky_map,0).y);
-            if (pixel.y >= 12.0 && pixel.y <= height+12.0) {
-                vec3 linear = cosmic_nebula_credit(pixel,resolution,i,pow(rgb,vec3(2.2)));
+            vec4 credit = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1);
+            if (credit.a > 0.0) {
+                vec3 linear = pow(rgb,vec3(2.2))*(1.0-credit.a)+credit.rgb;
                 rgb = pow(linear,vec3(1.0/2.2));
             }
         }
