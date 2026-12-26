@@ -213,6 +213,9 @@ def main():
         work = Path(directory)
         env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11",
                    JWM_COMPOSITOR_API="glx", JWM_SHELL_BIN=str(args.shell_bin.resolve()))
+        if args.agent_summary:
+            # Both the header and sidebar report summary transitions at info.
+            env["RUST_LOG"] = "info"
         frame_feedback_probe.enable(env, args.bar)
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
                     "JWM_SOCKET", "JWM_BACKEND", "JWM_DESKTOP_SHELL", "JWM_BAR_LAYOUT"):
@@ -684,7 +687,9 @@ def main():
             run("xdotool", "key", "Escape")
             wait_for(lambda: not msg("get_system_ui")["active"], "session picker releases modal focus")
             click(toggle[0], toggle[1])
-            click(int(width*0.30), 25)
+            # Xilem puts the summary on the centered client title. At 30%
+            # the nine-workspace header still has clickable tag buttons.
+            click(width // 2 if args.bar == "xilem_bar" else int(width * 0.30), 25)
             wait_for(lambda: msg("get_system_ui")["kind"] == "launcher", "header summary opens the same canonical picker")
             capture("agent-header-picker", final_display=True)
             run("xdotool", "key", "Escape")
