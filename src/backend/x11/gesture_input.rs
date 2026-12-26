@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::{Arc, Weak};
 
 use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
 use x11rb::connection::Connection;
@@ -23,7 +24,7 @@ use crate::backend::gesture_status::{RuntimeStatus, change_status};
 use crate::backend::gesture_swipe::{GestureSwipeTracker, SwipeInput, next_swipe_id};
 #[cfg(test)]
 use crate::config::gesture_swipe_signature as config_signature;
-use crate::config::{CONFIG, GestureSwipeConfig};
+use crate::config::{CONFIG, Config, GestureSwipeConfig};
 
 const ALL_DEVICES: u16 = 0;
 const ALL_MASTER_DEVICES: u16 = 1;
@@ -43,6 +44,57 @@ struct ActiveSwipe {
     tracker: GestureSwipeTracker,
 }
 
+/// The event loop checks policy before every sleep, even without gestures.
+/// Keep a weak identity for the immutable ArcSwap snapshot so a new policy
+/// cannot reuse its address. Changed snapshots still go through the full
+/// generation and binding comparison, including reloads with identical text.
+#[derive(Default)]
+struct ObservedSwipePolicy {
+    snapshot: Weak<Config>,
+    signature: String,
+    enabled: bool,
+}
+
+impl ObservedSwipePolicy {
+    // A dispatched callback may change the configuration after sync_config
+    // but before we drain the fallback. Consult the live policy without
+    // marking it observed: before_sleep still needs to update the XI grabs.
+    fn current_enabled(&self, snapshot: &Arc<Config>) -> bool {
+        if self.snapshot.as_ptr() == Arc::as_ptr(snapshot) {
+            self.enabled
+        } else {
+            snapshot
+                .behavior()
+                .gesture_swipe
+                .iter()
+                .any(crate::config::gesture_swipe_binding_is_valid)
+        }
+    }
+
+    fn refresh(&mut self, snapshot: &Arc<Config>) -> bool {
+        if self.snapshot.as_ptr() == Arc::as_ptr(snapshot) {
+            return false;
+        }
+        let signature = snapshot.gesture_swipe_signature();
+        if self.signature == signature {
+            self.snapshot = Arc::downgrade(snapshot);
+            return false;
+        }
+        self.enabled = self.current_enabled(snapshot);
+        self.snapshot = Arc::downgrade(snapshot);
+        self.signature = signature;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FallbackStatus {
+    count: usize,
+    denied: usize,
+    session_active: Option<bool>,
+    failed: bool,
+}
+
 /// Insert once into the backend's calloop loop, forwarding each BackendEvent
 /// to its normal handler. Configuration changes are applied before sleeping;
 /// disabled bindings retain the socket, so enabling again needs no new source.
@@ -50,7 +102,8 @@ pub(crate) struct GestureEventSource {
     conn: RustConnection,
     root: u32,
     grabbed: bool,
-    config_signature: String,
+    policy: ObservedSwipePolicy,
+    published_fallback: Option<FallbackStatus>,
     active: HashMap<u16, ActiveSwipe>,
     pending: VecDeque<BackendEvent>,
     wake_token: Option<Token>,
@@ -136,7 +189,8 @@ impl GestureEventSource {
             conn,
             root,
             grabbed: false,
-            config_signature: String::new(),
+            policy: ObservedSwipePolicy::default(),
+            published_fallback: None,
             active: HashMap::new(),
             pending: VecDeque::new(),
             wake_token: None,
@@ -154,19 +208,15 @@ impl GestureEventSource {
     }
 
     fn sync_config(&mut self) -> GestureResult<()> {
-        let config = CONFIG.load();
-        let counts = configured_counts(&config.behavior().gesture_swipe);
-        let signature = config.gesture_swipe_signature();
-        if self.config_signature == signature {
+        if !self.policy.refresh(&CONFIG.load()) {
             return Ok(());
         }
-        self.config_signature = signature;
         self.pending.clear();
         self.cancel_active();
         if let Some(fallback) = &mut self.fallback {
             fallback.reset();
         }
-        let enabled = self.native_supported && counts.iter().any(|enabled| *enabled);
+        let enabled = self.native_supported && self.policy.enabled;
         if enabled && !self.grabbed {
             let reply = self
                 .conn
@@ -220,16 +270,30 @@ impl GestureEventSource {
         Ok(())
     }
 
-    fn publish_status(&self) {
-        let fallback_count = if self.fallback_failed {
-            0
-        } else {
-            self.fallback
-                .as_ref()
-                .map_or(0, GestureFallback::device_count)
-        };
-        let denied = self.fallback.as_ref().map_or(0, |fallback| fallback.denied);
-        let session_active = self.fallback.as_ref().map(GestureFallback::session_active);
+    fn fallback_status(&self) -> FallbackStatus {
+        FallbackStatus {
+            count: if self.fallback_failed {
+                0
+            } else {
+                self.fallback
+                    .as_ref()
+                    .map_or(0, GestureFallback::device_count)
+            },
+            denied: self.fallback.as_ref().map_or(0, |fallback| fallback.denied),
+            session_active: self.fallback.as_ref().map(GestureFallback::session_active),
+            failed: self.fallback_failed,
+        }
+    }
+
+    fn publish_status(&mut self) {
+        let fallback = self.fallback_status();
+        self.published_fallback = Some(fallback);
+        let FallbackStatus {
+            count: fallback_count,
+            denied,
+            session_active,
+            ..
+        } = fallback;
         change_status(|status| {
             status.available = self.native_supported || self.fallback.is_some();
             status.native_gesture_devices = self.gesture_devices;
@@ -249,12 +313,7 @@ impl GestureEventSource {
                 && session_active != Some(false);
             status.state = if self.failed {
                 "failed"
-            } else if !self.grabbed
-                && fallback_count == 0
-                && configured_counts(&CONFIG.load().behavior().gesture_swipe)
-                    .iter()
-                    .all(|enabled| !*enabled)
-            {
+            } else if !self.grabbed && fallback_count == 0 && !self.policy.enabled {
                 "disabled"
             } else if session_active == Some(false) {
                 "suspended"
@@ -315,10 +374,8 @@ impl GestureEventSource {
         if self.fallback_failed {
             return;
         }
-        let enabled = configured_counts(&CONFIG.load().behavior().gesture_swipe)
-            .iter()
-            .any(|enabled| *enabled);
         if let Some(fallback) = &mut self.fallback {
+            let enabled = self.policy.current_enabled(&CONFIG.load());
             match fallback.poll(enabled) {
                 Ok(events) => self
                     .pending
@@ -332,7 +389,11 @@ impl GestureEventSource {
                 }
             }
         }
-        self.publish_status();
+        // A poll can change seat activity or expose a newly attached
+        // device. An unchanged poll has nothing new to publish over IPC.
+        if self.published_fallback != Some(self.fallback_status()) {
+            self.publish_status();
+        }
     }
 
     fn map_event(&mut self, event: Event) -> GestureResult<Option<BackendEvent>> {
@@ -741,6 +802,61 @@ mod tests {
         assert!(accepts_count(&counts, 5));
         assert!(accepts_count(&configured_counts(&[binding(4, "Left")]), 4));
         assert!(!configured_counts(&[]).into_iter().any(|value| value));
+    }
+
+    #[test]
+    fn unchanged_swipe_snapshots_skip_work_but_complete_reloads_cancel_the_old_policy() {
+        let first = Arc::new(Config::default());
+        let mut policy = ObservedSwipePolicy::default();
+        assert!(policy.refresh(&first));
+        let initial = first.gesture_swipe_signature();
+        assert_eq!(policy.signature, initial);
+        assert_eq!(
+            policy.enabled,
+            configured_counts(&first.behavior().gesture_swipe)
+                .into_iter()
+                .any(|v| v)
+        );
+        for _ in 0..100 {
+            assert!(!policy.refresh(&first));
+        }
+        let mut neutral = (*first).clone();
+        neutral
+            .set_value("appearance.border_px", &serde_json::json!(4))
+            .unwrap();
+        let other = Arc::new(neutral);
+        assert!(!policy.refresh(&other));
+        assert_eq!(policy.snapshot.as_ptr(), Arc::as_ptr(&other));
+        drop(other);
+        assert!(policy.snapshot.upgrade().is_none());
+        let reload = Arc::new(Config::default());
+        assert!(policy.refresh(&reload));
+        assert_ne!(policy.signature, initial);
+        assert!(policy.refresh(&first));
+        assert_eq!(policy.signature, initial);
+    }
+
+    #[test]
+    fn fallback_sees_an_intervening_policy_change_without_consuming_the_reload() {
+        let first = Arc::new(Config::default());
+        let mut policy = ObservedSwipePolicy::default();
+        assert!(policy.refresh(&first));
+        assert!(policy.current_enabled(&first));
+        // Bindings are changed by reloading a complete configuration.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        first.save_to_file(&path).unwrap();
+        let mut edited: crate::config::TomlConfig =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        edited.behavior.gesture_swipe.clear();
+        std::fs::write(&path, toml::to_string(&edited).unwrap()).unwrap();
+        let disabled = Arc::new(Config::load_from_file(&path).unwrap());
+        assert!(!policy.current_enabled(&disabled));
+        assert!(policy.enabled);
+        assert!(policy.refresh(&disabled));
+        assert!(!policy.enabled);
+        assert!(policy.current_enabled(&first));
+        assert!(policy.refresh(&first));
     }
 
     #[test]
