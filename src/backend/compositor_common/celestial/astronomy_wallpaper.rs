@@ -1198,6 +1198,9 @@ fn motion_capacity(frames: &[AstronomyFrame]) -> Option<[u32; 2]> {
 pub(super) struct AstronomyWallpaper {
     pub(super) cache: procedural_wallpaper_cache::ProceduralFrameCache,
     cached_frames: Vec<AstronomyFrame>,
+    // The last presentation remains available to compare against while the
+    // other buffer is overwritten. No textures live in these records.
+    frame_scratch: Vec<AstronomyFrame>,
     cache_refresh: bool,
     motion_buffer: procedural_wallpaper_cache::ProceduralFrameCache,
     refine: sky_motion::Refinement,
@@ -1355,13 +1358,20 @@ impl AstronomyWallpaper {
             self.active_navigation = group.into();
             return;
         }
-        let mut next = self.navigation_states.remove(group).unwrap_or_default();
+        let (key, mut next) = self
+            .navigation_states
+            .remove_entry(group)
+            .unwrap_or_else(|| (group.into(), AstronomyNavigation::default()));
         next.exchange(self);
-        let previous = std::mem::replace(&mut self.active_navigation, group.into());
+        let previous = std::mem::replace(&mut self.active_navigation, key);
         self.navigation_states.insert(previous, next);
     }
 
     fn visit_navigation(&mut self, mut visit: impl FnMut(&mut Self)) {
+        if self.navigation_states.is_empty() {
+            visit(self);
+            return;
+        }
         let original = self.active_navigation.clone();
         let groups: Vec<_> = self.navigation_states.keys().cloned().collect();
         visit(self);
@@ -1452,6 +1462,7 @@ impl AstronomyWallpaper {
 
     fn clear_presented(&mut self) {
         self.cached_frames.clear();
+        self.frame_scratch.clear();
         self.visit_navigation(|a| {
             a.presented_earth = None;
             a.presented_moon = None;
@@ -3374,30 +3385,29 @@ impl AstronomyWallpaper {
                 texture: None,
             });
         }
-        let visible: std::collections::BTreeSet<_> = self
-            .bodies
-            .iter()
-            .copied()
-            .filter(|b| {
-                !matches!(
-                    b,
-                    CelestialBody::Earth | CelestialBody::Moon | CelestialBody::Galaxy
-                )
-            })
-            .collect();
-        let removed: Vec<_> = self
-            .planet_maps
-            .keys()
-            .copied()
-            .filter(|b| !visible.contains(b))
-            .collect();
-        for body in removed {
-            if let Some(map) = self.planet_maps.remove(&body) {
-                self.retired.extend(map.texture);
+        // A covered canvas still owns its texture. Only retire maps that
+        // have left the layout, and start decoding new ones on first reveal.
+        let mut wanted = smallvec::SmallVec::<[CelestialBody; 8]>::new();
+        for &body in &self.bodies {
+            if !matches!(
+                body,
+                CelestialBody::Earth | CelestialBody::Moon | CelestialBody::Galaxy
+            ) && !wanted.contains(&body)
+            {
+                wanted.push(body);
             }
         }
-        for body in visible {
-            if !self.body_visible(body) {
+        self.planet_maps.retain(|body, map| {
+            if wanted.contains(body) {
+                true
+            } else {
+                self.retired.extend(map.texture.take());
+                false
+            }
+        });
+        wanted.sort_unstable();
+        for body in wanted {
+            if self.planet_maps.contains_key(&body) || !self.body_visible(body) {
                 continue;
             }
             self.planet_maps.entry(body).or_insert_with(|| {
@@ -3414,16 +3424,28 @@ impl AstronomyWallpaper {
         }
     }
 
+    fn select_frame_group(&mut self, group: &str, restore: &mut Option<String>) {
+        if self.active_navigation != group {
+            restore.get_or_insert_with(|| self.active_navigation.clone());
+            self.activate_navigation(group);
+        }
+    }
+
     fn material_frames(&mut self) -> Vec<AstronomyFrame> {
-        let original = self.active_navigation.clone();
-        let mut frames = Vec::with_capacity(self.draw_plan.len());
+        let mut restore = None;
+        let mut frames = std::mem::take(&mut self.frame_scratch);
+        let mut written = 0;
         for index in 0..self.draw_plan.len() {
             if !self.canvas_visible(index) {
                 continue;
             }
             let body = self.canvas_body(index);
-            let group = self.canvas_group(index).to_owned();
-            self.activate_navigation(&group);
+            let mut group = frames
+                .get_mut(written)
+                .map(|frame| std::mem::take(&mut frame.group))
+                .unwrap_or_default();
+            self.canvas_group(index).clone_into(&mut group);
+            self.select_frame_group(&group, &mut restore);
             // Galaxy has no body surface. Its camera is the panorama, so
             // Earth's decorative rotation must not dirty a stationary sky.
             let basis = if body == CelestialBody::Galaxy {
@@ -3442,7 +3464,7 @@ impl AstronomyWallpaper {
             };
             let sky = self.sky_view(self.sample_unix);
             let nebula = self.nebula.projected_view(sky);
-            frames.push(AstronomyFrame {
+            let frame = AstronomyFrame {
                 moving: self.refine.moving(&group, body)
                     || (body == CelestialBody::Galaxy
                         && (self.nebula.animated() || self.glide.is_some())),
@@ -3464,16 +3486,25 @@ impl AstronomyWallpaper {
                     .flatten(),
                 nebula,
                 nebula_blend: self.nebula.blend,
-            });
+            };
+            if written < frames.len() {
+                frames[written] = frame;
+            } else {
+                frames.push(frame);
+            }
+            written += 1;
         }
-        self.activate_navigation(&original);
+        frames.truncate(written);
+        if let Some(group) = restore {
+            self.activate_navigation(&group);
+        }
         frames
     }
 
     fn record_presented(&mut self, frames: &[AstronomyFrame]) {
-        let original = self.active_navigation.clone();
+        let mut restore = None;
         for frame in frames {
-            self.activate_navigation(&frame.group);
+            self.select_frame_group(&frame.group, &mut restore);
             if frame.body == CelestialBody::Moon {
                 self.presented_moon = Some(frame.basis);
                 self.moon_zoom.presented = Some(frame.zoom);
@@ -3490,8 +3521,20 @@ impl AstronomyWallpaper {
                 });
             }
         }
-        self.activate_navigation(&original);
+        if let Some(group) = restore {
+            self.activate_navigation(&group);
+        }
     }
+
+    fn finish_material_frames(&mut self, mut frames: Vec<AstronomyFrame>, cached: bool) {
+        self.record_presented(&frames);
+        if cached {
+            std::mem::swap(&mut self.cached_frames, &mut frames);
+            self.cache_refresh = false;
+        }
+        self.frame_scratch = frames;
+    }
+
     pub(super) fn deadline(&self, now: Instant) -> Option<Duration> {
         if !self.enabled || self.failed {
             return None;
@@ -4539,11 +4582,7 @@ impl CelestialWallpapers {
                 );
             }
         }
-        a.record_presented(&frames);
-        if cached {
-            a.cached_frames = frames;
-            a.cache_refresh = false;
-        }
+        a.finish_material_frames(frames, cached);
     }
 }
 
@@ -7069,6 +7108,73 @@ mod tests {
         let frames = a.material_frames();
         a.record_presented(&frames);
         a
+    }
+
+    #[test]
+    fn material_buffers_alternate_without_aliasing_presented_cameras_or_hidden_clips() {
+        let mut a = cadence_pair(CelestialBody::Jupiter, CelestialBody::Mars);
+        let first = a.material_frames();
+        let ptr = first.as_ptr();
+        let group = first[0].group.as_ptr();
+        a.finish_material_frames(first, true);
+        let second = a.material_frames();
+        assert_ne!(second.as_ptr(), ptr);
+        a.finish_material_frames(second, true);
+        assert!(a.update_visibility(&[(0, 0, 1920, 1080)]));
+        let next = a.material_frames();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next.as_ptr(), ptr);
+        assert_eq!(next[0].group.as_ptr(), group);
+        assert_eq!(next[0].group, "group:1");
+        assert_eq!(next[0].body, CelestialBody::Mars);
+        assert_eq!(a.cached_frames[0].group, "group:0");
+        assert_eq!(a.active_navigation, "group:0");
+        a.finish_material_frames(next, false);
+        assert_eq!(a.cached_frames.len(), 2);
+        assert_eq!(a.active_navigation, "group:0");
+        assert!(a.update_visibility(&[]));
+        let both = a.material_frames();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].body, CelestialBody::Jupiter);
+        assert_eq!(both[1].body, CelestialBody::Mars);
+        a.finish_material_frames(both, true);
+        a.clear_presented();
+        assert!(a.cached_frames.is_empty() && a.frame_scratch.is_empty());
+    }
+
+    #[test]
+    fn covered_planet_maps_survive_until_the_last_canvas_is_removed() {
+        let mut a = cadence_pair(CelestialBody::Mars, CelestialBody::Jupiter);
+        a.enabled = true;
+        a.powered = true;
+        let texture = |n| glow::NativeTexture(std::num::NonZeroU32::new(n).unwrap());
+        for (body, n) in [(CelestialBody::Mars, 4), (CelestialBody::Jupiter, 9)] {
+            a.planet_maps.insert(
+                body,
+                PlanetMap {
+                    pending: None,
+                    texture: Some(texture(n)),
+                },
+            );
+        }
+        assert!(a.update_visibility(&[(0, 0, 1920, 1080)]));
+        a.request_planet_maps();
+        assert_eq!(a.planet_maps.len(), 2);
+        assert!(a.retired.is_empty());
+        a.bodies[1] = CelestialBody::Mars;
+        a.request_planet_maps();
+        assert_eq!(a.retired, vec![texture(9)]);
+        assert_eq!(
+            a.planet_maps[&CelestialBody::Mars].texture,
+            Some(texture(4))
+        );
+        a.bodies[0] = CelestialBody::Moon;
+        a.request_planet_maps();
+        assert_eq!(a.retired, vec![texture(9)]);
+        a.bodies[1] = CelestialBody::Earth;
+        a.request_planet_maps();
+        assert!(a.planet_maps.is_empty());
+        assert_eq!(a.retired, vec![texture(9), texture(4)]);
     }
 
     #[test]

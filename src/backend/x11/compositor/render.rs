@@ -6241,10 +6241,9 @@ impl<C: CompositorConnection> Compositor<C> {
         let mut explicit_render = std::mem::take(&mut self.needs_render) || bar_wallpaper_probe;
         let mut damage_wakeup = std::mem::take(&mut self.damage_render_pending);
         let astronomy_cfg = crate::config::CONFIG.load();
-        let celestial_occluders = if matches!(
-            astronomy_cfg.behavior().wallpaper_effect.as_str(),
-            "astronomy" | "solar-system"
-        ) && !self.overview_active
+        use crate::backend::compositor_common::celestial::CelestialWallpapers;
+        let celestial_occluders = if CelestialWallpapers::enabled(astronomy_cfg.behavior())
+            && !self.overview_active
             && !self.overview_closing
             && !self.expose_active
             && self.expose_entries.is_empty()
@@ -6291,34 +6290,23 @@ impl<C: CompositorConnection> Compositor<C> {
                     .then_some((x, y, w, h))
                 })
                 .take(129)
-                .collect::<Vec<_>>()
+                .collect::<smallvec::SmallVec<[_; 16]>>()
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
-        // Wallpaper-only bar readback still needs conservative whole-output
-        // coverage, independently of each celestial renderer's visible clips.
-        let outputs: Vec<_> = self
+        let outputs = self
             .monitor_wallpapers
             .iter()
-            .take(129)
-            .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h))
-            .collect();
+            .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h));
         // Keep independently covered outputs asleep, even in mixed scenes.
         let astronomy_changed = self.celestial.prepare(
             astronomy_cfg.behavior(),
             (self.screen_w, self.screen_h),
-            &outputs,
+            outputs,
             &celestial_occluders,
             || self.graphics.wallpaper_power_allows_animation(),
         );
         drop(astronomy_cfg);
-        let astronomy_occluded =
-            crate::backend::compositor_common::animated_wallpaper::astronomy_fully_covered(
-                (self.screen_w, self.screen_h),
-                &outputs,
-                true,
-                &celestial_occluders,
-            );
         explicit_render |= astronomy_changed;
 
         // Auto-enable profiler when benchmark is running
@@ -7585,11 +7573,13 @@ impl<C: CompositorConnection> Compositor<C> {
             // until every celestial clip is drawn again. This does not resume
             // hidden animation, and ineligible probes do not request repairs.
             // Never let a PBO or pack offset make a driver write unbounded.
-            let pack_safe = self.celestial.can_sample_wallpaper()
+            let readback_ready = first_visible == 0
+                && self.celestial.can_sample_wallpaper()
                 && crate::backend::compositor_common::bar_wallpaper::sample_due(
                     key.finish(),
                     dynamic,
                 )
+                && !self.celestial.outputs_fully_occluded(&celestial_occluders)
                 && unsafe {
                     [
                         glow::PIXEL_PACK_BUFFER_BINDING,
@@ -7605,7 +7595,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 dynamic,
                 (self.screen_w, self.screen_h),
                 use_scissor.then_some(damage_scissor),
-                first_visible == 0 && !astronomy_occluded && pack_safe,
+                readback_ready,
                 |x, y, width| unsafe {
                     let mut pixel = vec![0u8; width as usize * 4];
                     self.gl.read_pixels(

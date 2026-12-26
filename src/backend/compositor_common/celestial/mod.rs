@@ -67,7 +67,7 @@ impl CelestialWallpapers {
         &mut self,
         behavior: &crate::config::BehaviorConfig,
         screen: (u32, u32),
-        monitors: &[Rect],
+        monitors: impl Iterator<Item = Rect> + Clone,
         occluders: &[Rect],
         mut power: impl FnMut() -> Option<bool>,
     ) -> bool {
@@ -76,16 +76,17 @@ impl CelestialWallpapers {
             self.needs_render = false;
             return false;
         }
-        if self.tour.as_ref().is_some_and(|t| {
-            !t.matches(behavior) || !self.matches_layout(screen, monitors.iter().copied())
-        }) {
+        if self
+            .tour
+            .as_ref()
+            .is_some_and(|t| !t.matches(behavior) || !self.matches_layout(screen, monitors.clone()))
+        {
             self.end_tour();
         }
         self.configured = configured;
         (self.screen_w, self.screen_h) = screen;
         self.monitor_rects.clear();
-        self.monitor_rects
-            .extend(monitors.iter().take(129).copied());
+        self.monitor_rects.extend(monitors.take(129));
         let tour = self.tour.take();
         let behavior = tour.as_ref().map_or(behavior, |t| &t.view);
         let astronomy =
@@ -133,6 +134,20 @@ impl CelestialWallpapers {
         let (sky, sky_live) = self.astronomy_wallpaper.bar_metric_source();
         let (solar, solar_live) = self.solar_system_wallpaper.bar_metric_source();
         ((sky, solar), sky_live || solar_live)
+    }
+
+    /// The bar samples a whole-output wallpaper image. Reuse the exact
+    /// output geometry prepared for this frame, including the overflow
+    /// sentinel, and only run the coverage sweep when a sample is due.
+    #[cfg(feature = "x11-backends")]
+    pub(crate) fn outputs_fully_occluded(&self, occluders: &[Rect]) -> bool {
+        self.configured
+            && super::animated_wallpaper::astronomy_fully_covered(
+                (self.screen_w, self.screen_h),
+                &self.monitor_rects,
+                true,
+                occluders,
+            )
     }
 
     pub(crate) fn can_sample_wallpaper(&self) -> bool {

@@ -597,22 +597,20 @@ impl WaylandCompositor {
                     is_opaque_occluder(candidate).then_some(candidate.rect)
                 })
                 .take(129)
-                .collect::<Vec<_>>()
+                .collect::<smallvec::SmallVec<[_; 16]>>()
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
         let outputs = self
             .monitor_wallpapers
             .iter()
-            .take(if enabled { 129 } else { 0 })
-            .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h))
-            .collect::<Vec<_>>();
+            .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h));
         // The KMS loop only presents while the output is powered and the
         // session is active. No X11 DPMS query is needed for this route.
         self.celestial.prepare(
             behavior,
             (self.screen_w, self.screen_h),
-            &outputs,
+            outputs,
             &occluders,
             || Some(true),
         )

@@ -419,7 +419,23 @@ mod tests {
         let sample = x.find("bar_wallpaper::sample_frame(").unwrap();
         assert!(x.find("self.celestial.draw(").unwrap() < sample);
         assert!(sample < x.find("let restoring_scene;").unwrap());
-        assert!(x.contains("first_visible == 0 && !astronomy_occluded && pack_safe"));
+        let ready = x.find("let readback_ready = first_visible == 0").unwrap();
+        let checks = &x[ready..sample];
+        assert!(checks.contains("&& self.celestial.can_sample_wallpaper()"));
+        let due = checks.find("bar_wallpaper::sample_due(").unwrap();
+        let coverage = checks
+            .find("&& !self.celestial.outputs_fully_occluded(")
+            .unwrap();
+        assert!(
+            due < coverage && coverage < checks.find("glow::PIXEL_PACK_BUFFER_BINDING").unwrap()
+        );
+        assert!(
+            x[sample..]
+                .split("|x, y, width|")
+                .next()
+                .unwrap()
+                .contains("readback_ready,")
+        );
         assert!(x.contains("std::mem::take(&mut self.needs_render) || bar_wallpaper_probe"));
         let w = include_str!("../wayland_udev/compositor/render.rs");
         let sample = w.find("bar_wallpaper::sample_frame(").unwrap();
