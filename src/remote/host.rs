@@ -15904,20 +15904,22 @@ mod tests {
 
     #[test]
     fn absolute_record_deadline_includes_flush_after_all_record_writes() {
+        // Each operation fits in one budget on its own. Only their sum
+        // exceeds it, so a fresh deadline at flush would incorrectly pass.
+        // Leave enough scheduling slack to reach flush on a busy builder.
+        let budget = Duration::from_millis(200);
         let drip = DripWriter {
             bytes: Vec::new(),
             max_chunk: usize::MAX,
-            write_delay: Duration::from_millis(8),
-            flush_delay: Duration::from_millis(30),
+            write_delay: Duration::from_millis(80),
+            flush_delay: Duration::from_millis(160),
             flushes: 0,
         };
         let mut writer = SessionWriter::new(
             DeadlineWriter::new(drip, Duration::from_secs(1)),
             [0x7c; 32],
         );
-        // One 8 ms write now carries the whole record, so the budget has to be
-        // tight enough that only the 30 ms flush can overrun it.
-        let error = write_frame_record(&mut writer, b"frame", Duration::from_millis(20))
+        let error = write_frame_record(&mut writer, b"frame", budget)
             .expect_err("flush must share the record's absolute deadline");
         assert!(matches!(
             error,
