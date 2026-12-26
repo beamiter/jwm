@@ -429,6 +429,16 @@ or interpret a late cancellation as proof that publication did not occur.
 A successful publication and failed remote release remain a distinct
 result; an uncertain publication is not a safe retry.
 
+The offers modal now supports explicit row selection by pointer, keyboard
+or accessibility action. The detail pages retain the immutable returned
+offer (not a path reconstructed from a shortened label), expose the full
+filename, Unicode code points, byte count, full content SHA-256, original
+notebook and pair paths and pair SHA-256. Returning to the same page creates
+a new action revision; an earlier row or page action cannot select again.
+A changed scope or pair is rejected at selection/navigation. The detail
+view is still read-only: Enter on an unselected dialog cannot import, and
+returning to the list or dismissal does not change the draft or files.
+
 The UI still only previews. This worker is not a background sync service,
 automatic selection, remote write, or completed two-way synchronization.
 An explicit confirmation action, draft/scope guard, independent operation

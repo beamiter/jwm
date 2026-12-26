@@ -128,7 +128,7 @@ impl Semantics {
             self.conflict_controls = None;
         }
         if let Some(Dialog::SyncPreview(view)) = &app.dialog {
-            let current = super::sync_buttons(view);
+            let current = super::sync_controls(view);
             self.sync_controls
                 .retain(|(action, _)| current.iter().any(|(_, item)| item == action));
         } else {
@@ -242,7 +242,7 @@ impl Semantics {
                 modal.set_label(view.title());
                 modal.set_description(view.message());
                 let mut ids = Vec::new();
-                for (index, (label, action)) in super::sync_buttons(view).into_iter().enumerate() {
+                for (index, (label, action)) in super::sync_controls(view).into_iter().enumerate() {
                     let Some(hit) = app.hits.iter().find(|hit| hit.action == action) else {
                         continue;
                     };
@@ -258,7 +258,7 @@ impl Semantics {
                         self.sync_controls.push((action, id));
                         id
                     };
-                    let mut node = named(Role::Button, label);
+                    let mut node = named(Role::Button, &label);
                     node.add_action(Request::Click);
                     node.set_bounds(bounds(hit.rect, scale));
                     ids.push(id);
@@ -457,7 +457,7 @@ impl Semantics {
                 return false;
             };
             if request.action != Request::Click
-                || !super::sync_buttons(view)
+                || !super::sync_controls(view)
                     .iter()
                     .any(|(_, current)| current == action)
                 || !app.hits.iter().any(|hit| hit.action == *action)
@@ -578,9 +578,16 @@ mod tests {
         let page_hits: Vec<_> = app
             .hits
             .iter()
-            .filter(|hit| matches!(hit.action, Action::SyncPage(..) | Action::SyncDismiss(_)))
+            .filter(|hit| {
+                matches!(
+                    hit.action,
+                    Action::SyncSelect(..) | Action::SyncPage(..) | Action::SyncDismiss(_)
+                )
+            })
             .collect();
-        assert_eq!(page_hits.len(), 2);
+        assert_eq!(page_hits.len(), 6);
+        assert_eq!(app.dialog_actions().len(), 6);
+        assert!(app.dialog_focus.is_none());
         for hit in page_hits {
             assert!(
                 hit.rect.x >= 0.
@@ -593,6 +600,29 @@ mod tests {
         let tree = semantics.update(&app, 1.);
         let modal = tree.nodes.iter().find(|(id, _)| *id == MODAL).unwrap();
         assert!(modal.1.description().unwrap().contains("0000 研究.md"));
+        let row = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|s| s.starts_with("查看 • 0002")))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(row, Request::Click)));
+        app.draw(&cr, 540., 360., false);
+        let details = semantics.update(&app, 1.);
+        let modal = details.nodes.iter().find(|(id, _)| *id == MODAL).unwrap();
+        assert_eq!(modal.1.label(), Some("SSH 远程笔记详情"));
+        assert!(modal.1.description().unwrap().contains("0002 研究.md"));
+        assert!(!semantics.action(&mut app, request(row, Request::Click)));
+        let back = details
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("返回列表"))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(back, Request::Click)));
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        assert!(!semantics.action(&mut app, request(row, Request::Click)));
         let next = tree
             .nodes
             .iter()

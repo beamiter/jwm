@@ -106,6 +106,8 @@ enum Action {
     SyncPreview,
     SyncOffers,
     SyncPage(u64, usize, bool),
+    SyncSelect(u64, usize, usize),
+    SyncBack(u64, usize),
     SyncDismiss(u64),
     HistoryPick(usize),
     HistoryRestore(usize),
@@ -164,13 +166,55 @@ enum Action {
 fn sync_buttons(view: &sync_preview::SyncPreview) -> Vec<(&'static str, Action)> {
     let mut buttons = Vec::new();
     if view.can_page(false) {
-        buttons.push(("上一页", Action::SyncPage(view.session, view.page(), false)));
+        buttons.push((
+            "上一页",
+            Action::SyncPage(view.session, view.revision(), false),
+        ));
     }
     if view.can_page(true) {
-        buttons.push(("下一页", Action::SyncPage(view.session, view.page(), true)));
+        buttons.push((
+            "下一页",
+            Action::SyncPage(view.session, view.revision(), true),
+        ));
+    }
+    if view.viewing_detail() {
+        buttons.push(("返回列表", Action::SyncBack(view.session, view.revision())));
     }
     buttons.push((view.button(), Action::SyncDismiss(view.session)));
     buttons
+}
+
+// The same row and footer identities drive pointer, keyboard and AccessKit.
+fn sync_rows(view: &sync_preview::SyncPreview) -> Vec<(usize, String, Action)> {
+    view.row_indices()
+        .into_iter()
+        .zip(
+            view.message()
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.starts_with("• ")),
+        )
+        .map(|(index, (line, label))| {
+            (
+                line,
+                format!("查看 {label}"),
+                Action::SyncSelect(view.session, view.revision(), index),
+            )
+        })
+        .collect()
+}
+
+fn sync_controls(view: &sync_preview::SyncPreview) -> Vec<(String, Action)> {
+    let mut controls: Vec<_> = sync_rows(view)
+        .into_iter()
+        .map(|(_, label, action)| (label, action))
+        .collect();
+    controls.extend(
+        sync_buttons(view)
+            .into_iter()
+            .map(|(label, action)| (label.into(), action)),
+    );
+    controls
 }
 
 pub(crate) enum Effect {
@@ -1580,13 +1624,38 @@ impl App {
                     // and hide a later offer or the omitted-count warning.
                     let lines: Vec<_> = message.lines().collect();
                     let height = (r.h - 124.).max(1.) / lines.len().max(1) as f64;
+                    let rows = match &dialog {
+                        Dialog::SyncPreview(view) => sync_rows(view),
+                        _ => vec![],
+                    };
                     for (i, line) in lines.iter().enumerate() {
                         let rect =
                             Rect::new(r.x + 24., r.y + 56. + i as f64 * height, r.w - 48., height);
                         let _ = cr.save();
                         cr.rectangle(rect.x, rect.y, rect.w, rect.h);
                         cr.clip();
-                        ui::text(cr, line, rect, 12., ui::muted());
+                        if let Some((_, label, action)) =
+                            rows.iter().find(|(line, _, _)| *line == i)
+                        {
+                            self.text_button(cr, rect, label, action.clone(), false);
+                        } else if matches!(&dialog, Dialog::SyncPreview(view) if view.viewing_detail())
+                        {
+                            // Identity details must never be ellipsized by Pango
+                            // (including under a large configured font).
+                            let layout = ui::layout(cr, line, 12., rect.w, false);
+                            layout.set_ellipsize(pango::EllipsizeMode::None);
+                            layout.set_width(-1);
+                            let (w, h) = layout.pixel_size();
+                            let scale = (rect.w / f64::from(w.max(1)))
+                                .min(rect.h / f64::from(h.max(1)))
+                                .min(1.);
+                            ui::color(cr, ui::muted());
+                            cr.translate(rect.x, rect.y + (rect.h - f64::from(h) * scale) / 2.);
+                            cr.scale(scale, scale);
+                            pangocairo::functions::show_layout(cr, &layout);
+                        } else {
+                            ui::text(cr, line, rect, 12., ui::muted());
+                        }
                         let _ = cr.restore();
                     }
                 } else {
@@ -1690,7 +1759,7 @@ impl App {
                 vec![Action::Cancel, Action::Overwrite(path.clone(), *close)]
             }
             Some(Dialog::Error(_)) => vec![Action::Cancel],
-            Some(Dialog::SyncPreview(view)) => sync_buttons(view)
+            Some(Dialog::SyncPreview(view)) => sync_controls(view)
                 .into_iter()
                 .map(|(_, action)| action)
                 .collect(),
@@ -2234,6 +2303,24 @@ impl App {
                     && view.session == session
                 {
                     view.turn_page(expected, next);
+                    self.dialog_focus = None;
+                    self.hits.clear();
+                }
+            }
+            Action::SyncSelect(session, revision, index) => {
+                if let Some(Dialog::SyncPreview(view)) = &mut self.dialog
+                    && view.session == session
+                    && view.select(revision, index)
+                {
+                    self.dialog_focus = None;
+                    self.hits.clear();
+                }
+            }
+            Action::SyncBack(session, revision) => {
+                if let Some(Dialog::SyncPreview(view)) = &mut self.dialog
+                    && view.session == session
+                    && view.back(revision)
+                {
                     self.dialog_focus = None;
                     self.hits.clear();
                 }
