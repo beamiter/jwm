@@ -6,7 +6,6 @@ use crate::{
     storage_tools::{
         Language, Panel, Progress, ProgressSlot, Root, Summary, icon_button, single_line,
     },
-    transfer_progress::format_bytes,
 };
 use gtk4::{self as gtk, prelude::*};
 use jwm_content_ui::{accessibility, forms, results::ResultList};
@@ -323,7 +322,11 @@ fn distribution(
         let index = category.index();
         let label = &labels[index];
         let value = values[index];
-        let quantity = format!("{} · {}", format_bytes(value), percentage(value, total));
+        let quantity = format!(
+            "{} · {}",
+            panel.lang.size_text(value),
+            percentage(value, total)
+        );
         let full = format!("{}  {quantity}", category.label(panel.lang));
         label.set_label(&full);
         label.set_tooltip_text(Some(&full));
@@ -397,7 +400,7 @@ fn space_row(
         let label = display_native_name(&child.name);
         name.set_text(&label);
         name.set_tooltip_text(Some(&label));
-        let size = format!("{} · {}", format_bytes(bytes), percentage(bytes, total));
+        let size = format!("{} · {}", lang.size_text(bytes), percentage(bytes, total));
         let text = if kind == FileKind::Directory {
             match lang {
                 Language::Chinese => format!("{} 个文件 · {size}", bucket.files),
@@ -416,8 +419,8 @@ pub(super) fn present(panel: &Rc<Panel>, data: SpaceReport) {
     let report = Arc::new(data);
     let lang = panel.lang;
     for (label, text) in panel.metrics.iter().zip([
-        format_bytes(report.total.bytes.logical).to_string(),
-        format_bytes(report.total.bytes.allocated).to_string(),
+        lang.size_text(report.total.bytes.logical),
+        lang.size_text(report.total.bytes.allocated),
         report.total.files.to_string(),
     ]) {
         label.set_label(&text);
@@ -428,8 +431,14 @@ pub(super) fn present(panel: &Rc<Panel>, data: SpaceReport) {
     chart.set_content_height(12);
     chart.set_widget_name("jwm-space-graph");
     panel.body.append(&chart);
-    let legend = gtk::Grid::builder()
-        .column_homogeneous(true)
+    // Let long translations and large text reflow as a whole. Ellipsizing
+    // a category in the middle can hide its quantity on narrow windows.
+    let legend = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .focusable(false)
+        .homogeneous(true)
+        .min_children_per_line(1)
+        .max_children_per_line(3)
         .column_spacing(8)
         .row_spacing(4)
         .build();
@@ -439,12 +448,15 @@ pub(super) fn present(panel: &Rc<Panel>, data: SpaceReport) {
         let dot = gtk::Label::new(Some("●"));
         dot.add_css_class("jwm-tag-dot");
         dot.add_css_class(category.css_class());
-        let label = single_line();
+        let label = gtk::Label::builder().xalign(0.0).hexpand(true).build();
         label.add_css_class("jwm-numeric");
         item.append(&dot);
         item.append(&label);
-        let i = category.index() as i32;
-        legend.attach(&item, i % 3, i / 3, 1, 1);
+        let cell = gtk::FlowBoxChild::builder()
+            .child(&item)
+            .focusable(false)
+            .build();
+        legend.insert(&cell, -1);
         label
     });
     panel.body.append(&legend);

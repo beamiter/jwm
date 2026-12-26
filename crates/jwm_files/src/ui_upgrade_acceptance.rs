@@ -6,6 +6,7 @@
 //! - Dual-Pane (F3) stateful toggle, editable path bar, and Swap Panes
 //! - Unified Activity / Task Center popover
 //! - Enhanced Batch Rename (regex capture groups + case + date + keep-ext)
+pub(crate) mod private_input;
 mod storage;
 
 use crate::row_model::FileRowModel;

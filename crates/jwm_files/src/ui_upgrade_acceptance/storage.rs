@@ -1,45 +1,14 @@
 //! End-to-end tests for read-only disk usage and duplicate browsing.
+use super::private_input::PrivateInput;
 use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::process::Command;
 
-fn xdotool(args: &[&str]) -> String {
-    let output = Command::new("timeout")
-        .args(["5s", "xdotool"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "xdotool {args:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-/// The script explicitly supplies an isolated Xvfb display. A GTK-only run
-/// never sends events to the desktop.
-fn focus_private_x11(window: &gtk::Window) -> Option<String> {
-    let display = std::env::var("JWM_FILE_STORAGE_PRIVATE_DISPLAY").ok()?;
-    assert!(
-        display
-            .strip_prefix(':')
-            .and_then(|d| d.parse::<u32>().ok())
-            .is_some_and(|d| d > 0)
-    );
-    assert_eq!(std::env::var("DISPLAY"), Ok(display));
-    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
-    let pid = std::process::id().to_string();
-    let ids = xdotool(&["search", "--onlyvisible", "--pid", &pid]);
-    let id = ids
-        .lines()
-        .find(|id| window.title().as_deref() == Some(xdotool(&["getwindowname", id]).as_str()))
-        .unwrap_or_else(|| panic!("no X11 window for {:?}", window.title()));
-    xdotool(&["windowfocus", "--sync", id]);
-    until(|| window.is_active(), "active X11 storage window");
-    Some(id.to_owned())
-}
+const DISPLAY_GUARD: &str = "JWM_FILE_STORAGE_PRIVATE_DISPLAY";
 
 fn key(window: &gtk::Window, chord: &str, fallback: impl FnOnce()) {
-    if focus_private_x11(window).is_some() {
-        xdotool(&["key", "--clearmodifiers", chord]);
+    if let Some(input) = PrivateInput::focus(window, DISPLAY_GUARD) {
+        input.key(chord);
     } else {
         fallback();
     }
@@ -140,25 +109,25 @@ fn native_storage_tools_filter_all_rows_and_reveal_verified_native_names() {
     assert!(physical.is_active());
     copy.emit_clicked();
     assert_eq!(read_clipboard(&window), large.to_str().unwrap());
-    if let Some(id) = focus_private_x11(&window) {
-        until(
-            || logical.is_mapped() && logical.width() > 0,
-            "mapped size control",
-        );
-        let bounds = logical.compute_bounds(&window).unwrap();
-        let (tx, ty) = window.surface_transform();
-        let scale = f64::from(window.scale_factor());
-        let x = (((bounds.x() + bounds.width() * 0.5) as f64 - tx) * scale).round() as i32;
-        let y = (((bounds.y() + bounds.height() * 0.5) as f64 - ty) * scale).round() as i32;
-        xdotool(&[
-            "mousemove",
-            "--window",
-            &id,
-            &x.to_string(),
-            &y.to_string(),
-            "click",
-            "1",
-        ]);
+    window.set_default_size(560, 500);
+    let legend: gtk::FlowBox = named(window.upcast_ref(), "jwm-files-space-categories");
+    until(
+        || legend.is_mapped() && (1..560).contains(&legend.width()),
+        "compact size legend",
+    );
+    let captions = descendants(legend.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+        .filter(|label| label.text().contains('%'))
+        .collect::<Vec<_>>();
+    assert_eq!(captions.len(), 6);
+    for label in captions {
+        assert!(label.is_mapped() && !label.layout().is_ellipsized());
+        let bounds = label.compute_bounds(&legend).unwrap();
+        assert!(bounds.x() >= 0. && bounds.x() + bounds.width() <= legend.width() as f32 + 1.);
+    }
+    if let Some(input) = PrivateInput::focus(&window, DISPLAY_GUARD) {
+        input.click(&logical);
     } else {
         logical.set_active(true);
     }

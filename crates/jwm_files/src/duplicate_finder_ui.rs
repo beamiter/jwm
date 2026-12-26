@@ -6,7 +6,6 @@ use crate::{
     storage_tools::{
         Language, Panel, Progress, ProgressSlot, Root, Summary, icon_button, single_line,
     },
-    transfer_progress::format_bytes,
 };
 use gtk4::{self as gtk, prelude::*};
 use jwm_content_ui::results::ResultList;
@@ -245,8 +244,8 @@ fn group_row(report: Arc<DuplicateReport>, lang: Language) -> (gtk::Box, impl Fn
     (row, move |key| {
         let group = &report.groups[key as usize];
         let count = group.members.len();
-        let size = format_bytes(group.bytes);
-        let extra = format_bytes(group.extra_bytes());
+        let size = lang.size_text(group.bytes);
+        let extra = lang.size_text(group.extra_bytes());
         let index = key + 1;
         let file = group.members[0].relative.file_name().unwrap_or_default();
         let label = format!("#{index} · {}", display_native_name(file));
@@ -306,7 +305,7 @@ pub(super) fn present(panel: &Rc<Panel>, data: DuplicateReport) {
     for (label, text) in panel.metrics.iter().zip([
         report.groups.len().to_string(),
         report.duplicate_copies().to_string(),
-        format_bytes(report.total_extra_bytes()).to_string(),
+        lang.size_text(report.total_extra_bytes()),
     ]) {
         label.set_text(&text);
     }

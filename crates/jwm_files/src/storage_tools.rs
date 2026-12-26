@@ -43,6 +43,17 @@ impl Language {
             Self::English => en,
         }
     }
+
+    pub(super) fn size_text(self, bytes: u64) -> String {
+        // Gtk's preferred language may differ from GLib's LC_MESSAGES,
+        // especially under C.UTF-8. Match the rest of the panel for bytes.
+        match (self, bytes) {
+            (_, 1024..) => crate::transfer_progress::format_bytes(bytes).to_string(),
+            (Self::Chinese, _) => format!("{bytes} 字节"),
+            (Self::English, 1) => "1 byte".into(),
+            (Self::English, _) => format!("{bytes} bytes"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,7 +183,7 @@ impl Panel {
             Tool::Duplicates => (
                 "jwm-files-duplicate-finder",
                 lang.text("重复文件查找", "Duplicate files"),
-                lang.text("筛选路径或 SHA-256（至少 8 位）", "Filter by path or SHA-256 (8+ digits)"),
+                lang.text("筛选路径或 SHA-256（至少 8 位）", "Path or SHA-256 (8+ hex digits)"),
                 [
                     ("jwm-files-dup-groups", lang.text("重复组", "Groups")),
                     ("jwm-files-dup-copies", lang.text("额外副本", "Extra copies")),
@@ -719,6 +730,10 @@ mod tests {
         assert_eq!(label(["zh_CN.UTF-8", "en", "C"]), "空间");
         assert_eq!(label(["en_GB@var", "zh", "C"]), "Storage");
         assert_eq!(label(["C.UTF-8", "C", ""]), "空间");
+        assert_eq!(Language::English.size_text(1), "1 byte");
+        assert_eq!(Language::English.size_text(0), "0 bytes");
+        assert_eq!(Language::Chinese.size_text(0), "0 字节");
+        assert_eq!(Language::Chinese.size_text(1023), "1023 字节");
     }
 
     #[test]

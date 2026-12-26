@@ -1359,6 +1359,7 @@
     background-color: @jwm_surface_card;
 }
 .jwm-space-analyzer .jwm-storage-list listview { background: transparent; }
+.jwm-space-analyzer #jwm-files-space-categories flowboxchild { padding: 0; }
 .jwm-space-analyzer .jwm-storage-list row {
     border-radius: 8px;
     padding: 0;

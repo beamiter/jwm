@@ -1,9 +1,6 @@
 //! Worker registration, scan status and progress shared by both storage tools.
 use super::{Language, Panel, Tool};
-use crate::{
-    device_release, duplicate_finder_ui as duplicates, space_analyzer_ui as space,
-    transfer_progress::format_bytes,
-};
+use crate::{device_release, duplicate_finder_ui as duplicates, space_analyzer_ui as space};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, DirectoryUsageError, ListError, display_native_name};
 use std::{
@@ -68,8 +65,8 @@ impl Progress {
                 let stage = language.text("完整校验", "Verifying file");
                 format!(
                     "{stage} #{file} · {} / {}",
-                    format_bytes(done),
-                    format_bytes(bytes)
+                    language.size_text(done),
+                    language.size_text(bytes)
                 )
             }
         }
