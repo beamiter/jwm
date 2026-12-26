@@ -1,5 +1,7 @@
+mod listed;
 mod wave;
 
+pub use listed::{ChildCounts, DIRECTORY_PREVIEW_LIMIT, ListedDetails};
 pub use wave::{WAVE_PREVIEW_BYTE_LIMIT, WavePreview};
 
 use crate::{Cancellation, DirectoryHandle, FileIdentity, FileKind};

@@ -178,6 +178,10 @@ pub fn visit_directory_usage(
     )
 }
 
+pub(crate) fn allocated_bytes(stat: &fs::Stat) -> Option<u64> {
+    u64::try_from(stat.st_blocks).ok()?.checked_mul(512)
+}
+
 impl DirectoryUsage {
     fn skip(&mut self) {
         self.skipped += 1;
@@ -185,13 +189,9 @@ impl DirectoryUsage {
     }
 
     fn add_bytes(&mut self, stat: &fs::Stat) -> Option<UsageBytes> {
-        let logical = u64::try_from(stat.st_size).ok();
-        let allocated = u64::try_from(stat.st_blocks)
-            .ok()
-            .and_then(|blocks| blocks.checked_mul(512));
         let bytes = UsageBytes {
-            logical: logical?,
-            allocated: allocated?,
+            logical: u64::try_from(stat.st_size).ok()?,
+            allocated: allocated_bytes(stat)?,
         };
         let logical = self.logical_bytes.checked_add(bytes.logical)?;
         let allocated = self.allocated_bytes.checked_add(bytes.allocated)?;

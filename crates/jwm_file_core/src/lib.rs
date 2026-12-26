@@ -192,10 +192,10 @@ pub use permissions::{
 };
 #[cfg(target_os = "linux")]
 pub use preview::{
-    IMAGE_PREVIEW_BYTE_LIMIT, ImageDiskCache, ImagePreview, PreviewDecodeTimings, PreviewError,
-    PreviewFormat, PreviewSize, PreviewSource, PreviewVersion, SizedImagePreview,
-    TEXT_PREVIEW_LIMIT, TextPreview, WAVE_PREVIEW_BYTE_LIMIT, WavePreview, decode_preview_image,
-    decode_preview_text, open_indexed_preview,
+    ChildCounts, DIRECTORY_PREVIEW_LIMIT, IMAGE_PREVIEW_BYTE_LIMIT, ImageDiskCache, ImagePreview,
+    ListedDetails, PreviewDecodeTimings, PreviewError, PreviewFormat, PreviewSize, PreviewSource,
+    PreviewVersion, SizedImagePreview, TEXT_PREVIEW_LIMIT, TextPreview, WAVE_PREVIEW_BYTE_LIMIT,
+    WavePreview, decode_preview_image, decode_preview_text, open_indexed_preview,
 };
 #[cfg(target_os = "linux")]
 pub use rename::{RenameError, RenameReceipt};
