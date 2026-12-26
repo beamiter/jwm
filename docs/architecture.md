@@ -291,8 +291,11 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
 - JWM owns a process-lifetime level-triggered epoll hub registered once by each
   X11 loop. It nests IPC's listener/client epoll and dynamically added per-bar
   command eventfds, so IPC reconnects and monitor hotplug do not mutate calloop
-  registrations. IPC uses an eventfd for userspace-only fairness continuation
-  and conditional `EPOLLOUT`; xbar's command notifier preserves the futex wire
+  registrations. IPC polls clients with a kernel event or buffered work,
+  sharing one budget per client across both sources. It uses an eventfd to
+  resume buffered frames and enables `EPOLLOUT` only for pending writes.
+  If readiness tracking fails, it resumes polling all connected clients.
+  The xbar command notifier preserves the futex wire
   protocol while bridging bar-to-WM commands to eventfd. Source eventfds and
   rings are drained before the aggregate ready list, and bar teardown removes
   its interest before destroying the ring and joining the waiter thread.

@@ -311,7 +311,12 @@ impl IpcClient {
     /// Extract up to `limit` complete frames without shifting the buffer.
     /// `scan_pos` resumes at the first uninspected byte, so fragmented frames
     /// and complete overflow frames are each scanned only once.
-    fn take_complete_messages(&mut self, limit: usize, messages: &mut Vec<Vec<u8>>) {
+    fn take_complete_messages<T>(
+        &mut self,
+        limit: usize,
+        messages: &mut Vec<T>,
+        decode: fn(&[u8]) -> T,
+    ) {
         debug_assert!(messages.len() < limit);
         let mut line_start = self.buf_start;
         let mut scan_pos = self.scan_pos.max(line_start);
@@ -326,9 +331,7 @@ impl IpcClient {
             line_start = scan_pos + 1;
             scan_pos = line_start;
             if !line.is_empty() {
-                // Keep wire bytes intact: lossy UTF-8 decoding could turn an
-                // invalid command or argument into a different valid string.
-                messages.push(line.to_vec());
+                messages.push(decode(line));
                 if messages.len() == limit {
                     break;
                 }
@@ -360,14 +363,24 @@ impl IpcClient {
         }
     }
 
-    /// Try to read available data. Returns complete newline-delimited messages
-    /// together with the number of bytes read from the socket. The caller's
-    /// limits are clamped to the existing per-client limits.
+    #[cfg(test)]
     fn read_messages(
         &mut self,
         message_budget: usize,
         read_byte_budget: usize,
     ) -> (io::Result<Vec<Vec<u8>>>, usize) {
+        self.read_frames(message_budget, read_byte_budget, <[u8]>::to_vec)
+    }
+
+    /// Decode each frame from the input buffer before compacting it, avoiding
+    /// a temporary allocation and copy per frame. Keep parse errors in the
+    /// batch so they consume the same budget and retain their reply order.
+    fn read_frames<T>(
+        &mut self,
+        message_budget: usize,
+        read_byte_budget: usize,
+        decode: fn(&[u8]) -> T,
+    ) -> (io::Result<Vec<T>>, usize) {
         let message_limit = message_budget.min(MAX_MESSAGES_PER_POLL);
         let read_byte_limit = read_byte_budget.min(MAX_READ_BYTES_PER_POLL);
         if message_limit == 0 {
@@ -377,14 +390,14 @@ impl IpcClient {
         // Drain already-buffered complete frames first. This is important when
         // the previous tick stopped at the message fairness limit.
         let mut messages = Vec::new();
-        self.take_complete_messages(message_limit, &mut messages);
+        self.take_complete_messages(message_limit, &mut messages, decode);
         self.compact_input_buffer();
         if messages.len() == message_limit {
             return (Ok(messages), 0);
         }
 
         if self.read_closed {
-            self.take_unterminated_final_frame(message_limit, &mut messages);
+            self.take_unterminated_final_frame(message_limit, &mut messages, decode);
             let result = if messages.is_empty() {
                 Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -431,9 +444,9 @@ impl IpcClient {
             }
         }
 
-        self.take_complete_messages(message_limit, &mut messages);
+        self.take_complete_messages(message_limit, &mut messages, decode);
         self.compact_input_buffer();
-        self.take_unterminated_final_frame(message_limit, &mut messages);
+        self.take_unterminated_final_frame(message_limit, &mut messages, decode);
         let result = if messages.is_empty() && self.read_closed {
             Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -449,7 +462,12 @@ impl IpcClient {
     /// completed, so they are the peer's last frame, like the final line of a
     /// file without a trailing newline. Delivering it gets the peer a reply
     /// (a parse error if it was truncated) instead of dropping it silently.
-    fn take_unterminated_final_frame(&mut self, limit: usize, messages: &mut Vec<Vec<u8>>) {
+    fn take_unterminated_final_frame<T>(
+        &mut self,
+        limit: usize,
+        messages: &mut Vec<T>,
+        decode: fn(&[u8]) -> T,
+    ) {
         if !self.read_closed || messages.len() >= limit || self.buf_start == self.buf.len() {
             return;
         }
@@ -458,7 +476,7 @@ impl IpcClient {
         // budget left every complete frame has already been consumed.
         debug_assert!(!tail.contains(&b'\n'));
         if !tail.trim_ascii().is_empty() {
-            messages.push(tail.to_vec());
+            messages.push(decode(tail));
         }
         self.buf_start = self.buf.len();
         self.scan_pos = self.buf.len();
@@ -566,6 +584,15 @@ impl IpcClient {
         (self.read_closed && self.buf_start < self.buf.len())
             || self.buf[self.scan_pos.max(self.buf_start)..].contains(&b'\n')
     }
+}
+
+fn parse_ipc_frame(bytes: &[u8]) -> serde_json::Result<IpcMessage> {
+    // Validate the entire frame, including extension fields skipped by
+    // serde's IgnoredAny visitor. Never substitute invalid command bytes.
+    let line = std::str::from_utf8(bytes).map_err(|error| {
+        serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, error))
+    })?;
+    serde_json::from_str(line)
 }
 
 /// Write the pending suffix without shifting it after every partial write.
@@ -806,14 +833,16 @@ impl IpcReadiness {
 
     /// Consume the inner epoll ready list and the userspace-continuation
     /// eventfd. Socket I/O immediately afterwards clears level readiness.
-    fn drain(&mut self) -> io::Result<()> {
-        self.epoll.wait(&mut self.events, 0u8).map_err(errno_io)?;
-        match self.continuation.read() {
-            Ok(_) | Err(Errno::EAGAIN) => {}
-            Err(error) => return Err(errno_io(error)),
+    fn drain(&mut self) -> io::Result<&[EpollEvent]> {
+        let count = self.epoll.wait(&mut self.events, 0u8).map_err(errno_io)?;
+        if self.continuation_armed {
+            match self.continuation.read() {
+                Ok(_) | Err(Errno::EAGAIN) => {}
+                Err(error) => return Err(errno_io(error)),
+            }
+            self.continuation_armed = false;
         }
-        self.continuation_armed = false;
-        Ok(())
+        Ok(&self.events[..count])
     }
 
     /// Re-publish work that is already buffered in userspace. After a
@@ -942,13 +971,44 @@ impl IpcServer {
         self.readiness_healthy
     }
 
-    fn drain_readiness(&mut self) {
-        if let Some(readiness) = self.readiness.as_mut()
-            && let Err(error) = readiness.drain()
-        {
-            self.readiness_healthy = false;
-            warn!("[ipc] could not drain readiness hub: {error}");
+    /// Only touch sockets with a kernel event or work left in userspace.
+    /// A partial frame with no new bytes can wait for the next read event.
+    fn clients_to_poll(&mut self) -> Vec<u64> {
+        if let Some(readiness) = self.readiness.as_mut() {
+            match readiness.drain() {
+                Ok(events) if self.readiness_healthy => {
+                    // The listener and continuation eventfd have no client entry.
+                    let mut ids: Vec<_> = events
+                        .iter()
+                        .map(EpollEvent::data)
+                        .filter(|id| self.clients.contains_key(id))
+                        .collect();
+                    ids.extend(self.clients.iter().filter_map(|(&id, client)| {
+                        // Finish scanning any bytes left behind at a budget
+                        // boundary once. A scanned partial line stays idle.
+                        (client.scan_pos < client.buf.len()
+                            || (client.read_closed && client.buf_start < client.buf.len())
+                            || !client.deferred_errors.is_empty()
+                            || (client.has_pending_output() && !client.writable_interest))
+                            .then_some(id)
+                    }));
+                    // A socket can have both a buffered frame and a new event.
+                    // It must receive only one per-client budget in this tick.
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return ids;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.readiness_healthy = false;
+                    warn!("[ipc] could not drain readiness hub: {error}");
+                }
+            }
         }
+        // Some clients may not be registered after a readiness failure.
+        let mut ids: Vec<_> = self.clients.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Accept any pending connections.
@@ -1001,11 +1061,9 @@ impl IpcServer {
     ///
     /// [`respond`]: Self::respond
     pub fn poll_clients(&mut self) -> Vec<IncomingIpc> {
-        self.drain_readiness();
         let mut incoming = Vec::new();
         let mut dead = Vec::new();
-        let mut client_ids: Vec<_> = self.clients.keys().copied().collect();
-        client_ids.sort_unstable();
+        let mut client_ids = self.clients_to_poll();
         if client_ids.is_empty() {
             return incoming;
         }
@@ -1026,6 +1084,8 @@ impl IpcServer {
 
             // Advance before doing I/O so a disconnect or parse failure cannot
             // pin the round-robin cursor to this client.
+            // Wrap within this snapshot so newly accepted high IDs cannot
+            // indefinitely cut ahead of buffered clients after a full round.
             self.next_poll_client = client_ids[(index + 1) % client_ids.len()];
             let Some(client) = self.clients.get_mut(&id) else {
                 continue;
@@ -1040,7 +1100,7 @@ impl IpcServer {
             let remaining_messages = MAX_TOTAL_MESSAGES_PER_POLL - messages_seen;
             let remaining_bytes = MAX_TOTAL_READ_BYTES_PER_POLL - bytes_read;
             let (result, client_bytes_read) =
-                client.read_messages(remaining_messages, remaining_bytes);
+                client.read_frames(remaining_messages, remaining_bytes, parse_ipc_frame);
             bytes_read += client_bytes_read;
             debug_assert!(bytes_read <= MAX_TOTAL_READ_BYTES_PER_POLL);
 
@@ -1050,17 +1110,7 @@ impl IpcServer {
                     // malformed input cannot bypass the global work budget.
                     messages_seen += lines.len();
                     debug_assert!(messages_seen <= MAX_TOTAL_MESSAGES_PER_POLL);
-                    for line in lines {
-                        // Validate the entire frame, including extension fields
-                        // skipped by serde's IgnoredAny visitor.
-                        let parsed = std::str::from_utf8(&line)
-                            .map_err(|error| {
-                                serde_json::Error::io(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    error,
-                                ))
-                            })
-                            .and_then(serde_json::from_str::<IpcMessage>);
+                    for parsed in lines {
                         let message = match parsed {
                             Ok(IpcMessage::Command(cmd)) => IncomingIpc::Command {
                                 client_id: id,
@@ -1400,6 +1450,63 @@ mod tests {
         assert_eq!(second.len(), 7);
         assert!(!server.clients[&7].has_buffered_frame());
         assert!(!fd_is_readable(&readiness));
+    }
+
+    #[test]
+    fn readiness_excludes_idle_clients_and_waits_for_fragment_completion() {
+        let mut server = make_test_server();
+        let _idle = attach_test_client(&mut server, 1);
+        let mut active = attach_test_client(&mut server, 2);
+        assert!(server.clients_to_poll().is_empty());
+
+        active.write_all(b"{\"query\":").unwrap();
+        assert_eq!(server.clients_to_poll(), [2]);
+        assert!(server.poll_clients().is_empty());
+        assert!(server.clients_to_poll().is_empty());
+
+        active.write_all(b"\"get_version\"}\n").unwrap();
+        assert!(matches!(server.poll_clients().as_slice(),
+            [IncomingIpc::Query { client_id: 2, name, .. }] if name == "get_version"));
+        assert!(server.clients_to_poll().is_empty());
+    }
+
+    #[test]
+    fn buffered_and_new_input_share_one_client_budget() {
+        let mut server = make_test_server();
+        let mut peer = attach_test_client(&mut server, 7);
+        peer.write_all(&query_payload(MAX_MESSAGES_PER_POLL * 2))
+            .unwrap();
+        assert_eq!(server.poll_clients().len(), MAX_MESSAGES_PER_POLL);
+        peer.write_all(&query_payload(1)).unwrap();
+        assert_eq!(server.poll_clients().len(), MAX_MESSAGES_PER_POLL);
+        assert_eq!(server.poll_clients().len(), 1);
+        assert!(server.poll_clients().is_empty());
+    }
+
+    #[test]
+    fn partial_tail_after_budget_is_scanned_once_and_then_sleeps() {
+        let mut server = make_test_server();
+        let mut peer = attach_test_client(&mut server, 8);
+        let mut batch = query_payload(MAX_MESSAGES_PER_POLL);
+        batch.extend_from_slice(b"{\"query\":");
+        peer.write_all(&batch).unwrap();
+        assert_eq!(server.poll_clients().len(), MAX_MESSAGES_PER_POLL);
+        assert!(server.poll_clients().is_empty());
+        assert_eq!(server.clients[&8].scan_pos, server.clients[&8].buf.len());
+        assert!(server.clients_to_poll().is_empty());
+        peer.write_all(b"\"get_tags\"}\n").unwrap();
+        assert_eq!(server.poll_clients().len(), 1);
+    }
+
+    #[test]
+    fn degraded_readiness_still_polls_unregistered_clients() {
+        let mut server = make_test_server();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        server.clients.insert(4, IpcClient::new(socket).unwrap());
+        server.readiness_healthy = false;
+        peer.write_all(&query_payload(1)).unwrap();
+        assert_eq!(server.poll_clients().len(), 1);
+        assert!(!server.readiness_is_healthy());
     }
 
     #[test]
@@ -1894,6 +2001,27 @@ mod tests {
         assert_eq!(buffered_bytes, MAX_TOTAL_READ_BYTES_PER_POLL);
         assert!(buffered_bytes <= MAX_TOTAL_READ_BYTES_PER_POLL);
         assert_eq!(server.next_poll_client, 5);
+    }
+
+    #[test]
+    fn new_connections_cannot_cut_ahead_after_a_full_round() {
+        let mut server = make_test_server();
+        let count = (MAX_TOTAL_MESSAGES_PER_POLL / MAX_MESSAGES_PER_POLL) as u64;
+        let mut peers = Vec::new();
+        for id in 1..=count {
+            let mut peer = attach_test_client(&mut server, id);
+            peer.write_all(&query_payload(MAX_MESSAGES_PER_POLL + 1))
+                .unwrap();
+            peers.push(peer);
+        }
+        assert_eq!(server.poll_clients().len(), MAX_TOTAL_MESSAGES_PER_POLL);
+        let mut newcomer = attach_test_client(&mut server, count + 1);
+        newcomer.write_all(&query_payload(1)).unwrap();
+        let incoming = server.poll_clients();
+        assert_eq!(
+            incoming.iter().map(client_id_of).collect::<Vec<_>>(),
+            (1..=count + 1).collect::<Vec<_>>()
+        );
     }
 
     #[test]
