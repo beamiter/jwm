@@ -268,6 +268,63 @@ for es in (False, True):
                     "mean_frame_ms": sum(steady) / len(steady),
                     "p95_frame_ms": sorted(steady)[int(len(steady) * 0.95)]}
 
+    # A foreground screen must redden the distant sky itself. Inject a
+    # uniform density inside a known slab, keeping the production integrator,
+    # ray bounds, partial first cell and embedded source kernel.
+    probe_source = source.split("void main() {", 1)[0]
+    field = "vec4 cosmic_nebula_field(vec3 q, int target) {"
+    assert field in probe_source
+    probe_source = probe_source.replace(field, field + """
+    return vec4(0.,abs(q.z)<.5 ? .4 : 0.,0.,0.);
+""") + """
+void main() {
+    int i=int(gl_FragCoord.x);
+    vec3 light;
+    if(i<3) {
+        // A full chord, a ray starting inside and a grazing miss.
+        vec3 eye=vec3(i==2 ? 1.1 : 0.,0.,i==1 ? 0.78*.23 : 2.);
+        light=nebula_march(eye,vec3(0.,0.,-1.),0,vec3(1.),false);
+    } else {
+        // One bright procedural source in Orion. Compare angular profiles
+        // on the same ray at two depths, then add dust within its own cell.
+        vec3 cell=vec3(-2.,0.,0.);
+        vec4 rnd=nebula_random(nebula_cell(cell));
+        float depth=i==4 ? .2 : 1.;
+        vec3 p=(cell+.34+.32*rnd.xyz)/7.;
+        p.x+=depth*(i==5 ? .01 : .0021);
+        vec3 extinction=i==6 ? vec3(5.,10.,20.) : vec3(0.);
+        light=nebula_stars(p,vec3(1.,1.,.78),vec3(0.,0.,-1.),.08,
+                           depth,.0008,extinction,0)*.25;
+    }
+    frag_color=vec4(light,1.);
+}
+"""
+    probe = gl("glCreateProgram", U, [])()
+    probe_fragment = compile_shader(probe_source, 0x8B30)
+    for shader in (vertex, probe_fragment):
+        gl("glAttachShader", None, [U, U])(probe, shader)
+    gl("glLinkProgram", None, [U])(probe)
+    gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(probe, 0x8B82, C.byref(good))
+    assert good.value
+    gl("glUseProgram", None, [U])(probe)
+    gl("glViewport", None, [I, I, I, I])(0, 0, 7, 1)
+    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+    data = (C.c_ubyte * 28)()
+    gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, 7, 1, 0x1908, 0x1401, data)
+    rgb = [data[i:i+3] for i in range(0, 28, 4)]
+    for sample, path in zip(rgb[:3], [1, .73, 0]):
+        for value, extinction in zip(sample, (2.25, 3.3, 4.7)):
+            assert abs(value - 255 * math.exp(-.4 * extinction * .78 * path)) <= 1, (api, "dust column", rgb)
+    assert max(rgb[5]) == 0 and 15 < min(rgb[3]) <= max(rgb[3]) < 254, (api, "star extent", rgb)
+    for far, near, behind, coeff in zip(rgb[3], rgb[4], rgb[6], (5, 10, 20)):
+        assert abs(near - far) <= 1, (api, "near star expanded", rgb)
+        assert abs(behind - far * math.exp(-.04 * coeff)) <= 1, (api, "stellar extinction", rgb)
+    metrics[api]["dust_and_stars"] = {"transmission": rgb[:3], "stellar_profile": rgb[3:]}
+    gl("glUseProgram", None, [U])(program)
+    gl("glDeleteProgram", None, [U])(probe)
+    gl("glDeleteShader", None, [U])(probe_fragment)
+    gl("glViewport", None, [I, I, I, I])(0, 0, W, H)
+
     # Compare the same catalogue rays with only the independent alpha guide
     # toggled. Do not depend on a particular line colour or exposure.
     assert location("hide_figures") >= 0

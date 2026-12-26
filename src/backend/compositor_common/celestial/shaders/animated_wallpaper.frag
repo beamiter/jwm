@@ -220,15 +220,20 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
     if (radius2 >= (1.0+AIR_TOP)*(1.0+AIR_TOP)) return background;
     vec3 limb = earth_normal(vec3(normalize(p),0.0));
     vec3 light = normalize(sun_direction);
+    float altitude = max(0.0,sqrt(radius2)-1.0);
+    vec4 deck = clouds_enabled
+        ? cloud_limb(limb,view_to_body[2],light,vec4(0.0,1.0,0.0,1.0),
+                     altitude,raster_pitch()/max(sphere_radius,1.0))
+        : vec4(0.0);
     vec3 air = earth_air(pow(background,vec3(2.2)),0.0,dot(limb,light),
-                         -dot(view_to_body[2],light),max(0.0,sqrt(radius2)-1.0),false);
+                         -dot(view_to_body[2],light),altitude,false,deck);
     return pow(max(air,vec3(0.0)),vec3(1.0/2.2));
 }
 
-float earth_clouds(vec3 q, vec3 dx, vec3 dy) {
-    float mask = textureGrad(cloud_map,earth_uv(q),
-        equirect_gradient(q,dx),equirect_gradient(q,dy)).r;
-    return smoothstep(0.025,0.955,mask);
+vec3 earth_clouds(vec3 q, vec3 dx, vec3 dy) {
+    vec3 layers = textureGrad(cloud_map,earth_uv(q),
+        equirect_gradient(q,dx),equirect_gradient(q,dy)).rgb;
+    return cloud_material(layers);
 }
 
 // LROC RGB and a body-fixed LOLA height in alpha share the same UV and
@@ -240,8 +245,10 @@ const float MOON_HEIGHT_SCALE = 255.0 * 88.0 / MOON_RADIUS_M;
 // Orthographic intersection with the radial height field, in camera space.
 // All legal height codes (0..254) lie within 0.0065 reference radii.
 const float MOON_MAX_R2 = 1.0065 * 1.0065;
-float lunar_radius(vec3 n, float scale, float lod) {
-    float height = textureLod(earth_map, earth_uv(n), lod).a;
+float lunar_height(vec3 n, float lod) {
+    return textureLod(earth_map, earth_uv(n), lod).a;
+}
+float lunar_radius(float height, float scale) {
     return 1.0 + (height - 128.0 / 255.0) * scale;
 }
 vec3 lunar_shell(vec2 p, float r2, float radius) {
@@ -249,24 +256,31 @@ vec3 lunar_shell(vec2 p, float r2, float radius) {
 }
 
 void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float coverage) {
-    // Fade subpixel geometry on small globes. The packed map's sentinel
-    // applies to the entire image, so a custom map keeps the exact sphere.
+    // Fade subpixel geometry on small globes.
     float pixel_radius = sphere_radius / raster_pitch();
-    if (pixel_radius <= 64.0 || r2 > MOON_MAX_R2 + 0.5 * edge
-        || texelFetch(earth_map, ivec2(0), 0).a == 1.0) return;
+    if (pixel_radius <= 64.0 || r2 > MOON_MAX_R2 + 0.5 * edge) return;
     float scale = MOON_HEIGHT_SCALE * smoothstep(64.0, 128.0, pixel_radius);
     float lod = log2(max(1.0, float(textureSize(earth_map, 0).x) / (2.0 * PI * pixel_radius)));
     // Away from the horizon the camera ray is nearly radial. Reproject
     // onto the sampled shell and refine only where parallax is resolved.
     if (r2 < 0.985) {
-        float radius = lunar_radius(earth_normal(n), scale, lod);
+        // A custom map has alpha 255 everywhere. The elevation grid
+        // excludes that code even after filtering, so the first terrain
+        // lookup also detects the sentinel throughout the disc interior.
+        float height = lunar_height(earth_normal(n), lod);
+        if (height >= 0.999) return;
+        float radius = lunar_radius(height, scale);
         n = lunar_shell(p, r2, radius);
         float shift = abs(radius - 1.0) * sqrt(r2) * pixel_radius;
         if (shift > 0.25) {
-            radius = mix(radius, lunar_radius(earth_normal(n), scale, lod), smoothstep(0.25, 1.0, shift));
+            height = lunar_height(earth_normal(n), lod);
+            radius = mix(radius, lunar_radius(height, scale), smoothstep(0.25, 1.0, shift));
             n = lunar_shell(p, r2, radius);
         }
         if (r2 <= 0.96) return;
+    } else if (texelFetch(earth_map, ivec2(0), 0).a == 1.0) {
+        // At the limb we have no surface sample before the ridge search.
+        return;
     }
 
     // Near grazing incidence multiple ridges can cross a ray. Sweep the
@@ -292,7 +306,8 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
         float z = (start - float(i)) / density;
         float xy2 = 1.0 - z * z;
         if (z < 0.0 && xy2 * MOON_MAX_R2 <= max(peak, inner)) break;
-        float radius = lunar_radius(radial * sqrt(xy2) + view_to_body[2] * z, scale, lod);
+        float height = lunar_height(radial * sqrt(xy2) + view_to_body[2] * z, lod);
+        float radius = lunar_radius(height, scale);
         float projected = xy2 * radius * radius;
         if (projected > peak && peak < r2) {
             hit_z = z;
@@ -512,12 +527,15 @@ void main() {
     color_linear += vec3(0.96,0.94,0.88) * direct_tint * glint/(1.0+glint)
                   * water*(1.0-0.96*shadow);
 
+    vec4 upper_cloud = vec4(0.0);
     if (clouds_enabled) {
         color_linear = earth_cloud_volume(color_linear,earth_n,view_to_body[2],sun,
-                                          normal_dx,normal_dy,vec3(0.0),vec3(0.0));
+                                          normal_dx,normal_dy,vec3(0.0),vec3(0.0),
+                                          vec4(0.0,1.0,0.0,1.0),upper_cloud);
     }
 
-    color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),0.0,true);
+    color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),
+                              0.0,true,upper_cloud);
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) color = mix(background,color,coverage);
     frag_color = vec4(color, 1.0);

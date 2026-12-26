@@ -268,6 +268,11 @@ Sampling follows the screen footprint and accounts for the convergence of
 meridians near the poles. A higher resolution colour map cannot add spatial
 information to the 4096 × 2048 height grid.
 
+The first height lookup inside the disc also identifies custom maps.
+Missing relief and custom images use alpha 255 everywhere. Valid heights
+stay at or below 254 across mip levels. Grazing rays check the map type
+separately before searching for the nearest ridge.
+
 At low solar elevations the shader looks toward the Sun along a great circle.
 It samples up to five points at increasing distances, accounting for the
 curvature of the reference sphere. A ridge above this estimated line of sight
@@ -343,7 +348,10 @@ towards the Sun and samples the upper deck near 13 km. A denser neighbour
 can shade the visible cloud top as well as the lower strata. The renderer
 skips this extra lookup for faint clouds, night, a high Sun or unresolved
 lateral offsets. A separate ray from the surface estimates ground shadow.
-The layer has no measured vertical profile, live weather or simulated wind.
+Signed differences in horizontal coverage approximate the tilt of the
+illuminated cloud face. The estimate wraps at the longitude seam and
+fades near the poles as meridians converge. The layer has no measured
+vertical profile, live weather or simulated wind.
 
 A blue-colour mask inferred from the surface image limits GGX ocean
 reflection. The mask and roughness are estimates. The
@@ -359,6 +367,13 @@ uses the local solar angle at each layer and integrates the two sources
 in viewing order. An unobstructed tangent ray crosses both halves of the
 column and attenuates the stars behind it. The path stays finite at the
 horizon.
+
+The front cloud stratum near 12 km sits between the two air layers.
+It obscures light from below, including haze, while the upper air still
+attenuates its sunlit face. A ray that misses the ground can graze the
+deck up to 14 km above the surface. Within that narrow rim one sample
+estimates extinction and lighting for the near side of the shell.
+Even when the Sun is below the horizon, dense clouds can hide stars.
 
 The first scattering event uses Rayleigh and Henyey–Greenstein phase
 functions. Subsequent scattering exchanges light between the two layers.

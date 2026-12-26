@@ -4,7 +4,7 @@ No window system, installed dependencies only. Outputs PNGs and JSON metrics.
 """
 import ctypes as C, os, json, hashlib, subprocess, datetime, tempfile, shutil, math
 from pathlib import Path
-from earth_layers import NIGHT_MAP, earth_layers
+from earth_layers import NIGHT_MAP, cloud_slopes, earth_layers
 from PIL import Image, ImageDraw, ImageChops, ImageStat
 os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE','1')
 os.environ.setdefault('MESA_SHADER_CACHE_DISABLE','true')
@@ -347,7 +347,7 @@ for es in (False,True):
  assert twilight_delta.crop((W//2+1,0,W,H)).getbbox() is not None,'unlit hemisphere lost its lights'
  # A constant emitter under a dense cloud should be dimmer than in clear air.
  def emitted(cover):
-  set_layers(Image.new('RGBA',(1,1),(cover,0,0,0)))
+  set_layers(Image.new('RGBA',(1,1),(cover,128,128,0)))
   return earth_lighting(midnight).getpixel((W//2,H//2))[0]
  assert emitted(0)>2*emitted(255),'elevated clouds did not attenuate lights'
  set_layers(clouds)
@@ -672,6 +672,11 @@ for es in (False,True):
   for (limb,stripe),codes in [(low,-110),(flat,0),(high,110)]:
    radius=480*(1+codes*88/1737400)
    assert abs(limb-radius)<1 and abs(stripe-radius/math.sqrt(2))<.6,('lunar displacement',profile)
+  # Reserve 255 exclusively for custom albedo maps. Code 254 must still
+  # displace the 45-degree meridian as well as the outer silhouette.
+  crest=render(254)
+  stripe=[x for x in range(332,347) if crest.getpixel((500+x,88))[0]<90]
+  assert stripe and sum(stripe)/len(stripe)>flat[1]+1.5,('height 254 mistaken for sentinel',stripe)
   return {'limb_and_meridian_pixels':profile}
  results[kind]['moon_geometry']=probe_lunar_geometry()
  # Even at the deepest representable valley the fractional rim must remain
@@ -753,8 +758,8 @@ for es in (False,True):
  # A thin high cloud east of the prime meridian should darken the ground
  # below the camera only with sunlight from the east. Hold albedo constant.
  textures['earth']=average_texture
- stripe=Image.new('RGBA',clouds.size,(0,0,0,255))
- ImageDraw.Draw(stripe).rectangle((1027,0,1029,1023),fill=(255,0,0,255))
+ stripe=Image.new('RGBA',clouds.size,(0,128,128,255))
+ ImageDraw.Draw(stripe).rectangle((1027,0,1029,1023),fill=(255,128,128,255))
  change_layers(stripe)
  def shadow_probe(sign):
   im,_=layout_image(161,161,[(0,0,161,161)],earth_latitude=0,earth_longitude=0,
@@ -765,7 +770,7 @@ for es in (False,True):
  # Compare identical lights behind clear air and a uniform cloud volume.
  # An opacity painted onto one shell cannot dim either limb preferentially.
  def sample_cloud_column(cover):
-  change_layers(Image.new('RGBA',(1,1),(cover,255,0,190)))
+  change_layers(Image.new('RGBA',(1,1),(cover,128,128,190)))
   frame,_=layout_image(321,321,[(0,0,321,321)],earth_latitude=0,earth_longitude=0,
                        frozen_sun=(0,0,-1),sky_enabled=False)
   return [frame.getpixel((160+x,160))[0] for x in (0,112,-112)]
@@ -776,8 +781,8 @@ for es in (False,True):
  # centre, this ray spans cloud columns 1483.5 through 1487.4. It must
  # see BOTH separated strips, even though the midpoint lies between them.
  def limb_cloud(x0,x1):
-  layer=Image.new('RGBA',clouds.size,(0,255,0,255))
-  layer.paste((255,255,0,255),(x0,0,x1,1024))
+  layer=Image.new('RGBA',clouds.size,(0,128,128,255))
+  layer.paste((255,128,128,255),(x0,0,x1,1024))
   change_layers(layer)
   frame,_=layout_image(3501,525,[(0,0,3501,525)],repair=(3493,260,5,5),earth_latitude=0,
                        earth_longitude=0,body_zoom=8,frozen_sun=(1,0,0),sky_enabled=False)
@@ -793,11 +798,11 @@ for es in (False,True):
   previous=textures['earth']
   textures['earth']=blackout
   def bank(side,height):
-   layer=Image.new('RGBA',clouds.size,(0,255,0,255))
-   layer.paste((160,255,0,255),(1023,0,1025,1024))
+   layer=Image.new('RGBA',clouds.size,(0,128,128,255))
+   layer.paste((160,128,128,255),(1023,0,1025,1024))
    if side:
     x=1025 if side>0 else 1021
-    layer.paste((255,255,0,255),(x,0,x+2,1024))
+    layer.paste((255,128,128,255),(x,0,x+2,1024))
    change_layers(layer)
    return [layout_image(161,161,[(0,0,161,161)],repair=(77,77,8,8),earth_latitude=0,
      earth_longitude=0,body_zoom=8,frozen_sun=(sign,0,height),sky_enabled=False)[0].getpixel((80,80))[0]
@@ -813,7 +818,42 @@ for es in (False,True):
    assert current(d,surf,surf,ctx)
    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(blackout)))
  results[kind]['cloud_self_shadow']=cloud_bank_probe()
-
+ # A density gradient in an otherwise identical deck should change the
+ # incidence on its sunward face. Keep the solar offset below one texel
+ # to isolate it from the separate low-angle shadow probe above.
+ def face_probe(axis,longitude):
+  patch=Image.new('L',clouds.size,160)
+  if axis=='south':
+   patch.paste(32,(0,510,2048,511))
+   patch.paste(255,(0,513,2048,514))
+  else:
+   i=0 if longitude else 1024
+   for x,v in [(i-2,32),(i+1,255)]:
+    x%=2048
+    patch.paste(v,(x,0,x+1,1024))
+  change_layers(cloud_slopes(patch,Image.new('L',clouds.size,255)))
+  def sample(sign):
+   sun=(0,-sign,1) if axis=='south' else (sign,0,1)
+   if longitude:sun=(-sun[0],sun[1],-sun[2])
+   frame,_=layout_image(321,321,[(0,0,321,321)],repair=(155,155,10,10),
+                        earth_latitude=0,earth_longitude=longitude,frozen_sun=sun,body_zoom=8,sky_enabled=False)
+   return frame.getpixel((160,160))[0]
+  return [sample(sign) for sign in (1,-1)]
+ east_face=face_probe('east',0)
+ seam_face=face_probe('east',180)
+ south_face=face_probe('south',0)
+ assert all(a+6<b for a,b in [east_face,seam_face,south_face]),('cloud normal',east_face,seam_face,south_face)
+ assert max(abs(a-b) for a,b in zip(east_face,seam_face))<=1,('cloud slope seam',east_face,seam_face)
+ # The cloud shell extends ~3.88 pixels above the surface at radius 1764.
+ # Compare a ray one pixel above the ground with one above the cloud top.
+ def sky_cloud(cover):
+  change_layers(Image.new('RGBA',(1,1),(cover,128,128,255)))
+  frame,_=layout_image(3601,525,[(0,0,3601,525)],repair=(3560,260,12,6),earth_latitude=0,
+                       earth_longitude=0,body_zoom=8,frozen_sun=(1,0,.2),sky_enabled=False)
+  return [frame.getpixel((3564+x,262))[0] for x in (1,2,5)]
+ clear_sky,overcast=sky_cloud(0),sky_cloud(255)
+ assert min(overcast[:2])>max(clear_sky[:2])+50 and clear_sky[2]==overcast[2],('cloud shell altitude',clear_sky,overcast)
+ results[kind]['cloud_faces']={'east':east_face,'seam':seam_face,'south':south_face,'sky':clear_sky,'deck':overcast}
 
  textures['earth']=earth_texture
  change_layers(clouds)
@@ -868,14 +908,23 @@ void main() {
    value=i%2==0?low:high;
    if(i==6) value*=1024.;
    if(i==7) value*=32.;
- } else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false);
- else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false);
- else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false);
- else if(i==11) value=earth_air(vec3(0.),1.,.8,0.,0.,true);
- else if(i<15) value=earth_air(vec3(1.),0.,-.8,0.,AIR_SPLIT+float(i-13)*1e-7,false);
- else if(i<18) value=earth_air(vec3(0.),0.,.8,0.,AIR_SPLIT+float(i-16)*1e-7,false);
- else if(i==18) value=earth_air(vec3(0.),0.,-.02,.95,.0005,false);
- else value=earth_air(vec3(0.),0.,-.01,-.95,.0005,false);
+ } else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false,vec4(0.));
+ else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false,vec4(0.));
+ else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false,vec4(0.));
+ else if(i==11) value=earth_air(vec3(0.),1.,.8,0.,0.,true,vec4(0.));
+ else if(i<15) value=earth_air(vec3(1.),0.,-.8,0.,AIR_SPLIT+float(i-13)*1e-7,false,vec4(0.));
+ else if(i<18) value=earth_air(vec3(0.),0.,.8,0.,AIR_SPLIT+float(i-16)*1e-7,false,vec4(0.));
+ else if(i==18) value=earth_air(vec3(0.),0.,-.02,.95,.0005,false,vec4(0.));
+ else if(i==19) value=earth_air(vec3(0.),0.,-.01,-.95,.0005,false,vec4(0.));
+ else if(i<24) {
+    vec3 emitter=vec3(i%2==0?0.:.5);
+    value=earth_air(emitter,.12,.8,0.,0.,true,i<22?vec4(emitter,1.):vec4(0.));
+ } else {
+    // A bright background star behind the unlit edge of a thick deck.
+    vec4 deck=cloud_limb(vec3(1.,0.,0.),vec3(0.,0.,1.),vec3(-1.,0.,0.),
+                         vec4(0.,1.,0.,1.),.0019,.00014);
+    value=earth_air(vec3(1.),0.,-1.,0.,.0019,false,i==24?vec4(0.):deck);
+ }
  frag_color=vec4(value,1.);
 }
 """
@@ -884,10 +933,15 @@ void main() {
  gl('glLinkProgram',None,[U])(atm_program)
  linked=I();gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(atm_program,0x8B82,C.byref(linked));assert linked.value
  gl('glUseProgram',None,[U])(atm_program)
- probe_count=20
+ disable(0x0C11)
+ change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
+ unif1i(loc(atm_program,b'cloud_map'),1)
+ probe_count=26
  gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
  pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
  air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
+ change_layers(clouds)
+ assert air[24][0]>35 and max(air[25])<=1,('night cloud extinction',air[24:])
  def multiple_orders(low,high,tau,scatter):
   # At each midpoint integrate both outgoing directions through the
   # remaining half slab, then the entire neighbouring slab if present.
@@ -935,10 +989,18 @@ void main() {
  # The near half screens a backlit tangent. Reversing the solar direction
  # lights the foreground instead. A swapped sign or ray order reverses it.
  assert air[18][2]<5 and air[19][2]>75,('sunset ray order',air)
+ # The same half-intensity emitter lies at the ground or at the air
+ # split. Differencing against opaque black cancels the source function.
+ # Only the upper mass should extinguish direct light from the high deck.
+ scale=8/6371
+ for c,tau in enumerate((.1054,.153,.2788)):
+  for j,cos,density in [(20,math.sqrt(.12**2+2*math.log(4)*scale),.25),(22,.12,1)]:
+   mass=density*2/(cos+math.sqrt(cos*cos+8*scale/math.pi))
+   assert abs(air[j+1][c]-air[j][c]-127.5*math.exp(-mass*tau))<1.5,('cloud air order',air)
  gl('glDeleteProgram',None,[U])(atm_program);gl('glDeleteShader',None,[U])(atm_fragment)
  gl('glUseProgram',None,[U])(prog)
  results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
-   'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:]}
+   'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.

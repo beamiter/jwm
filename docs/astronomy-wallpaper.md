@@ -612,6 +612,13 @@ The view returns to full detail when the camera settles, even if you keep
 the mouse button down. Labels and image credits stay at native resolution
 throughout. Hardware rendering keeps the whole view at native resolution.
 
+On software renderers, moving globes and Milky Way views share one
+temporary buffer. Only moving views contribute to its size. For example,
+dragging a landscape globe beside a stationary portrait view needs only
+the landscape sampling grid. JWM reuses the buffer while its dimensions
+and colour precision stay the same, then releases it on the final
+full-resolution repaint. If allocation fails, JWM draws at native resolution.
+
 ## Zoom and surface detail
 
 Scroll up over a visible globe to enlarge it; scroll down to pull back. Earth
@@ -793,6 +800,15 @@ Overview and transitions do not use that occlusion shortcut. Shader/image
 failures stop animation and preserve static wallpaper until config changes.
 Daily static selection continues in the background and is restored on disable.
 
+With several outputs, JWM can reuse individual regions of the Astronomy
+frame cache. For example, a rotating Earth can update while a stationary
+Milky Way on a second display keeps its previous pixels. This saves the
+second shader pass. The compositor still copies both visible regions.
+Changes in UTC light, camera position or rendering detail refresh the
+affected view. Overlapping views repaint in drawing order wherever the
+lower view could have changed the upper one. Changes to the layout,
+visibility, textures or cache precision rebuild the visible regions.
+
 Transparent bars see the actual globe. Bars using sampled-wallpaper fallback
 continue to show their static sample. Frosted bars invalidate their blur cache
 on each animation update, which costs more than clear bars. Fifteen Hz bounds
@@ -830,9 +846,11 @@ lunar heights at about 2.67 km spacing along the equator. Both the 2K and
 
 The optional cloud mask is NASA Goddard / Reto Stöckli’s 2002 Blue Marble
 composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`.
-A background worker packs its density in red and inverse Black Marble
-intensity in alpha in the same 2048×1024 RGBA texture (8 MiB before
-mipmaps). The shader uses this same texture for the cloud volume, shadows
+A background worker packs its density in red, eastward and southward
+differences in green and blue, and inverse Black Marble intensity in
+alpha. The 2048×1024 RGBA texture still uses 8 MiB before mipmaps.
+A single lookup returns density and tilt at the same level of detail.
+The shader uses this same texture for the cloud volume, shadows
 within the clouds, ground shadows and lights on the night side. Each optional
 map can load without the other. If both are missing, the globe retains its
 surface and atmospheric shading.

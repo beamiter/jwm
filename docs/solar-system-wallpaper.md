@@ -183,8 +183,10 @@ and opposite faces of the rings.
 Earth shares the [cloud and air model](astronomy-science.md#earth-clouds-and-atmosphere)
 of the standalone globe. Three cloud strata produce parallax, shadow the
 ground and dim the night lights. At low Sun angles a neighbouring cloud
-bank can also shade the visible cloud tops. The renderer shares a single
-coverage lookup where the strata project to the same sample. In clear
+bank can also shade the visible cloud tops. Their illumination follows
+the slopes inferred from the coverage map. The front stratum screens
+lower haze and can extend above the solid limb. The renderer shares a
+single lookup where the strata project to the same sample. In clear
 air, directional first scattering lights two layers. A two-stream model
 exchanges diffuse light between them, including across the sunset shadow.
 Other planets use up to six samples through

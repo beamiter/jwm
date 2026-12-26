@@ -563,7 +563,7 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
 // even the longest possible step in scaled space (2/24) sees its own centre.
 // The assigned depth fraction also attenuates each source by foreground dust.
 vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
-                  float angular_pixel, float extinction, int target) {
+                  float angular_pixel, vec3 extinction, int target) {
     vec3 grid=q*7.0;
     vec4 random=nebula_random(nebula_cell(grid)+uint(target)*733u);
     if (random.w<0.60) return vec3(0.0);
@@ -576,7 +576,12 @@ vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
     float intensity=(random.w-0.60)*2.5;
     intensity*=intensity;
     float width=0.0009+0.00285*intensity;
-    float pixel=(depth+along)*angular_pixel;
+    float range=depth+along;
+    if (range<=0.0) return vec3(0.0);
+    // The core is unresolved. Limit the angular size in close flybys
+    // so nearby stars never expand into discs filling the field.
+    width=min(width,0.0021*range);
+    float pixel=range*angular_pixel;
     float width2=width*width+pixel*pixel*0.35;
     if (distance2>width2*12.0) return vec3(0.0);
     vec3 source=q+offset/7.0;
@@ -586,10 +591,11 @@ vec3 nebula_stars(vec3 q, vec3 extent, vec3 ray, float step_size, float depth,
         envelope*=exp(-z*z*68.0);
     }
     float norm=distance2/width2;
-    float core=exp(-norm)*1.55+0.18*exp(-norm*0.19);
+    // A compact point-spread core plus a weaker, broader halo.
+    float core=exp(-norm*1.65)*2.65+0.135*exp(-norm*0.22);
     core*=width*width/width2;
     core*=1.0-smoothstep(7.0,12.0,norm);
-    float transmission=exp(-extinction*(along+0.5*step_size));
+    vec3 transmission=exp(-extinction*(along+0.5*step_size));
     float amber=smoothstep(0.65,1.0,fract(random.x*7.0));
     vec3 tint=mix(vec3(4.6,4.85,6.4),vec3(6.8,3.9,1.65),amber);
     return tint*(core*envelope*transmission*intensity*intensity);
@@ -658,16 +664,27 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     const int max_samples=24;
     const float cells_per_radius=float(max_samples)*0.5;
     const float stride=1.0/cells_per_radius;
-    float first=floor(-min(half_interval,closest_t)*cells_per_radius);
-    float transmission=1.0;
-    float dust_loss=0.0;
+    vec3 transmission=vec3(1.0);
     vec3 emission=vec3(0.0);
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
     if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
+    // Drop complete cells whose midpoints lie outside the gas. Star
+    // centres end at sqrt(0.78). After allowing half a step for their
+    // depth, 0.023 model units remain before the gas boundary. Retain
+    // both edge cells when a filtered halo could cross that gap.
+    float limit=half_interval*cells_per_radius;
+    float far_pixel=(closest_t+half_interval+stride)*length_scale*angular_pixel;
+    float gap=0.023*min(extent.x,extent.z);
+    bool wide=embedded_sources && deep_sky_mapped
+           && 12.0*(0.00375*0.00375+0.35*far_pixel*far_pixel)>=gap*gap;
+    limit=wide ? ceil(limit) : floor(limit+0.5);
+    // An eye inside the cloud can still see a partial first cell.
+    float first=closest_t<half_interval ? floor(-closest_t*cells_per_radius) : -limit;
     for (int sample_index=0; sample_index<max_samples; ++sample_index) {
-        float end=(first+float(sample_index)+1.0)*stride;
-        if (end-stride>=half_interval) break;
+        float cell=first+float(sample_index);
+        if (cell>=limit) break;
+        float end=(cell+1.0)*stride;
         // When inside the gas, integrate only the visible part of the
         // nearest cell. Cells beyond the sphere fade continuously to zero.
         float span=clamp(end+closest_t,0.0,stride);
@@ -675,8 +692,10 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
-        float extinction=field.x*1.6+field.y*3.3;
-        float opacity=1.0-exp(-extinction*step_size);
+        // Neutral absorption by the gas plus stronger blue extinction
+        // by the dust. These broad-band coefficients are display estimates.
+        vec3 extinction=field.x*1.6+field.y*vec3(2.25,3.3,4.7);
+        vec3 through=exp(-extinction*step_size);
         vec3 tint=mix(warm,cool,smoothstep(0.15,0.82,field.z));
         tint=mix(tint,middle,field.w*0.23);
         // Blue light from embedded young stars scatters off the gas, while
@@ -692,19 +711,18 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         }
         // Bound filament contrast while retaining a smooth background glow.
         illumination*=0.49+field.w*((target==4 || target==5) ? 0.96 : 1.86);
-        float albedo=field.x/max(extinction,0.0001);
-        // Blue wavelengths are more strongly extinguished in foreground
-        // dust. A bounded approximation reuses the accumulated optical loss.
-        vec3 attenuation=transmission*vec3(1.0+0.81*dust_loss,1.0,1.0-0.62*dust_loss);
-        vec3 light=tint*illumination*(albedo*opacity*6.1);
+        // Integrate uniform emission within the cell with the same
+        // wavelength-dependent extinction as the sources behind it.
+        vec3 albedo=field.x/max(extinction,vec3(0.0001));
+        vec3 light=tint*illumination*(albedo*(1.0-through)*6.1);
         if (deep_sky_mapped && embedded_sources) {
             float depth=(closest_t+offset)*length_scale;
             light+=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
         }
-        emission+=attenuation*light;
-        dust_loss+=transmission*opacity*(1.0-1.6*albedo);
-        transmission*=1.0-opacity;
-        if (transmission < 0.012) break;
+        emission+=transmission*light;
+        transmission*=through;
+        // Red is the least absorbed channel.
+        if (transmission.r < 0.012) break;
     }
     // A soft shoulder protects bright star cores before the shared display transfer.
     return emission/(1.0+emission)+background*transmission;

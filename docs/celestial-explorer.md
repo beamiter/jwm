@@ -227,6 +227,11 @@ assigned-colour composites; their colours are not a naked-eye simulation.
 
 The renderer takes up to 24 samples along each ray through the model.
 Rays that graze the edge or meet dense dust need fewer samples.
+Dust attenuates blue light more strongly than red. The same estimated
+extinction applies to glowing gas, embedded points of light and the
+star map behind the cloud. A close flyby limits the angular size of
+each modelled point source so it stays compact. These colours and
+source profiles are visual approximations in both presentation modes.
 See [Milky Way geometry](astronomy-science.md#milky-way-geometry) for
 the limits of the observations.
 

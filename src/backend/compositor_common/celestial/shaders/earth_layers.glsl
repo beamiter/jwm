@@ -6,7 +6,12 @@
 // Heights are in Earth radii. Each projection supplies body-fixed samples.
 const float CLOUD_BASE = 0.00032;
 const float CLOUD_TOP = 0.00220;
-float earth_clouds(vec3 n, vec3 dx, vec3 dy);
+// The other channels carry signed east/south differences. Filtering
+// density and slope in the same lookup also keeps their mip levels aligned.
+vec3 earth_clouds(vec3 n, vec3 dx, vec3 dy);
+vec3 cloud_material(vec3 layers) {
+    return vec3(smoothstep(0.025,0.955,layers.r), layers.gb - 128.0/255.0);
+}
 
 float cloud_depth(float coverage) {
     return coverage * (0.76 + 2.32 * coverage * coverage);
@@ -22,7 +27,7 @@ float cloud_exit(float mu, float height) {
 // Transfer surface ray differentials to a sphere at the sample altitude.
 // In the orthographic projection dview is zero. Never take derivatives
 // across the longitude seam or across branches at the limb.
-float cloud_sample(vec3 p, vec3 direction, vec3 dx, vec3 dy) {
+vec3 cloud_sample(vec3 p, vec3 direction, vec3 dx, vec3 dy) {
     float inv_radius = inversesqrt(dot(p,p));
     vec3 n = p * inv_radius;
     vec3 slope = direction / max(dot(n,direction),0.02);
@@ -36,31 +41,99 @@ float cloud_sample(vec3 p, vec3 direction, vec3 dx, vec3 dy) {
 float earth_cloud_shadow(vec3 n, vec3 sun, vec3 dx, vec3 dy) {
     float mu = max(dot(n,sun),0.0);
     float t = cloud_exit(mu,0.00185);
-    float c = cloud_sample(n + sun*t,sun,dx,dy);
+    float c = cloud_sample(n + sun*t,sun,dx,dy).x;
     return 1.0 - exp(-cloud_depth(c)/max(0.24,mu+t));
+}
+
+// Estimate cloud-top gradients from the observed coverage, not from screen
+// derivatives. The spin axis points north. Its fourth component gives the
+// handedness of increasing map longitude in the two projections.
+float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec4 axis) {
+    vec3 east = cross(axis.xyz,n);
+    float lat_cos = length(east);
+    vec3 south = cross(east,n);
+    // The central difference spans two samples, each about 19.5 km
+    // north-south. Meridians converge, so limit amplification near a pole
+    // and fade the entire estimate where longitude is poorly defined.
+    float spacing = max(lat_cos,0.35);
+    float scale = (CLOUD_TOP-CLOUD_BASE) * (2048.0/(2.0*PI));
+    vec3 tilt = (axis.w*east*(slope.x/spacing) + south*slope.y)
+              * (scale/spacing);
+    float incidence = (light-dot(tilt,sun))*inversesqrt(1.0+dot(tilt,tilt));
+    return mix(light,max(incidence,0.0),smoothstep(0.0,0.12,light));
+}
+
+const vec3 CLOUD_NIGHT = vec3(0.00065,0.0011,0.0020);
+void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
+                    vec4 axis, out vec3 fill, out vec3 sunlight) {
+    float twilight = smoothstep(-0.066,0.085,light);
+    vec3 tint = mix(vec3(1.0,0.35,0.115),vec3(0.92,0.96,1.0),
+                    smoothstep(-0.02,0.20,light));
+    float forward = pow(max(0.0,-dot(view,sun)),12.0);
+    float face = cloud_incidence(normal,sun,light,slope,axis);
+    fill = CLOUD_NIGHT + tint*0.115*twilight;
+    sunlight = tint*(1.20*max(face,0.0) + 0.11*forward*twilight);
+}
+
+// A ray that misses the ground can still graze the upper deck. Intersect
+// the near side of its spherical shell and sample the same front stratum
+// as the surface path. Only this thin annulus needs an extra sky lookup.
+vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec4 axis,
+                float altitude, float pitch) {
+    if (altitude >= CLOUD_TOP) return vec4(0.0);
+    float outer = sqrt((CLOUD_TOP-altitude)*(2.0+CLOUD_TOP+altitude));
+    float inner = sqrt(max(0.0,(CLOUD_BASE-altitude)*(2.0+CLOUD_BASE+altitude)));
+    float cell = (outer-inner)/3.0;
+    vec3 closest = (1.0+altitude)*tangent;
+    vec3 p = closest + (outer-0.5*cell)*view;
+    // The sample moves with both shell intersections. Differentiate their
+    // weighted distances, bounding the tangent singularity by a pixel.
+    float limit = sqrt(max(pitch,1e-8));
+    float dz = 5.0/max(outer,limit);
+    if (inner > 0.0) dz += 1.0/max(inner,limit);
+    vec3 radial = tangent - ((1.0+altitude)*dz/6.0)*view;
+    float inv_radius = inversesqrt(dot(p,p));
+    vec3 q = p*inv_radius;
+    vec3 dx = radial - q*dot(q,radial);
+    float step_size = pitch*inv_radius;
+    vec3 deck = earth_clouds(q,step_size*dx,step_size*cross(tangent,view));
+    if (deck.x <= 0.0) return vec4(0.0);
+    float tau = cloud_depth(deck.x)*cell/(CLOUD_TOP-CLOUD_BASE);
+    float alpha = (1.0-exp(-tau))*smoothstep(0.0,max(0.0003,pitch),CLOUD_TOP-altitude);
+    // Match the surface integrator's midpoint for lighting. The Sun
+    // controls the source term, never the extinction of background stars.
+    vec3 normal = normalize(closest + (0.5*(outer+inner))*view);
+    float light = dot(normal,sun);
+    if (light <= -0.066) return vec4(CLOUD_NIGHT*alpha,alpha);
+    vec3 fill, sunlight;
+    cloud_lighting(normal,view,sun,light,deck.yz,axis,fill,sunlight);
+    return vec4((fill+sunlight)*alpha,alpha);
 }
 
 // Integrate extinction front to back through the spherical layer.
 // The three strata share a sample when their parallax is below both
 // the screen and source resolution. No noise, wind or temporal jitter.
 vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
-                        vec3 dx, vec3 dy, vec3 dvx, vec3 dvy) {
+                        vec3 dx, vec3 dy, vec3 dvx, vec3 dvy, vec4 axis,
+                        out vec4 upper_cloud) {
+    upper_cloud = vec4(0.0);
     float mu = clamp(dot(n,view),0.0,1.0);
     float t0 = cloud_exit(mu,CLOUD_BASE);
     float t1 = cloud_exit(mu,CLOUD_TOP);
     float span = t1 - t0;
     float mid = (t1 + t0) * 0.5;
     vec3 p = n + mid*view;
-    float center = cloud_sample(p,view,dx+mid*dvx,dy+mid*dvy);
+    vec3 center = cloud_sample(p,view,dx+mid*dvx,dy+mid*dvy);
     float footprint = max(2.0*PI/2048.0,max(length(dx),length(dy)));
     float parallax = span * sqrt(max(0.0,1.0-mu*mu));
     float resolved = smoothstep(0.35,0.95,parallax/footprint);
-    vec3 depth = vec3(cloud_depth(center));
+    vec3 depth = vec3(cloud_depth(center.x));
     if (resolved > 0.0) {
         float a = mid + span/3.0, b = mid - span/3.0;
-        float upper = cloud_sample(n+a*view,view,dx+a*dvx,dy+a*dvy);
-        float lower = cloud_sample(n+b*view,view,dx+b*dvx,dy+b*dvy);
-        depth.xz = mix(depth.xz,vec2(cloud_depth(upper),cloud_depth(lower)),resolved);
+        vec3 upper = cloud_sample(n+a*view,view,dx+a*dvx,dy+a*dvy);
+        float lower = cloud_sample(n+b*view,view,dx+b*dvx,dy+b*dvy).x;
+        depth.xz = mix(depth.xz,vec2(cloud_depth(upper.x),cloud_depth(lower)),resolved);
+        center.yz = mix(center.yz,upper.yz,resolved);
     }
     float column = dot(depth,vec3(1.0/3.0));
     if (column <= 0.0) return ground;
@@ -69,17 +142,18 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     // give the contribution of each cell, including occultation by cells
     // closer to the camera. A slant view sees a longer column.
     vec3 tau = depth * (span/(3.0*(CLOUD_TOP-CLOUD_BASE)));
-    const vec3 night = vec3(0.00065,0.0011,0.0020);
-    float light = dot(normalize(p),sun);
+    vec3 normal = normalize(p);
+    float light = dot(normal,sun);
     float total = exp(-(tau.x+tau.y+tau.z));
     // With no incident sunlight every cell has the same source.
     // Preserve the entire optical depth, including the two side taps.
-    if (light <= -0.066) return ground*total + night*(1.0-total);
+    if (light <= -0.066) {
+        float alpha = 1.0-exp(-tau.x);
+        upper_cloud = vec4(CLOUD_NIGHT*alpha,alpha);
+        return ground*total + CLOUD_NIGHT*(1.0-total);
+    }
     vec3 through = vec3(exp(-vec2(tau.x,tau.x+tau.y)),total);
     vec3 weight = vec3(1.0,through.xy) - through;
-    float twilight = smoothstep(-0.066,0.085,light);
-    vec3 tint = mix(vec3(1.0,0.35,0.115),vec3(0.92,0.96,1.0),
-                    smoothstep(-0.02,0.20,light));
     // Follow sunlight from the middle of the volume towards its upper
     // stratum. At a low Sun angle this crosses a different cloud column
     // than the ray from the ground. Fixed in world space, without jitter.
@@ -99,7 +173,7 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
             vec3 px = dx + mid*dvx, py = dy + mid*dvy;
             px -= slope*dot(px,p);
             py -= slope*dot(py,p);
-            float cover = cloud_sample(p+sun*path,sun,px,py);
+            float cover = cloud_sample(p+sun*path,sun,px,py).x;
             float visible = smoothstep(0.02,0.12,light) * smoothstep(0.02,0.15,opacity);
             float resolve = smoothstep(0.20,0.85,lateral/footprint);
             overhead = mix(column,cloud_depth(cover),visible*resolve);
@@ -110,11 +184,14 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     }
     float beam = exp(-overhead*slant);
     float direct = dot(weight,vec3(1.0,beam,beam*beam));
-    float forward = pow(max(0.0,-dot(view,sun)),12.0);
-    vec3 fill = night + tint*0.115*twilight;
-    vec3 sunlight = tint*(1.20*max(light,0.0) + 0.11*forward*twilight);
+    vec3 fill, sunlight;
+    cloud_lighting(normal,view,sun,light,center.yz,axis,fill,sunlight);
     // Keep an isotropic fraction of the diffuse fill in shadow.
     float scatter = 0.32*opacity + top*(0.32*opacity + 0.36*direct);
+    // The ~12 km stratum sits at the split of the two air columns.
+    // Retain its premultiplied contribution so haze below it cannot veil
+    // its sunlit face.
+    upper_cloud = vec4((fill+sunlight*(0.32+0.68*top))*weight.x,weight.x);
     return ground*through.z + fill*opacity + sunlight*scatter;
 }
 
@@ -233,15 +310,16 @@ void air_sources(float mu, float view_cos, float along, float altitude,
 // mu is the solar zenith cosine at the surface or tangent, phase_cos is
 // dot(camera ray, sunlight direction). Inputs and compositing are linear.
 vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
-               float altitude, bool ground) {
+               float altitude, bool ground, vec4 upper_cloud) {
     if (altitude >= AIR_TOP) return color;
     float density = exp(-altitude/AIR_H);
     float mass = density*air_mass(view_cos);
-    if (ground && mu < -0.16) return color*exp(-AIR_TAU*mass);
+    if (ground && mu < -0.16 && upper_cloud.a == 0.0) return color*exp(-AIR_TAU*mass);
     float split_cos = sqrt(view_cos*view_cos+2.0*max(AIR_SPLIT-altitude,0.0));
     float upper = min(density,AIR_UPPER)*air_mass(split_cos);
     vec3 tl = exp(-AIR_TAU*(mass-upper));
     vec3 th = exp(-AIR_TAU*upper);
+    if (ground && mu < -0.16) return mix(upper_cloud.rgb,color,tl)*th;
     float grazing = 1.0-smoothstep(0.0,0.39,view_cos);
     vec3 exposure = mix(vec3(0.155,0.142,0.176), vec3(0.068,0.295,0.65), grazing);
     vec3 phase = air_phase(phase_cos);
@@ -250,8 +328,13 @@ vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
         air_sources(mu,view_cos,phase_cos,altitude,density,phase,low,high);
         color = mix(high*exposure,color,th);
         color = mix(low*exposure,color,tl);
+        color = upper_cloud.rgb + color*(1.0-upper_cloud.a);
     }
     air_sources(mu,view_cos,-phase_cos,altitude,density,phase,low,high);
-    color = mix(low*exposure,color,tl);
+    // color already contains the entire cloud volume. Restore only the
+    // part of the upper deck lost to lower-air extinction and occlude
+    // that same fraction of lower-air inscattering. Apply high air last.
+    vec3 below = low*exposure*(1.0-upper_cloud.a) + upper_cloud.rgb;
+    color = mix(below,color,tl);
     return mix(high*exposure,color,th);
 }

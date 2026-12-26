@@ -788,24 +788,35 @@ fn decode_earth_layers(
     if cancelled.load(Ordering::Acquire) || (clouds.is_none() && lights.is_none()) {
         return None;
     }
-    // Green distinguishes an observed clear sky from a missing cloud
-    // layer, so a night-only install keeps the illustrative fallback.
-    let cloud_flag = if clouds.is_some() { 255 } else { 0 };
+    let have_clouds = clouds.is_some();
     let mut rgba = clouds.map_or_else(
         || image::RgbaImage::new(width, height),
         image::DynamicImage::into_rgba8,
     );
     let lights = lights.map(image::DynamicImage::into_luma8);
-    for (y, row) in rgba.rows_mut().enumerate() {
+    // Reuse the cloud sampler's G/B channels for east/south differences
+    // in coverage. Read only R while writing the other channels in place.
+    // Truncation towards zero keeps opposite slopes symmetric, with 128
+    // for flat and G=0 reserved for the night-only fallback.
+    let slope = |a: u8, b: u8| (128 + (i16::from(a) - i16::from(b)) / 2) as u8;
+    let pixels: &mut [u8] = rgba.as_mut();
+    let stride = width as usize * 4;
+    for y in 0..height as usize {
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        for (x, pixel) in row.enumerate() {
-            pixel[1] = cloud_flag;
-            pixel[3] = 255
-                - lights
-                    .as_ref()
-                    .map_or(0, |map| map.as_raw()[y * width as usize + x]);
+        let start = y * stride;
+        let north = start.saturating_sub(stride);
+        let south = (start + stride).min(pixels.len() - stride);
+        for x in (0..stride).step_by(4) {
+            let i = start + x;
+            if have_clouds {
+                let west = if x == 0 { i + stride - 4 } else { i - 4 };
+                let east = if x + 4 == stride { start } else { i + 4 };
+                pixels[i + 1] = slope(pixels[east], pixels[west]);
+                pixels[i + 2] = slope(pixels[south + x], pixels[north + x]);
+            }
+            pixels[i + 3] = 255 - lights.as_ref().map_or(0, |map| map.as_raw()[i / 4]);
         }
     }
     Some(WallpaperImageData {
@@ -985,6 +996,7 @@ struct PlanetMap {
     texture: Option<glow::Texture>,
 }
 
+#[derive(PartialEq)]
 struct AstronomyFrame {
     moving: bool,
     observer: [f32; 2],
@@ -1000,9 +1012,55 @@ struct AstronomyFrame {
     nebula_blend: f32,
 }
 
+/// A valid cache preserves the last draw in every clip. The layout, visibility,
+/// material and precision paths invalidate the whole target separately. Within
+/// a stable layout the per-frame uniforms determine what must be shaded again.
+fn changed_frames<'a>(
+    frames: &'a [AstronomyFrame],
+    previous: &'a [AstronomyFrame],
+) -> impl Iterator<Item = &'a AstronomyFrame> {
+    // A legacy layout can overlap. A changed lower layer also damages any
+    // unchanged clip above it. Accumulate a conservative bounding box in
+    // painter order, keeping the check linear in the number of fragments.
+    let mut damage = None;
+    frames.iter().enumerate().filter_map(move |(index, frame)| {
+        if previous.get(index) == Some(frame)
+            && !damage.is_some_and(|rect| frame.canvas.repair_clip(Some(rect)).is_some())
+        {
+            return None;
+        }
+        // Clips lie inside the GL viewport (non-negative, at most i32::MAX).
+        let (x, y, w, h) = frame.canvas.clip;
+        let (a, b, c, d) = damage.unwrap_or(frame.canvas.clip);
+        let left = x.min(a);
+        let bottom = y.min(b);
+        damage = Some((
+            left,
+            bottom,
+            (x + w).max(a + c) - left,
+            (y + h).max(b + d) - bottom,
+        ));
+        Some(frame)
+    })
+}
+
+/// Bound the scratch target by actively moving canvases. A static portrait
+/// display should not reserve space for a landscape drag on another screen.
+fn motion_capacity(frames: &[AstronomyFrame]) -> Option<[u32; 2]> {
+    let size = sky_motion::capacity(
+        frames
+            .iter()
+            .filter(|f| f.moving)
+            .map(|f| (f.canvas.clip, f.body)),
+    );
+    (size != [0, 0]).then_some(size)
+}
+
 #[derive(Default)]
 pub(super) struct AstronomyWallpaper {
     cache: procedural_wallpaper_cache::ProceduralFrameCache,
+    cached_frames: Vec<AstronomyFrame>,
+    cache_refresh: bool,
     motion_buffer: procedural_wallpaper_cache::ProceduralFrameCache,
     refine: sky_motion::Refinement,
     enabled: bool,
@@ -1202,6 +1260,7 @@ impl AstronomyWallpaper {
     }
 
     fn clear_presented(&mut self) {
+        self.cached_frames.clear();
         self.visit_navigation(|a| {
             a.presented_earth = None;
             a.presented_moon = None;
@@ -2784,7 +2843,12 @@ impl AstronomyWallpaper {
             invalidated || timezone_changed || revealed || tick || interaction || refine;
         if self.frame_changed {
             self.sample_unix = unix;
-            self.cache.invalidate();
+            // A second prepare can precede the draw. Keep the refresh
+            // latched until the new clip contents are actually published.
+            self.cache_refresh = true;
+            if invalidated || timezone_changed || revealed {
+                self.cache.invalidate();
+            }
         }
         self.frame_changed
     }
@@ -3086,7 +3150,13 @@ impl AstronomyWallpaper {
             let body = self.canvas_body(index);
             let group = self.canvas_group(index).to_owned();
             self.activate_navigation(&group);
-            let basis = self.body_matrix(body, self.sample_unix);
+            // Galaxy has no body surface. Its camera is the panorama, so
+            // Earth's decorative rotation must not dirty a stationary sky.
+            let basis = if body == CelestialBody::Galaxy {
+                CelestialRotation::default().matrix()
+            } else {
+                self.body_matrix(body, self.sample_unix)
+            };
             let light = match body {
                 CelestialBody::Earth => solar_direction(self.sample_unix),
                 CelestialBody::Moon => {
@@ -3638,29 +3708,17 @@ impl CelestialWallpapers {
             }
             return;
         }
-        if !a.enabled {
+        if !a.enabled || a.draw_plan.is_empty() {
             unsafe {
                 a.cache.cleanup(gl);
                 a.motion_buffer.cleanup(gl);
             }
             return;
         }
-        if !a.powered {
-            return;
-        }
-        if !a.bodies.contains(&CelestialBody::Galaxy) {
-            unsafe {
-                a.motion_buffer.cleanup(gl);
-            }
-        }
-        if a.draw_plan.is_empty() {
-            unsafe {
-                a.cache.cleanup(gl);
-                a.motion_buffer.cleanup(gl);
-            }
-            return;
-        }
-        if !a.any_canvas_visible() {
+        if !a.powered || !a.any_canvas_visible() {
+            // A covered or suspended scene has no final refinement tick.
+            // Retire the transient target now while the GL context is current.
+            unsafe { a.motion_buffer.cleanup(gl) };
             return;
         }
         // First adoption changes the entire material, so wait for a frame
@@ -3668,8 +3726,15 @@ impl CelestialWallpapers {
         // Unrelated client damage between animation ticks must stay static.
         let earth_visible = a.body_visible(CelestialBody::Earth);
         let moon_visible = a.body_visible(CelestialBody::Moon);
+        let required_pending =
+            (earth_visible && a.pending.is_some()) || (moon_visible && a.moon_pending.is_some());
+        if required_pending {
+            // A material switch can interrupt an active gesture. Both the
+            // frame gate and the individual decode polls below may return.
+            unsafe { a.motion_buffer.cleanup(gl) };
+        }
         let (may_draw, poll_optional) = material_load_frame(
-            (earth_visible && a.pending.is_some()) || (moon_visible && a.moon_pending.is_some()),
+            required_pending,
             a.cloud_pending.is_some()
                 || a.labels_pending()
                 || a.sky_pending.is_some()
@@ -3919,10 +3984,8 @@ impl CelestialWallpapers {
                 }
             }
         }
-        if earth_visible && a.texture.is_none() {
-            return;
-        }
-        if moon_visible && a.moon_texture.is_none() {
+        if (earth_visible && a.texture.is_none()) || (moon_visible && a.moon_texture.is_none()) {
+            unsafe { a.motion_buffer.cleanup(gl) };
             return;
         }
         if a.program.is_none() {
@@ -3954,7 +4017,8 @@ impl CelestialWallpapers {
             a.cache
                 .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
         };
-        if cached && a.cache.valid() {
+        let reusable = cached && a.cache.valid();
+        if reusable && !a.cache_refresh {
             unsafe {
                 a.cache.present(
                     gl,
@@ -3973,13 +4037,15 @@ impl CelestialWallpapers {
         let Some(program) = a.program.as_ref() else {
             return;
         };
-        // Keep one motion target for all eligible visible canvases.
-        // Scratch allocation failures and direct damage repairs stay native.
-        let motion_texture = if cached && program.motion.software && frames.iter().any(|f| f.moving)
+        // Earth/Moon-only layouts also use this target. Reuse its allocation
+        // throughout a gesture and release it on the final native repaint.
+        let motion_texture = if cached
+            && program.motion.software
+            && let Some(size) = motion_capacity(&frames)
         {
-            let size = sky_motion::capacity(frames.iter().map(|f| (f.canvas.clip, f.body)));
             unsafe { a.motion_buffer.motion_target(gl, size, cache_ten_bit) }
         } else {
+            unsafe { a.motion_buffer.cleanup(gl) };
             None
         };
         unsafe {
@@ -4021,7 +4087,12 @@ impl CelestialWallpapers {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_vertex_array(Some(quad_vao));
             gl.enable(glow::SCISSOR_TEST);
-            for frame in &frames {
+            let previous = if reusable {
+                a.cached_frames.as_slice()
+            } else {
+                &[]
+            };
+            for frame in changed_frames(&frames, previous) {
                 let canvas = &frame.canvas;
                 let moon = frame.body == CelestialBody::Moon;
                 gl.uniform_1_i32(program.moon_material.as_ref(), i32::from(moon));
@@ -4165,6 +4236,10 @@ impl CelestialWallpapers {
             }
         }
         a.record_presented(&frames);
+        if cached {
+            a.cached_frames = frames;
+            a.cache_refresh = false;
+        }
     }
 }
 
@@ -5790,7 +5865,7 @@ mod tests {
         let both = decode(cloud, night).unwrap();
         assert_eq!((both.width, both.height), (8, 4));
         for (i, pixel) in both.rgba.chunks_exact(4).enumerate() {
-            assert_eq!(&pixel[..2], &[93, 255]);
+            assert_eq!(&pixel[..3], &[93, 128, 128]);
             assert_eq!(pixel[3], 255 - i as u8 * 8);
         }
         for absent in [None, invalid] {
@@ -5800,16 +5875,34 @@ mod tests {
                 clouds
                     .rgba
                     .chunks_exact(4)
-                    .all(|p| p[0] == 93 && p[1] == 255 && p[3] == 255)
+                    .all(|p| p == [93, 128, 128, 255])
             );
             for (i, pixel) in lights.rgba.chunks_exact(4).enumerate() {
-                assert_eq!(&pixel[..2], &[0, 0]);
+                assert_eq!(&pixel[..3], &[0, 0, 0]);
                 assert_eq!(pixel[3], 255 - i as u8 * 8);
             }
             assert!(decode(absent, absent).is_none());
         }
         cancelled.store(true, Ordering::Release);
         assert!(decode(cloud, night).is_none());
+    }
+
+    #[test]
+    fn cloud_slopes_wrap_longitude_clamp_latitude_and_reserve_missing_map_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let cloud = dir.path().join("ramp.png");
+        let ramp = [128, 255, 128, 0, 255, 0, 255, 255];
+        image::GrayImage::from_raw(4, 2, ramp.to_vec())
+            .unwrap()
+            .save(&cloud)
+            .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let data = decode_earth_layers(cloud.to_str(), None, 4, &cancel).unwrap();
+        let east = [255, 128, 1, 128, 1, 128, 255, 128];
+        let south = [191, 1, 191, 255];
+        for (i, pixel) in data.rgba.chunks_exact(4).enumerate() {
+            assert_eq!(pixel, [ramp[i], east[i], south[i % 4], 255]);
+        }
     }
 
     #[test]
@@ -6494,6 +6587,64 @@ mod tests {
         let frames = a.material_frames();
         a.record_presented(&frames);
         a
+    }
+
+    #[test]
+    fn cached_static_galaxy_skips_another_outputs_rotation_and_utc_updates() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Galaxy);
+        a.earth_view.rotating = true;
+        a.earth_period = 1;
+        let previous = a.material_frames();
+        let mut frames = a.material_frames();
+        assert_eq!(changed_frames(&frames, &[]).count(), 2);
+        assert_eq!(changed_frames(&frames, &previous).count(), 0);
+        for _ in 0..15 {
+            a.sample_unix += 1. / 15.;
+            frames = a.material_frames();
+            let mut draw = changed_frames(&frames, &previous);
+            assert_eq!(draw.next().unwrap().body, CelestialBody::Earth);
+            assert!(draw.next().is_none());
+        }
+        // The sky's own motion has to draw, even with a stationary globe.
+        a.sky_period = 1;
+        let moving = a.material_frames();
+        assert_eq!(changed_frames(&moving, &frames).count(), 2);
+        // The same clips always have to repaint on a cold or resized target.
+        assert_eq!(changed_frames(&frames, &[]).count(), 2);
+    }
+
+    #[test]
+    fn cached_clips_keep_painter_order_and_track_refinement_and_lighting() {
+        let mut a = cadence_pair(CelestialBody::Moon, CelestialBody::Galaxy);
+        a.moon_view.rotating = false;
+        a.draw_plan[1].clip.0 -= 1;
+        let previous = a.material_frames();
+        a.sample_unix += 1.;
+        let mut frames = a.material_frames();
+        assert_eq!(previous[0].basis, frames[0].basis);
+        assert_ne!(previous[0].light, frames[0].light);
+        // Even a single repainted column requires the upper layer to redraw.
+        assert_eq!(changed_frames(&frames, &previous).count(), 2);
+        frames[0].light = previous[0].light;
+        frames[1].moving = true;
+        assert_eq!(changed_frames(&frames, &previous).count(), 1);
+        assert_eq!(changed_frames(&previous, &frames).count(), 1);
+    }
+
+    #[test]
+    fn scratch_target_tracks_only_moving_globes_and_retires_at_rest() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.draw_plan[1].clip = (1920, 0, 2160, 3840);
+        let mut frames = a.material_frames();
+        assert_eq!(motion_capacity(&frames), None);
+        frames[0].moving = true;
+        assert_eq!(motion_capacity(&frames), Some([960, 540]));
+        frames[1].moving = true;
+        assert_eq!(motion_capacity(&frames), Some([960, 1280]));
+        frames[0].moving = false;
+        assert_eq!(motion_capacity(&frames), Some([720, 1280]));
+        frames[1].moving = false;
+        assert_eq!(motion_capacity(&frames), None);
     }
 
     #[test]
