@@ -31,6 +31,7 @@ size follows the font and available height. On narrow screens the keys
 appear below each action. Use **Ctrl+U** or the clear button to start
 another search. Click outside the panel to close it.
 
-The guide lists bindings for the desktop. See the documentation for
+The guide lists desktop bindings. For shortcuts inside a panel, see
+[workspace search](tags-overview.md#find-a-workspace),
 [launcher](launcher.md), [clipboard](clipboard.md) and
-[appearance](ui-theme.md#appearance-settings) controls inside a panel.
+[appearance](ui-theme.md#appearance-settings).

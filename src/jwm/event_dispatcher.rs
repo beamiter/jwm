@@ -2118,6 +2118,16 @@ impl Jwm {
             // highlight (Up/Down twin); middle confirms like Enter; horizontal
             // wheel browses Left/Right; other presses stay swallowed by the
             // grab so clicks never fall through to the desktop.
+            if matches!(detail, 2 | 4 | 5) && self.workspace_window_modifier(backend, state) {
+                if detail == 2 {
+                    if let Err(error) = self.focus_workspace_match(backend) {
+                        error!("Error focusing workspace match: {error}");
+                    }
+                } else {
+                    self.cycle_workspace_window(backend, detail == 4);
+                }
+                return PointerPressDisposition::Consumed;
+            }
             match detail {
                 1 => {
                     let (x, y) = self.last_mouse_root;
@@ -14096,6 +14106,61 @@ mod tests {
     }
 
     #[test]
+    fn tags_overview_ctrl_wheel_survives_a_batched_key_and_isolates_partial_steps() {
+        use crate::backend::scroll::{PointerScroll, ScrollSource};
+        use crate::core::models::WMClient;
+        let (mut jwm, older, _) = jwm_with_overview_drag_source(1, [100, 100, 800, 600]);
+        let mut backend = RenderSpyBackend::new();
+        backend.key_ops.release_keysym = Some(keys::KEY_Control_L);
+        jwm.state.clients[older].name = "Q1".into();
+        let mon = jwm.state.sel_mon.unwrap();
+        let mut client = WMClient::new(WindowId::from_raw(0xbeef));
+        client.mon = Some(mon);
+        client.state.tags = 1;
+        client.name = "Q2".into();
+        let newer = jwm.insert_client(client);
+        jwm.attach_to_monitor(newer, mon);
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, keys::KEY_q, Mods::empty()));
+        let state = (Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK).bits();
+        let owner_epoch = backend.scroll_epoch;
+        let wheel = |state| BackendEvent::PointerScroll {
+            target: HitTarget::Background { output: None },
+            state,
+            root_x: 300.0,
+            root_y: 200.0,
+            scroll: PointerScroll {
+                device: "wheel".into(),
+                source: ScrollSource::Wheel,
+                v120: Some((0., 60.)),
+                owner_epoch,
+                ..Default::default()
+            },
+        };
+        jwm.handle_event(&mut backend, wheel(0)).unwrap();
+        jwm.handle_event(
+            &mut backend,
+            BackendEvent::KeyPress {
+                keycode: 37,
+                state,
+                time: 1,
+                repeat: false,
+            },
+        )
+        .unwrap();
+        jwm.handle_event(&mut backend, wheel(state)).unwrap();
+        assert!(jwm.workspace_window_caption().is_none());
+        jwm.handle_event(&mut backend, wheel(state)).unwrap();
+        assert!(
+            jwm.workspace_window_caption()
+                .unwrap()
+                .contains("Window 2 of 2")
+        );
+        assert!(jwm.features.system_ui.is_tags_overview());
+    }
+
+    #[test]
     fn dragging_a_wireframe_to_another_cell_moves_the_window_and_keeps_the_panel() {
         use crate::backend::compositor_common::{layout_strip, tags_grid};
 
@@ -19261,7 +19326,19 @@ impl EventHandler for Jwm {
                 | BackendEvent::ButtonPress { .. }
         ) && self.pointer_scroll_is_owned()
         {
-            self.cancel_pointer_scroll(backend);
+            // On Wayland, Ctrl and the first wheel packet can arrive in one
+            // batch. Ctrl alone changes the grid control, not its owner. The
+            // scroll stream separates their partial steps without invalidating
+            // that queued packet. Real panel transitions still fence input.
+            let window_modifier = matches!(&event,
+                BackendEvent::KeyPress { keycode, state, .. }
+                    if self.workspace_window_modifier(backend, *state)
+                    && matches!(backend.key_ops_mut().keysym_from_keycode(*keycode),
+                        Ok(keys::KEY_Control_L | keys::KEY_Control_R))
+            );
+            if !window_modifier {
+                self.cancel_pointer_scroll(backend);
+            }
         }
         if matches!(
             &event,

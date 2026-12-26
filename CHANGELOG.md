@@ -69,8 +69,10 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
-- Press **Ctrl+Enter** while searching in **Alt+O** to focus the first
-  matching window on the highlighted workspace, even if minimized.
+- While searching in **Alt+O**, use **Ctrl+Tab** or **Ctrl+wheel** to
+  browse matches on one workspace. The caption identifies the chosen
+  document. **Ctrl+Enter** or **Ctrl+middle-click** focuses it, restoring
+  it if minimized. The most recent match is selected by default.
   Plain **Enter** still opens the workspace without restoring windows.
 - Type a window title or application name in **Alt+O** to highlight
   workspaces where it appears. **Tab** cycles through matches. **Esc**

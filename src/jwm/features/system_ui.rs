@@ -6591,6 +6591,8 @@ impl SystemUiState {
                         "Esc  leave search    Type a window title or app name"
                     } else if !overview.has_workspace_match() {
                         "Esc  clear search    Backspace  edit"
+                    } else if overview.multiple_workspace_matches() {
+                        "Tab  workspace    Ctrl+Tab  window    Ctrl+Enter  focus window    Esc  clear"
                     } else {
                         "Tab  next    Ctrl+Enter  focus window    Enter  open workspace    Esc  clear"
                     }

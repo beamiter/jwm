@@ -29,6 +29,8 @@ enum Control {
     List,
     Slider { row: usize, kind: ControlKind },
     Navigation,
+    // Never spend a partial workspace step on a window, or vice versa.
+    WorkspaceWindow,
     ButtonBinding { target: HitTarget, modifiers: u16 },
     Capture,
 }
@@ -228,6 +230,14 @@ impl Jwm {
         })
     }
 
+    pub(super) fn workspace_window_modifier(&self, backend: &mut dyn Backend, state: u16) -> bool {
+        self.features
+            .system_ui
+            .tags_overview()
+            .is_some_and(|grid| grid.workspace_query().is_some())
+            && self.clean_mask(backend, state) == Mods::CONTROL
+    }
+
     fn pointer_scroll_control(&self, backend: &dyn Backend, x: f64, y: f64) -> Option<Control> {
         if !self.features.system_ui.is_active() {
             return Some(Control::Capture);
@@ -301,6 +311,9 @@ impl Jwm {
             "client_button" if precise => return,
             "client_button" | "desktop" if !precise => {
                 Some(Control::ButtonBinding { target, modifiers })
+            }
+            _ if self.workspace_window_modifier(backend, modifiers) => {
+                Some(Control::WorkspaceWindow)
             }
             _ => self.pointer_scroll_control(backend, x, y),
         };
@@ -407,8 +420,10 @@ impl Jwm {
                 } else {
                     packet.delta
                 };
-                let allow_horizontal =
-                    matches!(control, Control::Navigation | Control::ButtonBinding { .. });
+                let allow_horizontal = matches!(
+                    control,
+                    Control::Navigation | Control::WorkspaceWindow | Control::ButtonBinding { .. }
+                );
                 if dx != 0.0 || dy != 0.0 {
                     stream.horizontal = Some(allow_horizontal && dx.abs() > dy.abs());
                 }
@@ -428,7 +443,7 @@ impl Jwm {
                     | Control::Slider { .. }
                     | Control::Capture
                     | Control::List => ScrollMode::Adjustment,
-                    Control::Navigation => ScrollMode::Navigation,
+                    Control::Navigation | Control::WorkspaceWindow => ScrollMode::Navigation,
                 };
                 if let Some(step) =
                     stream

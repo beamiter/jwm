@@ -35,7 +35,8 @@ like the other shell cards.
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
-| `Ctrl+Enter` / `Ctrl+keypad Enter` during search | focus the first matching window on the highlighted workspace, restoring it if minimized |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` during search | preview the next / previous matching window on the highlighted workspace |
+| `Ctrl+Enter` / `Ctrl+keypad Enter` during search | focus the chosen match on the highlighted workspace, restoring it if minimized |
 | `Shift+Enter` / `Shift+keypad Enter` | move the focused window to the highlighted workspace and keep the grid open |
 | `1`–`9` | jump to that tag on the highlighted display, or type digits in an active search |
 | `Esc` | cancel a held press or drag, clear a search, or close without switching |
@@ -77,15 +78,19 @@ matching and stay out of the labels.
 restores the previous highlight. Press it again to leave the overview.
 Pressing a cell ends the search so a click or drag can target any workspace.
 
-To go straight to a window, press **Ctrl+Enter**. For example, search
-for `report`, use **Tab** to pick a workspace and press **Ctrl+Enter**
-to bring its most recently used matching window to the front. The
-workspace label names that window's application when available. Narrow
-the search to target a particular document. A window on multiple
+To go straight to a window, search for `report`, use **Tab** to pick a
+workspace and press **Ctrl+Enter** to focus its most recently used match.
+
+If the workspace has several reports, use **Ctrl+Tab** to browse them in
+order of recent use. **Ctrl+Shift+Tab** goes back. Both wrap around.
+The caption now shows the position, document title, instance or application
+and whether the window is minimized. Titles appear only after you start
+browsing windows. Editing the query or choosing another workspace clears
+this preview. **Ctrl+Enter** focuses the chosen window. A window on multiple
 workspaces opens on the one you chose and keeps its other memberships.
 If a different window replaces the match before the grid updates, check
 the updated result and press **Ctrl+Enter** again.
-If a custom panel toggle uses **Ctrl+Enter**, that binding takes priority.
+Custom panel toggles take priority over these shortcuts.
 
 Minimized windows stay minimized while browsing and when opening a
 workspace with **Enter**. **Ctrl+Enter** restores the chosen match.
@@ -131,6 +136,10 @@ to the windows underneath. A press on a cell commits nothing by itself —
 the release settles what the gesture meant. The vertical wheel browses the
 highlight Up/Down like the arrows (no commit); the horizontal wheel browses
 Left/Right. Middle-click confirms the selection like `Return`.
+
+During search, hold **Ctrl** and scroll vertically to browse the matching
+windows on the highlighted workspace. **Ctrl+middle-click** focuses the
+chosen match, just like **Ctrl+Enter**.
 
 - Moving the pointer over a cell highlights it. Mouse and keyboard share the
   one highlight, so you can mix them freely; the dead space between cells

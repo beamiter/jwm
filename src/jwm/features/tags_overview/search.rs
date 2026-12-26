@@ -9,6 +9,9 @@ pub(super) struct Search {
     query: String,
     origin: Option<(MonitorKey, usize)>,
     explicit: bool,
+    // Only an explicit cycle may reveal a title. Keep both identities so a
+    // multi-tag client cannot carry its preview onto a different workspace.
+    choice: Option<((MonitorKey, usize), ClientKey)>,
 }
 
 impl TagsOverviewState {
@@ -47,8 +50,39 @@ impl TagsOverviewState {
         self.workspace_match().is_some()
     }
 
+    fn matches_in_cell(&self) -> &[ClientKey] {
+        self.window_matches
+            .get(self.selected)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(in crate::jwm::features) fn multiple_workspace_matches(&self) -> bool {
+        self.matches_in_cell().len() > 1
+    }
+
+    pub(super) fn clear_window_choice(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.choice = None;
+        }
+    }
+
+    fn window_choice(&self) -> Option<(ClientKey, usize)> {
+        let (target, key) = self.search.as_ref()?.choice?;
+        if self.targets.get(self.selected) != Some(&target) {
+            return None;
+        }
+        let index = self
+            .matches_in_cell()
+            .iter()
+            .position(|&entry| entry == key)?;
+        Some((key, index))
+    }
+
     fn workspace_match(&self) -> Option<ClientKey> {
-        self.first_matches.get(self.selected).copied().flatten()
+        self.search.as_ref()?;
+        self.window_choice()
+            .map(|(key, _)| key)
+            .or_else(|| self.matches_in_cell().first().copied())
     }
 
     fn restore_selection(&mut self, search: &Search) {
@@ -96,7 +130,72 @@ impl Jwm {
         false
     }
 
-    /// Ctrl+Enter follows the first match represented by the cell's label.
+    /// Browse in stack order without moving focus or restoring any client.
+    pub(crate) fn cycle_workspace_window(&mut self, backend: &mut dyn Backend, backwards: bool) {
+        let Some(grid) = self.features.system_ui.tags_overview() else {
+            return;
+        };
+        if !grid.multiple_workspace_matches() || grid.pending.is_some() {
+            return;
+        }
+        let before = grid.workspace_match();
+        if !self.workspace_search_ready(backend) {
+            return;
+        }
+        if let Some(grid) = self.features.system_ui.tags_overview_mut()
+            && grid.multiple_workspace_matches()
+            && grid.workspace_match() == before
+            && let Some(&target) = grid.targets.get(grid.selected)
+        {
+            let count = grid.matches_in_cell().len();
+            let index = grid.window_choice().map_or(0, |(_, index)| index);
+            let next = (index + if backwards { count - 1 } else { 1 }) % count;
+            let key = grid.matches_in_cell()[next];
+            if let Some(search) = &mut grid.search {
+                search.choice = Some((target, key));
+                grid.selection_explicit = true;
+            }
+        }
+        self.sync_system_ui(backend);
+    }
+
+    /// Titles stay out of the cell labels and normal search results. Only
+    /// the explicitly chosen window is named in the single-line caption.
+    pub(crate) fn workspace_window_caption(&self) -> Option<String> {
+        let grid = self.features.system_ui.tags_overview()?;
+        let (key, index) = grid.window_choice()?;
+        let client = self.state.clients.get(key)?;
+        let (monitor, tag) = *grid.targets.get(grid.selected)?;
+        if client.mon != Some(monitor)
+            || self.monitor_key_is_locked(monitor)
+            || client.state.tags & commit_mask(tag, CONFIG.load().tags_length())? == 0
+            || client.state.is_dock
+            || client.state.is_desktop
+            || client.state.is_swallowed
+            || client.state.is_sticky
+        {
+            return None;
+        }
+        let title = switcher::card_title(&client.name);
+        // Two profiles may have identical titles and classes. Prefer their
+        // instance words in the caption while the cell keeps its app label.
+        let app = switcher::card_application_label(&client.instance, &client.class);
+        let mut caption = format!("Window {} of {}", index + 1, grid.matches_in_cell().len());
+        if client.state.is_hidden {
+            caption.push_str("  ·  Minimized");
+        }
+        if !title.is_empty() {
+            caption.push_str("  ·  ");
+            caption.push_str(&title);
+        }
+        if !app.is_empty() && !app.eq_ignore_ascii_case(&title) {
+            caption.push_str("  ·  ");
+            caption.push_str(&app);
+        }
+        Some(caption)
+    }
+
+    /// Ctrl+Enter follows the chosen window or the first match by default.
     /// A new match on the *same* workspace also needs a fresh confirmation.
     pub(crate) fn focus_workspace_match(
         &mut self,
@@ -145,12 +244,12 @@ impl Jwm {
         let mask = config.tagmask();
         let query = query.to_lowercase();
         let filter = window_query::TextFilter::parse(&query);
-        grid.first_matches = vec![None; grid.cells.len()];
-        for (((monitor, _), cells), first_matches) in grid
+        grid.window_matches = vec![Vec::new(); grid.cells.len()];
+        for (((monitor, _), cells), matches) in grid
             .output_geometry
             .iter()
             .zip(grid.cells.chunks_mut(config.tags_length()))
-            .zip(grid.first_matches.chunks_mut(config.tags_length()))
+            .zip(grid.window_matches.chunks_mut(config.tags_length()))
         {
             for cell in cells.iter_mut() {
                 cell.summary.matches = Some(0);
@@ -173,18 +272,18 @@ impl Jwm {
                 {
                     continue;
                 }
-                for (cell, first) in cells
+                for (cell, keys) in cells
                     .iter_mut()
-                    .zip(first_matches.iter_mut())
+                    .zip(matches.iter_mut())
                     .filter(|(cell, _)| tags & (1 << cell.tag_index) != 0)
                 {
                     let summary = &mut cell.summary;
-                    if summary.matches == Some(0) {
-                        *first = Some(key);
+                    if keys.is_empty() {
                         let app = switcher::card_application_label(&client.class, &client.instance);
                         summary.application = (!app.is_empty()).then(|| app.into());
                     }
-                    summary.matches = Some(summary.matches.unwrap_or_default() + 1);
+                    keys.push(key);
+                    summary.matches = Some(keys.len());
                 }
             }
         }
@@ -192,6 +291,9 @@ impl Jwm {
             && let Some(index) = (0..grid.cells.len()).find(|&i| grid.matches_search(i))
         {
             grid.select_cell(index);
+        }
+        if grid.window_choice().is_none() {
+            grid.clear_window_choice();
         }
     }
 
@@ -243,6 +345,7 @@ impl Jwm {
             query: String::new(),
             origin: grid.targets.get(grid.selected).copied(),
             explicit: grid.selection_explicit,
+            choice: None,
         });
         if erase {
             if search.query.is_empty() {
@@ -258,6 +361,9 @@ impl Jwm {
             && !system_ui::push_shell_query(&mut search.query, ch)
         {
             return true;
+        }
+        if erase || insert.is_some() {
+            search.choice = None;
         }
         if erase && search.query.trim().is_empty() {
             let original = search.clone();

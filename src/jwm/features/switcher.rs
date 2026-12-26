@@ -439,7 +439,7 @@ fn card_label(value: &str, limit: usize) -> String {
 
 /// Preserve the path marker for pixel fitting and the document name at
 /// the other end, even if the directory alone exceeds the title limit.
-fn card_title(value: &str) -> String {
+pub(super) fn card_title(value: &str) -> String {
     const LIMIT: usize = 200;
     let value = value.trim();
     if let Some(prefix) = ["/", "~/"]

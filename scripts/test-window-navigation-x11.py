@@ -194,6 +194,35 @@ def run_case(binary, backend, work, children):
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
 
+    # Two X11 instances share both title and class. Browse the older match
+    # without changing focus, then use the pointer to switch back.
+    combined_tags = query("get_monitors")[0]["active_tags"]
+    for pointer, source, target in [
+        (False, "personal", "workbox"),
+        (True, "workbox", "personal"),
+    ]:
+        xdo("key", "alt+o")
+        wait(lambda: panel() == "tags_overview", "workspace window cycle")
+        xdo("type", "--clearmodifiers", "--delay", 35, 'title:"Sales Report"')
+        if pointer:
+            xdo("keydown", "Control_L", "click", 4, "keyup", "Control_L")
+        else:
+            xdo("key", "ctrl+Tab")
+        require(panel() == "tags_overview" and selected() == targets[source],
+                "workspace preview stole focus")
+        if pointer:
+            xdo("keydown", "Control_L", "click", 2, "keyup", "Control_L")
+        else:
+            xdo("key", "ctrl+Return")
+        wait(lambda: not panel() and selected() == targets[target],
+             f"workspace cycle focused {target}")
+
+    # Activating a search result selects its exact workspace. Restore the
+    # combined view (including the parked B tab) for the launcher checks.
+    FIXTURE.command(ipc, "view", {"tag": combined_tags})
+    wait(lambda: len(tabs()) == 7 and selected() == targets["personal"],
+         "combined workspace view after window cycle")
+
     # An out-of-range shortcut must leave the window query intact. The first
     # numbered result should still point to the sole matching window.
     xdo("key", "alt+r")

@@ -1245,9 +1245,16 @@ impl Jwm {
                         })
                 })
             };
-            if self.features.system_ui.is_tags_overview() && bound(keys::KEY_Return, Mods::CONTROL)
-            {
-                parts.hint = parts.hint.replace("Ctrl+Enter  focus window    ", "");
+            if self.features.system_ui.is_tags_overview() {
+                if bound(keys::KEY_Return, Mods::CONTROL) {
+                    parts.hint = parts.hint.replace("Ctrl+Enter  focus window    ", "");
+                }
+                if bound(keys::KEY_Tab, Mods::CONTROL) {
+                    parts.hint = parts.hint.replace("Ctrl+Tab  window    ", "");
+                }
+                if let Some(caption) = self.workspace_window_caption() {
+                    parts.items = vec![caption];
+                }
             }
             let mut clipboard_detail = self
                 .features
@@ -1287,7 +1294,8 @@ impl Jwm {
             }
             // Custom searches cannot cycle. A panel toggle or screenshot
             // binding can also own Ctrl+Tab without disabling the buttons.
-            if parts.hint.contains("Ctrl+Tab ")
+            if !self.features.system_ui.is_tags_overview()
+                && parts.hint.contains("Ctrl+Tab ")
                 && (scope.is_none() || bound(keys::KEY_Tab, Mods::CONTROL))
             {
                 parts.hint = parts
@@ -4279,7 +4287,17 @@ impl Jwm {
                 }
                 return Ok(());
             }
-            // A configured Shift+Tab toggle keeps priority over reverse cycling.
+            // Configured panel toggles take priority over both cycles.
+            if (clean_state - Mods::SHIFT) == Mods::CONTROL
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+                && self.features.system_ui.is_tags_overview()
+            {
+                self.cycle_workspace_window(
+                    backend,
+                    clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab,
+                );
+                return Ok(());
+            }
             if (clean_state - Mods::SHIFT).is_empty()
                 && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
                 && let Some(grid) = self.features.system_ui.tags_overview_mut()
@@ -10951,6 +10969,50 @@ mod tests {
             false,
         );
         assert_eq!(jwm.state.monitors[mon].get_active_tags(), 4);
+    }
+
+    #[test]
+    fn tags_overview_window_cycle_honours_reverse_tab_and_custom_toggle() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        let mon = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(mon);
+        for id in [51, 52, 53] {
+            let key =
+                add_floating_configure_client(&mut jwm, WindowId::from_raw(id), mon, 0, false);
+            jwm.state.clients[key].name = format!("Q{id}");
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, keys::KEY_q, Mods::empty()));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_ISO_Left_Tab,
+            Mods::CONTROL | Mods::SHIFT,
+            false,
+        );
+        assert!(
+            jwm.workspace_window_caption()
+                .unwrap()
+                .starts_with("Window 3 of 3")
+        );
+        jwm.key_bindings.push(crate::jwm::types::WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::toggle_tags_overview),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_active());
     }
 
     #[test]
