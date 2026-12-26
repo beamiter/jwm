@@ -311,12 +311,8 @@ impl IpcClient {
     /// Extract up to `limit` complete frames without shifting the buffer.
     /// `scan_pos` resumes at the first uninspected byte, so fragmented frames
     /// and complete overflow frames are each scanned only once.
-    fn take_complete_messages(&mut self, limit: usize) -> Vec<Vec<u8>> {
-        if limit == 0 || self.buf_start == self.buf.len() {
-            return Vec::new();
-        }
-
-        let mut messages = Vec::with_capacity(limit.min(8));
+    fn take_complete_messages(&mut self, limit: usize, messages: &mut Vec<Vec<u8>>) {
+        debug_assert!(messages.len() < limit);
         let mut line_start = self.buf_start;
         let mut scan_pos = self.scan_pos.max(line_start);
 
@@ -341,7 +337,6 @@ impl IpcClient {
 
         self.buf_start = line_start;
         self.scan_pos = scan_pos;
-        messages
     }
 
     /// Reclaim consumed storage geometrically. This makes prefix removal
@@ -381,7 +376,8 @@ impl IpcClient {
 
         // Drain already-buffered complete frames first. This is important when
         // the previous tick stopped at the message fairness limit.
-        let mut messages = self.take_complete_messages(message_limit);
+        let mut messages = Vec::new();
+        self.take_complete_messages(message_limit, &mut messages);
         self.compact_input_buffer();
         if messages.len() == message_limit {
             return (Ok(messages), 0);
@@ -400,6 +396,12 @@ impl IpcClient {
             return (result, 0);
         }
 
+        // Leave later frames on the socket when a large partial frame is
+        // close to the ceiling. Otherwise the next read could include its
+        // newline AND the next valid request, rejecting both. At the ceiling
+        // still probe one byte to distinguish EOF from oversized input.
+        let room = MAX_CLIENT_BUF - (self.buf.len() - self.buf_start);
+        let read_byte_limit = read_byte_limit.min(room.max(1));
         let mut tmp = [0u8; 4096];
         let mut bytes_read = 0;
         while bytes_read < read_byte_limit {
@@ -412,10 +414,7 @@ impl IpcClient {
                 }
                 Ok(n) => {
                     bytes_read += n;
-                    self.buf.extend_from_slice(&tmp[..n]);
-                    // 防止恶意/异常客户端发送无换行字节导致 buf 无界增长耗尽内存，
-                    // 拖垮整个 WM。超过上限直接断开该客户端。
-                    if self.buf.len() - self.buf_start > MAX_CLIENT_BUF {
+                    if bytes_read > room {
                         return (
                             Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -424,6 +423,7 @@ impl IpcClient {
                             bytes_read,
                         );
                     }
+                    self.buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -431,8 +431,7 @@ impl IpcClient {
             }
         }
 
-        let remaining_messages = message_limit - messages.len();
-        messages.extend(self.take_complete_messages(remaining_messages));
+        self.take_complete_messages(message_limit, &mut messages);
         self.compact_input_buffer();
         self.take_unterminated_final_frame(message_limit, &mut messages);
         let result = if messages.is_empty() && self.read_closed {
@@ -466,10 +465,17 @@ impl IpcClient {
         self.compact_input_buffer();
     }
 
-    fn queue(&mut self, mut json: String) {
+    fn queue_response(&mut self, response: &IpcResponse) {
         compact_output_buffer(&mut self.out_buf, &mut self.out_start);
-        json.push('\n');
-        self.out_buf.extend_from_slice(json.as_bytes());
+        // Encode directly into the reusable queue, keeping any pending
+        // prefix intact even if serialization fails partway through.
+        let start = self.out_buf.len();
+        if serde_json::to_writer(&mut self.out_buf, response).is_err() {
+            self.out_buf.truncate(start);
+            self.out_buf
+                .extend_from_slice(br#"{"success":false,"error":"response serialization failed"}"#);
+        }
+        self.out_buf.push(b'\n');
     }
 
     fn has_pending_output(&self) -> bool {
@@ -498,7 +504,7 @@ impl IpcClient {
     /// parse errors that were waiting for it.
     fn send_response(&mut self, resp: &IpcResponse) -> io::Result<()> {
         self.answered_frames = (self.answered_frames + 1).min(self.delivered_frames);
-        self.queue(serde_json::to_string(resp).unwrap_or_default());
+        self.queue_response(resp);
         self.queue_due_parse_errors();
         self.flush_out()
     }
@@ -508,7 +514,7 @@ impl IpcClient {
     /// held so the reply stream stays in frame order.
     fn reject_frame(&mut self, error: String) -> io::Result<()> {
         if self.answered_frames == self.delivered_frames && self.deferred_errors.is_empty() {
-            self.queue(serde_json::to_string(&IpcResponse::err(error)).unwrap_or_default());
+            self.queue_response(&IpcResponse::err(error));
             return self.flush_out();
         }
         self.deferred_errors
@@ -523,7 +529,7 @@ impl IpcClient {
             .is_some_and(|(due, _)| *due <= self.answered_frames)
         {
             if let Some((_, error)) = self.deferred_errors.pop_front() {
-                self.queue(serde_json::to_string(&IpcResponse::err(error)).unwrap_or_default());
+                self.queue_response(&IpcResponse::err(error));
             }
         }
     }
@@ -539,8 +545,9 @@ impl IpcClient {
         self.queue_due_parse_errors();
     }
 
-    fn send_event(&mut self, event: &IpcEvent) -> io::Result<()> {
-        self.queue(serde_json::to_string(event).unwrap_or_default());
+    fn send_event(&mut self, frame: &[u8]) -> io::Result<()> {
+        compact_output_buffer(&mut self.out_buf, &mut self.out_start);
+        self.out_buf.extend_from_slice(frame);
         self.flush_out()
     }
 
@@ -1162,9 +1169,17 @@ impl IpcServer {
     /// Broadcast an event to all subscribed clients.
     pub fn broadcast(&mut self, event: &IpcEvent) {
         let mut dead = Vec::new();
+        // Encode once, and only if a topic matches. Each subscriber retains
+        // its own write cursor so that backpressure stays local to it.
+        let mut encoded = None;
         for (&id, client) in self.clients.iter_mut() {
             if client.is_subscribed(&event.event) {
-                if client.send_event(event).is_err() {
+                let frame = encoded.get_or_insert_with(|| {
+                    let mut bytes = serde_json::to_vec(event).unwrap_or_default();
+                    bytes.push(b'\n');
+                    bytes
+                });
+                if client.send_event(frame).is_err() {
                     dead.push(id);
                     continue;
                 }
@@ -1721,6 +1736,65 @@ mod tests {
     }
 
     #[test]
+    fn a_full_size_request_survives_a_pipelined_query() {
+        let mut server = make_test_server();
+        let mut peer = attach_test_client(&mut server, 1);
+        let mut batch = query_payload(1);
+        // A JSON frame padded up to the wire limit. Its newline and the
+        // next request can arrive in the same socket read.
+        let padding = MAX_CLIENT_BUF - batch.len();
+        for chunk in vec![b' '; padding].chunks(MAX_READ_BYTES_PER_POLL) {
+            peer.write_all(chunk).unwrap();
+            assert!(server.poll_clients().is_empty());
+        }
+        batch.extend_from_slice(b"{\"query\":\"get_tags\"}\n");
+        peer.write_all(&batch).unwrap();
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            for message in server.poll_clients() {
+                let IncomingIpc::Query {
+                    client_id: 1, name, ..
+                } = message
+                else {
+                    panic!("expected a query from the original connection");
+                };
+                server.respond(1, &IpcResponse::ok(None));
+                names.push(name);
+            }
+        }
+        assert_eq!(names, ["get_version", "get_tags"]);
+        assert_eq!(read_reply_lines(&peer, 2), ["{\"success\":true}\n"; 2]);
+    }
+
+    #[test]
+    fn eof_at_the_buffer_limit_delivers_the_tail_once() {
+        let (reader, peer) = UnixStream::pair().unwrap();
+        let mut client = IpcClient::new(reader).unwrap();
+        client.buf.resize(MAX_CLIENT_BUF, b'x');
+        client.scan_pos = MAX_CLIENT_BUF;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let (result, bytes) = client.read_messages(1, MAX_READ_BYTES_PER_POLL);
+        assert_eq!(bytes, 0);
+        let messages = result.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].len(), MAX_CLIENT_BUF);
+        assert!(!client.has_buffered_frame());
+        let (result, _) = client.read_messages(1, MAX_READ_BYTES_PER_POLL);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn an_unframed_request_cannot_grow_past_the_limit() {
+        let (reader, mut peer) = UnixStream::pair().unwrap();
+        let mut client = IpcClient::new(reader).unwrap();
+        client.buf.resize(MAX_CLIENT_BUF, b'x');
+        client.scan_pos = MAX_CLIENT_BUF;
+        peer.write_all(b"x").unwrap();
+        let (result, _) = client.read_messages(MAX_MESSAGES_PER_POLL, MAX_READ_BYTES_PER_POLL);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn per_poll_read_bytes_are_bounded() {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let mut client = IpcClient::new(reader).unwrap();
@@ -2199,6 +2273,32 @@ mod tests {
         server.subscribe(subscribed_id, vec!["window".into()]);
         server.clients.remove(&subscribed_id);
         assert!(!server.has_subscribers("window/state"));
+    }
+
+    #[test]
+    fn broadcast_preserves_each_subscribers_pending_replies() {
+        let mut server = make_test_server();
+        let slow = attach_test_client(&mut server, 1);
+        let fast = attach_test_client(&mut server, 2);
+        server.subscribe(1, vec!["window".into()]);
+        server.subscribe(2, vec!["*".into()]);
+        // Only this client has an unsent reply when the event arrives.
+        let reply = IpcResponse::ok(Some(serde_json::json!({"id": 1})));
+        server.clients.get_mut(&1).unwrap().queue_response(&reply);
+        let event = IpcEvent {
+            event: "window/new".into(),
+            payload: serde_json::json!({"title": "a\nb"}),
+        };
+        server.broadcast(&event);
+        let frame = format!("{}\n", serde_json::to_string(&event).unwrap());
+        assert_eq!(read_reply_lines(&fast, 1)[0], frame);
+
+        let lines = read_reply_lines(&slow, 2);
+        assert_eq!(
+            lines[0],
+            format!("{}\n", serde_json::to_string(&reply).unwrap())
+        );
+        assert_eq!(lines[1], frame);
     }
 
     #[test]
