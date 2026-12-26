@@ -334,6 +334,7 @@ impl SystemUiState {
         let Self::Launcher {
             controls,
             query,
+            selected,
             restore_targets: None,
             ..
         } = self
@@ -343,7 +344,9 @@ impl SystemUiState {
         if *controls == next {
             return false;
         }
-        let first_load = controls.is_empty();
+        // The last device can disappear and reappear between edits. A
+        // cleared selection still requires user input even after an empty list.
+        let first_load = controls.is_empty() && *selected != usize::MAX;
         *controls = next;
         if crate::jwm::features::launcher::query_scope(query).0 == LauncherScope::Settings {
             self.refresh_launcher_matches(if first_load {
@@ -916,36 +919,27 @@ impl SystemUiState {
             matches.clear();
             return;
         }
-        // Only app searches need catalog-wide frecency lookups.
-        let candidates = if matches!(
-            mode,
-            QueryMode::Apps(_) | QueryMode::Pinned(_) | QueryMode::Search(_)
-        ) {
-            let now = launcher::now_seconds();
-            entries
-                .iter()
-                .map(|entry| launcher::AppCandidate {
-                    search: &entry.search,
-                    aliases: &entry.aliases,
-                    sort_key: &entry.sort_key,
-                    usage: usage.score(&entry.name, now),
-                    pin_order: usage
-                        .pins
-                        .position(entry.desktop_id.as_deref(), &entry.name),
-                    desktop: entry.desktop_id.is_some(),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        // Every ordering rule — what was typed first, then windows
-        // before applications on a tie, then pins and history — lives in the
-        // ranker, where it is a unit test rather than a live session.
-        *matches = if controls.is_empty() {
-            launcher::rank_rows(&mode, &candidates, windows)
-        } else {
-            launcher::rank_rows_with_controls(&mode, &candidates, windows, controls)
-        };
+        // Resolve recency against one timestamp, only if a match needs it.
+        let now = std::cell::OnceCell::new();
+        *matches = launcher::rank_rows_with_controls(
+            &mode,
+            entries.as_ref(),
+            windows,
+            controls,
+            |entry| (&entry.search, &entry.aliases),
+            |entry| {
+                usage
+                    .pins
+                    .position(entry.desktop_id.as_deref(), &entry.name)
+            },
+            |entry| {
+                (
+                    usage.score(&entry.name, *now.get_or_init(launcher::now_seconds)),
+                    entry.desktop_id.is_some(),
+                    entry.sort_key.as_str(),
+                )
+            },
+        );
         if restore_targets.is_none() {
             let mut session_rows = launcher::split_layout_rows(&mode);
             session_rows.extend(launcher::session_rows(&mode, sessions));
@@ -1003,9 +997,8 @@ mod tests {
         assert!(SystemUiState::default().launcher_detail().is_none());
     }
 
-    #[test]
-    fn launcher_detail_tracks_selection_and_excludes_commands() {
-        let mut state = SystemUiState::Launcher {
+    fn launcher() -> SystemUiState {
+        SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
             entries: vec![LaunchEntry::new(
@@ -1038,7 +1031,40 @@ mod tests {
             inline: None,
             indexing: false,
             restore_targets: None,
+        }
+    }
+
+    #[test]
+    fn launcher_control_reappearing_after_an_empty_list_needs_selection() {
+        let control = LauncherControl {
+            kind: ControlKind::Brightness,
+            title: "Brightness",
+            value: "80%".into(),
+            action: "Adjust",
         };
+        let mut state = launcher();
+        for ch in "设置：亮度".chars() {
+            state.push_char(ch);
+        }
+        assert!(state.set_launcher_controls(vec![control.clone()]));
+        assert_eq!(
+            state.selected_launcher_control(),
+            Some(ControlKind::Brightness)
+        );
+        assert!(state.set_launcher_controls(Vec::new()));
+        assert!(state.set_launcher_controls(vec![control]));
+        assert!(state.selected_launcher_control().is_none());
+        assert_eq!(state.overlay_parts().selected, None);
+        state.move_selection(1);
+        assert_eq!(
+            state.selected_launcher_control(),
+            Some(ControlKind::Brightness)
+        );
+    }
+
+    #[test]
+    fn launcher_detail_tracks_selection_and_excludes_commands() {
+        let mut state = launcher();
         let app = state.launcher_detail().unwrap();
         assert_eq!(app.title, "Editor");
         assert_eq!(app.body, "Opens in a terminal");

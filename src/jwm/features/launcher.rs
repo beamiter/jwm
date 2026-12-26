@@ -740,7 +740,9 @@ pub fn session_rows(mode: &QueryMode, sessions: &[AgentEntry]) -> Vec<LauncherRo
                 .map(|score| (index, score))
         })
         .collect();
-    sort_best(&mut matches, |index| &sessions[index].session_id);
+    sort_best(&mut matches, |&(index, score)| {
+        (Reverse(score), &sessions[index].session_id, index)
+    });
     matches
         .into_iter()
         .map(|(index, _)| LauncherRow::Session(index))
@@ -1089,10 +1091,13 @@ impl<'a> SearchQuery<'a> {
         let mut best = best.map(MatchScore::Subsequence);
         for alias in aliases {
             if let Some(score) = fuzzy_score(alias, self.phrase) {
-                // Keep the alias tie at offsets zero and one. A scattered
-                // alias match loses one point to the same match in a name.
+                // Alias offsets zero and one tie at the best possible score.
+                if score >= usize::MAX - 1 {
+                    return Some(MatchScore::Alias(usize::MAX - 1));
+                }
+                // A scattered alias loses one point to the same match in a name.
                 let rank = if score > usize::MAX / 2 {
-                    MatchScore::Alias(score.min(usize::MAX - 1))
+                    MatchScore::Alias(score)
                 } else {
                     MatchScore::Subsequence(score.saturating_sub(1))
                 };
@@ -1106,14 +1111,19 @@ impl<'a> SearchQuery<'a> {
         // client-controlled titles must never overflow the position sum.
         let mut position = 0usize;
         for word in &self.words {
-            let Some(offset) = fields
-                .clone()
-                .chain(aliases.iter().map(String::as_str))
-                .filter_map(|field| field.find(word))
-                .min()
-            else {
+            let mut offset = usize::MAX;
+            for field in fields.clone().chain(aliases.iter().map(String::as_str)) {
+                if field.starts_with(word) {
+                    offset = 0;
+                    break;
+                }
+                if let Some(pos) = field.find(word) {
+                    offset = offset.min(pos);
+                }
+            }
+            if offset == usize::MAX {
                 return best;
-            };
+            }
             position = position.saturating_add(offset);
         }
         Some(MatchScore::Words(Reverse(position)))
@@ -1148,26 +1158,25 @@ impl<'a> SearchQuery<'a> {
         self.score(fields().iter().map(String::as_str), &[])
     }
 
-    fn app_score(&self, entry: &AppCandidate<'_>) -> Option<MatchScore> {
+    fn app_score(&self, search: &str, aliases: &[String]) -> Option<MatchScore> {
         // An alias could supply a missing term. For the common single-field
         // case, a missing byte rules out both word and subsequence matching
         // before either has to scan the entire command.
         let required = self.words.first().copied().unwrap_or(self.phrase);
-        if entry.aliases.is_empty()
+        if aliases.is_empty()
             && let Some(byte) = required.as_bytes().first()
-            && !entry.search.as_bytes().contains(byte)
+            && !search.as_bytes().contains(byte)
         {
             return None;
         }
-        self.score(std::iter::once(entry.search), entry.aliases)
+        self.score(std::iter::once(search), aliases)
     }
 }
 
 /// Select only the rows that can survive the final merge. The input index
 /// breaks exact ties so partial selection preserves MRU and catalog order
 /// even when the result limit splits a group of equally ranked entries.
-fn sort_best<K: Ord>(rows: &mut Vec<(usize, MatchScore)>, tie_breaker: impl Fn(usize) -> K) {
-    let key = |&(index, score): &(usize, MatchScore)| (Reverse(score), tie_breaker(index), index);
+fn sort_best<T, K: Ord>(rows: &mut Vec<T>, key: impl Fn(&T) -> K + Copy) {
     if rows.len() > MAX_RESULTS {
         rows.select_nth_unstable_by_key(MAX_RESULTS, key);
         rows.truncate(MAX_RESULTS);
@@ -1198,14 +1207,28 @@ pub fn rank_rows(
     apps: &[AppCandidate<'_>],
     windows: &[WindowEntry],
 ) -> Vec<LauncherRow> {
-    rank_rows_with_controls(mode, apps, windows, &[])
+    rank_rows_with_controls(
+        mode,
+        apps,
+        windows,
+        &[],
+        |app| (app.search, app.aliases),
+        |app| app.pin_order,
+        |app| (app.usage, app.desktop, app.sort_key),
+    )
 }
 
-pub(super) fn rank_rows_with_controls(
+/// Borrow either the launcher's live catalog or already scored candidates.
+/// A text miss should not require a history lookup or a pin lookup. In the
+/// Pinned scope filter by membership first and skip history altogether.
+pub(super) fn rank_rows_with_controls<'a, T>(
     mode: &QueryMode,
-    apps: &[AppCandidate<'_>],
+    apps: &'a [T],
     windows: &[WindowEntry],
     controls: &[super::system_ui::LauncherControl],
+    fields: impl Fn(&'a T) -> (&'a str, &'a [String]),
+    pin_order: impl Fn(&T) -> Option<usize>,
+    preference: impl Fn(&'a T) -> (u32, bool, &'a str),
 ) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
         QueryMode::Answer(_)
@@ -1252,34 +1275,56 @@ pub(super) fn rank_rows_with_controls(
     } else {
         Vec::new()
     };
-    sort_best(&mut ranked_windows, |_| ());
+    sort_best(&mut ranked_windows, |&(index, score)| {
+        (Reverse(score), index)
+    });
 
-    let mut ranked_apps: Vec<_> = if want_apps {
-        apps.iter()
-            .enumerate()
-            .filter(|(_, app)| !matches!(mode, QueryMode::Pinned(_)) || app.pin_order.is_some())
-            .filter_map(|(index, app)| query.app_score(app).map(|score| (index, score)))
-            .collect()
-    } else {
-        Vec::new()
+    let app_score = |app| {
+        if needle.is_empty() {
+            return Some(MatchScore::Subsequence(0));
+        }
+        let (search, aliases) = fields(app);
+        query.app_score(search, aliases)
     };
     if matches!(mode, QueryMode::Pinned(_)) {
         // In the manually arranged list a query only filters. Keep the
         // stored order even when two names have different match scores.
-        ranked_apps.sort_unstable_by_key(|&(index, _)| (apps[index].pin_order, index));
-        return ranked_apps
+        let mut pinned: Vec<_> = apps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, app)| {
+                let slot = pin_order(app)?;
+                app_score(app)?;
+                Some((slot, index))
+            })
+            .collect();
+        sort_best(&mut pinned, |&row| row);
+        return pinned
             .into_iter()
-            .take(MAX_RESULTS)
-            .map(|(index, _)| LauncherRow::App(index))
+            .map(|(_, index)| LauncherRow::App(index))
             .collect();
     }
-    sort_best(&mut ranked_apps, |index| {
-        (
-            apps[index].pin_order.is_none(),
-            Reverse(apps[index].usage),
-            needle.is_empty() && matches!(mode, QueryMode::Search(_)) && !apps[index].desktop,
-            apps[index].sort_key,
-        )
+    let prefer_desktop = needle.is_empty() && matches!(mode, QueryMode::Search(_));
+    let mut ranked_apps: Vec<_> = if want_apps {
+        apps.iter()
+            .enumerate()
+            .filter_map(|(index, app)| {
+                let score = app_score(app)?;
+                let (usage, desktop, name) = preference(app);
+                let tie = (
+                    pin_order(app).is_none(),
+                    Reverse(usage),
+                    prefer_desktop && !desktop,
+                    name,
+                );
+                Some((index, score, tie))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    sort_best(&mut ranked_apps, |&(index, score, tie)| {
+        (Reverse(score), tie, index)
     });
 
     let mut rows = Vec::with_capacity((ranked_windows.len() + ranked_apps.len()).min(MAX_RESULTS));
@@ -1291,7 +1336,7 @@ pub(super) fn rank_rows_with_controls(
             (Some(_), None) => true,
             (None, Some(_)) => false,
             // Ties go to the window: rule 2.
-            (Some((_, window_score)), Some((_, app_score))) => window_score >= app_score,
+            (Some((_, window_score)), Some((_, app_score, _))) => window_score >= app_score,
             (None, None) => break,
         };
         if take_window {
@@ -1453,6 +1498,9 @@ pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
     // Exact character matches cannot consume fewer UTF-8 bytes than the query.
     if needle.len() > haystack.len() {
         return None;
+    }
+    if haystack.starts_with(needle) {
+        return Some(usize::MAX);
     }
     if let Some(pos) = haystack.find(needle) {
         // Rust strings cannot exceed isize::MAX bytes, so this keeps every
@@ -2432,23 +2480,80 @@ mod tests {
     #[test]
     fn application_aliases_rank_below_literal_names_and_do_not_cross_fields() {
         let aliases = ["相册".to_string(), "alias two".to_string()];
-        let entry = AppCandidate {
-            aliases: &aliases,
-            ..app("gallery", "gallery", 0)
-        };
-        assert!(SearchQuery::new("相册").app_score(&entry).is_some());
-        assert!(SearchQuery::new("册alias").app_score(&entry).is_none());
+        let score = |query: &str| SearchQuery::new(query).app_score("gallery", &aliases);
+        assert!(score("相册").is_some());
+        assert!(score("册alias").is_none());
         assert!(
-            SearchQuery::new("alias two").app_score(&entry)
-                < SearchQuery::new("alias two").app_score(&app("real alias two", "real", 0))
+            score("alias two") < SearchQuery::new("alias two").app_score("real alias two", &[])
         );
+        assert_eq!(score(""), Some(MatchScore::Subsequence(0)));
         assert_eq!(
-            SearchQuery::new("").app_score(&entry),
-            Some(MatchScore::Subsequence(0))
-        );
-        assert_eq!(
-            SearchQuery::new("gallery").app_score(&entry),
+            score("gallery"),
             fuzzy_score("gallery", "gallery").map(MatchScore::Literal)
+        );
+        assert_eq!(score("alias"), score("lias"));
+    }
+
+    #[test]
+    fn launcher_only_reads_preferences_needed_to_rank_matching_apps() {
+        let aliases = ["画板".to_owned()];
+        let apps = [
+            app("editor", "editor", 8),
+            AppCandidate {
+                aliases: &aliases,
+                pin_order: Some(0),
+                ..app("paint", "paint", 0)
+            },
+            app("terminal", "terminal", 3),
+        ];
+        for (query, pins, history) in [
+            ("apps:missing", 0, 0),
+            ("应用：画板 paint", 1, 1),
+            ("pinned:画板", 3, 0),
+            ("windows:paint", 0, 0),
+            ("apps:", 3, 3),
+        ] {
+            let mode = parse_query(query);
+            let pin_reads = std::cell::Cell::new(0);
+            let history_reads = std::cell::Cell::new(0);
+            let rows = rank_rows_with_controls(
+                &mode,
+                &apps,
+                &[],
+                &[],
+                |app| (app.search, app.aliases),
+                |app| {
+                    pin_reads.set(pin_reads.get() + 1);
+                    app.pin_order
+                },
+                |app| {
+                    history_reads.set(history_reads.get() + 1);
+                    (app.usage, app.desktop, app.sort_key)
+                },
+            );
+            assert_eq!(rows, rank_rows(&mode, &apps, &[]), "{query}");
+            assert_eq!(
+                (pin_reads.get(), history_reads.get()),
+                (pins, history),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_search_uses_manual_order_before_the_result_limit() {
+        let mut apps = vec![app("paint", "paint", 0); MAX_RESULTS + 5];
+        for (slot, app) in apps.iter_mut().rev().enumerate() {
+            app.pin_order = Some(slot);
+        }
+        let expected: Vec<_> = (0..apps.len())
+            .rev()
+            .take(MAX_RESULTS)
+            .map(LauncherRow::App)
+            .collect();
+        assert_eq!(
+            rank_rows(&parse_query("pinned:paint"), &apps, &[]),
+            expected
         );
     }
 
