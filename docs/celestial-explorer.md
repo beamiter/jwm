@@ -82,6 +82,13 @@ scale over 180 ms. Reversing the wheel changes direction from the current
 scale. Rapid ticks during a scene transition are absorbed. Drag, click and
 right-click retain the controls above once the new scene is visible.
 
+When a tour reaches a deep-sky field, JWM holds the previous image while
+the new material loads. The 1.4-second approach starts when the compositor
+begins revealing the field. A slow texture upload or a first-time shader
+build therefore leaves the full approach visible. Only the arriving
+display or shared group waits. The other cameras keep moving. If a
+loader stalls, the transition can proceed after three seconds.
+
 In the Solar System overview, point at a planet or the Sun and scroll up.
 The camera follows the moving target, centres it and moves in over 1.28 seconds.
 Scroll the other way during the approach to reverse the move from the current
@@ -97,7 +104,8 @@ dragging it or zooming it keeps the view clear. To record a sequence without
 titles, click empty sky while the name is visible. Click again to identify
 the current subject and resume automatic titles. A click on a Solar System
 target or Milky Way locator still opens it. Image credits remain visible,
-and leaving the tour clears the temporary choice. Use `"lines"` or `"off"` for a tour without these titles. With reduced
+and leaving the tour clears the temporary choice. Use `"lines"` or `"off"`
+for a tour without these titles. With reduced
 motion, each new view opens directly and the title appears without a fade.
 
 From Earth, forward steps visit Solar System, Moon, Sun, Mercury, Venus, Mars,

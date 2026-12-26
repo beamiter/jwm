@@ -10,6 +10,8 @@ use crate::config::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(super) const FIELD_APPROACH: Duration = Duration::from_millis(1400);
+
 pub(super) struct Tour {
     saved: Arc<Config>,
     pub(super) view: BehaviorConfig,
@@ -59,6 +61,10 @@ impl Tour {
 
     pub(super) fn motion_enabled(&self) -> bool {
         self.saved.motion_enabled()
+    }
+
+    pub(super) fn field_revealed(&mut self, now: Instant) {
+        self.next_step = Some(now + FIELD_APPROACH);
     }
 
     pub(super) fn fade_duration(&self) -> Duration {
@@ -201,15 +207,15 @@ impl CelestialWallpapers {
         // flight to finish before accepting another field.
         let tour = self.tour.as_mut().unwrap();
         let delay = if !tour.saved.motion_enabled() {
-            250
+            Duration::from_millis(250)
         } else if overview {
-            900
+            Duration::from_millis(900)
         } else if stop.field.is_some() {
-            1400
+            FIELD_APPROACH
         } else {
-            420
+            Duration::from_millis(420)
         };
-        tour.next_step = Some(now + Duration::from_millis(delay));
+        tour.next_step = Some(now + delay);
         self.needs_render = true;
         true
     }

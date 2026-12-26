@@ -49,6 +49,12 @@ impl Transition {
         self.fade.is_some()
     }
 
+    /// Only the outgoing image can be seen until a full draw admits the
+    /// incoming material. A partial client repair must not start a flight.
+    pub(super) fn awaiting_material(&self) -> bool {
+        self.fade.as_ref().is_some_and(|f| f.started.is_none())
+    }
+
     pub(super) fn covers(&self, clip: Clip) -> bool {
         self.fade
             .as_ref()
@@ -172,7 +178,21 @@ impl CelestialWallpapers {
         // Partial client repairs use the last presented mix. Only an admitted
         // full wallpaper frame advances it, so there are no seams in repairs.
         if repair.is_none() {
-            fade.tick(Instant::now(), ready);
+            let now = Instant::now();
+            let waiting = fade.started.is_none();
+            fade.tick(now, ready);
+            // Include the first draw itself. A cold shader or atlas upload
+            // can take longer than the entire approach on a software GPU.
+            if waiting
+                && fade.started.is_some()
+                && !fade.to_solar
+                && let Some(tour) = self.tour.as_mut()
+                && self
+                    .astronomy_wallpaper
+                    .defer_field_launch(&tour.connector, now)
+            {
+                tour.field_revealed(now);
+            }
         }
         if fade.progress == 0. {
             unsafe {

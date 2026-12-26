@@ -324,7 +324,7 @@ impl GalaxyFlight {
         let duration = if self.exiting {
             -Self::RETURN_SECONDS
         } else {
-            1.4
+            super::tour::FIELD_APPROACH.as_secs_f64()
         };
         self.phase = self.start_phase + elapsed / duration;
         // Round within one clock tick so a reversal ending at the deadline
@@ -1330,6 +1330,37 @@ impl AstronomyWallpaper {
 
     pub(super) fn tour_destination(&mut self, field: Option<(String, usize)>) {
         self.destination = field.map(|(name, i)| (Some(name), Destination::DeepSky(i)));
+    }
+
+    /// While a transition still covers the incoming scene, keep only the
+    /// new field's clock at its first pose. Never rewind a sampled flight,
+    /// interrupt a drag or delay another output's live camera.
+    pub(super) fn defer_field_launch(&mut self, connector: &str, now: Instant) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        let Some(canvas) = self
+            .scene_plan
+            .iter()
+            .find(|c| c.connector == connector && c.scene == "galaxy")
+        else {
+            return false;
+        };
+        let nebula = if canvas.group_key == self.active_navigation {
+            &mut self.nebula
+        } else if let Some(other) = self.navigation_states.get_mut(&canvas.group_key) {
+            &mut other.nebula
+        } else {
+            return false;
+        };
+        let Some(flight) = nebula.flight.as_mut() else {
+            return false;
+        };
+        if flight.exiting || flight.phase != 0. || flight.paused_at.is_some() {
+            return false;
+        }
+        flight.started = flight.started.max(now);
+        true
     }
 
     pub(super) fn sky_texture(&self) -> Option<glow::Texture> {
@@ -3864,9 +3895,10 @@ impl CelestialWallpapers {
         behavior: &crate::config::BehaviorConfig,
         power: &mut impl FnMut() -> Option<bool>,
         opaque_rects: &[(i32, i32, u32, u32)],
-        touring: bool,
+        tour_connector: Option<&str>,
     ) -> bool {
         let now = Instant::now();
+        let touring = tour_connector.is_some();
         let enabled = behavior.wallpaper_effect == "astronomy";
         let configured = &behavior.wallpaper_earth_texture;
         let layout = &behavior.wallpaper_astronomy_layout;
@@ -4008,6 +4040,11 @@ impl CelestialWallpapers {
         let motion_changed = a.set_reduced_motion(!crate::config::CONFIG.load().motion_enabled());
         let guide_changed = a.request_labels();
         let destination_changed = a.apply_destination(sample_unix);
+        if self.transition.awaiting_material()
+            && let Some(connector) = tour_connector
+        {
+            a.defer_field_launch(connector, now);
+        }
         let invalidated = changed
             || guide_changed
             || motion_changed
@@ -5742,6 +5779,46 @@ mod tests {
         assert_eq!(after[2].zoom, before[2].zoom);
         assert_eq!(a.sample_unix, unix);
         assert_eq!(after[0].light, before[0].light);
+    }
+
+    #[test]
+    fn cold_tour_material_preserves_the_full_field_approach_only_for_its_group() {
+        let (mut a, _) = independent_scenes("galaxy", true);
+        a.tour_destination(Some(("B".into(), 0)));
+        assert!(a.apply_destination(a.sample_unix));
+        let group = a.scene_plan[0].group_key.clone();
+        let other = a.scene_plan[2].group_key.clone();
+        a.activate_navigation(&group);
+        let start = a.nebula.flight.as_ref().unwrap().started;
+        let first = a.panorama;
+        a.activate_navigation(&other);
+        assert!(!a.defer_field_launch("C", start));
+        assert!(!a.defer_field_launch("unknown", start));
+        // Repeated prepares and one slow first draw, all while the old
+        // image is the only one visible. No wall-clock sleeps in this test.
+        for ms in [50, 900, 1400, 2000] {
+            let now = start + Duration::from_millis(ms);
+            assert!(a.defer_field_launch("B", now));
+            assert!(a.consume_interaction(now));
+            assert_eq!(a.active_navigation, other);
+            assert_eq!(a.navigation_states[&group].panorama, first);
+        }
+        let reveal = start + Duration::from_millis(2600);
+        assert!(a.defer_field_launch("A", reveal));
+        assert!(a.consume_interaction(reveal + Duration::from_millis(700)));
+        assert!(!a.defer_field_launch("B", reveal + Duration::from_millis(740)));
+        a.activate_navigation(&group);
+        assert!((a.nebula.flight.as_ref().unwrap().phase - 0.5).abs() < 1e-6);
+        assert_ne!(a.panorama, first);
+        assert!(a.consume_interaction(reveal + Duration::from_millis(1400)));
+        assert_eq!(a.settled_field(&group), Some(Some(0)));
+        assert!(!a.defer_field_launch("B", reveal + Duration::from_secs(2)));
+        a.tour_destination(Some(("B".into(), 1)));
+        assert!(a.apply_destination(a.sample_unix));
+        a.set_reduced_motion(true);
+        assert!(!a.defer_field_launch("A", reveal + Duration::from_secs(3)));
+        assert!(a.consume_interaction(reveal + Duration::from_secs(3)));
+        assert_eq!(a.settled_field(&group), Some(Some(1)));
     }
 
     #[test]

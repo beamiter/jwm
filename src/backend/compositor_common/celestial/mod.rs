@@ -89,8 +89,12 @@ impl CelestialWallpapers {
         self.monitor_rects.extend(monitors.take(129));
         let tour = self.tour.take();
         let behavior = tour.as_ref().map_or(behavior, |t| &t.view);
-        let astronomy =
-            self.prepare_astronomy_wallpaper(behavior, &mut power, occluders, tour.is_some());
+        let astronomy = self.prepare_astronomy_wallpaper(
+            behavior,
+            &mut power,
+            occluders,
+            tour.as_ref().map(|t| t.connector.as_str()),
+        );
         let solar = self.prepare_solar_system_wallpaper(behavior, &mut power, occluders);
         self.tour = tour;
         self.prepare_transition();
