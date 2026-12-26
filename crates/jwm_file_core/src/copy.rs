@@ -2298,12 +2298,16 @@ mod tests {
 
         fn new_in(parent: &Path) -> Self {
             use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
+            // Parallel tests can observe the same clock tick on a hosted VM.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let name = format!("jwm-tracked-copy-{}-{now}", std::process::id());
+            let name = format!("jwm-tracked-copy-{}-{now}-{sequence}", std::process::id());
             let path = parent.join(name);
             std::fs::DirBuilder::new()
                 .mode(0o700)
