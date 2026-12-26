@@ -73,9 +73,13 @@ the scene stays interactive throughout the tour.
 
 Each side margin covers 6% of the display width, with a minimum of 32 pixels.
 Move into the margin and scroll once, then move back over the scene to
-explore. Globe zoom eases towards the requested scale over 180 ms. Reversing
-the wheel changes direction from the current scale. Rapid ticks during a scene
-transition are absorbed. Drag, click and right-click retain the controls above.
+explore. Point at a crater or coastline and scroll. The globe turns slightly
+as you move in so the detail stays under the pointer. Tracking softens near
+the horizon. Scrolling over the rings beyond Saturn's disc keeps its pole
+steady. The globe, sky lens and Solar System close-ups ease towards the new
+scale over 180 ms. Reversing the wheel changes direction from the current
+scale. Rapid ticks during a scene transition are absorbed. Drag, click and
+right-click retain the controls above once the new scene is visible.
 
 In the Solar System overview, point at a planet or the Sun and scroll up.
 The camera follows the moving target, centres it and moves in over 1.28 seconds.

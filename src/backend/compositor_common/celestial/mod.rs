@@ -2,6 +2,7 @@
 //! Keep scene clocks and interaction state per compositor. The host supplies
 //! output power, visibility, a current GL context and its repair rectangle.
 mod astronomy_wallpaper;
+mod camera_motion;
 mod controls;
 mod procedural_wallpaper_cache;
 mod sky_kinetics;

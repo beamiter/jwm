@@ -1,4 +1,5 @@
 //! Astronomy is a wallpaper material, rendered below every client window.
+use super::camera_motion::{LensMotion, ZoomMotion, lens_tilt};
 use super::sky_kinetics::SkyKinetics;
 use super::*;
 use crate::backend::api::AstronomyDragEnd;
@@ -95,6 +96,8 @@ struct AstronomyZoom {
     requested_log: f64,
     admitted_log: f64,
     motion: Option<ZoomMotion>,
+    // Cursor in units of the unzoomed globe radius, +Y up.
+    anchor: Option<[f64; 2]>,
     presented: Option<f32>,
 }
 
@@ -124,7 +127,7 @@ impl AstronomyZoom {
 
     fn sample(&mut self, now: Option<Instant>) {
         if let (Some(motion), Some(now)) = (self.motion, now)
-            && now.saturating_duration_since(motion.started) < ZoomMotion::DURATION
+            && !motion.finished(now)
         {
             self.admitted_log = motion.sample(now).0;
         } else {
@@ -132,7 +135,37 @@ impl AstronomyZoom {
         }
     }
 
+    fn sample_at_cursor(&mut self, now: Option<Instant>, offset: &mut Option<CelestialRotation>) {
+        let start = self.scale();
+        let anchor = self.anchor;
+        self.sample(now);
+        let end = self.scale();
+        if start == end {
+            return;
+        }
+        let Some([x, y]) = anchor else { return };
+        // Undo the change in surface normal under the pointer in the same
+        // camera frame as dragging. Preserve the body's own spin and UTC.
+        // Near the limb continue smoothly towards the horizon: solving asin
+        // all the way to 1 gives unbounded angular velocity on a pullback.
+        let angle = |zoom: f32| {
+            let r = x.hypot(y) / f64::from(zoom);
+            const EDGE: f64 = 0.94;
+            if r <= EDGE {
+                r.asin()
+            } else {
+                let tail = EDGE.acos();
+                let slope = (1. - EDGE * EDGE).sqrt();
+                std::f64::consts::FRAC_PI_2 - tail / (1. + (r - EDGE) / (tail * slope))
+            }
+        };
+        if let Some(turn) = CelestialRotation::axis_angle([-y, x, 0.], angle(start) - angle(end)) {
+            *offset = Some(offset.unwrap_or_default().compose(turn));
+        }
+    }
+
     fn admit(&mut self) {
+        self.anchor = None;
         self.motion = None;
         self.admitted_log = self.requested_log;
     }
@@ -231,7 +264,7 @@ impl GalaxyFlight {
         };
         let centred = overview
             .orientation()
-            .compose(Self::tilt(offset, tangents[0]));
+            .compose(lens_tilt(offset, tangents[0]));
         let phase = if exiting { 1.0 } else { 0.0 };
         Self {
             overview,
@@ -245,11 +278,6 @@ impl GalaxyFlight {
             start_phase: phase,
             phase,
         }
-    }
-
-    fn tilt([x, y]: [f64; 2], tangent: f64) -> CelestialRotation {
-        CelestialRotation::axis_angle([-y, x, 0.0], (x.hypot(y) * tangent).atan())
-            .unwrap_or_default()
     }
 
     fn reverse(&mut self, now: Instant) {
@@ -290,122 +318,13 @@ impl GalaxyFlight {
             return (view, ease((self.phase - 0.4) / 0.6) as f32);
         }
         let pan = ease(self.phase / 0.4);
-        let tilt = Self::tilt(self.offset, tangent * (1.0 - pan));
+        let tilt = lens_tilt(self.offset, tangent * (1.0 - pan));
         view.set_orientation(
             self.centred
                 .interpolate(self.closeup.orientation(), pan)
                 .compose(tilt.inverse()),
         );
         (view, 0.0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ZoomMotion {
-    started: Instant,
-    to: f32,
-    from_log: f64,
-    delta: f64,
-    slope: f64,
-}
-
-impl ZoomMotion {
-    const DURATION: Duration = Duration::from_millis(180);
-
-    fn retarget(previous: Option<Self>, from: f32, to: f32, now: Instant) -> Self {
-        // A touchpad can deliver several events before a single draw. Retarget
-        // the running curve at event time instead of restarting from the last
-        // rendered distance, which stalls the camera until scrolling stops.
-        let (from_log, velocity) =
-            previous.map_or_else(|| (f64::from(from).ln(), 0.0), |dolly| dolly.sample(now));
-        let delta = f64::from(to).ln() - from_log;
-        // Preserve velocity while moving towards the goal. The monotone
-        // Hermite bound also prevents overshoot after a direction change.
-        let limit = 3.0 * delta;
-        Self {
-            started: now,
-            to,
-            from_log,
-            delta,
-            slope: velocity.clamp(limit.min(0.0), limit.max(0.0)),
-        }
-    }
-
-    // Cubic Hermite in log distance, with zero velocity at the destination.
-    // Slopes are measured per 180 ms segment, independent of frame cadence.
-    fn sample(self, now: Instant) -> (f64, f64) {
-        let t = (now.saturating_duration_since(self.started).as_secs_f64()
-            / Self::DURATION.as_secs_f64())
-        .min(1.0);
-        let rest = 1.0 - t;
-        let position =
-            self.from_log + self.delta * t * t * (3.0 - 2.0 * t) + self.slope * t * rest * rest;
-        let velocity = rest * (6.0 * self.delta * t + self.slope * (1.0 - 3.0 * t));
-        (position, velocity)
-    }
-}
-
-/// An overview zoom interpolates the perspective tangent, just as local
-/// flight interpolates physical distance. Keep both endpoints relative to
-/// the tour so decorative rotation continues through a wheel gesture.
-#[derive(Clone, Copy)]
-struct GalaxyLens {
-    motion: ZoomMotion,
-    target: PanoramaView,
-    anchor: [f64; 2],
-    aim: [CelestialRotation; 2],
-}
-
-impl GalaxyLens {
-    fn new(
-        previous: Option<Self>,
-        current: PanoramaView,
-        target: PanoramaView,
-        anchor: [f64; 2],
-        now: Instant,
-    ) -> Self {
-        let from = previous.map_or(current, |lens| lens.sample(now));
-        let tangent = |view: PanoramaView| (view.fov_degrees() * 0.5).to_radians().tan();
-        let motion = ZoomMotion::retarget(
-            previous.map(|lens| lens.motion),
-            tangent(from),
-            tangent(target),
-            now,
-        );
-        let aim = [from, target].map(|view| {
-            view.orientation()
-                .compose(GalaxyFlight::tilt(anchor, f64::from(tangent(view))))
-        });
-        Self {
-            motion,
-            target,
-            anchor,
-            aim,
-        }
-    }
-
-    fn sample(self, now: Instant) -> PanoramaView {
-        let mut view = self.target;
-        let motion = self.motion;
-        if now.saturating_duration_since(motion.started) < ZoomMotion::DURATION {
-            let log = motion.sample(now).0;
-            let t = if motion.delta.abs() < 1e-8 {
-                now.saturating_duration_since(motion.started).as_secs_f64()
-                    / ZoomMotion::DURATION.as_secs_f64()
-            } else {
-                (log - motion.from_log) / motion.delta
-            };
-            // Interpolating camera orientation directly would drag a star at
-            // the edge of a wide lens away from the pointer halfway through.
-            let tangent = log.exp();
-            view.set_fov_degrees((2.0 * tangent.atan()).to_degrees() as f32);
-            view.set_orientation(
-                self.aim[0]
-                    .interpolate(self.aim[1], t)
-                    .compose(GalaxyFlight::tilt(self.anchor, tangent).inverse()),
-            );
-        }
-        view
     }
 }
 
@@ -418,7 +337,7 @@ struct OverviewPullback {
 
 #[derive(Clone, Copy, Default)]
 struct NebulaNavigation {
-    lens: Option<GalaxyLens>,
+    lens: Option<LensMotion>,
     after_return: Option<OverviewPullback>,
     // Signed remainder belongs to the wheel gesture, which can outlive
     // either flight endpoint. A stale remainder never schedules a frame.
@@ -514,7 +433,7 @@ impl NebulaNavigation {
     /// then restores its tour offset and retires the focused navigation state.
     fn advance(&mut self, now: Instant, panorama: &mut PanoramaView) -> bool {
         if let Some(dolly) = self.dolly {
-            if now.saturating_duration_since(dolly.started) >= ZoomMotion::DURATION {
+            if dolly.finished(now) {
                 self.view.distance = dolly.to;
                 self.dolly = None;
             } else {
@@ -1947,7 +1866,12 @@ impl AstronomyWallpaper {
         true
     }
 
+    #[cfg(test)]
     fn zoom(&mut self, root: [f64; 2], steps: f64) -> bool {
+        self.zoom_gesture(root, steps, false)
+    }
+
+    fn zoom_gesture(&mut self, root: [f64; 2], steps: f64, immersive: bool) -> bool {
         if !steps.is_finite()
             || steps == 0.0
             || self.has_drag()
@@ -1962,7 +1886,7 @@ impl AstronomyWallpaper {
         };
         let group = self.canvas_group(index).to_owned();
         self.activate_navigation(&group);
-        let Some((body, _, _)) = self.hit_test(root) else {
+        let Some((body, _, point)) = self.hit_test(root) else {
             if self.sky_hit_test(root).is_none() || self.presented_sky.is_none() {
                 return false;
             }
@@ -2060,8 +1984,8 @@ impl AstronomyWallpaper {
             if !changed {
                 return false;
             }
-            if galaxy && !self.reduced_motion {
-                self.queue_galaxy_lens(
+            if (galaxy || immersive) && !self.reduced_motion {
+                self.queue_sky_lens(
                     before,
                     view,
                     Self::lens_anchor(anchor, size),
@@ -2075,6 +1999,7 @@ impl AstronomyWallpaper {
             self.interaction_pending = true;
             return true;
         };
+        let ease_at = (immersive && !self.reduced_motion).then(|| self.interaction_now());
         let (zoom, presented) = match body {
             CelestialBody::Earth
             | CelestialBody::Sun
@@ -2090,6 +2015,15 @@ impl AstronomyWallpaper {
         };
         if presented.is_none() || !zoom.request(steps) {
             return false;
+        }
+        // A ring lies in a plane rather than on the sphere. Its zoom keeps
+        // Saturn's pole fixed instead of turning the far side into view.
+        zoom.anchor = (immersive && point[0].hypot(point[1]) <= 1.)
+            .then(|| point.map(|v| v * f64::from(zoom.presented_scale())));
+        if let Some(now) = ease_at {
+            zoom.ease(now);
+        } else {
+            zoom.motion = None;
         }
         self.interaction_pending = true;
         true
@@ -2147,6 +2081,7 @@ impl AstronomyWallpaper {
         zoom.admitted_log = f64::from(zoom.presented_scale()).ln();
         zoom.requested_log = zoom.admitted_log;
         zoom.motion = None;
+        zoom.anchor = None;
         self.drag = Some(AstronomyDrag {
             group,
             body,
@@ -2417,7 +2352,7 @@ impl AstronomyWallpaper {
         true
     }
 
-    fn queue_galaxy_lens(
+    fn queue_sky_lens(
         &mut self,
         mut from: PanoramaView,
         mut to: PanoramaView,
@@ -2429,19 +2364,17 @@ impl AstronomyWallpaper {
         for view in [&mut from, &mut to] {
             view.set_orientation(inverse.compose(view.orientation()));
         }
-        self.nebula.lens = Some(GalaxyLens::new(self.nebula.lens, from, to, anchor, now));
+        self.nebula.lens = Some(LensMotion::new(self.nebula.lens, from, to, anchor, now));
     }
 
-    fn sample_galaxy_lens(&mut self, unix: f64, now: Option<Instant>) {
+    fn sample_sky_lens(&mut self, unix: f64, now: Option<Instant>) {
         if let Some(lens) = self.nebula.lens {
             let view = now.map_or(lens.target, |time| lens.sample(time));
             self.sky_offset = view.orientation();
             self.panorama = view;
             self.panorama
                 .set_orientation(panorama_rotation(unix, self.sky_period).compose(self.sky_offset));
-            if now.is_none_or(|time| {
-                time.saturating_duration_since(lens.motion.started) >= ZoomMotion::DURATION
-            }) {
+            if now.is_none_or(|time| lens.finished(time)) {
                 self.nebula.lens = None;
             }
         }
@@ -2469,9 +2402,9 @@ impl AstronomyWallpaper {
         }) = continuation
         {
             if let Some(now) = now {
-                self.queue_galaxy_lens(self.panorama, target, anchor, unix, started);
+                self.queue_sky_lens(self.panorama, target, anchor, unix, started);
                 if now > started {
-                    self.sample_galaxy_lens(unix, Some(now));
+                    self.sample_sky_lens(unix, Some(now));
                 }
             } else {
                 self.panorama = target;
@@ -2484,7 +2417,7 @@ impl AstronomyWallpaper {
 
     fn settle_nebula_navigation(&mut self, unix: f64) {
         self.glide = None;
-        self.sample_galaxy_lens(unix, None);
+        self.sample_sky_lens(unix, None);
         if let Some(dolly) = self.nebula.dolly.take() {
             self.nebula.view.distance = dolly.to;
         }
@@ -2760,7 +2693,7 @@ impl AstronomyWallpaper {
             } else if a.nebula.advance(now, &mut a.panorama) {
                 a.finish_galaxy_return(unix, Some(now));
             } else {
-                a.sample_galaxy_lens(unix, Some(now));
+                a.sample_sky_lens(unix, Some(now));
             }
             a.advance_glide(now, unix);
             flying |= a.nebula.animated()
@@ -2810,8 +2743,9 @@ impl AstronomyWallpaper {
             self.galaxy_focus = None;
             self.nebula = NebulaNavigation::default();
         }
-        self.earth_zoom.sample(now);
-        self.moon_zoom.sample(now);
+        self.earth_zoom
+            .sample_at_cursor(now, &mut self.earth_offset);
+        self.moon_zoom.sample_at_cursor(now, &mut self.moon_offset);
         if let Some(view) = self.requested_panorama.take()
             && self.nebula.lens.is_none()
         {
@@ -3669,10 +3603,20 @@ impl CelestialWallpapers {
                 .eq(a.layout_outputs.iter().copied()))
     }
 
+    // The incoming camera can already have a hit map while the old scene is
+    // still opaque. Match the solar controller and guard just the fading group.
+    fn astronomy_transition_at(&self, root: [f64; 2]) -> bool {
+        let a = &self.astronomy_wallpaper;
+        self.transition.active()
+            && a.pointer_canvas(root)
+                .is_some_and(|index| self.transition.covers(a.draw_plan[index].clip))
+    }
+
     /// The WM admits unmodified primary-button desktop presses and owns the
     /// pointer grab. The renderer selects the body actually visible at that point.
     pub(crate) fn astronomy_begin_drag(&mut self, root_x: f64, root_y: f64) -> bool {
         self.astronomy_interaction_available()
+            && !self.astronomy_transition_at([root_x, root_y])
             && self.astronomy_wallpaper.begin_drag([root_x, root_y])
     }
 
@@ -3703,25 +3647,30 @@ impl CelestialWallpapers {
     /// Positive wheel detents approach the globe under the pointer. Texture
     /// loading, ordinary desktop bindings and active grabs keep their priority.
     pub(crate) fn astronomy_zoom(&mut self, root_x: f64, root_y: f64, steps: f64) -> bool {
-        if !self.astronomy_interaction_available()
-            || !self.astronomy_wallpaper.zoom([root_x, root_y], steps)
-        {
+        if !self.astronomy_interaction_available() {
             return false;
         }
-        let a = &mut self.astronomy_wallpaper;
-        if self.tour.is_some() && !a.reduced_motion {
-            let now = a.interaction_now();
-            a.earth_zoom.ease(now);
-            a.moon_zoom.ease(now);
+        let root = [root_x, root_y];
+        if self.astronomy_transition_at(root) {
+            return true;
         }
-        true
+        let a = &mut self.astronomy_wallpaper;
+        let immersive = self.tour.as_ref().is_some_and(|t| {
+            a.pointer_canvas(root).is_some_and(|index| {
+                a.scene_plan
+                    .iter()
+                    .any(|c| c.connector == t.connector && c.group_key == a.canvas_group(index))
+            })
+        });
+        a.zoom_gesture(root, steps, immersive)
     }
 
     /// Reset the scene under the pointer, including every output in its group.
     /// The physical UTC illumination sample remains unchanged.
     pub(crate) fn astronomy_reset(&mut self, root_x: f64, root_y: f64) -> bool {
         self.astronomy_interaction_available()
-            && self.astronomy_wallpaper.reset_at([root_x, root_y])
+            && (self.astronomy_transition_at([root_x, root_y])
+                || self.astronomy_wallpaper.reset_at([root_x, root_y]))
     }
 
     fn poll_astronomy_detail(
@@ -5570,6 +5519,85 @@ mod tests {
         let frames = a.material_frames();
         a.record_presented(&frames);
         (a, b)
+    }
+
+    #[test]
+    fn immersive_zoom_tracks_surface_features_and_returns_to_the_initial_pose() {
+        for scene in ["earth", "moon", "mars"] {
+            for reduced in [false, true] {
+                let (mut a, _) = independent_scenes(scene, false);
+                a.set_reduced_motion(reduced);
+                let before = a.material_frames();
+                let point = [0.58, -0.39];
+                let root = pointer_at(&a.draw_plan[0], 200, point);
+                let normal = |frame: &AstronomyFrame| {
+                    let [x, y] = point.map(|v| v as f32 / frame.zoom);
+                    transform_direction(&frame.basis, [x, y, (1. - x * x - y * y).sqrt()])
+                };
+                let expected = normal(&before[0]);
+                for steps in [4., -4.] {
+                    assert!(a.zoom_gesture(root, steps, true));
+                    let start = a.interaction_now();
+                    for ms in [35, 90, 200] {
+                        assert!(a.consume_interaction(start + Duration::from_millis(ms)));
+                        let frames = a.material_frames();
+                        a.record_presented(&frames);
+                        assert_eq!(frames[1].basis, before[1].basis);
+                        assert_eq!(frames[1].zoom, 1.);
+                        for (v, w) in normal(&frames[0]).into_iter().zip(expected) {
+                            assert!((v - w).abs() < 3e-6, "{scene} {ms}: {v} vs {w}");
+                        }
+                        if reduced {
+                            break;
+                        }
+                    }
+                    assert!(!a.interaction_pending);
+                }
+                close_matrix(a.material_frames()[0].basis, before[0].basis);
+            }
+        }
+    }
+
+    #[test]
+    fn tour_lens_on_globe_sky_preserves_star_and_retires_on_occlusion() {
+        let mut a = panoramic_wallpaper();
+        let root = [180., 80.];
+        let size = a.draw_plan[0].size.map(f64::from);
+        let point = panorama_pointer(&a.draw_plan[0], root, 1080).unwrap();
+        let star = a.presented_sky.unwrap().ray(point, size).unwrap();
+        assert!(a.zoom_gesture(root, 3., true));
+        let lens = a.nebula.lens.unwrap();
+        assert!(a.consume_interaction(lens.motion.started + Duration::from_millis(80)));
+        let view = a.sky_view(a.sample_unix);
+        assert!(view.fov_degrees() > lens.target.fov_degrees());
+        let pixel = view.project(star, size).unwrap();
+        assert!((pixel[0] - point[0]).hypot(pixel[1] - point[1]) < 0.001);
+        a.clear_interaction_wake();
+        assert!(!a.interaction_pending && !a.nebula.animated());
+        assert_eq!(a.panorama.fov_degrees(), lens.target.fov_degrees());
+    }
+
+    #[test]
+    fn zoom_beyond_limb_stays_finite_and_retains_the_original_hit_policy() {
+        let mut a = draggable_wallpaper();
+        let initial = a.presented_earth.unwrap();
+        let root = pointer_at(&a.draw_plan[0], 1080, [0.999, 0.]);
+        assert!(a.zoom_gesture(root, -20., true));
+        let start = a.interaction_now();
+        let mut last = initial;
+        for i in 1..=12 {
+            let time = start + Duration::from_millis(i * 19);
+            if !a.consume_interaction(time) {
+                break;
+            }
+            let pose = a.body_matrix(CelestialBody::Earth, a.sample_unix);
+            assert!(last.into_iter().zip(pose).all(|(v, w)| (v - w).abs() < 0.2));
+            last = pose;
+        }
+        assert!(!a.interaction_pending);
+        assert!(a.hit_test(root).is_some());
+        a.earth_zoom.presented = Some(a.earth_zoom.scale());
+        assert!(a.hit_test(root).is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Fixed-cost solar system; optional bundled surface/cloud/sky maps load off-thread.
 #[path = "solar_flight.rs"]
 mod solar_flight;
+use super::camera_motion::{LensMotion, ZoomMotion};
 use super::*;
 use crate::backend::compositor_common::{
     animated_wallpaper::{
@@ -205,6 +206,8 @@ pub(super) struct SolarSystemWallpaper {
 #[derive(Default)]
 struct SolarView {
     flight: Option<Flight>,
+    dolly: Option<ZoomMotion>,
+    lens: Option<LensMotion>,
     navigation: SolarNavigation,
     frame_navigation: SolarNavigation,
     overview: Option<SolarNavigation>,
@@ -247,9 +250,31 @@ impl SolarView {
         {
             self.flight = None;
         }
-        self.interaction_pending = self.flight.is_some();
+        // Interpolate the displayed pose only. Wheel packets accumulate
+        // against navigation, even when several arrive in a single frame.
+        if let Some(dolly) = self.dolly {
+            if dolly.finished(now) {
+                self.dolly = None;
+            } else {
+                self.frame_navigation.camera.distance = dolly.sample(now).0.exp() as f32;
+            }
+        }
+        if let Some(lens) = self.lens {
+            if lens.finished(now) {
+                self.lens = None;
+            } else {
+                self.frame_navigation.panorama = lens.sample(now);
+            }
+        }
+        self.interaction_pending =
+            self.flight.is_some() || self.dolly.is_some() || self.lens.is_some();
         self.interaction_after = Some(now + INTERACTION_INTERVAL);
         true
+    }
+
+    fn finish_zoom(&mut self) {
+        self.dolly = None;
+        self.lens = None;
     }
 
     fn reverse_flight(&mut self) {
@@ -375,6 +400,7 @@ impl SolarView {
             // frame has appeared since, so retain the displaced overview.
             self.overview = Some(self.navigation);
         }
+        self.finish_zoom();
         if navigation != self.navigation {
             self.navigation = navigation;
             self.request_interaction();
@@ -399,8 +425,16 @@ impl SolarView {
             return false;
         }
         if self.overview.is_none() {
-            self.overview = Some(self.navigation);
+            // Fly back to the exact lens seen on the press, including a
+            // partially completed zoom. No residual wheel tick after return.
+            self.overview = Some(if self.lens.is_some() {
+                self.presented
+                    .map_or(self.navigation, |shown| shown.navigation)
+            } else {
+                self.navigation
+            });
         }
+        self.finish_zoom();
         navigation.focus = Some(body);
         navigation.orbit = None;
         navigation.panorama = PanoramaView::default();
@@ -425,6 +459,7 @@ impl SolarView {
 
     fn leave_closeup(&mut self) -> bool {
         if let Some(overview) = self.overview.take() {
+            self.finish_zoom();
             self.drag = None;
             self.navigation = overview;
             self.request_interaction();
@@ -465,6 +500,10 @@ impl SolarView {
     }
 
     fn zoom(&mut self, point: [f64; 2], steps: f64) -> bool {
+        self.zoom_gesture(point, steps, None)
+    }
+
+    fn zoom_gesture(&mut self, point: [f64; 2], steps: f64, motion: Option<Instant>) -> bool {
         if !steps.is_finite()
             || self.drag.is_some()
             || self
@@ -496,18 +535,40 @@ impl SolarView {
         }
         let hit = shown.projection.pick(point[0], point[1]);
         let changed = if let Some(body) = navigation.focus.filter(|body| Some(*body) == hit) {
-            navigation.camera.zoom_body(body, steps)
+            let changed = navigation.camera.zoom_body(body, steps);
+            if changed && let Some(now) = motion {
+                self.dolly = Some(ZoomMotion::retarget(
+                    self.dolly,
+                    shown.navigation.camera.distance,
+                    navigation.camera.distance,
+                    now,
+                ));
+            }
+            changed
         } else {
             // Preserve the ray through this pixel, including on portrait
             // and mirrored outputs. Match SolarProjection::ray_at's pixel
             // centre and +Y up before recentering on the virtual lens.
             let size = shown.panorama_size();
             let y = (f64::from(shown.projection.viewport[1]) + size[1]) * 0.5 - point[1] - 0.5;
-            navigation
-                .panorama
-                .zoom_at(steps, [point[0] + 0.5, y], size)
+            let pixel = [point[0] + 0.5, y];
+            let changed = navigation.panorama.zoom_at(steps, pixel, size);
+            if changed && let Some(now) = motion {
+                let anchor = std::array::from_fn(|i| (2. * pixel[i] - size[i]) / size[1]);
+                self.lens = Some(LensMotion::new(
+                    self.lens,
+                    shown.navigation.panorama,
+                    navigation.panorama,
+                    anchor,
+                    now,
+                ));
+            }
+            changed
         };
         if changed {
+            if motion.is_none() {
+                self.finish_zoom();
+            }
             // Invalid, zero or saturated input must not cancel a pending
             // transition merely because target resolution needed a rebase.
             self.navigation = navigation;
@@ -518,6 +579,7 @@ impl SolarView {
     }
 
     fn suspend_interaction(&mut self) {
+        self.finish_zoom();
         self.flight = None;
         self.drag = None;
         self.frame_navigation = self.navigation;
@@ -654,7 +716,8 @@ impl SolarSystemWallpaper {
 
     pub(super) fn stop_flights(&mut self) {
         for view in self.views.values_mut() {
-            if view.flight.take().is_some() {
+            if view.flight.take().is_some() || view.dolly.is_some() || view.lens.is_some() {
+                view.finish_zoom();
                 view.request_interaction();
             }
         }
@@ -1008,6 +1071,7 @@ impl CelestialWallpapers {
                     self.fly_to_solar_view(&entry.group_key);
                     return true;
                 }
+                return view.zoom_gesture(point, steps, tour.motion_enabled().then(Instant::now));
             }
         }
         a.zoom([x, y], steps)
@@ -1059,6 +1123,7 @@ impl CelestialWallpapers {
             if view.navigation.camera.delta(azimuth, elevation, zoom_steps) {
                 view.navigation.orbit = None;
                 view.flight = None;
+                view.finish_zoom();
                 view.camera_dirty = true;
                 self.needs_render = true;
             }
@@ -2286,6 +2351,83 @@ mod tests {
         assert!(a.focus_body(3, &scene_phases(0.0).0));
         show_navigation(&mut a, now + Duration::from_secs(1), 0.0);
         (a, overview, now + Duration::from_secs(2))
+    }
+
+    #[test]
+    fn tour_solar_dolly_retargets_without_jumps_and_retires() {
+        let (mut view, _, now) = closeup_with_nondefault_overview();
+        let point = [399.5, 299.5];
+        let before = view.navigation.camera.distance;
+        assert!(view.zoom_gesture(point, 4., Some(now)));
+        let near = view.navigation.camera.distance;
+        let half = now + ZoomMotion::DURATION / 2;
+        show_navigation(&mut view, half, 0.);
+        let mid = view.frame_navigation.camera.distance;
+        assert!(near < mid && mid < before);
+        assert!(view.zoom_gesture(point, -4., Some(half)));
+        assert_eq!(view.dolly.unwrap().sample(half).0.exp() as f32, mid);
+        show_navigation(&mut view, half + ZoomMotion::DURATION, 0.);
+        assert!((view.frame_navigation.camera.distance - before).abs() < 1e-5);
+        assert_eq!(view.frame_navigation, view.navigation);
+        assert!(view.interaction_deadline(half).is_none());
+    }
+
+    #[test]
+    fn immersive_solar_lens_holds_cursor_ray_during_zoom_and_uses_presented_overview() {
+        let now = Instant::now();
+        for viewport in [[1920, 1080], [900, 1200]] {
+            let mut view = visible_scene();
+            let phases = scene_phases(0.).0;
+            let point = [18., 64.];
+            let projection = view.navigation.projection(viewport, phases);
+            view.presented.as_mut().unwrap().projection = projection;
+            let ray = projection.ray_at(point[0], point[1]).unwrap();
+            assert!(view.zoom_gesture(point, 3., Some(now)));
+            for ms in [30, 70, 100] {
+                assert!(view.advance_interaction(now + Duration::from_millis(ms)));
+                let projection = view.frame_navigation.projection(viewport, phases);
+                let actual = projection.ray_at(point[0], point[1]).unwrap();
+                for (v, w) in actual.into_iter().zip(ray) {
+                    assert!((v - w).abs() < 2e-6, "{v} vs {w}");
+                }
+                view.presented = Some(SolarPresented {
+                    navigation: view.frame_navigation,
+                    projection,
+                });
+            }
+            assert!(view.lens.is_some());
+            let visible = view.frame_navigation;
+            assert!(view.focus_body(0, &phases));
+            assert!(view.lens.is_none());
+            assert!(view.leave_closeup());
+            assert_eq!(view.navigation, visible);
+            view.suspend_interaction();
+            assert!(view.interaction_deadline(now).is_none());
+        }
+    }
+
+    #[test]
+    fn zoom_does_not_resume_after_drag_or_suspend() {
+        let (mut view, _, now) = closeup_with_nondefault_overview();
+        let point = [399.5, 299.5];
+        assert!(view.zoom_gesture(point, 3., Some(now)));
+        show_navigation(&mut view, now + Duration::from_millis(60), 0.);
+        assert!(view.dolly.is_some());
+        assert!(view.begin_drag(point));
+        view.abort_drag();
+        assert!(view.dolly.is_some());
+        assert!(view.begin_drag(point));
+        let distance = view.frame_navigation.camera.distance;
+        assert!(view.drag_motion([425., 302.]));
+        assert!(view.dolly.is_none());
+        view.end_drag(false);
+        show_navigation(&mut view, now + Duration::from_secs(1), 0.);
+        assert_eq!(view.navigation.camera.distance, distance);
+        assert!(view.zoom_gesture(point, 2., Some(now + Duration::from_secs(1))));
+        view.suspend_interaction();
+        assert!(view.dolly.is_none() && view.lens.is_none());
+        assert_eq!(view.navigation, view.frame_navigation);
+        assert!(view.interaction_deadline(now).is_none());
     }
 
     #[test]

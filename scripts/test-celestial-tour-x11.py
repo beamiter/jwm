@@ -9,6 +9,7 @@ a separately built frontend. No login display, session bus or config is used.
 import argparse
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -48,6 +49,26 @@ def difference(a, b):
 def bright_area(image):
     # The self-luminous Sun is independent of the test host's date and timezone.
     return sum(image.getchannel("R").histogram()[160:])
+
+
+def check_surface_anchor(before, after, x, ticks):
+    """Track a patch of the fixed Mercury map across a real wheel burst."""
+    scale = math.exp(.15 * ticks)
+    cx, cy = (v // 2 for v in before.size)
+
+    def patch(frame, at, radius):
+        tile = frame.crop((at - radius, cy - radius, at + radius, cy + radius))
+        return tile.resize((32, 32), Image.Resampling.LANCZOS)
+
+    original = patch(before, x, 16)
+    radius = round(16 * scale)
+    # Perspective changes a small patch a little. It should nevertheless match
+    # the cursor position better than a magnification about the disc centre.
+    cursor_error = difference(original, patch(after, x, radius))
+    drift_x = round(cx + (x - cx) * scale)
+    centre_error = difference(original, patch(after, drift_x, radius))
+    if cursor_error >= centre_error:
+        raise AssertionError(f"lost surface detail under pointer ({cursor_error:.2f} vs {centre_error:.2f})")
 
 
 def run_case(args, backend, work, children):
@@ -100,7 +121,7 @@ def run_case(args, backend, work, children):
         return sum(1 for r, g, b in region.getdata()
                    if r > 210 and r > g + 25 and g > b + 40) > 30
 
-    def sample(label, matches, bar_visible=False, delay=0, caption=None):
+    def sample(label, matches, bar_visible=False, delay=0, caption=None, full=False):
         # Exclude the bar, edges and corners from scene comparisons. Require
         # several settled samples so a fade cannot count as a second scene.
         time.sleep(delay)
@@ -125,7 +146,7 @@ def run_case(args, backend, work, children):
                     if evidence:
                         frame.save(evidence / f"{label}.png")
                     print(f"{backend} {label}  bright={bright_area(image)}  bar={cyan}", flush=True)
-                    return image
+                    return frame if full else image
             time.sleep(.16)
         raise AssertionError(f"{backend} failed to display {label} with bar={bar_visible}")
 
@@ -143,6 +164,17 @@ def run_case(args, backend, work, children):
     click(1270, 4)
     mercury = sample("04-forward", lambda image: difference(sun, image) > 50
                      and ImageStat.Stat(image.convert("L")).stddev[0] > 4)
+    if args.all:
+        before = ImageGrab.grab(xdisplay=env["DISPLAY"]).convert("RGB")
+        x, ticks = 782, 3
+        for _ in range(ticks):
+            click(x, 4)
+        after = sample("mercury-in", lambda image: difference(mercury, image) > 5,
+                       delay=.45, full=True)
+        check_surface_anchor(before, after, x, ticks)
+        for _ in range(ticks):
+            click(x, 5)
+        sample("mercury-back", lambda image: difference(mercury, image) < 2, delay=.45)
     click(10, 5)
     sample("05-back", lambda image: difference(sun, image) < 5)
 
