@@ -1,5 +1,5 @@
-/// Enhanced dirty region tracking for optimized partial redraws
-use std::collections::VecDeque;
+/// Maximum number of scene damage rectangles submitted to EGL.
+const MAX_REGIONS: usize = 16;
 
 /// A rectangular dirty region
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,28 +20,38 @@ impl DirtyRect {
         }
     }
 
-    /// Check if this rect intersects with another
-    pub fn intersects(&self, other: &DirtyRect) -> bool {
-        let r1_right = self.x + self.width as i32;
-        let r1_bottom = self.y + self.height as i32;
-        let r2_right = other.x + other.width as i32;
-        let r2_bottom = other.y + other.height as i32;
-
-        self.x < r2_right && r1_right > other.x && self.y < r2_bottom && r1_bottom > other.y
+    fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
     }
 
-    /// Union two rects
+    fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+
+    /// Check if this rect intersects with another
+    pub fn intersects(&self, other: &DirtyRect) -> bool {
+        self.width > 0
+            && self.height > 0
+            && other.width > 0
+            && other.height > 0
+            && i64::from(self.x) < other.right()
+            && self.right() > i64::from(other.x)
+            && i64::from(self.y) < other.bottom()
+            && self.bottom() > i64::from(other.y)
+    }
+
+    /// Union two rects. Screen-clipped rectangles always fit in u32.
     pub fn union(&self, other: &DirtyRect) -> DirtyRect {
-        let min_x = self.x.min(other.x);
-        let min_y = self.y.min(other.y);
-        let max_x = (self.x + self.width as i32).max(other.x + other.width as i32);
-        let max_y = (self.y + self.height as i32).max(other.y + other.height as i32);
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let width = self.right().max(other.right()) - i64::from(x);
+        let height = self.bottom().max(other.bottom()) - i64::from(y);
 
         DirtyRect {
-            x: min_x,
-            y: min_y,
-            width: (max_x - min_x) as u32,
-            height: (max_y - min_y) as u32,
+            x,
+            y,
+            width: u32::try_from(width).unwrap_or(u32::MAX),
+            height: u32::try_from(height).unwrap_or(u32::MAX),
         }
     }
 
@@ -52,25 +62,27 @@ impl DirtyRect {
 
     /// Expand this rect by a margin
     pub fn expand(&self, margin: i32) -> DirtyRect {
+        let expanded = |size: u32| {
+            (i64::from(size) + 2 * i64::from(margin)).clamp(0, i64::from(u32::MAX)) as u32
+        };
         DirtyRect {
-            x: (self.x - margin).max(0),
-            y: (self.y - margin).max(0),
-            width: (self.width as i32 + margin * 2).max(0) as u32,
-            height: (self.height as i32 + margin * 2).max(0) as u32,
+            x: self.x.saturating_sub(margin).max(0),
+            y: self.y.saturating_sub(margin).max(0),
+            width: expanded(self.width),
+            height: expanded(self.height),
         }
     }
 }
 
 /// Tracks dirty regions for partial screen redraws
 pub struct DirtyRegionTracker {
-    regions: VecDeque<DirtyRect>,
+    regions: Vec<DirtyRect>,
     merged_region: Option<DirtyRect>,
     screen_w: u32,
     screen_h: u32,
-    max_regions: usize,
-    /// Phase 3.2: Minimum rect size to track (filter noise)
+    /// Minimum rect size to track (filter noise)
     min_rect_area: u64,
-    /// Phase 3.2: Merge threshold (merge rects closer than this distance)
+    /// Merge threshold (merge rects closer than this distance)
     merge_distance_threshold: i32,
     /// Lifetime count of mark_dirty calls that coalesced into an existing region.
     merge_count: u64,
@@ -78,19 +90,12 @@ pub struct DirtyRegionTracker {
 
 impl DirtyRegionTracker {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
-        Self {
-            regions: VecDeque::with_capacity(16),
-            merged_region: None,
-            screen_w,
-            screen_h,
-            max_regions: 16,
-            min_rect_area: 100,           // 10x10 pixels minimum
-            merge_distance_threshold: 50, // Merge rects within 50px of each other
-            merge_count: 0,
-        }
+        // Even a single changed pixel must survive alongside another
+        // window's damage on a partial frame.
+        Self::with_thresholds(screen_w, screen_h, 1, 50)
     }
 
-    /// Phase 3.2: Create with custom thresholds
+    /// Create with an explicit area filter and merge threshold.
     pub fn with_thresholds(
         screen_w: u32,
         screen_h: u32,
@@ -98,11 +103,10 @@ impl DirtyRegionTracker {
         merge_distance: i32,
     ) -> Self {
         Self {
-            regions: VecDeque::with_capacity(16),
+            regions: Vec::with_capacity(MAX_REGIONS),
             merged_region: None,
             screen_w,
             screen_h,
-            max_regions: 16,
             min_rect_area: min_area,
             merge_distance_threshold: merge_distance,
             merge_count: 0,
@@ -111,7 +115,6 @@ impl DirtyRegionTracker {
 
     /// Mark a region as dirty
     pub fn mark_dirty(&mut self, rect: DirtyRect) {
-        // Phase 3.2: Filter out tiny rects (noise reduction)
         if rect.area() < self.min_rect_area {
             return;
         }
@@ -122,49 +125,44 @@ impl DirtyRegionTracker {
         // over-redraws. Same for y/height.
         let x0 = rect.x.max(0);
         let y0 = rect.y.max(0);
-        let right = (rect.x + rect.width as i32).min(self.screen_w as i32);
-        let bottom = (rect.y + rect.height as i32).min(self.screen_h as i32);
-        if right <= x0 || bottom <= y0 {
+        let right = rect.right().min(i64::from(self.screen_w));
+        let bottom = rect.bottom().min(i64::from(self.screen_h));
+        if right <= i64::from(x0) || bottom <= i64::from(y0) {
             return;
         }
         let clamped = DirtyRect {
             x: x0,
             y: y0,
-            width: (right - x0) as u32,
-            height: (bottom - y0) as u32,
+            width: (right - i64::from(x0)) as u32,
+            height: (bottom - i64::from(y0)) as u32,
         };
 
-        // Phase 3.2: Smart merge - check if close to existing rect
-        let mut merged_idx = None;
-        for (idx, existing) in self.regions.iter().enumerate() {
-            let dx = (clamped.x - existing.x).abs();
-            let dy = (clamped.y - existing.y).abs();
-
-            if dx <= self.merge_distance_threshold && dy <= self.merge_distance_threshold {
-                merged_idx = Some(idx);
-                break;
-            }
-            if clamped.intersects(existing) {
-                merged_idx = Some(idx);
-                break;
-            }
+        if clamped.width == self.screen_w && clamped.height == self.screen_h {
+            self.merge_count = self.merge_count.saturating_add(self.regions.len() as u64);
+            self.mark_all_dirty();
+            return;
         }
 
-        if let Some(idx) = merged_idx {
-            if let Some(existing) = self.regions.get_mut(idx) {
-                *existing = existing.union(&clamped);
-                self.merge_count = self.merge_count.saturating_add(1);
-            }
+        let target = if self.regions.len() == MAX_REGIONS {
+            // Keep sparse changes sparse for EGL swap-with-damage. Grow just
+            // the least expensive rectangle instead of allocating a temporary
+            // list and collapsing all regions into the GL repair bounding box.
+            self.regions
+                .iter_mut()
+                .min_by_key(|r| r.union(&clamped).area() - r.area())
         } else {
-            self.regions.push_back(clamped);
+            self.regions.iter_mut().find(|existing| {
+                ((clamped.x - existing.x).abs() <= self.merge_distance_threshold
+                    && (clamped.y - existing.y).abs() <= self.merge_distance_threshold)
+                    || clamped.intersects(existing)
+            })
+        };
+        if let Some(existing) = target {
+            *existing = existing.union(&clamped);
+            self.merge_count = self.merge_count.saturating_add(1);
+        } else {
+            self.regions.push(clamped);
         }
-
-        // Merge regions if we have too many
-        if self.regions.len() > self.max_regions {
-            self.merge_regions();
-        }
-
-        // Invalidate cached merged region
         self.merged_region = None;
     }
 
@@ -180,7 +178,7 @@ impl DirtyRegionTracker {
         // Keep the concrete region as well as the cached union.  Consumers such
         // as EGL swap-with-damage need the original rectangles, and a later
         // mark_dirty() must not accidentally replace a pending full redraw.
-        self.regions.push_back(full_screen);
+        self.regions.push(full_screen);
         self.merged_region = Some(full_screen);
     }
 
@@ -205,7 +203,7 @@ impl DirtyRegionTracker {
 
     /// Get all dirty regions
     pub fn regions(&self) -> Vec<DirtyRect> {
-        self.regions.iter().copied().collect()
+        self.regions.clone()
     }
 
     /// Iterate over dirty rectangles without allocating a temporary Vec.
@@ -221,6 +219,9 @@ impl DirtyRegionTracker {
 
     /// Calculate the fraction of screen that is dirty
     pub fn dirty_fraction(&mut self) -> f32 {
+        if self.screen_w == 0 || self.screen_h == 0 {
+            return 0.0;
+        }
         if let Some(merged) = self.merged() {
             merged.area() as f32 / (self.screen_w as u64 * self.screen_h as u64) as f32
         } else {
@@ -231,38 +232,6 @@ impl DirtyRegionTracker {
     /// Check if a specific region is affected by any dirty rect
     pub fn is_region_dirty(&self, rect: &DirtyRect) -> bool {
         self.regions.iter().any(|r| r.intersects(rect))
-    }
-
-    /// Merge overlapping regions to reduce complexity
-    fn merge_regions(&mut self) {
-        if self.regions.len() < 2 {
-            return;
-        }
-
-        let mut merged = vec![];
-        let mut current = self.regions.pop_front().unwrap();
-
-        while let Some(next) = self.regions.pop_front() {
-            if current.intersects(&next) {
-                current = current.union(&next);
-                self.merge_count = self.merge_count.saturating_add(1);
-            } else {
-                merged.push(current);
-                current = next;
-            }
-        }
-        merged.push(current);
-
-        // Disjoint rectangles cannot be reduced by overlap merging. Keep the
-        // queue's hard bound without dropping any pending damage: redraw the
-        // bounding box instead, accepting extra pixels rather than stale ones.
-        if merged.len() > self.max_regions {
-            let bounds = merged.iter().copied().reduce(|a, b| a.union(&b)).unwrap();
-            self.merge_count = self.merge_count.saturating_add((merged.len() - 1) as u64);
-            merged.clear();
-            merged.push(bounds);
-        }
-        self.regions = merged.into();
     }
 
     /// Resize the screen and mark all as dirty
@@ -287,21 +256,6 @@ impl DirtyRegionTracker {
     pub fn should_redraw_full_screen(&mut self, threshold: f32) -> bool {
         self.dirty_fraction() > threshold
     }
-
-    /// Phase 3.2: Check if two rects should be merged
-    #[allow(dead_code)]
-    fn should_merge(&self, r1: &DirtyRect, r2: &DirtyRect) -> bool {
-        // Check if rects are within merge distance
-        let dx = (r1.x - r2.x).abs();
-        let dy = (r1.y - r2.y).abs();
-
-        if dx > self.merge_distance_threshold || dy > self.merge_distance_threshold {
-            return false;
-        }
-
-        // Also merge if they intersect
-        r1.intersects(r2)
-    }
 }
 
 impl Default for DirtyRegionTracker {
@@ -313,6 +267,65 @@ impl Default for DirtyRegionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_window_damage_survives_beside_a_larger_change() {
+        let large = DirtyRect::new(100, 100, 800, 600);
+        let tiny = DirtyRect::new(1919, 1079, 1, 1);
+        let mut tracker = DirtyRegionTracker::new(1920, 1080);
+        tracker.mark_dirty(large);
+        assert_eq!(tracker.merged(), Some(large));
+        tracker.mark_dirty(tiny);
+        assert_eq!(tracker.merged(), Some(large.union(&tiny)));
+        assert!(tracker.iter().any(|r| r == tiny));
+
+        let mut filtered = DirtyRegionTracker::with_thresholds(1920, 1080, 100, 50);
+        filtered.mark_dirty(tiny);
+        assert_eq!(filtered.merged(), None);
+    }
+
+    #[test]
+    fn sparse_damage_overflow_grows_only_the_closest_region_in_place() {
+        let mut tracker = DirtyRegionTracker::new(1920, 1080);
+        let capacity = tracker.regions.capacity();
+        for i in 0..16 {
+            tracker.mark_dirty(DirtyRect::new(i % 8 * 230, i / 8 * 300, 10, 10));
+        }
+        let bounds = tracker.merged().unwrap();
+        tracker.mark_dirty(DirtyRect::new(0, 600, 10, 10));
+        assert_eq!(tracker.regions.capacity(), capacity);
+        assert_eq!(tracker.region_count(), MAX_REGIONS);
+        assert_eq!(tracker.merge_count(), 1);
+        assert_eq!(tracker.iter().map(|r| r.area()).sum::<u64>(), 4600);
+        assert_eq!(
+            tracker.merged(),
+            Some(DirtyRect {
+                height: 610,
+                ..bounds
+            })
+        );
+    }
+
+    #[test]
+    fn clipping_large_coordinates_neither_wraps_nor_discards_visible_pixels() {
+        let mut tracker = DirtyRegionTracker::new(1920, 1080);
+        tracker.mark_dirty(DirtyRect::new(i32::MAX, i32::MAX, 10, 10));
+        assert_eq!(tracker.merged(), None);
+
+        let wide = DirtyRect::new(i32::MIN, 1, u32::MAX, u32::MAX);
+        tracker.mark_dirty(wide);
+        let clipped = DirtyRect::new(0, 1, 1920, 1079);
+        assert_eq!(tracker.merged(), Some(clipped));
+        assert!(wide.intersects(&clipped));
+        assert_eq!(wide.union(&clipped), wide);
+        assert_eq!(
+            wide.expand(i32::MAX),
+            DirtyRect::new(0, 0, u32::MAX, u32::MAX)
+        );
+
+        tracker.resize(0, 0);
+        assert_eq!(tracker.dirty_fraction(), 0.0);
+    }
 
     #[test]
     fn disjoint_damage_stays_bounded_without_losing_coverage() {
@@ -584,6 +597,15 @@ mod tests {
 
         assert_eq!(tracker.iter().count(), 1);
         assert_eq!(tracker.merged(), Some(DirtyRect::new(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn fullscreen_change_supersedes_scattered_updates() {
+        let mut tracker = DirtyRegionTracker::new(1920, 1080);
+        tracker.mark_dirty(DirtyRect::new(0, 0, 100, 100));
+        tracker.mark_dirty(DirtyRect::new(700, 900, 10, 10));
+        tracker.mark_dirty(DirtyRect::new(-50, 0, 2000, 1080));
+        assert_eq!(tracker.regions(), [DirtyRect::new(0, 0, 1920, 1080)]);
     }
 
     #[test]
