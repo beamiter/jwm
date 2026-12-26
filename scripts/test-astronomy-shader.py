@@ -2,17 +2,25 @@
 """Compile/link/render actual wallpaper on surfaceless Mesa desktop and GLES.
 No window system, installed dependencies only. Outputs PNGs and JSON metrics.
 """
-import ctypes as C, os, json, hashlib, subprocess, datetime, tempfile, shutil, math
+import argparse, ctypes as C, os, json, hashlib, subprocess, datetime, tempfile, shutil, math
 from pathlib import Path
 from earth_layers import NIGHT_MAP, cloud_slopes, earth_layers
 from PIL import Image, ImageDraw, ImageChops, ImageStat
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--benchmark-native',metavar='REV',help='compare full native GL draws to a Git revision instead of running correctness tests')
+parser.add_argument('--pairs',type=int,default=20,help='even sample count for each native benchmark scene')
+args=parser.parse_args()
+benchmark=args.benchmark_native
+if benchmark is not None:
+ if not benchmark or args.pairs<2 or args.pairs%2:parser.error('provide a Git revision and an even pair count of at least 2')
+ os.environ.setdefault('LP_NUM_THREADS','1')
 os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE','1')
 os.environ.setdefault('MESA_SHADER_CACHE_DISABLE','true')
 REPO=Path(__file__).resolve().parents[1]
 ROOT=Path(os.environ.get('ASTRONOMY_TEST_OUTPUT', tempfile.mkdtemp(prefix='jwm-astronomy-')))
 ROOT.mkdir(parents=True, exist_ok=True)
 SOURCE=REPO/'src/backend/compositor_common/celestial/shaders/animated_wallpaper.frag'
-W,H=int(os.environ.get("PREVIEW_WIDTH",960)),int(os.environ.get("PREVIEW_HEIGHT",540))
+W,H=int(os.environ.get("PREVIEW_WIDTH",1920 if benchmark else 960)),int(os.environ.get("PREVIEW_HEIGHT",1080 if benchmark else 540))
 DEFAULT_LATITUDE,DEFAULT_LONGITUDE=23.13,113.28  # Guangzhou, explicit city-level choice.
 helper=ROOT/'astronomy_values.rs'
 helper.write_text('#[path = '+json.dumps(str(REPO/'src/backend/compositor_common/animated_wallpaper.rs'))+'] mod astronomy;\nuse astronomy as animated_wallpaper;\n#[path = '+json.dumps(str(REPO/'src/backend/compositor_common/panorama.rs'))+'] mod panorama;\n'+r"""
@@ -144,12 +152,15 @@ surface=egl('eglCreatePbufferSurface',P,[P,P,C.POINTER(I)])
 current=egl('eglMakeCurrent',U,[P,P,P,P])
 results={}
 PREVIEW_INSTANT=datetime.datetime.now(datetime.timezone.utc).timestamp()
-source=SOURCE.read_text()
-for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),
-                        ('PLANET_SURFACE','planet_surface.glsl'),('EARTH_LAYERS','earth_layers.glsl'),
-                        ('SOLAR_OPTICS','solar_optics.glsl')]:
- source=source.replace('// JWM_'+marker+'_INCLUDE',(SOURCE.parent/filename).read_text())
-assert '// JWM_' not in source
+def assemble_source(read):
+ source=read(SOURCE.name)
+ for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),
+                         ('PLANET_SURFACE','planet_surface.glsl'),('EARTH_LAYERS','earth_layers.glsl'),
+                         ('SOLAR_OPTICS','solar_optics.glsl')]:
+  source=source.replace('// JWM_'+marker+'_INCLUDE',read(filename))
+ assert '// JWM_' not in source
+ return source
+source=assemble_source(lambda filename:(SOURCE.parent/filename).read_text())
 vert='#version 330 core\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }'
 def prepare(s,es):
  return '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n'+s.lstrip().split('\n',1)[1] if es else s
@@ -224,16 +235,22 @@ for es in (False,True):
  gl('glUniform2f',None,[I,F,F])(loc(prog,b'resolution'),W,H)
  gl('glUniform2f',None,[I,F,F])(loc(prog,b'canvas_origin'),0,0)
  unif1f(loc(prog,b'sphere_radius'),layout_plan(W,H,[],False)[0]['radius'])
+ def fingerprint(image,packed):
+  size=image.width*image.height*4
+  return dict(size=image.size,rgba_sha256=hashlib.sha256(memoryview(packed)[:size]).hexdigest())
+ inputs={}
  # Historical controls use the exact previous 0.18-radian camera latitude.
  fixed_view(prog,math.degrees(0.18),0)
  textures={}
  param=gl('glTexParameteri',None,[U,U,I])
- for body,asset in [('earth',os.environ.get('ASTRONOMY_TEST_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-october.jpg'))),('moon',str(REPO/'assets/astronomy/moon-nasa-lroc.jpg'))]:
+ lunar_map='moon-nasa-lroc-8k.jpg' if benchmark else 'moon-nasa-lroc.jpg'
+ for body,asset in [('earth',os.environ.get('ASTRONOMY_TEST_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-october.jpg'))),('moon',str(REPO/'assets/astronomy'/lunar_map))]:
   tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex));gl('glBindTexture',None,[U,U])(0x0DE1,tex)
   for key,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
   texture=Image.open(asset).convert('RGBA')
   if body=='moon':attach_relief(texture)
   data=C.create_string_buffer(texture.tobytes())
+  if benchmark:inputs[body]=fingerprint(texture,data)
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
   textures[body]=tex.value
@@ -245,19 +262,25 @@ for es in (False,True):
  night_path=REPO/'assets/astronomy'/NIGHT_MAP
  clouds=earth_layers(cloud_path,night_path)
  cloud_data=C.create_string_buffer(clouds.tobytes())
+ if benchmark:
+  assert cloud_path.is_file() and night_path.is_file(),(cloud_path,night_path)
+  inputs['clouds_and_lights']=fingerprint(clouds,cloud_data)
  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,clouds.width,clouds.height,0,0x1908,0x1401,cloud_data)
  gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
  unif1i(loc(prog,b'cloud_map'),1);unif1i(loc(prog,b'clouds_enabled'),1)
- sky_path=Path(os.environ.get('ASTRONOMY_TEST_SKY_TEXTURE',str(REPO/'assets/astronomy/milkyway-nasa-gaia.jpg')))
+ sky_map='galaxy-nasa-4k.png' if benchmark else 'milkyway-nasa-gaia.jpg'
+ sky_path=Path(os.environ.get('ASTRONOMY_TEST_SKY_TEXTURE',str(REPO/'assets/astronomy'/sky_map)))
  sky_available=sky_path.is_file()
  sky_tex=U()
  gl('glActiveTexture',None,[U])(0x84C2)
  if sky_available:
   sky_texture=Image.open(sky_path).convert('RGBA')
-  assert sky_texture.width<=2048 and sky_texture.height<=1024, 'review texture must match production upload cap without a different resizer'
+  limit=4096 if benchmark else 2048
+  assert sky_texture.width<=limit and sky_texture.height<=limit//2, 'review texture must match production upload cap without a different resizer'
   gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(sky_tex));gl('glBindTexture',None,[U,U])(0x0DE1,sky_tex)
   for key,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
   sky_data=C.create_string_buffer(sky_texture.tobytes())
+  if benchmark:inputs["sky"]=fingerprint(sky_texture,sky_data)
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,sky_texture.width,sky_texture.height,0,0x1908,0x1401,sky_data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
  else:
@@ -266,6 +289,15 @@ for es in (False,True):
  gl('glActiveTexture',None,[U])(0x84C0)
  gl('glBindTexture',None,[U,U])(0x0DE1,textures['earth'])
  unif1i(loc(prog,b'earth_map'),0)
+
+ if benchmark:
+  import astronomy_bench
+  assert sky_available,sky_path
+  revision,reference=astronomy_bench.reference_source(REPO,SOURCE,benchmark,assemble_source)
+  report=dict(reference=revision,renderer=renderer,version=version,textures=inputs,epoch=BASE)
+  astronomy_bench.measure(gl,compile,vs,textures,(reference,source),(W,H),layout_plan(W,H,[],False)[0]['radius'],
+                          BASE,celestial_drag_frame,panorama_frame,args.pairs,report,ROOT/'native.json')
+  raise SystemExit(0)
 
  # Exercise every production scene before the legacy regression probes. The
  # fast flag runs these GL + GLES checks without repeating the historic suite.
@@ -974,8 +1006,8 @@ void main() {
  int i=int(gl_FragCoord.x);
  vec3 low, high, value;
  if (i<4) {
-   air_multiple(vec3(i<2?1.:0.),vec3(i<2?0.:1.),low,high);
-   value=i%2==0?low:high;
+   air_multiple(vec3(0.),vec3(i<2?1.:0.),vec3(i<2?0.:1.),low,high);
+   value=(i%2==0?low:high)*(AIR_TAU/AIR_SCATTER);
  } else if(i<8) {
    air_sources(i<6?1.:-.06,1.,0.,0.,1.,air_phase(0.),1.,low,high);
    value=i%2==0?low:high;

@@ -239,13 +239,16 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
 }
 
 vec3 earth_clouds(vec3 q, vec3 dx, vec3 dy) {
-    // On the 2:1 map both UV axes have the same angular texel pitch.
-    // The spherical projection stretches a differential by at most
-    // 1/cos(latitude). If even that bound is subtexel, the correct mip
-    // is zero. Keep analytic gradients for minification and polar rays.
     vec2 uv = earth_uv(q);
-    float footprint2 = max(dot(dx,dx),dot(dy,dy));
-    vec3 layers = footprint2 < dot(q.xz,q.xz)*(CLOUD_TEXEL*CLOUD_TEXEL)
+    // Test the actual projected footprint before computing either gradient.
+    // Both axes use the same angular pitch. Multiply the squared footprint
+    // and the texel area by cos^4(latitude) to avoid divisions at this step.
+    float cos2 = max(dot(q.xz,q.xz),1e-8);
+    vec2 lon = q.z*vec2(dx.x,dy.x) - q.x*vec2(dx.z,dy.z);
+    vec2 lat = vec2(dx.y,dy.y);
+    vec2 footprint2 = lon*lon + lat*lat*cos2;
+    float pitch = CLOUD_TEXEL*cos2;
+    vec3 layers = max(footprint2.x,footprint2.y) < pitch*pitch
         ? textureLod(cloud_map,uv,0.0).rgb
         : textureGrad(cloud_map,uv,equirect_gradient(q,dx),equirect_gradient(q,dy)).rgb;
     return cloud_material(layers);
@@ -394,14 +397,16 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
     float incidence = mu;
     float emission = view_cos;
     float latitude_cos = length(n.xz);
-    if (mu > 0.0 && height < 0.999 && latitude_cos > 0.01) {
+    // At and beyond the tangent the view fade below is exactly zero.
+    if (mu > 0.0 && view_cos > 0.0 && height < 0.999 && latitude_cos > 0.01) {
         vec2 size = vec2(textureSize(earth_map, 0));
         // Stop at the native elevation grid even for the 8K colour map.
         // Meridians converge near the poles. Compensate their spacing in
         // both the LOD and the east-west baseline to avoid radial streaks.
         float polar = mix(latitude_cos, 1.0, smoothstep(0.15, 0.4, latitude_cos));
         vec2 metric = size * vec2(polar, 1.0);
-        float footprint = max(length(dx * metric), length(dy * metric));
+        vec2 x = dx * metric, y = dy * metric;
+        float footprint = sqrt(max(dot(x,x), dot(y,y)));
         float texels = max(max(1.0, size.x / 4096.0), footprint);
         vec2 step_uv = vec2(texels) / size;
         float lod = log2(max(1.0, footprint));
@@ -426,7 +431,10 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         // horizon march (and its polar height correction) there and where
         // the footprint has already faded out terrain shadows.
         if (mu < 0.38 && incidence > 0.0 && resolved > 0.0) {
-            if (polar < 1.0) height = textureLod(earth_map, uv, lod).a;
+            // The colour lookup already supplied this exact level when
+            // both gradients fit in one texel even before convergence.
+            if (polar < 1.0 && footprint > polar)
+                height = textureLod(earth_map, uv, lod).a;
             visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod),resolved);
         }
     }

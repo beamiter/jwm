@@ -375,6 +375,27 @@ void main() {
     gl("glDeleteShader", None, [U])(probe_fragment)
     gl("glViewport", None, [I, I, I, I])(0, 0, W, H)
 
+    # A direct draw can skip the rays behind an opaque credit. The last
+    # blended frame still traces those rays. The two images should join
+    # continuously, even with the camera inside the Horsehead.
+    inside = render(10, 0.5, distance=.7, orbit=.3)
+    approach = render(10, 0.5, distance=.7, orbit=.3, blend=1 - 1e-6)
+    joined = ImageChops.difference(inside, approach)
+    peak = max(hi for _, hi in joined.getextrema())
+    assert peak <= 1, (api, "credit transition discontinuity", peak)
+    # At identical grid spacing only the credit should change. The motion
+    # pass shades behind the text for filtering before the final overlay.
+    gl("glUniform4f", None, [I, F, F, F, F])(location("motion_rect"), 0, 0, W, H)
+    gl("glUniform2f", None, [I, F, F])(location("motion_grid"), W, H)
+    integer("motion_pass", 1)
+    uncovered = render(10, 0.5, distance=.7, orbit=.3)
+    integer("motion_pass", 0)
+    credit = (W // 4, H - 39, 3 * W // 4, H - 14)
+    assert sum(ImageStat.Stat(uncovered.crop(credit)).mean) > 1, (api, "empty motion rays under credit")
+    assert ImageChops.difference(inside, uncovered).crop(credit).getbbox(), (api, "credit baked into motion")
+    assert volume_difference(inside, uncovered) < 0.01, (api, "credit affected visible gas")
+    metrics[api]["horsehead_transition_peak"] = peak
+
     # Isolate motion-induced changes from the final upsampling pass.
     # Shift the half-resolution lattice by half a pixel so all its taps
     # exactly coincide with even native pixel centres in GL coordinates.

@@ -233,6 +233,12 @@ assigned-colour composites; their colours are not a naked-eye simulation.
 
 The renderer takes up to 24 samples along each ray through the model.
 Rays that graze the edge or meet dense dust can use fewer samples.
+Near the boundary the renderer checks how far a filtered star can
+reach, accounting for both the shape of the cloud and the size of a
+pixel. It keeps the outer samples whenever a halo could still be visible.
+A direct draw skips the gas hidden by a fully opaque credit. While
+moving, the renderer still shades behind the text so the final filter
+can use those colours at the edges.
 Inside a dark pillar the renderer follows the light until the least
 absorbed channel transmits less than two parts per million or the ray
 ends. This avoids a visible brightness step when adjacent rays reach

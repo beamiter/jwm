@@ -966,6 +966,34 @@ rustc --edition 2024 --test src/backend/compositor_common/animated_wallpaper.rs 
 ASTRONOMY_TEST_OUTPUT=/tmp/jwm-astronomy-preview python3 scripts/test-astronomy-shader.py
 ```
 
+To measure full-frame native shading, compare the current shaders with a
+local Git revision that supports the Earth and Moon program variants.
+Run this separately from the correctness suite and other CPU-intensive jobs.
+
+```sh
+EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 \
+  ASTRONOMY_TEST_OUTPUT=/tmp/jwm-native \
+  python3 scripts/test-astronomy-shader.py --benchmark-native HEAD^ --pairs 20
+```
+
+This mode uses desktop GL and the current Rust camera and lighting helpers
+on both sides. It renders 12 scientific views with the same maps, including
+8K lunar colour, LOLA elevation and the 4K sky. Each draw covers the full
+1920 × 1080 surface. Both the globe and panorama follow a short drag.
+The light uses a fixed UTC instant within each scene. Set `PREVIEW_WIDTH`
+and `PREVIEW_HEIGHT` to test a different size. The measured interval
+includes the draw and `glFinish`.
+It excludes program setup, readback, frame caching and desktop composition.
+
+The `native.json` report records process CPU milliseconds for each side,
+hashes of the shaders and uploaded textures, and RGB differences from
+separate redraws of up to three timed poses. After two warm-up pairs
+the order alternates. The three `paired_quartiles` are the
+25th, 50th and 75th percentiles of `1 - candidate / reference`. Positive
+values indicate lower CPU cost. Inspect the spread before drawing conclusions
+about small changes. These measurements cannot predict hardware GPU time or
+power consumption.
+
 The shader test defaults to the repository's bundled texture and writes frames
 and metrics to its output directory. Fixed UTC/offset cases are regressions;
 the Guangzhou contact sheet shows 2026-10-16 at 06:00, 12:00, 18:00 and

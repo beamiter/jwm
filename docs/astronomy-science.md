@@ -270,6 +270,12 @@ four slope taps use bilinear filtering at the base level. Larger footprints
 still use the selected mip levels. A higher resolution colour map cannot
 add spatial information to the 4096 × 2048 height grid.
 
+Near the poles the slope calculation can select a finer mip level than
+the colour lookup. When both screen gradients already fit within a texel
+before the polar correction, the shadow calculation reuses the height
+from the colour lookup. On a ridge visible beyond the tangent, the local
+tilt has faded to zero, so the renderer skips its four slope samples.
+
 The loader resamples the height grid into the alpha channel after sizing
 the colour map. Both the 2K and 8K maps use the same encoding. A height
 code of 128 marks the reference sphere and each step represents 88 metres.
@@ -353,9 +359,14 @@ Both Earth views use a spherical layer extending from about 2 to 14 km
 above the surface. The historical cloud image sets horizontal coverage.
 The renderer estimates extinction in three strata along the viewing ray
 and combines the contributions front to back using Beer–Lambert transmission.
-Where parallax is unresolved the strata share a lookup. To estimate
-self-shadowing, the renderer follows sunlight from the middle of the layer
-towards the Sun and samples the upper deck near 13 km. A denser neighbour
+Where parallax is unresolved the strata share a lookup. In the globe
+view, the renderer checks each sample’s projected footprint in both screen
+directions. If neither spans a cloud texel, it samples the base image directly.
+Larger footprints keep trilinear filtering across the longitude seam and
+near the poles.
+
+To estimate self-shadowing, the renderer traces a ray from the middle of
+the layer towards the Sun and samples the upper deck near 13 km. A denser neighbour
 can shade the visible cloud top as well as the lower strata. The renderer
 skips this extra lookup for faint clouds, night, a high Sun or unresolved
 lateral offsets. A separate ray from the surface estimates ground shadow.

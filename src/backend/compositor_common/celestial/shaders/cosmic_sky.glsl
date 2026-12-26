@@ -698,15 +698,22 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
     if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
-    // Drop complete cells whose midpoints lie outside the gas. Star
-    // centres end at sqrt(0.78). After allowing half a step for their
-    // depth, 0.023 model units remain before the gas boundary. Retain
-    // both edge cells when a filtered halo could cross that gap.
+    // Round to cell midpoints for gas. A filtered star can reach past
+    // that sphere, but its centre is inside sqrt(0.78). Bound the
+    // displacement from sample to centre two ways. In scaled space the
+    // depth is at most half a step and the halo grows by at most the
+    // inverse shortest axis. Before scaling, depth and halo are orthogonal.
+    // Either bound can exclude the outer cells without losing a source.
     float limit=half_interval*cells_per_radius;
     float far_pixel=(closest_t+half_interval+stride)*length_scale*angular_pixel;
-    float gap=0.023*min(extent.x,extent.z);
-    bool wide=embedded_sources && deep_sky_mapped
-           && 12.0*(0.00375*0.00375+0.35*far_pixel*far_pixel)>=gap*gap;
+    float halo2=12.0*(0.00375*0.00375+0.35*far_pixel*far_pixel);
+    float shortest=min(extent.x,extent.z);
+    float margin=sqrt(NEBULA_RADIUS_SQUARED)-sqrt(0.78);
+    float gap=(margin-0.5*stride)*shortest;
+    float half_depth=0.5*stride*length_scale;
+    float space=margin*shortest;
+    bool wide=embedded_sources && deep_sky_mapped && halo2>=gap*gap
+           && halo2+half_depth*half_depth>=space*space;
     limit=wide ? ceil(limit) : floor(limit+0.5);
     // An eye inside the cloud can still see a partial first cell.
     float first=closest_t<half_interval ? floor(-closest_t*cells_per_radius) : -limit;
@@ -800,7 +807,22 @@ vec3 nebula_sky(vec3 ray, int target, vec3 background) {
     return vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
 }
 
+bool nebula_credit_uv(vec2 pixel, vec2 size, int target, out vec2 local) {
+    vec4 rect=DEEP_SKY_CREDIT_RECT[target];
+    vec2 native_size=rect.zw*vec2(textureSize(deep_sky_map,0));
+    float scale=min(1.0,size.x*0.88/native_size.x);
+    vec2 credit_size=native_size*scale;
+    local=(pixel-vec2((size.x-credit_size.x)*0.5,12.0))/credit_size;
+    return all(greaterThanEqual(local,vec2(0.0))) && all(lessThanEqual(local,vec2(1.0)));
+}
+
 vec3 cosmic_nebula_volume(vec2 screen, int target, vec3 background) {
+    // A fully opaque credit covers the entire ray in a native draw.
+    // The motion pass needs its neighbours for the subsequent resolve.
+    vec2 local;
+    if (motion_pass==0 && deep_sky_mapped && nebula_blend>=1.0 &&
+        nebula_credit_uv(gl_FragCoord.xy-canvas_origin,resolution,target,local))
+        return vec3(0.0);
     // An off-axis frustum keeps the plane through the target fixed. Features
     // in front and behind move in opposite directions as the eye travels.
     // Ease the baseline inside the cloud to limit near-camera crossings.
@@ -815,12 +837,9 @@ vec3 cosmic_nebula_volume(vec2 screen, int target, vec3 background) {
 // strip; letters never become luminous streaks inside the gas model.
 vec3 cosmic_nebula_credit(vec2 pixel, vec2 size, int target, vec3 color) {
     if (!deep_sky_mapped) return color;
-    vec4 rect=DEEP_SKY_CREDIT_RECT[target];
-    vec2 native_size=rect.zw*vec2(textureSize(deep_sky_map,0));
-    float scale=min(1.0,size.x*0.88/native_size.x);
-    vec2 credit_size=native_size*scale;
-    vec2 local=(pixel-vec2((size.x-credit_size.x)*0.5,12.0))/credit_size;
-    if (all(greaterThanEqual(local,vec2(0.0))) && all(lessThanEqual(local,vec2(1.0)))) {
+    vec2 local;
+    if (nebula_credit_uv(pixel,size,target,local)) {
+        vec4 rect=DEEP_SKY_CREDIT_RECT[target];
         vec3 encoded=textureLod(deep_sky_map,rect.xy+vec2(local.x,1.0-local.y)*rect.zw,0.0).rgb;
         vec3 linear=encoded*(encoded*(encoded*0.305306011+0.682171111)+0.012522878);
         return mix(color,linear*0.65,nebula_blend);

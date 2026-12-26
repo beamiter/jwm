@@ -293,8 +293,10 @@ const float AIR_SPLIT = -log(AIR_UPPER)*AIR_H;
 // Couple two isotropic sources with a two-stream quadrature (+/-1/sqrt(3)).
 // Each row of K integrates from a layer midpoint to both boundaries. A ray
 // entering the other layer traverses half of its own layer first. Solve
-// D = K (beam + D) once for all orders >= 2. All coefficients are constant.
-void air_multiple(vec3 low, vec3 high, out vec3 diffuse_low, out vec3 diffuse_high) {
+// D = K (beam + D) once for all orders >= 2. Fold the scattering albedo
+// into this constant matrix and add the first-order phase on its diagonal.
+// This yields both sources with one matrix product per colour channel.
+void air_multiple(vec3 phase, vec3 low, vec3 high, out vec3 sum_low, out vec3 sum_high) {
     const vec3 albedo = AIR_SCATTER/AIR_TAU;
     const vec3 path = -0.5*1.7320508*AIR_TAU;
     const vec3 tl = exp(path*(1.0-AIR_UPPER));
@@ -304,8 +306,8 @@ void air_multiple(vec3 low, vec3 high, out vec3 diffuse_low, out vec3 diffuse_hi
     const vec3 b = 0.5*albedo*tl*(1.0-th*th);
     const vec3 c = 0.5*albedo*th*(1.0-tl*tl);
     const vec3 det = a*d-b*c;
-    diffuse_low = (d/det-1.0)*low + (b/det)*high;
-    diffuse_high = (c/det)*low + (a/det-1.0)*high;
+    sum_low = (phase+albedo*(d/det-1.0))*low + (albedo*b/det)*high;
+    sum_high = (albedo*c/det)*low + (phase+albedo*(a/det-1.0))*high;
 }
 
 vec3 air_beam(float mu, float height, float density) {
@@ -350,10 +352,7 @@ void air_sources(float mu, float view_cos, float along, float altitude,
     zenith.x += (0.67766*indirect)*(zenith.y-mu);
     vec3 l = low_sun*air_beam(zenith.x,height.x,mid.x);
     vec3 h = air_beam(zenith.y,height.y,mid.y);
-    vec3 dl, dh;
-    air_multiple(l,h,dl,dh);
-    low = phase*l + (AIR_SCATTER/AIR_TAU)*dl;
-    high = phase*h + (AIR_SCATTER/AIR_TAU)*dh;
+    air_multiple(phase,l,h,low,high);
 }
 
 // Integrate the two constant sources in ray order. The upper mass starts
