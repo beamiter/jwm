@@ -804,6 +804,18 @@ mkdir -m700 "$root/dnd"
   '
 )
 
+# Drive both read-only storage tools with XTEST and verify real GTK rows,
+# cancellation, clipboard contents and the exact item selected on reveal.
+(
+  cd "$(dirname "$0")/.."
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -c '
+    GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_STORAGE_PRIVATE_DISPLAY="$DISPLAY" \
+    timeout 65s cargo test --locked --bin jwm-files \
+      ui_upgrade_acceptance::storage::native_storage_tools_filter_all_rows_and_reveal_verified_native_names \
+      -- --exact --ignored --nocapture
+  '
+)
+
 # Exercise the shipped opt-in helper, real GIO dispatch and rollback in a
 # disposable XDG profile.
 default_helper="$(dirname "$0")/../scripts/jwm-files-default"
