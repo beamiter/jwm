@@ -104,11 +104,15 @@ fn controls(
     (popup, entry, list, keys)
 }
 fn key(keys: &gtk::EventControllerKey, value: gtk::gdk::Key) -> bool {
+    key_with_modifiers(keys, value, gtk::gdk::ModifierType::empty())
+}
+fn key_with_modifiers(
+    keys: &gtk::EventControllerKey,
+    value: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> bool {
     use glib::translate::IntoGlib;
-    keys.emit_by_name::<bool>(
-        "key-pressed",
-        &[&value.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()],
-    )
+    keys.emit_by_name::<bool>("key-pressed", &[&value.into_glib(), &0u32, &modifiers])
 }
 fn at(window: &gtk::Window, path: &Path) {
     until(
@@ -326,6 +330,15 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
     delegate.emit_by_name::<()>("preedit-changed", &[&""]);
     key(&keys, gtk::gdk::Key::Down);
     assert_eq!(list.selected_row().unwrap().index(), 1);
+    for modifiers in [
+        gtk::gdk::ModifierType::CONTROL_MASK,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    ] {
+        for page in [gtk::gdk::Key::Page_Up, gtk::gdk::Key::Page_Down] {
+            assert!(!key_with_modifiers(&keys, page, modifiers));
+            assert_eq!(list.selected_row().unwrap().index(), 1);
+        }
+    }
     key(&keys, gtk::gdk::Key::Up);
     assert_eq!(list.selected_row().unwrap().index(), 0);
     entry.emit_activate();

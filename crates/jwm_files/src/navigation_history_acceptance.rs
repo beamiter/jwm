@@ -457,12 +457,10 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
         button.popup();
     }
     let (entry, list, keys) = controls();
-    let key = |key: gtk::gdk::Key| {
-        assert!(keys.emit_by_name::<bool>(
-            "key-pressed",
-            &[&key.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()]
-        ))
+    let send = |key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType| {
+        keys.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers])
     };
+    let key = |key| assert!(send(key, gtk::gdk::ModifierType::empty()));
     until(|| rows(&list).len() == 4, "all four visits appeared");
     list.select_row(Some(&rows(&list)[2]));
     key(gtk::gdk::Key::Page_Down);
@@ -489,9 +487,22 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
     );
     assert!(text(&rows(&list)[0]).contains("〔1〕"));
     assert!(text(&rows(&list)[1]).contains("〔2〕"));
-    list.select_row(Some(&rows(&list)[1]));
+    let modified = [
+        gtk::gdk::ModifierType::CONTROL_MASK,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    ];
+    let filtered = rows(&list);
+    list.select_row(Some(&filtered[1]));
+    for modifiers in modified {
+        assert!(!send(gtk::gdk::Key::Page_Up, modifiers));
+        assert_eq!(list.selected_row().as_ref(), Some(&filtered[1]));
+    }
     key(gtk::gdk::Key::Up);
-    assert_eq!(list.selected_row(), Some(rows(&list)[0].clone()));
+    assert_eq!(list.selected_row().as_ref(), Some(&filtered[0]));
+    for modifiers in modified {
+        assert!(!send(gtk::gdk::Key::Page_Down, modifiers));
+        assert_eq!(list.selected_row().as_ref(), Some(&filtered[0]));
+    }
     key(gtk::gdk::Key::Down);
     assert_eq!(list.selected_row(), Some(rows(&list)[1].clone()));
     key(gtk::gdk::Key::KP_Page_Up);
