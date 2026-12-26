@@ -428,7 +428,7 @@ impl SystemUiState {
 /// A title stays a single bounded line even when a client supplied control
 /// characters or many paragraphs. Layout still performs pixel-width fitting.
 fn card_label(value: &str, limit: usize) -> String {
-    let mut label = String::new();
+    let mut label = String::with_capacity(value.len().min(limit));
     let mut space = false;
     let mut count = 0;
     for ch in value.chars() {
@@ -450,7 +450,8 @@ fn card_label(value: &str, limit: usize) -> String {
             count += 1;
         }
     }
-    label.trim_end().to_owned()
+    label.truncate(label.trim_end().len());
+    label
 }
 
 /// Preserve the path marker for pixel fitting and the document name at
@@ -487,13 +488,18 @@ pub(super) fn card_application_label(class: &str, instance: &str) -> String {
 /// Unknown applications each retain their own identity. Class and instance
 /// namespaces are distinct, matching the existing application switcher scope.
 pub(super) fn card_application(class: &str, instance: &str, window: u64) -> String {
-    if let Some(class) = application_name(class) {
-        format!("class:{}", class.to_ascii_lowercase())
+    let (prefix, name) = if let Some(class) = application_name(class) {
+        ("class:", class)
     } else if let Some(instance) = application_name(instance) {
-        format!("instance:{}", instance.to_ascii_lowercase())
+        ("instance:", instance)
     } else {
-        format!("window:{window}")
-    }
+        return format!("window:{window}");
+    };
+    let mut id = String::with_capacity(prefix.len() + name.len());
+    id.push_str(prefix);
+    id.push_str(name);
+    id.make_ascii_lowercase();
+    id
 }
 
 impl Jwm {
@@ -788,9 +794,13 @@ impl Jwm {
         true
     }
 
-    /// Look up the selected application's matching members in opening order.
-    /// Counts and backtick navigation share the same live eligibility check.
-    fn switcher_group_members(&self, app: &str) -> Vec<&super::system_ui::ListRow> {
+    /// Walk the requested applications in opening order. A page of badges
+    /// and backtick navigation use the same live eligibility and search checks.
+    fn visit_switcher_members<'a>(
+        &'a self,
+        slot_for: impl Fn(&str) -> Option<usize>,
+        mut visit: impl FnMut(usize, ClientKey, &'a super::system_ui::ListRow),
+    ) {
         let (
             Some(groups),
             SystemUiState::ListPanel {
@@ -800,26 +810,25 @@ impl Jwm {
             },
         ) = (&self.features.switcher_groups, &self.features.system_ui)
         else {
-            return Vec::new();
+            return;
         };
         let query = query.to_lowercase();
         let filter = super::window_query::TextFilter::parse(&query);
-        source
-            .iter()
-            .filter(|row| {
-                let RowData::WindowSwitcher { window, client_key } = row.data else {
-                    return false;
-                };
-                if groups.get(&client_key).is_none_or(|id| id != app) {
-                    return false;
-                }
-                self.live_switcher_client(window, client_key)
-                    .is_some_and(|key| {
-                        let client = &self.state.clients[key];
-                        filter.matches(&client.name, &client.class, &client.instance)
-                    })
-            })
-            .collect()
+        for row in source.iter() {
+            let RowData::WindowSwitcher { window, client_key } = row.data else {
+                continue;
+            };
+            let Some(slot) = groups.get(&client_key).and_then(|id| slot_for(id)) else {
+                continue;
+            };
+            let Some(key) = self.live_switcher_client(window, client_key) else {
+                continue;
+            };
+            let client = &self.state.clients[key];
+            if filter.matches(&client.name, &client.class, &client.instance) {
+                visit(slot, key, row);
+            }
+        }
     }
 
     /// Temporarily isolate the highlighted app, independently of search words.
@@ -1094,7 +1103,11 @@ impl Jwm {
             return false;
         };
         if self.switcher_grouped() {
-            let members = self.switcher_group_members(&origin);
+            let mut members = Vec::new();
+            self.visit_switcher_members(
+                |app| (app == origin).then_some(*selected),
+                |_, _, row| members.push(row),
+            );
             let Some(current) = members
                 .iter()
                 .position(|row| row.data == rows[*selected].data)
@@ -1147,37 +1160,56 @@ impl Jwm {
             .is_none();
         // Assign each live application a small index. Count every row but
         // retain just the visible identities and their one-based ordinals.
-        let mut groups = HashMap::new();
         let mut counts = Vec::new();
         let mut identities = Vec::with_capacity(visible.len());
         let grouped = self.switcher_grouped();
-        for (index, row) in rows.iter().enumerate() {
-            if grouped && !visible.contains(&index) {
-                continue;
+        if grouped {
+            // A collapsed page has one slot per application. Visit the full
+            // snapshot once and only validate members of visible groups.
+            let page = rows.get(visible)?;
+            let frozen = self.features.switcher_groups.as_ref()?;
+            let mut slots = HashMap::with_capacity(page.len());
+            for (slot, row) in page.iter().enumerate() {
+                if let RowData::WindowSwitcher { client_key, .. } = row.data
+                    && let Some(app) = frozen.get(&client_key)
+                {
+                    slots.insert(app.as_str(), slot);
+                }
             }
-            let identity = self
-                .live_switcher_application(&row.data)
-                .and_then(|(key, app)| {
-                    if grouped {
-                        // Collapsed rows have no visible peers. Count matches in
-                        // the full snapshot, for at most one visible page.
-                        let peers = self.switcher_group_members(&app);
-                        let position = peers
-                            .iter()
-                            .position(|candidate| candidate.data == row.data)?;
-                        let group = counts.len();
-                        counts.push(peers.len());
-                        return Some((key, group, position + 1));
-                    }
+            counts.resize(page.len(), 0);
+            identities.resize(page.len(), None);
+            if !slots.is_empty() {
+                // A narrow page or a single search result needs only one
+                // comparison per candidate, avoiding a second string hash.
+                let only = slots.iter().next().filter(|_| slots.len() == 1);
+                self.visit_switcher_members(
+                    |app| match only {
+                        Some((&name, &slot)) => (app == name).then_some(slot),
+                        None => slots.get(app).copied(),
+                    },
+                    |slot, key, row| {
+                        counts[slot] += 1;
+                        // Never substitute a live sibling for a stale representative.
+                        if row.data == page[slot].data {
+                            identities[slot] = Some((key, slot, counts[slot]));
+                        }
+                    },
+                );
+            }
+        } else {
+            let mut groups = HashMap::new();
+            for (index, row) in rows.iter().enumerate() {
+                let identity = self.live_switcher_application(&row.data).map(|(key, app)| {
                     let group = *groups.entry(app).or_insert_with(|| {
                         counts.push(0);
                         counts.len() - 1
                     });
                     counts[group] += 1;
-                    Some((key, group, counts[group]))
+                    (key, group, counts[group])
                 });
-            if visible.contains(&index) {
-                identities.push(identity);
+                if visible.contains(&index) {
+                    identities.push(identity);
+                }
             }
         }
         let mut cards = Vec::with_capacity(identities.len());
@@ -2090,6 +2122,56 @@ mod tests {
         assert!(!panel.select_switcher_row(2));
         assert!(panel.select_switcher_row(0));
         assert_eq!(selected_window(&panel), Some(4));
+    }
+
+    #[test]
+    fn grouped_page_badges_follow_live_search_and_cycle_without_replacing_stale_cards() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        for (index, class) in ["Browser", "Editor", "BROWSER", "editor", "Editor", "Viewer"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut client = WMClient::new(WindowId::from_raw(100 + index as u64));
+            client.mon = Some(monitor);
+            client.class = class.into();
+            client.name = "Report".into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+        }
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.install_window_cards(&mut backend, &entries, false, 0);
+        jwm.features.system_ui.set_switcher_card_capacity(2);
+        if let SystemUiState::ListPanel { query, .. } = &mut jwm.features.system_ui {
+            *query = "title:report".into();
+        }
+        assert!(jwm.toggle_switcher_groups());
+        assert!(jwm.cycle_switcher_application(false));
+        let badges = |jwm: &Jwm| {
+            jwm.switcher_cards()
+                .unwrap()
+                .cards
+                .into_iter()
+                .map(|card| (card.window.map(|id| id.raw()), card.ordinal, card.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(badges(&jwm), [(Some(102), 2, 2), (Some(101), 1, 3)]);
+
+        // A sibling no longer matches, while the selected representative
+        // changes class. Neither change should move the other card.
+        jwm.state.clients[entries[3].client_key].name = "Draft".into();
+        jwm.state.clients[entries[2].client_key].class = "Editor".into();
+        assert_eq!(badges(&jwm), [(None, 1, 1), (Some(101), 1, 2)]);
+        assert!(!jwm.cycle_switcher_application(false));
+        assert!(jwm.features.system_ui.select_switcher_row(1));
+        assert!(jwm.cycle_switcher_application(true));
+        assert_eq!(badges(&jwm), [(None, 1, 1), (Some(104), 2, 2)]);
     }
 
     #[test]
