@@ -249,7 +249,7 @@ fn use_picker_icon_fallback(
         let fallback = match icon {
             '\u{f08d}' if clipboard => "*  ",
             '★' if !clipboard => "*  ",
-            '\u{f0ea}' | '\u{f1c5}' | '\u{f0c1}' if clipboard => "",
+            '\u{f0ea}' | '\u{f1c5}' | '\u{f0c1}' | '\u{f071}' if clipboard => "",
             '\u{f2d0}' if !clipboard => "",
             '\u{f120}' if !clipboard && row.starts_with("\u{f120}  Run command  ") => "",
             '\u{e000}'..='\u{f8ff}'
@@ -291,6 +291,7 @@ fn picker_fallback_keeps_content_and_pins_without_icon_fonts() {
         "\u{f08d}  pinned".into(),
         "\u{f0ea}  \u{f08d}  copied".into(),
         "\u{f0c1}  https://example.test".into(),
+        "\u{f071}  Clear all 3 history entries?".into(),
     ];
     use_picker_icon_fallback(&mut title, &mut copies, true, |_| false);
     assert_eq!(
@@ -299,7 +300,8 @@ fn picker_fallback_keeps_content_and_pins_without_icon_fonts() {
             "*  PNG 32×32",
             "*  pinned",
             "\u{f08d}  copied",
-            "https://example.test"
+            "https://example.test",
+            "Clear all 3 history entries?"
         ]
     );
 }
