@@ -27,6 +27,7 @@ to [combine several text copies](#combine-text-copies).
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
 | `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
 | `Ctrl+A` | add all matching text entries to the selection |
+| `Ctrl+R` with two or more marks | reverse the entire copy order, including hidden marks |
 | `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
@@ -82,6 +83,13 @@ picker discards all marks. If a custom panel binding uses **Ctrl+Space**,
 use **Shift** and click instead.
 
 ### Reorder marked copies
+
+Press **Ctrl+R** to reverse the whole selection. Press it again to restore
+the previous order. For example, filter by `is:unpinned type:text -type:link`
+and press **Ctrl+A** with no marks active. The newest copy comes first.
+Press **Ctrl+R** and **Enter** to copy the results oldest first. Reversing
+keeps the separator, the search and the highlighted row unchanged. A custom
+panel binding for **Ctrl+R** takes priority.
 
 With two or more marks, use **Up** and **Down** or the wheel to highlight
 a numbered row. Press **Ctrl+Up** to move that copy one place earlier in
@@ -228,6 +236,14 @@ Use `type:link guide` to find a copied web address or `状态：多行 项目`
 to find a passage containing 项目. Link matching checks the text locally.
 It ignores surrounding whitespace and never visits the address. The line
 count ignores a single trailing line break.
+
+Prefix a known field with `-` or `－` to exclude matches. Try
+`type:text -type:link -is:multiline` to find single-line text without
+standalone web links, or `类型：文本 －类型：链接 －状态：多行` in Chinese.
+Exclusions are custom searches, so the filter buttons and **Ctrl+Tab**
+stay inactive. `-type:link` alone still includes images. Use
+`literal:-type:link` to find that exact string. A dash before an ordinary
+word or an unknown field stays in the phrase.
 
 Fields are separate words. Both colon styles work. Other words remain
 one case-insensitive phrase in the order you typed them. To find the

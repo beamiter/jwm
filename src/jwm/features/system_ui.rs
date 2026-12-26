@@ -3329,6 +3329,20 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn reverse_clipboard_marks(&mut self) {
+        if let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            clipboard_selection: Some(selection),
+            message,
+            prompt: None,
+            ..
+        } = self
+            && selection.reverse()
+        {
+            message.clear();
+        }
+    }
+
     pub(crate) fn toggle_clipboard_mark(&mut self, history: &super::ClipboardHistory) {
         if let Some((id, _)) = self.clipboard_target()
             && let Self::ListPanel {

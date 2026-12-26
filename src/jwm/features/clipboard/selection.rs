@@ -74,6 +74,17 @@ impl ClipboardSelection {
         true
     }
 
+    /// Reverse the whole selection, including marks outside the current
+    /// filter. A new revision invalidates held Copy and Move buttons.
+    pub(crate) fn reverse(&mut self) -> bool {
+        if self.len() < 2 {
+            return false;
+        }
+        self.ids.reverse();
+        self.changed();
+        true
+    }
+
     fn changed(&mut self) {
         if self.ids.is_empty() {
             self.separator = ClipboardSeparator::default();

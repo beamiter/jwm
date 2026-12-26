@@ -1444,7 +1444,12 @@ impl Jwm {
                 } else {
                     format!("{label}   {move_hint}{keys} separator   ")
                 };
-                parts.hint = format!("Enter copy {}   {mode}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
+                let reverse = if selection.len() > 1 && !bound(keys::KEY_r, Mods::CONTROL) {
+                    "Ctrl+R reverse   "
+                } else {
+                    ""
+                };
+                parts.hint = format!("Enter copy {}   {mode}{reverse}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -5218,12 +5223,17 @@ impl Jwm {
                     if !repeat {
                         self.toggle_clipboard_mark(backend);
                     }
-                } else if keysym == keys::KEY_a && clean_state == Mods::CONTROL {
+                } else if clean_state == Mods::CONTROL
+                    && matches!(keysym, keys::KEY_a | keys::KEY_r)
+                {
                     if !repeat {
                         if !self.system_ui_dirty {
-                            self.features
-                                .system_ui
-                                .mark_filtered_clipboard_text(&self.features.clipboard);
+                            let panel = &mut self.features.system_ui;
+                            if keysym == keys::KEY_a {
+                                panel.mark_filtered_clipboard_text(&self.features.clipboard);
+                            } else {
+                                panel.reverse_clipboard_marks();
+                            }
                         }
                         self.sync_system_ui(backend);
                     }
@@ -9579,9 +9589,92 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_reverse_includes_hidden_marks_but_preserves_query_separator_and_history() {
+        use crate::backend::api::{ClipboardAction, ClipboardSeparator};
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let press = |jwm: &mut Jwm, backend: &mut _, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, backend, &input, key, mods, repeat);
+        };
+        let marked = |jwm: &Jwm| {
+            let selection = jwm.features.system_ui.clipboard_marks().unwrap();
+            (
+                selection.revision(),
+                selection.joined(&jwm.features.clipboard).unwrap(),
+            )
+        };
+        press(
+            &mut jwm,
+            &mut backend,
+            keys::KEY_space,
+            Mods::CONTROL,
+            false,
+        );
+        let single = marked(&jwm);
+        press(&mut jwm, &mut backend, keys::KEY_r, Mods::CONTROL, false);
+        assert_eq!(marked(&jwm), single);
+        press(&mut jwm, &mut backend, keys::KEY_a, Mods::CONTROL, false);
+        press(&mut jwm, &mut backend, keys::KEY_F3, Mods::empty(), false);
+        press(&mut jwm, &mut backend, keys::KEY_c, Mods::empty(), false);
+        let original = marked(&jwm);
+        let row = jwm.features.system_ui.clipboard_target().unwrap();
+        assert_eq!(original.1, "other text, cd drafts, cd documents");
+        jwm.mark_system_ui_dirty();
+        press(&mut jwm, &mut backend, keys::KEY_r, Mods::CONTROL, false);
+        press(
+            &mut jwm,
+            &mut backend,
+            keys::KEY_r,
+            Mods::CONTROL | Mods::SHIFT,
+            false,
+        );
+        assert_eq!(marked(&jwm), original);
+        for repeat in [false, true] {
+            press(
+                &mut jwm,
+                &mut backend,
+                keys::KEY_r,
+                Mods::CONTROL | Mods::CAPS,
+                repeat,
+            );
+        }
+        assert_eq!(
+            marked(&jwm),
+            (original.0 + 1, "cd documents, cd drafts, other text".into())
+        );
+        jwm.apply_clipboard_action(
+            &mut backend,
+            original.0,
+            ClipboardAction::CopyMarked(ClipboardSeparator::Comma),
+        );
+        assert_eq!(jwm.features.system_ui.clipboard_target(), Some(row));
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("c"));
+        press(
+            &mut jwm,
+            &mut backend,
+            keys::KEY_Delete,
+            Mods::CONTROL,
+            false,
+        );
+        press(&mut jwm, &mut backend, keys::KEY_r, Mods::CONTROL, false);
+        assert!(jwm.features.system_ui.clipboard_clear_pending());
+        press(
+            &mut jwm,
+            &mut backend,
+            keys::KEY_Escape,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(marked(&jwm).0, original.0 + 1);
+        press(&mut jwm, &mut backend, keys::KEY_r, Mods::CONTROL, false);
+        assert_eq!(marked(&jwm).1, original.1);
+        assert_eq!(jwm.clipboard_json(), before);
+    }
+
+    #[test]
     fn clipboard_marks_defer_to_custom_panel_toggle() {
         use crate::jwm::types::WMKey;
-        for key in [keys::KEY_space, keys::KEY_a] {
+        for key in [keys::KEY_space, keys::KEY_a, keys::KEY_r] {
             let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
             backend.compositor_enabled = true;
             jwm.key_bindings.push(

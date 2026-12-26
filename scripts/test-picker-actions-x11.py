@@ -268,6 +268,25 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: selection_owned(combined), "filtered copies in selection order")
     assert copies()[0]["preview"] == combined
 
+    # Reverse a filtered batch without publishing intermediate text. A
+    # matching URL and multiline note must both stay out of the join.
+    for text in ("Sprint one", "Sprint two", "https://example.org/sprint", "Sprint\nnotes"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": text})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "exclude fields")
+    type_text("sprint -type:link -is:multiline")
+    key("ctrl+Tab")  # custom filters are never rewritten
+    key("ctrl+a")
+    key("F3")
+    key("ctrl+r")
+    key("ctrl+p")
+    wait(lambda: any(entry["preview"] == "Sprint two" and entry["pinned"]
+                     for entry in copies()), "reverse and pin highlighted entry")
+    assert panel() == "clipboard_picker" and selection_owned(combined)
+    key("Return")
+    wait(lambda: not panel(), "copy in reverse order")
+    wait(lambda: selection_owned("Sprint one, Sprint two"), "oldest matching text first")
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))
