@@ -236,7 +236,7 @@ clamping. They do not claim a terrain, weather or photometric validation.
 | Body or scene | Installed scientific source | Interpretation and remaining limits |
 | --- | --- | --- |
 | Mercury | [MESSENGER PIA16298](https://science.nasa.gov/photojournal/a-world-view/) | Monochrome observed surface mosaic; inherited illumination, seams and small polar no-data regions; not calibrated albedo or true colour |
-| Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 historical surface composite; the cloud layer is a separate historical composite, not current weather |
+| Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 surface, 2002 MODIS clouds and [2016 Black Marble night lights](../assets/astronomy/README.md#earth-night-lights) from independent historical composites |
 | Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC/LOLA colour visualization; lower-resolution polar coverage; no elevation mesh |
 | Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical processed global surface mosaic, retained at native resolution; colours and added lighting are not calibrated radiance |
 | Jupiter | [Cassini PIA07782](https://www.jpl.nasa.gov/images/pia07782-cassinis-best-maps-of-jupiter-cylindrical-map/) | Clouds observed in December 2000; a near-visible reconstruction from two filters; historical storm positions |
@@ -301,11 +301,17 @@ optical depth. These reproduce the kinds of translucent rings and shadows in
 [Cassini imagery](https://science.nasa.gov/photojournal/rings-and-shadows/),
 without reconstructing individual particles or measured ring photometry.
 
-Earth's historical cloud image is placed on a separate shell with approximate
-shadows. A blue-colour mask inferred from the surface image limits GGX ocean
-reflection; neither the mask nor its roughness is a measured surface product.
-The nearest visible atmosphere uses at most six integration samples with
-altitude-dependent density and solar occlusion. Its colours, density and
+Both Earth views place the clouds on a sphere at 1.0022 Earth radii
+(about 14 km above the surface). This representative height lets the Sun
+illuminate the cloud tops briefly after local sunset. The view ray and
+the ray toward the Sun hit this shell at different points, producing
+parallax and shadows. The ground emits warm light from the grayscale
+VIIRS map as the Sun sinks below the horizon. Cloud cover attenuates it.
+Height, light colour and brightness are visual models. A blue-colour mask
+inferred from the surface image limits GGX ocean reflection.
+
+In Solar System, the nearest visible atmosphere uses at most six integration
+samples with altitude-dependent density and solar occlusion. Its colours, density and
 scattering weights are chosen for display, not fitted spectral radiance,
 multiple scattering or current weather. These layers run in Scientific
 presentation as well; installed observed maps continue to take priority over

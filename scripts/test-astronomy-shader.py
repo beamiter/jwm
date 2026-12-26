@@ -4,6 +4,7 @@ No window system, installed dependencies only. Outputs PNGs and JSON metrics.
 """
 import ctypes as C, os, json, hashlib, subprocess, datetime, tempfile, shutil, math
 from pathlib import Path
+from earth_layers import NIGHT_MAP, earth_layers
 from PIL import Image, ImageDraw, ImageChops, ImageStat
 os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE','1')
 os.environ.setdefault('MESA_SHADER_CACHE_DISABLE','true')
@@ -131,7 +132,12 @@ surface=egl('eglCreatePbufferSurface',P,[P,P,C.POINTER(I)])
 current=egl('eglMakeCurrent',U,[P,P,P,P])
 results={}
 PREVIEW_INSTANT=datetime.datetime.now(datetime.timezone.utc).timestamp()
-source=SOURCE.read_text().replace('// JWM_COSMIC_SKY_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/cosmic_sky.glsl').read_text()).replace('// JWM_DEEP_SKY_CATALOG_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/deep_sky_catalog.glsl').read_text()).replace('// JWM_PLANET_SURFACE_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/planet_surface.glsl').read_text()).replace('// JWM_SOLAR_OPTICS_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/solar_optics.glsl').read_text())
+source=SOURCE.read_text()
+for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),
+                        ('PLANET_SURFACE','planet_surface.glsl'),('EARTH_LAYERS','earth_layers.glsl'),
+                        ('SOLAR_OPTICS','solar_optics.glsl')]:
+ source=source.replace('// JWM_'+marker+'_INCLUDE',(SOURCE.parent/filename).read_text())
+assert '// JWM_' not in source
 vert='#version 330 core\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }'
 def prepare(s,es):
  return '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n'+s.lstrip().split('\n',1)[1] if es else s
@@ -178,13 +184,21 @@ for es in (False,True):
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
   textures[body]=tex.value
- # Match production texture units: surface=0, NASA clouds=1, optional sky=2.
+ # Match production texture units: surface=0, clouds and night lights=1, optional sky=2.
  gl('glActiveTexture',None,[U])(0x84C1)
  cloud_tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(cloud_tex));gl('glBindTexture',None,[U,U])(0x0DE1,cloud_tex)
  for key,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
- clouds=Image.open(Path(os.environ.get('ASTRONOMY_TEST_CLOUD_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-clouds.jpg')))).convert('RGBA');cloud_data=C.create_string_buffer(clouds.tobytes())
- gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,clouds.width,clouds.height,0,0x1908,0x1401,cloud_data)
- gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
+ cloud_path=Path(os.environ.get('ASTRONOMY_TEST_CLOUD_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-clouds.jpg')))
+ night_path=REPO/'assets/astronomy'/NIGHT_MAP
+ def upload_earth_layers(texture):
+  gl('glActiveTexture',None,[U])(0x84C1)
+  gl('glBindTexture',None,[U,U])(0x0DE1,cloud_tex)
+  data=C.create_string_buffer(texture.tobytes())
+  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
+  gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
+  gl('glActiveTexture',None,[U])(0x84C0)
+ atlas=earth_layers(cloud_path,night_path)
+ upload_earth_layers(atlas)
  unif1i(loc(prog,b'cloud_map'),1);unif1i(loc(prog,b'clouds_enabled'),1)
  sky_path=Path(os.environ.get('ASTRONOMY_TEST_SKY_TEXTURE',str(REPO/'assets/astronomy/milkyway-nasa-gaia.jpg')))
  sky_available=sky_path.is_file()
@@ -453,6 +467,43 @@ for es in (False,True):
  checker_texture=upload_filter_fixture(checker)
  average_texture=upload_filter_fixture(Image.new('RGBA',(1,1),(128,128,128,255)))
  earth_texture=textures['earth'];filter_metrics=[]
+ # Compare identical Moon, sky and surface draws with just G (night) removed.
+ def layer_probe(lon,lat,day=False):
+  forward=celestial_frame(BASE,latitude=lat,longitude=lon)[1][6:9]
+  return layout_image(640,240,[(0,0,320,240),(320,0,320,240)],
+    materials={(0,0):'earth',(320,0):'moon'},earth_latitude=lat,earth_longitude=lon,
+    frozen_sun=forward if day else [-v for v in forward])[0].convert('RGB')
+ def change_layers(texture):
+  assert current(d,surf,surf,ctx)
+  upload_earth_layers(texture)
+ def observations():
+  return layer_probe(113.28,23.13),layer_probe(-160,0),layer_probe(113.28,23.13,True)
+ observed=observations()
+ change_layers(earth_layers(cloud_path,None))
+ city,ocean,day=[ImageChops.difference(a,b) for a,b in zip(observed,observations())]
+ assert not day.getbbox(),'night emission changed daylight'
+ assert not city.crop((320,0,640,240)).getbbox(),'night emission reached Moon'
+ assert not city.crop((0,0,60,60)).getbbox(),'night emission reached sky'
+ city_gain=city.getpixel((160,120))
+ assert city_gain[0]>50 and city_gain[0]>city_gain[2],'missing night lights over Guangzhou'
+ assert not ocean.crop((146,106,174,134)).getbbox(),'false light in the open Pacific'
+ # A thin high cloud east of the prime meridian should darken the ground
+ # below the camera only with sunlight from the east. Hold albedo constant.
+ textures['earth']=average_texture
+ stripe=Image.new('RGBA',atlas.size,(0,0,0,255))
+ ImageDraw.Draw(stripe).rectangle((1027,0,1029,1023),fill=(255,0,0,255))
+ change_layers(stripe)
+ def shadow_probe(sign):
+  im,_=layout_image(161,161,[(0,0,161,161)],earth_latitude=0,earth_longitude=0,
+                    frozen_sun=(sign,0,.18),body_zoom=8,sky_enabled=False)
+  return im.getpixel((80,80))[0]
+ east,west=shadow_probe(1),shadow_probe(-1)
+ assert east+8<west,('shadow did not follow Sun',east,west)
+ textures['earth']=earth_texture
+ change_layers(atlas)
+ results[kind]['earth_layers']={'guangzhou_gain_rgb':city_gain,'pacific_dark':True,
+   'day_moon_sky_unchanged':True,'shadow_east_west_red':[east,west],
+   'night_sha256':hashlib.sha256(night_path.read_bytes()).hexdigest()}
  for label,longitude,latitude,roll,axis,rotating in [
   ('equator',0,0,0,(0,1,0),False),('longitude-seam',180,0,0,(0,1,0),False),
   ('north-pole',0,90,0,(0,1,0),False),('south-pole',0,-90,0,(0,1,0),False),

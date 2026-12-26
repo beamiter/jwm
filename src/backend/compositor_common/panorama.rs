@@ -29,6 +29,10 @@ pub(crate) fn cosmic_shader_source(source: &str) -> String {
             include_str!("celestial/shaders/planet_surface.glsl"),
         )
         .replace(
+            "// JWM_EARTH_LAYERS_INCLUDE",
+            include_str!("celestial/shaders/earth_layers.glsl"),
+        )
+        .replace(
             "// JWM_SOLAR_OPTICS_INCLUDE",
             include_str!("celestial/shaders/solar_optics.glsl"),
         )

@@ -4,9 +4,9 @@ use crate::backend::compositor_common::animated_wallpaper::{
     AstronomyDraw, CelestialArcball, CelestialBody, CelestialRotation, CelestialView,
     POWER_QUERY_INTERVAL, WallpaperClock, astronomy_draw_plan, astronomy_frame_interval,
     celestial_assignments, lunar_phase_light, material_load_frame, presentation_offset,
-    resolve_cloud_texture, resolve_deep_sky_texture, resolve_earth_texture,
-    resolve_moon_detail_texture, resolve_moon_texture, resolve_planet_texture, resolve_sky_texture,
-    sky_rotation, solar_direction, transform_direction, wall_clock_seconds,
+    resolve_deep_sky_texture, resolve_earth_texture, resolve_moon_detail_texture,
+    resolve_moon_texture, resolve_planet_texture, resolve_sky_texture, sky_rotation,
+    solar_direction, transform_direction, wall_clock_seconds,
 };
 use crate::backend::compositor_common::celestial_layout::{
     CelestialCanvas, MAX_CELESTIAL_OCCLUSION_CLIPS, celestial_clip_fully_covered,
@@ -2590,17 +2590,9 @@ impl CelestialWallpapers {
                     "astronomy wallpaper: Earth texture unavailable; keeping static wallpaper"
                 );
             }
-            // The optional historic cloud composite is aligned with the bundled Earth map.
-            // Do not paint it over an explicitly configured user texture.
+            // Both observed layers are registered to the bundled geography.
             if enabled && earth_required && configured.is_empty() {
-                if let Some(path) = resolve_cloud_texture() {
-                    a.cloud_pending = Some(wallpaper::load_wallpaper(
-                        &path,
-                        2048,
-                        1024,
-                        WallpaperMode::Stretch,
-                    ));
-                }
+                a.cloud_pending = earth_layers::load();
             }
             // Resolve/decode once per material change; never perform file I/O per frame.
             if enabled {
@@ -2829,7 +2821,7 @@ impl CelestialWallpapers {
                             );
                         }
                     }
-                    // Optional clouds may fail without disabling either required surface.
+                    // Optional Earth layers may fail independently of the surface.
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     a.cloud_pending = None;

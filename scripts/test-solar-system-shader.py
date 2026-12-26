@@ -8,6 +8,7 @@ Software Mesa is the default; LIBGL_ALWAYS_SOFTWARE=0 uses the native driver.
 """
 import argparse, ctypes as C, os, json, math, tempfile, subprocess, shutil, time, statistics, hashlib, datetime
 from pathlib import Path
+from earth_layers import NIGHT_MAP, earth_layers
 from PIL import Image, ImageChops, ImageStat
 os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE','1')
 REPO=Path(__file__).resolve().parents[1]
@@ -105,7 +106,7 @@ results={}
 
 shader_snapshots={SOURCE:SOURCE.read_bytes()}
 source=shader_snapshots[SOURCE].decode()
-for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),('PLANET_SURFACE','planet_surface.glsl'),('SOLAR_OPTICS','solar_optics.glsl')]:
+for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),('PLANET_SURFACE','planet_surface.glsl'),('EARTH_LAYERS','earth_layers.glsl'),('SOLAR_OPTICS','solar_optics.glsl')]:
  if '// JWM_'+marker+'_INCLUDE' in source:
   include=REPO/'src/backend/compositor_common/celestial/shaders'/filename
   shader_snapshots[include]=include.read_bytes()
@@ -160,16 +161,25 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
  planet_files={'mercury':'mercury-nasa-messenger.jpg','venus':'venus-nasa-clouds.jpg','mars':'mars-nasa-viking.jpg','jupiter':'jupiter-nasa-cassini.jpg','saturn':'saturn-nasa-cassini.jpg','uranus':'uranus-nasa-voyager.jpg','neptune':'neptune-nasa-voyager.jpg'}
  material_files={'earth':'earth-nasa-october.jpg','cloud':'earth-nasa-clouds.jpg','sky':sky_filename,**planet_files}
  material_units={key:i for i,key in enumerate(material_files)}
+ material_enabled={'earth':earth_enabled}
  for unit,key,filename in [(i,key,filename) for i,(key,filename) in enumerate(material_files.items()) if i]:
   tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex))
   gl('glActiveTexture',None,[U])(0x84C0+unit);gl('glBindTexture',None,[U,U])(0x0DE1,tex)
   for keyparam,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,keyparam,val)
   path=ASSET_DIR/filename
   enabled=path.is_file() and not os.environ.get('SOLAR_NO_'+key.upper())
-  texture=Image.open(path).convert('RGBA') if enabled else Image.new('RGBA',(1,1),(0,0,0,255))
+  if key=='cloud':
+   night=ASSET_DIR/NIGHT_MAP
+   night_enabled=night.is_file() and not os.environ.get('SOLAR_NO_NIGHT')
+   cloud_path=path if enabled else None
+   atlas=texture=earth_layers(cloud_path,night if night_enabled else None)
+   enabled=enabled or night_enabled
+  else:
+   texture=Image.open(path).convert('RGBA') if enabled else Image.new('RGBA',(1,1),(0,0,0,255))
   data=C.create_string_buffer(texture.tobytes())
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
+  material_enabled[key]=enabled
   unif1i(loc(prog,(key+'_map').encode()),unit);unif1i(loc(prog,(key+'_enabled').encode()),int(enabled))
  gl('glActiveTexture',None,[U])(0x84C0)
 
@@ -221,9 +231,8 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
     for key,count in [('body_centers',9),('ellipse_centers',8),('ellipse_u',8),('ellipse_v',8),('body_axes',9)]:
      for i in range(count):unif3(loc(program,f'{key}[{i}]'.encode()),*values[offset+i*3:offset+i*3+3])
      offset+=count*3
-   for key,filename in material_files.items():
+   for key,enabled in material_enabled.items():
     unif1i(loc(program,(key+'_map').encode()),material_units[key])
-    enabled=(ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())
     unif1i(loc(program,(key+'_enabled').encode()),int(enabled))
    unif3(loc(program,b'camera_eye'),*values[:3])
    for i,phase in enumerate(values[3:11]):unif1f(loc(program,f'orbit_phase[{i}]'.encode()),phase)
@@ -249,6 +258,7 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
   exploration_scenes += [('dated-j2000','date',-1,0.,0.,0.,0.,946728000.),('dated-2026','date',-1,0.,0.,0.,0.,dated_unix)]
   exploration_scenes += [(f'dated-{name}','date',body,0.,0.,0.,0.,dated_unix) for body,name in enumerate(['sun','mercury','venus','earth','mars','jupiter','saturn','uranus','neptune'])]
   stress_scenes=[
+   ('earth-night','backlit',3,0.,0.,0.,0.,dated_unix),
    ('saturn-ring-closeup','date',6,2.,.45,-.35,.15,dated_unix),
    ('saturn-edge-on','edge-on',6,1.,0.,0.,0.,dated_unix),
    ('saturn-backlit','backlit',6,1.,0.,0.,0.,dated_unix),
@@ -274,6 +284,23 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
    im=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
    assert im.getchannel('A').getextrema()==(255,255)
    im.save(ROOT/f'{kind}-{name}.png')
+   if name=='earth-night' and earth_enabled and night_enabled:
+    # Remove just the VIIRS channel. The same camera and clouds must now
+    # produce a darker globe with an identical sky, including on GLES.
+    def replace_layers(image):
+     gl('glActiveTexture',None,[U])(0x84C0+material_units['cloud'])
+     data=C.create_string_buffer(image.tobytes())
+     gl('glTexSubImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0,0,*image.size,0x1908,0x1401,data)
+     gl('glGenerateMipmap',None,[U])(0x0DE1)
+     gl('glActiveTexture',None,[U])(0x84C0)
+    replace_layers(earth_layers(cloud_path,None))
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,buf)
+    control=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    gain=ImageChops.subtract(im.convert('RGB'),control.convert('RGB'))
+    assert gain.getextrema()[0][1]>20,'no emission on night hemisphere'
+    assert not gain.crop((0,0,W//10,H//10)).getbbox(),'night emission reached sky'
+    replace_layers(atlas)
    exploration_values.append((name,values))
    print(f'{kind}: {name}',flush=True)
   for name in ([] if QUICK else ['mercury','earth','mars','jupiter','saturn','uranus','neptune']):
@@ -600,7 +627,7 @@ for kind in results:
  if args.api=='both':results[kind]['gl_gles_max_channel_difference']=max_channel_difference
  results[kind]['expanded_shader_sha256']=hashlib.sha256(source.encode()).hexdigest()
  results[kind]['source_sha256']={**shader_hashes,**geometry_hashes}
- results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in material_files.items() if (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
+ results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in {**material_files,'night':NIGHT_MAP}.items() if (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
  if not BENCH_ONLY:
   from PIL import ImageDraw
   tile=(320,180);sheet=Image.new('RGB',(tile[0]*4,(tile[1]+22)*math.ceil(len(exploration_scenes)/4)),(7,11,19));draw=ImageDraw.Draw(sheet)

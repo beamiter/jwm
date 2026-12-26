@@ -136,6 +136,7 @@ vec3 solar_linear(vec3 encoded){
  return e*(e*(e*.305306011+.682171111)+.012522878);
 }
 // JWM_SOLAR_OPTICS_INCLUDE
+// JWM_EARTH_LAYERS_INCLUDE
 vec3 rotate_y(vec3 n,float a){float s=sin(a),c=cos(a);return vec3(c*n.x-s*n.z,n.y,s*n.x+c*n.z);}
 // World-to-body rigid transform. Only albedo enters this frame; normals,
 // Sun direction and terminator remain in world coordinates.
@@ -187,10 +188,7 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
   return mix(vec3(.72,.66,.51),vec3(.94,.90,.76),smoothstep(.12,.86,cloud))*(.97+.03*flow+.07*detail);
  }
  if(body==3){
-  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
-  vec2 uv_dx=equirect_gradient(q,surface_point(body,normal_dx));
-  vec2 uv_dy=equirect_gradient(q,surface_point(body,normal_dy));
-  vec3 base=earth_enabled!=0?textureGrad(earth_map,uv,uv_dx,uv_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
+  vec3 base=earth_enabled!=0?textureGrad(earth_map,mapped_uv,mapped_dx,mapped_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
   // Clouds are intersected and lit above this surface, with their own shadow.
   return base*(1.+.06*detail);
  }
@@ -225,49 +223,39 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
 }
 float earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
  vec3 q=surface_point(3,direction);
- if(cloud_enabled==0)return scientific_mode!=0?0.:smoothstep(.58,.74,fbm(q*vec3(8.,12.,8.)));
- vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
- vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
- vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
- return smoothstep(.12,.88,textureGrad(cloud_map,uv,dx,dy).r);
-}
-
-float ocean_reflection(vec3 normal,vec3 light,vec3 view,float footprint){
- float nl=max(dot(normal,light),0.),nv=max(dot(normal,view),0.);
- if(nl<=0. || nv<=0.)return 0.;
- vec3 half_sum=light+view;
- if(dot(half_sum,half_sum)<.000001)return 0.;
- vec3 h=normalize(half_sum);
- float nh=max(dot(normal,h),0.),vh=max(dot(view,h),0.);
- // Unresolved glitter broadens instead of flashing on/off as the body shrinks.
- float roughness=.17+min(.28,footprint*.8),alpha=roughness*roughness;
- float alpha2=alpha*alpha,denom=nh*nh*(alpha2-1.)+1.;
- float distribution=alpha2/(PI*denom*denom);
- float geometry_l=2.*nl/(nl+sqrt(alpha2+(1.-alpha2)*nl*nl));
- float geometry_v=2.*nv/(nv+sqrt(alpha2+(1.-alpha2)*nv*nv));
- float fresnel=.0204+.9796*pow(1.-vh,5.);
- return min(8.,distribution*geometry_l*geometry_v*fresnel/(4.*max(nv,.001)));
+ if(cloud_enabled!=0){
+  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
+  vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
+  vec4 layers=textureGrad(cloud_map,uv,dx,dy);
+  if(layers.a>.5)return smoothstep(.12,.88,layers.r);
+ }
+ return scientific_mode!=0?0.:smoothstep(.58,.74,fbm(q*vec3(8.,12.,8.)));
 }
 
 vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
                   vec3 ray,vec3 ray_dx,vec3 ray_dy,vec3 direction_dx,vec3 direction_dy){
  vec3 c=center(3),direction=normalize(point-c);
  float footprint=max(length(direction_dx),length(direction_dy));
- float nl=max(dot(normal,light),0.);
- float cloud_radius=radius[3]*1.0022;
+ float nl=dot(normal,light);
+ float cloud_radius=radius[3]*EARTH_CLOUD_RADIUS;
  if(nl>0.){
-  vec3 relative=point-c;
-  float b=dot(relative,light);
-  float to_cloud=-b+sqrt(max(0.,b*b+cloud_radius*cloud_radius-dot(relative,relative)));
-  vec3 shadow_direction=normalize(relative+light*to_cloud);
-  float cloud_shadow=earth_clouds(shadow_direction,direction_dx,direction_dy);
+  vec3 dx=direction_dx,dy=direction_dy;
+  vec3 shadow_direction=earth_shadow_lookup(direction,light,dx,dy);
+  float cloud_shadow=earth_clouds(shadow_direction,dx,dy);
   color*=1.-.56*cloud_shadow;
   // The bundled Blue Marble map supplies an approximate ocean mask through
   // blue chroma; it is not a separate measured land/water classification map.
   float water=smoothstep(.008,.11,encoded.b-max(encoded.r,encoded.g)*.88);
   water*=1.-smoothstep(.5,1.35,encoded.r+encoded.g+encoded.b);
-  color+=vec3(1.0,.985,.95)*ocean_reflection(normal,light,-ray,footprint)
+  color+=vec3(1.0,.985,.95)*earth_ocean_reflection(normal,light,-ray,footprint)
            *water*(1.-.94*cloud_shadow);
+ }else if(earth_enabled!=0&&cloud_enabled!=0){
+  vec3 q=surface_point(3,direction);
+  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
+  vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
+  color+=earth_night_emission(uv,dx,dy,nl,-dot(normal,ray));
  }
  // A separate shell produces parallax and day/night shading at cloud altitude.
  float t=sphere(camera_eye,ray,c,cloud_radius);
@@ -277,9 +265,8 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
   vec3 dx=(ray_dx-ray*(dot(cn,ray_dx)/incidence))*(t/cloud_radius);
   vec3 dy=(ray_dy-ray*(dot(cn,ray_dy)/incidence))*(t/cloud_radius);
   float coverage=earth_clouds(cn,dx,dy);
-  float sunlight=max(dot(cn,light),0.);
   float forward=pow(max(dot(ray,light),0.),12.);
-  vec3 cloud=vec3(.92,.955,1.)*(.0018+1.25*sunlight);
+  vec3 cloud=earth_cloud_light(dot(cn,light));
   cloud+=vec3(.30,.26,.18)*forward*smoothstep(-.02,.08,dot(cn,light))*(1.-coverage)*.2;
   color=mix(color,cloud,coverage*.94);
  }

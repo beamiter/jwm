@@ -956,16 +956,7 @@ impl CelestialWallpapers {
             }
             a.cloud_pending = None;
             if enabled && a.cloud_texture.is_none() {
-                if let Some(path) =
-                    crate::backend::compositor_common::animated_wallpaper::resolve_cloud_texture()
-                {
-                    a.cloud_pending = Some(wallpaper::load_wallpaper(
-                        &path,
-                        2048,
-                        1024,
-                        WallpaperMode::Stretch,
-                    ));
-                }
+                a.cloud_pending = earth_layers::load();
             }
             a.sky_pending = None;
             if enabled && a.sky_texture.is_none() {

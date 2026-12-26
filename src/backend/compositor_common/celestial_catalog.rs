@@ -104,7 +104,7 @@ pub(crate) const BODIES: [CelestialBody; 10] = [
         source_url: "https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html",
         physical_source_url: PLANETARY_PHYSICAL_SOURCE,
         material_label: "NASA surface composite",
-        material_note: "Blue Marble October 2004 surface and a historical cloud composite. Neither is live imagery or current weather.",
+        material_note: "Blue Marble surface (October 2004), MODIS clouds (2002) and Black Marble night lights (2016). All are historical composites.",
         texture_source_url: Some(
             "https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/",
         ),

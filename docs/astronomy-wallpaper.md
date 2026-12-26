@@ -12,6 +12,11 @@ the empty background turns a perspective camera through the entire celestial
 sphere, including both poles. See the [celestial explorer guide](celestial-explorer.md)
 for the shared controls, sky catalogue and Solar System close-ups.
 
+![Dawn over East Asia with the city lights of China, India and Southeast Asia](images/earth-night-lights.png)
+
+*Earth facing Asia during dawn. The Sun follows UTC. The surface, clouds
+and night lights come from separate historical NASA composites.*
+
 ## Quick start in the native configurator
 
 Open the configurator directly with `Alt+Ctrl+W`, or use **Shell Hub → Shell →
@@ -646,10 +651,11 @@ presentation in the supplied iPhone reference. Apple describes its astronomy
 wallpapers as updating with live conditions in its
 [iOS 17 feature overview](https://www.apple.com/mideast/ios/ios-17/a/pdf/iOS_All_New_Features_en-JO.pdf).
 No Apple UI, assets, watermark or proprietary implementation is copied.
-The existing NASA surface and static Blue Marble cloud composite remain offline,
-historical imagery, not current weather. Custom Earth maps do not receive the
-extra cloud layer. There are no live cloud or city-light observations. The
-catalogue-based galaxy backdrop uses decorative camera framing. It is a distant
+The bundled Earth adds historical NASA cloud cover and night lights offline.
+Dragging the globe keeps lights attached to the ground while the cloud deck
+moves in perspective. Lights fade through dawn and return after sunset.
+An explicit `wallpaper_earth_texture` skips both overlays.
+The catalogue-based galaxy backdrop uses decorative camera framing. It is a distant
 celestial sphere, independent of the observer's geographic location.
 
 Regular animation ticks adapt between 1 and 15 Hz. Only visible bodies whose
@@ -698,10 +704,14 @@ SHA256: `f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170`.
 The optional `moon-nasa-lroc-8k.jpg` supplies 8192×4096 close-up detail from
 the same NASA SVS 2025 LROC/LOLA map family. Its derivation, checksum and source
 are recorded in the [asset attribution](../assets/astronomy/README.md#moon-close-up-detail).
-The optional cloud mask is NASA Goddard / Reto Stöckli’s 2002 Blue Marble
-composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`. It uses
-one extra texture sample on Earth (none on Moon), with a maximum 8 MiB RGBA
-upload. If it is missing or fails to load, both surface materials still work.
+
+NASA Goddard / Reto Stöckli’s 2002 Blue Marble cloud mask and the NASA
+[2016 Black Marble night map](../assets/astronomy/README.md#earth-night-lights)
+share a 2048×1024 RGBA texture (8 MiB before mipmaps). Daytime shadows follow
+the Sun. Night lights use ground coordinates beneath the clouds, with a
+broader mip level for the glow around bright areas. Each observation can
+load without the other. If both are unavailable, the surface still works.
+The Moon never samples these layers.
 
 The shared sky now prefers `galaxy-nasa-4k.png`, a 4096×2048 atlas derived from
 [NASA SVS's full star maps](https://svs.gsfc.nasa.gov/4851/), including

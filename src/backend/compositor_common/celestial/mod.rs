@@ -3,6 +3,7 @@
 //! output power, visibility, a current GL context and its repair rectangle.
 mod astronomy_wallpaper;
 mod controls;
+mod earth_layers;
 mod procedural_wallpaper_cache;
 mod solar_system_wallpaper;
 

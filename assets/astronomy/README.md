@@ -86,6 +86,24 @@ It is not current weather, a single observation, or a climatological average.
 - Reuse guidance: https://science.nasa.gov/earth/faq/ (reuse including commercial
   use is permitted except where copyright is indicated; none indicated here).
 
+## Earth night lights
+
+NASA Earth Observatory, Black Marble 2016, from Suomi NPP / VIIRS.
+The 2016 grayscale map combines cloud-free observations from different
+nights. It includes lights other than cities. Intensity is for visualization.
+The warm hue and light spill are chosen by the renderer.
+
+- [NASA Earth at Night, flat maps](https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/)
+- [Original 3600 × 1800 grayscale JPEG, 0.1°](https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_01deg_gray.jpg)
+- Unchanged file `earth-nasa-night-2016.jpg` (365,655 bytes)
+- SHA256 `4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6`
+- [NASA Earth Observatory reuse guidance](https://science.nasa.gov/earth/faq/)
+
+The loader filters the grayscale signal to 2048 × 1024 on a worker.
+It occupies the green channel of the cloud texture. Red holds cloud density
+and alpha marks the presence of the cloud map. The shader samples each map
+with its own coordinates and gradients.
+
 ## Milky Way background
 
 Credit: NASA/Goddard Space Flight Center Scientific Visualization Studio.

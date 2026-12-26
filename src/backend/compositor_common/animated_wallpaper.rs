@@ -51,6 +51,10 @@ pub(crate) fn resolve_cloud_texture() -> Option<String> {
     resolve_body_texture("", "earth-nasa-clouds.jpg")
 }
 
+pub(crate) fn resolve_night_texture() -> Option<String> {
+    resolve_body_texture("", "earth-nasa-night-2016.jpg")
+}
+
 pub(crate) fn resolve_sky_texture() -> Option<String> {
     resolve_body_texture("", "galaxy-nasa-4k.png")
         .or_else(|| resolve_body_texture("", "milkyway-nasa-gaia.jpg"))

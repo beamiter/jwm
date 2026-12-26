@@ -100,11 +100,12 @@ UTC conversion, independent reference checks and accuracy limits.
 Perspective, body occlusion, sun-facing lighting and Saturn's ring depth are
 computed in 3D. The close-up retains the focused body, material, illumination
 and rings while hiding the other bodies and orbit guides. Earth uses the
-bundled NASA October surface and historical MODIS cloud composite. Mercury,
-Mars and Jupiter load the installed historical MESSENGER, Viking/USGS and
-Cassini map products; their limitations remain visible in the picker's About
-notes. The Mercury map is a shaded monochrome mosaic rather than an albedo map,
-and Jupiter's clouds describe a historical observation, not current weather.
+bundled NASA October surface, historical MODIS clouds and
+[2016 Black Marble night lights](../assets/astronomy/README.md#earth-night-lights).
+Mercury, Mars and Jupiter use the historical MESSENGER, Viking/USGS and
+Cassini map products. The picker's About notes explain their limitations.
+For example, Mercury uses a shaded monochrome mosaic and Jupiter's clouds
+show a historical observation.
 The sky uses the shared 4K NASA full-star atlas, with faint constellation figures
 and four procedural nebula landmarks. Its directions remain attached to a distant
 celestial sphere as the camera turns. This provides a foundation for spatial
@@ -114,7 +115,9 @@ are recorded in the [asset attribution](../assets/astronomy/README.md), and the
 [explorer guide](celestial-explorer.md#sky-catalogue-and-nebulae) separates sourced
 directions from artistic nebula shapes.
 
-Earth and its cloud image initially load off-thread at no more than 2048×1024.
+Earth's base texture and its combined cloud and night map load off-thread.
+Both initially use up to 2048×1024 pixels each. Night lights appear only
+when the surface and night maps are both available.
 Entering an Earth close-up requests the surface at up to its native 5400×2700,
 bounded by the GPU texture limit. The base map remains visible until additional
 detail is ready; a failed detail load keeps that base. The sky atlas retains up
@@ -164,6 +167,8 @@ oblate planet. Reflected and transmitted light differ between the illuminated
 and opposite faces of the rings.
 
 Earth's independent cloud shell adds parallax and approximate cloud shadows.
+At night it partially obscures the lights below. Both maps rotate with the
+surface, while the terminator follows the direction of the Sun in the scene.
 A blue-colour heuristic from the existing surface image limits rough ocean
 specular reflection (GGX); it is not a measured water, wave or roughness map.
 The nearest visible atmosphere uses at most six integration samples with
