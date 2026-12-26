@@ -142,6 +142,7 @@ impl SystemUiState {
             message: config.appearance_persistence_label().into(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No matching settings · Ctrl+U clear".into(),
         }
     }
@@ -230,10 +231,12 @@ impl SystemUiState {
         if let Self::ListPanel {
             kind: ListKind::Appearance { .. },
             query,
+            query_history,
             ..
         } = self
             && Self::matches_appearance_query(needle)
         {
+            *query_history = Default::default();
             *query = needle.chars().take(super::MAX_SHELL_QUERY_CHARS).collect();
             self.refresh_matches();
         }

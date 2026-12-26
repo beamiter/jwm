@@ -9,11 +9,23 @@ use crate::jwm::features::{MediaState, PlaybackStatus, media::MediaRowClick};
 
 /// The snapshot is scoped to one edit. A refresh supplies a new catalog,
 /// while Escape restores the original selection by action, never by index.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HubSearch {
     pub(super) query: String,
+    pub(super) query_history: QueryHistory,
     catalog: Vec<ControlEntry>,
     origin: Option<ControlKind>,
+}
+
+impl HubSearch {
+    pub(super) fn snapshot(&self) -> Box<Self> {
+        Box::new(Self {
+            query: self.query.clone(),
+            query_history: Default::default(),
+            catalog: self.catalog.clone(),
+            origin: self.origin,
+        })
+    }
 }
 
 impl ControlKind {
@@ -98,6 +110,7 @@ impl SystemUiState {
         *armed = false;
         *search = Some(Box::new(HubSearch {
             query: String::new(),
+            query_history: Default::default(),
             origin: entries.get(*selected).map(|e| e.kind),
             catalog: entries.clone(),
         }));
@@ -120,6 +133,7 @@ impl SystemUiState {
         {
             search.origin = previous.origin;
             search.query.clone_from(&previous.query);
+            search.query_history.clone_from(&previous.query_history);
             self.filter_hub();
         }
     }
@@ -154,8 +168,8 @@ impl SystemUiState {
             return;
         };
         let changed = match ch {
-            Some(ch) => push_shell_query(&mut search.query, ch),
-            None => pop_shell_query(&mut search.query),
+            Some(ch) => search.query_history.push(&mut search.query, ch),
+            None => search.query_history.backspace(&mut search.query),
         };
         if changed {
             self.filter_hub();
@@ -719,6 +733,17 @@ mod tests {
         let mut restored = hub(None);
         restored.restore_hub_search(&rebuilt);
         assert_eq!(restored.selected_control(), Some(ControlKind::AudioInput));
+        let clips = crate::jwm::features::ClipboardHistory::new();
+        let notices = crate::jwm::features::NotificationCenter::new();
+        assert!(
+            !restored
+                .clone()
+                .revise_search_query(QueryRevision::Undo, &clips, &notices)
+        );
+        assert!(restored.revise_search_query(QueryRevision::Undo, &clips, &notices));
+        assert_eq!(restored.search_query(), Some("MIC "));
+        assert!(restored.revise_search_query(QueryRevision::Redo, &clips, &notices));
+        assert_eq!(restored.search_query(), Some("MIC 音"));
         restored.clear_search_query();
         for _ in 0..MAX_SHELL_QUERY_CHARS + 5 {
             restored.edit_hub_search(Some('字'));

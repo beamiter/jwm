@@ -1791,6 +1791,7 @@ mod tests {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No notifications".to_string(),
         };
         assert_eq!(notifications.remove_selected_switcher_row(), None);

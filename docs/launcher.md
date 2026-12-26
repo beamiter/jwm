@@ -35,9 +35,21 @@ combining accents or an emoji made of several code points.
 
 Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
 whitespace. Press `Ctrl+U` or click the × at the right of a nonempty field to
-clear the search and keep typing. Search fields in keybinding help, clipboard
-history, wallpaper, music and video use the same editing controls. Configured
-panel shortcuts retain priority. A word ends at Unicode whitespace.
+clear the search and keep typing. A word ends at Unicode whitespace.
+
+`Ctrl+A` selects the field for replacement. Type a new word or press
+`Backspace` to clear the selection. `Ctrl+Z` undoes a search edit and
+`Ctrl+Shift+Z` or `Ctrl+Y` redoes it. Quickly typed words and consecutive
+backspaces form groups. You can also undo clearing the search or changing
+an editable filter prefix. The panel keeps up to 32 changes in memory
+until you leave it. Restoring a query refreshes its results. Press `Enter`
+to act on the displayed choice.
+
+Keybinding help, Appearance, wallpaper, music, video, Shell Hub and
+notification searches share these editing controls. In clipboard history
+`Ctrl+A` [marks matching text copies](clipboard.md#combine-text-copies).
+Click inside its search field to select the query for replacement.
+Configured panel shortcuts retain priority.
 
 With an empty search, pinned applications come first. Within each group
 the launcher sorts by launch history, then puts desktop entries ahead of

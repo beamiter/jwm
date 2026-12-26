@@ -379,6 +379,7 @@ impl Jwm {
             ),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No actions configured for this scene".into(),
         };
         self.sync_system_ui(backend);

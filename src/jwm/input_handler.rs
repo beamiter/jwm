@@ -735,6 +735,95 @@ impl Jwm {
         self.system_ui_query_replace = self.features.system_ui.has_search_query();
     }
 
+    /// Keep a selected-field replacement atomic. In particular, do not
+    /// briefly rebuild and select a row from the unfiltered catalog.
+    fn type_system_ui_character(&mut self, ch: char) {
+        use crate::jwm::features::system_ui::{NotificationEdit, QueryRevision};
+        let panel = &mut self.features.system_ui;
+        if std::mem::take(&mut self.system_ui_query_replace)
+            && panel.revise_search_query(
+                QueryRevision::Replace(ch),
+                &self.features.clipboard,
+                &self.features.notifications,
+            )
+        {
+            return;
+        }
+        if panel.searching_hub() {
+            panel.edit_hub_search(Some(ch));
+        } else if panel.searching_notifications() {
+            panel.edit_notification_query(&self.features.notifications, NotificationEdit::Type(ch));
+        } else if panel.is_clipboard_picker() {
+            panel.push_clipboard_query(ch, &self.features.clipboard);
+        } else {
+            panel.push_char(ch);
+        }
+    }
+
+    /// Panel toggles and confirmation prompts own their keys first.
+    fn search_edit_shortcut(
+        &mut self,
+        backend: &mut dyn Backend,
+        key: u32,
+        mods: Mods,
+        repeat: bool,
+    ) -> bool {
+        use crate::jwm::features::system_ui::QueryRevision;
+        let delete_selection =
+            key == keys::KEY_Delete && mods.is_empty() && self.system_ui_query_replace;
+        if (!mods.contains(Mods::CONTROL) && !delete_selection)
+            || self.features.system_ui.search_query().is_none()
+        {
+            return false;
+        }
+        let changed = if delete_selection {
+            // While the field is selected Delete must not forget a copy
+            // or dismiss the highlighted notification underneath it.
+            if repeat {
+                return true;
+            }
+            self.clear_system_ui_query();
+            true
+        } else if mods == Mods::CONTROL && key == keys::KEY_a {
+            // Clipboard's Ctrl+A marks the filtered copies.
+            if self.features.system_ui.is_clipboard_picker() {
+                return false;
+            }
+            if repeat || self.system_ui_query_replace {
+                return true;
+            }
+            self.arm_system_ui_query_replace();
+            self.system_ui_query_replace
+        } else {
+            let revision = if key == keys::KEY_z && mods == Mods::CONTROL {
+                QueryRevision::Undo
+            } else if (key == keys::KEY_y && mods == Mods::CONTROL)
+                || (key == keys::KEY_z && mods == (Mods::CONTROL | Mods::SHIFT))
+            {
+                QueryRevision::Redo
+            } else {
+                return false;
+            };
+            let changed = !repeat
+                && self.features.system_ui.revise_search_query(
+                    revision,
+                    &self.features.clipboard,
+                    &self.features.notifications,
+                );
+            if changed {
+                self.system_ui_query_replace = false;
+            }
+            changed
+        };
+        if changed {
+            self.features.system_ui.set_preview_focus(None);
+            self.control_slider_drag = None;
+            self.cancel_pointer_scroll(backend);
+            self.sync_system_ui(backend);
+        }
+        true
+    }
+
     fn consume_system_ui_query_replace(&mut self) {
         if self.system_ui_query_replace {
             self.clear_system_ui_query();
@@ -3074,8 +3163,7 @@ impl Jwm {
             }
         } else if let Some(ch) = Self::system_ui_char(key, mods) {
             if !mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
-                self.consume_system_ui_query_replace();
-                self.features.system_ui.edit_hub_search(Some(ch));
+                self.type_system_ui_character(ch);
             }
         } else {
             return false;
@@ -3120,8 +3208,8 @@ impl Jwm {
             if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
                 return true;
             }
-            self.consume_system_ui_query_replace();
-            NotificationEdit::Type(ch)
+            self.type_system_ui_character(ch);
+            return true;
         } else {
             return false;
         };
@@ -4827,6 +4915,9 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if self.search_edit_shortcut(backend, keysym, clean_state, repeat) {
+                return Ok(());
+            }
             if self.features.system_ui.shell_hub_uses_output_scale()
                 && self.edit_hub_search(keysym, clean_state, repeat)
             {
@@ -5313,10 +5404,7 @@ impl Jwm {
                 } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
                     && let Some(ch) = Self::system_ui_char(keysym, clean_state)
                 {
-                    self.consume_system_ui_query_replace();
-                    self.features
-                        .system_ui
-                        .push_clipboard_query(ch, &self.features.clipboard);
+                    self.type_system_ui_character(ch);
                     self.sync_system_ui(backend);
                 } else {
                     self.sync_system_ui(backend);
@@ -5347,8 +5435,7 @@ impl Jwm {
                     } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
                         && let Some(ch) = Self::system_ui_char(keysym, clean_state)
                     {
-                        self.consume_system_ui_query_replace();
-                        self.features.system_ui.push_char(ch);
+                        self.type_system_ui_character(ch);
                     }
                     self.sync_system_ui(backend);
                 }
@@ -5403,8 +5490,7 @@ impl Jwm {
                     } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
                         && let Some(ch) = Self::system_ui_char(keysym, clean_state)
                     {
-                        self.consume_system_ui_query_replace();
-                        self.features.system_ui.push_char(ch);
+                        self.type_system_ui_character(ch);
                     }
                     self.sync_system_ui(backend);
                 }
@@ -5456,8 +5542,7 @@ impl Jwm {
                                 if let Some(ch) = Self::system_ui_char(keysym, clean_state)
                                     && !ch.is_control()
                                 {
-                                    self.consume_system_ui_query_replace();
-                                    self.features.system_ui.push_char(ch);
+                                    self.type_system_ui_character(ch);
                                 }
                             }
                             _ => {}
@@ -5581,9 +5666,11 @@ impl Jwm {
                 } else if self.activate_launcher_selection(backend)? {
                     return Ok(());
                 }
-            } else if let Some(ch) = Self::system_ui_char(keysym, char_mods) {
-                self.consume_system_ui_query_replace();
-                self.features.system_ui.push_char(ch);
+            } else if (self.features.system_ui.search_query().is_none()
+                || !char_mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER))
+                && let Some(ch) = Self::system_ui_char(keysym, char_mods)
+            {
+                self.type_system_ui_character(ch);
             }
             self.sync_system_ui(backend);
             return Ok(());
@@ -9399,6 +9486,146 @@ mod tests {
     }
 
     #[test]
+    fn query_undo_respects_panel_bindings_selection_and_repeats() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in "first".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        let ctrl = Mods::CONTROL;
+        press(&mut jwm, keys::KEY_a, ctrl, false);
+        assert!(jwm.system_ui_query_replace);
+        for mods in [Mods::CONTROL, Mods::ALT, Mods::SUPER] {
+            press(&mut jwm, keys::KEY_x, mods, false);
+            assert!(jwm.system_ui_query_replace);
+            assert_eq!(jwm.features.system_ui.search_query(), Some("first"));
+        }
+        for key in [keys::KEY_n, keys::KEY_e, keys::KEY_w] {
+            press(&mut jwm, key, Mods::empty(), false);
+        }
+        assert!(!jwm.system_ui_query_replace);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("new"));
+        for (key, mods, repeat, expected) in [
+            (keys::KEY_z, ctrl, false, "first"),
+            (keys::KEY_z, ctrl, true, "first"),
+            (keys::KEY_z, ctrl | Mods::SHIFT, false, "new"),
+            (keys::KEY_u, ctrl, false, ""),
+            (keys::KEY_z, ctrl, false, "new"),
+            (keys::KEY_y, ctrl, false, ""),
+            (keys::KEY_z, ctrl, false, "new"),
+            (keys::KEY_Tab, ctrl, false, "apps:new"),
+            (keys::KEY_z, ctrl, false, "new"),
+            (keys::KEY_y, ctrl, false, "apps:new"),
+        ] {
+            press(&mut jwm, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(expected));
+        }
+        jwm.key_bindings = vec![
+            WMKey::new(
+                ctrl,
+                keys::KEY_z,
+                Some(Jwm::app_launcher),
+                WMArgEnum::Int(0),
+            )
+            .with_repeatable(false),
+        ];
+        press(&mut jwm, keys::KEY_z, ctrl, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn query_undo_refilters_live_clipboard_entries_without_replaying_actions() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let mut press = |jwm: &mut Jwm, key| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, Mods::CONTROL, false);
+        };
+        for ch in "drafts".chars() {
+            jwm.features
+                .system_ui
+                .push_clipboard_query(ch, &jwm.features.clipboard);
+        }
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        press(&mut jwm, keys::KEY_Tab);
+        let filter = jwm.features.system_ui.clipboard_query().unwrap().to_owned();
+        assert_ne!(filter, "drafts");
+        press(&mut jwm, keys::KEY_z);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("drafts"));
+        press(&mut jwm, keys::KEY_y);
+        assert_eq!(
+            jwm.features.system_ui.clipboard_query(),
+            Some(filter.as_str())
+        );
+        press(&mut jwm, keys::KEY_z);
+        jwm.arm_system_ui_query_replace();
+        jwm.type_system_ui_character('x');
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(0));
+        assert!(jwm.features.clipboard.remove(1));
+        jwm.features
+            .system_ui
+            .refresh_clipboard(&jwm.features.clipboard);
+        let originals = jwm.clipboard_json();
+        press(&mut jwm, keys::KEY_z);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("drafts"));
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), None);
+        press(&mut jwm, keys::KEY_Delete);
+        assert!(jwm.features.system_ui.clipboard_clear_pending());
+        for key in [keys::KEY_z, keys::KEY_y] {
+            press(&mut jwm, key);
+            assert!(jwm.features.system_ui.clipboard_clear_pending());
+            assert_eq!(jwm.features.system_ui.clipboard_query(), Some("drafts"));
+        }
+        assert!(jwm.features.system_ui.cancel_clipboard_clear());
+        press(&mut jwm, keys::KEY_y);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("x"));
+        assert_eq!(jwm.clipboard_json(), originals);
+    }
+
+    #[test]
+    fn query_undo_survives_notice_refresh_and_ends_with_the_search() {
+        use crate::jwm::features::{SystemUiState, notifications::NotificationRequest};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let id = jwm.features.notifications.push(
+            &NotificationRequest {
+                summary: "work".into(),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000);
+        let mut press = |jwm: &mut Jwm, key, mods| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, false);
+        };
+        press(&mut jwm, keys::KEY_f, Mods::CONTROL);
+        for ch in "work".chars() {
+            press(&mut jwm, ch as u32, Mods::empty());
+        }
+        assert_eq!(
+            jwm.features.system_ui.selected_notification(),
+            Some((id, None))
+        );
+        press(&mut jwm, keys::KEY_a, Mods::CONTROL);
+        press(&mut jwm, keys::KEY_Delete, Mods::empty());
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+        assert!(jwm.features.notifications.close(id));
+        jwm.features
+            .system_ui
+            .refresh_notification_center(&jwm.features.notifications, 2_000);
+        press(&mut jwm, keys::KEY_z, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("work"));
+        assert_eq!(jwm.features.system_ui.selected_notification(), None);
+        press(&mut jwm, keys::KEY_Escape, Mods::empty());
+        press(&mut jwm, keys::KEY_f, Mods::CONTROL);
+        press(&mut jwm, keys::KEY_z, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+    }
+
+    #[test]
     fn search_shortcuts_repeat_by_word_and_respect_query_selection() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
         jwm.features.system_ui = repeat_test_launcher();
@@ -11044,6 +11271,7 @@ mod tests {
         crate::jwm::features::SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: std::sync::Arc::from([]),
             windows: Vec::new(),
             sessions: Vec::new(),

@@ -813,8 +813,13 @@ impl SystemUiState {
             return false;
         }
         let next = format!("{prefix}{rest}");
-        if let Self::Launcher { query, .. } = self {
-            *query = next;
+        if let Self::Launcher {
+            query,
+            query_history,
+            ..
+        } = self
+        {
+            query_history.set_scope(query, next);
         }
         self.refresh_matches();
         true
@@ -1001,6 +1006,7 @@ mod tests {
         SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: vec![LaunchEntry::new(
                 "Editor".into(),
                 vec!["editor".into(), "/private/file".into()],

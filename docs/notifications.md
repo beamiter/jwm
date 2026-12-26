@@ -168,7 +168,10 @@ out of the results, the highlight clears. Select another result with
 While searching, letters, digits and spaces enter text. In particular,
 `1`–`6` enter digits even when action buttons are numbered. `Backspace` edits
 the filter, `Ctrl+W` or `Ctrl+Backspace` removes the last word, and
-`Ctrl+U` clears the filter. `Delete` still dismisses the selected result.
+`Ctrl+U` clears the filter. `Ctrl+A` selects the query for replacement.
+Press `Ctrl+Z` to undo a search edit or `Ctrl+Shift+Z` to redo it. The list
+always uses the current notifications. `Delete` clears selected search text.
+With no text selected it dismisses the highlighted result.
 Press `Esc` once to return to the full history and its shortcuts below.
 
 | Key | Action |

@@ -1,6 +1,9 @@
 //! Backend-independent modal system UI state.
 
 mod activities;
+mod query;
+pub use query::QueryHistory;
+pub(crate) use query::QueryRevision;
 mod shortcuts;
 mod wallpapers;
 pub use activities::ActivityAction;
@@ -316,6 +319,7 @@ pub enum SystemUiState {
         /// Independent pointer viewport; keyboard navigation restores follow-selection.
         list_scroll: Option<f64>,
         query: String,
+        query_history: QueryHistory,
         entries: Arc<[LaunchEntry]>,
         /// Windows present on open. Property and location updates retain
         /// the snapshot's order and the association with each ClientKey.
@@ -341,6 +345,7 @@ pub enum SystemUiState {
         lines: Vec<crate::backend::api::ShortcutRow>,
         scope: Option<crate::backend::api::ShortcutScope>,
         query: String,
+        query_history: QueryHistory,
         matches: Vec<usize>,
         offset: usize,
         visible_rows: usize,
@@ -443,6 +448,7 @@ pub enum SystemUiState {
         /// filtered view, so refreshes reapply it. Other list kinds leave this
         /// empty and render no query bar.
         query: String,
+        query_history: QueryHistory,
         /// Shown when the list is empty and there is no message.
         empty: String,
     },
@@ -1588,9 +1594,11 @@ impl Clone for SystemUiState {
                 inline,
                 indexing,
                 restore_targets,
+                ..
             } => Self::Launcher {
                 list_scroll: *list_scroll,
                 query: query.clone(),
+                query_history: Default::default(),
                 entries: Arc::clone(entries),
                 windows: windows.clone(),
                 sessions: sessions.clone(),
@@ -1612,6 +1620,7 @@ impl Clone for SystemUiState {
                 matches,
                 offset,
                 visible_rows,
+                ..
             } => Self::Info {
                 visible_rows: *visible_rows,
                 list_scroll: *list_scroll,
@@ -1619,6 +1628,7 @@ impl Clone for SystemUiState {
                 lines: lines.clone(),
                 scope: *scope,
                 query: query.clone(),
+                query_history: Default::default(),
                 matches: matches.clone(),
                 offset: *offset,
             },
@@ -1672,7 +1682,7 @@ impl Clone for SystemUiState {
                 shell_hub: *shell_hub,
                 visible_lines: *visible_lines,
                 grid: grid.clone(),
-                search: search.clone(),
+                search: search.as_deref().map(HubSearch::snapshot),
                 launcher_return: launcher_return.clone(),
             },
             Self::ListPanel {
@@ -1688,6 +1698,7 @@ impl Clone for SystemUiState {
                 prompt,
                 query,
                 empty,
+                ..
             } => Self::ListPanel {
                 list_scroll: *list_scroll,
                 kind: *kind,
@@ -1701,6 +1712,7 @@ impl Clone for SystemUiState {
                 // Never duplicate a passphrase or PIN into another allocation.
                 prompt: prompt.as_ref().map(PromptKind::redacted_clone),
                 query: query.clone(),
+                query_history: Default::default(),
                 empty: empty.clone(),
             },
             Self::Calendar {
@@ -1901,6 +1913,7 @@ impl SystemUiState {
         let mut state = Self::Launcher {
             list_scroll: None,
             query,
+            query_history: Default::default(),
             entries,
             windows,
             sessions: Vec::new(),
@@ -1937,6 +1950,7 @@ impl SystemUiState {
         let mut state = Self::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: Arc::from([]),
             windows: windows
                 .into_iter()
@@ -2612,6 +2626,7 @@ impl SystemUiState {
             message: message.into(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: empty.into(),
         }
     }
@@ -2704,6 +2719,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query,
+            query_history: Default::default(),
             empty: "No notifications".to_string(),
         }
     }
@@ -2732,7 +2748,13 @@ impl SystemUiState {
         if matches!(edit, NotificationEdit::Cancel) && self.leave_notice_scope(center) {
             return;
         }
-        let Self::ListPanel { kind, query, .. } = self else {
+        let Self::ListPanel {
+            kind,
+            query,
+            query_history,
+            ..
+        } = self
+        else {
             return;
         };
         match edit {
@@ -2740,24 +2762,30 @@ impl SystemUiState {
                 *kind = ListKind::NotificationSearch(kind.notices().unwrap());
                 query.clear();
                 query.push_str(initial);
+                *query_history = Default::default();
             }
             _ if !matches!(kind, ListKind::NotificationSearch(_)) => return,
             NotificationEdit::Cancel => {
                 *kind = ListKind::Notifications(kind.notices().unwrap());
+                *query_history = Default::default();
                 query.clear();
             }
             NotificationEdit::Type(ch) => {
-                if ch.is_control() || !push_shell_query(query, ch) {
+                if !query_history.push(query, ch) {
                     return;
                 }
             }
             NotificationEdit::Backspace => {
-                if !pop_shell_query(query) {
+                if !query_history.backspace(query) {
                     return;
                 }
             }
-            NotificationEdit::DeleteWord => delete_last_query_word(query),
-            NotificationEdit::Clear => query.clear(),
+            NotificationEdit::DeleteWord => query_history.delete_word(query),
+            NotificationEdit::Clear => {
+                if !query_history.clear(query) {
+                    return;
+                }
+            }
             NotificationEdit::Search(_) => return,
         }
         self.resume_keyboard_viewport();
@@ -2835,6 +2863,16 @@ impl SystemUiState {
                 &record.actions,
             );
             next.restore_notification_cursor(*id, index);
+        }
+        if let (
+            Self::ListPanel { query_history, .. },
+            Self::ListPanel {
+                query_history: destination,
+                ..
+            },
+        ) = (&mut *self, &mut next)
+        {
+            *destination = std::mem::take(query_history);
         }
         next.restore_list_viewport_anchor(viewport);
         *self = next;
@@ -3169,6 +3207,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "Clipboard history is empty".to_string(),
         }
     }
@@ -3517,6 +3556,7 @@ impl SystemUiState {
             kind: ListKind::Clipboard,
             prompt: None,
             query,
+            query_history,
             message,
             ..
         } = self
@@ -3525,7 +3565,9 @@ impl SystemUiState {
         };
         match super::clipboard::ClipboardQuery::with_scope(query, select) {
             Ok(next) if *query == next => return false,
-            Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => *query = next,
+            Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => {
+                query_history.set_scope(query, next)
+            }
             Ok(_) => {
                 *message = "Shorten the search to switch filters.".into();
                 return false;
@@ -3540,44 +3582,36 @@ impl SystemUiState {
         true
     }
 
-    /// Append one typed character to the clipboard filter and rebuild the
-    /// rows from the history. Unlike the launcher's `push_char` this takes
-    /// the history as an argument: the panel borrows the list it filters
-    /// rather than owning a copy, so every keystroke re-filters live data.
-    /// The selection stays on the same entry when it still matches.
+    /// Refilter live copies just once per successful edit. In particular,
+    /// holding Backspace on an empty field cannot churn rows or arm a target.
+    fn edit_clipboard_query(
+        &mut self,
+        history: &crate::jwm::features::ClipboardHistory,
+        edit: impl FnOnce(&mut QueryHistory, &mut String) -> bool,
+    ) {
+        if self.is_clipboard_picker()
+            && let Some((query, edits)) = self.query_editor()
+            && edit(edits, query)
+        {
+            self.resume_keyboard_viewport();
+            self.rebuild_clipboard_rows(history, false);
+        }
+    }
+
     pub fn push_clipboard_query(
         &mut self,
         ch: char,
         history: &crate::jwm::features::ClipboardHistory,
     ) {
-        {
-            let Self::ListPanel { kind, query, .. } = self else {
-                return;
-            };
-            if *kind != ListKind::Clipboard {
-                return;
-            }
-            if !push_shell_query(query, ch) {
-                return;
-            }
-        }
-        self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history, false);
+        self.edit_clipboard_query(history, |edits, query| edits.push(query, ch));
     }
 
-    /// Backspace one character off the clipboard filter. A no-op on an empty
-    /// query, so holding BackSpace does not churn the rows for nothing.
     pub fn pop_clipboard_query(&mut self, history: &crate::jwm::features::ClipboardHistory) {
-        {
-            let Self::ListPanel { kind, query, .. } = self else {
-                return;
-            };
-            if *kind != ListKind::Clipboard || !pop_shell_query(query) {
-                return;
-            }
-        }
-        self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history, false);
+        self.edit_clipboard_query(history, QueryHistory::backspace);
+    }
+
+    pub fn clear_clipboard_query(&mut self, history: &crate::jwm::features::ClipboardHistory) {
+        self.edit_clipboard_query(history, QueryHistory::clear);
     }
 
     /// Empty search fields still consume editing shortcuts. Confirmation
@@ -3674,16 +3708,10 @@ impl SystemUiState {
         if !self.has_search_query() || self.searching_notifications() {
             return;
         }
-        match self {
-            Self::Launcher { query, .. }
-            | Self::Info { query, .. }
-            | Self::ListPanel { query, .. } => delete_last_query_word(query),
-            Self::ControlCenter {
-                search: Some(search),
-                ..
-            } => delete_last_query_word(&mut search.query),
-            _ => return,
-        }
+        let Some((query, edits)) = self.query_editor() else {
+            return;
+        };
+        edits.delete_word(query);
         if self.is_clipboard_picker() {
             self.resume_keyboard_viewport();
             self.rebuild_clipboard_rows(history, false);
@@ -3692,50 +3720,16 @@ impl SystemUiState {
         }
     }
 
-    /// Empty the launcher, keybindings, or wallpaper search and rebuild matches.
-    /// Passphrases and the lock password are left alone.
+    /// Clipboard and notification searches need their live sources to refresh.
     pub fn clear_search_query(&mut self) {
-        match self {
-            Self::ControlCenter {
-                search: Some(search),
-                ..
-            } => search.query.clear(),
-            Self::ListPanel {
-                kind: ListKind::Appearance { .. },
-                query,
-                prompt: None,
-                ..
-            }
-            | Self::Launcher { query, .. }
-            | Self::Info { query, .. }
-            | Self::ListPanel {
-                kind: ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video,
-                query,
-                ..
-            } => {
-                if query.is_empty() {
-                    return;
-                }
-                query.clear();
-            }
-            _ => return,
+        if self.is_clipboard_picker() || self.searching_notifications() {
+            return;
         }
-        self.refresh_matches();
-    }
-
-    /// Empty the clipboard picker's filter and rebuild from `history`.
-    pub fn clear_clipboard_query(&mut self, history: &crate::jwm::features::ClipboardHistory) {
+        if let Some((query, edits)) = self.query_editor()
+            && edits.clear(query)
         {
-            let Self::ListPanel { kind, query, .. } = self else {
-                return;
-            };
-            if *kind != ListKind::Clipboard || query.is_empty() {
-                return;
-            }
-            query.clear();
+            self.refresh_matches();
         }
-        self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history, false);
     }
 
     /// Rebuild the open clipboard picker after the history changed,
@@ -4164,6 +4158,7 @@ impl SystemUiState {
             },
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No media files found".into(),
         }
     }
@@ -4203,6 +4198,7 @@ impl SystemUiState {
             rows,
             selected,
             query,
+            query_history,
             ..
         } = self
         else {
@@ -4210,10 +4206,13 @@ impl SystemUiState {
         };
         let previous = rows.get(*selected).map(|row| row.key.clone());
         if let Self::ListPanel {
-            query: next_query, ..
+            query: next_query,
+            query_history: next_history,
+            ..
         } = &mut next
         {
-            next_query.clone_from(query);
+            *next_query = std::mem::take(query);
+            *next_history = std::mem::take(query_history);
         }
         next.refresh_matches();
         if let Self::ListPanel { rows, selected, .. } = &mut next {
@@ -4294,6 +4293,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: format!("No images in {directory}"),
         }
     }
@@ -4441,6 +4441,7 @@ impl SystemUiState {
         let Self::ListPanel {
             kind: ListKind::Wallpaper { .. },
             query,
+            query_history,
             rows,
             selected,
             ..
@@ -4459,6 +4460,7 @@ impl SystemUiState {
         }
         if let Self::ListPanel {
             query: next_query,
+            query_history: next_history,
             kind: next_kind,
             message,
             ..
@@ -4466,6 +4468,7 @@ impl SystemUiState {
         {
             *next_kind = kind;
             *next_query = query;
+            *next_history = std::mem::take(query_history);
             *message = status;
         }
         next.refresh_matches();
@@ -4545,6 +4548,7 @@ impl SystemUiState {
             message: "Global appearance · Enter saves; Ctrl+Enter changes this session only".into(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No themes".to_string(),
         }
     }
@@ -4600,6 +4604,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: format!("No audio {} devices to choose from", direction.label()),
         }
     }
@@ -4698,6 +4703,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: "No media players to choose from".to_string(),
         }
     }
@@ -4775,6 +4781,7 @@ impl SystemUiState {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             // The opener no-ops on an empty list, so this line never renders.
             empty: "No windows".to_string(),
         }
@@ -5445,6 +5452,7 @@ impl SystemUiState {
                 .then_some(crate::backend::api::ShortcutScope::All),
             lines,
             query: String::new(),
+            query_history: Default::default(),
             matches,
             offset: 0,
         }
@@ -5666,29 +5674,32 @@ impl SystemUiState {
     }
 
     pub fn push_char(&mut self, ch: char) {
-        if (self.is_wallpaper_picker()
-            || self.media_library_kind().is_some()
-            || self.is_theme_picker())
-            && ch.is_control()
-        {
-            return;
-        }
         match self {
             Self::ListPanel {
                 kind: ListKind::Appearance { .. },
                 query,
+                query_history,
                 prompt: None,
                 ..
             }
-            | Self::Launcher { query, .. }
-            | Self::Info { query, .. } => {
-                if !push_shell_query(query, ch) {
+            | Self::Launcher {
+                query,
+                query_history,
+                ..
+            }
+            | Self::Info {
+                query,
+                query_history,
+                ..
+            } => {
+                if !query_history.push(query, ch) {
                     return;
                 }
             }
             Self::ListPanel {
                 kind: kind @ (ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video),
                 query,
+                query_history,
                 prompt: None,
                 rows,
                 selected,
@@ -5697,7 +5708,7 @@ impl SystemUiState {
                 ..
             } => {
                 let end = query.len();
-                if !push_shell_query(query, ch) {
+                if !query_history.push(query, ch) {
                     return;
                 }
                 // Only the last word can narrow the current view. A Unicode
@@ -5772,18 +5783,28 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Appearance { .. },
                 query,
+                query_history,
                 prompt: None,
                 ..
             }
-            | Self::Launcher { query, .. }
-            | Self::Info { query, .. }
+            | Self::Launcher {
+                query,
+                query_history,
+                ..
+            }
+            | Self::Info {
+                query,
+                query_history,
+                ..
+            }
             | Self::ListPanel {
                 kind: ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video,
                 query,
+                query_history,
                 prompt: None,
                 ..
             } => {
-                if !pop_shell_query(query) {
+                if !query_history.backspace(query) {
                     return;
                 }
             }
@@ -6596,10 +6617,12 @@ impl SystemUiState {
     pub(crate) fn show_agent_sessions(&mut self) {
         if let Self::Launcher {
             query,
+            query_history,
             restore_targets: None,
             ..
         } = self
         {
+            *query_history = Default::default();
             query.clear();
             query.push_str("sessions:");
             self.refresh_matches();
@@ -8952,6 +8975,7 @@ mod tests {
             message: "Status".into(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: String::new(),
         };
         assert_eq!(panel.scroll_list(3.5), Some(true));
@@ -9118,6 +9142,7 @@ mod tests {
     #[test]
     fn word_edit_excludes_lock_and_passphrase_fields() {
         let history = clipboard_history(&[]);
+        let notices = crate::jwm::features::NotificationCenter::new();
         let mut wifi_picker = SystemUiState::wifi_picker("");
         wifi_picker.set_wifi_networks(&[wifi("Cafe", false)]);
         wifi_picker.prompt_wifi_passphrase();
@@ -9126,6 +9151,13 @@ mod tests {
             assert_eq!(panel.search_query(), None);
             let before = panel.overlay_parts();
             panel.delete_search_word(&history);
+            for change in [
+                QueryRevision::Undo,
+                QueryRevision::Redo,
+                QueryRevision::Replace('y'),
+            ] {
+                assert!(!panel.revise_search_query(change, &history, &notices));
+            }
             assert_eq!(panel.overlay_parts(), before);
         }
     }
@@ -9173,6 +9205,26 @@ mod tests {
         assert_eq!(panel.selected_wallpaper(), Some("/walls/b.png"));
         panel.move_selection(-1);
         assert_eq!(panel.selected_wallpaper(), Some("/walls/a.png"));
+    }
+
+    #[test]
+    fn query_undo_after_a_media_scan_uses_the_new_catalog() {
+        use crate::jwm::features::media_library::MediaKind;
+        let clips = clipboard_history(&[]);
+        let notices = crate::jwm::features::NotificationCenter::new();
+        let library = |names: &[&str]| {
+            SystemUiState::media_library(MediaKind::Music, Some(&media_catalog(names)), false)
+        };
+        let mut panel = library(&["Album Old", "Other"]);
+        for ch in "album".chars() {
+            panel.push_char(ch);
+        }
+        panel.clear_search_query();
+        panel.refresh_media_library(library(&["Album New", "Other"]));
+        assert!(panel.revise_search_query(QueryRevision::Undo, &clips, &notices));
+        assert_eq!(panel.media_library_paths(true), ["/Music/Album New.flac"]);
+        assert!(panel.revise_search_query(QueryRevision::Redo, &clips, &notices));
+        assert_eq!(panel.media_library_paths(true).len(), 2);
     }
 
     #[test]
@@ -10353,6 +10405,7 @@ mod tests {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: String::new(),
         };
 
@@ -10413,6 +10466,7 @@ mod tests {
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: String::new(),
         };
 
@@ -13355,6 +13409,7 @@ Keywords=action-only;
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: entries.into(),
             windows: Vec::new(),
             sessions: Vec::new(),
@@ -13422,6 +13477,7 @@ Keywords=action-only;
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: entries.into(),
             windows: windows.to_vec(),
             sessions: Vec::new(),
@@ -13832,6 +13888,7 @@ Keywords=action-only;
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
+            query_history: Default::default(),
             entries: entries.into(),
             windows: Vec::new(),
             sessions: Vec::new(),
@@ -14067,6 +14124,7 @@ Keywords=action-only;
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: String::new(),
         };
 
@@ -14163,6 +14221,7 @@ Keywords=action-only;
             message: String::new(),
             prompt: None,
             query: String::new(),
+            query_history: Default::default(),
             empty: String::new(),
         };
         panel.move_notification_action(1);

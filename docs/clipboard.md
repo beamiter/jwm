@@ -24,6 +24,8 @@ to [combine several text copies](#combine-text-copies).
 | `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
+| `Ctrl+Z` | undo the last filter edit, including a change to the filter prefix |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | redo a filter edit |
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
 | `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
 | `Ctrl+A` | add all matching text entries to the selection |
@@ -34,11 +36,16 @@ to [combine several text copies](#combine-text-copies).
 | `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
-| `Delete` / middle click | forget the selected (or pointed) entry |
+| `Delete` / middle click | forget the selected or pointed entry. With search text selected, `Delete` clears that text instead |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` | cancel a question, reset the marks, or close when neither is active |
 | `Alt+Ctrl+V` | close the picker and discard marks |
+
+Click inside the search field to replace the entire query. Undo and redo
+reapply the text to the current clipboard history. They leave marks and pins
+alone and cannot recover a deleted copy. The last 32 filter edits stay in
+memory only while this picker is open.
 
 ## Combine text copies
 
