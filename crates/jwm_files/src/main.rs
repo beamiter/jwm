@@ -2087,7 +2087,7 @@ fn open_window_for_tabs(
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
-    let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
+    let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection, &views);
     workspace_row.append(&inspector.container);
     file_tags::install_actions(&window, &state, &selection, &copy_status, {
         let inspector = Rc::downgrade(&inspector);

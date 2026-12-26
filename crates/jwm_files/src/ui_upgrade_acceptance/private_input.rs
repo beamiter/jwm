@@ -68,6 +68,21 @@ impl<'a> PrivateInput<'a> {
     pub(crate) fn select_text(&self, widget: &gtk::Label) {
         let (x, y) = self.location(widget, 0.10, 0.14);
         let (end, _) = self.location(widget, 0.45, 0.14);
+        // Selection changes on motion. Wait for GTK to finish the drag
+        // before a test swaps out the selectable label on the next row.
+        let released = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observer = gtk::EventControllerLegacy::new();
+        observer.set_propagation_phase(gtk::PropagationPhase::Capture);
+        observer.connect_event({
+            let released = released.clone();
+            move |_, event| {
+                if event.event_type() == gtk::gdk::EventType::ButtonRelease {
+                    released.set(true);
+                }
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        self.window.add_controller(observer.clone());
         xdotool(
             &self.display,
             &[
@@ -87,5 +102,7 @@ impl<'a> PrivateInput<'a> {
                 "1",
             ],
         );
+        until(|| released.get(), "text selection released");
+        self.window.remove_controller(&observer);
     }
 }

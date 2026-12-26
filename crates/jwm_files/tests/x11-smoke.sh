@@ -809,9 +809,15 @@ mkdir -m700 "$root/dnd"
 (
   cd "$(dirname "$0")/.."
   dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -c '
-    GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_STORAGE_PRIVATE_DISPLAY="$DISPLAY" \
+    set -e
+    export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+    JWM_FILE_STORAGE_PRIVATE_DISPLAY="$DISPLAY" \
     timeout 65s cargo test --locked --bin jwm-files \
       ui_upgrade_acceptance::storage::native_storage_tools_filter_all_rows_and_reveal_verified_native_names \
+      -- --exact --ignored --nocapture
+    JWM_FILE_INSPECTOR_PRIVATE_DISPLAY="$DISPLAY" \
+    timeout 45s cargo test --locked --bin jwm-files \
+      inspector_ui::acceptance::native_inspector_keeps_only_the_last_request_under_load \
       -- --exact --ignored --nocapture
   '
 )

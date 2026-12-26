@@ -2,31 +2,23 @@
 #[cfg(test)]
 mod acceptance;
 mod multi;
+mod reader;
+mod scheduler;
 
 use crate::{
     Shared, browser_chrome, properties_ui,
     row_model::{FileIcon, FileRowModel},
     transfer_progress::format_bytes,
 };
-use futures_channel::oneshot;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_file_core::{
-    Cancellation, DirectoryHandle, FileIdentity, FileKind, Location, PreviewFormat, PreviewSize,
-    decode_preview_image, display_native_name, read_archive_preview,
-};
+use jwm_file_core::{ChildCounts, FileKind, Location, PreviewFormat, display_native_name};
+use reader::load_detail_in_background;
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     rc::{Rc, Weak},
-    sync::Arc,
-    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
-
-const MAX_SNIPPET_LINES: usize = 12;
-const MAX_SNIPPET_CHARS: usize = 900;
 
 enum PreviewResult {
     Image {
@@ -43,20 +35,22 @@ enum PreviewResult {
         truncated: bool,
     },
     Archive {
+        format: &'static str,
         entries: usize,
+        uncompressed: u64,
+        truncated: bool,
         sample: Vec<String>,
         encrypted: bool,
     },
-    Directory {
-        folders: usize,
-        files: usize,
-        truncated: bool,
-    },
+    Directory(ChildCounts),
+    Unavailable(&'static str),
     None,
 }
 
 struct DetailPayload {
-    mode: Option<u32>,
+    mode: u32,
+    allocated: Option<u64>,
+    links: Option<u64>,
     symlink_target: Option<String>,
     preview: PreviewResult,
 }
@@ -67,7 +61,7 @@ pub(super) struct Inspector {
     selection: gtk::MultiSelection,
     visible: Cell<bool>,
     generation: Cell<u64>,
-    cancel: RefCell<Option<Cancellation>>,
+    details: scheduler::Scheduled,
     preview_frame: gtk::Box,
     preview_stack: gtk::Stack,
     preview_icon: gtk::Image,
@@ -141,6 +135,7 @@ fn action_button(label: &str, icon: &str, action: &str) -> gtk::Button {
     let btn = gtk::Button::builder().child(&inner).build();
     btn.add_css_class("jwm-inspector-action");
     btn.set_action_name(Some(action));
+    browser_chrome::accessible_text(&btn, label, None);
     btn.set_hexpand(true);
     btn
 }
@@ -151,164 +146,30 @@ fn primary_action_button(label: &str, icon: &str, action: &str) -> gtk::Button {
     btn
 }
 
-fn is_archive_name(path: &Path) -> bool {
-    let lower = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    [
-        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+fn describe_children(counts: ChildCounts) -> String {
+    let mut parts = [
+        (counts.folders, "文件夹"),
+        (counts.files, "文件"),
+        (counts.links, "链接"),
+        (counts.other, "特殊文件"),
     ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-fn truncate_snippet(text: &str) -> (String, usize) {
-    let total_lines = text.lines().count();
-    let mut out = String::new();
-    for (idx, line) in text.lines().enumerate() {
-        if idx >= MAX_SNIPPET_LINES || out.len() >= MAX_SNIPPET_CHARS {
-            break;
-        }
-        if idx > 0 {
-            out.push('\n');
-        }
-        for ch in line.chars().take(120) {
-            if out.len() >= MAX_SNIPPET_CHARS {
-                break;
-            }
-            out.push(ch);
-        }
+    .into_iter()
+    .filter(|(count, _)| *count != 0)
+    .map(|(count, label)| format!("{count} 个{label}"))
+    .collect::<Vec<_>>();
+    if counts.truncated {
+        parts.insert(
+            0,
+            format!("仅统计前 {} 项", jwm_file_core::DIRECTORY_PREVIEW_LIMIT),
+        );
     }
-    (out, total_lines)
-}
-
-fn load_detail_in_background(
-    parent: Option<Arc<DirectoryHandle>>,
-    parent_path: PathBuf,
-    path: PathBuf,
-    name: OsString,
-    kind: FileKind,
-    identity: Option<FileIdentity>,
-    cancel: Cancellation,
-) -> DetailPayload {
-    let meta = std::fs::symlink_metadata(&path).ok();
-    let mode = meta.as_ref().map(|m| m.mode() & 0o7777);
-    let symlink_target = if kind == FileKind::Symlink {
-        std::fs::read_link(&path)
-            .ok()
-            .map(|target| display_native_name(target.as_os_str()))
+    if counts.skipped != 0 {
+        parts.push(format!("跳过 {} 项", counts.skipped));
+    }
+    if parts.is_empty() {
+        "空文件夹".into()
     } else {
-        None
-    };
-
-    if cancel.check().is_err() {
-        return DetailPayload {
-            mode,
-            symlink_target,
-            preview: PreviewResult::None,
-        };
-    }
-
-    let preview = match kind {
-        FileKind::Directory => {
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                let mut folders = 0usize;
-                let mut files = 0usize;
-                let mut truncated = false;
-                for (seen, entry) in entries.enumerate() {
-                    if seen >= 1000 {
-                        truncated = true;
-                        break;
-                    }
-                    let Ok(entry) = entry else { continue };
-                    match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => folders += 1,
-                        _ => files += 1,
-                    }
-                }
-                PreviewResult::Directory {
-                    folders,
-                    files,
-                    truncated,
-                }
-            } else {
-                PreviewResult::None
-            }
-        }
-        FileKind::Regular => {
-            if let (Some(parent), Some(identity)) = (parent, identity) {
-                if let Some(format) = crate::preview_ui::image_format(&path) {
-                    match parent
-                        .open_preview_source(&parent_path, &name, identity, &cancel)
-                        .and_then(|source| source.read_image_bytes(&cancel))
-                        .and_then(|bytes| {
-                            decode_preview_image(
-                                &bytes,
-                                format,
-                                PreviewSize::Fit {
-                                    width: 260,
-                                    height: 180,
-                                },
-                                &cancel,
-                            )
-                        }) {
-                        Ok(decoded) => PreviewResult::Image {
-                            width: decoded.image.width,
-                            height: decoded.image.height,
-                            source_width: decoded.source_width,
-                            source_height: decoded.source_height,
-                            rgba: decoded.image.rgba,
-                            format,
-                        },
-                        Err(_) => PreviewResult::None,
-                    }
-                } else if is_archive_name(&path) {
-                    match read_archive_preview(&parent, &parent_path, &name, identity, &cancel) {
-                        Ok(archive) => {
-                            let sample = archive
-                                .entries
-                                .iter()
-                                .take(8)
-                                .map(|entry| entry.name.clone())
-                                .collect();
-                            PreviewResult::Archive {
-                                entries: archive.total_entries,
-                                sample,
-                                encrypted: archive.encrypted,
-                            }
-                        }
-                        Err(_) => PreviewResult::None,
-                    }
-                } else {
-                    match parent.read_text_preview(&parent_path, &name, identity, &cancel) {
-                        Ok(text) => {
-                            let (snippet, lines) = truncate_snippet(&text.text);
-                            if snippet.trim().is_empty() {
-                                PreviewResult::None
-                            } else {
-                                PreviewResult::Text {
-                                    snippet,
-                                    lines,
-                                    truncated: text.truncated || lines > MAX_SNIPPET_LINES,
-                                }
-                            }
-                        }
-                        Err(_) => PreviewResult::None,
-                    }
-                }
-            } else {
-                PreviewResult::None
-            }
-        }
-        _ => PreviewResult::None,
-    };
-
-    DetailPayload {
-        mode,
-        symlink_target,
-        preview,
+        parts.join(" · ")
     }
 }
 
@@ -318,6 +179,7 @@ impl Inspector {
         window: &gtk::ApplicationWindow,
         state: &Shared,
         selection: &gtk::MultiSelection,
+        views: &gtk::Stack,
     ) -> Rc<Self> {
         let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
         container.set_widget_name("jwm-files-inspector");
@@ -350,19 +212,6 @@ impl Inspector {
         let preview_frame = gtk::Box::new(gtk::Orientation::Vertical, 6);
         preview_frame.add_css_class("jwm-inspector-preview-box");
         preview_frame.set_valign(gtk::Align::Start);
-        {
-            let click = gtk::GestureClick::new();
-            let win_weak = window.downgrade();
-            click.connect_released(move |gesture, _, _, _| {
-                if let Some(widget) = gesture.widget()
-                    && widget.has_css_class("jwm-preview-interactive")
-                    && let Some(win) = win_weak.upgrade()
-                {
-                    let _ = WidgetExt::activate_action(&win, "win.quick-preview", None);
-                }
-            });
-            preview_frame.add_controller(click);
-        }
 
         let preview_stack = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -384,6 +233,7 @@ impl Inspector {
         preview_stack.add_named(&preview_picture, Some("image"));
 
         let preview_text = gtk::Label::new(None);
+        preview_text.set_widget_name("jwm-files-inspector-snippet");
         preview_text.add_css_class("jwm-inspector-snippet");
         preview_text.set_xalign(0.0);
         preview_text.set_yalign(0.0);
@@ -395,6 +245,7 @@ impl Inspector {
         preview_frame.append(&preview_stack);
 
         let preview_caption = gtk::Label::new(None);
+        preview_caption.set_widget_name("jwm-files-inspector-caption");
         preview_caption.add_css_class("dim-label");
         preview_caption.set_halign(gtk::Align::Center);
         preview_caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -440,7 +291,7 @@ impl Inspector {
             selection: selection.clone(),
             visible: Cell::new(false),
             generation: Cell::new(0),
-            cancel: RefCell::new(None),
+            details: scheduler::Scheduled::default(),
             preview_frame,
             preview_stack,
             preview_icon,
@@ -454,6 +305,7 @@ impl Inspector {
         });
 
         let toggle = gio::SimpleAction::new_stateful("toggle-inspector", None, &false.to_variant());
+        inspector.install_preview_click();
         toggle.connect_activate({
             let inspector = Rc::downgrade(&inspector);
             let state = Rc::downgrade(state);
@@ -478,6 +330,33 @@ impl Inspector {
         window.add_action(&toggle);
         app.set_accels_for_action("win.toggle-inspector", &["<Alt>p"]);
 
+        // The folder-tab action deliberately requires focus in the primary
+        // pane. A keyboard or pointer activation here focuses the button
+        // first, so restore the originating pane before routing the action.
+        let actions = gio::SimpleActionGroup::new();
+        let tab = gio::SimpleAction::new("folder-tab", None);
+        tab.connect_activate({
+            let inspector = Rc::downgrade(&inspector);
+            let views = views.downgrade();
+            move |_, _| {
+                let Some(inspector) = inspector.upgrade().filter(|i| i.container.is_mapped())
+                else {
+                    return;
+                };
+                let generation = inspector.generation.get();
+                crate::focus_current_view(&views);
+                if inspector.generation.get() == generation {
+                    let _ = inspector
+                        .container
+                        .activate_action("win.open-folder-in-tab", None);
+                }
+            }
+        });
+        actions.add_action(&tab);
+        inspector
+            .container
+            .insert_action_group("inspector", Some(&actions));
+
         selection.connect_items_changed({
             let inspector = Rc::downgrade(&inspector);
             move |selection, _, _, _| {
@@ -497,7 +376,64 @@ impl Inspector {
             }
         });
 
+        window.connect_destroy({
+            let inspector = Rc::downgrade(&inspector);
+            move |_| {
+                if let Some(inspector) = inspector.upgrade() {
+                    inspector.cancel_pending();
+                }
+            }
+        });
         inspector
+    }
+
+    fn install_preview_click(self: &Rc<Self>) {
+        // A selectable label consumes pointer events before they bubble to
+        // its frame. Observe the click in capture without claiming a drag.
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let pressed = Rc::new(Cell::new(None));
+        click.connect_pressed({
+            let pressed = pressed.clone();
+            let weak = Rc::downgrade(self);
+            move |gesture, count, _, _| {
+                let modifiers = gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK;
+                let candidate = weak.upgrade().filter(|owner| {
+                    count == 1
+                        && !gesture.current_event_state().intersects(modifiers)
+                        && owner.preview_frame.has_css_class("jwm-preview-interactive")
+                });
+                pressed.set(candidate.map(|owner| owner.generation.get()));
+            }
+        });
+        click.connect_stopped({
+            let pressed = pressed.clone();
+            move |_| pressed.set(None)
+        });
+        click.connect_released({
+            let weak = Rc::downgrade(self);
+            move |_, _, x, y| {
+                let Some(owner) = weak.upgrade() else { return };
+                if pressed.take() != Some(owner.generation.get()) {
+                    return;
+                }
+                if owner.preview_text.selection_bounds().is_some()
+                    && owner
+                        .preview_frame
+                        .pick(x, y, gtk::PickFlags::DEFAULT)
+                        .as_ref()
+                        == Some(owner.preview_text.upcast_ref::<gtk::Widget>())
+                {
+                    return;
+                }
+                let _ = owner.container.activate_action("win.quick-preview", None);
+            }
+        });
+        self.preview_frame.add_controller(click);
     }
 
     pub(super) fn set_visible(self: &Rc<Self>, visible: bool) {
@@ -511,9 +447,17 @@ impl Inspector {
     }
 
     fn cancel_pending(&self) -> u64 {
-        if let Some(cancel) = self.cancel.borrow_mut().take() {
-            cancel.cancel();
-        }
+        self.details.cancel();
+        self.preview_stack.set_visible_child_name("icon");
+        self.preview_text.set_text("");
+        self.preview_picture.set_paintable(None::<&gdk::Paintable>);
+        self.preview_caption.set_text("");
+        self.preview_caption.set_tooltip_text(None);
+        self.preview_caption.set_visible(false);
+        self.preview_frame
+            .remove_css_class("jwm-preview-interactive");
+        self.preview_frame.set_tooltip_text(None);
+        self.preview_frame.set_cursor_from_name(None);
         let next = self.generation.get().wrapping_add(1);
         self.generation.set(next);
         next
@@ -559,11 +503,6 @@ impl Inspector {
         let count = selected.size();
         clear_box(&self.meta_rows);
         clear_box(&self.actions_box);
-        self.preview_caption.set_visible(false);
-        self.preview_frame
-            .remove_css_class("jwm-preview-interactive");
-        self.preview_frame.set_tooltip_text(None);
-        self.preview_frame.set_cursor_from_name(None);
 
         if count == 0 {
             self.preview_icon.set_icon_name(Some("folder-symbolic"));
@@ -672,11 +611,11 @@ impl Inspector {
                 "view-reveal-symbolic",
                 "win.quick-preview",
             ));
-        } else {
+        } else if entry.kind == FileKind::Directory {
             row1.append(&action_button(
                 "新标签页",
                 "tab-new-symbolic",
-                "win.open-folder-in-tab",
+                "inspector.folder-tab",
             ));
         }
         self.actions_box.append(&row1);
@@ -761,55 +700,27 @@ impl Inspector {
             true,
         );
 
-        let cancel = Cancellation::default();
-        self.cancel.replace(Some(cancel.clone()));
-        let (send, receive) = oneshot::channel();
-        let entry_name = entry.name.clone();
-        let entry_kind = entry.kind;
-        let entry_identity = entry.identity;
-        let spawned = thread::Builder::new()
-            .name("jwm-files-inspector".into())
-            .spawn(move || {
-                let payload = load_detail_in_background(
-                    parent,
-                    current_path,
-                    path,
-                    entry_name,
-                    entry_kind,
-                    entry_identity,
-                    cancel,
-                );
-                let _ = send.send(payload);
-            });
-        if spawned.is_err() {
-            return;
+        if let Some(parent) = parent {
+            self.schedule(&parent, current_path, &entries, pos as u32, generation);
         }
-        let weak = Rc::downgrade(self);
-        glib::MainContext::default().spawn_local(async move {
-            let Ok(payload) = receive.await else {
-                return;
-            };
-            let Some(inspector) = weak.upgrade() else {
-                return;
-            };
-            if inspector.generation.get() != generation || !inspector.visible.get() {
-                return;
-            }
-            inspector.apply_payload(payload);
-        });
     }
 
     fn apply_payload(&self, payload: DetailPayload) {
-        if let Some(mode) = payload.mode {
-            add_meta_row(
-                &self.meta_rows,
-                "权限",
-                &format!(
-                    "{mode:04o}（{}）",
-                    properties_ui::format_symbolic_mode(mode)
-                ),
-                false,
-            );
+        let mode = payload.mode;
+        add_meta_row(
+            &self.meta_rows,
+            "权限",
+            &format!(
+                "{mode:04o}（{}）",
+                properties_ui::format_symbolic_mode(mode)
+            ),
+            false,
+        );
+        if let Some(allocated) = payload.allocated {
+            add_meta_row(&self.meta_rows, "磁盘占用", &format_bytes(allocated), false);
+        }
+        if let Some(links) = payload.links {
+            add_meta_row(&self.meta_rows, "硬链接数", &links.to_string(), false);
         }
         if let Some(target) = payload.symlink_target {
             add_meta_row(&self.meta_rows, "链接目标", &target, true);
@@ -863,30 +774,46 @@ impl Inspector {
                     .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
                 self.preview_frame.set_cursor_from_name(Some("pointer"));
                 let suffix = if truncated {
-                    "（已截断，按空格完整预览）"
+                    "（已截断，按空格查看更多）"
                 } else {
                     ""
                 };
                 self.preview_caption
                     .set_text(&format!("文本预览 · {lines} 行{suffix}"));
+                self.preview_caption
+                    .set_tooltip_text(Some(&self.preview_caption.text()));
                 self.preview_caption.set_visible(true);
             }
             PreviewResult::Archive {
+                format,
                 entries,
+                uncompressed,
+                truncated,
                 sample,
                 encrypted,
             } => {
-                let mut text = if encrypted {
-                    format!("加密归档 · 共 {entries} 个条目\n")
-                } else {
-                    format!("归档包含 {entries} 个条目：\n")
-                };
+                let sampled = sample.len();
+                add_meta_row(
+                    &self.meta_rows,
+                    if truncated {
+                        "已统计条目的解压后大小"
+                    } else {
+                        "解压后大小"
+                    },
+                    &format_bytes(uncompressed),
+                    false,
+                );
+                let heading = if encrypted { "加密归档" } else { format };
+                // The archive reader may stop before the last entry.
+                // In that case counts and sizes refer only to what it read.
+                let counted = if truncated { "已统计" } else { "共" };
+                let mut text = format!("{heading} · {counted} {entries} 个条目\n");
                 for item in sample {
                     text.push_str("• ");
                     text.push_str(&item);
                     text.push('\n');
                 }
-                if entries > 8 {
+                if entries > sampled {
                     text.push('…');
                 }
                 self.preview_text.set_text(text.trim_end());
@@ -895,29 +822,25 @@ impl Inspector {
                 self.preview_frame
                     .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
                 self.preview_frame.set_cursor_from_name(Some("pointer"));
+                let label = if truncated {
+                    "归档节选"
+                } else {
+                    "归档摘要"
+                };
                 self.preview_caption
-                    .set_text(&format!("归档摘要 · {entries} 项"));
+                    .set_text(&format!("{label} · {entries} 项"));
                 self.preview_caption.set_visible(true);
             }
-            PreviewResult::Directory {
-                folders,
-                files,
-                truncated,
-            } => {
-                let summary = if folders == 0 && files == 0 {
-                    "空文件夹".to_string()
-                } else if truncated {
-                    format!("超过 1000 项（已扫描 {folders} 个文件夹 · {files} 个文件）")
-                } else {
-                    match (folders, files) {
-                        (f, 0) => format!("{f} 个文件夹"),
-                        (0, n) => format!("{n} 个文件"),
-                        (f, n) => format!("{f} 个文件夹 · {n} 个文件"),
-                    }
-                };
+            PreviewResult::Directory(counts) => {
+                let summary = describe_children(counts);
                 self.preview_caption.set_text(&summary);
+                self.preview_caption.set_tooltip_text(Some(&summary));
                 self.preview_caption.set_visible(true);
                 add_meta_row(&self.meta_rows, "目录内容", &summary, false);
+            }
+            PreviewResult::Unavailable(message) => {
+                self.preview_caption.set_text(message);
+                self.preview_caption.set_visible(true);
             }
             PreviewResult::None => {}
         }
