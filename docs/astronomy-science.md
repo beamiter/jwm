@@ -522,10 +522,16 @@ the published J2000 coordinates, angular extents and image north angles set
 the framing. A field can cover only part of the named object. Approximate
 distances set the physical scale. Both presentation modes use the images for
 gas colour and local detail. Close-ups place observed features along a
-modelled curved ionization front or a tilted galaxy disc. Intervening dust
-absorbs more blue light than red. The depth of each feature, turbulent
-gas and embedded lights are illustrative. The lights have no catalogue identifiers. Views from
-the side or rear show the model beyond what the observations can establish.
+modelled curved ionization front or a tilted galaxy disc. Local contrast
+uses the luminance of the published colours. In M31 and M33 only the
+positive residual above the surrounding light is added to the modelled
+disc. A wider sample softens unresolved stars as the camera moves. This
+display processing does not preserve stellar magnitudes.
+
+Intervening dust absorbs more blue light than red. The depth of each
+feature, turbulent gas and embedded lights are illustrative. The lights
+have no catalogue identifiers. Views from the side or rear show the
+model beyond what the observations can establish.
 
 In close-ups the camera orbits the centre of the model. A small lateral
 offset changes the ray origin and direction together to keep the plane

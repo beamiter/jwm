@@ -330,7 +330,14 @@ for es in (False, True):
 void main() {
     int i=int(gl_FragCoord.x);
     vec3 light;
-    if(i<3) {
+    if(i>=12) {
+        // A neutral core on a red field, a blue point on a still bluer
+        // field, a flat disc, the wing of a star and a coloured filament.
+        // Per-channel high-pass filters invent complementary colours here.
+        vec3 rgb=i==13 ? vec3(.23,.33,.72) : i==16 ? vec3(.22,.44,.55) : vec3(.45);
+        vec3 local=i==13 ? vec3(.18,.15,.78) : i>=14 && i<=15 ? rgb : vec3(.63,.19,.16);
+        light=nebula_detail(rgb,local,i==15 ? vec3(.56) : rgb,i!=16);
+    } else if(i<3) {
         // A full chord, a ray starting inside and a grazing miss.
         vec3 eye=vec3(i==2 ? 1.1 : 0.,0.,i==1 ? 0.78*.23 : 2.);
         light=nebula_march(eye,vec3(0.,0.,-1.),0,vec3(1.),false);
@@ -366,7 +373,7 @@ void main() {
     gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(probe, 0x8B82, C.byref(good))
     assert good.value
     gl("glUseProgram", None, [U])(probe)
-    columns = 12
+    columns = 17
     gl("glViewport", None, [I, I, I, I])(0, 0, columns, 1)
 
     def screen(mapped):
@@ -379,13 +386,21 @@ void main() {
 
     rgb = screen(False)
     assert rgb[7:10] == [[0, 0, 0]] * 3, (api, "unexpected reflection without map", rgb)
+    neutral, blue, flat, wing, filament = rgb[12:]
+    assert 100 < min(neutral) and max(neutral) - min(neutral) <= 1, (api, "false colour", neutral)
+    assert blue[2] > blue[1] > blue[0] > 0, (api, "stellar hue", blue)
+    assert max(flat) == 0 and 0 < min(wing) <= max(wing) < min(neutral), (api, "stellar wing", flat, wing)
+    assert abs(filament[1] - 2*filament[0]) <= 1 and abs(filament[2] - 2.5*filament[0]) <= 2, (
+        api, "filament hue", filament)
+    metrics[api]["telescope_detail"] = {"neutral": neutral, "blue": blue, "flat": flat,
+                                        "wing": wing, "filament": filament}
     # Check display values because even one percent of linear light
     # causes a conspicuous jump in a dark silhouette during an orbit.
-    for sample, delta in zip(rgb[10:], (-.005, .005)):
+    for sample, delta in zip(rgb[10:12], (-.005, .005)):
         rho = -math.log(.012) / (.39 * 2.25) + delta
         for value, cross in zip(sample, (2.25, 3.3, 4.7)):
             expected = 255 * math.exp(-.78 * rho * cross / 2.2)
-            assert abs(value - expected) <= 1, (api, "opaque column", rgb[10:])
+            assert abs(value - expected) <= 1, (api, "opaque column", rgb[10:12])
     for sample, path in zip(rgb[:3], [1, .73, 0]):
         for value, extinction in zip(sample, (2.25, 3.3, 4.7)):
             assert abs(value - 255 * math.exp(-.4 * extinction * .78 * path)) <= 1, (api, "dust column", rgb)
@@ -411,7 +426,7 @@ void main() {
             radiance = incoming * (1 - math.exp(-dust * cross * .78 / 12))
             assert abs(value - 16 * 255 * radiance / (1 + radiance)) <= 1, (api, "dust reflection", reflection)
     metrics[api]["dust_and_stars"] = {"transmission": rgb[:3], "stellar_profile": rgb[3:7],
-                                       "dust_reflection_x16": reflection, "dense_columns": rgb[10:]}
+                                       "dust_reflection_x16": reflection, "dense_columns": rgb[10:12]}
     gl("glUseProgram", None, [U])(program)
     gl("glDeleteProgram", None, [U])(probe)
     gl("glDeleteShader", None, [U])(probe_fragment)

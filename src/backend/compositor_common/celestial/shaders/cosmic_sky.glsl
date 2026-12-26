@@ -680,6 +680,22 @@ vec3 cosmic_nebula_palette(int target, vec2 uv) {
     return linear/(0.025+luminance)*0.16;
 }
 
+// Enhance contrast in the published display colours. Subtracting each
+// channel independently can turn a white star on red gas into a cyan dot.
+vec3 nebula_detail(vec3 rgb, vec3 local, vec3 wing, bool disc) {
+    const vec3 luma=vec3(0.2126,0.7152,0.0722);
+    float brightness=dot(rgb,luma);
+    if (disc) {
+        // The observed fields cover only part of each galaxy. Retain
+        // positive stellar residuals without adding a second bulge. Share
+        // light with the next mip level as a core moves between pixels.
+        float core=max(0.0,dot(mix(rgb,wing,0.38)-local,luma));
+        return min(vec3(1.0),rgb*(4.0*core/max(brightness,0.08)));
+    }
+    float contrast=clamp(0.46*dot(rgb-local,luma),-0.05,0.10);
+    return min(vec3(1.0),rgb*(1.0+contrast/max(brightness,0.15)));
+}
+
 // Keep the observed filaments on a curved ionization front within the
 // volume. Its depth is illustrative. Resolve the intersection analytically:
 // repeating the same star in every depth sample makes streaks on a dolly.
@@ -736,14 +752,9 @@ vec3 nebula_front(vec3 closest, vec3 direction, float eye_depth, float pixel,
     if (target==11) uv=vec2(0.56,0.60)+hit.xy*vec2(0.41,-0.44);
     vec2 coord=rect.xy+mix(inset,1.0-inset,uv)*rect.zw;
     vec3 rgb=textureLod(deep_sky_map,coord,lod).rgb;
-    vec3 local=textureLod(deep_sky_map,coord,max(lod,3.0)).rgb;
-    if (disc) {
-        // The observed fields cover only part of each galaxy. Keep their
-        // resolved stellar populations without inventing a second bulge.
-        rgb=clamp((rgb-local)*3.8,0.0,1.0);
-    } else {
-        rgb=clamp(rgb+0.38*(rgb-local),0.0,1.0);
-    }
+    vec3 local=textureLod(deep_sky_map,coord,clamp(lod+1.4,3.0,4.0)).rgb;
+    vec3 wing=disc ? textureLod(deep_sky_map,coord,min(4.0,lod+1.0)).rgb : rgb;
+    rgb=nebula_detail(rgb,local,wing,disc);
     vec3 linear=rgb*(rgb*(rgb*0.305306011+0.682171111)+0.012522878);
     // The common shoulder acts on the entire integrated column, including
     // the near dust and embedded stars. Reserve headroom for the bright cores.
