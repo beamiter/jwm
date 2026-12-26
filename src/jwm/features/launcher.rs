@@ -22,6 +22,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::search_terms::lowercase_key;
 use super::window_query::{WindowField, WindowTerm, window_terms};
 use crate::backend::api::LauncherScope;
 use crate::backend::compositor_common::row_icons::WINDOW_ROW_GLYPH;
@@ -650,7 +651,7 @@ impl AgentEntry {
                     entry.session_id.clone(),
                 ];
                 entry.search_lowercase =
-                    std::array::from_fn(|i| entry.search_sources[i].to_lowercase());
+                    std::array::from_fn(|i| lowercase_key(&entry.search_sources[i]));
                 Some(entry)
             })
             .collect()
@@ -667,7 +668,7 @@ impl AgentEntry {
             if current[i].as_str() == self.search_sources[i] {
                 std::borrow::Cow::Borrowed(self.search_lowercase[i].as_str())
             } else {
-                std::borrow::Cow::Owned(current[i].to_lowercase())
+                std::borrow::Cow::Owned(lowercase_key(current[i]))
             }
         })
     }
@@ -758,7 +759,7 @@ pub fn scene_rows(mode: &QueryMode, scenes: &[super::workscenes::Workscene]) -> 
         .take(MAX_RESULTS)
         .enumerate()
         .filter_map(|(index, scene)| {
-            let name = scene.name.to_lowercase();
+            let name = lowercase_key(&scene.name);
             query
                 .score(std::iter::once(name.as_str()), &[])
                 .map(|score| (index, score))
@@ -919,7 +920,7 @@ pub(super) fn time_query_body(query: &str) -> Option<&str> {
 
 fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<CalculationDetails>) {
     let (scope, rest) = query_scope(query);
-    let needle = || rest.trim().to_lowercase();
+    let needle = || lowercase_key(rest.trim());
     match scope {
         LauncherScope::Apps => return (QueryMode::Apps(needle()), None),
         LauncherScope::Pinned => return (QueryMode::Pinned(needle()), None),
@@ -948,7 +949,7 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     if let Some(response) = conversion::parse(trimmed, explain) {
         return response;
     }
-    (QueryMode::Search(trimmed.to_lowercase()), None)
+    (QueryMode::Search(lowercase_key(trimmed)), None)
 }
 
 /// Text conditions share the overview's language. Only the launcher has
@@ -1130,7 +1131,7 @@ impl<'a> SearchQuery<'a> {
         let cached = std::cell::OnceCell::new();
         let fields = || {
             cached.get_or_init(|| {
-                [&entry.title, &entry.class, &entry.instance].map(|s| s.to_lowercase())
+                [&entry.title, &entry.class, &entry.instance].map(|s| lowercase_key(s))
             })
         };
         if !filters.iter().all(|filter| match *filter {
@@ -1371,7 +1372,7 @@ pub(super) fn rank_rows_with_controls<'a, T>(
                 });
             settings.extend(controls.iter().filter_map(|control| {
                 let terms = control.kind.search_terms();
-                let title = control.title.to_lowercase();
+                let title = lowercase_key(control.title);
                 let fields = std::iter::once(title.as_str()).chain(terms.split_whitespace());
                 query
                     .score(fields, &[])

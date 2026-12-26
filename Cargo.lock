@@ -2809,6 +2809,7 @@ dependencies = [
  "glob",
  "glow",
  "httparse",
+ "icu_normalizer",
  "image",
  "input",
  "jpeg-encoder",

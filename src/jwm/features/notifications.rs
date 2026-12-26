@@ -892,13 +892,14 @@ impl<'a> NotificationSearch<'a> {
     /// Ignore changing age labels and opaque action identifiers. Fold a
     /// field at most once and never match a phrase across field boundaries.
     pub(super) fn matches(&self, record: &NotificationRecord) -> bool {
+        use super::search_terms::lowercase_key;
         use SearchField::*;
         let app = std::cell::OnceCell::new();
         let title = std::cell::OnceCell::new();
         let body = std::cell::OnceCell::new();
-        let app = || app.get_or_init(|| record.app.to_lowercase());
-        let title = || title.get_or_init(|| record.summary.to_lowercase());
-        let body = || body.get_or_init(|| record.body.to_lowercase());
+        let app = || app.get_or_init(|| lowercase_key(&record.app));
+        let title = || title.get_or_init(|| lowercase_key(&record.summary));
+        let body = || body.get_or_init(|| lowercase_key(&record.body));
         self.terms.iter().all(|term| {
             let value = term.value;
             let found = match (term.field, value) {

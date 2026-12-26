@@ -18,11 +18,14 @@
 mod link;
 mod multiline;
 mod selection;
+use super::search_terms::{NFC, lowercase_key, pop_grapheme};
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 pub use selection::ClipboardSelection;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 /// Entries kept before the oldest is dropped.
 pub const MAX_ENTRIES: usize = 50;
@@ -100,6 +103,7 @@ struct StoredCopy {
     row_info: OnceLock<RowInfo>,
     link: OnceLock<bool>,
     multiline: OnceLock<bool>,
+    search: SearchFacts,
 }
 
 #[derive(Debug)]
@@ -219,6 +223,7 @@ impl ClipboardHistory {
             row_info: OnceLock::new(),
             link: OnceLock::new(),
             multiline: OnceLock::new(),
+            search: SearchFacts::default(),
         });
     }
 
@@ -434,8 +439,9 @@ fn detail_text(text: &str, clipped: bool) -> String {
         ch => Some(ch),
     });
     let mut chars = clipped.then_some('…').into_iter().chain(clean);
-    let mut output: String = chars.by_ref().take(LIMIT - 1).collect();
-    if chars.next().is_some() || input.next().is_some() {
+    let mut output: String = chars.by_ref().take(LIMIT).collect();
+    if output.chars().count() == LIMIT || input.next().is_some() {
+        pop_grapheme(&mut output);
         output.push('…');
     }
     output
@@ -444,7 +450,7 @@ fn detail_text(text: &str, clipped: bool) -> String {
 /// The text renderer needs one line without embedded NULs or control codes.
 /// Keep the original payload untouched for re-offer and deduplication.
 fn preview_separator(ch: char) -> bool {
-    ch.is_whitespace() || ch.is_control()
+    ch.is_whitespace() || ch.is_control() || directional_control(ch)
 }
 
 /// One line, whitespace collapsed, ellipsized — clipboard text is routinely
@@ -482,7 +488,7 @@ fn preview_chars(chars: impl IntoIterator<Item = char>) -> String {
 /// with an ellipsis and let the caller stop consuming the source immediately.
 fn push_preview_char(out: &mut String, output_chars: &mut usize, ch: char) -> bool {
     if *output_chars == MAX_PREVIEW_CHARS {
-        let _ = out.pop();
+        pop_grapheme(out);
         out.push('\u{2026}');
         return true;
     }
@@ -816,6 +822,7 @@ fn web_link(text: &str) -> bool {
 pub(super) struct ClipboardQuery {
     fields: Vec<ClipboardCondition>,
     phrase: String,
+    decomposed: Option<String>,
 }
 
 impl ClipboardQuery {
@@ -881,13 +888,10 @@ impl ClipboardQuery {
         let phrase = normalize_query(query);
         let mut fields = Vec::new();
         if let Some(("literal" | "原文", value)) = phrase.split_once([':', '：']) {
-            return Self {
-                fields,
-                phrase: value.to_owned(),
-            };
+            return Self::from_parts(fields, value.to_owned());
         }
         if !phrase.contains([':', '：']) {
-            return Self { fields, phrase };
+            return Self::from_parts(fields, phrase);
         }
         // Splitting the normalized string on a single space also keeps
         // leading and trailing separators on the user's search phrase.
@@ -903,9 +907,15 @@ impl ClipboardQuery {
         // multiply scans of large copies.
         fields.sort_unstable();
         fields.dedup();
+        Self::from_parts(fields, words.join(" "))
+    }
+
+    fn from_parts(fields: Vec<ClipboardCondition>, phrase: String) -> Self {
+        let decomposed = decomposed_phrase(&phrase);
         Self {
             fields,
-            phrase: words.join(" "),
+            phrase,
+            decomposed,
         }
     }
 
@@ -919,16 +929,12 @@ impl ClipboardQuery {
         let excerpt = match entry {
             _ if self.phrase.is_empty() => None,
             ClipboardEntry::Text { text, .. } => {
-                let hit = text_match(text, &self.phrase)?;
+                let hit = copy
+                    .search
+                    .find(text, &self.phrase, self.decomposed.as_deref())?;
                 // A match can be thousands of lines into a copy. Show its
                 // own line with a little preceding context, even on a short card.
-                detail_start = text[..hit]
-                    .char_indices()
-                    .rev()
-                    .take(24)
-                    .take_while(|(_, ch)| *ch != '\n')
-                    .last()
-                    .map_or(hit, |(offset, _)| offset);
+                detail_start = excerpt_start(text, hit, 24, true);
                 Some(matched_preview(text, hit, &self.phrase))
             }
             ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
@@ -974,7 +980,17 @@ impl ClipboardQuery {
 /// lowercasing inside each call repeated the same Unicode allocation up to
 /// [`MAX_ENTRIES`] times.
 pub(crate) fn normalize_query(query: &str) -> String {
-    collapse_filter_spaces(&query.to_lowercase())
+    collapse_filter_spaces(&lowercase_key(query))
+}
+
+fn decomposed_phrase(needle: &str) -> Option<String> {
+    if needle.is_ascii() {
+        return None;
+    }
+    match icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(needle) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(nfd) => Some(nfd),
+    }
 }
 
 /// Search the same phrase the preview shows, including beyond the preview
@@ -1021,6 +1037,32 @@ fn source_offset(text: &str, offset: usize, collapsed: bool) -> usize {
     text.len()
 }
 
+/// If the start of the context falls inside a grapheme, drop the partial
+/// character. If the hit itself lies inside it, include the whole character.
+fn excerpt_start(text: &str, hit: usize, context: usize, single_line: bool) -> usize {
+    let start = text[..hit]
+        .char_indices()
+        .rev()
+        .take(context)
+        .take_while(|(_, ch)| !single_line || *ch != '\n')
+        .last()
+        .map_or(hit, |(offset, _)| offset);
+    let mut cursor = GraphemeCursor::new(start, text.len(), true);
+    if cursor.is_boundary(text, 0).unwrap_or(true) {
+        return start;
+    }
+    if let Ok(Some(next)) = cursor.next_boundary(text, 0)
+        && next <= hit
+    {
+        return next;
+    }
+    GraphemeCursor::new(start, text.len(), true)
+        .prev_boundary(text, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
 // Only the visible picker receives this excerpt. IPC keeps its fixed prefix,
 // and copying always uses the unmodified payload. Reuse the same one-line
 // sanitizer and character budget as an ordinary preview.
@@ -1035,11 +1077,11 @@ fn matched_preview(text: &str, hit: usize, needle: &str) -> String {
     let context = (MAX_PREVIEW_CHARS - 2)
         .saturating_sub(needle.chars().count())
         .min(12);
-    let Some((at, ch)) = text[..hit].char_indices().rev().nth(context) else {
+    let at = excerpt_start(text, hit, context, false);
+    if at == 0 {
         return initial;
-    };
-    let tail = &text[at + ch.len_utf8()..];
-    preview_chars(std::iter::once('…').chain(tail.chars()))
+    }
+    preview_chars(std::iter::once('…').chain(text[at..].chars()))
 }
 
 // A history full of text can hold 12.5 MiB. Try an exact hit in a
@@ -1053,16 +1095,87 @@ fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
     text[..end].find(needle)
 }
 
+/// Cache two facts about an immutable payload. A full history can hold
+/// 12.5 MiB of text. Never retain a folded copy or a previous query.
+#[derive(Debug, Default)]
+struct SearchFacts {
+    already_lower: OnceLock<bool>,
+    composed_prefix: OnceLock<usize>,
+}
+
+impl SearchFacts {
+    fn find(&self, text: &str, needle: &str, decomposed: Option<&str>) -> Option<usize> {
+        if !needle.is_ascii() && text.is_ascii() {
+            return None;
+        }
+        if let Some(at) = prefix_hit(text, needle) {
+            return Some(at);
+        }
+        let lower = if self.already_lower.get() == Some(&true) {
+            Cow::Borrowed(text)
+        } else {
+            let folded = text.to_lowercase();
+            self.already_lower.get_or_init(|| folded == text);
+            Cow::Owned(folded)
+        };
+        let direct = |phrase| {
+            let (at, collapsed) = folded_match(&lower, phrase)?;
+            if !collapsed && matches!(lower, Cow::Borrowed(_)) {
+                return Some(at);
+            }
+            Some(source_offset(text, at, collapsed))
+        };
+        if let Some(at) = direct(needle) {
+            return Some(at);
+        }
+        if needle.is_ascii() || self.composed_prefix.get() == Some(&lower.len()) {
+            return None;
+        }
+        // A copy in decomposed form is common. Try a short equivalent
+        // needle before processing the entire payload for mixed spellings.
+        if let Some(nfd) = decomposed
+            && let Some(at) = direct(nfd)
+        {
+            return Some(at);
+        }
+        // An accent near the end must not force another normalization
+        // pass over the entire preceding document on each keystroke.
+        let prefix = *self
+            .composed_prefix
+            .get_or_init(|| NFC.split_normalized(&lower).0.len());
+        if prefix == lower.len() {
+            return None;
+        }
+        let mut composed = String::with_capacity(lower.len());
+        composed.push_str(&lower[..prefix]);
+        NFC.normalize_to(&lower[prefix..], &mut composed).ok()?;
+        let (at, collapsed) = folded_match(&composed, needle)?;
+        // NFC preserves extended grapheme boundaries even when the
+        // number of scalars and bytes changes. Translate only on a hit.
+        let hit = if collapsed {
+            source_offset(&composed, at, true)
+        } else {
+            at
+        };
+        if hit < prefix {
+            return Some(source_offset(text, hit, false));
+        }
+        let ((original, _), _) = lower[prefix..]
+            .grapheme_indices(true)
+            .zip(composed[prefix..].grapheme_indices(true))
+            .find(|(_, (i, glyph))| i + glyph.len() > hit - prefix)?;
+        Some(source_offset(text, prefix + original, false))
+    }
+}
+
 fn text_match(text: &str, needle: &str) -> Option<usize> {
-    if !needle.is_ascii() && text.is_ascii() {
-        return None;
-    }
-    if let Some(at) = prefix_hit(text, needle) {
-        return Some(at);
-    }
-    let lower = text.to_lowercase();
+    SearchFacts::default().find(text, needle, decomposed_phrase(needle).as_deref())
+}
+
+// Returns a byte offset and whether it is measured after collapsing spaces.
+fn folded_match(lower: &str, needle: &str) -> Option<(usize, bool)> {
     if let Some(at) = lower.find(needle) {
-        return Some(source_offset(text, at, false));
+        return Some((at, false));
     }
     // Only a phrase with a separator can gain a match after collapsing.
     let (first, rest) = needle.split_once(' ')?;
@@ -1077,13 +1190,12 @@ fn text_match(text: &str, needle: &str) -> Option<usize> {
         return lower.rmatch_indices(first).find_map(|(at, _)| {
             let tail = &lower[at + first.len()..];
             let next = tail.trim_start_matches(preview_separator);
-            (next.len() < tail.len() && next.starts_with(rest))
-                .then(|| source_offset(text, at, false))
+            (next.len() < tail.len() && next.starts_with(rest)).then_some((at, false))
         });
     }
-    collapse_filter_spaces(&lower)
+    collapse_filter_spaces(lower)
         .find(needle)
-        .map(|at| source_offset(text, at, true))
+        .map(|at| (at, true))
 }
 
 #[must_use]
@@ -1304,6 +1416,7 @@ mod tests {
             row_info: OnceLock::new(),
             link: OnceLock::new(),
             multiline: OnceLock::new(),
+            search: SearchFacts::default(),
         }
     }
 
@@ -1765,6 +1878,45 @@ mod tests {
     }
 
     #[test]
+    fn preview_and_detail_keep_whole_characters_at_both_ends() {
+        for glyph in ["👩🏽‍💻", "e\u{301}", "🇨🇳", "葛\u{e0100}"] {
+            let count = glyph.chars().count();
+            for cut in 1..=count {
+                let before = "a".repeat(MAX_PREVIEW_CHARS - cut);
+                assert_eq!(preview(&format!("{before}{glyph}x")), format!("{before}…"));
+                let before = "a".repeat(512 - cut);
+                assert_eq!(
+                    detail_text(&format!("{before}{glyph}x"), false),
+                    format!("{before}…")
+                );
+            }
+            let before = "a".repeat(100);
+            let source = format!("{before}{glyph}{}HIT", "b".repeat(11));
+            let hit = source.find("HIT").unwrap();
+            let offset = before.len() + glyph.len();
+            assert_eq!(excerpt_start(&source, hit, 12, false), offset);
+            assert_eq!(
+                matched_preview(&source, hit, "hit"),
+                format!("…{}HIT", "b".repeat(11))
+            );
+            // A query can also begin on a modifier or component of an emoji.
+            let inside = before.len() + glyph.chars().next().unwrap().len_utf8();
+            assert_eq!(excerpt_start(&source, inside, 0, true), before.len());
+        }
+    }
+
+    #[test]
+    fn direction_overrides_cannot_reorder_a_row_or_disguise_a_link() {
+        let source = "https://example.test/\u{202e}exe.txt\u{202c}";
+        let entry = text_entry(source);
+        assert_eq!(preview(source), "https://example.test/ exe.txt");
+        assert!(!ClipboardQuery::parse("type:link").matches(&entry, false));
+        assert!(ClipboardQuery::parse("test/ exe.txt").matches(&entry, false));
+        assert!(!picker_row(&entry, 0).contains(directional_control));
+        assert!(matches!(entry, ClipboardEntry::Text { text, .. } if text == source));
+    }
+
+    #[test]
     fn preview_stops_consuming_once_the_ellipsis_is_decided() {
         let exact = "x".repeat(MAX_PREVIEW_CHARS);
         assert_eq!(preview(&exact), exact);
@@ -2169,6 +2321,52 @@ mod tests {
         assert!(!preview(&source).contains("Notes"));
         assert!(picker_row(&entry, 0).ends_with(&preview(&source)));
         assert!(matches!(&entry, ClipboardEntry::Text { text, .. } if text == &source));
+    }
+
+    #[test]
+    fn composed_and_decomposed_phrases_map_back_to_the_original_bytes() {
+        // The long prefix changes byte length under lowercasing and NFC.
+        // The mixed forms force normalization even after trying NFD.
+        let prefix = "İ一e\u{301}\t  \n".repeat(100);
+        for (original, query) in [
+            ("Été", "e\u{301}te\u{301}"),
+            ("E\u{301}TE\u{301}", "été"),
+            ("ÖtÉ\n  Cafe\u{301}\t\t中文", "öté café 中文"),
+            ("한글\tCafe\u{301}", "한글 café"),
+            ("한글", "한글"),
+            ("한글", "한글"),
+        ] {
+            let source = format!("{prefix}{original}!");
+            let stored = copy(&text_entry(&source), true);
+            let filter = ClipboardQuery::parse(&format!("is:pinned {query}"));
+            assert_eq!(
+                text_match(&source, &filter.phrase),
+                Some(prefix.len()),
+                "{query}"
+            );
+            for _ in 0..2 {
+                let row = filter.picker_row(&stored, 0).unwrap();
+                assert_eq!(row.detail_start, prefix.len(), "{query}");
+                assert!(row.text.ends_with(&format!("{}!", preview(original))));
+            }
+            assert!(!preview(&source).contains(original));
+            assert!(matches!(stored.payload, ClipboardEntry::Text { text, .. } if text == source));
+        }
+    }
+
+    #[test]
+    fn unicode_misses_cache_only_facts_about_the_immutable_copy() {
+        let source = "项目 公告 ".repeat(2_000);
+        let copy = copy(&text_entry(&source), false);
+        let hits = |query| ClipboardQuery::parse(query).picker_row(&copy, 0);
+        assert!(hits("is:pinned 未知").is_none());
+        assert!(copy.search.already_lower.get().is_none());
+        assert!(hits("未知").is_none());
+        assert_eq!(copy.search.already_lower.get(), Some(&true));
+        assert_eq!(copy.search.composed_prefix.get(), Some(&source.len()));
+        assert!(hits("收件箱").is_none());
+        assert!(hits("公告").is_some());
+        assert!(!format!("{:?}", copy.search).contains("公告"));
     }
 
     #[test]

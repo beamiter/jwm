@@ -271,15 +271,18 @@ press arms, second deletes — the pointer twin of `d`).
 The filter bar mirrors the launcher's, caret included, and starts empty on
 every open. Row numbers keep their history positions, so a filtered list
 shows gaps; with nothing matching, the panel says so instead of going blank.
-The filter accepts up to 256 Unicode characters; remove characters to enter
-more after reaching the limit. Clipboard payload limits are separate.
+The filter accepts up to 256 Unicode code points. Remove characters to
+enter more after reaching the limit. Clipboard payload limits are separate.
 
 Search covers the full text, including the part beyond the preview. When
 a match would be hidden, the picker shows a short excerpt around it with
 an ellipsis for omitted text. Clearing the query restores the original
-previews. IPC previews always show the original prefix.
+previews. IPC previews always show the original prefix. Excerpts keep
+combining accents and joined emoji together at the truncation point.
 
-A space matches a run of whitespace or control characters, so
+Searching for `café` finds the word whether the accent is part of the
+letter or a separate combining mark. A space matches a run of whitespace,
+control characters or hidden text direction overrides, so
 `project notes` finds those words on consecutive lines or separated
 by tabs. Leading and trailing spaces still count. The preview uses
 the same separators, and copying the entry back preserves every

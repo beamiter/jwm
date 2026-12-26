@@ -17,6 +17,7 @@ pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
 pub(crate) use launcher_results::detail_line;
 
+use super::search_terms::{compose_key, lowercase_key};
 use crate::backend::api::{AppearanceScope, ClipboardScope};
 use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
@@ -35,15 +36,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// any query the single-line panels can display usefully.
 const MAX_SHELL_QUERY_CHARS: usize = 256;
 
-/// XKB delivers one scalar at a time. Erase the entire last displayed
-/// character, including its combining marks, modifiers and joiners.
-pub(super) fn pop_shell_query(query: &mut String) -> bool {
-    let Some((start, _)) = query.grapheme_indices(true).next_back() else {
-        return false;
-    };
-    query.truncate(start);
-    true
-}
+pub(super) use super::search_terms::pop_grapheme as pop_shell_query;
 
 pub(super) fn delete_last_query_word(query: &mut String) {
     // Keep the shell's whitespace rule even for paths and CJK phrases.
@@ -149,7 +142,7 @@ impl LaunchEntry {
             icon,
             desktop_id: None,
             startup_wm_class: None,
-            search,
+            search: compose_key(search),
             aliases: Vec::new(),
             sort_key,
         }
@@ -2019,7 +2012,7 @@ impl SystemUiState {
             return false;
         };
         let mode = if restore_targets.is_some() {
-            QueryMode::Restore(query.trim().to_lowercase())
+            QueryMode::Restore(lowercase_key(query.trim()))
         } else {
             super::launcher::parse_query(query)
         };
@@ -2675,7 +2668,7 @@ impl SystemUiState {
             ListKind::Notifications(view)
         };
         let query = search.unwrap_or_default();
-        let normalized = query.to_lowercase();
+        let normalized = lowercase_key(&query);
         let filter = super::notifications::NotificationSearch::parse(&normalized);
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = records
@@ -5711,12 +5704,12 @@ impl SystemUiState {
                 if !query_history.push(query, ch) {
                     return;
                 }
-                // Only the last word can narrow the current view. A Unicode
-                // lowercase mapping can change earlier characters (ΟΣ → ΟΣΑ),
-                // so fall through to a full search if the prefix changed.
-                let normalized = query.to_lowercase();
+                // A new accent can change the previous letter. Lowercasing
+                // Greek can change an earlier sigma too. Rebuild from the
+                // full catalog if the normalized prefix changed.
+                let normalized = lowercase_key(query);
                 if let Some(source) = source_rows.as_deref()
-                    && normalized.starts_with(&query[..end].to_lowercase())
+                    && normalized.starts_with(&lowercase_key(&query[..end]))
                 {
                     *list_scroll = None;
                     if !ch.is_whitespace()
@@ -7732,7 +7725,7 @@ impl SystemUiState {
                 query,
                 ..
             } => {
-                let normalized = query.to_lowercase();
+                let normalized = lowercase_key(query);
                 let words: Vec<_> = normalized.split_whitespace().collect();
                 filter_library_rows(rows, selected, Some(source), &words, *kind);
             }
@@ -8338,7 +8331,7 @@ impl<'a> DesktopLabels<'a> {
             return (label, self.aliases);
         }
         let mut aliases = self.aliases;
-        let primary = label.to_lowercase();
+        let primary = lowercase_key(&label);
         aliases.retain(|s| s != &primary && !preferred.contains(s));
         preferred.extend(
             aliases
@@ -8351,7 +8344,7 @@ impl<'a> DesktopLabels<'a> {
 
 fn push_desktop_alias(aliases: &mut Vec<String>, value: String) {
     if aliases.len() < MAX_DESKTOP_SEARCH_ALIASES {
-        let value = value.trim().to_lowercase();
+        let value = lowercase_key(value.trim());
         if !value.is_empty() && !aliases.contains(&value) {
             aliases.push(value);
         }
@@ -9285,6 +9278,33 @@ mod tests {
         let before = panel.media_library_paths(false);
         panel.refresh_media_library(SystemUiState::media_library(MediaKind::Video, None, false));
         assert_eq!(panel.media_library_paths(false), before);
+    }
+
+    #[test]
+    fn an_accent_can_restore_a_media_row_hidden_by_the_previous_letter() {
+        use crate::jwm::features::media_library::MediaKind;
+        let mut panel = SystemUiState::media_library(
+            MediaKind::Music,
+            Some(&media_catalog(&["Café", "Cafe", "Cafe\u{301}"])),
+            false,
+        );
+        for ch in "cafe".chars() {
+            panel.push_char(ch);
+        }
+        assert!(
+            !panel
+                .media_library_paths(true)
+                .contains(&"/Music/Café.flac".to_owned())
+        );
+        panel.push_char('\u{301}');
+        let paths = panel.media_library_paths(true);
+        assert_eq!(paths.len(), 2);
+        for name in ["Café", "Cafe\u{301}"] {
+            assert!(paths.contains(&format!("/Music/{name}.flac")));
+        }
+        assert_eq!(panel.overlay_parts().query.as_deref(), Some("cafe\u{301}"));
+        panel.backspace();
+        assert_eq!(panel.media_library_paths(true).len(), 3);
     }
 
     /// Every byte a secret buffer owns, spare capacity included.
@@ -11781,6 +11801,29 @@ mod tests {
     }
 
     #[test]
+    fn notification_fields_match_canonical_equivalents_including_exclusions() {
+        use crate::jwm::features::notifications::{NotificationCenter, NotificationRequest};
+        let mut center = NotificationCenter::new();
+        let id = center.push(
+            &NotificationRequest {
+                app: "Me\u{301}mo".into(),
+                summary: "Dernier été".into(),
+                body: "한글".into(),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        let result = |query: &str| {
+            SystemUiState::notification_rows(&center, 2_000, Some(query.into()))
+                .selected_notification_cursor()
+                .map(|(id, _)| id)
+        };
+        assert_eq!(result("app:mémo title:e\u{301}té body:한글"), Some(id));
+        assert_eq!(result("app:mémo -title:e\u{301}té"), None);
+    }
+
+    #[test]
     fn notification_filter_never_arms_a_neighbor_after_live_replacement() {
         use crate::jwm::features::notifications::{
             NotificationCenter, NotificationRequest, parse_action_args,
@@ -12929,7 +12972,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
         assert_eq!(entries[0].sort_key, "éditeur %k");
         let entries: Arc<[LaunchEntry]> = entries.into();
-        for query in ["éditeur", "original", "writer"] {
+        for query in ["éditeur", "e\u{301}diteur", "original", "writer"] {
             let mut state = launcher_with(&[], "");
             state.set_launcher_entries(Arc::clone(&entries));
             for ch in query.chars() {
@@ -14641,6 +14684,32 @@ Keywords=action-only;
             on_selected_monitor: true,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn launcher_normalizes_search_keys_only_and_keeps_raw_arguments() {
+        let name = "Cafe\u{301}";
+        let search = |query: &str| {
+            let mut state = launcher_with_windows(
+                &[(name, false), ("editor", false)],
+                &[test_window(name, "Éditeur")],
+                "",
+            );
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            state
+        };
+        let choice = search("apps:café").selected_launch().unwrap();
+        assert_eq!(choice.id, name);
+        assert_eq!(choice.command, [name]);
+        let window = search("windows:title:café class:e\u{301}diteur");
+        assert_eq!(window.selected_window(), Some(42));
+        let command = search(&format!("> editor '/tmp/{name} File'"));
+        assert_eq!(
+            command.launcher_command().unwrap(),
+            ["editor", "/tmp/Cafe\u{301} File"]
+        );
     }
 
     #[test]

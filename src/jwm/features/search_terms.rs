@@ -1,5 +1,38 @@
-//! Shared grammar for window and notification searches. Each picker
-//! defines its own fields. Incomplete terms must leave no actionable row.
+//! Shared search keys and grammar. Each picker defines its own fields.
+//! Incomplete terms must leave no actionable row.
+
+use icu_normalizer::ComposingNormalizerBorrowed;
+use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) const NFC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfc();
+
+/// Canonical composition only. Preserve compatibility distinctions such
+/// as full-width punctuation. Never use a search key as command input,
+/// a path, an identifier or a clipboard payload.
+pub(super) fn compose_key(text: String) -> String {
+    if text.is_ascii() {
+        return text;
+    }
+    match NFC.normalize(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(normalized) => normalized,
+    }
+}
+
+pub(super) fn lowercase_key(text: &str) -> String {
+    compose_key(text.to_lowercase())
+}
+
+/// Shell editing and preview truncation both work on a displayed character,
+/// including its combining marks, emoji modifiers and joiners.
+pub(super) fn pop_grapheme(text: &mut String) -> bool {
+    let Some((start, _)) = text.grapheme_indices(true).next_back() else {
+        return false;
+    };
+    text.truncate(start);
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Term<'a, F> {

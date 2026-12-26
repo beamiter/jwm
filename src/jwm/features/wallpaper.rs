@@ -1055,11 +1055,12 @@ fn select_wallpapers_counted(
 /// Search both the filename/path and the human-readable effect name. Tokens
 /// are normalized once per query; a multiword search can match in any order.
 pub(crate) fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
+    use super::search_terms::lowercase_key;
     if let Some(id) = key.strip_prefix(sky_catalog::PREFIX) {
         if words.is_empty() {
             return false;
         }
-        let folded = label.to_lowercase();
+        let folded = lowercase_key(label);
         let compact = folded.replace(' ', "");
         return words.iter().all(|word| {
             id.get(..word.len())
@@ -1082,13 +1083,13 @@ pub(crate) fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
     {
         return true;
     }
-    let key = key.to_lowercase();
+    let key = lowercase_key(key);
     let mut folded_label = None;
     words.iter().all(|word| {
         key.contains(word)
             || aliases.contains(word)
             || folded_label
-                .get_or_insert_with(|| label.to_lowercase())
+                .get_or_insert_with(|| lowercase_key(label))
                 .contains(word)
     })
 }

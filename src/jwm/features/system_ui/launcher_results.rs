@@ -904,7 +904,7 @@ impl SystemUiState {
         *selected = 0;
         let (mode, details) = if restore_targets.is_some() {
             (
-                launcher::QueryMode::Restore(query.trim().to_lowercase()),
+                launcher::QueryMode::Restore(super::lowercase_key(query.trim())),
                 None,
             )
         } else {

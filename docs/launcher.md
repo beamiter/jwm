@@ -33,6 +33,12 @@ Search and command input accept up to 256 Unicode code points. Press
 `Backspace` once to remove a whole character, including a letter with
 combining accents or an emoji made of several code points.
 
+Searching for `Café` also finds a name written with an `e` and a separate
+combining acute accent. The launcher compares equivalent Unicode forms
+without changing the original name, file path or command arguments.
+Wallpaper, music, video, notification and clipboard searches also recognize
+these spellings.
+
 Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
 whitespace. Press `Ctrl+U` or click the × at the right of a nonempty field to
 clear the search and keep typing. A word ends at Unicode whitespace.
