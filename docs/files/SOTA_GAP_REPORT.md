@@ -17,7 +17,8 @@
 | 崩溃记录 | `copy_journal.rs` 的 Prepared/Published 观察、managed journal、`move_intent` 审查与存储 | 对应 core 单元测试与 ext4 测试工具 | 每个可恢复阶段的明确恢复路径，10000 次随机故障、1000 次竞争、1000 次恢复；元数据吻合只构成观察证据 |
 | 文件身份和权限 | `DirectoryHandle`、设备/inode 观察、nofollow、基于持有 FD 的权限修改、GTK 权限矩阵 | [权限安全验收](../files-permissions-security-acceptance-2026-12-01.md)记录普通 UID 的 10 项通过及基线 3 项错误目标变更复现 | 原生 GTK 执行在该报告中待运行，跨内核/procfs 能力、ACL 编辑、锁信息、特殊权限位编辑及统一安全矩阵 |
 | 预览 | 有界文本、位图、缩放 JPEG、缓存/预取、EXIF、波形与归档条目预览，查找和图片导航 | core preview 测试、`preview_race.py`、像素回归工具、GTK held-completion 测试 | 统一 handler 协议和解码进程隔离、超时/内存硬限，PDF/视频/Office/Hex、SVG/HEIC/RAW 等格式覆盖 |
-| 文件管理工作流 | 多窗口、标签、书签、会话、路径补全、目录对照、哈希比较、批量改名、大小统计、ZIP/TAR 操作 | GTK 原生 acceptance 模块和 core rename/archive 测试 | 两个可写独立导航栏，正则/日期改名，持久标签/颜色，完整空间可视化和统一任务中心 |
+| 文件管理工作流 | 多窗口、标签、书签、会话、路径补全、目录对照、哈希比较、批量改名、大小统计、ZIP/TAR 操作 | GTK 原生 acceptance 模块和 core rename/archive 测试 | 两个可写独立导航栏，正则/日期改名，持久标签/颜色和统一任务中心 |
+| [本地空间工具](STORAGE_TOOLS.md) | `Alt+U` 按目录与文件类型比较逻辑大小、已分配块；`Alt+D` 只读查重并定位原生名称 | [私有 GTK 验收](../../crates/jwm_files/src/ui_upgrade_acceptance/storage.rs) 覆盖稀疏文件、取消、分组浏览、部分结果与替换后的定位拒绝，另有 Core 的硬链接和完整摘要测试 | 多种文件系统与真实硬件的性能矩阵，物理设备弹出验证，压缩与共享区块的独占成本 |
 | 索引与搜索 | 内存 SQLite FTS5 文件名索引保留原始名称字节；另有显式启用、可撤销、按文档类型筛选的持久正文索引 | [隔离 X11 的 10K/100K 文件名搜索对比](../../docs/benchmarks/files-search/2026-12-02/ci-46915381526/README.md)；正文索引入口与源码边界见 [验收矩阵](SOTA_ACCEPTANCE_MATRIX.json) | 扩展日期/大小/标签结构化查询、自定义排除与资源策略、正文持续更新、语义检索；正文索引和真实桌面未纳入上述性能排名 |
 | Provider/VFS | `Location::Local(PathBuf)` 与本地 provider，GIO 原生挂载/弹出入口 | 本地 provider 测试、device release 和 ext4 工具 | SFTP/SMB/WebDAV/GVfs/Archive 统一 location，capabilities、认证、断线/取消、跨 provider 操作和缓存一致性 |
 | 桌面集成 | FileManager1、GIO 打开、desktop entry、URI 拖放、默认关联事务及持久关闭/恢复 | [默认管理器设计与回执](../jwm-files-default-manager-design.md)、两份 session defaults JSON、X11/Wayland/portal smoke | GNOME/Plasma/Xfce/JWM 的真实会话矩阵，GTK/Qt/Electron/浏览器及登录/升级/卸载/掉电生命周期 |
