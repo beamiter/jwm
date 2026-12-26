@@ -5,7 +5,9 @@ use super::{
     ControlKind, LaunchEntry, LauncherControl, LauncherReturn, LauncherRow, OverlayParts,
     SystemUiState,
 };
-use crate::backend::api::{CalculatorVisual, LauncherScope, PickerDetail};
+use crate::backend::api::{
+    CalculatorVisual, ClockAnswer, LauncherScope, MeetingAction, PickerDetail,
+};
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
@@ -18,6 +20,7 @@ pub enum LauncherInline {
         unit: Option<&'static str>,
         weekday: Option<chrono::Weekday>,
         visual: Option<Box<CalculatorVisual>>,
+        meeting_minutes: i32,
         detail: Option<Box<PickerDetail>>,
     },
     CalculatorHint(&'static str),
@@ -29,6 +32,20 @@ fn executable_file(program: &str) -> bool {
     Path::new(program)
         .metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn meeting_text(rows: &[ClockAnswer]) -> String {
+    rows.iter()
+        .map(|row| {
+            format!(
+                "{} {} {}",
+                row.city,
+                row.time.format("%F %H:%M"),
+                row.offset
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl LauncherInline {
@@ -53,6 +70,7 @@ impl LauncherInline {
             }),
             result,
             unit,
+            meeting_minutes: 0,
             visual: match mode {
                 QueryMode::WorldTime(answer) => {
                     Some(Box::new(CalculatorVisual::Clock(answer.clone())))
@@ -74,20 +92,7 @@ impl LauncherInline {
                 format!("{} {}", answer.time.format("%F %H:%M"), answer.offset),
                 None,
             )),
-            QueryMode::Meeting(rows) => Some(calculation(
-                rows.iter()
-                    .map(|row| {
-                        format!(
-                            "{} {} {}",
-                            row.city,
-                            row.time.format("%F %H:%M"),
-                            row.offset
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                None,
-            )),
+            QueryMode::Meeting(rows) => Some(calculation(meeting_text(rows), None)),
             QueryMode::DateSpan(days) => Some(calculation(
                 days.to_string(),
                 Some(if days.abs() == 1 { "day" } else { "days" }),
@@ -123,10 +128,12 @@ impl LauncherInline {
     }
 
     pub(super) fn parts(&self, query: &str) -> OverlayParts {
+        let shifted;
         let (title, item, hint) = match self {
             Self::Calculation {
                 result,
                 visual: Some(visual),
+                meeting_minutes,
                 ..
             } => match visual.as_ref() {
                 CalculatorVisual::Clock(_) => (
@@ -135,12 +142,24 @@ impl LauncherInline {
                     "Click/Enter  copy time    Esc  close",
                 ),
                 CalculatorVisual::Meeting(rows) => (
-                    "Meeting planner",
+                    if *meeting_minutes == 0 {
+                        "Meeting planner"
+                    } else {
+                        let minutes = meeting_minutes.abs();
+                        let sign = if *meeting_minutes < 0 { "-" } else { "+" };
+                        let label = match (minutes / 60, minutes % 60) {
+                            (0, m) => format!("{m} min"),
+                            (h, 0) => format!("{h} h"),
+                            (h, m) => format!("{h} h {m} min"),
+                        };
+                        shifted = format!("{sign}{label}  ·  Meeting planner");
+                        &shifted
+                    },
                     rows.iter()
                         .map(|row| format!("{} {}", row.city, row.short_time(&rows[0])))
                         .collect::<Vec<_>>()
                         .join(" · "),
-                    "Click/Enter  copy all    Esc  close",
+                    "Enter  Copy all",
                 ),
                 CalculatorVisual::Contrast(answer) => (
                     "Color contrast",
@@ -403,6 +422,53 @@ impl SystemUiState {
             return None;
         };
         launcher_return.take()
+    }
+
+    pub(crate) fn has_meeting(&self) -> bool {
+        matches!(
+            self,
+            Self::Launcher {
+                inline: Some(LauncherInline::Calculation { visual: Some(visual), .. }),
+                restore_targets: None,
+                ..
+            } if matches!(visual.as_ref(), CalculatorVisual::Meeting(_))
+        )
+    }
+
+    /// Keep the typed reference intact. Refreshes reuse this exact snapshot;
+    /// editing the query builds a new calculation at its original instant.
+    pub(crate) fn adjust_meeting(&mut self, action: MeetingAction, hour: bool) -> bool {
+        let Self::Launcher {
+            inline:
+                Some(LauncherInline::Calculation {
+                    result,
+                    visual: Some(visual),
+                    meeting_minutes,
+                    ..
+                }),
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let CalculatorVisual::Meeting(rows) = visual.as_mut() else {
+            return false;
+        };
+        let step = if hour { 60 } else { 15 };
+        let delta = match action {
+            MeetingAction::Earlier => -step,
+            MeetingAction::Later => step,
+            MeetingAction::Reset if *meeting_minutes == 0 => return false,
+            MeetingAction::Reset => -*meeting_minutes,
+        };
+        let Some(next) = ClockAnswer::shift_meeting(rows, delta) else {
+            return false;
+        };
+        *result = meeting_text(&next);
+        *meeting_minutes += delta;
+        *rows = next;
+        true
     }
 
     pub(crate) fn calculator_visual(&self) -> Option<CalculatorVisual> {

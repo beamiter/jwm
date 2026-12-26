@@ -285,6 +285,12 @@ def run_case(binary, backend, work, children):
     wait(lambda: query("get_status")["expose"]["matches"] == 1, "one title")
     xdo("key", "ctrl+Tab")
     wait(lambda: query("get_status")["expose"]["matches"] == 3, "all Study windows")
+    previous = selected()
+    xdo("key", "F2", "Right", "Tab")
+    wait(lambda: query("get_status")["expose"]["matches"] == 2, "compare two Study windows")
+    require(selected() == previous, "comparing changed focus")
+    xdo("key", "Escape")
+    wait(lambda: query("get_status")["expose"]["matches"] == 3, "restore Study grid")
     xdo("type", "--clearmodifiers", "--delay", 40, "zzzz")
     wait(lambda: query("get_status")["expose"]["matches"] == 0, "empty application")
     xdo("key", "Return", "ctrl+Tab")
@@ -525,6 +531,13 @@ def run_case(binary, backend, work, children):
     xdo("key", "space", "shift+Down", "Return")
     wait(lambda: query("get_clipboard")["entries"][0]["preview"] == end,
          "calendar returned to single date")
+    day = datetime.date.fromisoformat(end)
+    monday = day - datetime.timedelta(days=day.weekday())
+    week = f"{monday}/{monday + datetime.timedelta(days=6)}"
+    xdo("key", "w", "ctrl+Down", "ctrl+Up")
+    require(query("get_clipboard")["entries"][0]["preview"] == end, "week copied before Enter")
+    xdo("key", "Return")
+    wait(lambda: query("get_clipboard")["entries"][0]["preview"] == week, "whole ISO week")
     xdo("key", "Escape")
     wait(lambda: not panel(), "close calendar")
 
@@ -533,7 +546,8 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "keybindings", "shortcut guide")
     xdo("key", "End", "Page_Up", "Home")
     xdo("type", "--clearmodifiers", "--delay", 40, "ctrl+alt+v")
-    xdo("key", "Return")
+    xdo("key", "ctrl+Tab", "Return", "ctrl+shift+Tab", "Return")
+    require(query("get_clipboard")["entries"][0]["preview"] == week, "shortcut changed clipboard")
     require(panel() == "keybindings", "shortcut lookup dismissed the guide")
     xdo("key", "ctrl+u", "Escape")
     wait(lambda: not panel(), "close shortcut guide")
@@ -561,7 +575,7 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "launcher", "date calculator")
     xdo("type", "--clearmodifiers", "--delay", 40, "date: 2023-02-29")
     xdo("key", "Return")
-    require(panel() == "launcher" and newest() in expected, "invalid date replaced clipboard")
+    require(panel() == "launcher" and newest() == week, "invalid date replaced clipboard")
     xdo("key", "ctrl+u")
     xdo("type", "--clearmodifiers", "--delay", 40, "date: 2024-03-01 - 1d")
     xdo("key", "Return")
@@ -580,9 +594,11 @@ def run_case(binary, backend, work, children):
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "meeting planner")
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-01-03 9:00 UTC to Tokyo, Paris")
+    xdo("key", "shift+Left", "Home", "Right")
+    require(newest() == "2026-07-15 09:30 +09:00", "time adjustment copied before Enter")
     xdo("key", "Return")
     wait(lambda: not panel() and newest().startswith(
-        "UTC 2026-01-03 09:00 +00:00 Tokyo 2026-01-03 18:00 +09:00 Paris"
+        "UTC 2026-01-03 09:15 +00:00 Tokyo 2026-01-03 18:15 +09:00 Paris"
     ), "meeting cities in query order")
 
     xdo("key", "alt+r")
@@ -662,9 +678,9 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
-                print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose, "
+                print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose comparison, "
                       "app isolation, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
-                      "date ranges, world clock, meetings, color contrast, clipboard separators, shortcuts, "
+                      "date ranges and weeks, world clock, meeting shifts, color contrast, clipboard separators, shortcut categories, "
                       "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"

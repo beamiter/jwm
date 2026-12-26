@@ -68,11 +68,12 @@ not a new tiling paradigm and not a feature-count race.
 
 | Task | How to do it |
 | --- | --- |
-| [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
-| [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. **Enter** copies the full schedule. |
+| [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
+| [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
 | [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 17:30 Los Angeles to Tokyo` or `时间：明天 09:00 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
+| [Compare two windows](docs/expose.md#compare-two-live-windows) | In **Alt+E**, press **F2** or **Shift+click** a window to hold it in view. Use the arrows to compare it with other matches. **Esc** restores the grid. |
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Isolate an app while switching](docs/window-switcher.md#isolate-the-highlighted-app) | Hold **Alt** in **Alt+Tab**. Highlight a window and press **F2** to see only that app. Press **F2** again to restore all matches. |
 | [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **F1**, **F2** and **F3** choose newlines, spaces or commas. **Enter** copies the marked texts in order. |
@@ -91,6 +92,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Read one sender’s notifications](docs/notifications.md#browse-one-sender) | In **Alt+F11**, press **F4** on a message, then type to search that sender. **Esc** restores the previous view. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
+| [Copy a whole week](docs/calendar.md#select-a-whole-week) | In **Alt+F9**, press **W** or click a week number. Use **Ctrl+Up** or **Ctrl+Down** to change weeks and **Enter** to copy the range. |
 | [Browse a year](docs/calendar.md#browse-a-year) | In **Alt+F9**, press **Y** or click the month heading. Move with the arrow keys, use **Enter** to open a month or **Esc** to go back. |
 | [Copy a date range](docs/calendar.md#copy-a-date-range) | In **Alt+F9**, press **Space** to mark a date, then use **Shift** with the arrow keys to extend the range. **Enter** copies both dates in chronological order. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |

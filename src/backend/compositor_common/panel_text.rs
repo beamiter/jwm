@@ -395,6 +395,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let title_width = overlay
         .notices()
         .map_or(content_width, |board| board.metrics.title_width());
+    let footer = panel::FooterKind::for_overlay(overlay);
     let mut scope_labels = overlay
         .search_tabs
         .and_then(|tabs| picker::scope_labels(tabs, &description, scale, ui))
@@ -404,6 +405,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             })
         })
         .or(film_title);
+    if footer == panel::FooterKind::Meeting {
+        scope_labels = clock::heading(overlay, title_width, &description, size, scale, ui);
+    }
     if overlay.tags_grid.is_some()
         && let Some(query) = overlay.query.as_deref()
     {
@@ -566,7 +570,6 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     };
     // The footer uses a full-text fallback on extremely narrow displays.
     // Never abbreviate a destructive decision to an ambiguous ellipsis.
-    let footer = panel::FooterKind::for_overlay(overlay);
     let submit;
     let labels = if let Some(prompt) = overlay.password_prompt {
         submit = format!("{}  Enter", prompt.submit);
@@ -575,6 +578,13 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             (submit.as_str(), prompt.submit),
             ("", ""),
         ]
+    } else if footer == panel::FooterKind::Meeting {
+        use crate::backend::api::MeetingAction;
+        MeetingAction::ALL.map(|action| match action {
+            MeetingAction::Earlier => ("15 min earlier", "-15 m"),
+            MeetingAction::Reset => ("Reset time", "Reset"),
+            MeetingAction::Later => ("15 min later", "+15 m"),
+        })
     } else {
         [
             ("Revert  Esc", "Revert"),

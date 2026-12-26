@@ -78,6 +78,10 @@ pub(crate) fn expose_grid_cols(n: usize, screen_w: f32, screen_h: f32) -> u32 {
     } else {
         1.0
     };
+    // Two landscape thumbnails are legible stacked on portrait displays.
+    if n == 2 && screen_w < screen_h {
+        return 1;
+    }
     let screen_aspect = screen_w / screen_h.max(1.0);
     let max_cols = u32::try_from(n).unwrap_or(u32::MAX).max(1);
     (((n as f32 * screen_aspect).sqrt()).ceil() as u32).clamp(1, max_cols)
@@ -778,6 +782,7 @@ mod tests {
         for (n, screen_w, screen_h) in [
             (1usize, 1920.0f32, 1080.0f32),
             (2, 1920.0, 1080.0),
+            (2, 400.0, 570.0),
             (3, 1920.0, 1080.0),
             (5, 1920.0, 1080.0),
             (7, 1080.0, 1920.0),

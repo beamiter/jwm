@@ -461,6 +461,7 @@ impl<C: CompositorConnection> Compositor<C> {
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::SwitcherApp) => SystemUiHitTarget::SwitcherApp,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
+            Some(Hit::Meeting(action)) => SystemUiHitTarget::Meeting(action),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::Prompt(action)) => SystemUiHitTarget::Prompt(action),
             Some(Hit::Calendar(action)) => SystemUiHitTarget::Calendar(action),

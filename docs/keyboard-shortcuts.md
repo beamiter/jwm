@@ -14,10 +14,33 @@ the guide open. To use a shortcut, close the guide with **Esc** first.
 | `swipe left` | Configured leftward swipes |
 | `show_keybindings` | The guide's own configured shortcut |
 
-The count above the search field updates as you type. A single word
-supports fuzzy search. With several words, each must appear in the
-action, keys or search aliases. For example, `audio recording` narrows
-the list to actions containing both words.
+## Browse shortcut groups
+
+Click **Windows**, **Workspaces**, **Layouts**, **Apps**, **System** or
+**Gestures** to browse a group. **Ctrl+Tab** moves to the next group and
+**Ctrl+Shift+Tab** moves back. On compact displays, click the arrows beside
+the current group. A custom panel or screenshot binding keeps its key.
+
+Switching groups keeps the query and starts at the top of the results.
+For example, type `ctrl+alt+v` in **Windows** and choose **Apps** to find
+the default clipboard shortcut. Use **All** to search across groups.
+**Ctrl+U** or the clear button removes the query and keeps the group.
+
+**Workspaces** includes generated workspace numbers and monitor navigation.
+**Layouts** contains tiling and sizing commands. **Apps** includes app
+launchers, the clipboard and the calendar. **System** includes capture,
+sound and session controls. Two-step shortcuts follow the action they run.
+**Gestures** lists configured swipes, even those that switch windows or
+workspaces. Try `swipe left` there. With the default gestures, three fingers
+go to the previous workspace and four switch windows backward.
+
+## Search and browse results
+
+When space permits, the count above the search field shows matches
+within the current group. A single word supports fuzzy search. With
+several words, each must appear in the action, keys or search aliases.
+For example, `audio recording` narrows the list to actions containing both
+words.
 
 The guide uses the active configuration, including custom bindings,
 fallbacks for older configurations, generated workspace keys, leader

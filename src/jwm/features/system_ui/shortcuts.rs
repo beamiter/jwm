@@ -1,13 +1,107 @@
 //! The guide describes configured bindings without ever dispatching them.
 use super::SystemUiState;
-use crate::backend::api::ShortcutRow;
+use crate::backend::api::{ShortcutRow, ShortcutScope};
 use crate::backend::compositor_common::system_ui_panel::ShortcutLayout;
 use crate::jwm::features::launcher::fuzzy_score;
 use std::cmp::Reverse;
 
 pub(super) const NO_MATCH: &str = "No matching shortcuts";
 
+impl ShortcutScope {
+    // Decide before generating a display name. For example, a custom
+    // launcher named "layout" is still an app and its leader keys may vary.
+    pub(crate) fn for_binding(function: &str) -> Self {
+        match function {
+            "app_launcher" | "spawn" | "music_player" | "video_player" | "eva_toggle"
+            | "eva_wake_toggle" | "calendar" | "clipboard_picker" | "wallpaper_picker" => {
+                Self::Apps
+            }
+            "view"
+            | "tag"
+            | "toggleview"
+            | "toggletag"
+            | "tagmon"
+            | "tagmon_to_tag"
+            | "focusmon"
+            | "focusmon_tag"
+            | "swapmon"
+            | "swap_monitors"
+            | "loopview"
+            | "toggle_tags_overview" => Self::Workspaces,
+            "setlayout"
+            | "lastlayout"
+            | "cyclelayout"
+            | "layout_picker"
+            | "setmfact"
+            | "setgaps"
+            | "setcfact"
+            | "incnmaster"
+            | "movestack"
+            | "zoom"
+            | "resize_horizontal"
+            | "resize_vertical"
+            | "reset_layout_size"
+            | "toggle_spawn_placement" => Self::Layouts,
+            f if f.starts_with("scrolling_") => Self::Layouts,
+            "focusstack"
+            | "killclient"
+            | "minimize"
+            | "restore_preview"
+            | "show_desktop"
+            | "toggle_shortcut_passthrough"
+            | "snap_window"
+            | "togglefloating"
+            | "window_switcher"
+            | "application_switcher"
+            | "movemouse"
+            | "resizemouse"
+            | "resizemouse_float"
+            | "togglesticky"
+            | "togglescratchpad"
+            | "togglepip"
+            | "togglemaximize"
+            | "toggle_overview"
+            | "cycle_overview"
+            | "toggle_peek"
+            | "toggle_expose" => Self::Windows,
+            f if f.starts_with("snap_pair_") => Self::Windows,
+            _ => Self::System,
+        }
+    }
+}
+
 impl SystemUiState {
+    pub(crate) fn shortcut_scope(&self) -> Option<ShortcutScope> {
+        match self {
+            Self::Info { scope, .. } => *scope,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_shortcut_scope(&mut self, next: ShortcutScope) -> bool {
+        let Self::Info {
+            scope: Some(scope), ..
+        } = self
+        else {
+            return false;
+        };
+        if *scope == next {
+            return false;
+        }
+        *scope = next;
+        self.refresh_matches();
+        true
+    }
+
+    pub(super) fn shortcut_empty_message(&self) -> String {
+        match self.shortcut_scope() {
+            Some(ShortcutScope::All) | None => NO_MATCH.into(),
+            Some(scope) if self.has_search_query() => format!("No matches in {}", scope.label()),
+            Some(ShortcutScope::Gestures) => "No swipes configured".into(),
+            Some(scope) => format!("No shortcuts in {}", scope.label()),
+        }
+    }
+
     pub(crate) fn fit_shortcuts(&mut self, viewport: [f32; 2], font: f32) {
         let Self::Info {
             visible_rows,
@@ -34,7 +128,8 @@ impl SystemUiState {
         if matches.is_empty() {
             return vec![ShortcutRow {
                 keys: String::new(),
-                action: NO_MATCH.into(),
+                action: self.shortcut_empty_message(),
+                scope: self.shortcut_scope().unwrap_or(ShortcutScope::All),
             }];
         }
         let slice = self.pointer_list_slice().expect("shortcut window");
@@ -79,6 +174,19 @@ impl ShortcutRow {
             "togglebar" => "Toggle status bar".to_owned(),
             "togglefloating" => "Toggle floating window".to_owned(),
             "togglemaximize" => "Toggle maximized window".to_owned(),
+            "togglepip" => "Toggle picture-in-picture".to_owned(),
+            "togglesticky" => "Show window on all workspaces".to_owned(),
+            "window_switcher" => "Switch windows".to_owned(),
+            "application_switcher" => "Switch within an app".to_owned(),
+            "window_switcher next" => "Switch windows forward".to_owned(),
+            "window_switcher previous" => "Switch windows backward".to_owned(),
+            "application_switcher next" => "Next window in this app".to_owned(),
+            "application_switcher previous" => "Previous window in this app".to_owned(),
+            "loopview previous" => "Previous workspace".to_owned(),
+            "loopview next" => "Next workspace".to_owned(),
+            "focusmon next" => "Focus next monitor".to_owned(),
+            "focusmon previous" => "Focus previous monitor".to_owned(),
+            "minimize" => "Minimize window".to_owned(),
             "killclient" => "Close window".to_owned(),
             "zoom" => "Promote window to master".to_owned(),
             "snap_window maximize" => "Maximize or restore window".to_owned(),
@@ -98,6 +206,14 @@ impl ShortcutRow {
             "toggle_recording" => "Start or stop screen recording".to_owned(),
             "toggle_audio_recording" => "Start or stop audio recording".to_owned(),
             "show_keybindings" => "Keyboard shortcuts".to_owned(),
+            s if s.starts_with("view tag ") && s.ends_with("on next monitor") => {
+                s.replacen("tag", "workspace", 1)
+            }
+            s if s.starts_with("send to tag ") => s.replacen("tag", "workspace", 1),
+            s if s.starts_with("view tag 1-") => "Switch to workspace".to_owned(),
+            s if s.starts_with("move to tag 1-") => "Move window to workspace".to_owned(),
+            s if s.starts_with("toggle view tag 1-") => "Toggle workspace visibility".to_owned(),
+            s if s.starts_with("toggle tag 1-") => "Toggle window on workspace".to_owned(),
             s if s.starts_with("spawn ") => format!("Launch {}", &s[6..]),
             s if s.starts_with("layout: ") => s.to_owned(),
             s => s.replace('_', " "),
@@ -111,7 +227,11 @@ impl ShortcutRow {
             }
             _ => keys,
         };
-        Self { keys, action }
+        Self {
+            keys,
+            action,
+            scope: self.scope,
+        }
     }
 }
 
@@ -127,6 +247,7 @@ fn key_name(key: &str) -> std::borrow::Cow<'_, str> {
         "Escape" => "Esc",
         "Return" => "Enter",
         "slash" => "/",
+        "grave" => "`",
         "comma" => ",",
         "period" => ".",
         "minus" => "-",
@@ -154,6 +275,14 @@ fn aliases(action: &str) -> &'static str {
         "app_launcher" => "启动器 搜索",
         "calendar" => "日历 日期",
         "clipboard_picker" => "剪贴板 历史",
+        "loopview next" => "cycle workspaces 下一个工作区 切换桌面",
+        "loopview previous" => "cycle workspaces 上一个工作区 切换桌面",
+        "window_switcher next" => "下一个窗口 正向切换",
+        "window_switcher previous" => "上一个窗口 反向切换",
+        "application_switcher next" => "switch within an app 同一应用 下一个窗口",
+        "application_switcher previous" => "switch within an app 同一应用 上一个窗口",
+        "focusmon next" => "focus monitor 下一个显示器",
+        "focusmon previous" => "focus monitor 上一个显示器",
         "toggle_tags_overview" => "工作区 桌面 查找窗口 聚焦窗口 find window focus",
         "toggle_expose" => "窗口 总览",
         "wallpaper_picker" => "壁纸",
@@ -287,6 +416,7 @@ mod tests {
         ShortcutRow {
             keys: keys.to_string(),
             action: action.to_string(),
+            scope: ShortcutScope::for_binding(action),
         }
     }
 
@@ -363,6 +493,71 @@ mod tests {
         for query in ["find window", "工作区 聚焦窗口", "查找窗口"] {
             assert_eq!(search(&rows, query), vec![0]);
         }
+    }
+
+    #[test]
+    fn swipe_labels_distinguish_directions_and_keep_the_original_search_terms() {
+        use crate::config::{ArgumentConfig, ChordConfig, GestureSwipeConfig};
+        let gestures = [("left", -1), ("right", 1)].map(|(direction, delta)| GestureSwipeConfig {
+            fingers: 3,
+            direction: direction.to_owned(),
+            function: "loopview".to_owned(),
+            argument: ArgumentConfig::Int(delta),
+        });
+        let rows =
+            crate::jwm::keybinding_viewer_rows(&[], 9, &gestures, "Mod1", &ChordConfig::default());
+        let mut guide = SystemUiState::shortcut_guide("Help", rows);
+        guide.set_shortcut_scope(ShortcutScope::Gestures);
+        let actions = guide.shortcut_rows();
+        assert_eq!(actions[0].action, "Previous workspace");
+        assert_eq!(actions[1].action, "Next workspace");
+        for (query, n) in [
+            ("cycle workspaces", 2),
+            ("loopview", 2),
+            ("下一个工作区", 1),
+        ] {
+            guide.clear_search_query();
+            for c in query.chars() {
+                guide.push_char(c);
+            }
+            assert_eq!(guide.overlay_parts().scroll.unwrap().total, n);
+        }
+    }
+
+    #[test]
+    fn shortcut_groups_preserve_search_and_clear_scroll_even_through_empty_results() {
+        use ShortcutScope::{All, Apps, Gestures, Windows};
+        let mut rows = vec![row("Mod1+Control+v", "clipboard_picker")];
+        rows.extend((0..15).map(|n| row(&format!("Mod1+F{n}"), "minimize")));
+        let mut guide = SystemUiState::shortcut_guide("Help", rows);
+        guide.fit_shortcuts([400., 570.], 18.);
+        assert_eq!(guide.scroll_list(2.5), Some(true));
+        assert!(guide.set_shortcut_scope(Windows));
+        assert_eq!(guide.pointer_scroll_fraction(), 0.);
+        let page = guide.overlay_parts().scroll.unwrap();
+        assert_eq!((page.first, page.total), (0, 15));
+        assert!(guide.page_selection(1));
+        assert!(!guide.set_shortcut_scope(Windows));
+        assert_eq!(guide.overlay_parts().scroll.unwrap().first, page.visible);
+        for c in "剪贴板".chars() {
+            guide.push_char(c);
+        }
+        assert!(guide.overlay_parts().scroll.is_none());
+        assert_eq!(guide.shortcut_rows()[0].action, "No matches in Windows");
+        assert!(guide.set_shortcut_scope(Apps));
+        assert_eq!(guide.search_query(), Some("剪贴板"));
+        assert_eq!(guide.shortcut_rows()[0].keys, "Alt+Ctrl+V");
+        assert_eq!(guide.overlay_parts().title, "Apps  ·  1 of 1");
+        assert_eq!(guide.clone().shortcut_scope(), Some(Apps));
+        guide.set_shortcut_scope(Gestures);
+        guide.clear_search_query();
+        assert_eq!(guide.shortcut_scope(), Some(Gestures));
+        assert_eq!(guide.shortcut_rows()[0].action, "No swipes configured");
+        assert!(guide.set_shortcut_scope(All));
+        assert_eq!(guide.overlay_parts().scroll.unwrap().total, 16);
+        let mut info = SystemUiState::info("Help", vec!["Read only".to_owned()]);
+        assert!(!info.set_shortcut_scope(Apps));
+        assert!(info.shortcut_scope().is_none());
     }
 
     #[test]

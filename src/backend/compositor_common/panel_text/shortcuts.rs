@@ -134,6 +134,7 @@ mod tests {
         let rows = [ShortcutRow {
             keys: "Alt+Shift+Ctrl+X then Super+V".into(),
             action: "Custom command".into(),
+            scope: crate::backend::api::ShortcutScope::Apps,
         }];
         for (viewport, stacked) in [([400., 570.], true), ([1280., 800.], false)] {
             let layout = panel::ShortcutLayout::new(viewport, 18.);

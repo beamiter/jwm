@@ -156,6 +156,45 @@ impl WallpaperScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutScope {
+    All,
+    Windows,
+    Workspaces,
+    Layouts,
+    Apps,
+    System,
+    Gestures,
+}
+
+impl ShortcutScope {
+    pub(crate) const ORDER: [Self; 7] = [
+        Self::All,
+        Self::Windows,
+        Self::Workspaces,
+        Self::Layouts,
+        Self::Apps,
+        Self::System,
+        Self::Gestures,
+    ];
+
+    pub(crate) fn adjacent(self, backward: bool) -> Self {
+        adjacent(&Self::ORDER, self, backward)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Windows => "Windows",
+            Self::Workspaces => "Workspaces",
+            Self::Layouts => "Layouts",
+            Self::Apps => "Apps",
+            Self::System => "System",
+            Self::Gestures => "Gestures",
+        }
+    }
+}
+
 fn adjacent<T: Copy + Eq>(order: &[T], current: T, backward: bool) -> T {
     let index = order.iter().position(|&s| s == current).unwrap();
     let step = if backward { order.len() - 1 } else { 1 };
@@ -169,6 +208,7 @@ pub enum SearchScope {
     Clipboard(ClipboardScope),
     Appearance(AppearanceScope),
     Wallpaper(WallpaperScope),
+    Shortcuts(ShortcutScope),
 }
 
 impl SearchScope {
@@ -178,7 +218,10 @@ impl SearchScope {
         }
         larger(
             larger(LauncherScope::ORDER.len(), ClipboardScope::ORDER.len()),
-            larger(AppearanceScope::ORDER.len(), WallpaperScope::ORDER.len()),
+            larger(
+                larger(AppearanceScope::ORDER.len(), WallpaperScope::ORDER.len()),
+                ShortcutScope::ORDER.len(),
+            ),
         )
     };
 
@@ -197,6 +240,10 @@ impl SearchScope {
                 .get(index)
                 .copied()
                 .map(Self::Appearance),
+            Self::Shortcuts(_) => ShortcutScope::ORDER
+                .get(index)
+                .copied()
+                .map(Self::Shortcuts),
         }
     }
 
@@ -206,6 +253,7 @@ impl SearchScope {
             Self::Clipboard(s) => Self::Clipboard(s.adjacent(backward)),
             Self::Appearance(s) => Self::Appearance(s.adjacent(backward)),
             Self::Wallpaper(s) => Self::Wallpaper(s.adjacent(backward)),
+            Self::Shortcuts(s) => Self::Shortcuts(s.adjacent(backward)),
         }
     }
 
@@ -215,6 +263,7 @@ impl SearchScope {
             Self::Clipboard(s) => s.label(),
             Self::Appearance(s) => s.label(),
             Self::Wallpaper(s) => s.label(),
+            Self::Shortcuts(s) => s.label(),
         }
     }
 }

@@ -56,7 +56,8 @@ pub(crate) fn query_clear_rect(field: Rect) -> Option<Rect> {
 pub(crate) type Size = (f32, f32);
 
 use crate::backend::api::{
-    PreviewAction, PromptAction, SystemUiButton, SystemUiButtonState, SystemUiOverlay,
+    CalculatorVisual, MeetingAction, PreviewAction, PromptAction, SystemUiButton,
+    SystemUiButtonState, SystemUiOverlay,
 };
 use crate::backend::compositor_common::ui_theme;
 
@@ -1178,6 +1179,7 @@ pub(crate) enum Hit {
     QueryClear,
     SwitcherApp,
     SnapRatio(u8),
+    Meeting(MeetingAction),
     PreviewAction(PreviewAction),
     Prompt(PromptAction),
     Notice(notices::NoticeButton),
@@ -1506,6 +1508,7 @@ pub(crate) enum FooterKind {
     None,
     Preview,
     Prompt,
+    Meeting,
 }
 
 impl FooterKind {
@@ -1518,6 +1521,12 @@ impl FooterKind {
             Self::Prompt
         } else if overlay.preview_actions {
             Self::Preview
+        } else if matches!(
+            overlay.calculator_visual,
+            Some(CalculatorVisual::Meeting(_))
+        ) && overlay.items.len() == 1
+        {
+            Self::Meeting
         } else {
             Self::None
         }
@@ -1528,6 +1537,7 @@ impl FooterKind {
             Self::None => 0,
             Self::Preview => PreviewAction::ALL.len(),
             Self::Prompt => 2,
+            Self::Meeting => MeetingAction::ALL.len(),
         }
     }
 
@@ -1604,6 +1614,7 @@ impl FooterButtons {
             .map(move |(i, rect)| {
                 let hit = match self.kind {
                     FooterKind::Preview => Hit::PreviewAction(PreviewAction::ALL[i]),
+                    FooterKind::Meeting => Hit::Meeting(MeetingAction::ALL[i]),
                     FooterKind::Prompt => {
                         Hit::Prompt([PromptAction::Cancel, PromptAction::Submit][i])
                     }
@@ -1623,6 +1634,11 @@ impl FooterButtons {
                 rect,
                 action,
                 state.interaction(SystemUiButton::Preview(action)),
+            ),
+            Hit::Meeting(action) => style.choice_button(
+                rect,
+                false,
+                state.interaction(SystemUiButton::Meeting(action)),
             ),
             Hit::Prompt(action) => style.choice_button(
                 rect,

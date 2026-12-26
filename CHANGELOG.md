@@ -123,6 +123,12 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Compare two live windows in **Alt+E** with **F2** or **Shift+click**.
+  Keep one window in place while cycling through the other search matches.
+- Select a full ISO week with **W** or a week number in **Alt+F9**.
+  Returning from the year view restores the month panel's own width.
+- Filter the shortcut guide by windows, workspaces, layouts, apps, system
+  actions or gestures. **Ctrl+Tab** switches groups and keeps the query.
 - Browse the windows on one workspace in **Alt+O**. Press **F2** or
   right-click an occupied cell, then choose a window or return to the grid.
 - In **Alt+F11**, use **F4** to search just the selected sender.
@@ -195,6 +201,9 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Adjust a multi-city meeting by 15 minutes with the arrow keys or by one
+  hour with **Shift+Left** and **Shift+Right**. The preview accounts for
+  daylight saving transitions. **Home** restores the original schedule.
 - Compare up to six cities in **Alt+R**. Type
   `time: 09:00 New York to London, Tokyo` and press **Enter** to copy
   the local time, date and UTC offset for each city.

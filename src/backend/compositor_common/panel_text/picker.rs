@@ -32,7 +32,12 @@ const PAD: f32 = 6.0;
 const GAP: f32 = 14.0;
 
 pub(super) fn labels(overlay: &SystemUiOverlay, pitch: f32, width: u32) -> (String, String) {
-    if super::wallpapers::has_tabs(overlay) {
+    if super::wallpapers::has_tabs(overlay)
+        || matches!(
+            overlay.search_tabs.map(|tabs| tabs.active),
+            Some(crate::backend::api::SearchScope::Shortcuts(_))
+        )
+    {
         let count = overlay.title.rsplit_once('·').map_or("", |(_, v)| v.trim());
         return (String::new(), count.to_owned());
     }
@@ -354,6 +359,12 @@ mod tests {
     fn wallpaper_categories_fit_and_hit_at_fractional_scale() {
         use crate::backend::api::{SearchScope::Wallpaper, WallpaperScope};
         check_search_tabs(&WallpaperScope::ORDER.map(Wallpaper));
+    }
+
+    #[test]
+    fn shortcut_groups_fit_and_hit_at_fractional_scale() {
+        use crate::backend::api::{SearchScope::Shortcuts, ShortcutScope};
+        check_search_tabs(&ShortcutScope::ORDER.map(Shortcuts));
     }
 
     fn check_search_tabs(order: &[crate::backend::api::SearchScope]) {

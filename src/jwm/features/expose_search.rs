@@ -1,5 +1,8 @@
 //! Search filters the opening Exposé snapshot without admitting new clients.
-use super::{expose_plan, switcher};
+use super::{
+    expose_compare::{Comparison, Step},
+    expose_plan, switcher,
+};
 use crate::backend::{
     api::{Backend, ExposeSearch},
     common_define::{Mods, WindowId, keys},
@@ -14,6 +17,8 @@ pub(crate) struct Search {
     pub(super) windows: Vec<(WindowId, ClientKey)>,
     pub(super) origin: Option<WindowId>,
     pub(super) application: Option<Application>,
+    pub(super) comparison: Option<Comparison>,
+    pub(super) refresh_pending: bool,
 }
 
 /// Zooming in suspends the original search. It never copies the opening
@@ -27,7 +32,6 @@ pub(super) struct Application {
     editing: bool,
     origin: Option<WindowId>,
     selected: WindowId,
-    refresh_pending: bool,
 }
 
 impl Search {
@@ -76,6 +80,8 @@ impl Jwm {
                     .map_or(search.windows.len(), |app| app.total),
                 application: search.application.as_ref().map(|app| app.label.clone()),
                 application_shortcut: self.expose_application_shortcut(),
+                comparison: search.comparison.map(|pair| (pair.position, pair.total)),
+                compare_shortcut: self.expose_compare_shortcut(),
             }
         }));
     }
@@ -93,8 +99,11 @@ impl Jwm {
         let Some(search) = &mut grid.search else {
             return;
         };
+        if search.comparison.is_some() {
+            return;
+        }
         if let Some(previous) = search.leave_application() {
-            self.refresh_expose_selection(backend, Some(previous));
+            self.refresh_expose_selection(backend, Some(previous), Step::Keep);
             return;
         }
         let Some((window, key)) = target else {
@@ -114,26 +123,22 @@ impl Jwm {
             editing: search.editing,
             origin: search.origin.replace(window),
             selected: window,
-            refresh_pending: false,
         });
-        self.refresh_expose_selection(backend, Some(window));
+        self.refresh_expose_selection(backend, Some(window), Step::Keep);
     }
 
     /// The client may withdraw without a close request from the grid. A
     /// configure unmap or the destroy following an earlier unmap is harmless.
     pub(crate) fn expose_window_withdrawn(&mut self, window: WindowId) {
-        let Some(Search {
-            windows,
-            application: Some(app),
-            ..
-        }) = &mut self.features.expose_client_keys.search
-        else {
+        let Some(search) = &mut self.features.expose_client_keys.search else {
             return;
         };
         let live = self.state.win_to_client.get(&window);
-        app.refresh_pending |= windows
-            .iter()
-            .any(|(id, key)| *id == window && live != Some(key));
+        search.refresh_pending |= (search.application.is_some() || search.comparison.is_some())
+            && search
+                .windows
+                .iter()
+                .any(|(id, key)| *id == window && live != Some(key));
     }
 
     /// Rebuilding the grid resets its gesture state. Wait for the original
@@ -142,16 +147,12 @@ impl Jwm {
         let grid = &self.features.expose_client_keys;
         if grid.transfer.is_some()
             || grid.decision.is_some()
-            || !grid
-                .search
-                .as_ref()
-                .and_then(|s| s.application.as_ref())
-                .is_some_and(|app| app.refresh_pending)
+            || !grid.search.as_ref().is_some_and(|s| s.refresh_pending)
         {
             return;
         }
         let selected = backend.compositor_expose_selected();
-        self.refresh_expose_selection(backend, selected);
+        self.refresh_expose_selection(backend, selected, Step::Keep);
         if !self.expose_search_has_windows()
             && let Err(error) = self.apply_expose_action(backend, expose_plan::plan_escape())
         {
@@ -161,7 +162,7 @@ impl Jwm {
 
     /// Rebuild from generation-checked opening identities, preserving their order.
     pub(crate) fn refresh_expose_search(&mut self, backend: &mut dyn Backend) {
-        self.refresh_expose_selection(backend, None);
+        self.refresh_expose_selection(backend, None, Step::Keep);
     }
 
     /// A live client can change its title or application between painting a
@@ -196,10 +197,11 @@ impl Jwm {
         true
     }
 
-    fn refresh_expose_selection(
+    pub(super) fn refresh_expose_selection(
         &mut self,
         backend: &mut dyn Backend,
         mut preferred: Option<WindowId>,
+        step: Step,
     ) {
         let Some(mut search) = self.features.expose_client_keys.search.take() else {
             return;
@@ -214,6 +216,7 @@ impl Jwm {
                     .get(key)
                     .is_some_and(|c| c.geometry.w > 0 && c.geometry.h > 0)
         });
+        search.refresh_pending = false;
         let mut members = Vec::new();
         if let Some(app) = &mut search.application {
             members.extend(search.windows.iter().copied().filter(|&(window, key)| {
@@ -221,7 +224,6 @@ impl Jwm {
                 switcher::card_application(&client.class, &client.instance, window.raw())
                     == app.identity
             }));
-            app.refresh_pending = false;
             app.total = members.len();
             if members.is_empty() {
                 preferred = search.leave_application();
@@ -234,13 +236,25 @@ impl Jwm {
         };
         let query = search.query.to_lowercase();
         let filter = super::window_query::TextFilter::parse(&query);
-        let windows = expose_plan::grid_windows(population.iter().filter_map(|&(window, key)| {
-            let client = &self.state.clients[key];
-            filter
-                .matches(&client.name, &client.class, &client.instance)
-                .then(|| self.expose_candidate(key))
-                .filter(|candidate| candidate.0 == window)
-        }));
+        let mut candidates: Vec<_> = population
+            .iter()
+            .filter_map(|&(window, key)| {
+                let client = &self.state.clients[key];
+                filter
+                    .matches(&client.name, &client.class, &client.instance)
+                    .then(|| self.expose_candidate(key))
+                    .filter(|candidate| candidate.0 == window)
+            })
+            .collect();
+        if let Some(pair) = &mut search.comparison {
+            if let Some(other) = pair.project(&mut candidates, step) {
+                preferred = preferred.or(Some(other));
+            } else {
+                preferred = Some(pair.anchor());
+                search.comparison = None;
+            }
+        }
+        let windows = expose_plan::grid_windows(candidates);
         let preferred = preferred.or(if search.query.is_empty() {
             search.origin.or(current)
         } else {
@@ -278,6 +292,9 @@ impl Jwm {
         let Some(search) = &mut grid.search else {
             return false;
         };
+        if search.comparison.is_some() {
+            return false;
+        }
         if !search.editing && search.query.is_empty() {
             search.origin = backend.compositor_expose_selected();
         }

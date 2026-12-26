@@ -75,6 +75,30 @@ Grouping uses the [window switcher](window-switcher.md) rule. It compares
 application classes or app IDs first and falls back to an instance name.
 A window without either identifier appears on its own.
 
+## Compare two live windows
+
+In **Alt+E**, highlight a thumbnail and press **F2**, or hold **Shift**
+and click a window. On larger displays the **Compare** button also opens
+the comparison. You need at least two matches. To compare documents from
+one application, use **Ctrl+Tab** first.
+
+The first window stays on the left, or on top on a portrait display.
+The other side shows the next match in the opening order. The counter
+tracks this second window among the alternatives. Comparing leaves the
+desktop layout and focus unchanged.
+
+- Use the arrows, the wheel or the header buttons to cycle through the
+  other matches. **Home** and **End** jump to the first and last alternatives.
+- **Tab** switches the highlight between the two windows. Press **Enter**
+  to focus the highlighted window or click either preview to open it.
+- Press **Esc** or **F2**, or click **Back to grid**, to return to the same
+  search and highlight the first window. If either previewed window
+  closes, the grid returns with the remaining matches.
+
+Workspace moves, window closing and search edits are suspended during
+comparison. A custom binding or chord leader on **F2** keeps its action.
+**Shift+click** remains available.
+
 ## Moving windows between workspaces
 
 Drag a thumbnail to a numbered workspace at the bottom of the overview.
@@ -127,6 +151,7 @@ is a no-op round trip — a safe way to peek at the grid.
 | `BackSpace` | remove a character while editing, or close one window outside search editing |
 | `Ctrl+BackSpace` | remove the last query word |
 | `/` / `Ctrl+F` | activate search without inserting text |
+| `F2` or `Shift+click` | [compare two live windows](#compare-two-live-windows) |
 | `Ctrl+Tab` | show this application's windows or restore the previous search and highlight |
 | `Esc` | cancel a move, clear the query, return from an application, or exit without changing focus |
 | `Alt+E` | exit without changing focus (the key is a toggle) |
@@ -197,6 +222,8 @@ subscribers see the new `selected_id` without polling.
 
 ## Where it lives
 
+- `src/jwm/features/expose_compare.rs` keeps the first window fixed while
+  the second steps through the current search.
 - `src/jwm/features/expose_transfer.rs` validates each gesture and dispatches
   the same window move as Tags overview.
 - `src/jwm/features/expose_search.rs` keeps the opening window identities,

@@ -1680,6 +1680,20 @@ pub struct ClockAnswer {
     pub city: String,
     pub time: chrono::NaiveDateTime,
     pub offset: chrono::FixedOffset,
+    /// Named zones need their transition rules as well as today's offset.
+    /// Explicit UTC offsets remain fixed when stepping through a meeting.
+    pub time_zone: Option<chrono_tz::Tz>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeetingAction {
+    Earlier,
+    Reset,
+    Later,
+}
+
+impl MeetingAction {
+    pub(crate) const ALL: [Self; 3] = [Self::Earlier, Self::Reset, Self::Later];
 }
 
 /// Bounded content for the current picker selection. Image
@@ -1754,6 +1768,8 @@ pub struct SnapAssist {
 pub struct ShortcutRow {
     pub keys: String,
     pub action: String,
+    /// Derived from the original binding, before formatting its label.
+    pub scope: ShortcutScope,
 }
 
 /// Visual treatment for a visible wallpaper row. Never a path to load.
@@ -1969,7 +1985,8 @@ pub use crate::backend::compositor_common::system_ui_panel::calendar::{
 };
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
 pub use crate::backend::compositor_common::system_ui_panel::scopes::{
-    AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs, WallpaperScope,
+    AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs, ShortcutScope,
+    WallpaperScope,
 };
 pub use crate::backend::compositor_common::system_ui_panel::timeline::{
     TimelineAction, WallpaperTimeline,
@@ -1985,6 +2002,7 @@ pub enum SystemUiButton {
     Calendar(CalendarAction),
     SwitcherApp,
     SnapRatio(u8),
+    Meeting(MeetingAction),
     Notice(NoticeButton),
     QueryClear,
     Prompt(PromptAction),
@@ -2038,6 +2056,7 @@ pub enum SystemUiHitTarget {
     Calendar(CalendarAction),
     SwitcherApp,
     SnapRatio(u8),
+    Meeting(MeetingAction),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
     #[default]
@@ -2071,6 +2090,7 @@ impl SystemUiHitTarget {
         match self {
             Self::SwitcherApp => Some(SystemUiButton::SwitcherApp),
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
+            Self::Meeting(action) => Some(SystemUiButton::Meeting(action)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::Prompt(action) => Some(SystemUiButton::Prompt(action)),
             Self::Timeline(id, action) => Some(SystemUiButton::Timeline(id, action)),
@@ -2089,8 +2109,17 @@ impl SystemUiOverlay {
     /// have their own width, independent of the full two-column Hub.
     #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn panel_identity(&self) -> &str {
-        if self.calendar.is_some() {
-            return "Calendar";
+        if let Some(grid) = self.calendar {
+            // Returning to the month should restore its centred controls,
+            // even after a much wider twelve-month overview.
+            return if grid.year.is_some() {
+                "Calendar year"
+            } else {
+                "Calendar"
+            };
+        }
+        if matches!(self.calculator_visual, Some(CalculatorVisual::Meeting(_))) {
+            return "Meeting planner";
         }
         if self.control_center && self.hub_search_active {
             return if self.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
@@ -2556,6 +2585,9 @@ pub struct ExposeSearch {
     pub application: Option<String>,
     /// Ctrl+Tab is available when no user binding or chord owns it.
     pub application_shortcut: bool,
+    /// One-based position and number of alternatives to the fixed window.
+    pub comparison: Option<(usize, usize)>,
+    pub compare_shortcut: bool,
 }
 
 /// One keyboard navigation step in Expose / Mission Control, in the grid the

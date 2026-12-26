@@ -1,10 +1,14 @@
 //! A transfer owns the original client and the exact published destinations.
 //! Neither a focus change nor an asynchronous refresh can retarget a release.
-use super::{expose_plan, tags_overview};
+use super::{expose_compare::Step, expose_plan, tags_overview};
 use crate::backend::api::Backend;
 use crate::backend::common_define::{Mods, WindowId, keys};
 use crate::backend::compositor_common::{
-    expose::{TransferCue, shelf::Shelf},
+    expose::{
+        TransferCue,
+        search::{CompareControl, SearchBar},
+        shelf::Shelf,
+    },
     tags_grid,
 };
 use crate::config::CONFIG;
@@ -25,6 +29,8 @@ pub(super) struct Source {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Gesture {
     SearchInput,
+    CompareButton(CompareControl, Option<WindowId>),
+    CompareCell(WindowId),
     ClickTag(usize),
     Pointer {
         source: Source,
@@ -41,6 +47,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 impl Jwm {
     pub(super) fn publish_expose_shelf(&mut self, backend: &mut dyn Backend) {
+        if self.comparing_expose_windows() {
+            backend.compositor_set_expose_shelf(None);
+            return;
+        }
         let config = CONFIG.load();
         let Some(monitor) = self
             .state
@@ -170,6 +180,32 @@ impl Jwm {
         true
     }
 
+    pub(crate) fn start_expose_compare_press(&mut self, window: WindowId) {
+        self.features.expose_client_keys.transfer = Some(Gesture::CompareCell(window));
+    }
+
+    fn expose_header(&self, backend: &mut dyn Backend) -> Option<SearchBar> {
+        let (w, h) = backend
+            .compositor_expose_size()
+            .unwrap_or((self.s_w as u32, self.s_h as u32));
+        let font =
+            crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
+        SearchBar::new([0., 0., w as f32, h as f32], font)
+    }
+
+    fn expose_compare_hit(&self, bar: &SearchBar, point: [f32; 2]) -> Option<CompareControl> {
+        let grid = &self.features.expose_client_keys;
+        let search = grid.search.as_ref()?;
+        bar.compare_controls(
+            search.comparison.map(|pair| (pair.position, pair.total)),
+            grid.order.len() > 1 && search.application.is_none(),
+        )
+        .find_map(|(control, [x, y, w, h])| {
+            (point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h)
+                .then_some(control)
+        })
+    }
+
     pub(crate) fn intercept_expose_press(
         &mut self,
         backend: &mut dyn Backend,
@@ -180,18 +216,32 @@ impl Jwm {
         if grid.transfer.is_some() || grid.decision.is_some() {
             return true;
         }
-        let (w, h) = backend
-            .compositor_expose_size()
-            .unwrap_or((self.s_w as u32, self.s_h as u32));
-        let font =
-            crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
-        if let Some(bar) = crate::backend::compositor_common::expose::search::SearchBar::new(
-            [0., 0., w as f32, h as f32],
-            font,
-        ) {
+        let comparing = self.comparing_expose_windows();
+        if comparing && (4..=7).contains(&button) {
+            self.step_expose_comparison(
+                backend,
+                if button == 4 || button == 6 {
+                    Step::Previous
+                } else {
+                    Step::Next
+                },
+            );
+            return true;
+        }
+        if let Some(bar) = self.expose_header(backend) {
             let [x, y, w, h] = bar.rect;
             if point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h {
                 if button == 1 {
+                    if let Some(control) = self.expose_compare_hit(&bar, point) {
+                        self.features.expose_client_keys.transfer = Some(Gesture::CompareButton(
+                            control,
+                            backend.compositor_expose_selected(),
+                        ));
+                        return true;
+                    }
+                    if comparing {
+                        return true;
+                    }
                     if grid
                         .search
                         .as_ref()
@@ -214,6 +264,14 @@ impl Jwm {
                 }
                 return true;
             }
+        }
+        if comparing {
+            if button == 1
+                && let Some(window) = backend.compositor_expose_click(point[0], point[1])
+            {
+                self.features.expose_client_keys.transfer = Some(Gesture::CompareCell(window));
+            }
+            return true;
         }
         if let Some(shelf) = &grid.shelf
             && tags_grid::panel_contains(&shelf.geometry, point[0], point[1])
@@ -287,6 +345,36 @@ impl Jwm {
         point: [f32; 2],
     ) -> Result<()> {
         match self.features.expose_client_keys.transfer {
+            Some(Gesture::CompareButton(control, window)) => {
+                self.cancel_expose_transfer(backend);
+                if self
+                    .expose_header(backend)
+                    .and_then(|bar| self.expose_compare_hit(&bar, point))
+                    == Some(control)
+                {
+                    match control {
+                        CompareControl::Back | CompareControl::Open => {
+                            self.toggle_expose_comparison(backend, window);
+                        }
+                        CompareControl::Previous => {
+                            self.step_expose_comparison(backend, Step::Previous)
+                        }
+                        CompareControl::Next => self.step_expose_comparison(backend, Step::Next),
+                    }
+                }
+            }
+            Some(Gesture::CompareCell(id)) => {
+                self.cancel_expose_transfer(backend);
+                if backend.compositor_expose_click(point[0], point[1]) == Some(id)
+                    && self.live_expose_client(id).is_some()
+                {
+                    if !self.comparing_expose_windows() {
+                        self.toggle_expose_comparison(backend, Some(id));
+                    } else {
+                        self.apply_expose_action(backend, expose_plan::plan_click(Some(id)))?;
+                    }
+                }
+            }
             Some(Gesture::SearchInput) => {
                 self.cancel_expose_transfer(backend);
             }

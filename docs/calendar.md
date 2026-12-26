@@ -31,6 +31,18 @@ the year and browse. The highlight previews the interval from the marked
 day. Open the month or pick a numbered day to set the other end, then use
 **Enter** in the month view to copy the range.
 
+## Select a whole week
+
+In the month view, click a week number to select that row from Monday
+through Sunday. Press **W** to select the week of the highlighted day.
+**Ctrl+Up** and **Ctrl+Down** select the preceding or following week.
+These actions replace any existing range and leave the clipboard untouched.
+
+Week numbers follow ISO 8601. For example, January 1, 2027 falls in
+**2026-W53**. The month stays in view when the week crosses its boundary.
+Press **Enter** to copy `2026-12-28/2027-01-03`. Press **Space** or
+click **Clear** to return to a single date.
+
 ## Copy a date range
 
 Choose a date and press **Space** or click **Range** to mark one end.
@@ -56,6 +68,8 @@ the range.
 | `Up` / `Down`, `Page Up` / `Page Down` | Browse the previous or next year. |
 | `t`, `Home` or `End` | Select today. |
 | `Y` | Open the year view or leave it without changing your selection. |
+| `W` | Select the whole week, Monday through Sunday. |
+| `Ctrl+Up` / `Ctrl+Down` | Select the previous or next whole week. |
 | `Space` | Mark the current day as a range endpoint, or clear that mark. |
 | `Enter` or `Ctrl+C` | Copy the selected day or range in ISO format. |
 | `Esc` | Return to Control Center if you opened the calendar there, or close the card. |

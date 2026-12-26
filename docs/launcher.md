@@ -334,8 +334,19 @@ date relative to the starting city and mark local time on a 24-hour
 scale. Larger dots highlight the hours from 09:00 up to 18:00. Compact
 panels show local dates or day changes such as `+1d` for the next day.
 
-Click the result or press **Enter** to copy the whole plan in query
-order. This example copies four lines.
+Press **Left** or **Right** to try a time 15 minutes earlier or later.
+Hold **Shift** with either arrow to move by one hour. **Home** restores
+the original plan, including the original instant for a current-time query.
+The buttons below the cities also step by 15 minutes or reset the plan.
+
+The heading shows how far you moved. Each city follows its own daylight
+saving rules. For example, starting at `time: 2026-03-08 01:45 New York to London, Mumbai`,
+one step forward shows 03:00 in New York as its clocks spring ahead.
+The query stays unchanged. Editing it starts a new plan. A custom panel
+shortcut takes precedence over the corresponding adjustment key.
+
+Click the result or press **Enter** to copy the displayed plan in query
+order. The San Francisco example above copies these four lines.
 
 ```text
 San Francisco 2026-07-14 17:30 -07:00

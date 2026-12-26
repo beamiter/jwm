@@ -19,6 +19,7 @@ pub mod capture_plan;
 pub mod clipboard;
 pub mod connectivity;
 pub mod deferred_grab;
+mod expose_compare;
 pub mod expose_plan;
 mod expose_search;
 mod expose_transfer;

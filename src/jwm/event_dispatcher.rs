@@ -852,6 +852,11 @@ impl WMController for Jwm {
                             }
                         }
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
+                        SystemUiButton::Meeting(action) => {
+                            if self.features.system_ui.adjust_meeting(action, false) {
+                                self.sync_system_ui(backend);
+                            }
+                        }
                         SystemUiButton::Preview(action) => {
                             self.finish_appearance_preview(backend, action)
                         }
@@ -871,6 +876,9 @@ impl WMController for Jwm {
                         }
                         SystemUiButton::SearchScope(SearchScope::Wallpaper(scope)) => {
                             self.select_wallpaper_scope(backend, scope)
+                        }
+                        SystemUiButton::SearchScope(SearchScope::Shortcuts(scope)) => {
+                            self.select_shortcut_scope(backend, scope)
                         }
                         SystemUiButton::SearchScope(SearchScope::Appearance(scope)) => {
                             self.select_appearance_scope(backend, scope)
@@ -2313,6 +2321,7 @@ impl Jwm {
                     }
                     SystemUiHitTarget::SwitcherApp
                     | SystemUiHitTarget::SnapRatio(_)
+                    | SystemUiHitTarget::Meeting(_)
                     | SystemUiHitTarget::CopyClipboard(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
@@ -4804,6 +4813,46 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_group_click_requires_same_target_and_honors_bound_shortcuts() {
+        use crate::backend::api::{
+            SearchScope::Shortcuts,
+            ShortcutScope::{All, Apps, Windows},
+        };
+        use crate::jwm::types::WMKey;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::control_center),
+            WMArgEnum::Int(0),
+        ));
+        jwm.show_keybindings(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.features.system_ui.push_char('v');
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.search_tabs.unwrap().active, Shortcuts(All));
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+        jwm.arm_system_ui_query_replace();
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Shortcuts(Windows));
+        capture_press(&mut jwm, &mut backend, 50., 20.);
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Shortcuts(Apps));
+        capture_release(&mut jwm, &mut backend, 130., 20.);
+        assert_eq!(jwm.features.system_ui.shortcut_scope(), Some(All));
+        capture_press(&mut jwm, &mut backend, 130., 20.);
+        capture_release(&mut jwm, &mut backend, 130., 20.);
+        assert_eq!(jwm.features.system_ui.shortcut_scope(), Some(Apps));
+        assert_eq!(jwm.features.system_ui.search_query(), Some("v"));
+        assert!(!jwm.system_ui_query_replace);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.search_tabs.unwrap().active, Shortcuts(Apps));
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+    }
+
+    #[test]
     fn appearance_scope_buttons_require_matching_release_and_work_with_a_bound_shortcut() {
         use crate::backend::api::{
             AppearanceScope::{All, Motion, Text},
@@ -4844,6 +4893,47 @@ mod tests {
         assert_eq!(overlay.search_tabs.unwrap().active, Appearance(Text));
         assert!(!overlay.hint.contains("Ctrl+Tab"));
         assert!(overlay.hint.contains("Ctrl+U clear"));
+    }
+
+    #[test]
+    fn meeting_controls_adjust_only_on_matching_release_and_edit_resets_the_plan() {
+        use crate::backend::api::MeetingAction::{Earlier, Later, Reset};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), Vec::new(), false);
+        let query = "time: 2026-03-08 01:45 New York to London, Mumbai";
+        for ch in query.chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let before = jwm.features.system_ui.computed_result().unwrap().to_owned();
+        let after = "New York 2026-03-08 03:00 -04:00\nLondon 2026-03-08 07:00 +00:00\nMumbai 2026-03-08 12:30 +05:30";
+        for (press, release, expected) in [
+            (Later, Earlier, before.as_str()),
+            (Later, Later, after),
+            (Earlier, Reset, after),
+            (Reset, Reset, before.as_str()),
+            (Later, Later, after),
+        ] {
+            backend.system_ui_hit = SystemUiHitTarget::Meeting(press);
+            capture_press(&mut jwm, &mut backend, 30., 14.);
+            backend.system_ui_hit = SystemUiHitTarget::Meeting(release);
+            capture_release(&mut jwm, &mut backend, 40., 14.);
+            jwm.features
+                .system_ui
+                .set_launcher_entries(Default::default());
+            assert_eq!(jwm.features.system_ui.computed_result(), Some(expected));
+            assert_eq!(jwm.features.system_ui.search_query(), Some(query));
+        }
+        jwm.features.system_ui.push_char(',');
+        assert!(!jwm.features.system_ui.has_meeting());
+        assert!(jwm.features.system_ui.computed_result().is_none());
+        jwm.features.system_ui.backspace();
+        assert_eq!(
+            jwm.features.system_ui.computed_result(),
+            Some(before.as_str())
+        );
     }
 
     #[test]
@@ -8955,6 +9045,36 @@ mod tests {
             backend.clipboard_offers,
             ["2026-12-31/2027-01-01", "2026-12-31"]
         );
+    }
+
+    #[test]
+    fn calendar_week_click_requires_a_matching_release_and_defers_copy() {
+        use crate::backend::api::CalendarAction;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let day = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let monday = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let sunday = chrono::NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        jwm.features.system_ui =
+            crate::jwm::features::SystemUiState::calendar(day.and_hms_opt(8, 30, 0).unwrap());
+        let week = SystemUiHitTarget::Calendar(CalendarAction::week_of(day).unwrap());
+        backend.system_ui_hit = week;
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        backend.system_ui_hit = SystemUiHitTarget::Calendar(CalendarAction::Select(monday));
+        capture_release(&mut jwm, &mut backend, 46., 12.);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(day));
+        backend.system_ui_hit = week;
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        capture_release(&mut jwm, &mut backend, 10., 12.);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(monday));
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(sunday));
+        assert!(backend.clipboard_offers.is_empty());
+        jwm.activate_calendar(
+            &mut backend,
+            CalendarAction::copy_selection(sunday, Some(monday)),
+        );
+        assert_eq!(backend.clipboard_offers, ["2026-12-28/2027-01-03"]);
     }
 
     #[test]

@@ -321,6 +321,7 @@ pub enum SystemUiState {
         list_scroll: Option<f64>,
         title: String,
         lines: Vec<crate::backend::api::ShortcutRow>,
+        scope: Option<crate::backend::api::ShortcutScope>,
         query: String,
         matches: Vec<usize>,
         offset: usize,
@@ -1588,6 +1589,7 @@ impl Clone for SystemUiState {
                 list_scroll,
                 title,
                 lines,
+                scope,
                 query,
                 matches,
                 offset,
@@ -1597,6 +1599,7 @@ impl Clone for SystemUiState {
                 list_scroll: *list_scroll,
                 title: title.clone(),
                 lines: lines.clone(),
+                scope: *scope,
                 query: query.clone(),
                 matches: matches.clone(),
                 offset: *offset,
@@ -3574,7 +3577,15 @@ impl SystemUiState {
                 kind: ListKind::Video,
                 ..
             } => "Search videos",
-            Self::Info { .. } => "Find an action or try Alt+R",
+            Self::Info {
+                scope: Some(crate::backend::api::ShortcutScope::Gestures),
+                ..
+            } => "Find a gesture or try swipe left",
+            Self::Info {
+                scope: Some(crate::backend::api::ShortcutScope::All),
+                ..
+            } => "Find a shortcut or try Alt+R",
+            Self::Info { .. } => "Search this group",
             _ => "Type to filter",
         })
     }
@@ -5340,6 +5351,7 @@ impl SystemUiState {
                 .map(|action| crate::backend::api::ShortcutRow {
                     keys: String::new(),
                     action,
+                    scope: crate::backend::api::ShortcutScope::All,
                 })
                 .collect(),
         )
@@ -5354,6 +5366,11 @@ impl SystemUiState {
             visible_rows: 28,
             list_scroll: None,
             title: title.into(),
+            // Plain informational lists have no binding groups.
+            scope: lines
+                .iter()
+                .any(|row| !row.keys.is_empty())
+                .then_some(crate::backend::api::ShortcutScope::All),
             lines,
             query: String::new(),
             matches,
@@ -7088,13 +7105,14 @@ impl SystemUiState {
                 list_scroll: _,
                 title,
                 lines,
+                scope,
                 query,
                 matches,
                 ..
             } => {
                 let slice = self.pointer_list_slice().expect("info list");
                 let items: Vec<String> = if matches.is_empty() {
-                    vec![shortcuts::NO_MATCH.into()]
+                    vec![self.shortcut_empty_message()]
                 } else {
                     matches
                         .iter()
@@ -7108,17 +7126,33 @@ impl SystemUiState {
                     visible: slice.visible,
                     total: matches.len(),
                 });
+                let group = scope.filter(|s| *s != crate::backend::api::ShortcutScope::All);
+                let title = group.map_or(title.as_str(), |s| s.label());
+                let mut hint = String::new();
+                if !query.is_empty() {
+                    hint.push_str("Ctrl+U clear   ");
+                }
+                if scope.is_some() {
+                    hint.push_str("Ctrl+Tab group   ");
+                }
+                hint.push_str("Esc close");
+                if slice.visible < matches.len() {
+                    hint.push_str("   PgUp / PgDn browse");
+                }
                 OverlayParts {
                     title: if query.is_empty() {
-                        format!("{title}  ·  {}", lines.len())
+                        format!("{title}  ·  {}", matches.len())
                     } else {
-                        format!("{title}  ·  {} of {}", matches.len(), lines.len())
+                        let total = group.map_or(lines.len(), |s| {
+                            lines.iter().filter(|row| row.scope == s).count()
+                        });
+                        format!("{title}  ·  {} of {total}", matches.len())
                     },
                     query: Some(query.clone()),
                     items,
                     icons: None,
                     selected: None,
-                    hint: "Ctrl+U  Clear   Esc  Close   PgUp / PgDn  Browse".into(),
+                    hint,
                     scroll,
                 }
             }
@@ -7584,10 +7618,16 @@ impl SystemUiState {
                 lines,
                 matches,
                 offset,
+                scope,
                 ..
             } => {
                 *offset = 0;
                 *matches = shortcuts::search(lines, query);
+                if let Some(group) = *scope
+                    && group != crate::backend::api::ShortcutScope::All
+                {
+                    matches.retain(|&i| lines[i].scope == group);
+                }
             }
             Self::ListPanel {
                 kind: kind @ (ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video),

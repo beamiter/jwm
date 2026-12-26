@@ -88,14 +88,20 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
     );
     let label = surface.label(&now, small, grid.heading_width(), secondary);
     surface.put(label, 0., pitch * 1.03);
-    for (i, day) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    let step = grid.column_width();
+    let week = if fits("Week", small, step - 3.) {
+        "Week"
+    } else {
+        "Wk"
+    };
+    for (i, day) in [week, "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
         .iter()
         .enumerate()
     {
-        let label = surface.label(day, small, grid.width / 7., secondary);
+        let label = surface.label(day, small, step, secondary);
         surface.centered(
             label,
-            grid.width * (i as f32 + 0.5) / 7.,
+            step * (i as f32 + 0.5),
             grid.weekdays_y() + pitch * 0.43,
         );
     }
@@ -103,6 +109,12 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
         let mark = match action {
             Month(step) => icons::raster(if step < 0 { '‹' } else { '›' }, primary, scale),
             Today => surface.label("Today", small, w - 4., primary),
+            SelectWeek { monday, .. } => surface.label(
+                &format!("{:02}", monday.iso_week().week()),
+                small,
+                w - 4.,
+                primary,
+            ),
             Select(date) => {
                 let ink = if date.month() == grid.selected.month() || grid.in_range(date) {
                     primary
@@ -143,10 +155,32 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
         let days = (end - start).num_days() + 1;
         let total = count(days, "day");
         let full = format!("{total}  ·  {}", count(weekdays(start, days), "weekday"));
-        let summary = if fits(&full, small, w) { full } else { total };
+        let whole_week = days == 7 && start.weekday() == chrono::Weekday::Mon;
+        let summary = if whole_week {
+            // The ISO week year can differ from either endpoint's year.
+            let week = start.format("%G-W%V");
+            let long = format!("{week}  ·  {full}");
+            let short = format!("{week}  ·  {total}");
+            if fits(&long, small, w) {
+                long
+            } else if fits(&short, small, w) {
+                short
+            } else {
+                week.to_string()
+            }
+        } else if fits(&full, small, w) {
+            full
+        } else {
+            total
+        };
         let mut label = range_label(start, end, false);
         if !fits(&label, px, w) {
             label = range_label(start, end, true);
+        }
+        if whole_week && start.year() != end.year() && !fits(&label, small, w) {
+            // A single week can only cross one year boundary. Keep both
+            // dates legible even with a wide monospace font.
+            label = format!("{} – {}", start.format("%b %-d"), end.format("%b %-d ’%y"));
         }
         let date_px = if fits(&label, px, w) { px } else { small };
         (label, summary, date_px)

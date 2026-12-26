@@ -9,6 +9,14 @@ pub(crate) fn header_height(height: f32, font: f32) -> f32 {
     (font.clamp(14., 32.) * 2.8 + 44.).min(height * 0.25)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompareControl {
+    Open,
+    Back,
+    Previous,
+    Next,
+}
+
 pub(crate) struct SearchBar {
     pub rect: Rect,
     font: f32,
@@ -39,6 +47,37 @@ impl SearchBar {
         Some([x + width.round() - w - 7., y + 6., w, height.round() - 12.])
     }
 
+    /// Both renderers and the input grab use these same device rectangles.
+    pub(crate) fn compare_controls(
+        &self,
+        comparison: Option<(usize, usize)>,
+        can_open: bool,
+    ) -> impl Iterator<Item = (CompareControl, Rect)> + Clone {
+        use CompareControl::*;
+        let capsule = self.application_rect();
+        let action = capsule.and_then(|rect| {
+            if comparison.is_some() {
+                Some((Back, rect))
+            } else if can_open && self.rect[2] >= 470. {
+                Some((Open, rect))
+            } else {
+                None
+            }
+        });
+        let arrows = capsule.and_then(|[x, y, _, height]| {
+            let (_, count) = comparison?;
+            let w = height.clamp(36., 52.);
+            if count < 2 || x - self.rect[0] - 2. * w - 20. < 6. * self.font {
+                return None;
+            }
+            Some([
+                (Previous, [x - 2. * w - 14., y, w, height]),
+                (Next, [x - w - 7., y, w, height]),
+            ])
+        });
+        action.into_iter().chain(arrows.into_iter().flatten())
+    }
+
     /// Straight RGBA, with an opaque surface behind the glyphs. Callers cache
     /// this bitmap until the search state, font, theme or viewport changes.
     pub(crate) fn raster(&self, state: &ExposeSearch, font: &str) -> (Vec<u8>, u32, u32) {
@@ -47,16 +86,30 @@ impl SearchBar {
         let height = self.rect[3].round().max(1.) as u32;
         let mut pixels = vec![0; (width * height * 4) as usize];
         let radius = 15f32.min(height as f32 * 0.3);
-        let app = state
-            .application
-            .as_deref()
+        let comparing = state.comparison.is_some();
+        let opening = state.matches > 1 && state.application.is_none();
+        let controls = self.compare_controls(state.comparison, opening);
+        let capsule = if comparing {
+            Some("Back to grid")
+        } else if opening && controls.clone().next().is_some() {
+            Some("Compare")
+        } else {
+            state.application.as_deref()
+        };
+        let local = |[x, _, w, _]: Rect| ((x - self.rect[0]).round() as u32, w as u32);
+        let app = capsule
             .zip(self.application_rect())
-            .map(|(name, [x, _, w, _])| {
-                let accent = ui.panel_accent(ui_theme::UiPalette::configured_accent(
-                    &crate::config::CONFIG.load(),
-                ));
-                (name, (x - self.rect[0]).round() as u32, w as u32, accent)
-            });
+            .map(|(name, rect)| (name, local(rect)));
+        let arrows: Vec<_> = controls
+            .filter_map(|(control, rect)| match control {
+                CompareControl::Previous => Some(("←", local(rect))),
+                CompareControl::Next => Some(("→", local(rect))),
+                _ => None,
+            })
+            .collect();
+        let accent = ui.panel_accent(ui_theme::UiPalette::configured_accent(
+            &crate::config::CONFIG.load(),
+        ));
         for y in 0..height {
             for x in 0..width {
                 let dx = (radius - (x.min(width - x - 1) as f32 + 0.5)).max(0.);
@@ -70,11 +123,12 @@ impl SearchBar {
                         .round() as u8;
                 }
                 pixels[at + 3] = (coverage * 255.).round() as u8;
-                if let Some((_, left, w, accent)) = app
-                    && x >= left
-                    && x < left + w
-                    && y >= 6
+                if y >= 6
                     && y < height - 6
+                    && let Some(&(_, (left, w))) = app
+                        .iter()
+                        .chain(&arrows)
+                        .find(|(_, (left, w))| x >= *left && x < *left + *w)
                 {
                     let dx = (10. - (x - left).min(left + w - 1 - x) as f32 - 0.5).max(0.);
                     let dy = (10. - (y - 6).min(height - 7 - y) as f32 - 0.5).max(0.);
@@ -90,9 +144,15 @@ impl SearchBar {
             }
         }
         let inset = 18u32;
-        let content_width = app.map_or(width, |(_, left, ..)| left);
+        let content_width = arrows
+            .first()
+            .copied()
+            .or(app)
+            .map_or(width, |(_, (left, _))| left);
         let compact = content_width < 490 || self.font > 26.;
-        let counter = if compact && state.query.is_empty() {
+        let counter = if let Some((position, total)) = state.comparison {
+            format!("{position} / {total}")
+        } else if compact && state.query.is_empty() {
             state.total.to_string()
         } else if state.query.is_empty() {
             format!(
@@ -109,7 +169,11 @@ impl SearchBar {
         };
         let counter_width =
             (self.font * if compact { 3.5 } else { 6.2 }).min(content_width as f32 * 0.34) as u32;
-        let icon_space = (self.font * 1.2 + 10.) as u32;
+        let icon_space = if comparing {
+            0
+        } else {
+            (self.font * 1.2 + 10.) as u32
+        };
         let main_width = content_width.saturating_sub(counter_width + inset * 2 + icon_space);
         let icon_radius = (self.font * 0.30).clamp(5., 9.);
         let center = [inset as f32 + icon_radius + 1., 11. + self.font * 0.47];
@@ -136,7 +200,13 @@ impl SearchBar {
                 }
             }
         }
-        let query = if state.query.is_empty() {
+        let query = if comparing {
+            if main_width as f32 >= self.font * 8. {
+                "Compare windows".into()
+            } else {
+                "Compare".into()
+            }
+        } else if state.query.is_empty() {
             if state.editing && !compact {
                 "Type a window or application name".to_owned()
             } else {
@@ -145,7 +215,17 @@ impl SearchBar {
         } else {
             state.query.clone()
         };
-        let hint = if let Some(name) = state.application.as_deref().filter(|_| app.is_none()) {
+        let hint = if let Some((_, total)) = state.comparison {
+            if content_width < 300 && total > 1 {
+                "← → compare · Tab selects"
+            } else if content_width < 300 {
+                "Tab selects · Esc back"
+            } else if total < 2 {
+                "Tab switches sides · Enter opens"
+            } else {
+                "← → compare · Tab selects · Enter opens"
+            }
+        } else if let Some(name) = state.application.as_deref().filter(|_| app.is_none()) {
             name
         } else if state.matches == 0 {
             if compact {
@@ -153,6 +233,11 @@ impl SearchBar {
             } else {
                 "No matching windows · Esc to clear"
             }
+        } else if state.matches > 1
+            && (app.is_none() || state.application.is_some())
+            && state.compare_shortcut
+        {
+            "F2 compare · Enter opens · Esc back"
         } else if !state.query.is_empty() {
             if compact {
                 "Enter opens · Esc clears"
@@ -161,7 +246,7 @@ impl SearchBar {
             } else {
                 "Arrows select · Enter opens · Esc clears"
             }
-        } else if app.is_some() {
+        } else if state.application.is_some() {
             if compact {
                 "Esc back"
             } else {
@@ -201,7 +286,7 @@ impl SearchBar {
                 }
             }
         };
-        let query = if state.editing && !state.query.is_empty() {
+        let query = if !comparing && state.editing && !state.query.is_empty() {
             format!("{query}│")
         } else {
             query
@@ -233,7 +318,20 @@ impl SearchBar {
             ui.hint_ink,
             false,
         );
-        if let Some((name, left, w, _)) = app {
+        for (glyph, (x, w)) in arrows {
+            let tw = compositor_font::measure_ui_text_width(glyph, font, self.font);
+            let pad = w.saturating_sub(tw) / 2;
+            blit(
+                glyph,
+                self.font,
+                x + pad,
+                height.saturating_sub(self.font.ceil() as u32) / 2,
+                w - pad,
+                ui.item_ink,
+                false,
+            );
+        }
+        if let Some((name, (left, w))) = app {
             let budget = w.saturating_sub(22);
             blit(
                 name,
@@ -244,7 +342,17 @@ impl SearchBar {
                 ui.item_ink,
                 false,
             );
-            let back = if state.application_shortcut && w as f32 >= self.font * 8. {
+            let back = if comparing {
+                "Esc"
+            } else if opening {
+                if !state.compare_shortcut {
+                    "Shift+click"
+                } else if w as f32 >= self.font * 8. {
+                    "F2 · Shift+click"
+                } else {
+                    "F2"
+                }
+            } else if state.application_shortcut && w as f32 >= self.font * 8. {
                 "×  Back · Ctrl+Tab"
             } else {
                 "×  Back"
@@ -266,6 +374,38 @@ impl SearchBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expose_compare_buttons_fit_the_header_and_share_no_hit_region() {
+        use CompareControl::*;
+        for width in [240., 400., 640., 1280.] {
+            for font in [14., 21., 32.] {
+                let bar = SearchBar::new([-400., 90., width, 570.], font).unwrap();
+                let controls = bar
+                    .compare_controls(Some((1, 4)), false)
+                    .collect::<Vec<_>>();
+                if width >= 640. {
+                    assert_eq!(
+                        controls.iter().map(|c| c.0).collect::<Vec<_>>(),
+                        [Back, Previous, Next]
+                    );
+                    assert_eq!(bar.compare_controls(None, true).next().unwrap().0, Open);
+                }
+                for (index, &(_, [x, y, w, h])) in controls.iter().enumerate() {
+                    assert!(x >= bar.rect[0] && x + w <= bar.rect[0] + bar.rect[2]);
+                    assert!(y >= bar.rect[1] && y + h <= bar.rect[1] + bar.rect[3]);
+                    for &(_, [left, _, other, _]) in &controls[..index] {
+                        assert!(x + w <= left || left + other <= x);
+                    }
+                }
+                assert!(
+                    bar.compare_controls(Some((1, 1)), false)
+                        .all(|(action, _)| action == Back)
+                );
+            }
+        }
+    }
+
     #[test]
     fn search_bar_reserves_space_for_large_fonts_and_offset_outputs() {
         for view in [[0., 0., 380., 650.], [-1280., 90., 1280., 800.]] {
@@ -280,6 +420,7 @@ mod tests {
                     editing: true,
                     application: None,
                     application_shortcut: true,
+                    ..Default::default()
                 };
                 let (pixels, w, h) = bar.raster(&state, "DejaVu Sans 11");
                 assert_eq!(pixels.len(), (w * h * 4) as usize);

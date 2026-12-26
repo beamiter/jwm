@@ -21,6 +21,10 @@ pub enum CalendarAction {
     Back,
     Today,
     Select(NaiveDate),
+    SelectWeek {
+        monday: NaiveDate,
+        sunday: NaiveDate,
+    },
     // Keep the full selection on a held button. A keyboard edit between
     // press and release must never copy or clear a different interval.
     ToggleRange {
@@ -35,6 +39,16 @@ pub enum CalendarAction {
 }
 
 impl CalendarAction {
+    /// ISO weeks always start on Monday. Suppress the action at the limits
+    /// of the date type if either endpoint would be unrepresentable.
+    pub(crate) fn week_of(day: NaiveDate) -> Option<Self> {
+        let week = day.week(chrono::Weekday::Mon);
+        Some(Self::SelectWeek {
+            monday: week.checked_first_day()?,
+            sunday: week.checked_last_day()?,
+        })
+    }
+
     pub(crate) fn copy_selection(selected: NaiveDate, anchor: Option<NaiveDate>) -> Self {
         match anchor {
             Some(anchor) => Self::CopyRange { selected, anchor },
@@ -142,6 +156,11 @@ impl CalendarGrid {
         self.width - self.range_width() - self.copy_width() - 14.
     }
 
+    /// One ISO week number followed by seven equally spaced day columns.
+    pub(crate) fn column_width(self) -> f32 {
+        self.width / 8.
+    }
+
     fn date(self, slot: u32) -> Option<NaiveDate> {
         let first = self.selected.with_day(1)?;
         let offset = first.weekday().num_days_from_monday();
@@ -156,7 +175,7 @@ impl CalendarGrid {
         use CalendarAction::*;
         let w = self.width;
         let h = self.pitch;
-        let step = w / 7.;
+        let step = self.column_width();
         let n = self.nav_width();
         let controls = [
             (
@@ -167,8 +186,8 @@ impl CalendarGrid {
             (Month(-1), [w - 4. * n - 10., 0., n, h]),
             (Today, [w - 3. * n - 5., 0., 2. * n, h]),
             (Month(1), [w - n, 0., n, h]),
-            (Year(-1), [0., self.weekdays_y(), step * 3., h * 0.86]),
-            (Year(1), [step * 4., self.weekdays_y(), step * 3., h * 0.86]),
+            (Year(-1), [step, self.weekdays_y(), step * 3., h * 0.86]),
+            (Year(1), [step * 5., self.weekdays_y(), step * 3., h * 0.86]),
             (
                 ToggleRange {
                     selected: self.selected,
@@ -191,18 +210,23 @@ impl CalendarGrid {
                 ],
             ),
         ];
-        controls.into_iter().chain((0..42).filter_map(move |slot| {
+        let weeks = (0..6).filter_map(move |row| {
+            let action = CalendarAction::week_of(self.date(row * 7)?)?;
+            Some((action, [0., (2.4 + row as f32) * h, step, h]))
+        });
+        let days = (0..42).filter_map(move |slot| {
             let date = self.date(slot)?;
             Some((
                 Select(date),
                 [
-                    (slot % 7) as f32 * step,
+                    (1 + slot % 7) as f32 * step,
                     (2.4 + (slot / 7) as f32) * h,
                     step,
                     h,
                 ],
             ))
-        }))
+        });
+        controls.into_iter().chain(weeks).chain(days)
     }
 
     pub(super) fn hit(self, x: f32, y: f32) -> Option<CalendarAction> {
@@ -234,17 +258,17 @@ impl CalendarGrid {
             if start > 6 || end < 0 {
                 return None;
             }
-            let step = self.width / 7.;
+            let step = self.column_width();
             let height = (self.pitch.min(step) - 4.) * 0.80;
             let left = if start < 0 {
-                2.
+                step + 2.
             } else {
-                (start as f32 + 0.5) * step - height * 0.5
+                (start as f32 + 1.5) * step - height * 0.5
             };
             let right = if end > 6 {
                 self.width - 2.
             } else {
-                (end as f32 + 0.5) * step + height * 0.5
+                (end as f32 + 1.5) * step + height * 0.5
             };
             Some([
                 left,
@@ -291,6 +315,19 @@ impl CalendarGrid {
                 rect[0] += x;
                 rect[1] += y;
                 match action {
+                    SelectWeek { monday, sunday } => {
+                        let selected = self.anchor.is_some_and(|anchor| {
+                            anchor.min(self.selected) == monday
+                                && anchor.max(self.selected) == sunday
+                        });
+                        let width = (rect[2] - 4.).min(self.px * 2.25);
+                        let height = (rect[3] - 4.).min(self.px * 1.6);
+                        rect[0] += (rect[2] - width) * 0.5;
+                        rect[1] += (rect[3] - height) * 0.5;
+                        rect[2] = width;
+                        rect[3] = height;
+                        Some(style.choice_button(rect, selected, interaction))
+                    }
                     Select(date) => {
                         let selected = date == self.selected;
                         let today = date == self.today;
@@ -327,6 +364,34 @@ impl CalendarGrid {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+    #[test]
+    fn calendar_month_does_not_inherit_the_annual_width_floor() {
+        use crate::backend::api::SystemUiOverlay;
+
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let viewport = [1280., 800.];
+        let month = CalendarGrid::new(viewport, 18., today, today, None, None).unwrap();
+        let year = month.show_year(viewport, 18., today);
+        let overlay = |grid| SystemUiOverlay {
+            calendar: Some(grid),
+            ..Default::default()
+        };
+        assert!(year.width > month.width);
+        assert_ne!(
+            overlay(year).panel_identity(),
+            overlay(month).panel_identity()
+        );
+        let range = CalendarGrid {
+            anchor: Some(today),
+            ..month
+        };
+        assert_eq!(
+            overlay(range).panel_identity(),
+            overlay(month).panel_identity()
+        );
+    }
+
     #[test]
     fn calendar_six_weeks_reuse_painted_centres_across_months_and_widths() {
         let today = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
@@ -335,6 +400,7 @@ mod tests {
                 let selected = NaiveDate::from_ymd_opt(2024, month, 1).unwrap();
                 let grid = CalendarGrid::new(viewport, 18., today, selected, None, None).unwrap();
                 let mut dates = Vec::new();
+                let mut weeks = Vec::new();
                 for (action, [x, y, w, h]) in grid.buttons() {
                     assert!(
                         x >= 0. && y >= 0. && x + w <= grid.width + 0.01 && y + h <= grid.height()
@@ -343,8 +409,15 @@ mod tests {
                     if let CalendarAction::Select(day) = action {
                         dates.push(day);
                     }
+                    if let CalendarAction::SelectWeek { monday, sunday } = action {
+                        weeks.push((monday, sunday));
+                    }
                 }
                 assert_eq!(dates.len(), 42);
+                assert_eq!(weeks.len(), 6);
+                for ((start, end), row) in weeks.iter().zip(dates.chunks_exact(7)) {
+                    assert_eq!((*start, *end), (row[0], row[6]));
+                }
                 assert_eq!(dates[0].weekday(), chrono::Weekday::Mon);
                 assert!(
                     dates
@@ -396,6 +469,18 @@ mod tests {
                     .any(|(action, _)| action == CalendarAction::Select(date))
             );
             assert!(CalendarGrid::new([200., 240.], 18., date, date, None, None).is_none());
+            for (action, _) in grid.buttons() {
+                if let CalendarAction::SelectWeek { monday, sunday } = action {
+                    assert_eq!(monday.weekday(), chrono::Weekday::Mon);
+                    assert_eq!(sunday.weekday(), chrono::Weekday::Sun);
+                    assert_eq!((sunday - monday).num_days(), 6);
+                }
+            }
+            assert_eq!(
+                CalendarAction::week_of(date).is_some(),
+                (date == NaiveDate::MIN && date.weekday() == chrono::Weekday::Mon)
+                    || (date == NaiveDate::MAX && date.weekday() == chrono::Weekday::Sun)
+            );
         }
     }
 }

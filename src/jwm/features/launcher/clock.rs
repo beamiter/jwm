@@ -27,7 +27,41 @@ pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<Cal
     )
 }
 
+fn checked_time(dt: DateTime<FixedOffset>) -> Result<DateTime<FixedOffset>, &'static str> {
+    if (1970..=2099).contains(&dt.year()) && dt.offset().local_minus_utc() % 60 == 0 {
+        Ok(dt)
+    } else {
+        Err(YEARS)
+    }
+}
+
 impl ClockAnswer {
+    /// Shift the common instant, never an individual wall clock. This also
+    /// makes the two occurrences of a repeated local time reversible.
+    pub(crate) fn shift_meeting(rows: &[Self], minutes: i32) -> Option<std::sync::Arc<[Self]>> {
+        let source = rows.first()?;
+        let instant = source
+            .time
+            .and_local_timezone(source.offset)
+            .single()?
+            .to_utc()
+            .checked_add_signed(chrono::TimeDelta::minutes(i64::from(minutes)))?;
+        rows.iter()
+            .map(|row| {
+                let next = match row.time_zone {
+                    Some(zone) => instant.with_timezone(&zone).fixed_offset(),
+                    None => instant.with_timezone(&row.offset),
+                };
+                let dt = checked_time(next).ok()?;
+                Some(Self {
+                    time: dt.naive_local(),
+                    offset: *dt.offset(),
+                    ..row.clone()
+                })
+            })
+            .collect()
+    }
+
     /// Compact cards and text fallbacks must convey a day boundary even
     /// when there is no space for the full date or UTC offset.
     pub(crate) fn short_time(&self, source: &Self) -> String {
@@ -252,19 +286,16 @@ fn evaluate(
         let start = source.at(now);
         (source, start, rest)
     };
-    let check = |dt: DateTime<FixedOffset>| {
-        if (1970..=2099).contains(&dt.year()) && dt.offset().local_minus_utc() % 60 == 0 {
-            Ok(dt)
-        } else {
-            Err(YEARS)
-        }
-    };
-    check(start)?;
+    checked_time(start)?;
     let mut places = destinations.split(separators);
     let dest = Zone::parse(places.next().ok_or(EXAMPLE)?)?;
-    let end = check(dest.at(start.to_utc()))?;
+    let end = checked_time(dest.at(start.to_utc()))?;
     let answer = |zone: &Zone, dt: DateTime<FixedOffset>| ClockAnswer {
         city: zone.name(),
+        time_zone: match zone {
+            Zone::Named(id, _) => Some(*id),
+            Zone::Offset(_) => None,
+        },
         time: dt.naive_local(),
         offset: *dt.offset(),
     };
@@ -275,7 +306,7 @@ fn evaluate(
                 return Err("Compare up to six cities");
             }
             let zone = Zone::parse(place)?;
-            rows.push(answer(&zone, check(zone.at(start.to_utc()))?));
+            rows.push(answer(&zone, checked_time(zone.at(start.to_utc()))?));
         }
         return Ok((QueryMode::Meeting(rows.into()), None));
     }
@@ -446,6 +477,50 @@ mod tests {
             rows[1].time.format("%F %H:%M").to_string(),
             "2026-12-30 21:30"
         );
+    }
+
+    #[test]
+    fn stepping_a_meeting_crosses_gaps_and_folds_without_moving_fixed_offsets() {
+        for (query, minutes, expected) in [
+            (
+                "time: 2026-03-08 01:45 New York to UTC-05, London",
+                15,
+                ["03:00 -04:00", "02:00 -05:00", "07:00 +00:00"],
+            ),
+            (
+                "time: 2026-11-01 00:45 New York to UTC-05, London",
+                75,
+                ["01:00 -05:00", "01:00 -05:00", "06:00 +00:00"],
+            ),
+            (
+                "time: 2026-10-25 00:45 UTC to London, Europe/Paris",
+                15,
+                ["01:00 +00:00", "01:00 +00:00", "02:00 +01:00"],
+            ),
+        ] {
+            let QueryMode::Meeting(rows) = parse_query(query) else {
+                panic!("{query}")
+            };
+            let next = ClockAnswer::shift_meeting(&rows, minutes).unwrap();
+            for (row, time) in next.iter().zip(expected) {
+                assert_eq!(format!("{} {}", row.time.format("%H:%M"), row.offset), time);
+            }
+            assert_eq!(ClockAnswer::shift_meeting(&next, -minutes).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn stepping_a_meeting_is_atomic_at_the_supported_year_limits() {
+        for (query, minutes) in [
+            ("time: 1970-01-01 05:00 UTC to UTC-05, London", -15),
+            ("time: 2099-12-31 15:45 UTC to UTC+08, London", 15),
+        ] {
+            let QueryMode::Meeting(rows) = parse_query(query) else {
+                panic!("{query}")
+            };
+            assert!(ClockAnswer::shift_meeting(&rows, minutes).is_none());
+            assert!(ClockAnswer::shift_meeting(&rows, -minutes).is_some());
+        }
     }
 
     #[test]

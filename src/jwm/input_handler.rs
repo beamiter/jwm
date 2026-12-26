@@ -822,6 +822,18 @@ impl Jwm {
         self.sync_system_ui(backend);
     }
 
+    pub(crate) fn select_shortcut_scope(
+        &mut self,
+        backend: &mut dyn Backend,
+        scope: crate::backend::api::ShortcutScope,
+    ) {
+        if self.features.system_ui.set_shortcut_scope(scope) {
+            self.system_ui_query_replace = false;
+            self.cancel_pointer_scroll(backend);
+            self.sync_system_ui(backend);
+        }
+    }
+
     pub(crate) fn select_wallpaper_scope(
         &mut self,
         backend: &mut dyn Backend,
@@ -1299,6 +1311,12 @@ impl Jwm {
                         .system_ui
                         .wallpaper_scope()
                         .map(SearchScope::Wallpaper)
+                })
+                .or_else(|| {
+                    self.features
+                        .system_ui
+                        .shortcut_scope()
+                        .map(SearchScope::Shortcuts)
                 });
             let bound = |key, mods| {
                 self.key_bindings.iter().any(|binding| {
@@ -1309,6 +1327,18 @@ impl Jwm {
                         })
                 })
             };
+            if self.features.system_ui.has_meeting() {
+                let arrows = |mods| !bound(keys::KEY_Left, mods) && !bound(keys::KEY_Right, mods);
+                if arrows(Mods::empty()) {
+                    parts.hint.push_str("    ← / →  15 min");
+                }
+                if arrows(Mods::SHIFT) {
+                    parts.hint.push_str("    Shift + ← / →  1 hour");
+                }
+                if !bound(keys::KEY_Home, Mods::empty()) {
+                    parts.hint.push_str("    Home  Reset");
+                }
+            }
             if let Some(title) = self.features.system_ui.notice_scope_title() {
                 parts.title = title;
                 if notice_board.is_none() {
@@ -1403,6 +1433,9 @@ impl Jwm {
             }
             // Custom searches cannot cycle. A panel toggle or screenshot
             // binding can also own Ctrl+Tab without disabling the buttons.
+            if self.features.system_ui.is_keybindings() && bound(keys::KEY_u, Mods::CONTROL) {
+                parts.hint = parts.hint.replace("Ctrl+U clear   ", "");
+            }
             if !self.features.system_ui.is_tags_overview()
                 && parts.hint.contains("Ctrl+Tab ")
                 && (scope.is_none() || bound(keys::KEY_Tab, Mods::CONTROL))
@@ -1477,6 +1510,15 @@ impl Jwm {
                             "Space  range   "
                         };
                         let overview = if bound(keys::KEY_y, Mods::empty()) {""} else {"Y  year   "};
+                        let week = if bound(keys::KEY_w, Mods::empty()) {""} else {"W  week   "};
+                        let step = if anchor.is_some()
+                            && !bound(keys::KEY_Up, Mods::CONTROL)
+                            && !bound(keys::KEY_Down, Mods::CONTROL)
+                        {
+                            "Ctrl+↑/↓  move week   "
+                        } else {
+                            ""
+                        };
                         parts.hint=if grid.year.is_some(){
                             if grid.width < 440. {
                                 "Enter  open   Esc  back".into()
@@ -1484,7 +1526,7 @@ impl Jwm {
                                 "← ↑ ↓ →  month    PgUp / PgDn  year    Enter  open    Esc  back".into()
                             }
                         }else{
-                            format!("{overview}{range}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close")
+                            format!("{overview}{week}{range}{step}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close")
                         };
                     } else {
                         parts.title = selected.to_string();
@@ -2204,6 +2246,20 @@ impl Jwm {
             Year(delta) => self.features.system_ui.shift_calendar(0, delta, false),
             Clock | Today => self.features.system_ui.shift_calendar(0, 0, true),
             Select(date) => self.features.system_ui.select_date(date),
+            SelectWeek { monday, sunday } => {
+                // Keep the month on screen when its last week ends in the
+                // next month. Range copy orders the endpoints either way.
+                let (start, end) =
+                    if monday.month() == selected.month() && sunday.month() != selected.month() {
+                        (sunday, monday)
+                    } else {
+                        (monday, sunday)
+                    };
+                if let SystemUiState::Calendar { anchor, .. } = &mut self.features.system_ui {
+                    *anchor = Some(start);
+                }
+                self.features.system_ui.select_date(end);
+            }
             ToggleRange {
                 selected: day,
                 anchor: start,
@@ -2765,13 +2821,22 @@ impl Jwm {
     /// An explicitly bound Ctrl+Tab still reaches ordinary key dispatch,
     /// including when it is the user's Exposé toggle.
     pub(crate) fn expose_application_shortcut(&self) -> bool {
-        !self.key_bindings.iter().any(|binding| {
-            binding.key_sym == keys::KEY_Tab
-                && (binding.mask & binding_modifiers()) == Mods::CONTROL
-        }) && !self
-            .chord_compiled
-            .as_ref()
-            .is_some_and(|chord| chord.leader == (Mods::CONTROL, keys::KEY_Tab))
+        self.expose_shortcut_available(Mods::CONTROL, keys::KEY_Tab)
+    }
+
+    pub(crate) fn expose_compare_shortcut(&self) -> bool {
+        self.expose_shortcut_available(Mods::empty(), keys::KEY_F2)
+    }
+
+    fn expose_shortcut_available(&self, mods: Mods, key: u32) -> bool {
+        !self
+            .key_bindings
+            .iter()
+            .any(|binding| binding.key_sym == key && (binding.mask & binding_modifiers()) == mods)
+            && !self
+                .chord_compiled
+                .as_ref()
+                .is_some_and(|chord| chord.leader == (mods, key))
     }
 
     /// Walk the published cells from either end, skipping stale targets.
@@ -4489,16 +4554,21 @@ impl Jwm {
                 && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
-            let calendar_action_key = matches!(keysym, keys::KEY_space | keys::KEY_y)
+            let calendar_action_key = matches!(keysym, keys::KEY_space | keys::KEY_y | keys::KEY_w)
                 && self.features.system_ui.selected_date().is_some();
             let notice_action_key =
                 keysym == keys::KEY_F4 && self.features.system_ui.is_notification_center();
+            let meeting_action_key =
+                matches!(keysym, keys::KEY_Left | keys::KEY_Right | keys::KEY_Home)
+                    && (clean_state - Mods::SHIFT).is_empty()
+                    && self.features.system_ui.has_meeting();
             let workspace_action_key =
                 keysym == keys::KEY_F2 && self.features.system_ui.is_tags_overview();
             if !locked
                 && (workspace_action_key
                     || clipboard_action_key
                     || notice_action_key
+                    || meeting_action_key
                     || wallpaper_action_key
                     || calendar_action_key
                     || layout_comparison_key
@@ -4536,6 +4606,22 @@ impl Jwm {
                     repeat,
                     numbered_row_shortcut(keysym),
                 )?;
+                return Ok(());
+            }
+            if meeting_action_key {
+                use crate::backend::api::MeetingAction;
+                let action = match keysym {
+                    keys::KEY_Left => MeetingAction::Earlier,
+                    keys::KEY_Right => MeetingAction::Later,
+                    _ => MeetingAction::Reset,
+                };
+                if self
+                    .features
+                    .system_ui
+                    .adjust_meeting(action, clean_state.contains(Mods::SHIFT))
+                {
+                    self.sync_system_ui(backend);
+                }
                 return Ok(());
             }
             if workspace_action_key && clean_state.is_empty() {
@@ -4781,6 +4867,17 @@ impl Jwm {
                     return Ok(());
                 }
                 self.sync_system_ui(backend);
+                return Ok(());
+            }
+            if let Some(scope) = self.features.system_ui.shortcut_scope()
+                && (clean_state - Mods::SHIFT) == Mods::CONTROL
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+            {
+                if !repeat {
+                    let backward =
+                        clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
+                    self.select_shortcut_scope(backend, scope.adjacent(backward));
+                }
                 return Ok(());
             }
             if let Some(scope) = self.features.system_ui.wallpaper_scope()
@@ -5289,6 +5386,20 @@ impl Jwm {
                     }
                     return Ok(());
                 }
+                let week_step = match keysym {
+                    keys::KEY_w if clean_state.is_empty() && !repeat => Some(0),
+                    keys::KEY_Up if clean_state == Mods::CONTROL => Some(-1),
+                    keys::KEY_Down if clean_state == Mods::CONTROL => Some(1),
+                    _ => None,
+                };
+                if let Some(step) = week_step {
+                    if let Some(date) = selected.checked_add_signed(chrono::TimeDelta::weeks(step))
+                        && let Some(week) = CalendarAction::week_of(date)
+                    {
+                        self.activate_calendar(backend, week);
+                    }
+                    return Ok(());
+                }
                 let anchor = self.features.system_ui.calendar_anchor();
                 if keysym == keys::KEY_space && clean_state.is_empty() {
                     if !repeat {
@@ -5644,6 +5755,9 @@ impl Jwm {
 
         if self.features.expose_active {
             if self.features.expose_client_keys.decision.is_some() {
+                return Ok(());
+            }
+            if self.expose_comparison_key(backend, keysym, clean_state, repeat) {
                 return Ok(());
             }
             if keysym == keys::KEY_Tab
@@ -6165,6 +6279,13 @@ impl Jwm {
             let (x, y) = self.last_mouse_root;
             let point = [x as f32, y as f32];
             if self.intercept_expose_press(backend, detail_btn, point) {
+                return Ok(PointerPressDisposition::Consumed);
+            }
+            if detail_btn == 1
+                && self.clean_mask(backend, state_bits) == Mods::SHIFT
+                && let Some(hit) = backend.compositor_expose_click(point[0], point[1])
+            {
+                self.start_expose_compare_press(hit);
                 return Ok(PointerPressDisposition::Consumed);
             }
             match expose_plan::expose_press(detail_btn) {
@@ -10400,6 +10521,53 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_guide_cycles_groups_without_repeats_or_overriding_panel_bindings() {
+        use crate::backend::api::{
+            ShortcutRow,
+            ShortcutScope::{All, Apps, Gestures, Windows, Workspaces},
+        };
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = SystemUiState::shortcut_guide(
+            "Keyboard shortcuts",
+            vec![ShortcutRow {
+                keys: "Control+Mod1+v".into(),
+                action: "clipboard_picker".into(),
+                scope: Apps,
+            }],
+        );
+        for c in "ctrl+alt+v".chars() {
+            jwm.features.system_ui.push_char(c);
+        }
+        let ctrl = Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK;
+        jwm.arm_system_ui_query_replace();
+        for (key, mods, repeat, expected) in [
+            (keys::KEY_Tab, ctrl, false, Windows),
+            (keys::KEY_Tab, ctrl, true, Windows),
+            (keys::KEY_Return, Mods::empty(), false, Windows),
+            (keys::KEY_Tab, ctrl, false, Workspaces),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, Windows),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, All),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, Gestures),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.shortcut_scope(), Some(expected));
+            assert_eq!(jwm.features.system_ui.search_query(), Some("ctrl+alt+v"));
+            assert!(!jwm.system_ui_query_replace);
+        }
+        jwm.features.system_ui_return_to_hub = true;
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::control_center),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
     fn wallpaper_scope_cycle_preserves_query_and_respects_bindings() {
         use crate::backend::api::WallpaperScope::{All, Images, Scenes};
         use crate::jwm::features::SystemUiState;
@@ -10641,6 +10809,49 @@ mod tests {
             WMArgEnum::Int(0),
         ));
         dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn meeting_keys_preserve_query_and_snapshot_and_defer_to_panel_bindings() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        let query = "time: 2026-12-31 23:45 UTC to Tokyo, Paris";
+        for c in query.chars() {
+            jwm.features.system_ui.push_char(c);
+        }
+        let locks = Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, repeat, start) in [
+            (keys::KEY_Right, locks, false, "UTC 2027-01-01 00:00"),
+            (keys::KEY_Right, locks, true, "UTC 2027-01-01 00:15"),
+            (keys::KEY_Left, Mods::SHIFT, false, "UTC 2026-12-31 23:15"),
+            (keys::KEY_Home, locks, false, "UTC 2026-12-31 23:45"),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(query));
+            assert!(
+                jwm.features
+                    .system_ui
+                    .computed_result()
+                    .unwrap()
+                    .starts_with(start)
+            );
+        }
+        jwm.key_bindings.push(WMKey::new(
+            Mods::empty(),
+            keys::KEY_Right,
+            Some(Jwm::app_launcher),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Right,
+            locks,
+            false,
+        );
         assert!(!jwm.features.system_ui.is_active());
     }
 
@@ -13991,6 +14202,61 @@ mod tests {
     }
 
     #[test]
+    fn calendar_week_shortcuts_keep_both_ends_together_through_new_year() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let date = |year, month, day| chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let first = date(2026, 12, 31);
+        jwm.features.system_ui = SystemUiState::calendar(first.and_hms_opt(12, 0, 0).unwrap());
+        let mut key = |jwm: &mut Jwm, sym, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, sym, mods, repeat);
+        };
+        key(&mut jwm, keys::KEY_w, Mods::empty(), true);
+        key(&mut jwm, keys::KEY_w, Mods::SHIFT, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        key(&mut jwm, keys::KEY_w, Mods::CAPS, false);
+        let monday = date(2026, 12, 28);
+        let sunday = date(2027, 1, 3);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(monday));
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(sunday));
+        key(&mut jwm, keys::KEY_Down, Mods::CONTROL, false);
+        assert_eq!(
+            jwm.features.system_ui.calendar_anchor(),
+            Some(date(2027, 1, 4))
+        );
+        assert_eq!(
+            jwm.features.system_ui.selected_date(),
+            Some(date(2027, 1, 10))
+        );
+        key(&mut jwm, keys::KEY_Up, Mods::CONTROL, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(monday));
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(sunday));
+        assert!(matches!(
+            jwm.features.system_ui,
+            SystemUiState::Calendar { copied: None, .. }
+        ));
+        key(&mut jwm, keys::KEY_space, Mods::empty(), false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        backend.compositor_enabled = true;
+        jwm.key_bindings.push(WMKey::new(
+            Mods::empty(),
+            keys::KEY_w,
+            Some(Jwm::session_menu),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_w,
+            Mods::empty(),
+            false,
+        );
+        assert!(jwm.features.system_ui.is_session_menu());
+    }
+
+    #[test]
     fn calendar_space_defers_to_a_custom_panel_toggle() {
         use crate::jwm::types::WMKey;
 
@@ -14404,6 +14670,138 @@ mod tests {
         assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
         assert_eq!(backend.expose_windows, windows);
         assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+    }
+
+    #[test]
+    fn expose_compare_keeps_the_anchor_across_wrap_and_restores_the_filtered_grid() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(5);
+        let input = RepeatDispatchKeys::default();
+        backend.key_ops = Box::new(input.clone());
+        let windows = backend.expose_windows.clone();
+        for &key in &clients[..4] {
+            jwm.state.clients[key].name = "Observing notes".into();
+        }
+        enter_expose_query(&mut jwm, &mut backend, "notes");
+        backend.compositor_expose_select(Some(windows[2]));
+        let original = jwm.get_selected_client_key();
+        let key = |jwm: &mut Jwm, backend: &mut ConfigureReplyBackend, k| {
+            dispatch_shell_test_key(jwm, backend, &input, k, Mods::empty(), false);
+        };
+        key(&mut jwm, &mut backend, keys::KEY_F2);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_F2,
+            Mods::empty(),
+            true,
+        );
+        assert_eq!(backend.expose_windows, [windows[2], windows[3]]);
+        assert_eq!(
+            backend.expose_search.as_ref().unwrap().comparison,
+            Some((1, 3))
+        );
+        assert!(jwm.features.expose_client_keys.shelf.is_none());
+        for (k, expected) in [
+            (keys::KEY_Left, 1),
+            (keys::KEY_Right, 3),
+            (keys::KEY_Down, 0),
+            (keys::KEY_End, 1),
+            (keys::KEY_Home, 3),
+        ] {
+            key(&mut jwm, &mut backend, k);
+            assert_eq!(backend.expose_windows, [windows[2], windows[expected]]);
+            assert_eq!(
+                backend.compositor_expose_selected(),
+                Some(windows[expected])
+            );
+        }
+        key(&mut jwm, &mut backend, keys::KEY_Tab);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        for k in [
+            keys::KEY_Delete,
+            keys::KEY_BackSpace,
+            keys::KEY_m,
+            keys::KEY_Escape,
+        ] {
+            key(&mut jwm, &mut backend, k);
+        }
+        assert_eq!(backend.expose_windows, windows[..4]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        assert_eq!(backend.expose_search.as_ref().unwrap().query, "notes");
+        assert!(jwm.features.expose_client_keys.shelf.is_some());
+        assert_eq!(jwm.get_selected_client_key(), original);
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn expose_compare_cancels_pointer_misses_and_rejects_a_reused_window_id() {
+        use crate::backend::api::{BackendEvent, EventHandler};
+
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(4);
+        let windows = backend.expose_windows.clone();
+        let click = |jwm: &mut Jwm, backend: &mut ConfigureReplyBackend, press, release| {
+            backend.expose_click_hit = Some(press);
+            jwm.last_mouse_root = (300., 250.);
+            jwm.on_button_press_internal(
+                backend,
+                HitTarget::Background { output: None },
+                Mods::SHIFT.bits(),
+                1,
+                0,
+            )
+            .unwrap();
+            backend.expose_click_hit = release;
+            jwm.release_expose_press(backend, [300., 250.]).unwrap();
+        };
+        click(&mut jwm, &mut backend, windows[1], Some(windows[0]));
+        assert_eq!(backend.expose_windows, windows);
+        click(&mut jwm, &mut backend, windows[1], Some(windows[1]));
+        assert_eq!(backend.expose_windows, windows[1..3]);
+        assert!(jwm.intercept_expose_press(&mut backend, 2, [300., 250.]));
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        let monitor = jwm.state.monitor_order[0];
+        // A client disappears between press and release. The event loop
+        // defers the reflow, so the replacement can reuse its native ID.
+        backend.expose_click_hit = Some(windows[2]);
+        assert!(jwm.intercept_expose_press(&mut backend, 1, [900., 400.]));
+        jwm.handle_event(&mut backend, BackendEvent::WindowDestroyed(windows[2]))
+            .unwrap();
+        assert!(jwm.comparing_expose_windows());
+        let replacement = add_floating_configure_client(&mut jwm, windows[2], monitor, 0, false);
+        assert_ne!(replacement, clients[2]);
+        jwm.release_expose_press(&mut backend, [900., 400.])
+            .unwrap();
+        jwm.flush_expose_application(&mut backend);
+        assert!(jwm.features.expose_active);
+        assert_ne!(jwm.get_selected_client_key(), Some(replacement));
+        assert!(!jwm.comparing_expose_windows());
+        assert_eq!(backend.expose_windows, [windows[0], windows[1], windows[3]]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+    }
+
+    #[test]
+    fn expose_compare_respects_an_explicit_f2_binding() {
+        let (mut jwm, mut backend, _) = expose_drag_fixture(3);
+        let input = RepeatDispatchKeys::default();
+        backend.key_ops = Box::new(input.clone());
+        jwm.key_bindings.push(crate::jwm::types::WMKey::new(
+            Mods::empty(),
+            keys::KEY_F2,
+            Some(Jwm::toggle_expose),
+            crate::jwm::types::WMArgEnum::Int(0),
+        ));
+        jwm.publish_expose_search(&mut backend);
+        assert!(!backend.expose_search.as_ref().unwrap().compare_shortcut);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_F2,
+            Mods::empty(),
+            false,
+        );
+        assert!(!jwm.features.expose_active);
     }
 
     #[test]

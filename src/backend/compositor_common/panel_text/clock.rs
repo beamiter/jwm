@@ -97,6 +97,50 @@ pub(super) fn raster(
     Some(sheet.image)
 }
 
+fn comparison_width(width: f32, size: f32) -> f32 {
+    width.min((size * 48.).clamp(780., 1040.))
+}
+
+/// Put the copy hint above the table so the footer can hold the stepper.
+/// Only render complete shortcuts, dropping the least important first.
+pub(super) fn heading(
+    overlay: &super::SystemUiOverlay,
+    width: u32,
+    desc: &str,
+    size: f32,
+    scale: f32,
+    ui: &ui_theme::UiPalette,
+) -> Option<Bitmap> {
+    let w = comparison_width(width as f32, size);
+    let h = (size * 1.25).ceil();
+    let mut sheet = Surface::new(w, h, desc, scale)?;
+    let small = (size * 0.86).round().max(13.);
+    let mut text = overlay.hint.as_str();
+    // Keep the shift and the copy gesture on a compact card. The generic
+    // title can yield to those two details when the full row will not fit.
+    let copy = text.split("    ").next().unwrap_or_default();
+    let reserve = font::measure_ui_text_width(copy, desc, small) as f32 + size + 3.;
+    let mut title = overlay.title.as_str();
+    if font::measure_ui_text_width(title, desc, size) as f32 + reserve > w {
+        title = title
+            .split_once('·')
+            .map_or("Meeting", |(shift, _)| shift.trim());
+    }
+    let label = sheet.label(title, size, w, ui.panel_title_ink);
+    let room = w - label.1 as f32 / scale - size;
+    sheet.put(label, 0., h * 0.5);
+    while !text.is_empty() {
+        if font::measure_ui_text_width(text, desc, small) as f32 + 2. <= room {
+            let hint = font::render_ui_rows(text, desc, small, scale, ui.hint_ink, 0.);
+            let x = w - hint.1 as f32 / scale;
+            sheet.put(hint, x, h * 0.5);
+            break;
+        }
+        text = text.rsplit_once("    ").map_or("", |(main, _)| main);
+    }
+    Some(sheet.image)
+}
+
 /// One fitted bitmap for the whole plan keeps selection, click and copy
 /// atomic. Short outputs lose decoration before they lose a city.
 pub(super) fn meeting(
@@ -108,7 +152,7 @@ pub(super) fn meeting(
     ui: &ui_theme::UiPalette,
 ) -> Option<Bitmap> {
     let source = rows.first()?;
-    let w = width.min((size * 48.).clamp(780., 1040.));
+    let w = comparison_width(width, size);
     let available = panel::ListBands {
         title: true,
         query: true,
@@ -256,6 +300,7 @@ mod tests {
                     .and_hms_opt(i * 4, 30, 0)
                     .unwrap(),
                 offset: FixedOffset::east_opt(3600).unwrap(),
+                time_zone: None,
             })
             .collect();
         for scale in [1., 1.25, 1.5, 2.] {
@@ -306,6 +351,63 @@ mod tests {
     }
 
     #[test]
+    fn meeting_steps_share_painted_buttons_at_each_output_scale() {
+        use super::super::{BUTTON_START, SystemUiOverlay, rasterize};
+        use crate::backend::api::{CalculatorVisual, MeetingAction};
+        use panel::{FooterKind, Hit, HitGeometry};
+
+        let rows = ["Tokyo", "London", "Beijing"].map(|city| ClockAnswer {
+            city: city.into(),
+            time: NaiveDate::from_ymd_opt(2026, 12, 31)
+                .unwrap()
+                .and_hms_opt(21, 45, 0)
+                .unwrap(),
+            offset: FixedOffset::east_opt(0).unwrap(),
+            time_zone: None,
+        });
+        let mut overlay = SystemUiOverlay {
+            calculator_visual: Some(CalculatorVisual::Meeting(rows.into())),
+            title: "Meeting planner".into(),
+            query: Some("time: Tokyo,London,Beijing".into()),
+            items: vec!["meeting".into()],
+            selected: Some(0),
+            ..Default::default()
+        };
+        for (width, scale) in [(400., 1.), (640., 1.5), (1280., 2.)] {
+            let sections: Vec<_> =
+                rasterize(&overlay, [0., 0., width, 570.], scale, None, |_| false).collect();
+            let dims = |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
+            let labels = std::array::from_fn(|i| dims(BUTTON_START + i));
+            let footer = FooterKind::for_overlay(&overlay);
+            assert_eq!(footer, FooterKind::Meeting);
+            let sizes = panel::SectionSizes {
+                title: dims(0),
+                query: dims(1),
+                items: dims(2),
+                hint: footer.size(labels).unwrap(),
+                row_icons: 0.,
+            };
+            let (w, h) = panel::target_size(&sizes, width, 0.);
+            let card = [8., 12., w, h];
+            let layout = panel::contents(card, &sizes, 1, Some(0), None);
+            let buttons = footer.layout(card, &layout, labels).unwrap();
+            let hits = HitGeometry::new(card, &layout, 1).with_footer_buttons(Some(buttons));
+            for ([x, y, w, h], action) in buttons.rects.into_iter().zip(MeetingAction::ALL) {
+                assert_eq!(
+                    hits.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
+                    Hit::Meeting(action)
+                );
+                assert_eq!(
+                    hits.hit_test((x + w).into(), (y + h / 2.).into()),
+                    Hit::Panel
+                );
+            }
+        }
+        overlay.locked = true;
+        assert_eq!(FooterKind::for_overlay(&overlay), FooterKind::None);
+    }
+
+    #[test]
     fn clock_hands_follow_copied_minutes_on_fractional_scale() {
         for scale in [1., 1.25, 1.5, 2.] {
             for theme in [ui_theme::UiTheme::Glass, ui_theme::UiTheme::GlassDark] {
@@ -316,6 +418,7 @@ mod tests {
                         .and_hms_opt(9, 30, 0)
                         .unwrap(),
                     offset: FixedOffset::east_opt(3600).unwrap(),
+                    time_zone: None,
                 };
                 let (pixels, w, h) =
                     dial(&answer, 144., scale, theme.palette().panel_title_ink).unwrap();
