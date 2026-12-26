@@ -899,6 +899,19 @@ fn benchmark_clipboard(c: &mut Criterion) {
     use std::hint::black_box;
 
     let mut group = c.benchmark_group("Clipboard filtering");
+    let mut measure_edits = |case: &str, history: &ClipboardHistory, query: &str| {
+        let mut panel = SystemUiState::clipboard_picker(history);
+        for ch in query.chars() {
+            panel.push_clipboard_query(ch, history);
+        }
+        group.bench_function(case, |b| {
+            b.iter(|| {
+                panel.push_clipboard_query(black_box('p'), history);
+                panel.pop_clipboard_query(history);
+                black_box(&panel);
+            });
+        });
+    };
     for (case, lines) in [("short", 1), ("multiline", 25_000), ("image", 0)] {
         let mut history = ClipboardHistory::new();
         if lines == 0 {
@@ -912,14 +925,20 @@ fn benchmark_clipboard(c: &mut Criterion) {
                 assert!(history.record(&format!("project {i} {body}"), 0));
             }
         }
-        let mut panel = SystemUiState::clipboard_picker(&history);
-        group.bench_function(case, |b| {
-            b.iter(|| {
-                panel.push_clipboard_query(black_box('p'), &history);
-                panel.pop_clipboard_query(&history);
-                black_box(&panel);
-            });
-        });
+        measure_edits(case, &history, "");
+    }
+    // Both filters can inspect an entire unbroken line. Exercise repeated
+    // edits after classification for accepted links and rejected one-liners.
+    for (case, query) in [
+        ("long links", "type:link "),
+        ("single lines rejected", "is:multiline "),
+    ] {
+        let mut history = ClipboardHistory::new();
+        let tail = "a".repeat(64 * 1024);
+        for i in 0..MAX_ENTRIES {
+            assert!(history.record(&format!("https://example.org/project/{i}/{tail}"), 0));
+        }
+        measure_edits(case, &history, query);
     }
     group.finish();
 }
