@@ -501,27 +501,30 @@ void main() {
         frag_color = vec4(background,1.0);
         return;
     }
-    if (coverage <= 0.0) {
+    if (coverage < 1.0 && body != 3) {
         vec3 limb = view_to_body*vec3(p,tangent_z);
         limb.y *= 1.0 + flatten;
-        vec3 halo = body == 3 ? vec3(0.0)
-            : planet_halo(body,normalize(limb),sun_direction,radius2);
-        vec3 color = background+halo;
-        if (body == 6) {
-            vec4 ring = planet_saturn_ring(p,-1000.0,view_to_body,sun_direction,
-                1.0/max(sphere_radius,1.0),cosmic_scientific!=0);
-            color = mix(color,ring.rgb,ring.a);
-        }
-        frag_color = vec4(color,1.0);
+        background += planet_halo(body,normalize(limb),sun_direction,radius2);
+    }
+    float inverse_radius = raster_pitch()/max(sphere_radius,1.0);
+    float surface_z = giant ? tangent_z + n.z*inversesqrt(quadratic) : n.z;
+    vec4 foreground = vec4(0.0);
+    if (body == 6) {
+        bool in_front;
+        vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
+            inverse_radius,cosmic_scientific!=0,coverage>=1.0,in_front);
+        if (in_front && coverage > 0.0) foreground = ring;
+        else background = planet_ring_over(background,ring);
+    }
+    if (coverage <= 0.0) {
+        frag_color = vec4(background,1.0);
         return;
     }
     // Orientation changes the view; Earth sunlight remains in geographic space.
-    float inverse_radius = raster_pitch()/max(sphere_radius,1.0);
-    vec3 earth_n, normal_dx, normal_dy, position, surface_n;
-    float surface_z = n.z, emission = n.z;
+    vec3 earth_n, normal_dx, normal_dy, surface_n;
+    float emission = n.z, ring_shadow = 1.0;
     if (giant) {
-        surface_z = tangent_z + n.z*inversesqrt(quadratic);
-        position = view_to_body*vec3(p,surface_z);
+        vec3 position = view_to_body*vec3(p,surface_z);
         surface_n = normalize(position + vec3(0.0,flatten*position.y,0.0));
         emission = max(0.0,dot(surface_n,view));
         // Illumination follows the surface normal. Mapped latitudes follow
@@ -531,11 +534,14 @@ void main() {
         vec3 slope = surface_n/max(emission,sqrt(inverse_radius));
         vec3 dx = (view_to_body[0]-view*dot(slope,view_to_body[0]))*inverse_radius;
         vec3 dy = (view_to_body[1]-view*dot(slope,view_to_body[1]))*inverse_radius;
+        if (body == 6)
+            ring_shadow = solar_ring_shadow(position,dx,dy,vec3(0,1,0),
+                                             normalize(sun_direction),0.00465/9.58);
         normal_dx = (dx-earth_n*dot(earth_n,dx))*inv_length;
         normal_dy = (dy-earth_n*dot(earth_n,dy))*inv_length;
     } else {
         earth_n = earth_normal(n);
-        position = surface_n = earth_n;
+        surface_n = earth_n;
         // Bound the tangent differential by one pixel's curved-surface footprint.
         float normal_z = max(abs(n.z),sqrt(inverse_radius));
         normal_dx = earth_normal(vec3(inverse_radius,0.0,-p.x*inverse_radius/normal_z));
@@ -548,13 +554,9 @@ void main() {
         vec3 albedo = surface_mapped
             ? pow(planet_mapped_color(body,earth_map,uv,uv_dx,uv_dy),vec3(2.2))
             : planet_display_albedo(body,earth_n,max(length(normal_dx),length(normal_dy)),cosmic_scientific!=0);
-        vec3 color = planet_shade(body,position,surface_n,sun_direction,emission,albedo,cosmic_scientific!=0);
+        vec3 color = planet_shade(body,surface_n,sun_direction,emission,albedo,ring_shadow,cosmic_scientific!=0);
         if (coverage < 1.0) color = mix(background,color,coverage);
-        if (body == 6) {
-            vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
-                inverse_radius,cosmic_scientific!=0);
-            color = mix(color,ring.rgb,ring.a);
-        }
+        if (body == 6) color = planet_ring_over(color,foreground);
         frag_color = vec4(color,1.0);
         return;
     }

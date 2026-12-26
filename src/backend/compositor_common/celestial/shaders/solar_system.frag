@@ -144,7 +144,10 @@ vec3 surface_point(int body,vec3 n){
  return rotate_y(vec3(dot(n,x),dot(n,axis),dot(n,z)),spin_phase[clamp(body-1,0,7)]);
 }
 float ring_opacity(float r){
- return 1.-exp(-solar_ring_tau(r/radius[6],.0001));
+ return solar_ring_opacity(r/radius[6],.0001,1.);
+}
+float saturn_sun_angle(vec3 saturn){
+ return .00465047/max(.1,semimajor_au[5]*length(saturn)/orbit[5]);
 }
 vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  vec3 q=surface_point(body,n); // Body-fixed clouds and surface, no boiling noise.
@@ -303,7 +306,7 @@ vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pi
     float to_ring=-dot(q,axis)/denominator;
     if(to_ring>0.){
      float at_ring=length(q+light*to_ring);
-     sunlight*=exp(-solar_ring_tau(at_ring,max(softness,.0001))/max(abs(denominator),.005));
+     sunlight*=1.-solar_ring_opacity(at_ring,softness,denominator);
     }
    }
   }
@@ -428,8 +431,10 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
   float footprint=along*angular_pixel/polar_ratio[i];
   if(along>0.&&abs(impact2-radius[i]*radius[i])<2.*radius[i]*footprint+footprint*footprint)needs_aa=true;
  }
- // Analytic ray/plane derivatives filter radial ringlets independently of the
- // sphere texture footprint. The centre classifier avoids shading a fifth ray.
+ // The center sample is discarded for antialiased pixels; skip its material work.
+ if(classify&&needs_aa)return vec3(0);
+ // A projected pixel interval resolves both ring edges and radial strata.
+ // Include fractional coverage even when the centre falls outside the ice.
  float ring_t=1e5,ring_footprint=0.;vec3 ring_point=vec3(0.);
  vec3 sat=center(6);float ring_denom=dot(ray,ring_normal);
  if((focus_enabled==0||focused_body==6)&&abs(ring_denom)>.0001){
@@ -437,17 +442,15 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
   if(t>0.&&t<nearest){
    vec3 point=camera_eye+ray*t-sat;
    float r=length(point)/radius[6];
-   if(r>=1.24&&r<=2.269){
-    vec3 radial=normalize(point);
-    vec3 dx=(ray_dx-ray*(dot(ray_dx,ring_normal)/ring_denom))*t;
-    vec3 dy=(ray_dy-ray*(dot(ray_dy,ring_normal)/ring_denom))*t;
-    ring_footprint=length(vec2(dot(radial,dx),dot(radial,dy)))/radius[6];
-    ring_t=t;ring_point=point/radius[6];needs_aa=true;
+   float margin=.65*t*angular_pixel/(radius[6]*abs(ring_denom));
+   if(r>=1.24-margin&&r<=2.269+margin){
+    vec3 radial=point/max(length(point),.00001);
+    vec3 gradient=radial-ring_normal*(dot(radial,ray)/ring_denom);
+    ring_footprint=t*length(vec2(dot(gradient,ray_dx),dot(gradient,ray_dy)))/radius[6];
+    ring_t=t;ring_point=point/radius[6];
    }
   }
  }
- // The center sample is discarded for antialiased pixels; skip its material work.
- if(classify&&needs_aa)return vec3(0);
  vec4 upper_cloud=vec4(0.);
  float cloud_shadow=0.;
  vec3 color=body<0?stars(ray,ray_dx,ray_dy):vec3(0);
@@ -480,20 +483,9 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
     diffuse=.40*diffuse+.60*diffuse/max(diffuse+view_cos,.06);
    }
    float ring_shadow=1.;
-   if(body==6){
-    float denom=dot(light,ring_normal);
-    if(abs(denom)>.0001){
-     float t=dot(c-p,ring_normal)/denom;
-     if(t>.0001){
-      float r=length(p+light*t-c)/radius[6];
-      vec3 radial=normalize(p+light*t-c);
-      vec3 shadow_dx=dpdx-light*(dot(dpdx,ring_normal)/denom);
-      vec3 shadow_dy=dpdy-light*(dot(dpdy,ring_normal)/denom);
-      float shadow_footprint=max(.0001,length(vec2(dot(radial,shadow_dx),dot(radial,shadow_dy)))/radius[6]);
-      ring_shadow=exp(-solar_ring_tau(r,shadow_footprint)/max(abs(denom),.005));
-     }
-    }
-   }
+   if(body==6)
+    ring_shadow=solar_ring_shadow(offset/radius[6],dpdx/radius[6],dpdy/radius[6],
+                                  ring_normal,light,saturn_sun_angle(c));
    vec3 albedo=material(body,direction,direction_dx,direction_dy);
    float ambient=scientific_mode!=0?.0012:.018;
    vec3 base=solar_linear(albedo);
@@ -511,16 +503,15 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  // The same radial optical-depth model transmits the background and shadows
  // Saturn. Reflection and transmission differ on the lit and unlit ring faces.
  if(ring_t<nearest){
-  float sun_angle=.00465047/max(.1,semimajor_au[5]*length(sat)/orbit[5]);
   vec4 ring=solar_ring_scatter(ring_point,ring_normal,-ray,normalize(-sat),
-                              ring_footprint,sun_angle,scientific_mode!=0,polar_ratio[6]);
+                              ring_footprint,saturn_sun_angle(sat),scientific_mode!=0,polar_ratio[6]);
   color=mix(color,ring.rgb,ring.a);
  }
  return color;
 }
 vec3 tone(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
 void main(){
- // Filtered interior materials need one ray; silhouettes and thin rings pay for
+ // Filtered materials and rings need one ray. Only body silhouettes pay for
  // four fixed subpixel rays. Enlarged planets do not multiply all material work.
  vec2 pixel=gl_FragCoord.xy-canvas_origin;
  // Share one copy of the ray shader between the centre and edge passes.

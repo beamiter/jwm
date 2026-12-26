@@ -153,13 +153,17 @@ vec3 solar_imaging_glow(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
 }
 
 vec3 solar_ring_zones(float r,float radial_footprint) {
-    // Main C/B/A boundaries in Saturn equatorial radii. The optional tenuous
-    // ringlets within the Cassini division and beyond A are deliberately absent.
-    float aa=clamp(abs(radial_footprint),0.00005,0.024);
-    float inner=smoothstep(1.24,1.24+aa,r)*(1.0-smoothstep(1.951-aa,1.951,r));
-    float cb=smoothstep(1.526-aa,1.526+aa,r);
-    float a=smoothstep(2.027,2.027+aa,r)*(1.0-smoothstep(2.269-aa,2.269,r));
-    return vec3(inner*(1.0-cb),inner*cb,a);
+    // Fraction of the radial pixel interval covered by each C/B/A region.
+    // Keep geometric coverage separate from optical depth. Applying the
+    // grazing-angle exponential to a partly covered pixel makes even a sliver
+    // of ice opaque and causes the Cassini division to blink during motion.
+    // Smooth cubic coverage approximates the projection of a square pixel.
+    // A half-width of sqrt(5/12) matches its variance and rounds the corners
+    // of bright subpixel edges before the nonlinear display transform.
+    float width=0.6455*max(abs(radial_footprint),0.00005);
+    vec3 near_edge=vec3(1.24,1.526,2.027);
+    vec3 far_edge=vec3(1.526,1.951,2.269);
+    return smoothstep(-width,width,r-near_edge)-smoothstep(-width,width,r-far_edge);
 }
 
 float solar_ring_wave(float r,float frequency,float phase,float footprint) {
@@ -169,9 +173,11 @@ float solar_ring_wave(float r,float frequency,float phase,float footprint) {
 
 // Linear ice colour and normal optical depth. Keep scattering and shadow
 // density on the same radial profile, including the empty Cassini division.
-vec4 solar_ring_material(float r,float radial_footprint) {
-    if(r<=1.24 || r>=2.269 || (r>=1.951 && r<=2.027))return vec4(0.0);
+vec4 solar_ring_material(float r,float radial_footprint,out float coverage) {
     vec3 zones=solar_ring_zones(r,radial_footprint);
+    coverage=dot(zones,vec3(1.0));
+    if(coverage<0.00001)return vec4(0.0);
+    zones/=coverage;
     // Broad terraces and narrower ringlets. Bend the phase to avoid a
     // repeating grating and filter at the fastest local spatial frequency.
     float broad=solar_ring_wave(r,31.0,0.7,radial_footprint);
@@ -187,20 +193,38 @@ vec4 solar_ring_material(float r,float radial_footprint) {
     // In the opaque parts a change in optical depth alone is invisible.
     // Model a darker, dustier inner B ring and a lighter outer rim.
     vec3 ice=mix(vec3(0.71,0.64,0.55),vec3(0.94,0.90,0.82),smoothstep(1.53,1.89,r));
-    vec3 srgb=(vec3(0.55,0.50,0.44)*zones.x+ice*zones.y
-               +vec3(0.78,0.75,0.70)*zones.z)/max(dot(zones,vec3(1.0)),0.00001);
+    vec3 srgb=vec3(0.55,0.50,0.44)*zones.x+ice*zones.y
+               +vec3(0.78,0.75,0.70)*zones.z;
     srgb*=0.93+0.055*broad+0.16*strata;
     return vec4(pow(min(srgb,vec3(1.0)),vec3(2.2)),tau);
 }
 
-float solar_ring_tau(float r,float radial_footprint) {
-    return solar_ring_material(r,radial_footprint).a;
+float solar_ring_opacity(float r,float footprint,float incidence) {
+    float coverage;
+    float tau=solar_ring_material(r,footprint,coverage).a;
+    return coverage*(1.0-exp(-tau/max(abs(incidence),0.005)));
+}
+
+// Differentiate the projected shadow in equatorial radii. The radial
+// gradient is the same for an orthographic or perspective surface hit.
+float solar_ring_shadow(vec3 position,vec3 dx,vec3 dy,vec3 axis,vec3 sun,float sun_angle) {
+    float incidence=dot(axis,sun);
+    if(abs(incidence)<0.0001)return 1.0;
+    float distance=-dot(position,axis)/incidence;
+    if(distance<=0.0)return 1.0;
+    vec3 point=position+sun*distance;
+    float r=length(point);
+    vec3 radial=point/max(r,0.00001);
+    vec3 gradient=radial-axis*(dot(radial,sun)/incidence);
+    float pixel=length(vec2(dot(gradient,dx),dot(gradient,dy)));
+    float penumbra=sun_angle*distance*length(gradient);
+    return 1.0-solar_ring_opacity(r,max(pixel,penumbra),incidence);
 }
 
 float solar_ring_body_shadow(vec3 point,vec3 axis,vec3 sun,
                              float footprint,float sun_angle,float polar_ratio) {
-    // Ray against the same oblate ellipsoid used for the rendered body. For
-    // k=1 this is the spherical legacy viewer; no compressed Sun size enters.
+    // Test against the same oblate ellipsoid as the rendered body. The
+    // penumbra uses the solar angular radius independently of display scale.
     float k=clamp(polar_ratio,0.5,1.0);
     float flatten=1.0/(k*k)-1.0;
     vec3 metric_sun=sun+axis*(flatten*dot(axis,sun));
@@ -221,7 +245,8 @@ vec4 solar_ring_scatter(vec3 relative_point_in_saturn_radii,vec3 ring_normal,
                        float radial_footprint,float sun_angular_radius,
                        bool scientific,float polar_ratio) {
     float r=length(relative_point_in_saturn_radii);
-    vec4 ring_material=solar_ring_material(r,radial_footprint);
+    float coverage;
+    vec4 ring_material=solar_ring_material(r,radial_footprint,coverage);
     float tau=ring_material.a;
     if(tau<0.00001)return vec4(0.0);
     vec3 axis=normalize(ring_normal);
@@ -257,7 +282,7 @@ vec4 solar_ring_scatter(vec3 relative_point_in_saturn_radii,vec3 ring_normal,
     // integrated radiance by alpha makes ordinary mix(background,rgb,alpha)
     // correct for both transparent C and optically thick B rings.
     vec3 color=albedo*(max(scatter,0.0)*shadow/max(alpha,0.00001)+fill);
-    return vec4(max(color,vec3(0.0)),clamp(alpha,0.0,1.0));
+    return vec4(max(color,vec3(0.0)),clamp(coverage*alpha,0.0,1.0));
 }
 
 vec3 solar_optics_tone(vec3 linear) {

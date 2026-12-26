@@ -442,6 +442,15 @@ void main(){
  valid=valid&&all(greaterThanEqual(ring,vec4(0)))&&ring.a<=1.0;
  vec4 gap=solar_ring_scatter(vec3(2.0,0,0),axis,view,sun,.0001,.0005,true,.90203756);
  valid=valid&&gap==vec4(0);
+ // At grazing incidence the dense B ring is opaque. Two samples mirrored
+ // around its outer edge must then transmit exactly one pixel's background,
+ // even when one centre falls inside the empty Cassini division.
+ vec3 grazing=normalize(vec3(0,.01,1));
+ float offset=(float(column)-15.5)*.002;
+ vec4 left=solar_ring_scatter(vec3(1.951-offset,0,0),axis,grazing,sun,.06,.0005,true,.90203756);
+ vec4 right=solar_ring_scatter(vec3(1.951+offset,0,0),axis,grazing,sun,.06,.0005,true,.90203756);
+ valid=valid&&abs(left.a+right.a-1.)<.003;
+ if(abs(offset)<.004)valid=valid&&abs(left.a-.5)<.1;
  float hidden=solar_ring_body_shadow(vec3(1.8,0,0),axis,vec3(-1,0,0),.0001,.0005,.90203756);
  float exposed=solar_ring_body_shadow(vec3(-1.8,0,0),axis,vec3(-1,0,0),.0001,.0005,.90203756);
  valid=valid&&hidden==0.0&&exposed==1.0;

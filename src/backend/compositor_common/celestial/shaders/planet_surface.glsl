@@ -179,14 +179,8 @@ vec3 planet_cloud_light(int body, vec3 albedo, float mu, float view_cos) {
     return mu*(deck+scatter*0.15*exp(-26.0*view_cos*view_cos));
 }
 
-float planet_ring_optical_depth(float radius) {
-    // This legacy shadow API lacks a ray footprint. A conservative fixed
-    // cutoff retains the broad density terraces and suppresses fine ringlets.
-    return solar_ring_tau(radius,0.006);
-}
-
-vec3 planet_shade(int body, vec3 position, vec3 normal, vec3 light, float view_cos,
-                  vec3 albedo, bool scientific) {
+vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo,
+                  float ring_shadow, bool scientific) {
     if (body == 0) {
         // The albedo caller already filtered the granulation. Preserve the
         // public gamma-output API while sharing the solar scene's HDR emitter.
@@ -200,15 +194,6 @@ vec3 planet_shade(int body, vec3 position, vec3 normal, vec3 light, float view_c
     if (body == 1 || body == 4 || body == 9) {
         float lommel = mu/max(mu+view_cos,0.08);
         diffuse = 0.44*mu+0.56*lommel;
-    }
-    float ring_shadow = 1.0;
-    if (body == 6 && abs(sun.y)>0.0001) {
-        float distance = -position.y/sun.y;
-        if (distance>0.0) {
-            vec3 at_ring = position+distance*sun;
-            float opacity = planet_ring_optical_depth(length(at_ring.xz));
-            ring_shadow = exp(-opacity/max(abs(sun.y),0.025));
-        }
     }
     vec3 direct = (body==2 || (body>=5 && body<=8))
         ? planet_cloud_light(body,albedo,mu,view_cos) : albedo*diffuse;
@@ -237,14 +222,18 @@ vec3 planet_halo(int body, vec3 limb, vec3 light, float radius2) {
 // Orthographic ray/plane intersection in units of Saturn's equatorial radius.
 // Ring edges use NASA Planetary Rings Fact Sheet main-ring radii / 60,268 km.
 // Optical depth/color are analytic display models, not Cassini ring photometry.
-// Legacy output is straight gamma RGB + alpha; shared optics remain linear.
+// Return straight linear RGB + alpha. Partial limb pixels can still see the
+// far side of the rings through the uncovered fraction of the sky.
 vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
-                        vec3 light, float pixel_width, bool scientific) {
+                        vec3 light, float pixel_width, bool scientific,
+                        bool opaque, out bool in_front) {
     vec3 origin = camera_to_body*vec3(p,3.0);
     vec3 direction = camera_to_body*vec3(0,0,-1);
+    in_front = false;
     if (abs(direction.y)<0.00001) return vec4(0.0);
     float distance = -origin.y/direction.y;
-    if (distance<0.0 || 3.0-distance<surface_z) return vec4(0.0);
+    in_front = 3.0-distance>=surface_z;
+    if (distance<0.0 || (opaque && !in_front)) return vec4(0.0);
     vec3 point = origin+distance*direction;
     vec3 origin_dx=camera_to_body[0]*pixel_width;
     vec3 origin_dy=camera_to_body[1]*pixel_width;
@@ -254,7 +243,12 @@ vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
     // project the pixel footprint onto the density gradient across the rings.
     vec3 radial=point/max(length(point),0.00001);
     float footprint=length(vec2(dot(radial,point_dx),dot(radial,point_dy)));
-    vec4 ring=solar_ring_scatter(point,vec3(0,1,0),-direction,light,
-                                footprint,0.00465/9.58,scientific,polar_ratio[6]);
-    return vec4(pow(solar_optics_tone(ring.rgb),vec3(1.0/2.2)),ring.a);
+    return solar_ring_scatter(point,vec3(0,1,0),-direction,light,
+                              footprint,0.00465/9.58,scientific,polar_ratio[6]);
+}
+
+vec3 planet_ring_over(vec3 background, vec4 ring) {
+    if (ring.a <= 0.0) return background;
+    vec3 linear = mix(pow(background,vec3(2.2)),solar_optics_tone(ring.rgb),ring.a);
+    return pow(linear,vec3(1.0/2.2));
 }

@@ -354,10 +354,12 @@ and magnetic-field simulation.
 Saturn's flat rings use C/B/A regions based on
 [NASA's ring dimensions and optical-depth ranges](https://nssdc.gsfc.nasa.gov/planetary/factsheet/satringfact.html).
 The radial density profile and fine ringlets are analytic approximations with
-pixel-footprint filtering. Beer-Lambert transmission depends on viewing angle;
-sun-facing reflection and opposite-side transmission use distinct phase
-responses. Planet-on-ring and ring-on-planet shadows share this geometry and
-optical depth. These reproduce the kinds of translucent rings and shadows in
+pixel-footprint filtering. Beer-Lambert transmission depends on viewing angle.
+At a ring edge this attenuation applies only to the fraction of a pixel
+covered by ice. This keeps the Cassini division steady as the camera moves
+close to the ring plane. Sun-facing reflection and opposite-side transmission
+use distinct phase responses. Planet-on-ring and ring-on-planet shadows share
+this geometry and optical depth. These reproduce the translucent rings and shadows in
 [Cassini imagery](https://science.nasa.gov/photojournal/rings-and-shadows/),
 without reconstructing individual particles or measured ring photometry.
 

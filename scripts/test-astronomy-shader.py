@@ -453,6 +453,33 @@ for es in (False,True):
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
  catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
  catalogue_metrics['oblate_outline_probes']=outline_probes
+ if H>=240 and W>=H:
+  # A hard edge jumped from dark sky to nearly white in one eighth step.
+  # Check a grazing ring tip, then the part emerging behind the planet.
+  def ring_step_peak(latitude,x,y,w,h):
+   catalogue_image(6,latitude=latitude,sky=False)
+   x0,y0=round(W/2+x*ring_radius),round(H/2+y*ring_radius)
+   width,height=round(w*ring_radius),round(h*ring_radius)
+   gl('glEnable',None,[U])(0x0C11)
+   gl('glScissor',None,[I,I,I,I])(x0,y0,width,height)
+   origin=gl('glUniform2f',None,[I,F,F])
+   pixels=(C.c_ubyte*(width*height*4))()
+   previous=None
+   peak=0
+   for step in range(9):
+    origin(loc(prog,b'canvas_origin'),0,step/8)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    gl('glReadPixels',None,[I,I,I,I,U,U,P])(x0,y0,width,height,0x1908,0x1401,pixels)
+    patch=Image.frombytes('RGBA',(width,height),bytes(pixels)).getchannel('G')
+    if previous is not None:peak=max(peak,ImageChops.difference(patch,previous).getextrema()[1])
+    previous=patch
+   gl('glDisable',None,[U])(0x0C11)
+   origin(loc(prog,b'canvas_origin'),0,0)
+   assert gl('glGetError',U,[])()==0,'GL error rendering Saturn rings'
+   assert 5<peak<65,('Saturn ring peak per 1/8 pixel',latitude,peak)
+   return peak
+  catalogue_metrics['saturn_ring_peak_step']=ring_step_peak(4,1.1,-.2,1.25,.4)
+  catalogue_metrics['saturn_limb_peak_step']=ring_step_peak(23,-1.1,.2,2.2,.9)
  if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
   results[kind]={'version':version,'renderer':renderer,'compile_link':'PASS','celestial_surfaces':catalogue_metrics}
   current(d,None,None,None)
