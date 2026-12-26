@@ -8,6 +8,13 @@ import unittest
 SOURCE = Path(__file__).with_name("gtk-network.py")
 
 
+class AtspiError(Exception):
+    pass
+
+
+GLib = SimpleNamespace(Error=AtspiError)
+
+
 def functions_and_body():
     tree = ast.parse(SOURCE.read_text())
     body = next(node.body for node in tree.body if isinstance(node, ast.With)
@@ -101,7 +108,7 @@ class OpenLookupTests(unittest.TestCase):
             return nodes
 
         clock = iter([1.0, 5.2, 5.4])
-        namespace = dict(nodes=owned_tree, time=SimpleNamespace(monotonic=lambda: next(clock)),
+        namespace = dict(nodes=owned_tree, GLib=GLib, time=SimpleNamespace(monotonic=lambda: next(clock)),
                          lookup_failure=lambda *_: self.fail("unexpected lookup error"))
         exec(compile(ast.Module(body=[functions["button"]], type_ignores=[]),
                      str(SOURCE), "exec"), namespace)
@@ -112,6 +119,52 @@ class OpenLookupTests(unittest.TestCase):
         self.assertEqual(samples[0]["tree_ms"], 4200.0)
         self.assertEqual(samples[0]["lookup_ms"], 4400.0)
         self.assertEqual(samples[0]["owned_nodes"], 3)
+
+    def test_unreadable_role_skips_only_a_proven_different_name(self):
+        functions, _ = functions_and_body()
+        target = "Cancel network video"
+
+        class Node:
+            def __init__(self, name, role=None):
+                self._name, self.role = name, role
+
+            def getRoleName(self):
+                if self.role is None:
+                    raise AtspiError("role unavailable")
+                return self.role
+
+            @property
+            def name(self):
+                if isinstance(self._name, Exception):
+                    raise self._name
+                return self._name
+
+        correct = Node(target, "push button")
+        for other, succeeds in [("Unrelated control", True), (target, False),
+                                 ("", False), (None, False),
+                                 (AtspiError("name unavailable"), False)]:
+            with self.subTest(other=other):
+                clock = iter([1.0, 1.1, 1.2])
+                samples = deque(maxlen=8)
+                nodes = [Node(other), correct]
+                def owned_tree(*, locations):
+                    locations.extend([{"depth": 2}, {"depth": 3}])
+                    return nodes
+                namespace = dict(nodes=owned_tree, GLib=GLib,
+                    time=SimpleNamespace(monotonic=lambda: next(clock)),
+                    lookup_failure=lambda sample, error: sample.update(lookup_error=type(error).__name__))
+                exec(compile(ast.Module(body=[functions["button"]], type_ignores=[]),
+                             str(SOURCE), "exec"), namespace)
+                if succeeds:
+                    self.assertIs(namespace["button"](target, samples=samples), correct)
+                    self.assertEqual(samples[0]["nonmatching_role_errors"], 1)
+                    self.assertTrue(samples[0]["matched"])
+                    self.assertNotIn("Unrelated control", str(samples))
+                else:
+                    with self.assertRaises(AtspiError):
+                        namespace["button"](target, samples=samples)
+                    self.assertNotIn("matched", samples[0])
+                    self.assertNotIn("nonmatching_role_errors", samples[0])
 
     def test_structural_walk_preserves_original_calls_order_and_partial_children(self):
         functions, _ = functions_and_body()
@@ -197,7 +250,7 @@ class OpenLookupTests(unittest.TestCase):
         def lookup_failure(sample, error):
             sample["lookup_error"] = type(error).__name__
         clock = iter([1.0, 2.0, 3.0])
-        namespace = dict(nodes=owned_tree, time=SimpleNamespace(monotonic=lambda: next(clock)),
+        namespace = dict(nodes=owned_tree, GLib=GLib, time=SimpleNamespace(monotonic=lambda: next(clock)),
                          lookup_failure=lookup_failure)
         exec(compile(ast.Module(body=[functions["button"]], type_ignores=[]),
                      str(SOURCE), "exec"), namespace)
