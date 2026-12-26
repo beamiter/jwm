@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Isolated X11/AT-SPI queue input during a real unchanged scan."""
+"""Isolated X11/AT-SPI queue input during unchanged or actual metadata scan."""
 import argparse
 import os
 from pathlib import Path
@@ -13,10 +13,11 @@ import pyatspi
 from gi.repository import Gio, GLib
 
 from gtk_controls import activate_button
-from unchanged_scan_pressure import catalog_digest, seed
+from unchanged_scan_pressure import catalog_digest, identity, seed
+from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_metadata_gate
 
 
-def run(binaries, count):
+def run(binaries, count, metadata_scan=False):
     with tempfile.TemporaryDirectory(prefix="jwm-music-unchanged-gtk-") as temp:
         work = Path(temp)
         runtime = work / "runtime"
@@ -28,18 +29,33 @@ def run(binaries, count):
         metadata = directory.lstat()
         assert directory.is_dir() and not directory.is_symlink()
         assert metadata.st_uid == os.geteuid() and metadata.st_mode & 0o777 == 0o700
-        root, fixture_db, target = seed(binaries / "jwm-music-library", work, count)
+        # The product caps a complete scan at 100,000 entries. In the
+        # metadata case one entry is new: do not exceed that unchanged gate.
+        existing_count = count - 1 if metadata_scan else count
+        root, fixture_db, target = seed(binaries / "jwm-music-library", work, existing_count)
         database = directory / "library.sqlite3"
         with sqlite3.connect(fixture_db) as source, sqlite3.connect(database) as destination:
             source.backup(destination)
         before = catalog_digest(database)
+        new_track = root / "new-metadata-pressure.wav"
+        if metadata_scan:
+            # This file is absent from the committed catalog and has a real
+            # ffprobe-visible title/duration. Never seed the new row.
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                            "-i", "anullsrc=r=8000:cl=mono", "-t", "1",
+                            "-metadata", "title=New Metadata Pressure", str(new_track)],
+                           check=True, timeout=10)
+            expected_new_identity = identity(new_track)
         ready, release = work / "probe-entered", work / "probe-release"
         real_probe = shutil.which("ffprobe")
         assert real_probe
         shims = work / "shims"
         shims.mkdir()
         shim = shims / "ffprobe"
-        shim.write_text(r"""#!/usr/bin/python3
+        if metadata_scan:
+            install_metadata_gate(shim)
+        else:
+            shim.write_text(r"""#!/usr/bin/python3
 import os
 from pathlib import Path
 import sys
@@ -69,6 +85,7 @@ os.execv(real, [real, *sys.argv[1:]])
             "PATH": f"{shims}:{os.environ['PATH']}",
             "JWM_TEST_PROBE_READY": str(ready), "JWM_TEST_PROBE_RELEASE": str(release),
             "JWM_TEST_REAL_PROBE": real_probe,
+            "JWM_TEST_METADATA_TARGET": str(new_track),
         }
         for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
             environment.pop(name, None)
@@ -159,13 +176,26 @@ os.execv(real, [real, *sys.argv[1:]])
                 wait(library_target)
                 button("Scan folder")
                 wait(ready.is_file)
-                probe_pid = int(ready.read_text())
-                # The actual scan worker is parked only at the preflight,
-                # not at the SQLite validation phase. Keep the two observations separate.
+                if metadata_scan:
+                    probe_pid, started = read_metadata_gate(ready)
+                else:
+                    probe_pid = int(ready.read_text())
+                # Keep the preflight and real metadata observations separate.
                 def assert_parked():
                     assert not release.exists()
-                    assert Path(f"/proc/{probe_pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X", "x")
-                    assert str(shim).encode() in Path(f"/proc/{probe_pid}/cmdline").read_bytes().split(b"\0")
+                    proc = Path(f"/proc/{probe_pid}")
+                    assert proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X", "x")
+                    command = proc.joinpath("cmdline").read_bytes().split(b"\0")
+                    assert str(shim).encode() in command
+                    if metadata_scan:
+                        elapsed = time.monotonic_ns() - started
+                        assert 0 <= elapsed < 2_500_000_000, f"metadata hold expired: {elapsed/1e6:.1f} ms"
+                        assert command[-len(PROBE_ARGUMENTS)-1:-1] == [s.encode() for s in PROBE_ARGUMENTS]
+                        assert os.path.samestat(new_track.stat(), proc.joinpath("fd/0").stat())
+                        with sqlite3.connect(database, timeout=.05) as observe:
+                            assert observe.execute("SELECT count(*) FROM tracks WHERE path=?",
+                                                   (str(new_track),)).fetchone() == (0,)
+
                 assert_parked()
                 start = time.monotonic_ns()
                 windows = subprocess.check_output(
@@ -185,8 +215,25 @@ os.execv(real, [real, *sys.argv[1:]])
                 wait(lambda: any(n.name == "Pressure Target"
                                  and n.getState().contains(pyatspi.STATE_SHOWING) for n in nodes()))
                 assert_parked()
-                print(f"PASS {count} queue input during preflight {(time.monotonic_ns()-start)/1e6:.1f}ms",
+                phase = "actual pinned-file metadata extraction" if metadata_scan else "preflight"
+                print(f"PASS {count} queue input during {phase} {(time.monotonic_ns()-start)/1e6:.1f}ms",
                       flush=True)
+                if metadata_scan:
+                    # The original input has committed while the new file is
+                    # still unpublished and the exact real probe is blocked.
+                    # Release now, allowing the real ffprobe and transaction.
+                    assert_parked()
+                    release.touch()
+                    expected = f"Indexed 1, unchanged {existing_count}, removed 0, rejected 0"
+                    wait(lambda: any(n.name == expected for n in nodes()), seconds=30)
+                    with sqlite3.connect(database, timeout=1) as observe:
+                        row = observe.execute(
+                            "SELECT identity,title,artist,album,duration FROM tracks WHERE path=?",
+                            (str(new_track),)).fetchone()
+                        assert row == (expected_new_identity, "New Metadata Pressure", "", "", 1.), row
+                    assert catalog_digest(database, exclude=new_track) == before
+                    assert state()[0] == [(queue_id, str(target), 1)]
+                    wait(library_target)
                 button("Play queue")
                 wait(lambda: prop("PlaybackStatus") == "Playing"
                      and prop("Metadata").get("xesam:url") == target.as_uri()
@@ -201,30 +248,33 @@ os.execv(real, [real, *sys.argv[1:]])
                         return checkpoint
                     return False
                 prior = wait(paused_checkpoint)
-                assert_parked()
+                if not metadata_scan:
+                    assert_parked()
                 # Hold the real writer across the complete no-op traversal
                 # and publication validation, then permit future checkpoints.
-                with sqlite3.connect(database, timeout=5) as writer:
-                    writer.execute("BEGIN IMMEDIATE")
-                    start = time.monotonic_ns()
-                    release.touch()
-                    expected = f"Indexed 0, unchanged {count}, removed 0, rejected 0"
-                    wait(lambda: any(n.name == expected for n in nodes()), seconds=30)
-                    assert catalog_digest(database) == before
-                    assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
-                    writer.rollback()
-                print(f"PASS {count} full no-op scan under held WAL writer {(time.monotonic_ns()-start)/1e6:.1f}ms",
-                      flush=True)
+                if not metadata_scan:
+                    with sqlite3.connect(database, timeout=5) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        start = time.monotonic_ns()
+                        release.touch()
+                        expected = f"Indexed 0, unchanged {count}, removed 0, rejected 0"
+                        wait(lambda: any(n.name == expected for n in nodes()), seconds=30)
+                        assert catalog_digest(database) == before
+                        assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
+                        writer.rollback()
+                    print(f"PASS {count} full no-op scan under held WAL writer {(time.monotonic_ns()-start)/1e6:.1f}ms",
+                          flush=True)
                 wait(library_target)
                 wait(lambda: any(n.name == "▶ Pressure Target"
                                  and n.getState().contains(pyatspi.STATE_SHOWING) for n in nodes()))
                 after = wait(paused_checkpoint)
                 assert after[:2] == prior[:2] and abs(after[2]-prior[2]) < 100_000
                 assert prop("PlaybackStatus") == "Paused" and prop("Metadata").get("xesam:url") == target.as_uri()
-                assert catalog_digest(database) == before
+                assert catalog_digest(database, exclude=new_track if metadata_scan else None) == before
                 call("org.mpris.MediaPlayer2", "Quit")
                 assert process.wait(timeout=8) == 0
-                print(f"PASS {count} queue identity, visible row, paused checkpoint preserved", flush=True)
+                status = "post-scan playback and paused checkpoint exact" if metadata_scan else "paused checkpoint preserved"
+                print(f"PASS {count} queue identity, visible row, {status}", flush=True)
             finally:
                 release.touch()
                 if process.poll() is None:
@@ -235,8 +285,9 @@ os.execv(real, [real, *sys.argv[1:]])
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan)
