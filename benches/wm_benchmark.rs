@@ -735,7 +735,7 @@ fn benchmark_scrolling_state_steady_sync(c: &mut Criterion) {
 
 fn benchmark_layouts(c: &mut Criterion) {
     use jwm::core::layout::{
-        LayoutClient, LayoutParams, ScrollingParams, calculate_centered_master,
+        LayoutClient, LayoutParams, ScrollingParams, calculate_centered_master, calculate_grid,
         calculate_scrolling, calculate_three_col,
     };
     use jwm::core::types::Rect;
@@ -764,6 +764,9 @@ fn benchmark_layouts(c: &mut Criterion) {
             gap: params.gap,
             viewport_x: 0.0,
         };
+        group.bench_function(BenchmarkId::new("grid", count), |b| {
+            b.iter(|| calculate_grid(black_box(&params), black_box(&clients)));
+        });
         group.bench_function(BenchmarkId::new("centered_master", count), |b| {
             b.iter(|| calculate_centered_master(black_box(&params), black_box(&clients)));
         });

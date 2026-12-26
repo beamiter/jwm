@@ -66,21 +66,30 @@ fn choose_grid_dimensions(n: usize, area: Rect) -> (i32, i32) {
         return (1, 1);
     }
 
-    let target_aspect = if area.h > 0 {
-        ((area.w as f32 / area.h as f32).sqrt()).clamp(1.0, 1.8)
-    } else {
-        1.0
-    };
+    // Each cell needs at least one pixel. On very small outputs the aspect
+    // score alone can choose a zero-width column or a zero-height row.
+    let first = n.div_ceil(area.h as usize);
+    let last = n.min(area.w as usize);
+    if first > last {
+        // More clients than pixels. Excess rows share the bottom edge.
+        return (area.w, area.h);
+    }
 
-    let mut best = (n as i32, 1);
+    let target_aspect = ((area.w as f32 / area.h as f32).sqrt()).clamp(1.0, 1.8);
+    let mut best = (1, 1);
     let mut best_score = f32::MAX;
-    for cols in 1..=n as i32 {
-        let rows = (n as i32 + cols - 1) / cols;
+    for cols in first..=last {
+        let rows = n.div_ceil(cols);
         let cell_aspect = (area.w as f32 / cols as f32) / (area.h as f32 / rows as f32);
-        let empty_cells = cols * rows - n as i32;
+        // As columns increase the cell aspect can only decrease. Once its
+        // deficit alone reaches our best score, no later grid can win.
+        if target_aspect - cell_aspect >= best_score {
+            break;
+        }
+        let empty_cells = cols * rows - n;
         let score = (cell_aspect - target_aspect).abs() + empty_cells as f32 * 0.15;
         if score < best_score {
-            best = (cols, rows);
+            best = (cols as i32, rows as i32);
             best_score = score;
         }
     }
@@ -874,32 +883,29 @@ pub fn calculate_grid<K: Copy>(
     let row_gap = fitting_inner_gap(wh, rows as usize, gap);
     let cell_h = (wh - (rows - 1) * row_gap) / rows;
 
-    for (i, c) in clients.iter().enumerate() {
-        let row = i as i32 / cols;
-        let col = i as i32 - row * cols;
-        // 最后一行可能不满，拉宽填满
-        let row_cols = if row == rows - 1 {
-            n as i32 - row * cols
-        } else {
-            cols
-        };
-        let column_gap = fitting_inner_gap(ww, row_cols as usize, gap);
-        let cell_w = (ww - (row_cols - 1) * column_gap) / row_cols;
-
-        // 行尾 / 底行吸收整除余数，让网格与工作区边缘齐平
-        let x_off = col * (cell_w + column_gap);
+    for (row, cells) in clients.chunks(cols as usize).enumerate() {
+        let row = row.min((rows - 1) as usize) as i32;
         let y_off = row * (cell_h + row_gap);
-        let w = if col == row_cols - 1 {
-            ww - x_off
-        } else {
-            cell_w
-        };
+        let y = wy.saturating_add(y_off);
         let h = if row == rows - 1 { wh - y_off } else { cell_h };
 
-        results.push(LayoutResult {
-            key: c.key,
-            rect: client_rect(wx + x_off, wy + y_off, w, h, c.border_w),
-        });
+        // The final row can have fewer columns. Compute its spacing once
+        // and let the rightmost cell absorb the division remainder.
+        let row_cols = cells.len() as i32;
+        let column_gap = fitting_inner_gap(ww, cells.len(), gap);
+        let cell_w = (ww - (row_cols - 1) * column_gap) / row_cols;
+        for (col, c) in cells.iter().enumerate() {
+            let x_off = col as i32 * (cell_w + column_gap);
+            let w = if col as i32 == row_cols - 1 {
+                ww - x_off
+            } else {
+                cell_w
+            };
+            results.push(LayoutResult {
+                key: c.key,
+                rect: client_rect(wx.saturating_add(x_off), y, w, h, c.border_w),
+            });
+        }
     }
 
     results
@@ -1838,6 +1844,51 @@ mod tests {
             let bottom = result.iter().map(|r| r.rect.y + r.rect.h).max().unwrap();
             assert_eq!(right, 1601 - 28, "n={} right edge should be flush", n);
             assert_eq!(bottom, 999 - 28, "n={} bottom edge should be flush", n);
+        }
+    }
+
+    #[test]
+    fn incomplete_grid_row_uses_its_own_width_and_keeps_remainders() {
+        let p = LayoutParams {
+            screen_area: Rect::new(-1921, -100, 1921, 1081),
+            gap: 8,
+            ..params(1921, 1081)
+        };
+        let grid = calculate_grid(&p, &borderless_clients(5));
+        assert_eq!(grid[0].rect, Rect::new(-1913, -92, 629, 528));
+        assert_eq!(grid[2].rect, Rect::new(-639, -92, 631, 528));
+        assert_eq!(grid[3].rect, Rect::new(-1913, 444, 948, 529));
+        assert_eq!(grid[4].rect, Rect::new(-957, 444, 949, 529));
+    }
+
+    #[test]
+    fn grid_uses_all_available_pixels_before_overlapping_windows() {
+        for (w, h, count) in [
+            (6, 2, 11),
+            (5, 5, 21),
+            (4, 7, 25),
+            (3, 2, 9),
+            (740, 740, 761),
+        ] {
+            let p = LayoutParams {
+                screen_area: Rect::new(-120, 130, w + 40, h + 40),
+                gap: 20,
+                ..params(w, h)
+            };
+            let area = usable_area(p.screen_area, p.gap);
+            let grid = calculate_grid(&p, &borderless_clients(count));
+            assert_eq!(grid.len(), count as usize);
+            for (index, cell) in grid.iter().enumerate() {
+                assert_inside(cell.rect, area);
+                assert_eq!(cell.key as usize, index);
+                if index < (w * h) as usize {
+                    for previous in &grid[..index] {
+                        let a = previous.rect;
+                        let b = cell.rect;
+                        assert!(a.x + a.w <= b.x || a.y + a.h <= b.y, "{a:?} overlaps {b:?}");
+                    }
+                }
+            }
         }
     }
 

@@ -262,8 +262,8 @@ cargo bench --locked --bench wm_benchmark -- 'X11 sparse damage'
 ```
 
 The layout cases place 8, 32 or 128 weighted clients on an output left of the
-origin. They measure centered master, three columns and scrolling with the
-last column focused. Each iteration includes allocating the layout result.
+origin. They measure grid, centered master, three columns and scrolling with
+the last column focused. Each iteration includes allocating the layout result.
 The input columns and client lists are prepared before timing.
 
 With X11 enabled, the damage cases submit 1, 8, 16, 17 or 32 disjoint 10×10
