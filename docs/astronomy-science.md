@@ -48,10 +48,9 @@ is a sky scene and does not acquire an invented planetary radius or period.
 Planetary radii are **volumetric mean radii** from
 [JPL's planetary physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html).
 They are distinct from equatorial radii, particularly for the giant planets.
-Solar System uses oblate navigation geometry for the four giant planets, with
-separate NASA polar/equatorial radius ratios; other displayed bodies remain
-spherical. Screen size is not a physical radius measurement. Rotation, orbit
-and obliquity values link to the
+The standalone globe and Solar System use the same NASA polar/equatorial
+radius ratios for the four giant planets. Screen size is not a physical
+radius measurement. Rotation, orbit and obliquity values link to the
 individual [NASA planetary fact sheets](https://nssdc.gsfc.nasa.gov/planetary/factsheet/).
 These are conventional reference quantities, not constantly refreshed
 measurements.
@@ -312,7 +311,7 @@ cannot predict illumination inside permanently shadowed regions.
 
 ## Visible-light geometry and lighting
 
-The Solar System's giant planets are oblate spheroids using the following
+The giant planets in both views are oblate spheroids using the following
 [NASA NSSDCA reference dimensions](https://nssdc.gsfc.nasa.gov/planetary/factsheet/).
 Their equatorial radii are defined at the 1 bar atmospheric level; these are
 reference atmospheric shapes, not solid surfaces. The polar/equatorial ratio
@@ -325,9 +324,12 @@ is calculated from the listed radii, rather than exaggerating the flattening.
 | [Uranus](https://nssdc.gsfc.nasa.gov/planetary/factsheet/uranusfact.html) | 25,559 | 24,973 | 0.9770727 |
 | [Neptune](https://nssdc.gsfc.nasa.gov/planetary/factsheet/neptunefact.html) | 24,764 | 24,341 | 0.9829188 |
 
-GPU intersections, illumination normals and CPU picking share the tilted
-spheroid dimensions. Mapped planetocentric latitude is derived from the
-position relative to the centre, independently of the geometric normal, so
+The orthographic globe and the perspective Solar System camera intersect
+the same tilted spheroid. Viewed over the equator, Jupiter and Saturn look
+visibly wider than they are tall. Viewed from a pole, the outline is circular.
+Illumination normals and CPU picking share these dimensions.
+Mapped planetocentric latitude is derived from the position relative to
+the centre, independently of the geometric normal, so
 flattening does not shift the Cassini cloud map's latitude bands. Saturn also
 casts its oblate shadow onto its rings. Display radii and orbital distances
 still have separate scale factors; this shape refinement does not make the

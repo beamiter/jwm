@@ -464,6 +464,20 @@ void main() {
     int body = celestial_body == 0 ? (moon_material ? 9 : 3) : celestial_body - 1;
     vec2 p = (pixel - resolution * 0.5) / max(sphere_radius, 1.0);
     float radius2 = dot(p, p);
+    // Complete the square along the orthographic ray in the spheroid's
+    // metric. The minimum gives the projected ellipse (also used for mouse
+    // picking); its depth shifts off the equator when the pole tilts.
+    bool giant = body >= 5 && body <= 8;
+    float flatten = 0.0, quadratic = 1.0, tangent_z = 0.0;
+    vec3 view = view_to_body[2];
+    if (giant) {
+        float k = polar_ratio[clamp(body,5,8)];
+        flatten = 1.0/(k*k)-1.0;
+        quadratic = 1.0 + flatten*view.y*view.y;
+        float axis = dot(p,vec2(view_to_body[0].y,view_to_body[1].y));
+        tangent_z = -flatten*axis*view.y/quadratic;
+        radius2 += flatten*axis*axis/quadratic;
+    }
     // One framebuffer pixel of analytic silhouette coverage, stable over motion.
     float edge = max(fwidth(radius2), 0.000001);
     float coverage = 1.0 - smoothstep(1.0-edge*0.5, 1.0+edge*0.5, radius2);
@@ -488,8 +502,10 @@ void main() {
         return;
     }
     if (coverage <= 0.0) {
+        vec3 limb = view_to_body*vec3(p,tangent_z);
+        limb.y *= 1.0 + flatten;
         vec3 halo = body == 3 ? vec3(0.0)
-            : planet_halo(body,view_to_body*vec3(normalize(p),0.0),sun_direction,radius2);
+            : planet_halo(body,normalize(limb),sun_direction,radius2);
         vec3 color = background+halo;
         if (body == 6) {
             vec4 ring = planet_saturn_ring(p,-1000.0,view_to_body,sun_direction,
@@ -500,21 +516,39 @@ void main() {
         return;
     }
     // Orientation changes the view; Earth sunlight remains in geographic space.
-    vec3 earth_n = earth_normal(n);
-    vec2 uv = earth_uv(earth_n);
     float inverse_radius = raster_pitch()/max(sphere_radius,1.0);
-    // Bound the tangent differential by one pixel's curved-surface footprint.
-    float normal_z = max(abs(n.z),sqrt(inverse_radius));
-    vec3 normal_dx = earth_normal(vec3(inverse_radius,0.0,-p.x*inverse_radius/normal_z));
-    vec3 normal_dy = earth_normal(vec3(0.0,inverse_radius,-p.y*inverse_radius/normal_z));
+    vec3 earth_n, normal_dx, normal_dy, position, surface_n;
+    float surface_z = n.z, emission = n.z;
+    if (giant) {
+        surface_z = tangent_z + n.z*inversesqrt(quadratic);
+        position = view_to_body*vec3(p,surface_z);
+        surface_n = normalize(position + vec3(0.0,flatten*position.y,0.0));
+        emission = max(0.0,dot(surface_n,view));
+        // Illumination follows the surface normal. Mapped latitudes follow
+        // the radius vector; differentiate the hit, then its normalization.
+        float inv_length = inversesqrt(dot(position,position));
+        earth_n = position*inv_length;
+        vec3 slope = surface_n/max(emission,sqrt(inverse_radius));
+        vec3 dx = (view_to_body[0]-view*dot(slope,view_to_body[0]))*inverse_radius;
+        vec3 dy = (view_to_body[1]-view*dot(slope,view_to_body[1]))*inverse_radius;
+        normal_dx = (dx-earth_n*dot(earth_n,dx))*inv_length;
+        normal_dy = (dy-earth_n*dot(earth_n,dy))*inv_length;
+    } else {
+        earth_n = earth_normal(n);
+        position = surface_n = earth_n;
+        // Bound the tangent differential by one pixel's curved-surface footprint.
+        float normal_z = max(abs(n.z),sqrt(inverse_radius));
+        normal_dx = earth_normal(vec3(inverse_radius,0.0,-p.x*inverse_radius/normal_z));
+        normal_dy = earth_normal(vec3(0.0,inverse_radius,-p.y*inverse_radius/normal_z));
+    }
+    vec2 uv = earth_uv(earth_n);
     vec2 uv_dx = equirect_gradient(earth_n,normal_dx);
     vec2 uv_dy = equirect_gradient(earth_n,normal_dy);
     if (body != 3 && body != 9) {
         vec3 albedo = surface_mapped
             ? pow(planet_mapped_color(body,earth_map,uv,uv_dx,uv_dy),vec3(2.2))
             : planet_display_albedo(body,earth_n,max(length(normal_dx),length(normal_dy)),cosmic_scientific!=0);
-        float surface_z = sqrt(max(0.0,1.0-radius2));
-        vec3 color = planet_shade(body,earth_n,sun_direction,surface_z,albedo,cosmic_scientific!=0);
+        vec3 color = planet_shade(body,position,surface_n,sun_direction,emission,albedo,cosmic_scientific!=0);
         if (coverage < 1.0) color = mix(background,color,coverage);
         if (body == 6) {
             vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,

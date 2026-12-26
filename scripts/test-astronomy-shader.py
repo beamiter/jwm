@@ -313,8 +313,8 @@ for es in (False,True):
   data=C.create_string_buffer(value.tobytes())
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,value.width,value.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);catalogue_textures[body_id]=tex.value
- def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=(0.48,0.25,0.84148675)):
-  matrix=celestial_frame(BASE,latitude=latitude,longitude=longitude)[1]
+ def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=(0.48,0.25,0.84148675),roll=0):
+  matrix=celestial_frame(BASE,latitude=latitude,longitude=longitude,roll=roll)[1]
   light=[sum(matrix[col*3+row]*view_light[col] for col in range(3)) for row in range(3)]
   upload_view(prog,matrix)
   gl('glUniform3f',None,[I,F,F,F])(loc(prog,b'sun_direction'),*light)
@@ -392,6 +392,27 @@ for es in (False,True):
  observed=catalogue_image(5,scientific=False)
  assert ImageChops.difference(observed,catalogue_images[5]).crop(interior).getbbox() is None,'illustrative clouds replaced the Cassini map'
 
+ # Measure the actual outline against the orthographic projection of each
+ # 1-bar spheroid. Use a frontal light and a blank sky so the diffuse edge
+ # is easy to separate from the halo. Saturn's edge-on rings have no area.
+ outline_probes=0
+ if H>=240 and W>=H:
+  for planet,k in [(5,66854/71492),(6,54364/60268),(7,24973/25559),(8,24341/24764)]:
+   radius=H*.42*(.48 if planet==6 else 1.)
+   for latitude,roll in ([(0,0)] if planet==6 else [(0,0),(41,33),(90,0)]):
+    image=catalogue_image(planet,mapped=False,latitude=latitude,roll=roll,sky=False,view_light=(0,0,1))
+    basis=celestial_frame(BASE,latitude=latitude,longitude=0,roll=roll)[1]
+    minor=radius*math.hypot(k*math.hypot(basis[1],basis[4]),basis[7])
+    angle=math.atan2(basis[4],basis[1])
+    for direction,extent in [(angle,minor),(angle+math.pi/2,radius)]:
+     for sign in (-1,1):
+      for inset in (-1.6,1.6):
+       length=sign*(extent-inset)
+       pixel=(int(W/2+math.cos(direction)*length),int(H/2-math.sin(direction)*length))
+       rgb=image.getpixel(pixel)
+       assert (max(rgb)>24)==(inset>0),('oblate outline',planet,latitude,roll,pixel,rgb,inset)
+       outline_probes+=1
+
  # Same map, camera and cloud density. Vary just the inverse-light channel.
  # Include lit, dark and angled views, so a baked-in or screen-space overlay fails.
  def earth_lighting(light):
@@ -431,6 +452,7 @@ for es in (False,True):
     if max(saturn.getpixel((x,y)))>40 and max(abs(a-b) for a,b in zip(saturn.getpixel((x,y)),sky_image.getpixel((x,y))))>20:ring_pixels+=1
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
  catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
+ catalogue_metrics['oblate_outline_probes']=outline_probes
  if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
   results[kind]={'version':version,'renderer':renderer,'compile_link':'PASS','celestial_surfaces':catalogue_metrics}
   current(d,None,None,None)

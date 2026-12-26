@@ -51,9 +51,7 @@ vec2 equirect_gradient(vec3 n,vec3 dn){
 }
 const float orbit[8]=float[8](2.5,3.6,4.8,6.0,7.5,9.3,11.0,12.7);
 const float radius[9]=float[9](1.12,.23,.40,.46,.33,.90,.76,.58,.55);
-// NASA GSFC 1-bar polar/equatorial radii, shared with CPU picking. Display
-// distances/radii remain compressed; flattening itself is not exaggerated.
-const float polar_ratio[9]=float[9](1.,1.,1.,1.,1.,.9351256,.90203756,.97707266,.98291874);
+// JWM_PLANET_SURFACE_INCLUDE
 const float semimajor_au[8]=float[8](.3871,.7233,1.,1.5237,5.2029,9.537,19.189,30.069);
 // Full right-hand-rule obliquities: >90 degrees naturally rotates retrograde.
 const float obliquity[8]=float[8](.034,177.4,23.44,25.19,3.1,26.7,97.8,28.3);
@@ -135,7 +133,6 @@ vec3 solar_linear(vec3 encoded){
  vec3 e=clamp(encoded,0.,1.);
  return e*(e*(e*.305306011+.682171111)+.012522878);
 }
-// JWM_PLANET_SURFACE_INCLUDE
 // JWM_EARTH_LAYERS_INCLUDE
 vec3 rotate_y(vec3 n,float a){float s=sin(a),c=cos(a);return vec3(c*n.x-s*n.z,n.y,s*n.x+c*n.z);}
 // World-to-body rigid transform. Only albedo enters this frame; normals,

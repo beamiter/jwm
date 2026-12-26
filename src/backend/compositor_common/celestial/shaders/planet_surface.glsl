@@ -1,9 +1,13 @@
 // Bounded surface/lighting approximations shared by celestial scene shaders.
 // IDs: Sun=0, Mercury=1, Venus=2, Earth=3, Mars=4, Jupiter=5,
-// Saturn=6, Uranus=7, Neptune=8, Moon=9. Shapes are unit spheres.
+// Saturn=6, Uranus=7, Neptune=8, Moon=9. Lengths in equatorial radii.
 // No generated geographic relief is used in scientific presentation. The
 // neutral colors and analytic ring opacity are labelled display models.
 // JWM_SOLAR_OPTICS_INCLUDE
+
+// NASA GSFC 1-bar polar/equatorial radii, shared with CPU picking. Display
+// distances/radii remain compressed; flattening itself is not exaggerated.
+const float polar_ratio[9]=float[9](1.,1.,1.,1.,1.,.9351256,.90203756,.97707266,.98291874);
 
 vec3 planet_neutral_albedo(int body) {
     vec3 rgb = vec3(0.50,0.48,0.46);
@@ -181,7 +185,8 @@ float planet_ring_optical_depth(float radius) {
     return solar_ring_tau(radius,0.006);
 }
 
-vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo, bool scientific) {
+vec3 planet_shade(int body, vec3 position, vec3 normal, vec3 light, float view_cos,
+                  vec3 albedo, bool scientific) {
     if (body == 0) {
         // The albedo caller already filtered the granulation. Preserve the
         // public gamma-output API while sharing the solar scene's HDR emitter.
@@ -198,9 +203,9 @@ vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo
     }
     float ring_shadow = 1.0;
     if (body == 6 && abs(sun.y)>0.0001) {
-        float distance = -normal.y/sun.y;
+        float distance = -position.y/sun.y;
         if (distance>0.0) {
-            vec3 at_ring = normal+distance*sun;
+            vec3 at_ring = position+distance*sun;
             float opacity = planet_ring_optical_depth(length(at_ring.xz));
             ring_shadow = exp(-opacity/max(abs(sun.y),0.025));
         }
@@ -249,9 +254,7 @@ vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
     // project the pixel footprint onto the density gradient across the rings.
     vec3 radial=point/max(length(point),0.00001);
     float footprint=length(vec2(dot(radial,point_dx),dot(radial,point_dy)));
-    // The isolated viewer still draws a unit sphere, so its occulting shape
-    // uses k=1. The solar scene passes Saturn's oblate polar/equatorial ratio.
     vec4 ring=solar_ring_scatter(point,vec3(0,1,0),-direction,light,
-                                footprint,0.00465/9.58,scientific,1.0);
+                                footprint,0.00465/9.58,scientific,polar_ratio[6]);
     return vec4(pow(solar_optics_tone(ring.rgb),vec3(1.0/2.2)),ring.a);
 }
