@@ -162,7 +162,7 @@ impl YearGrid {
                             .is_some_and(|date| grid.in_range(date))
                     });
                     if let Some(start) = cells.next() {
-                        let end = cells.last().unwrap_or(start);
+                        let end = cells.next_back().unwrap_or(start);
                         let [x, y, w, h] = self.cell(tile, start);
                         controls.push(Control {
                             rect: place([x, y + 1., w * (end - start + 1) as f32, h - 2.]),
