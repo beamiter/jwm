@@ -642,7 +642,11 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         (label.to_owned(), hint_size, ui.item_ink, 0.)
     });
-    let hint = if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
+    let hint = if let Some(text) = picker::commands(overlay, |text| {
+        font::measure_ui_text_width(text, &description, hint_size) <= content_width
+    }) {
+        text
+    } else if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
         && overlay.query_prompt.is_some())
         || overlay.notices().is_some()
         || overlay.quiet_bar.is_some()

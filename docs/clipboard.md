@@ -197,6 +197,9 @@ eviction skips pins. JWM reserves one slot and enough space for a maximum
 size screenshot, so you can keep copying. If a pin would exhaust that
 reserve, unpin another item first. The normal count and memory limits apply.
 
+If a confirmation needs more room, it temporarily replaces the list.
+Press **Esc** to return to the same search and scroll position.
+
 Use **Ctrl+Shift+Delete** to tidy up. The question shows how many unpinned
 copies will be removed and how many pins will remain. Both counts include
 copies outside your current search. If everything is pinned or nothing is

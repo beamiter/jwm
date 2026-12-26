@@ -80,6 +80,59 @@ pub(super) fn labels(overlay: &SystemUiOverlay, pitch: f32, width: u32) -> (Stri
     (keys, format!("{total} {noun}"))
 }
 
+/// The number of active shortcuts changes with the page. A partial guard
+/// row can be clicked, but the keyboard skips it. Preserve all user binding
+/// overrides and keep the primary command readable on narrow displays.
+pub(super) fn commands(overlay: &SystemUiOverlay, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let (kind, _, rows) = overlay.picker_metrics()?;
+    if !matches!(kind, SystemUiPicker::Launcher | SystemUiPicker::Clipboard)
+        || overlay.query_prompt.is_none()
+    {
+        return None;
+    }
+    const DIGITS: &str = " or Ctrl+1–9";
+    let mut hint = std::borrow::Cow::Borrowed(overlay.hint.as_str());
+    if kind == SystemUiPicker::Launcher && hint.contains(DIGITS) {
+        let count = overlay.list_viewport.map_or(rows, |view| {
+            rows.min(
+                view.visible_rows
+                    .saturating_sub(usize::from(view.rows > view.visible_rows)),
+            )
+        });
+        if overlay.reserved_digits != 0 || count == 0 {
+            hint = hint.replace(DIGITS, "").into();
+        } else if count == 1 {
+            hint = hint.replace(DIGITS, " or Ctrl+1").into();
+        } else if count < 9 {
+            hint = hint.replace(DIGITS, &format!(" or Ctrl+1–{count}")).into();
+        }
+    }
+    if fits(&hint) {
+        return Some(hint.into_owned());
+    }
+    let commands = hint.split("   ").map(str::trim).filter(|s| !s.is_empty());
+    let primary = commands.clone().find(|s| s.starts_with("Enter "))?;
+    let mut line = if fits(primary) {
+        primary.to_owned()
+    } else {
+        let (_, action) = primary.strip_prefix("Enter or Ctrl+")?.split_once(' ')?;
+        let plain = format!("Enter {action}");
+        if !fits(&plain) {
+            return None;
+        }
+        plain
+    };
+    for command in commands.filter(|&command| command != primary) {
+        let end = line.len();
+        line.push_str("   ");
+        line.push_str(command);
+        if !fits(&line) {
+            line.truncate(end);
+        }
+    }
+    Some(line)
+}
+
 pub(super) fn reserved_width(keys: f32) -> f32 {
     if keys > 0.0 {
         keys + 2.0 * PAD + GAP
@@ -237,6 +290,46 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn short_page_hints_only_offer_complete_rows_and_available_keys() {
+        let mut overlay = fixture(SystemUiPicker::Launcher);
+        overlay.query_prompt = Some("Find");
+        overlay.hint = "Ctrl+P pin   Enter or Ctrl+1–9 open   Ctrl+Tab scope   Esc close".into();
+        assert!(
+            commands(&overlay, |_| true)
+                .unwrap()
+                .contains("Ctrl+1–4 open")
+        );
+        assert_eq!(
+            commands(&overlay, |s| s.len() <= 12).as_deref(),
+            Some("Enter open")
+        );
+        overlay.reserved_digits = 0b010;
+        assert!(!commands(&overlay, |_| true).unwrap().contains("Ctrl+1"));
+        overlay.reserved_digits = 0;
+        overlay.hint = "Enter focus   Esc close".into();
+        assert_eq!(
+            commands(&overlay, |_| true).as_deref(),
+            Some("Enter focus   Esc close")
+        );
+        overlay.locked = true;
+        assert_eq!(commands(&overlay, |_| true), None);
+    }
+
+    #[test]
+    fn narrow_clipboard_prioritizes_copy_and_never_partially_shows_delete_commands() {
+        let mut overlay = fixture(SystemUiPicker::Clipboard);
+        overlay.query_prompt = Some("Search");
+        overlay.hint =
+            "Ctrl+Space mark   Ctrl+A mark all text   Enter copy   Ctrl+Del clear all".into();
+        assert_eq!(
+            commands(&overlay, |s| s.len() <= 22).as_deref(),
+            Some("Enter copy")
+        );
+        overlay.query_prompt = None;
+        assert_eq!(commands(&overlay, |_| true), None);
     }
 
     #[test]

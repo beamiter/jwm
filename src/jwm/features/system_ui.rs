@@ -5848,6 +5848,7 @@ impl SystemUiState {
         use crate::backend::compositor_common::system_ui_panel::ListBands;
         use crate::backend::compositor_font as font;
 
+        let confirming_clear = self.clipboard_clear_pending();
         let (limit, scroll, total, maximum, status) = match self {
             Self::Launcher {
                 row_limit,
@@ -5877,10 +5878,13 @@ impl SystemUiState {
         let size = font::ui_font_pixel_size(description);
         let capacity =
             ListBands::search_capacity(height, size, font::ui_line_height(description, size));
+        // On very short outputs the confirmation must replace the list.
+        // Leave the underlying query, pointer position and target intact.
         let next = capacity
             .saturating_sub(if status { 2 } else { 0 })
-            .clamp(1, maximum);
+            .clamp(usize::from(!confirming_clear), maximum);
         if limit.replace(next) != Some(next)
+            && !confirming_clear
             && let Some(anchor) = scroll
         {
             // Keep the first scrolled item when possible. Clamping the
@@ -7404,6 +7408,25 @@ impl SystemUiState {
                         query: Some("•".repeat(typed.0.chars().count())),
                         items: if message.is_empty() { Vec::new() } else { vec![message.clone()] },
                         hint: kind.hint(prompt.as_ref()).into(),
+                        ..Default::default()
+                    };
+                }
+                if let Some(PromptKind::ClearClipboard { count, pinned, scope }) = prompt
+                    && self.rows_per_page() == 0
+                {
+                    let mut items = vec![match scope {
+                        ClipboardClearScope::Unpinned => format!("Clear {}?", count - pinned),
+                        ClipboardClearScope::All => format!("Clear all {count}?"),
+                    }];
+                    if *pinned > 0 {
+                        let action = if *scope == ClipboardClearScope::All { "Delete" } else { "Keep" };
+                        let pin = if *pinned == 1 { "pin" } else { "pins" };
+                        items.push(format!("{action} {pinned} {pin}"));
+                    }
+                    return OverlayParts {
+                        title: "Clipboard".into(),
+                        items,
+                        hint: "Enter clear   Esc".into(),
                         ..Default::default()
                     };
                 }
@@ -9044,6 +9067,38 @@ mod tests {
         panel.set_clipboard_message("");
         panel.fit_search_lists(2_000.);
         assert_eq!(panel.overlay_parts().scroll.unwrap().visible, 14);
+    }
+
+    #[test]
+    fn tiny_clipboard_confirmation_replaces_the_list_without_leaking_the_query_or_copy() {
+        let mut history = clipboard_history(&["private A", "private B", "private C"]);
+        history.toggle_pin(0).unwrap();
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for ch in "private".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        panel.fit_search_lists(220.);
+        panel.scroll_list(1.25);
+        let before = panel.overlay_parts();
+        for (scope, question) in [
+            (ClipboardClearScope::Unpinned, ["Clear 2?", "Keep 1 pin"]),
+            (ClipboardClearScope::All, ["Clear all 3?", "Delete 1 pin"]),
+        ] {
+            assert!(panel.request_clipboard_clear(&history, scope));
+            panel.fit_search_lists(220.);
+            let dialog = panel.overlay_parts();
+            assert_eq!(dialog.items, question);
+            assert!(dialog.query.is_none() && dialog.icons.is_none() && dialog.scroll.is_none());
+            assert!(dialog.selected.is_none() && panel.clipboard_details().is_empty());
+            assert_eq!(panel.visible_row_target(0), None);
+            assert!(panel.cancel_clipboard_clear());
+            panel.fit_search_lists(220.);
+            let after = panel.overlay_parts();
+            assert_eq!(after.items, before.items);
+            assert_eq!(after.query, before.query);
+            assert_eq!(panel.pointer_scroll_fraction(), 0.25);
+        }
+        assert_eq!(history.len(), 3);
     }
 
     #[test]
