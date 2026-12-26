@@ -4,7 +4,7 @@ use crate::{
     tab_switcher_data::Presentation,
     tabs::{TabId, Tabs},
 };
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -195,7 +195,7 @@ impl Inner {
         entry.set_widget_name("jwm-files-tab-switcher-entry");
         entry.set_placeholder_text(Some("查找标签页 · is:pinned  is:remote"));
         entry.set_tooltip_text(Some(
-            "↑/↓ 选择标签页，Page Up/Down 翻页，按回车切换。\n按名称、路径或状态查找，可组合多个条件。\n状态：固定 / 未固定 / 当前 / 本地 / 远程\n用 -- is:pinned 查找含有 is:pinned 的路径。",
+            "↑/↓ 选择标签页，Page Up/Down 翻页。\nAlt+Home/End 选择首个或末个匹配项，按回车切换。\n按名称、路径或状态查找，可组合多个条件。\n状态：固定 / 未固定 / 当前 / 本地 / 远程\n用 -- is:pinned 查找含有 is:pinned 的路径。",
         ));
         entry.set_hexpand(true);
         let list = gtk::ListBox::new();
@@ -337,21 +337,23 @@ impl Inner {
         keys.connect_key_pressed({
             let inner = Rc::downgrade(&inner);
             move |_, key, _, modifiers| {
-                if !(modifiers & gtk::accelerator_get_default_mod_mask()).is_empty() {
-                    return glib::Propagation::Proceed;
-                }
                 let Some(inner) = inner.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
                 if !inner.opened.get() || inner.composing.get() {
                     return glib::Propagation::Proceed;
                 }
-                if key == gdk::Key::Escape {
-                    inner.dismiss();
-                    inner.restore_origin_focus();
-                    return glib::Propagation::Stop;
-                }
-                crate::popup_list::navigate(key, &inner.popup, &inner.list, &inner.scroll)
+                crate::popup_list::handle_key(
+                    key,
+                    modifiers,
+                    &inner.popup,
+                    &inner.list,
+                    &inner.scroll,
+                    || {
+                        inner.dismiss();
+                        inner.restore_origin_focus();
+                    },
+                )
             }
         });
         entry.add_controller(keys);

@@ -48,22 +48,65 @@ fn page_target<T>(
     Some(target)
 }
 
-pub(super) fn navigate(
+pub(super) fn handle_key(
     key: gdk::Key,
+    modifiers: gdk::ModifierType,
     popup: &gtk::Popover,
     list: &gtk::ListBox,
     scroller: &gtk::ScrolledWindow,
+    dismiss: impl FnOnce(),
 ) -> glib::Propagation {
-    let (forward, by_page) = match key {
-        gdk::Key::Down | gdk::Key::KP_Down => (true, false),
-        gdk::Key::Up | gdk::Key::KP_Up => (false, false),
-        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => (true, true),
-        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => (false, true),
-        _ => return glib::Propagation::Proceed,
+    let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+    let next = if modifiers == gdk::ModifierType::ALT_MASK {
+        // Plain and Ctrl+Home/End both move the caret in GTK text fields.
+        let from_start = match key {
+            gdk::Key::Home | gdk::Key::KP_Home => true,
+            gdk::Key::End | gdk::Key::KP_End => false,
+            _ => return glib::Propagation::Proceed,
+        };
+        if let Some(app) = popup
+            .root()
+            .and_downcast::<gtk::Window>()
+            .and_then(|window| window.application())
+            && !app
+                .actions_for_accel(&gtk::accelerator_name(key, modifiers))
+                .is_empty()
+        {
+            return glib::Propagation::Proceed;
+        }
+        candidates(list, None, from_start).next()
+    } else if modifiers.is_empty() {
+        let (forward, by_page) = match key {
+            gdk::Key::Down | gdk::Key::KP_Down => (true, false),
+            gdk::Key::Up | gdk::Key::KP_Up => (false, false),
+            gdk::Key::Page_Down | gdk::Key::KP_Page_Down => (true, true),
+            gdk::Key::Page_Up | gdk::Key::KP_Page_Up => (false, true),
+            gdk::Key::Escape => {
+                dismiss();
+                return glib::Propagation::Stop;
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        relative_target(list, scroller, forward, by_page)
+    } else {
+        return glib::Propagation::Proceed;
     };
+    if let Some(row) = next {
+        list.select_row(Some(&row));
+    }
+    reveal_selection(popup, list, scroller);
+    glib::Propagation::Stop
+}
+
+fn relative_target(
+    list: &gtk::ListBox,
+    scroller: &gtk::ScrolledWindow,
+    forward: bool,
+    by_page: bool,
+) -> Option<gtk::ListBoxRow> {
     let selected = list.selected_row().filter(selectable);
     let mut rows = candidates(list, selected.as_ref(), forward);
-    let next = if by_page {
+    if by_page {
         let top = |row: &gtk::ListBoxRow| {
             row.compute_bounds(list)
                 .filter(|bounds| bounds.height() > 0.0)
@@ -79,12 +122,7 @@ pub(super) fn navigate(
         // Arrow keys wrap. Repeated page keys stop at either end.
         rows.next()
             .or_else(|| candidates(list, None, forward).next())
-    };
-    if let Some(row) = next {
-        list.select_row(Some(&row));
     }
-    reveal_selection(popup, list, scroller);
-    glib::Propagation::Stop
 }
 
 pub(super) fn reveal_selection(

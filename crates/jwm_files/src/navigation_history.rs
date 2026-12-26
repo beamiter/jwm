@@ -304,7 +304,9 @@ pub(super) fn install(
     let entry = gtk::SearchEntry::new();
     entry.set_widget_name("jwm-files-history-entry");
     entry.set_placeholder_text(Some("查找访问记录…"));
-    entry.set_tooltip_text(Some("↑/↓ 选择访问记录，Page Up/Down 翻页，按回车打开。"));
+    entry.set_tooltip_text(Some(
+        "↑/↓ 选择访问记录，Page Up/Down 翻页。\nAlt+Home/End 选择首个或末个匹配项，按回车打开。",
+    ));
     entry.set_hexpand(true);
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-files-history-list");
@@ -436,21 +438,23 @@ pub(super) fn install(
     keys.connect_key_pressed({
         let history = Rc::downgrade(&history);
         move |_, key, _, modifiers| {
-            if !(modifiers & gtk::accelerator_get_default_mod_mask()).is_empty() {
-                return glib::Propagation::Proceed;
-            }
             let Some(history) = history
                 .upgrade()
                 .filter(|history| history.opened.get().is_some() && !history.composing.get())
             else {
                 return glib::Propagation::Proceed;
             };
-            if key == gdk::Key::Escape {
-                history.dismiss();
-                history.restore_origin_focus();
-                return glib::Propagation::Stop;
-            }
-            crate::popup_list::navigate(key, &history.popup, &history.list, &history.scroll)
+            crate::popup_list::handle_key(
+                key,
+                modifiers,
+                &history.popup,
+                &history.list,
+                &history.scroll,
+                || {
+                    history.dismiss();
+                    history.restore_origin_focus();
+                },
+            )
         }
     });
     entry.add_controller(keys);

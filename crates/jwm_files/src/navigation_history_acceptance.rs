@@ -475,6 +475,13 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
         Some(rows(&list)[0].clone()),
         "arrows still wrap"
     );
+    let alt = gtk::gdk::ModifierType::ALT_MASK;
+    assert!(send(gtk::gdk::Key::End, alt));
+    assert_eq!(
+        list.selected_row().unwrap().index(),
+        2,
+        "Alt+End skipped the current visit"
+    );
     entry.set_text("ALPHAPARENT sHaReD");
     until(
         || rows(&list).len() == 2,
@@ -511,6 +518,14 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
     key(gtk::gdk::Key::KP_Page_Down);
     assert_eq!(list.selected_row(), Some(rows(&list)[1].clone()));
     key(gtk::gdk::Key::Page_Up);
+    entry.select_region(1, 6);
+    let range = entry.selection_bounds();
+    assert!(range.is_some());
+    assert!(send(gtk::gdk::Key::KP_End, alt));
+    assert_eq!(list.selected_row().as_ref(), Some(&filtered[1]));
+    assert!(send(gtk::gdk::Key::KP_Home, alt));
+    assert_eq!(list.selected_row().as_ref(), Some(&filtered[0]));
+    assert_eq!(entry.selection_bounds(), range);
     assert_eq!(entry.text(), "ALPHAPARENT sHaReD");
     if backend == "x11" {
         assert!(

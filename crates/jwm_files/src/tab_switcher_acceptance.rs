@@ -318,7 +318,9 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
     until(|| rows(&list).len() == 4, "the full list returned");
     list.select_row(Some(&rows(&list)[0]));
     let delegate = entry.delegate().and_downcast::<gtk::Text>().unwrap();
+    let alt = gtk::gdk::ModifierType::ALT_MASK;
     delegate.emit_by_name::<()>("preedit-changed", &[&"中"]);
+    assert!(!key_with_modifiers(&keys, gtk::gdk::Key::End, alt));
     assert!(!key(&keys, gtk::gdk::Key::Down));
     assert!(!key(&keys, gtk::gdk::Key::Page_Down));
     assert!(!key(&keys, gtk::gdk::Key::Escape));
@@ -339,6 +341,20 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
             assert_eq!(list.selected_row().unwrap().index(), 1);
         }
     }
+    for modifiers in [
+        gtk::gdk::ModifierType::empty(),
+        gtk::gdk::ModifierType::CONTROL_MASK,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+        alt | gtk::gdk::ModifierType::SHIFT_MASK,
+    ] {
+        for edge in [gtk::gdk::Key::Home, gtk::gdk::Key::End] {
+            assert!(!key_with_modifiers(&keys, edge, modifiers));
+        }
+    }
+    app.set_accels_for_action("win.navigation-history", &["<Alt>Home"]);
+    assert!(!key_with_modifiers(&keys, gtk::gdk::Key::Home, alt));
+    assert_eq!(list.selected_row().unwrap().index(), 1);
+    app.set_accels_for_action("win.navigation-history", &[]);
     key(&keys, gtk::gdk::Key::Up);
     assert_eq!(list.selected_row().unwrap().index(), 0);
     entry.emit_activate();
@@ -358,6 +374,7 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
         "the no-match state was visible",
     );
     assert!(key(&keys, gtk::gdk::Key::Page_Up));
+    assert!(key_with_modifiers(&keys, gtk::gdk::Key::End, alt));
     assert!(list.selected_row().is_none());
     entry.emit_activate();
     settle();
@@ -490,6 +507,12 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
     assert!(key(&keys, gtk::gdk::Key::Page_Down));
     assert_eq!(list.selected_row().unwrap().index(), 15);
     until(selected_visible, "paging stopped at the last tab");
+    assert!(key_with_modifiers(&keys, gtk::gdk::Key::Home, alt));
+    assert_eq!(list.selected_row().unwrap().index(), 0);
+    until(selected_visible, "Alt+Home revealed the first tab");
+    assert!(key_with_modifiers(&keys, gtk::gdk::Key::End, alt));
+    assert_eq!(list.selected_row().unwrap().index(), 15);
+    until(selected_visible, "Alt+End revealed the last tab");
     key(&keys, gtk::gdk::Key::Up);
     until(
         || list.selected_row().is_some_and(|row| row.index() == 14) && selected_visible(),
