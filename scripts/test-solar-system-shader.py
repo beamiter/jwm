@@ -441,17 +441,18 @@ void main(){
   # Test HDR values before tone mapping: an 8-bit opaque PNG cannot reveal a
   # NaN that the driver clamped to black. Exercise the actual shade function at
   # the same dated, grazing-ring and backlit cameras as the reviewable images.
+  filtered_limb='SOLAR_SHADER' not in os.environ or 'struct LimbFilter' in source
   finite=diagnostic_program(source[:source.index('void main(){')]+r"""
 void main(){
  vec2 pixel=gl_FragCoord.xy*resolution/vec2(96.,54.);
- bool unused;vec3 linear=shade(pixel,false,unused);
+ EDGE_RESULT unused;vec3 linear=shade(pixel,false,unused);
  vec3 displayed=pow(tone(linear),vec3(1./2.2));
  bool valid=!any(isnan(linear))&&!any(isinf(linear));
  valid=valid&&!any(isnan(displayed))&&!any(isinf(displayed));
  valid=valid&&all(greaterThanEqual(linear,vec3(-.00001)));
  frag_color=valid?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);
 }
-""")
+""".replace('EDGE_RESULT','LimbFilter' if filtered_limb else 'bool'))
   gl('glViewport',None,[I,I,I,I])(0,0,96,54)
   for name,values in exploration_values:
    exploration_uniforms(finite,values)
@@ -460,6 +461,34 @@ void main(){
    assert bytes(pixels)==bytes([0,255,0,255])*(96*54),(name,'nonfinite or negative HDR shading')
    assert gl('glGetError',U,[])()==0,(name,'GL error during HDR probes')
   results[kind]['finite_hdr_probes']=96*54*len(exploration_values)
+
+  if filtered_limb:
+   # Test the actual tone-mapped silhouette while the globe moves and
+   # grows past the framebuffer. A uniform sky isolates the curved edge
+   # and the ring seen behind it from the far brighter catalogue stars.
+   gl('glUseProgram',None,[U])(prog)
+   peaks={}
+   for scene in ('saturn-edge-on','saturn-backlit','saturn-ring-closeup'):
+    camera=next(values for name,values in exploration_values if name==scene)
+    exploration_uniforms(prog,camera)
+    unif2(loc(prog,b'resolution'),96,54)
+    unif1i(loc(prog,b'sky_enabled'),0)
+    peaks[scene]=[]
+    for focal in (1.5,2.7,4.8):
+     unif1f(loc(prog,b'camera_focal'),focal)
+     previous=None
+     peak=0
+     for step in range(9):
+      unif2(loc(prog,b'canvas_origin'),0.,step/8)
+      gl('glDrawArrays',None,[U,I,I])(4,0,3)
+      gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,96,54,0x1908,0x1401,pixels)
+      green=Image.frombytes('RGBA',(96,54),bytes(pixels)).getchannel('G')
+      if previous is not None:peak=max(peak,ImageChops.difference(green,previous).getextrema()[1])
+      previous=green
+     assert 4<peak<42,('partial silhouette peak per 1/8 pixel',scene,focal,peak)
+     peaks[scene].append(peak)
+   assert gl('glGetError',U,[])()==0,'GL error during silhouette motion probes'
+   results[kind]['silhouette_peak_step']=peaks
 
   if 'vec4 solar_ring_scatter(' in source:
    optics_source=source[:source.index('void main(){')]+r"""

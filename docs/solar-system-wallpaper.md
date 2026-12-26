@@ -251,8 +251,11 @@ their cameras adds a timezone offset.
 
 The wallpaper uses analytic body/ring intersections and at most six integration
 samples through the nearest visible atmosphere, never unbounded ray marching.
-Body silhouettes receive four subpixel rays. Filtered interiors, the sky and
-the rings use one shading ray elsewhere. Ring edges, shadows and orbit guides
+In a close-up the shader estimates the fraction of a pixel covered by the
+planet. It samples each side of the silhouette once and blends the two rays
+in linear light. Overview and very small silhouettes keep four subpixel
+rays. Filtered interiors, the sky and rings use one shading ray elsewhere.
+Ring edges, shadows and orbit guides
 use analytic coverage based on their projected width in pixels. The orbit guides
 follow the same tilted planes as their planets, including in the illustrative
 view. Both presentations include the optical layers described

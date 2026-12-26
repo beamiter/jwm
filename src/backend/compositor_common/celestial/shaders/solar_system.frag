@@ -396,8 +396,13 @@ float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float 
  }
  return coverage*coverage;
 }
-vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
- needs_aa=false;
+// A smooth cubic approximation to the one-pixel projected coverage.
+// A negative cut selects the centre ray. A zero normal keeps four fixed
+// rays for small or overlapping silhouettes.
+struct LimbFilter { vec2 normal; float cut; };
+const float limb_width=.6455; // sqrt(5/12), matching a box pixel's variance.
+vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
+ edge=LimbFilter(vec2(0.),-1.);
  vec3 ring_normal=body_axis(6);
  float pixels=max(min(resolution.x,resolution.y),1.);
  float inverse_length;vec3 right,up;
@@ -417,10 +422,22 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
   if(t<nearest){nearest=t;body=i;}
   if(!classify)continue;
   float footprint=along*angular_pixel/polar_ratio[i];
-  if(along>0.&&abs(impact2-radius[i]*radius[i])<2.*radius[i]*footprint+footprint*footprint)needs_aa=true;
+  float surface_residual=impact2-radius[i]*radius[i];
+  if(along<=0.||abs(surface_residual)>=2.*radius[i]*footprint+footprint*footprint)continue;
+  edge=LimbFilter(vec2(0.),0.);
+  if(focus_enabled!=0&&radius[i]>4.*footprint){
+   // The closest-point derivative along the ray vanishes. Differentiate
+   // just the angular change of the ray to find the image-space normal.
+   vec3 tangent=(camera_eye-center(i))+ray*along;
+   vec3 gradient=2.*along*spheroid_metric(tangent,body_axis(i),polar_ratio[i]);
+   vec2 slope=vec2(dot(gradient,ray_dx),dot(gradient,ray_dy));
+   float width=max(length(slope),1e-8);
+   float cut=.5-.5*surface_residual/(limb_width*width);
+   if(cut>0.&&cut<1.)edge=LimbFilter(slope/width,cut);
+   else edge.cut=-1.;
+  }
  }
- // The center sample is discarded for antialiased pixels; skip its material work.
- if(classify&&needs_aa)return vec3(0);
+ if(edge.cut>=0.)return vec3(0);
  // A projected pixel interval resolves both ring edges and radial strata.
  // Include fractional coverage even when the centre falls outside the ice.
  float ring_t=1e5,ring_footprint=0.;vec3 ring_point=vec3(0.);
@@ -503,22 +520,32 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  return color;
 }
 vec3 tone(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+// A single filtered ray on each side of the silhouette, at the centroid
+// of the covered and uncovered parts of the projected cubic filter. Their
+// weights sum to the smooth coverage and its complement in linear light.
+vec2 limb_sample(LimbFilter edge,int index,out float weight){
+ if(dot(edge.normal,edge.normal)<.5){
+  weight=.25;
+  return vec2(float(index&1),float(index>>1))*.5-.25;
+ }
+ float t=index==0?edge.cut:1.-edge.cut;
+ weight=t*t*(3.-2.*t);
+ float along=3.*limb_width*(1.-t)*(1.-t)/(3.-2.*t);
+ return edge.normal*(index==0?-along:along);
+}
 void main(){
- // Filtered materials and rings need one ray. Only body silhouettes pay for
- // four fixed subpixel rays. Enlarged planets do not multiply all material work.
  vec2 pixel=gl_FragCoord.xy-canvas_origin;
- // Share one copy of the ray shader between the centre and edge passes.
- // The classifier returns zero for an edge, then the four subpixel rays
- // replace that sample with their average.
  vec3 color=vec3(0);
+ LimbFilter edge=LimbFilter(vec2(0.),-1.);
  int rays=1;
  for(int i=0;i<rays;++i){
-  int sample_index=max(0,i-1);
-  vec2 offset=i==0 ? vec2(0) : vec2(float(sample_index&1),float(sample_index>>1))*.5-.25;
-  bool needs_aa;
-  vec3 sample_color=shade(pixel+offset,i==0,needs_aa);
-  if(i==0 && needs_aa) rays=5;
-  color+=sample_color*(i==0 ? 1. : .25);
+  float weight=1.;
+  vec2 offset=vec2(0.);
+  if(i>0)offset=limb_sample(edge,i-1,weight);
+  LimbFilter next;
+  vec3 sample_color=shade(pixel+offset,i==0,next);
+  if(i==0 && next.cut>=0.){edge=next;rays=dot(edge.normal,edge.normal)<.5?5:3;}
+  color+=sample_color*weight;
  }
  frag_color=vec4(pow(tone(color),vec3(1./2.2)),1.);
 }
