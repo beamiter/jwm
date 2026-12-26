@@ -115,7 +115,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
             node=pending.pop();found.append(node)
             try:pending.extend(node[i] for i in range(min(node.childCount,100)))
             except Exception:pass
-        return [node for node in found if node.get_process_id()==process.pid]
+        # AT-SPI may return None when a child vanishes during traversal.
+        return [node for node in found if node is not None and node.get_process_id()==process.pid]
     def button(name):return next((n for n in nodes() if n.name==name and n.getRoleName()=="push button"),None)
     def click(name):assert wait(lambda:button(name)).queryAction().doAction(0)
     def quit():
