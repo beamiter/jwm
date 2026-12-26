@@ -51,6 +51,10 @@ fn may_fold_to_ascii(field: &str) -> bool {
     field.contains('İ') || field.contains('K')
 }
 
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
 fn contains_term(field: &str, folded: &mut Option<String>, needle: &str) -> bool {
     if field.is_empty() {
         return false;
@@ -80,6 +84,9 @@ fn contains_term(field: &str, folded: &mut Option<String>, needle: &str) -> bool
             }
         } else if field.is_ascii() {
             return false;
+        } else if needle.chars().all(is_han) {
+            // Unicode lowercase never creates, removes or changes these ideographs.
+            return field.contains(needle);
         }
     }
     // Keep contextual lowercase (such as Greek final sigma) by folding
@@ -179,11 +186,21 @@ mod tests {
     }
 
     #[test]
-    fn short_ascii_search_covers_every_unicode_lowercase_mapping_to_ascii() {
+    fn fast_search_preserves_unicode_lowercase_mappings() {
         // Keep the fast-path exceptions in sync with Rust's Unicode tables.
-        for ch in ('\u{80}'..=char::MAX).filter(|c| c.to_lowercase().any(|x| x.is_ascii())) {
-            assert!(may_fold_to_ascii(ch.encode_utf8(&mut [0; 4])), "{ch:?}");
+        for ch in '\0'..=char::MAX {
+            for lower in ch.to_lowercase() {
+                if !ch.is_ascii() && lower.is_ascii() {
+                    assert!(may_fold_to_ascii(ch.encode_utf8(&mut [0; 4])), "{ch:?}");
+                }
+                if is_han(ch) || is_han(lower) {
+                    assert_eq!(ch, lower);
+                }
+            }
         }
+        assert!(matches("标题：销售 -标题：草稿", "Q4 销售报告", "", ""));
+        assert!(matches("标题：销售a", "Q4 销售A", "", ""));
+        assert!(!matches("销售", "销İ售", "", ""));
         assert!(matches("title:sketchi -class:sky", "SKetchİ", "SKill", ""));
         assert!(!matches("title:sketching", "SKetchİng", "", ""));
         assert!(!matches("-class:sky", "title", "SKy", ""));
