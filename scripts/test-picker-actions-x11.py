@@ -2,6 +2,7 @@
 """Drive real picker actions on disposable X11RB and XCB desktops.
 
 Build jwm first. Requires Xvfb with GLX, dbus-run-session, xdotool and xclip.
+With xmodmap installed, also check Unicode input on the private X server.
 Playback stops at a private argv recorder. The fixture never starts a real
 player or uses the caller's display, clipboard, media library or IPC socket.
 """
@@ -28,7 +29,9 @@ def run_case(binary, backend, work, children):
                 "XDG_STATE_HOME", "XDG_DATA_HOME"):
         (work / var).mkdir(mode=0o700)
         env[var] = str(work / var)
-    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx",
+    # Keep an installed GTK clock from launching portal and GVFS helpers
+    # whose mounts can outlive the private D-Bus session at shutdown.
+    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx", JWM_DESKTOP_CLOCK="0",
                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
     env["DISPLAY"] = children.display("Xvfb", env, work)
     ipc = work / "XDG_RUNTIME_DIR/jwm-ipc.sock"
@@ -56,6 +59,19 @@ mv "$HOME/args.tmp" "$HOME/args"
 
     def run(*args):
         return subprocess.check_output(args, env=env, timeout=10)
+
+    # Assign spare keycodes before the WM reads its XKB map. xdotool type
+    # temporarily remaps keys during input, which can hide decoding errors.
+    clusters = ("e\u0301", "🇨🇳", "👩🏽‍💻", "葛\U000e0100", "字")
+    if shutil.which("xmodmap", path=env["PATH"]):
+        codes = {ch: str(225 + i) for i, ch in enumerate(dict.fromkeys("".join(clusters)))}
+        mappings = []
+        for ch, code in codes.items():
+            mappings.extend(("-e", f"keycode {code} = U{ord(ch):04X}"))
+        run("xmodmap", *mappings)
+    else:
+        print(f"SKIP {backend} Unicode input (xmodmap unavailable)")
+        clusters = ()
 
     run(local / "jwm", "--backend", backend, "--gen-config")
     config = work / "XDG_CONFIG_HOME/jwm/config_x11.toml"
@@ -186,6 +202,9 @@ mv "$HOME/args.tmp" "$HOME/args"
     key("alt+r")
     wait(lambda: panel() == "launcher", "conversion launcher")
     type_text("=2 h to mi")
+    key("ctrl+a")
+    type_text("=7+6")
+    key("ctrl+z")
     key("Return")
     assert panel() == "launcher" and selection_owned(original)
     type_text("n")
@@ -287,6 +306,22 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: not panel(), "copy in reverse order")
     wait(lambda: selection_owned("Sprint one, Sprint two"), "oldest matching text first")
 
+    # Undo the repeated deletion as a single edit. Enter on the restored
+    # no-match filter must leave both the panel and X selection untouched.
+    FIXTURE.command(ipc, "clipboard_record", {"text": "Draft for review"})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "clipboard query edits")
+    type_text("review")
+    for symbol in ("x", "BackSpace"):
+        run("xdotool", "key", "--clearmodifiers", "--repeat", "3", "--delay", "45", symbol)
+    key("ctrl+z")
+    key("Return")
+    assert panel() == "clipboard_picker" and selection_owned("Sprint one, Sprint two")
+    key("ctrl+shift+z")
+    key("Return")
+    wait(lambda: not panel(), "reapply repeated deletion")
+    wait(lambda: selection_owned("Draft for review"), "copy the restored match")
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))
@@ -308,6 +343,20 @@ mv "$HOME/args.tmp" "$HOME/args"
             type_text("cd 1 build update")
             wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
                  "match sender, body and title")
+            for cluster in clusters:
+                for ch in cluster:
+                    key(codes[ch])
+                wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                     f"no match after typing {cluster!r}")
+                key("BackSpace")
+                wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                     f"delete {cluster!r} in one edit")
+                key("ctrl+z")
+                wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                     f"undo deletion of {cluster!r}")
+                key("ctrl+y")
+                wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                     f"redo deletion of {cluster!r}")
             key("ctrl+u")
             type_text("app:build title:update body:cd 1")
             wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
