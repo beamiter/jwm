@@ -1407,6 +1407,13 @@ impl Jwm {
             } else {
                 "Ctrl+Space mark"
             };
+            let mark_all = if self.features.system_ui.has_filtered_clipboard_text(&self.features.clipboard)
+                && !bound(keys::KEY_a, Mods::CONTROL)
+            {
+                "Ctrl+A mark all text   "
+            } else {
+                ""
+            };
             if let Some(selection) = self.features.system_ui.clipboard_marks() {
                 let shortcuts = std::array::from_fn(|i| !bound(keys::KEY_F1 + i as u32, Mods::empty()));
                 if let Some(preview) = clipboard_detail.as_mut().and_then(|detail| detail.clipboard.as_mut()) {
@@ -1437,7 +1444,7 @@ impl Jwm {
                 } else {
                     format!("{label}   {move_hint}{keys} separator   ")
                 };
-                parts.hint = format!("Enter copy {}   {mode}Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
+                parts.hint = format!("Enter copy {}   {mode}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -1453,13 +1460,15 @@ impl Jwm {
                     }
                 }
                 parts.hint.push_str(&format!(
-                    "Enter original   {mark_key}   Ctrl+P pin   Ctrl+Tab filter"
+                    "Enter original   {mark_key}   {mark_all}Ctrl+P pin   Ctrl+Tab filter"
                 ));
             } else if let Some(i) = self.features.system_ui.selected_clipboard()
                 && !self.features.system_ui.clipboard_clear_pending()
                 && matches!(self.features.clipboard.get(i), Some(crate::jwm::features::ClipboardEntry::Text { .. }))
             {
-                parts.hint.insert_str(0, &format!("{mark_key}   "));
+                parts.hint.insert_str(0, &format!("{mark_key}   {mark_all}"));
+            } else if !mark_all.is_empty() {
+                parts.hint.insert_str(0, mark_all);
             }
             if self
                 .features
@@ -5208,6 +5217,15 @@ impl Jwm {
                 if keysym == keys::KEY_space && clean_state == Mods::CONTROL {
                     if !repeat {
                         self.toggle_clipboard_mark(backend);
+                    }
+                } else if keysym == keys::KEY_a && clean_state == Mods::CONTROL {
+                    if !repeat {
+                        if !self.system_ui_dirty {
+                            self.features
+                                .system_ui
+                                .mark_filtered_clipboard_text(&self.features.clipboard);
+                        }
+                        self.sync_system_ui(backend);
                     }
                 } else if keysym == keys::KEY_Return && plain {
                     if !repeat {
@@ -9429,6 +9447,36 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_select_all_appends_matches_once_without_copying_or_replacing_the_query() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        press(&mut jwm, keys::KEY_space, Mods::CONTROL, false);
+        press(&mut jwm, keys::KEY_c, Mods::empty(), false);
+        press(&mut jwm, keys::KEY_d, Mods::empty(), false);
+        press(&mut jwm, keys::KEY_a, Mods::CONTROL, true);
+        assert_eq!(jwm.features.system_ui.clipboard_marks().unwrap().len(), 1);
+        jwm.mark_system_ui_dirty();
+        press(&mut jwm, keys::KEY_a, Mods::CONTROL, false);
+        assert_eq!(jwm.features.system_ui.clipboard_marks().unwrap().len(), 1);
+        for mods in [Mods::CONTROL | Mods::CAPS, Mods::CONTROL] {
+            press(&mut jwm, keys::KEY_a, mods, false);
+            let selection = jwm.features.system_ui.clipboard_marks().unwrap();
+            assert_eq!(
+                selection.joined(&jwm.features.clipboard).unwrap(),
+                "other text\ncd drafts\ncd documents"
+            );
+            assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd"));
+            assert_eq!(jwm.clipboard_json(), before);
+        }
+        press(&mut jwm, keys::KEY_Escape, Mods::empty(), false);
+        assert!(jwm.features.system_ui.clipboard_marks().is_none());
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd"));
+    }
+
+    #[test]
     fn clipboard_separator_shortcuts_keep_the_filter_and_defer_to_custom_bindings() {
         use crate::jwm::types::WMKey;
         let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
@@ -9533,35 +9581,23 @@ mod tests {
     #[test]
     fn clipboard_marks_defer_to_custom_panel_toggle() {
         use crate::jwm::types::WMKey;
-        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
-        backend.compositor_enabled = true;
-        jwm.key_bindings.push(
-            WMKey::new(
-                Mods::CONTROL,
-                keys::KEY_space,
-                Some(Jwm::session_menu),
-                WMArgEnum::Int(0),
-            )
-            .with_repeatable(false),
-        );
-        dispatch_shell_test_key(
-            &mut jwm,
-            &mut backend,
-            &input,
-            keys::KEY_space,
-            Mods::CONTROL,
-            true,
-        );
-        assert!(jwm.features.system_ui.clipboard_marks().is_none());
-        dispatch_shell_test_key(
-            &mut jwm,
-            &mut backend,
-            &input,
-            keys::KEY_space,
-            Mods::CONTROL,
-            false,
-        );
-        assert!(jwm.features.system_ui.is_session_menu());
+        for key in [keys::KEY_space, keys::KEY_a] {
+            let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+            backend.compositor_enabled = true;
+            jwm.key_bindings.push(
+                WMKey::new(
+                    Mods::CONTROL,
+                    key,
+                    Some(Jwm::session_menu),
+                    WMArgEnum::Int(0),
+                )
+                .with_repeatable(false),
+            );
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, true);
+            assert!(jwm.features.system_ui.clipboard_marks().is_none());
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, false);
+            assert!(jwm.features.system_ui.is_session_menu());
+        }
     }
 
     #[test]

@@ -3344,6 +3344,41 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn has_filtered_clipboard_text(&self, history: &super::ClipboardHistory) -> bool {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            rows,
+            prompt: None,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        rows.iter().any(|row| {
+            matches!(row.data, RowData::Clipboard { index, .. }
+                if matches!(history.get(index), Some(super::ClipboardEntry::Text { .. })))
+        })
+    }
+
+    pub(crate) fn mark_filtered_clipboard_text(&mut self, history: &super::ClipboardHistory) {
+        if let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            rows,
+            clipboard_selection: Some(selection),
+            prompt: None,
+            message,
+            ..
+        } = self
+        {
+            // Use the complete filtered list, including off-screen results.
+            let ids = rows.iter().map(|row| row.key.parse().ok());
+            message.clear();
+            if let Err(reason) = selection.mark_all_text(ids, history) {
+                message.push_str(reason);
+            }
+        }
+    }
+
     /// Prefix the visible slice after icon fallback, so a missing icon font
     /// never removes an order number or exposes a private-use glyph.
     pub(crate) fn number_clipboard_marks(&self, items: &mut [String]) {
@@ -10350,6 +10385,47 @@ mod tests {
             history.record(text, index as u64);
         }
         history
+    }
+
+    #[test]
+    fn the_bulk_mark_hint_depends_on_matching_text_even_when_an_image_is_highlighted() {
+        let mut history = clipboard_history(&["one"]);
+        assert!(history.record_png(b"\x89PNG\r\n\x1a\n", 2));
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        assert!(panel.has_filtered_clipboard_text(&history));
+        panel.mark_filtered_clipboard_text(&history);
+        assert_eq!(
+            panel.clipboard_marks().unwrap().joined(&history).unwrap(),
+            "one"
+        );
+        for ch in "type:image".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        assert!(!panel.has_filtered_clipboard_text(&history));
+        panel.mark_filtered_clipboard_text(&history);
+        assert_eq!(panel.clipboard_marks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn marking_all_uses_pins_first_across_pages_and_respects_clear_confirmation() {
+        let mut history = clipboard_history(&["first"]);
+        for i in 1..30 {
+            assert!(history.record(&format!("copy {i}"), i));
+        }
+        assert!(history.toggle_pin(29).unwrap());
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
+        panel.mark_filtered_clipboard_text(&history);
+        assert!(panel.cancel_clipboard_clear());
+        assert!(panel.clipboard_marks().is_none());
+        panel.mark_filtered_clipboard_text(&history);
+        let marks = panel.clipboard_marks().unwrap();
+        assert_eq!(marks.len(), 30);
+        let joined = marks.joined(&history).unwrap();
+        assert!(joined.starts_with("first\ncopy 29\n"));
+        assert!(joined.ends_with("\ncopy 1"));
     }
 
     #[test]

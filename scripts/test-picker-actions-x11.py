@@ -241,6 +241,33 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: selection_owned(rgb), "RGB selection")
     assert [entry["preview"] for entry in copies()[:3]] == [rgb, note, color]
 
+    # Keep the first mark even when the next filter hides it. Repeating
+    # Ctrl+A must neither toggle marks off nor publish a partial selection.
+    for text in ("Batch Alpha", "Batch Beta", "Heading", "Unrelated"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": text})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "combine filtered text")
+    type_text("heading")
+    key("ctrl+space")
+    key("ctrl+u")
+    type_text("batch")
+    key("ctrl+a")
+    key("ctrl+a")
+    key("F3")
+    # Wait for the picker to process the keys. Moving Alpha to the top of
+    # the list must not change the order in which the copies were marked.
+    key("Down")
+    key("ctrl+p")
+    wait(lambda: any(entry["preview"] == "Batch Alpha" and entry["pinned"]
+                     for entry in copies()), "pin the last marked copy")
+    assert copies()[0]["preview"] == "Unrelated"
+    assert panel() == "clipboard_picker" and selection_owned(rgb)
+    key("Return")
+    wait(lambda: not panel(), "copy all matching text")
+    combined = "Heading, Batch Beta, Batch Alpha"
+    wait(lambda: selection_owned(combined), "filtered copies in selection order")
+    assert copies()[0]["preview"] == combined
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))

@@ -113,6 +113,36 @@ impl ClipboardSelection {
         Ok(())
     }
 
+    /// Append the filtered rows in picker order. Stage only stable IDs so a
+    /// stale row or an oversized join cannot leave a partially applied batch.
+    pub(crate) fn mark_all_text(
+        &mut self,
+        ids: impl Iterator<Item = Option<u64>>,
+        history: &ClipboardHistory,
+    ) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        let mut has_text = false;
+        for id in ids {
+            let id = id.ok_or(MISSING)?;
+            match history.entry_by_id(id).ok_or(MISSING)? {
+                ClipboardEntry::Png { .. } => continue,
+                ClipboardEntry::Text { .. } => has_text = true,
+            }
+            if next.number(id).is_none() {
+                next.ids.push(id);
+            }
+        }
+        if !has_text {
+            return Err("No matching text copies");
+        }
+        if next.len() != self.len() {
+            next.bytes(history, self.separator)?;
+            self.ids = next.ids;
+            self.changed();
+        }
+        Ok(())
+    }
+
     fn bytes(
         &self,
         history: &ClipboardHistory,
@@ -325,6 +355,52 @@ mod tests {
                 .order
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bulk_marks_skip_images_and_commit_once_only_if_the_whole_join_fits() {
+        let mut history = ClipboardHistory::new();
+        assert!(history.record(&"x".repeat(MAX_TEXT_BYTES - 5), 1));
+        assert!(history.record("界", 2));
+        assert!(history.record_png(b"\x89PNG\r\n\x1a\n", 3));
+        assert!(history.record("y", 4));
+        let ids: Vec<_> = history
+            .picker_entries()
+            .map(|(_, copy)| Some(copy.id))
+            .collect();
+        let mut selection = ClipboardSelection::default();
+        selection.toggle(ids[3].unwrap(), &history).unwrap();
+        selection
+            .set_separator(ClipboardSeparator::Comma, &history)
+            .unwrap();
+        let before = selection.revision();
+        for stale in [None, Some(u64::MAX)] {
+            assert_eq!(
+                selection.mark_all_text([ids[2], stale].into_iter(), &history),
+                Err(MISSING)
+            );
+        }
+        assert!(
+            selection
+                .mark_all_text([ids[1]].into_iter(), &history)
+                .is_err()
+        );
+        assert_eq!(
+            selection.mark_all_text(ids.iter().copied(), &history),
+            Err(LIMIT)
+        );
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.revision(), before);
+        for _ in 0..2 {
+            selection
+                .mark_all_text(ids[1..].iter().copied(), &history)
+                .unwrap();
+            assert_eq!(selection.len(), 2);
+            assert_eq!(selection.revision(), before + 1);
+            let joined = selection.joined(&history).unwrap();
+            assert_eq!(joined.len(), MAX_TEXT_BYTES);
+            assert!(joined.ends_with(", 界"));
+        }
     }
 
     #[test]

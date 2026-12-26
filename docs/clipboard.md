@@ -26,6 +26,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
 | `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
+| `Ctrl+A` | add all matching text entries to the selection |
 | `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
@@ -51,6 +52,14 @@ order across filters, pin changes and new arrivals. On wider displays the
 reading pane shows the order, a short preview and a **Copy** button.
 **Enter** works at every width, even if the current filter hides all the
 marked entries.
+
+Press **Ctrl+A** to add every matching text entry, including those below
+the visible rows. JWM keeps earlier marks in place and appends the rest in
+list order, with pins first. It skips images and duplicates. For example,
+filter by `type:color`, press **Ctrl+A**, then **F3** and **Enter** to copy
+a comma-separated palette. If the combined result including separators would
+exceed 256 KiB, the selection stays unchanged. A custom panel binding for
+**Ctrl+A** takes priority.
 
 With marks active, choose what goes between entries. Press **F1** for
 **Lines** (one line feed, the default), **F2** for **Space** or **F3**
