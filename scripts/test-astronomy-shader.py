@@ -674,6 +674,54 @@ for es in (False,True):
    assert abs(limb-radius)<1 and abs(stripe-radius/math.sqrt(2))<.6,('lunar displacement',profile)
   return {'limb_and_meridian_pixels':profile}
  results[kind]['moon_geometry']=probe_lunar_geometry()
+ # Even at the deepest representable valley the fractional rim must remain
+ # antialiased. Its diagonal footprint reaches farther in than an axial one.
+ def probe_lunar_coverage():
+  original=textures['moon']
+  zoom=128.5/layout_plan(289,289,[(0,0,289,289)])[0]['radius']
+  def sample(code):
+   texture=upload_filter_fixture(Image.new('RGBA',(16,8),(200,200,200,code)))
+   textures['moon']=texture
+   try:
+    image=layout_image(289,289,[(0,0,289,289)],materials={(0,0):'moon'},
+      body_frames={'moon':((1,1,0),(1,0,0,0,1,0,0,0,1))},body_zoom=zoom,detail=0,sky_enabled=False)[0]
+    return [image.getpixel((144+i,144-i))[0] for i in (89,90,91)]
+   finally:
+    textures['moon']=original
+    assert current(d,surf,surf,ctx)
+    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(texture)))
+  low,flat,high=map(sample,(0,128,254))
+  assert low[0]>180 and 0.75*flat[1]<low[1]<0.97*flat[1],('lunar valley coverage',low,flat)
+  assert low[2]+18<flat[2]<high[2]-55,('lunar ridge coverage',low,flat,high)
+  return [low,flat,high]
+ results[kind]['moon_coverage']=probe_lunar_coverage()
+ # A foreground ridge masks a bright valley inside the already opaque
+ # limb. At x/r=841/850 the sphere samples column 1489. The nearer ridge
+ # projects over the same pixel. A shortcut based on coverage alone misses it.
+ def probe_lunar_crossing():
+  original=textures['moon']
+  zoom=850/layout_plan(1701,255,[(0,0,1701,255)])[0]['radius']
+  def sample(code):
+   surface=Image.new('RGBA',(2048,1024),(214,214,214,128))
+   surface.paste((32,32,32,128),(1472,0,1484,1024))
+   surface.paste((32,32,32,code),(1478,0,1481,1024))
+   texture=upload_filter_fixture(surface)
+   textures['moon']=texture
+   try:
+    image=layout_image(1701,255,[(0,0,1701,255)],materials={(0,0):'moon'},
+      repair=(1688,124,8,8),body_frames={'moon':((1,0,.7),(1,0,0,0,1,0,0,0,1))},
+      body_zoom=zoom,detail=0,sky_enabled=False)[0]
+    return image.getpixel((1691,127))[0]
+   finally:
+    textures['moon']=original
+    assert current(d,surf,surf,ctx)
+    gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(texture)))
+  valley,ridge=sample(128),sample(254)
+  assert valley>150 and ridge<80,('missed foreground crossing',valley,ridge)
+  return [valley,ridge]
+ results[kind]['moon_crossing']=probe_lunar_crossing()
+
+
 
 
  # Use an exact RGBA8 mean of 128. Drivers may round a black/white
@@ -737,6 +785,35 @@ for es in (False,True):
  empty,upper,lower=limb_cloud(0,1),limb_cloud(1482,1485),limb_cloud(1486,1489)
  assert min(upper,lower)>empty+35,('cloud parallax',empty,upper,lower)
  results[kind]['cloud_volume']={'night_ratios':ratios,'limb_red':[empty,upper,lower]}
+ # Black ground isolates scattering in the deck from the ground shadow.
+ # The same central patch should darken only when its neighbour lies
+ # between the patch and a low Sun. Reflect both the Sun and the bank.
+ def cloud_bank_probe():
+  blackout=upload_filter_fixture(Image.new('RGBA',(1,1),(0,0,0,255)))
+  previous=textures['earth']
+  textures['earth']=blackout
+  def bank(side,height):
+   layer=Image.new('RGBA',clouds.size,(0,255,0,255))
+   layer.paste((160,255,0,255),(1023,0,1025,1024))
+   if side:
+    x=1025 if side>0 else 1021
+    layer.paste((255,255,0,255),(x,0,x+2,1024))
+   change_layers(layer)
+   return [layout_image(161,161,[(0,0,161,161)],repair=(77,77,8,8),earth_latitude=0,
+     earth_longitude=0,body_zoom=8,frozen_sun=(sign,0,height),sky_enabled=False)[0].getpixel((80,80))[0]
+     for sign in (1,-1)]
+  try:
+   clear_patch,east_patch,west_patch=[bank(side,.16) for side in (0,1,-1)]
+   high=bank(1,4.)
+   assert east_patch[0]+6<clear_patch[0] and west_patch[1]+6<clear_patch[1],('missing cloud self-shadow',east_patch,west_patch,clear_patch)
+   assert max(abs(east_patch[1]-clear_patch[1]),abs(west_patch[0]-clear_patch[0]),abs(high[0]-high[1]))<=1,'wrong cloud bank cast a shadow'
+   return {'isolated':clear_patch,'east':east_patch,'west':west_patch,'high':high}
+  finally:
+   textures['earth']=previous
+   assert current(d,surf,surf,ctx)
+   gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(blackout)))
+ results[kind]['cloud_self_shadow']=cloud_bank_probe()
+
 
  textures['earth']=earth_texture
  change_layers(clouds)
@@ -776,20 +853,29 @@ for es in (False,True):
  gl('glBindTexture',None,[U,U])(0x0DE1,earth_texture)
  gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(checker_texture)))
  gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(U(average_texture)))
- # Read back single and higher-order sunlight from the production shader.
- # At the zenith, independently sum 12 further bounces in Python. A fixed
- # colour tint or a single-scattering implementation cannot pass this test.
+ # Solve the two coupled sources in the production shader. Independently
+ # trace 16 successive scattering orders in Python, including illumination
+ # of one layer exclusively by the other. A local escape factor cannot pass.
  atmosphere_source=source.split('void main() {',1)[0]+r"""
 void main() {
  int i=int(gl_FragCoord.x);
- float density=(float(i%4)+.5)*.25;
- vec3 value;
- if(i<4) value=air_multiple(density);
- else if(i<8) value=air_source(1.,-log(density)*AIR_H,density,0.);
- else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false);
+ vec3 low, high, value;
+ if (i<4) {
+   air_multiple(vec3(i<2?1.:0.),vec3(i<2?0.:1.),low,high);
+   value=i%2==0?low:high;
+ } else if(i<8) {
+   air_sources(i<6?1.:-.06,1.,0.,0.,1.,air_phase(0.),low,high);
+   value=i%2==0?low:high;
+   if(i==6) value*=1024.;
+   if(i==7) value*=32.;
+ } else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false);
  else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false);
  else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false);
- else value=earth_air(vec3(0.),1.,.8,0.,0.,true);
+ else if(i==11) value=earth_air(vec3(0.),1.,.8,0.,0.,true);
+ else if(i<15) value=earth_air(vec3(1.),0.,-.8,0.,AIR_SPLIT+float(i-13)*1e-7,false);
+ else if(i<18) value=earth_air(vec3(0.),0.,.8,0.,AIR_SPLIT+float(i-16)*1e-7,false);
+ else if(i==18) value=earth_air(vec3(0.),0.,-.02,.95,.0005,false);
+ else value=earth_air(vec3(0.),0.,-.01,-.95,.0005,false);
  frag_color=vec4(value,1.);
 }
 """
@@ -798,25 +884,61 @@ void main() {
  gl('glLinkProgram',None,[U])(atm_program)
  linked=I();gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(atm_program,0x8B82,C.byref(linked));assert linked.value
  gl('glUseProgram',None,[U])(atm_program)
- gl('glViewport',None,[I,I,I,I])(0,0,12,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
- pixels=(C.c_ubyte*48)();read(0,0,12,1,0x1908,0x1401,pixels)
- air=[list(pixels[4*i:4*i+3]) for i in range(12)]
- for i in range(4):
-  density=(i+.5)/4
-  for c,(r,o) in enumerate(zip((.0464,.108,.2648),(.05,.036,.005))):
-   tau=r+.009+o
-   scatter=r+.0081
-   intercepted=sum(1-math.exp(-math.sqrt(3)*tau*h) for h in [density,1-density])/2
-   higher=sum((intercepted*scatter/tau)**n for n in range(1,13))
-   beam=math.exp(-tau*density*2/(1+math.sqrt(1+8*(8/6371)/math.pi)))
-   mie=(1-.76**2)/(1+.76**2)**1.5
-   source_rgb=beam*(.75*r+.0081*mie+scatter*higher)/tau
-   assert abs(air[i][c]-255*higher)<1.3 and abs(air[i+4][c]-255*source_rgb)<1.3,('air transfer',air)
+ probe_count=20
+ gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
+ pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
+ air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
+ def multiple_orders(low,high,tau,scatter):
+  # At each midpoint integrate both outgoing directions through the
+  # remaining half slab, then the entire neighbouring slab if present.
+  def step(here,other,width):
+   half=math.exp(-math.sqrt(3)*tau*width*.5)
+   rest=math.exp(-math.sqrt(3)*tau*(1-width))
+   return scatter/tau*((1-half)*here+.5*half*(1-rest)*other)
+  dl=dh=0.
+  for _ in range(16):
+   low,high=step(low,high,.75),step(high,low,.25)
+   dl+=low
+   dh+=high
+  return dl,dh
+ def sunlight(mu,density,tau):
+  scale=8/6371
+  def mass(cos):
+   return 2/(cos+math.sqrt(cos*cos+8*scale/math.pi))
+  height=-math.log(density)*scale
+  cos=mu/(1+height)
+  t=max(0,min(1,(cos+math.sqrt(2*height)+.022)/.044))
+  column=density*mass(abs(cos))
+  if cos<0:
+   column=2*math.exp(-max(0,height-.5*cos*cos)/scale)*mass(0)-column
+  return t*t*(3-2*t)*math.exp(-column*tau)
+ for c,(r,o) in enumerate(zip((.0464,.108,.2648),(.05,.036,.005))):
+  tau=r+.009+o
+  scatter=r+.0081
+  expected=[*multiple_orders(1,0,tau,scatter),*multiple_orders(0,1,tau,scatter)]
+  mie=(1-.76**2)/(1+.76**2)**1.5
+  for mu in (1,-.06):
+   beams=[sunlight(mu,d,tau) for d in (.625,.125)]
+   diffuse=multiple_orders(*beams,tau,scatter)
+   for beam,bounce in zip(beams,diffuse):
+    expected.append((beam*(.75*r+.0081*mie)+scatter*bounce)/tau)
+  expected[6]*=1024
+  expected[7]*=32
+  for i,v in enumerate(expected):
+   assert abs(air[i][c]-255*min(v,1))<1.3,('air transfer',i,c,v,air)
+ assert air[6][0]>10,('upper layer failed to light shadowed lower layer',air)
  assert air[8][2]>air[8][0]+30 and air[8][2]>air[11][2],('day limb',air)
  assert max(air[9])==0 and all(127<=v<=128 for v in air[10]),('shadow or vacuum',air)
+ for group in [air[12:15],air[15:18]]:
+  for channel in zip(*group):
+   assert max(channel)-min(channel)<=1,('discontinuity at layer boundary',air)
+ # The near half screens a backlit tangent. Reversing the solar direction
+ # lights the foreground instead. A swapped sign or ray order reverses it.
+ assert air[18][2]<5 and air[19][2]>75,('sunset ray order',air)
  gl('glDeleteProgram',None,[U])(atm_program);gl('glDeleteShader',None,[U])(atm_fragment)
  gl('glUseProgram',None,[U])(prog)
- results[kind]['atmosphere']={'multiple':air[:4],'total_source':air[4:8],'limb_shadow_vacuum_nadir':air[8:]}
+ results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
+   'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.

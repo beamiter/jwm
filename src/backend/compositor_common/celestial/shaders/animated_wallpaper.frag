@@ -241,7 +241,7 @@ const float MOON_HEIGHT_SCALE = 255.0 * 88.0 / MOON_RADIUS_M;
 // All legal height codes (0..254) lie within 0.0065 reference radii.
 const float MOON_MAX_R2 = 1.0065 * 1.0065;
 float lunar_radius(vec3 n, float scale, float lod) {
-    float height = textureLod(earth_map, earth_uv(earth_normal(n)), lod).a;
+    float height = textureLod(earth_map, earth_uv(n), lod).a;
     return 1.0 + (height - 128.0 / 255.0) * scale;
 }
 vec3 lunar_shell(vec2 p, float r2, float radius) {
@@ -259,11 +259,11 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     // Away from the horizon the camera ray is nearly radial. Reproject
     // onto the sampled shell and refine only where parallax is resolved.
     if (r2 < 0.985) {
-        float radius = lunar_radius(n, scale, lod);
+        float radius = lunar_radius(earth_normal(n), scale, lod);
         n = lunar_shell(p, r2, radius);
         float shift = abs(radius - 1.0) * sqrt(r2) * pixel_radius;
         if (shift > 0.25) {
-            radius = mix(radius, lunar_radius(n, scale, lod), smoothstep(0.25, 1.0, shift));
+            radius = mix(radius, lunar_radius(earth_normal(n), scale, lod), smoothstep(0.25, 1.0, shift));
             n = lunar_shell(p, r2, radius);
         }
         if (r2 <= 0.96) return;
@@ -273,34 +273,47 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     // radial section front to back, including peaks beyond the tangent.
     // Fixed z samples follow the same section for adjacent radial pixels.
     vec2 axis = p * inversesqrt(r2);
+    // The entire section spans just these two body-space vectors.
+    vec3 radial = earth_normal(vec3(axis, 0.0));
     float inner = r2 - 0.5 * edge;
+    // Squared radius at height code 0 is > 0.987. Inside that bound
+    // the entire footprint is opaque, but overlapping ridges still
+    // require the first crossing for the displaced surface coordinates.
+    float outer = r2 + 0.5 * edge;
+    bool opaque = outer <= 0.987;
+    float stop_at = opaque ? r2 : outer;
     // Coarsen the section as the disc shrinks. The z = 0 tangent
     // remains a sample at every scale, including reduced motion grids.
     float density = mix(32.0, 160.0, smoothstep(144.0, 800.0, pixel_radius));
     float start = ceil(density * sqrt(max(0.0, 1.0 - inner / MOON_MAX_R2)));
     float peak = 0.0, previous = 0.0, previous_radius = 1.0;
-    vec3 hit = n;
+    float hit_z = 0.0, hit_radius = 1.0;
     for (int i = 0; i < 72; ++i) {
         float z = (start - float(i)) / density;
         float xy2 = 1.0 - z * z;
         if (z < 0.0 && xy2 * MOON_MAX_R2 <= max(peak, inner)) break;
-        vec3 direction = vec3(axis * sqrt(xy2), z);
-        float radius = lunar_radius(direction, scale, lod);
+        float radius = lunar_radius(radial * sqrt(xy2) + view_to_body[2] * z, scale, lod);
         float projected = xy2 * radius * radius;
         if (projected > peak && peak < r2) {
-            hit = direction;
+            hit_z = z;
             if (projected >= r2) {
                 float t = (projected - r2) / (projected - previous);
-                hit = lunar_shell(p, r2, mix(radius, previous_radius, t));
-                if (z + t / density < 0.0) hit.z = -hit.z;
+                hit_radius = mix(radius, previous_radius, t);
+                hit_z += t / density;
             }
         }
         peak = max(peak, projected);
-        if (peak >= r2 + 0.5 * edge) break;
+        if (peak >= stop_at) break;
         previous = projected;
         previous_radius = radius;
     }
-    coverage = 1.0 - smoothstep(peak - 0.5 * edge, peak + 0.5 * edge, r2);
+    coverage = opaque ? 1.0 : 1.0 - smoothstep(peak - 0.5 * edge, peak + 0.5 * edge, r2);
+    // Reconstruct a single point after the search. A partially covered
+    // pixel with no centre hit sees the outermost projected sample.
+    vec3 hit = (peak < r2)
+        ? vec3(axis * sqrt(1.0 - hit_z * hit_z), hit_z)
+        : lunar_shell(p, r2, hit_radius);
+    if (peak >= r2 && hit_z < 0.0) hit.z = -hit.z;
     n = normalize(mix(n, hit, smoothstep(0.96, 0.985, r2)));
 }
 
@@ -450,7 +463,6 @@ void main() {
     }
     vec4 material = textureGrad(earth_map,uv,uv_dx,uv_dy);
     vec3 surface = material.rgb;
-    vec3 albedo = pow(surface, vec3(2.2));
     float grain = surface_grain(earth_n, normal_dx, normal_dy);
     vec3 sun = normalize(sun_direction);
     float light = dot(earth_n, sun);
@@ -461,14 +473,17 @@ void main() {
     if (moon_material) {
         // Fine grain modulates albedo only. The topography in A is
         // independent of the phase and uses the same map coordinates.
-        albedo *= 1.0 + 0.065 * grain;
         float diffuse = lunar_diffuse(earth_n,sun,mu,view_cos,material.a,uv,uv_dx,uv_dy);
-        vec3 color = pow(albedo * (0.014 + 1.20*diffuse), vec3(1.0/2.2));
+        // The lighting is achromatic. Fold the inverse display transfer
+        // into one scalar and keep the original encoded albedo intact.
+        float gain = (1.0 + 0.065 * grain) * (0.014 + 1.20 * diffuse);
+        vec3 color = surface * pow(gain, 1.0 / 2.2);
         // Opaque lunar pixels must not evaluate a panorama or procedural stars.
         if (coverage < 1.0) color = mix(background,color,coverage);
         frag_color = vec4(color, 1.0);
         return;
     }
+    vec3 albedo = pow(surface, vec3(2.2));
     float shadow = 0.0;
     if (clouds_enabled && light > 0.0) {
         shadow = earth_cloud_shadow(earth_n,sun,normal_dx,normal_dy);

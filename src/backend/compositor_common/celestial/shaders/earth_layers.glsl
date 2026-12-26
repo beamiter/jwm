@@ -69,22 +69,53 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     // give the contribution of each cell, including occultation by cells
     // closer to the camera. A slant view sees a longer column.
     vec3 tau = depth * (span/(3.0*(CLOUD_TOP-CLOUD_BASE)));
-    vec3 through = exp(-vec3(tau.x,tau.x+tau.y,tau.x+tau.y+tau.z));
-    vec3 weight = vec3(1.0,through.xy) - through;
+    const vec3 night = vec3(0.00065,0.0011,0.0020);
     float light = dot(normalize(p),sun);
+    float total = exp(-(tau.x+tau.y+tau.z));
+    // With no incident sunlight every cell has the same source.
+    // Preserve the entire optical depth, including the two side taps.
+    if (light <= -0.066) return ground*total + night*(1.0-total);
+    vec3 through = vec3(exp(-vec2(tau.x,tau.x+tau.y)),total);
+    vec3 weight = vec3(1.0,through.xy) - through;
     float twilight = smoothstep(-0.066,0.085,light);
     vec3 tint = mix(vec3(1.0,0.35,0.115),vec3(0.92,0.96,1.0),
                     smoothstep(-0.02,0.20,light));
-    // The sun traverses more cloud to reach the lower cells. Retain
-    // diffuse fill where the direct beam is strongly attenuated.
-    float sun_depth = column/max(light,0.12);
-    float beam = exp(-sun_depth/3.0);
-    float direct = dot(weight,vec3(1.0,beam,beam*beam));
+    // Follow sunlight from the middle of the volume towards its upper
+    // stratum. At a low Sun angle this crosses a different cloud column
+    // than the ray from the ground. Fixed in world space, without jitter.
     float opacity = 1.0 - through.z;
+    float slant = 1.0/(3.0*max(light,0.12));
+    float overhead = column, top = 1.0;
+    if (light > 0.02 && light < 0.90 && opacity > 0.02) {
+        const float deck = CLOUD_TOP - (CLOUD_TOP-CLOUD_BASE)/12.0;
+        float delta = deck*(2.0+deck) - mid*(2.0*mu+mid);
+        float along = dot(p,sun);
+        float path = delta / (sqrt(along*along+delta) + along);
+        float lateral = path * sqrt(1.0-light*light);
+        // Skip unresolved displacement on small or moving views. The
+        // upper bound above follows from the native 2048-wide footprint.
+        if (lateral > 0.20*footprint) {
+            vec3 slope = view / max(dot(p,view),0.02);
+            vec3 px = dx + mid*dvx, py = dy + mid*dvy;
+            px -= slope*dot(px,p);
+            py -= slope*dot(py,p);
+            float cover = cloud_sample(p+sun*path,sun,px,py);
+            float visible = smoothstep(0.02,0.12,light) * smoothstep(0.02,0.15,opacity);
+            float resolve = smoothstep(0.20,0.85,lateral/footprint);
+            overhead = mix(column,cloud_depth(cover),visible*resolve);
+            // Excess density on the solar path also screens the first
+            // visible half-cell, even when looking down on the deck.
+            top = exp(-0.5*max(overhead-column,0.0)*slant);
+        }
+    }
+    float beam = exp(-overhead*slant);
+    float direct = dot(weight,vec3(1.0,beam,beam*beam));
     float forward = pow(max(0.0,-dot(view,sun)),12.0);
-    vec3 fill = vec3(0.00065,0.0011,0.0020) + tint*0.115*twilight;
+    vec3 fill = night + tint*0.115*twilight;
     vec3 sunlight = tint*(1.20*max(light,0.0) + 0.11*forward*twilight);
-    return ground*through.z + fill*opacity + sunlight*(0.64*opacity+0.36*direct);
+    // Keep an isotropic fraction of the diffuse fill in shadow.
+    float scatter = 0.32*opacity + top*(0.32*opacity + 0.36*direct);
+    return ground*through.z + fill*opacity + sunlight*scatter;
 }
 
 // This lookup always uses ground coordinates. A second, wider mip footprint
@@ -135,62 +166,92 @@ float air_mass(float cosine) {
     return 2.0 / (cosine + sqrt(cosine*cosine + 8.0*AIR_H/PI));
 }
 
-// Isotropic higher orders in a two-stream slab. At the quadrature ordinates
-// +/-1/sqrt(3), average the fractions re-intercepted above and below this
-// layer. If b is the probability of another scattering event, the source
-// from orders 2..infinity is the isotropic first source times b/(1-b).
-vec3 air_multiple(float density) {
-    vec3 optical = 1.7320508 * AIR_TAU;
-    vec3 escape = 0.5 * (exp(-optical*density) + exp(-optical*(1.0-density)));
-    vec3 bounce = (1.0-escape) * AIR_SCATTER / AIR_TAU;
-    return bounce / (1.0-bounce);
+// Split the exponential column at ~11 km. The upper quarter of its mass
+// can still illuminate the lower layer when the latter is in shadow.
+const float AIR_UPPER = 0.25;
+const float AIR_SPLIT = -log(AIR_UPPER)*AIR_H;
+
+// Couple two isotropic sources with a two-stream quadrature (+/-1/sqrt(3)).
+// Each row of K integrates from a layer midpoint to both boundaries. A ray
+// entering the other layer traverses half of its own layer first. Solve
+// D = K (beam + D) once for all orders >= 2. All coefficients are constant.
+void air_multiple(vec3 low, vec3 high, out vec3 diffuse_low, out vec3 diffuse_high) {
+    const vec3 albedo = AIR_SCATTER/AIR_TAU;
+    const vec3 path = -0.5*1.7320508*AIR_TAU;
+    const vec3 tl = exp(path*(1.0-AIR_UPPER));
+    const vec3 th = exp(path*AIR_UPPER);
+    const vec3 a = 1.0-albedo*(1.0-tl);
+    const vec3 d = 1.0-albedo*(1.0-th);
+    const vec3 b = 0.5*albedo*tl*(1.0-th*th);
+    const vec3 c = 0.5*albedo*th*(1.0-tl*tl);
+    const vec3 det = a*d-b*c;
+    diffuse_low = (d/det-1.0)*low + (b/det)*high;
+    diffuse_high = (c/det)*low + (a/det-1.0)*high;
 }
 
-vec3 air_source(float mu, float height, float density, float phase_cos) {
-    // The solid planet blocks even a long solar chord. An elevated layer
-    // remains lit past geometric sunset. Soften over its finite height.
+vec3 air_beam(float mu, float height, float density) {
+    // A solar ray below the local horizontal crosses both sides of the
+    // tangent unless the solid planet blocks it. Smooth the finite layer.
     float horizon = sqrt(2.0*height);
     float lit = smoothstep(-horizon-0.022, -horizon+0.022, mu);
     if (lit <= 0.0) return vec3(0.0);
-    float column = density * air_mass(abs(mu));
+    float column = density*air_mass(abs(mu));
     if (mu < 0.0) {
         float tangent = max(0.0,height-0.5*mu*mu);
         column = 2.0 * exp(-tangent/AIR_H) * air_mass(0.0) - column;
     }
-    vec3 beam = exp(-AIR_TAU*column);
+    return lit*exp(-AIR_TAU*column);
+}
+
+vec3 air_phase(float phase_cos) {
     float rayleigh = 0.75*(1.0+phase_cos*phase_cos);
-    // Henyey-Greenstein phase of the aerosol fraction.
     const float g = 0.76;
     float q = 1.0 + g*g - 2.0*g*clamp(phase_cos,-1.0,1.0);
     float mie = (1.0-g*g)/(q*sqrt(q));
-    vec3 single = AIR_R*rayleigh + vec3(0.0081*mie);
-    return lit*beam*(single + AIR_SCATTER*air_multiple(density))/AIR_TAU;
+    return (AIR_R*rayleigh + vec3(0.0081*mie))/AIR_TAU;
 }
 
-// Integrate each half-column analytically with a source evaluated at its
-// representative height. A sky ray crosses two halves, a ground ray one.
+// Project the solar zenith onto each layer along one half of a curved
+// sightline. Above the split, retain the lower layer as a diffuse emitter.
+void air_sources(float mu, float view_cos, float along, float altitude,
+                 float density, vec3 phase, out vec3 low, out vec3 high) {
+    vec2 mid = 0.5*vec2(max(density,AIR_UPPER)+AIR_UPPER, min(density,AIR_UPPER));
+    vec2 height = -log(mid)*AIR_H;
+    vec2 rise = max(height-altitude,vec2(0.0));
+    vec2 distance_to_layer = sqrt(view_cos*view_cos+2.0*rise)-view_cos;
+    vec2 zenith = (mu+along*distance_to_layer)/(1.0+rise);
+    vec3 l = air_beam(zenith.x,height.x,mid.x);
+    vec3 h = air_beam(zenith.y,height.y,mid.y);
+    vec3 dl, dh;
+    air_multiple(l,h,dl,dh);
+    low = phase*l + (AIR_SCATTER/AIR_TAU)*dl;
+    high = phase*h + (AIR_SCATTER/AIR_TAU)*dh;
+}
+
+// Integrate the two constant sources in ray order. The upper mass starts
+// at the shell intersection, where the ray is steeper than at the tangent.
 // mu is the solar zenith cosine at the surface or tangent, phase_cos is
 // dot(camera ray, sunlight direction). Inputs and compositing are linear.
 vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
                float altitude, bool ground) {
     if (altitude >= AIR_TOP) return color;
     float density = exp(-altitude/AIR_H);
-    float mass = air_mass(view_cos);
-    vec3 transmission = exp(-AIR_TAU*(density*mass));
-    // Do not evaluate phase or higher orders on the unlit hemisphere.
-    if (ground && mu < -0.16) return color * transmission;
-    // Give the thin blue limb a higher exposure than the bright foreground.
+    float mass = density*air_mass(view_cos);
+    if (ground && mu < -0.16) return color*exp(-AIR_TAU*mass);
+    float split_cos = sqrt(view_cos*view_cos+2.0*max(AIR_SPLIT-altitude,0.0));
+    float upper = min(density,AIR_UPPER)*air_mass(split_cos);
+    vec3 tl = exp(-AIR_TAU*(mass-upper));
+    vec3 th = exp(-AIR_TAU*upper);
     float grazing = 1.0-smoothstep(0.0,0.39,view_cos);
     vec3 exposure = mix(vec3(0.155,0.142,0.176), vec3(0.068,0.295,0.65), grazing);
-    // Project the solar zenith onto the front/back of the curved column.
-    float rise = AIR_H * mix(0.50, 0.85, smoothstep(0.0,0.18,view_cos));
-    float distance = 2.0*rise/(view_cos+sqrt(view_cos*view_cos+2.0*rise));
-    float height = altitude+rise;
-    float local = density*exp(-rise/AIR_H);
+    vec3 phase = air_phase(phase_cos);
+    vec3 low, high;
     if (!ground) {
-        vec3 back = air_source((mu + phase_cos*distance)/(1.0+rise),height,local,phase_cos);
-        color = mix(back*exposure,color,transmission);
+        air_sources(mu,view_cos,phase_cos,altitude,density,phase,low,high);
+        color = mix(high*exposure,color,th);
+        color = mix(low*exposure,color,tl);
     }
-    vec3 front = air_source((mu - phase_cos*distance)/(1.0+rise),height,local,phase_cos);
-    return mix(front*exposure,color,transmission);
+    air_sources(mu,view_cos,-phase_cos,altitude,density,phase,low,high);
+    color = mix(low*exposure,color,tl);
+    return mix(high*exposure,color,th);
 }

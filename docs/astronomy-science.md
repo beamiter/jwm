@@ -277,7 +277,9 @@ The orthographic camera ray intersects a radially displaced surface.
 Away from the limb, the renderer projects onto the local height shell
 and refines that intersection if the predicted shift is visible. Within
 roughly 2% of the outer radius it searches a vertical section through the
-ray for the frontmost crossing and the outermost silhouette. This lets
+ray for the frontmost crossing and the outermost silhouette. Where the
+entire pixel lies inside the deepest possible valley, the search stops
+at the first crossing. It still resolves overlapping ridges. This lets
 a high ridge on the far side rise beyond the reference sphere. The bounded
 search can miss narrow peaks. The displaced direction drives the albedo
 and lighting lookup. UTC phase and pointer picking use the reference sphere.
@@ -335,10 +337,13 @@ Both Earth views use a spherical layer extending from about 2 to 14 km
 above the surface. The historical cloud image sets horizontal coverage.
 The renderer estimates extinction in three strata along the viewing ray
 and combines the contributions front to back using Beer–Lambert transmission.
-Where parallax is unresolved the strata share a lookup. Column density
-approximates attenuation of sunlight at lower levels. A separate sample
-towards the Sun estimates the shadow on the ground. The layer has no
-measured vertical profile, live weather or simulated wind.
+Where parallax is unresolved the strata share a lookup. To estimate
+self-shadowing, the renderer follows sunlight from the middle of the layer
+towards the Sun and samples the upper deck near 13 km. A denser neighbour
+can shade the visible cloud top as well as the lower strata. The renderer
+skips this extra lookup for faint clouds, night, a high Sun or unresolved
+lateral offsets. A separate ray from the surface estimates ground shadow.
+The layer has no measured vertical profile, live weather or simulated wind.
 
 A blue-colour mask inferred from the surface image limits GGX ocean
 reflection. The mask and roughness are estimates. The
@@ -347,21 +352,25 @@ provides the geographic light pattern. Its emission fades in as the solar
 elevation descends from approximately −1° to −12°. Dense clouds reduce
 the visible light. Warm colours and brightness are artistic choices.
 
-For clear air, both projections integrate an exponential column with an
-8 km scale height. The slant path stays finite at the horizon. An elevated
-layer can see the Sun after ground sunset. A ground ray uses one representative
-source height. An unobstructed tangent ray combines the near and far halves
-and attenuates the stars behind them.
+Both Earth projections split an exponential air column with an 8 km
+scale height at about 11 km. The upper quarter of the mass can still
+receive direct sunlight when the lower layer is in shadow. The renderer
+uses the local solar angle at each layer and integrates the two sources
+in viewing order. An unobstructed tangent ray crosses both halves of the
+column and attenuates the stars behind it. The path stays finite at the
+horizon.
 
-The first scattering event uses Rayleigh and Henyey–Greenstein phase functions.
-For subsequent events, the two-stream approximation estimates the fraction
-`b` scattered again along the two directions with zenith cosines ±1/√3.
-The isotropic contribution of the higher orders scales as `b / (1 − b)`.
-This local approximation avoids a per-pixel scattering loop. The RGB
-extinction, ozone absorption and separate limb exposure are for display.
-The model omits lateral transport between columns and ground reflections
-back into the atmosphere. Other planets in Solar System retain the bounded
-six-sample atmospheric model. These layers also run in Scientific mode.
+The first scattering event uses Rayleigh and Henyey–Greenstein phase
+functions. Subsequent scattering exchanges light between the two layers.
+For each colour, a two-stream approximation uses zenith cosines ±1/√3
+to estimate the fraction of light scattered within each layer and
+transmitted to its neighbour. Solving the two coupled equations sums
+all higher orders with constant coefficients and no per-pixel iteration.
+The model omits transport between adjacent columns and light reflected
+back into the atmosphere by the ground. RGB extinction, ozone absorption
+and limb exposure are display approximations. Other planets in Solar
+System retain the bounded six-sample model. These layers also run in
+Scientific mode.
 
 Image inputs are decoded once and the layers are combined in linear light,
 followed by one filmic tone map and display transfer. Solar, planetary and sky

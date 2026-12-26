@@ -31,6 +31,18 @@ impl Default for NebulaView {
 }
 
 impl NebulaView {
+    const LOG_STEP: f64 = 0.14;
+    const EXIT_DISTANCE: f64 = 30.0;
+
+    /// Signed outward wheel travel still needed to reach the overview gate.
+    /// An unusually narrow canvas can already be farther away when fitted.
+    pub(crate) fn steps_to_exit(self) -> f64 {
+        (f64::from(self.distance) / Self::EXIT_DISTANCE)
+            .ln()
+            .min(0.0)
+            / Self::LOG_STEP
+    }
+
     pub(crate) fn fitted(target: DeepSkyTarget, aspect: f64) -> Self {
         let width = target.half_size_ly[0] / target.half_size_ly[1];
         Self {
@@ -45,8 +57,8 @@ impl NebulaView {
         if !steps.is_finite() || steps == 0.0 {
             return false;
         }
-        let next = (f64::from(self.distance).ln() - steps.clamp(-64.0, 64.0) * 0.14)
-            .clamp(0.7_f64.ln(), 30.0_f64.ln())
+        let next = (f64::from(self.distance).ln() - steps.clamp(-64.0, 64.0) * Self::LOG_STEP)
+            .clamp(0.7_f64.ln(), Self::EXIT_DISTANCE.ln())
             .exp() as f32;
         let changed = (next - self.distance).abs() > 1e-6;
         self.distance = next;

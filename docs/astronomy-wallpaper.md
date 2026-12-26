@@ -122,9 +122,10 @@ the night map adds a soft glow around clusters of lights.
 Choose **Earth**, close the picker and drag the globe towards the night
 side. Follow the coast to see lights fade in past sunset. Roll the wheel
 over the surface for a closer look. Along the horizon, the clouds move
-against the ground as you turn the globe. High clouds catch the last
-sunlight and cast longer shadows at a low Sun angle. Right-click bare
-wallpaper to reset the view.
+against the ground as you turn the globe. Near sunrise or sunset, look
+for bright cloud edges facing the Sun and softer shadows where a dense
+bank screens the clouds behind it. Shadows on the ground also lengthen
+as the Sun drops. Right-click bare wallpaper to reset the view.
 
 The globe combines NASA's historical Blue Marble surface, a separate cloud
 layer and [Black Marble night lights](../assets/astronomy/README.md#earth-at-night).
@@ -593,10 +594,10 @@ angle. A new grab stops the glide at the displayed pose. The wheel
 stops angular travel before applying zoom. Losing a grab or hiding
 the view cancels the glide. Independent displays keep separate motion.
 
-The global animation controls also apply to the sideways camera shift
-and glide. Setting `enabled = false`, `duration_ms = 0` or `speed = "instant"`
-under `[animation]` disables both. Direct rotation, field selection and
-manual zoom remain available.
+In the Milky Way, setting `enabled = false`, `duration_ms = 0` or
+`speed = "instant"` under `[animation]` disables the sideways camera
+shift and glide. Zoom and field selection then go straight to the
+requested view. Direct rotation remains available.
 
 On software renderers, large Earth and Moon views may look softer while
 dragging or zooming. For example, a 1920×1080 globe canvas shades 960×540
@@ -665,11 +666,23 @@ with transparency. See [lunar lighting limits](astronomy-science.md#lunar-relief
 
 Scroll over empty sky to narrow or widen the panorama's perspective lens,
 independently of globe scale. Astronomy starts at a **60° vertical field of
-view**, bounded to **8°–110°** (**2°–110°** for the Milky Way overview). A narrow lens reveals catalogue stars and finer
-nebula artwork; scrolling back out restores a wider view. Sky orientation and
-lens follow the scene/group's interaction state; legacy canvases retain their
-earlier shared sky. Neither sky
-zoom nor body zoom changes the current UTC Sun direction or lunar phase.
+view**, bounded to **8°–110°** (**2°–110°** for the Milky Way overview).
+Each independent display or shared group keeps its own view. Legacy
+canvases retain their shared sky. Neither sky zoom nor body zoom changes
+the current UTC Sun direction or lunar phase.
+
+In the Milky Way, point at a field such as **M31** and scroll in. At
+**2°** the camera flies toward the field. Keep scrolling to move through
+its 3D model, or drag sideways to see the galaxy's disc tilt. Scroll
+out to return to the overview. As the camera passes the outer limit of
+the model, any extra wheel travel widens the sky view after arrival.
+You can keep scrolling through either transition.
+
+To turn around during either flight, reverse the wheel. The first wheel
+step changes direction from the displayed pose. Further movement adjusts
+the destination zoom. Right-click to return to the exact overview you
+left, cancelling any extra zoom queued on the way back. Hold the left
+button to pause a flight and release to resume.
 
 ## Fixed geographic view and real daylight
 
@@ -819,10 +832,10 @@ The optional cloud mask is NASA Goddard / Reto Stöckli’s 2002 Blue Marble
 composite, bundled unchanged at 2048×1024 as `earth-nasa-clouds.jpg`.
 A background worker packs its density in red and inverse Black Marble
 intensity in alpha in the same 2048×1024 RGBA texture (8 MiB before
-mipmaps). The shader samples clouds above the ground, then samples the
-shadow towards the Sun on the day side or night lights at the ground
-on the dark side. Each optional map can load without the other. If both
-are missing, the globe retains its surface and atmospheric shading.
+mipmaps). The shader uses this same texture for the cloud volume, shadows
+within the clouds, ground shadows and lights on the night side. Each optional
+map can load without the other. If both are missing, the globe retains its
+surface and atmospheric shading.
 
 The shared sky now prefers `galaxy-nasa-4k.png`, a 4096×2048 atlas derived from
 [NASA SVS's full star maps](https://svs.gsfc.nasa.gov/4851/), including
@@ -865,9 +878,10 @@ gestures without scale/shear drift. Renderer tests cover visible-circle hit
 testing, clipped/overlapping outputs, radius-normalized coordinates, independent
 body offsets, wheel limits and displayed-radius picking, lazy detail loading,
 panorama capture through both poles, final-motion consumption and retirement
-of interaction wakeups. Milky Way checks cover rapid wheel input at different
-frame intervals, repeated flight reversals and partially visible fields and
-locator rings on portrait and wide canvases.
+of interaction wakeups. Milky Way checks cover fractional wheel input
+across field boundaries, repeated flight reversals, paused and skipped
+frames during return, and partially visible fields and locator rings on
+portrait and wide canvases.
 The GL/GLES script feeds the production trackball into the actual shader and
 checks geographic landmarks, current sunlight, lunar phase contours and texture
 gradients. WM tests cover desktop admission, body versus sky routing, wheel

@@ -129,10 +129,10 @@ The sky's RGB catalogue and constellation data share one RGBA lookup per visible
 background pixel, with sRGB decoding before the Solar tone mapper. Figures are
 subtle in wide views and fade further at close magnification. Nebula colours,
 shapes and apparent sizes are original artwork around sourced directions; they
-are not telescope images or measured volumes of gas. Earth cloud luminance is a
-visual opacity mask on a separate shell, using the same body-fixed coordinates
-as its surface. Bodies without installed observation-based maps use labelled
-approximations. Scientific presentation avoids inventing crater geography
+are not telescope images or measured volumes of gas. Earth cloud luminance
+sets the horizontal coverage of the cloud layer using the same body-fixed
+coordinates as the surface. Bodies without installed observation-based maps
+use labelled approximations. Scientific presentation avoids inventing crater geography
 or named storms. In Illustrative presentation, Venus and the giant planets
 share the standalone globe viewer's cloud patterns. Look for a polar cap
 on Uranus or bright streaks around a dark vortex on Neptune. The clouds,
@@ -182,10 +182,12 @@ and opposite faces of the rings.
 
 Earth shares the [cloud and air model](astronomy-science.md#earth-clouds-and-atmosphere)
 of the standalone globe. Three cloud strata produce parallax, shadow the
-ground and dim the night lights. Where the strata project to the same
-sample, the renderer shares one coverage lookup. The clear-air model
-uses a spherical air column, directional first scattering and a two-stream
-estimate of higher orders. Other planets use up to six samples through
+ground and dim the night lights. At low Sun angles a neighbouring cloud
+bank can also shade the visible cloud tops. The renderer shares a single
+coverage lookup where the strata project to the same sample. In clear
+air, directional first scattering lights two layers. A two-stream model
+exchanges diffuse light between them, including across the sunset shadow.
+Other planets use up to six samples through
 the nearest visible atmosphere. Colour and density are display estimates.
 A blue-colour mask derived from the surface image limits rough ocean
 reflection (GGX). Both the water mask and roughness are approximate.
