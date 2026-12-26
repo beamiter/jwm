@@ -14,19 +14,22 @@ import threading
 import hashlib
 from pathlib import Path
 from PIL import Image
-from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame
+from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame, refusal_oracle
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
 p.add_argument("--tiff-only", action="store_true", help="exercise navigation-only oversized TIFF")
+p.add_argument("--replacement-reference", type=Path, help="same-build PPM replacement-refused screenshot for TIFF")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 p.add_argument("--sample-x11-pan", action="store_true",
                help="sample the direct X server pixels for the two-window pan")
 p.add_argument("--sample-x11-zoom", action="store_true",
                help="time a separate full-pixel candidate 1:1 entry before untimed pan")
 a = p.parse_args()
+if a.tiff_only != (a.replacement_reference is not None):
+    p.error("--tiff-only requires --replacement-reference from the PPM native test")
 if a.tiff_only and a.two_windows:
     p.error("--tiff-only cannot be combined with --two-windows")
 if a.sample_x11_pan and not a.two_windows:
@@ -449,14 +452,41 @@ with tempfile.TemporaryDirectory(
         with replacement.open("wb") as stream:
             stream.write(b"not original TIFF")
             stream.truncate(before.st_size)
+        with Image.open(a.replacement_reference) as image:
+            reference = image.convert("RGB")
+        inspect_refusal = refusal_oracle(reference, (8600, 2250))
+        reference.save(a.evidence / "tiff-refusal-reference.png")
+        changed = time.monotonic()
         replacement.replace(path)
+        new_stat = path.stat()
+        assert new_stat.st_ino != before.st_ino and new_stat.st_size == before.st_size
+        last = None
+        last_old = None
+
         def cleared():
-            frame = shot(wid)
-            cx,cy=frame.width//2,108+(frame.height-108-32)//2
-            patch=frame.crop((cx-24,cy-24,cx+24,cy+24))
-            return all(max(rgb)-min(rgb)<10 for rgb in patch.getdata())
-        wait(cleared,"TIFF same-name same-size replacement clears old pixels")
-        shot(wid,"tiff-replacement-refused")
+            nonlocal last, last_old
+            last = shot(wid)
+            matches, last_old = inspect_refusal(last)
+            return matches
+
+        try:
+            wait(cleared, "TIFF same-name same-size replacement shows exact refusal viewport")
+        except (AssertionError, ValueError):
+            if last is not None:
+                last.save(a.evidence / "tiff-replacement-timeout.png")
+            (a.evidence / "tiff-replacement-timeout.json").write_text(json.dumps({
+                "elapsed_ms": (time.monotonic() - changed) * 1000,
+                "old_patch_matching_pixels": last_old,
+                "replacement_inode_changed": path.stat().st_ino != before.st_ino,
+            }, indent=2) + "\n")
+            raise
+        last.save(a.evidence / "tiff-replacement-refused.png")
+        report["tiff_replacement"] = {
+            "elapsed_ms": (time.monotonic() - changed) * 1000,
+            "old_patch_matching_pixels": last_old,
+            "exact_viewport_pixels": last.width * (last.height - 108 - 32),
+            "reference_sha256": hashlib.sha256(a.replacement_reference.read_bytes()).hexdigest(),
+        }
         keys("ctrl+w")
         wait(lambda: proc.poll()==0,"TIFF close")
         report["tiff"]={"source_dimensions":[w,h],"source_bytes":before.st_size,"source_sha256":source_hash,
