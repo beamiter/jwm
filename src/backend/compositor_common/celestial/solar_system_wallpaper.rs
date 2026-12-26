@@ -1057,17 +1057,26 @@ impl CelestialWallpapers {
     }
     pub(crate) fn solar_system_end_drag(&mut self, activate_click: bool) {
         let activate_click = activate_click && self.solar_system_interactive();
-        let clicked = activate_click
-            .then(|| {
-                self.solar_system_wallpaper
-                    .active_drag
-                    .as_ref()
-                    .map(|(key, _)| key.clone())
-            })
-            .flatten();
+        let a = &self.solar_system_wallpaper;
+        let clicked = a
+            .active_drag
+            .as_ref()
+            .filter(|_| activate_click && self.touring())
+            .and_then(|(key, canvas)| {
+                let view = a.views.get(key)?;
+                let drag = view.drag?;
+                // Clicking a different body belongs to flight, including
+                // when the next frame has not yet presented the new focus.
+                let focus = drag.candidate.is_some() && drag.candidate != view.navigation.focus;
+                Some((key.clone(), canvas.clip, focus))
+            });
         self.solar_system_wallpaper.end_drag(activate_click);
-        if let Some(key) = clicked {
-            self.fly_to_solar_view(&key);
+        if let Some((key, clip, focus)) = clicked {
+            if focus {
+                self.fly_to_solar_view(&key);
+            } else {
+                self.tap_tour_title(clip);
+            }
         }
     }
     fn fly_to_solar_view(&mut self, key: &str) {

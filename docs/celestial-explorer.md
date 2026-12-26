@@ -68,6 +68,7 @@ the scene stays interactive throughout the tour.
 | Wheel up over a body in the Solar System overview | Open that body's close-up |
 | Wheel down over a Solar System body at its initial close-up distance | Return to the overview |
 | Wheel elsewhere inside the margins | Zoom the body, camera or sky under the pointer |
+| Left-click without dragging on empty sky or the current subject | Hide the visible titles for this tour, or bring them back on a clean view |
 | Mouse forward / back buttons | Step in either direction anywhere on the wallpaper |
 | Middle-click again | Restore the configured scene and the current workspace's bar preference |
 
@@ -92,8 +93,11 @@ in English and Chinese on the active display. A body gets its approximate
 mean radius, a telescope field gets its catalogue ID and approximate distance
 from the Sun. These come from the [installed catalogues](astronomy-science.md).
 The identification clears after 4.7 seconds. Staying on the same subject,
-dragging it or zooming it keeps the view clear. The image credits remain
-visible. Use `"lines"` or `"off"` for a tour without these titles. With reduced
+dragging it or zooming it keeps the view clear. To record a sequence without
+titles, click empty sky while the name is visible. Click again to identify
+the current subject and resume automatic titles. A click on a Solar System
+target or Milky Way locator still opens it. Image credits remain visible,
+and leaving the tour clears the temporary choice. Use `"lines"` or `"off"` for a tour without these titles. With reduced
 motion, each new view opens directly and the title appears without a fade.
 
 From Earth, forward steps visit Solar System, Moon, Sun, Mercury, Venus, Mars,

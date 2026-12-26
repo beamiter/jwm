@@ -157,14 +157,21 @@ def run_case(args, backend, work, children):
     sample("01-immersive", lambda image: difference(sun, image) < 5, caption=True)
     if args.all:
         sample("01-clean", lambda image: difference(sun, image) < 5, caption=False)
+        click(640, 1)
+        sample("01-replay", lambda image: difference(sun, image) < 5, caption=True)
+        click(100, 1)
+        sample("01-dismiss", lambda image: difference(sun, image) < 5, caption=False)
     click(640, 4)
     sample("02-zoom", lambda image: bright_area(image) > bright_area(sun) * 1.12)
     click(640, 5)
     sample("03-unzoom", lambda image: difference(sun, image) < 5)
     click(1270, 4)
     mercury = sample("04-forward", lambda image: difference(sun, image) > 50
-                     and ImageStat.Stat(image.convert("L")).stddev[0] > 4)
+                     and ImageStat.Stat(image.convert("L")).stddev[0] > 4,
+                     caption=False if args.all else None)
     if args.all:
+        click(640, 1)
+        sample("04-restore", lambda image: difference(mercury, image) < 5, caption=True)
         before = ImageGrab.grab(xdisplay=env["DISPLAY"]).convert("RGB")
         x, ticks = 782, 3
         for _ in range(ticks):
@@ -208,7 +215,11 @@ def run_case(args, backend, work, children):
                     time.sleep(.025)
                 else:
                     raise AssertionError("no intermediate solar approach")
-                sample("solar-focus", lambda image: difference(current, image) > 6, caption=True)
+                focus = sample("solar-focus", lambda image: difference(current, image) > 6, caption=True)
+                click(640, 1)
+                sample("solar-dismiss", lambda image: difference(focus, image) < 5, caption=False)
+                click(640, 1)
+                sample("solar-replay", lambda image: difference(focus, image) < 5, caption=True)
                 click(640, 5)
                 sample("solar-return", lambda image: difference(current, image) < 5, delay=1.4, caption=True)
             previous = current

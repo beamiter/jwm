@@ -178,10 +178,12 @@ impl CelestialWallpapers {
         }
         let a = &self.astronomy_wallpaper;
         let s = &self.solar_system_wallpaper;
+        let a_visible = a.tour_visible();
+        let s_visible = s.tour_visible();
         let c = a
             .tour_canvases()
-            .filter(|_| a.tour_visible())
-            .chain(s.tour_canvases().filter(|_| s.tour_visible()))
+            .filter(|_| a_visible)
+            .chain(s.tour_canvases().filter(|_| s_visible))
             .find(|c| c.connector == t.connector)?;
         if c.canvas.clip.2 < 400 || c.canvas.clip.3 < 240 {
             return None;
@@ -200,13 +202,31 @@ impl CelestialWallpapers {
         Some((subject, c.canvas.clone()))
     }
 
+    /// Only clicks left over after navigation can toggle identification.
+    /// Hiding follows this tour, including scene changes. Tapping an already
+    /// clean scene replays its title even if the automatic hold has expired.
+    pub(super) fn tap_tour_title(&mut self, clip: Clip) {
+        let Some((subject, canvas)) = self.title_subject() else {
+            return;
+        };
+        if canvas.clip != clip {
+            return;
+        }
+        if let Some(tour) = &mut self.tour {
+            tour.titles_hidden = self.title.showing(subject, clip);
+            self.title.suspend();
+            self.needs_render = true;
+        }
+    }
+
     pub(super) fn draw_title(
         &mut self,
         gl: &glow::Context,
         quad: glow::VertexArray,
         repair: Option<Clip>,
     ) {
-        let Some((subject, canvas)) = self.title_subject() else {
+        let enabled = self.tour.as_ref().is_some_and(|t| !t.titles_hidden);
+        let Some((subject, canvas)) = enabled.then(|| self.title_subject()).flatten() else {
             self.title.suspend();
             self.title.release_texture(gl);
             return;
@@ -258,6 +278,10 @@ impl CelestialWallpapers {
 }
 
 impl Title {
+    fn showing(&self, subject: Subject, clip: Clip) -> bool {
+        self.shown == Some((subject, clip)) && self.next.is_some()
+    }
+
     pub(super) fn deadline(&self, now: Instant) -> Option<Duration> {
         self.next.map(|next| next.saturating_duration_since(now))
     }
@@ -370,6 +394,23 @@ mod tests {
         assert_eq!(Subject::Field(0).lines()[2], "距太阳约  1400 光年");
         assert_eq!(Subject::Field(4).lines()[2], "距太阳约  250 万光年");
     }
+    #[test]
+    fn only_a_live_identification_on_its_own_display_can_be_dismissed() {
+        let clip = (0, 0, 1280, 800);
+        let mut title = Title {
+            shown: Some((Subject::System, clip)),
+            next: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(title.showing(Subject::System, clip));
+        assert!(!title.showing(Subject::Galaxy, clip));
+        assert!(!title.showing(Subject::System, (1280, 0, 1280, 800)));
+        title.next = None;
+        assert!(!title.showing(Subject::System, clip));
+        title.suspend();
+        assert!(!title.due() && title.shown.is_none());
+    }
+
     #[test]
     fn title_wakes_only_for_fades_and_removal() {
         assert_eq!(timing(Duration::ZERO, false), (1., Some(END)));

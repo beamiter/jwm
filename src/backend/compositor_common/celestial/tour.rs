@@ -14,6 +14,7 @@ pub(super) struct Tour {
     saved: Arc<Config>,
     pub(super) view: BehaviorConfig,
     pub(super) connector: String,
+    pub(super) titles_hidden: bool,
     next_step: Option<Instant>,
 }
 
@@ -153,6 +154,7 @@ impl CelestialWallpapers {
             view: saved.behavior().clone(),
             saved,
             connector: canvas.connector.clone(),
+            titles_hidden: false,
             next_step: None,
         }));
         self.astronomy_wallpaper.cache.invalidate();
@@ -254,6 +256,7 @@ mod tests {
             view: saved.behavior().clone(),
             saved: saved.clone(),
             connector: "B".into(),
+            titles_hidden: false,
             next_step: None,
         };
         let outputs = [("A".into(), 0, 0, 800, 600), ("B".into(), 800, 0, 800, 600)];

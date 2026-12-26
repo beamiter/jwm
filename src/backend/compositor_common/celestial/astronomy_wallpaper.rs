@@ -21,6 +21,7 @@ use crate::backend::compositor_common::deep_sky::{
 };
 use crate::backend::compositor_common::panorama::{PanoramaDrag, PanoramaView, panorama_rotation};
 use crate::backend::compositor_common::sky_catalog::{self, Destination};
+use crate::backend::compositor_common::solar_system::BODY_POLAR_RATIOS;
 use glow::HasContext;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -87,6 +88,37 @@ fn galaxy_target_orientation(target: u8) -> Option<CelestialRotation> {
     Some(CelestialRotation::from_matrix(&matrix))
 }
 
+fn polar_ratio(body: CelestialBody) -> f32 {
+    BODY_POLAR_RATIOS
+        .get(body.shader_id() as usize)
+        .copied()
+        .unwrap_or(1.)
+}
+
+/// Length of the visible surface point in equatorial radii. Match the
+/// orthographic shader using the *presented* pole, including axis roll. A
+/// tilted spheroid can be shorter than its equatorial radius at the pointer.
+fn surface_radius(body: CelestialBody, basis: Option<&[f32; 9]>, [x, y]: [f64; 2]) -> Option<f64> {
+    let xy = x * x + y * y;
+    if xy > 1. || !xy.is_finite() || body == CelestialBody::Galaxy {
+        return None;
+    }
+    let ratio = f64::from(polar_ratio(body));
+    let Some(m) = basis.filter(|_| ratio < 1.) else {
+        return Some(1.);
+    };
+    // Solve x² + y² + z² + f (h + v z)² = 1 for the near surface.
+    let f = ratio.recip().powi(2) - 1.;
+    let h = x * f64::from(m[1]) + y * f64::from(m[4]);
+    let v = f64::from(m[7]);
+    let a = 1. + f * v * v;
+    let remaining = 1. - xy - f * h * h / a;
+    (remaining >= 0.).then(|| {
+        let z = (remaining / a).sqrt() - f * h * v / a;
+        (xy + z * z).sqrt()
+    })
+}
+
 /// Logarithmic wheel motion is reversible and independent of event grouping.
 /// Requested, admitted and actually presented scales are deliberately separate:
 /// a fast wheel burst must not change hit testing before its pixels are visible.
@@ -95,7 +127,7 @@ struct AstronomyZoom {
     requested_log: f64,
     admitted_log: f64,
     motion: Option<ZoomMotion>,
-    // Cursor in units of the unzoomed globe radius, +Y up.
+    // Cursor in units of the unzoomed surface point’s radius, +Y up.
     anchor: Option<[f64; 2]>,
     presented: Option<f32>,
 }
@@ -1359,14 +1391,8 @@ impl AstronomyWallpaper {
 
     fn body_contains(&self, index: usize, point: [f64; 2]) -> bool {
         let body = self.canvas_body(index);
-        if body == CelestialBody::Galaxy {
-            return false;
-        }
-        if point[0].hypot(point[1]) <= 1.0 {
-            return true;
-        }
-        if body != CelestialBody::Saturn {
-            return false;
+        if polar_ratio(body) == 1. {
+            return surface_radius(body, None, point).is_some();
         }
         let group = self.canvas_group(index);
         let basis = if group == self.active_navigation {
@@ -1376,6 +1402,12 @@ impl AstronomyWallpaper {
                 .get(group)
                 .and_then(|n| n.presented_earth)
         };
+        if surface_radius(body, basis.as_ref(), point).is_some() {
+            return true;
+        }
+        if body != CelestialBody::Saturn {
+            return false;
+        }
         let Some(basis) = basis else {
             return false;
         };
@@ -2017,8 +2049,12 @@ impl AstronomyWallpaper {
         }
         // A ring lies in a plane rather than on the sphere. Its zoom keeps
         // Saturn's pole fixed instead of turning the far side into view.
-        zoom.anchor = (immersive && point[0].hypot(point[1]) <= 1.)
-            .then(|| point.map(|v| v * f64::from(zoom.presented_scale())));
+        zoom.anchor = if immersive {
+            surface_radius(body, presented.as_ref(), point)
+                .map(|r| point.map(|v| v * f64::from(zoom.presented_scale()) / r))
+        } else {
+            None
+        };
         if let Some(now) = ease_at {
             zoom.ease(now);
         } else {
@@ -2927,7 +2963,10 @@ impl AstronomyWallpaper {
                 let moving_sky = self.sky_period != 0
                     && !focused
                     && !self.sky_drag.as_ref().is_some_and(|d| d.group == group)
-                    && (body == CelestialBody::Galaxy || !Self::globe_covers_clip(canvas, radius));
+                    // Only the inscribed polar disc is guaranteed to hide the
+                    // sky at every possible orientation of a giant planet.
+                    && (body == CelestialBody::Galaxy
+                        || !Self::globe_covers_clip(canvas, radius * polar_ratio(body)));
                 let period = if captured || body == CelestialBody::Galaxy {
                     None
                 } else if body == CelestialBody::Moon {
@@ -3625,8 +3664,25 @@ impl CelestialWallpapers {
     }
 
     pub(crate) fn astronomy_end_drag(&mut self, end: AstronomyDragEnd) {
+        let a = &self.astronomy_wallpaper;
+        let tap = if end == AstronomyDragEnd::Click
+            && self.touring()
+            && self.astronomy_interaction_available()
+        {
+            a.drag.as_ref().map(|d| d.canvas.clip).or_else(|| {
+                a.sky_drag
+                    .as_ref()
+                    .filter(|d| !d.moved && d.candidate.is_none())
+                    .map(|d| d.canvas.clip)
+            })
+        } else {
+            None
+        };
         self.astronomy_wallpaper
             .finish_drag(wall_clock_seconds(SystemTime::now()), end);
+        if let Some(clip) = tap {
+            self.tap_tour_title(clip);
+        }
     }
 
     pub(crate) fn astronomy_abort_drag(&mut self) {
@@ -5512,7 +5568,9 @@ mod tests {
 
     #[test]
     fn immersive_zoom_tracks_surface_features_and_returns_to_the_initial_pose() {
-        for scene in ["earth", "moon", "mars"] {
+        for scene in [
+            "earth", "moon", "mars", "jupiter", "saturn", "uranus", "neptune",
+        ] {
             for reduced in [false, true] {
                 let (mut a, _) = independent_scenes(scene, false);
                 a.set_reduced_motion(reduced);
@@ -5521,7 +5579,14 @@ mod tests {
                 let root = pointer_at(&a.draw_plan[0], 200, point);
                 let normal = |frame: &AstronomyFrame| {
                     let [x, y] = point.map(|v| v as f32 / frame.zoom);
-                    transform_direction(&frame.basis, [x, y, (1. - x * x - y * y).sqrt()])
+                    let r = surface_radius(frame.body, Some(&frame.basis), [x.into(), y.into()])
+                        .unwrap() as f32;
+                    let p =
+                        transform_direction(&frame.basis, [x, y, (r * r - x * x - y * y).sqrt()]);
+                    let metric =
+                        p[0].powi(2) + (p[1] / polar_ratio(frame.body)).powi(2) + p[2].powi(2);
+                    assert!((metric - 1.).abs() < 2e-6);
+                    p
                 };
                 let expected = normal(&before[0]);
                 for steps in [4., -4.] {
@@ -5842,6 +5907,49 @@ mod tests {
         assert_eq!(a_frame.zoom, before[0].zoom);
         assert_eq!(a_frame.canvas.origin, [400.0, 0.0]);
         assert_eq!(after[0].zoom, 1.0);
+    }
+
+    #[test]
+    fn giant_planet_picking_uses_each_displays_presented_pole_and_visible_sky() {
+        for scene in ["jupiter", "saturn", "uranus", "neptune"] {
+            let (mut a, _) = independent_scenes(scene, false);
+            let mut frames = a.material_frames();
+            let body = frames[0].body;
+            let turn = |axis| {
+                CelestialRotation::axis_angle(axis, std::f64::consts::FRAC_PI_2)
+                    .unwrap()
+                    .matrix()
+            };
+            frames[0].basis = CelestialRotation::default().matrix();
+            frames[1].basis = turn([0., 0., 1.]);
+            frames[2].basis = turn([1., 0., 0.]);
+            a.record_presented(&frames);
+            let rim = (1. + f64::from(polar_ratio(body))) * 0.5;
+            for (index, vertical, horizontal) in
+                [(0, false, true), (1, true, false), (2, true, true)]
+            {
+                for (p, surface) in [([0., rim], vertical), ([rim, 0.], horizontal)] {
+                    let root = pointer_at(&a.draw_plan[index], 200, p);
+                    assert_eq!(a.hit_test(root).is_some(), surface, "{scene} {index} {p:?}");
+                    assert_eq!(a.sky_hit_test(root).is_some(), !surface);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_sky_remains_active_until_even_the_polar_limb_covers_the_clip() {
+        let (mut a, _) = independent_scenes("jupiter", false);
+        a.earth_view.rotating = false;
+        a.sky_period = 1;
+        a.visible_canvases = vec![true, false, false];
+        let key = a.canvas_group(0).to_owned();
+        a.activate_navigation(&key);
+        let radius = f64::from(a.draw_plan[0].radius);
+        a.earth_zoom.admitted_log = (148. / radius).ln();
+        assert!(a.frame_interval().is_some());
+        a.earth_zoom.admitted_log = (190. / radius).ln();
+        assert!(a.frame_interval().is_none());
     }
 
     #[test]
