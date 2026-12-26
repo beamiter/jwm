@@ -1,10 +1,30 @@
 //! Readable native names with an explicit representation for every invalid byte.
 use std::{ffi::OsStr, fmt::Write};
 
+fn is_plain_ascii_byte(byte: u8) -> bool {
+    (b' '..=b'~').contains(&byte) && !matches!(byte, b'\\' | b'\'' | b'"')
+}
+
 pub(crate) fn is_plain_display_ascii(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|byte| (b' '..=b'~').contains(byte) && !matches!(*byte, b'\\' | b'\'' | b'"'))
+    bytes.iter().copied().all(is_plain_ascii_byte)
+}
+
+/// Fold displayed names for matching. Borrow ordinary UTF-8 names directly
+/// and keep whole-string lowercasing for context-dependent forms such as Σ.
+pub(crate) fn fold_display_name(name: &OsStr) -> String {
+    if let Some(text) = name.to_str()
+        && text.chars().all(|c| {
+            if c.is_ascii() {
+                is_plain_ascii_byte(c as u8)
+            } else {
+                // A debug escape always contains multiple characters.
+                c.escape_debug().len() == 1
+            }
+        })
+    {
+        return text.to_lowercase();
+    }
+    display_native_name(name).to_lowercase()
 }
 
 /// Render a native name with explicit invalid UTF-8 bytes. Valid text uses
@@ -90,6 +110,26 @@ mod tests {
         assert!(display_contains(r"a\\\x80", r"\x80"));
         assert!(!display_contains(r"a\\x80", r"\x80"));
         assert!(display_contains(r"a\\x80\x80\x90", "\\x80\\"));
+    }
+
+    #[test]
+    fn folded_names_follow_display_escaping_and_contextual_case() {
+        for name in [
+            "预算-计划.TxT",
+            "ÉCOLE",
+            "ΟΣ",
+            "ΟΣΑ",
+            "İstanbul",
+            "e\u{301}",
+            "文\u{200D}字",
+            "中'\\\"\n",
+        ] {
+            let native = OsStr::new(name);
+            assert_eq!(
+                fold_display_name(native),
+                display_native_name(native).to_lowercase()
+            );
+        }
     }
 
     #[test]

@@ -2,8 +2,8 @@
 use std::ffi::OsStr;
 
 use crate::{
-    Cancellation, FileEntry, ListError, display_contains, display_native_name, fold_display_query,
-    native_display::is_plain_display_ascii,
+    Cancellation, FileEntry, ListError, display_contains, fold_display_query,
+    native_display::{fold_display_name, is_plain_display_ascii},
 };
 
 /// One short, local name query. This is not a glob, path, command, or index.
@@ -110,7 +110,7 @@ impl NameQuery {
                     .iter()
                     .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded);
         }
-        let label = display_native_name(name).to_lowercase();
+        let label = fold_display_name(name);
         display_contains(&label, &self.needle)
             && self
                 .conditions
