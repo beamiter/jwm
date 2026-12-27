@@ -162,7 +162,8 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
 
  sky_filename='galaxy-nasa-4k.png' if (ASSET_DIR/'galaxy-nasa-4k.png').is_file() else 'milkyway-nasa-gaia.jpg'
  planet_files={'mercury':'mercury-nasa-messenger.jpg','venus':'venus-nasa-clouds.jpg','mars':'mars-nasa-viking.jpg','jupiter':'jupiter-nasa-cassini.jpg','saturn':'saturn-nasa-cassini.jpg','uranus':'uranus-nasa-voyager.jpg','neptune':'neptune-nasa-voyager.jpg'}
- material_files={'earth':'earth-nasa-october.jpg','cloud':'earth-nasa-clouds.jpg','sky':sky_filename,**planet_files}
+ material_files={'earth':'earth-nasa-october.jpg','cloud':'earth-nasa-clouds.jpg','sky':sky_filename,**planet_files,
+                 'mars_height':'mars-nasa-mola.png'}
  material_units={key:i for i,key in enumerate(material_files)}
  night_path=ASSET_DIR/NIGHT_MAP
  night_enabled=night_path.is_file() and not os.environ.get('SOLAR_NO_NIGHT')
@@ -176,11 +177,29 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
   if key=='cloud':
    texture=earth_layers(path if enabled else None,night_path if night_enabled else None)
    enabled=enabled or night_enabled
+  elif key in ('mars','mars_height'):
+   # Unit 10 holds the native MOLA grid independently of the Viking map.
+   # The shared terrain taps read alpha, so match the R8 upload's swizzle.
+   relief=key=='mars_height'
+   if relief:
+    enabled=enabled and material_enabled['mars'] and native_viking
+    param(0x0DE1,0x8E45,0x1903) # GL_TEXTURE_SWIZZLE_A = GL_RED
+   texture=Image.new('L' if relief else 'RGBA',(1,1))
+   if enabled:
+    try:
+     with Image.open(path) as image:
+      if relief:enabled=path.stat().st_size<=8*1024*1024 and image.mode=='L' and image.size==(5760,2880) and image.getextrema()[1]<255
+      if enabled:texture=image.copy() if relief else image.convert('RGBA')
+    except OSError:
+     enabled=False
+   if not relief:native_viking=texture.size==(1440,720)
   else:
    texture=Image.open(path).convert('RGBA') if enabled else Image.new('RGBA',(1,1),(0,0,0,255))
   material_enabled[key]=enabled
   data=C.create_string_buffer(texture.tobytes())
-  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
+  internal,fmt=(0x8229,0x1903) if key=='mars_height' else (0x1908,0x1908) # R8 / RED or RGBA
+  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,internal,texture.width,texture.height,0,fmt,0x1401,data)
+  del data,texture
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
   unif1i(loc(prog,(key+'_map').encode()),unit);unif1i(loc(prog,(key+'_enabled').encode()),int(enabled))
  gl('glActiveTexture',None,[U])(0x84C0)
@@ -219,6 +238,7 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
   assert sum(ImageStat.Stat(ImageChops.difference(a,b)).mean[:3])>.01, 'self-rotation must move surfaces at fixed orbit/camera'
 
  exploration_values=[]
+ mars_height_delta={}
  if not BENCH_ONLY:
   matrix3=gl('glUniformMatrix3fv',None,[I,I,C.c_ubyte,C.POINTER(F)])
   def exploration_uniforms(program,values):
@@ -274,6 +294,7 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
     ('dated-sun','date',0,0.,0.,0.,0.,dated_unix),
     ('dated-saturn','date',6,0.,0.,0.,0.,dated_unix),
     ('dated-earth','date',3,0.,0.,0.,0.,dated_unix),
+    ('dated-mars','date',4,0.,0.,0.,0.,dated_unix),
     ('dated-jupiter','date',5,0.,0.,0.,0.,dated_unix),
    ]+stress_scenes
   for name,mode,body,zoom,yaw,pitch,roll,seconds in exploration_scenes:
@@ -287,6 +308,20 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
    im=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
    assert im.getchannel('A').getextrema()==(255,255)
    im.save(ROOT/f'{kind}-{name}.png')
+   if name in ('focus-mars','near-mars','dated-mars'):
+    # Keep the camera, albedo, atmosphere and Sun identical. Removing
+    # elevation alone must affect RGB only when both maps were available.
+    unif1i(loc(prog,b'mars_height_enabled'),0)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,buf)
+    assert gl('glGetError',U,[])()==0,(name,'MOLA control')
+    flat=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    flat.save(ROOT/f'{kind}-{name}-no-mola.png')
+    delta=ImageChops.difference(im,flat).convert('RGB')
+    peak=max(hi for lo,hi in delta.getextrema())
+    if material_enabled['mars_height']:assert peak>1,(name,'Mars relief missing',peak)
+    else:assert peak==0,(name,'Mars relief without maps',peak)
+    mars_height_delta[name]=peak
    exploration_values.append((name,values))
    print(f'{kind}: {name}',flush=True)
   for name in ([] if QUICK else ['mercury','earth','mars','jupiter','saturn','uranus','neptune']):
@@ -336,6 +371,7 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
   start=time.perf_counter();gl('glDrawArrays',None,[U,I,I])(4,0,3);finish();timings.append((time.perf_counter()-start)*1000.)
  results[kind]={'renderer':renderer,'version':version,'profile':PROFILE,'samples':len(samples),'exploration_frames':len(exploration_values),'scissor_preserved':True,'independent_canvas_translation_preserved':not BENCH_ONLY,'resolution':[W,H]}
  if timings:results[kind]['median_full_frame_ms']=statistics.median(timings)
+ if mars_height_delta:results[kind]['mars_height_peak_delta']=mars_height_delta
 
  # Compile diagnostics from the actual production functions, not Python copies.
  if not BENCH_ONLY and PROFILE!='preview':
@@ -837,6 +873,7 @@ void main(){
  current(d,None,None,None)
  egl('eglDestroySurface',U,[P,P])(d,surf);egl('eglDestroyContext',U,[P,P])(d,ctx)
 comparison_names=(['near' if os.environ.get('SOLAR_BENCH_NEAR') else 'default'] if BENCH_ONLY else (['default'] if QUICK else ['default','orbit','below','zoom','motion','north','south','near','far','ring-sun','material-closeups'])+[scene[0] for scene in exploration_scenes])
+comparison_names+=[f'{name}-no-mola' for name in mars_height_delta]
 if not BENCH_ONLY and PROFILE!='preview':comparison_names+=['foreground-occultation']
 max_channel_difference=0
 for name in (comparison_names if args.api=='both' else []):
@@ -848,7 +885,7 @@ for kind in results:
  if args.api=='both':results[kind]['gl_gles_max_channel_difference']=max_channel_difference
  results[kind]['expanded_shader_sha256']=hashlib.sha256(source.encode()).hexdigest()
  results[kind]['source_sha256']={**shader_hashes,**geometry_hashes}
- results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in material_files.items() if (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
+ results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in material_files.items() if material_enabled[key] and (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
  if night_enabled:results[kind]['texture_sha256'][night_path.name]=hashlib.sha256(night_path.read_bytes()).hexdigest()
  if not BENCH_ONLY:
   from PIL import ImageDraw

@@ -316,7 +316,22 @@ for es in (False,True):
   inputs[asset]=fingerprint(value,data)
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,value.width,value.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);catalogue_textures[body_id]=tex.value
- def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=(0.48,0.25,0.84148675),roll=0):
+ # The dedicated R8 sampler on unit 4 is independent of Viking colour.
+ with Image.open(REPO/'assets/astronomy/mars-nasa-mola.png') as grid:
+  assert grid.mode=='L' and grid.size==(5760,2880) and grid.getextrema()[1]<255
+  packed=grid.tobytes()
+  inputs['mars-nasa-mola.png']=dict(size=grid.size,r8_sha256=hashlib.sha256(packed).hexdigest())
+  gl('glActiveTexture',None,[U])(0x84C4)
+  tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex));gl('glBindTexture',None,[U,U])(0x0DE1,tex)
+  for key,val in ((0x2801,0x2703),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F),(0x8E45,0x1903)):param(0x0DE1,key,val)
+  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x8229,grid.width,grid.height,0,0x1903,0x1401,packed)
+  gl('glGenerateMipmap',None,[U])(0x0DE1)
+  gl('glActiveTexture',None,[U])(0x84C0)
+  del packed
+ def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=None,roll=0,zoom=1,mola=True):
+  if view_light is None:view_light=(.68,.68,.2742262) if body_id==4 else (.48,.25,.84148675)
+  unif1i(loc(prog,b'mars_height_map'),4)
+  unif1i(loc(prog,b'mars_height_enabled'),int(mola))
   matrix=celestial_frame(BASE,latitude=latitude,longitude=longitude,roll=roll)[1]
   light=[sum(matrix[col*3+row]*view_light[col] for col in range(3)) for row in range(3)]
   upload_view(prog,matrix)
@@ -330,7 +345,7 @@ for es in (False,True):
   unif1i(loc(prog,b'sky_enabled'),int(sky_available and sky))
   unif1i(loc(prog,b'surface_mapped'),int(mapped and body_id in catalogue_textures))
   unif1f(loc(prog,b'surface_detail'),1)
-  unif1f(loc(prog,b'sphere_radius'),H*0.42*(0.48 if body_id==6 else 1.0))
+  unif1f(loc(prog,b'sphere_radius'),H*0.42*zoom*(0.48 if body_id==6 else 1.0))
   gl('glActiveTexture',None,[U])(0x84C0)
   gl('glBindTexture',None,[U,U])(0x0DE1,catalogue_textures.get(body_id,0) if mapped else 0)
   gl('glDrawArrays',None,[U,I,I])(4,0,3)
@@ -456,6 +471,21 @@ for es in (False,True):
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
  catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
  if H>=240 and W>=H:
+  # Valles Marineris under the production display light. With identical
+  # albedo the evening slopes should respond, but unlit ground must not.
+  def mars_pair(**kw):
+   return [catalogue_image(4,latitude=-12,longitude=-66,sky=False,zoom=5,mola=enabled,**kw) for enabled in (True,False)]
+  terrain,smooth=mars_pair()
+  delta=ImageChops.difference(terrain,smooth)
+  red=delta.getchannel('R')
+  avg=ImageStat.Stat(red).mean[0]
+  peak=red.getextrema()[1]
+  assert avg>.5 and peak>20,('MOLA relief missing',avg,peak)
+  assert not ImageChops.difference(*mars_pair(view_light=(0,0,-1))).getbbox(),'Mars night changed'
+  assert not ImageChops.difference(*mars_pair(mapped=False)).getbbox(),'terrain leaked onto unmapped Mars'
+  for label,frame in [('mola',terrain),('viking',smooth)]:
+   frame.save(ROOT/f'{kind}-mars-{label}.png')
+  catalogue_metrics['mars_relief']=dict(mean_delta=avg,peak_delta=peak)
   # With no atlas, the same coronal structures must follow a camera roll
   # exactly. Test an annulus outside the bright disc, excluding silhouettes.
   base_sun=catalogue_image(0,sky=False)
@@ -1091,7 +1121,7 @@ for es in (False,True):
     patch.paste(v,(x,0,x+1,1024))
   change_layers(cloud_slopes(patch,Image.new('L',clouds.size,255)))
   def sample(sign):
-   sun=(0,-sign,1) if axis=='south' else (sign,0,1)
+   sun=(0,-sign,height) if axis=='south' else (sign,0,height)
    if longitude:sun=(-sun[0],sun[1],-sun[2])
    frame,_=layout_image(321,321,[(0,0,321,321)],repair=(155,155,10,10),
                         earth_latitude=0,earth_longitude=longitude,frozen_sun=sun,body_zoom=8,sky_enabled=False)
@@ -2095,8 +2125,15 @@ void main() {
  egl('eglDestroySurface',U,[P,P])(d,wide)
  current(d,None,None,None)
  egl('eglDestroySurface',U,[P,P])(d,surf);egl('eglDestroyContext',U,[P,P])(d,ctx)
+mars_error=0
+if 'mars_relief' in results['gl330']['celestial_surfaces']:
+ for label in ('mola','viking'):
+  left,right=[Image.open(ROOT/f'{api}-mars-{label}.png') for api in ('gl330','gles300')]
+  error=max(hi for _,hi in ImageChops.difference(left,right).getextrema())
+  assert error<=1,('GL/GLES Mars close-up mismatch',label,error)
+  mars_error=max(mars_error,error)
 if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
- max_error=0
+ max_error=mars_error
  for a,b in zip(results['gl330']['celestial_surfaces']['frames'],results['gles300']['celestial_surfaces']['frames']):
   error=max(high for _,high in ImageChops.difference(Image.open(ROOT/a['file']),Image.open(ROOT/b['file'])).getextrema())
   assert error<=2,('GL/GLES catalogue mismatch',a['scene'],error)
@@ -2114,7 +2151,7 @@ results['production_panorama_source_sha256']=hashlib.sha256((REPO/'src/backend/c
 results['shared_sky_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/celestial/shaders/cosmic_sky.glsl').read_bytes()).hexdigest()
 
 # Both real APIs must agree within one byte of raster/float rounding.
-api_max_error=0
+api_max_error=mars_error
 for a,b in zip(results['gl330']['metrics'],results['gles300']['metrics']):
  delta=ImageChops.difference(Image.open(ROOT/a['file']).convert('RGB'),Image.open(ROOT/b['file']).convert('RGB'))
  api_max_error=max(api_max_error,max(v[1] for v in delta.getextrema()))
