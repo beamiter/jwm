@@ -427,24 +427,16 @@ impl Engine {
         if !seconds.is_finite() || seconds < 0. || seconds > self.duration() {
             return Err("Invalid audio position".into());
         }
-        let pending = self
-            .gapless
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .pending
-            .is_some();
-        if pending {
-            let transport = self.status();
-            self.disarm_gapless()?;
-            self.deferred.set(Some(DeferredSeek {
-                seconds,
-                state: transport,
-                requested: false,
-                started: Instant::now(),
-            }));
+        self.disarm_gapless()?;
+        if let Some(mut seek) = self.deferred.get() {
+            // Replace the pending position without losing Play/Pause intent
+            // or letting an older deferred seek override a later scrub.
+            seek.seconds = seconds;
+            seek.requested = false;
+            seek.started = Instant::now();
+            self.deferred.set(Some(seek));
             return Ok(());
         }
-        self.invalidate_prepared();
         self.pipeline
             .seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
@@ -461,7 +453,15 @@ impl Engine {
                 self.stop();
                 return Some("Cancelled handover could not restore its source position".into());
             }
-            if !seek.requested && self.can_seek() {
+            // A reloaded stream may report seek support while playbin is
+            // still prerolling. Keep draining its bus until PAUSED is stable.
+            if !seek.requested
+                && matches!(
+                    self.pipeline.state(gst::ClockTime::ZERO),
+                    (Ok(_), gst::State::Paused, gst::State::VoidPending)
+                )
+                && self.can_seek()
+            {
                 if self
                     .pipeline
                     .seek_simple(
@@ -1056,6 +1056,42 @@ mod gapless_guard_tests {
         drop(fixture.library);
         std::fs::remove_dir_all(fixture.root).unwrap();
     }
+    #[test]
+    fn latest_seek_during_handover_reload_keeps_the_paused_source() {
+        let mut fixture = Fixture::new("seek-again", 44100);
+        let (file, token, candidate) = fixture.token_and_candidate();
+        let engine = Engine::new(true).unwrap();
+        engine
+            .open_indexed(file, "Playing", Some(token), Some(candidate))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !engine.playing() || engine.gapless.lock().unwrap().pending.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.seek(0.1).unwrap();
+        engine.pause().unwrap();
+        // A second user selection can arrive before the next UI poll.
+        while !engine.settled() || engine.duration() < 0.5 || !engine.can_seek() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.seek(0.4).unwrap();
+        while engine.deferred.get().is_some() || !engine.settled() {
+            assert!(engine.poll().is_none());
+            assert!(engine.take_handover().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(engine.status(), "Paused");
+        assert!((engine.position() - 0.4).abs() < 0.05);
+        assert!(fixture.library.queue().unwrap()[0].current);
+        engine.stop();
+        drop(engine);
+        drop(fixture.library);
+        std::fs::remove_dir_all(fixture.root).unwrap();
+    }
+
     #[test]
     fn stop_then_late_commit_binding_does_not_promote_on_restart_stream_start() {
         let mut fixture = Fixture::new("stop-restart", 44100);

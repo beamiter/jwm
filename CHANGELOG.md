@@ -563,6 +563,8 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Music and video playback
 
+- When seeking cancels a prepared Music track change, playback keeps the
+  latest position you selected and respects Play or Pause during reload.
 - Closing Music just after a gapless track change now saves the new track’s
   playback position even if the queue update is still in progress.
 - Shell Hub has searchable Music (`U`) and Video (`V`) libraries, including
