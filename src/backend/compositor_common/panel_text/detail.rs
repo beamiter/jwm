@@ -729,14 +729,21 @@ mod tests {
         let viewport = [0., 0., 1024., 700.];
         let panes = panel::PickerPanes::new(&overlay, viewport);
         for scale in [1., 1.25, 1.5, 2.] {
-            let textures: Vec<_> =
-                panel_text::updates(&overlay, viewport, scale, None, |_| false, true)
-                    .enumerate()
-                    .map(|(i, (slot, bitmap))| {
-                        assert_eq!(i, slot);
-                        bitmap
-                    })
-                    .collect();
+            let textures: Vec<_> = panel_text::updates(
+                &overlay,
+                viewport,
+                scale,
+                None,
+                |_| false,
+                (true, true),
+                &mut Default::default(),
+            )
+            .enumerate()
+            .map(|(i, (slot, bitmap))| {
+                assert_eq!(i, slot);
+                bitmap
+            })
+            .collect();
             assert_eq!(textures.len(), panel_text::SLOTS);
             let dims = |i: usize| (textures[i].1 as f32 / scale, textures[i].2 as f32 / scale);
             let picker = PickerLabels::new(&dims);
@@ -1004,7 +1011,8 @@ mod tests {
                 1.,
                 None,
                 |_| panic!("read list on selection"),
-                false,
+                (false, true),
+                &mut Default::default(),
             )
             .map(|(i, b)| (i, b.1))
             .collect::<Vec<_>>()
@@ -1054,9 +1062,17 @@ mod tests {
         let panes = panel::PickerPanes::new(&overlay, viewport);
         assert!(overlay.picker_metrics().is_none());
         for scale in [1., 1.25, 1.5, 2.] {
-            let textures = panel_text::updates(&overlay, viewport, scale, None, |_| false, true)
-                .map(|(_, (_, w, h))| (w as f32 / scale, h as f32 / scale))
-                .collect::<Vec<_>>();
+            let textures = panel_text::updates(
+                &overlay,
+                viewport,
+                scale,
+                None,
+                |_| false,
+                (true, true),
+                &mut Default::default(),
+            )
+            .map(|(_, (_, w, h))| (w as f32 / scale, h as f32 / scale))
+            .collect::<Vec<_>>();
             let raw = panel::SectionSizes {
                 title: textures[0],
                 query: textures[1],

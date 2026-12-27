@@ -3492,7 +3492,11 @@ impl WaylandCompositor {
                     && !self.minimized_windows.contains(id)
             }),
         );
+        // A caret transition owes one frame. It must pass both unchanged
+        // frame gates without making the animation pump run between blinks.
+        let caret_due = self.sysui_caret.due(std::time::Instant::now());
         if !self.needs_render
+            && !caret_due
             && !self.screenshot_requests.has_pending()
             && !self.screenshot_readback.has_pending()
             && !self.recording.is_active()
@@ -3844,6 +3848,7 @@ impl WaylandCompositor {
         let recording_frame_due = self.recording.frame_due();
 
         let force_render = any_animating
+            || caret_due
             || postprocess_continuous
             || self.debug_hud_enabled
             || edge_glow_continuous
@@ -6618,7 +6623,10 @@ impl WaylandCompositor {
         gl: &ffi::Gles2,
         overlay: &crate::backend::api::SystemUiOverlay,
     ) {
-        if !self.sysui_text_dirty && !self.sysui_detail_dirty {
+        if !self.sysui_text_dirty
+            && !self.sysui_detail_dirty
+            && !self.sysui_query.needs_scroll(overlay)
+        {
             return;
         }
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
@@ -6631,7 +6639,8 @@ impl WaylandCompositor {
             output_scale,
             self.system_ui_row_icons.as_deref(),
             |path| self.system_ui_row_icon_cache.get(path).is_some(),
-            self.sysui_text_dirty,
+            (self.sysui_text_dirty, self.sysui_detail_dirty),
+            &mut self.sysui_query,
         );
         for (slot, (pixels, w, h)) in sections {
             if let Some((old, _, _)) = self.sysui_textures[slot].take() {
@@ -8877,7 +8886,15 @@ impl WaylandCompositor {
                 accent,
                 opacity: content_a,
             };
-            let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
+            let field = panel_text::SearchField::new(
+                &layout,
+                overlay,
+                &style,
+                query,
+                trailing,
+                &self.sysui_query,
+                &mut self.sysui_caret,
+            );
             let buttons = footer_kind.layout([x, y, panel_w, panel_h], &layout, button_sizes);
             if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
                 for control in month.controls(origin, &style, self.system_ui_buttons) {
@@ -8922,6 +8939,9 @@ impl WaylandCompositor {
             if let Some(clear) = clear_control {
                 self.paint_panel_control(gl, clear);
             }
+            if let Some(selection) = field.selection {
+                self.paint_panel_control(gl, selection);
+            }
             if let Some(caret) = field.caret {
                 self.paint_panel_control(gl, caret);
             }
@@ -8930,7 +8950,6 @@ impl WaylandCompositor {
                     self.paint_panel_control(gl, control);
                 }
             }
-            self.needs_render |= field.blink;
             // A spring may cross the viewport edge between two clipped row
             // targets. Clip the actual highlight draw as well as its target.
             let highlight_scissor_enabled = gl.IsEnabled(ffi::SCISSOR_TEST) != ffi::FALSE as u8;

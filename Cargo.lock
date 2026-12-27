@@ -2830,6 +2830,7 @@ dependencies = [
  "libloading",
  "libseat",
  "log",
+ "memchr",
  "nix 0.31.3",
  "openh264",
  "plist",

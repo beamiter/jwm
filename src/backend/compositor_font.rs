@@ -555,26 +555,77 @@ pub(crate) fn ui_glyphs_available_for_test(description: &str, text: &str) -> boo
 /// glyph edge is not clipped by the texture bounds.
 const TEXT_PAD: u32 = 2;
 
-/// Advance width of one resolved line, kerning included.
-///
-/// Shared by the rasterizer and by [`measure_ui_text_width`] so a caller that
-/// asks how wide a string will be gets the number the raster then produces.
-fn resolved_line_width(fonts: &[FontArc], line: &ResolvedLine, pixel_size: f32) -> f32 {
-    let mut width = 0.0;
-    let mut previous: Option<(usize, GlyphId)> = None;
-    for &(font_index, id) in &line.glyphs {
-        let scaled = fonts[font_index].as_scaled(pixel_size);
-        // Kerning is a property of one font's pairs; across a fallback
-        // boundary there is no pair to look up.
-        if let Some((prev_index, prev_id)) = previous
-            && prev_index == font_index
-        {
-            width += scaled.kern(prev_id, id);
+#[derive(Default)]
+struct Pen {
+    x: f32,
+    previous: Option<(usize, GlyphId)>,
+}
+
+impl Pen {
+    fn advance(&mut self, fonts: &[FontArc], line: &ResolvedLine, pixel_size: f32) {
+        for &(font_index, id) in &line.glyphs {
+            let scaled = fonts[font_index].as_scaled(pixel_size);
+            // Kerning is local to one font, including across adjacent clusters.
+            if let Some((prev_index, prev_id)) = self.previous
+                && prev_index == font_index
+            {
+                self.x += scaled.kern(prev_id, id);
+            }
+            self.x += scaled.h_advance(id);
+            self.previous = Some((font_index, id));
         }
-        width += scaled.h_advance(id);
-        previous = Some((font_index, id));
     }
-    width
+}
+
+/// Advance width of one resolved line, kerning included.
+fn resolved_line_width(fonts: &[FontArc], line: &ResolvedLine, pixel_size: f32) -> f32 {
+    let mut pen = Pen::default();
+    pen.advance(fonts, line, pixel_size);
+    pen.x
+}
+
+/// Byte offset and logical x of every insertion point. Resolve each
+/// grapheme once with the same kerning, font budget and fallback as drawing.
+/// The first stop includes the rasterizer's left margin.
+pub(crate) fn ui_caret_stops(
+    text: &str,
+    description: &str,
+    size: f32,
+    scale: f32,
+) -> Vec<(usize, f32)> {
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Vec::new();
+    }
+    let Some(font) = load_ui_font(description) else {
+        let width = GLYPH_W as f32 * (2.0 * scale).round() / scale;
+        let mut stops = vec![(0, 0.)];
+        let mut x = 0.;
+        for (i, cluster) in text.grapheme_indices(true) {
+            x += width * cluster.chars().count() as f32;
+            stops.push((i + cluster.len(), x));
+        }
+        return stops;
+    };
+    let mut stops = vec![(0, TEXT_PAD as f32)];
+    let mut fonts = Vec::new();
+    let mut sources = Vec::new();
+    let mut line = ResolvedLine::default();
+    let mut budget = FontLookupBudget::new();
+    let mut shapes = clusters::Shapes::default();
+    let mut pen = Pen::default();
+    for (i, cluster) in text.grapheme_indices(true) {
+        line.resolve(
+            &mut fonts,
+            &mut sources,
+            &font,
+            cluster,
+            &mut budget,
+            &mut shapes,
+        );
+        pen.advance(&fonts, &line, size);
+        stops.push((i + cluster.len(), TEXT_PAD as f32 + pen.x));
+    }
+    stops
 }
 
 /// Width in pixels [`render_ui_text_to_rgba`] would return for `text`, without
@@ -1477,6 +1528,32 @@ pub(crate) fn render_text_to_rgba(text: &str, scale: u32, fg: [u8; 4]) -> (Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_stops_follow_raster_advances_including_kerning_and_bitmap_fallback() {
+        let fallback = "x".repeat(MAX_FONT_DESCRIPTION_BYTES + 1);
+        for font in ["Sans", &fallback] {
+            for text in [" AVATAR ", "e\u{301} 中文 👩🏽‍💻 🇨🇳", "가나다"] {
+                for scale in [1., 1.25, 1.5, 2., 4.] {
+                    let stops = ui_caret_stops(text, font, 18., scale);
+                    let indices = text
+                        .grapheme_indices(true)
+                        .map(|(i, _)| i)
+                        .chain([text.len()]);
+                    assert!(stops.iter().map(|(i, _)| *i).eq(indices));
+                    assert!(stops.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+                    let (_, w, _) = render_ui_rows(text, font, 18., scale, [255; 4], 0.);
+                    let width = stops[0].1 + stops.last().unwrap().1;
+                    let expected = if stops[0].1 == 0. {
+                        (width * scale).round()
+                    } else {
+                        (width.ceil() * scale).ceil()
+                    };
+                    assert_eq!(w, expected as u32, "{text:?} at {scale}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn unavailable_first_font_does_not_hide_a_later_renderable_candidate() {

@@ -9,10 +9,13 @@
 //! system-UI list panel; the grabs and the key routing live in
 //! `navigation.rs`, `input_handler.rs` and `event_dispatcher.rs`.
 
+use super::window_query::{LiveFilter, Location};
 use crate::backend::common_define::{Mods, keys};
 use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
-use crate::jwm::features::search_terms::{directional_control, grapheme_tail, pop_grapheme};
+use crate::jwm::features::search_terms::{
+    directional_control, grapheme_tail, lowercase_key, pop_grapheme,
+};
 use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
 
 /// Application names used for display may be truncated or shared by unrelated
@@ -216,19 +219,34 @@ pub(crate) fn switcher_press(button: u8) -> SwitcherPress {
 /// when that is not "right here" — a "minimised" marker on rows a commit
 /// restores, a "screen N" marker on the other heads.
 pub(crate) fn switcher_row(entry: &SwitcherEntry) -> String {
-    crate::jwm::features::launcher::window_row(&crate::jwm::features::launcher::WindowEntry {
-        client_key: None,
-        id: entry.window,
-        title: entry.title.clone(),
-        class: entry.class.clone(),
-        instance: String::new(),
-        tag: None,
-        tag_mask: 0,
-        monitor: entry.monitor,
-        visible: !entry.minimized,
-        on_selected_monitor: entry.on_selected_monitor,
-        minimized: entry.minimized,
-    })
+    switcher_label(
+        &entry.title,
+        &entry.class,
+        entry.monitor,
+        entry.on_selected_monitor,
+        entry.minimized,
+    )
+}
+
+fn switcher_label(
+    title: &str,
+    class: &str,
+    monitor: i32,
+    on_selected_monitor: bool,
+    minimized: bool,
+) -> String {
+    super::launcher::window_row_text(
+        title,
+        class,
+        None,
+        Location {
+            monitor,
+            on_selected_monitor,
+            visible: !minimized,
+            minimized,
+            ..Default::default()
+        },
+    )
 }
 
 /// One row's icon: class then instance through the shared cached resolver —
@@ -296,6 +314,17 @@ pub(crate) fn commit_disposition<T: Copy>(
 }
 
 impl SystemUiState {
+    fn switcher_query_key(&self) -> String {
+        match self {
+            Self::ListPanel {
+                kind: ListKind::SwitcherCards { .. },
+                query,
+                ..
+            } => lowercase_key(query),
+            _ => String::new(),
+        }
+    }
+
     /// A scope can reuse the snapshot without starting text input.
     /// Backspace must never turn into window-close at the end of an edit.
     pub(crate) fn switcher_search_total(&self) -> Option<usize> {
@@ -783,12 +812,15 @@ impl Jwm {
         self.features.switcher_groups = if self.switcher_grouped() {
             None
         } else {
+            // Group membership survives subsequent edits, including clearing
+            // the search. Freeze the entire eligible opening set here.
+            let all = LiveFilter::parse("");
             Some(
                 source_rows
                     .as_deref()
                     .unwrap_or(rows)
                     .iter()
-                    .filter_map(|row| self.live_switcher_application(&row.data))
+                    .filter_map(|row| self.live_switcher_application(&row.data, &all))
                     .collect(),
             )
         };
@@ -800,6 +832,7 @@ impl Jwm {
     /// and backtick navigation use the same live eligibility and search checks.
     fn visit_switcher_members<'a>(
         &'a self,
+        filter: &LiveFilter<'_>,
         slot_for: impl Fn(&str) -> Option<usize>,
         mut visit: impl FnMut(usize, ClientKey, &'a super::system_ui::ListRow),
     ) {
@@ -807,15 +840,12 @@ impl Jwm {
             Some(groups),
             SystemUiState::ListPanel {
                 source_rows: Some(source),
-                query,
                 ..
             },
         ) = (&self.features.switcher_groups, &self.features.system_ui)
         else {
             return;
         };
-        let query = query.to_lowercase();
-        let filter = super::window_query::TextFilter::parse(&query);
         for row in source.iter() {
             let RowData::WindowSwitcher { window, client_key } = row.data else {
                 continue;
@@ -823,11 +853,7 @@ impl Jwm {
             let Some(slot) = groups.get(&client_key).and_then(|id| slot_for(id)) else {
                 continue;
             };
-            let Some(key) = self.live_switcher_client(window, client_key) else {
-                continue;
-            };
-            let client = &self.state.clients[key];
-            if filter.matches(&client.name, &client.class, &client.instance) {
+            if let Some(key) = self.matching_switcher_client(window, client_key, filter) {
                 visit(slot, key, row);
             }
         }
@@ -949,8 +975,8 @@ impl Jwm {
         else {
             return;
         };
-        let query = query.to_lowercase();
-        let filter = super::window_query::TextFilter::parse(&query);
+        let query = lowercase_key(query);
+        let filter = LiveFilter::parse(&query);
         let source = source_rows
             .get_or_insert_with(|| {
                 // Keep only identities. Rebuild metadata from live clients
@@ -969,11 +995,10 @@ impl Jwm {
             let RowData::WindowSwitcher { window, client_key } = row.data else {
                 continue;
             };
-            let Some(live) = self.live_switcher_client(window, client_key) else {
-                continue;
-            };
-            let client = &self.state.clients[live];
-            if !filter.matches(&client.name, &client.class, &client.instance) {
+            if self
+                .matching_switcher_client(window, client_key, &filter)
+                .is_none()
+            {
                 continue;
             }
             let chosen = selected_before == Some((window, client_key));
@@ -1022,26 +1047,30 @@ impl Jwm {
         let Some((_, rows, _)) = self.features.system_ui.switcher_card_rows() else {
             return;
         };
+        let query = self.features.system_ui.switcher_query_key();
+        let filter = LiveFilter::parse(&query);
         let updates: Vec<_> = rows
             .iter()
             .map(|row| {
                 match row.data {
                     RowData::WindowSwitcher { window, client_key } => self
-                        .live_switcher_client(window, client_key)
+                        .matching_switcher_client(window, client_key, &filter)
                         .and_then(|key| {
                             let client = self.state.clients.get(key)?;
                             let monitor = self.state.monitors.get(client.mon?)?;
-                            let entry = SwitcherEntry {
-                                window,
-                                client_key: key,
-                                title: client.name.clone(),
-                                class: client.class.clone(),
-                                instance: client.instance.clone(),
-                                monitor: monitor.num,
-                                on_selected_monitor: client.mon == self.state.sel_mon,
-                                minimized: client.state.is_hidden,
-                            };
-                            Some((switcher_row(&entry), switcher_row_icon(&entry)))
+                            Some((
+                                switcher_label(
+                                    &client.name,
+                                    &client.class,
+                                    monitor.num,
+                                    client.mon == self.state.sel_mon,
+                                    client.state.is_hidden,
+                                ),
+                                super::launcher::resolve_window_icon(
+                                    &client.class,
+                                    &client.instance,
+                                ),
+                            ))
                         }),
                     _ => None,
                 }
@@ -1052,12 +1081,13 @@ impl Jwm {
             rows, row_icons, ..
         } = &mut self.features.system_ui
         {
-            for (row, (text, _)) in rows.iter_mut().zip(&updates) {
-                if row.text != *text {
-                    row.text.clone_from(text);
+            let mut icons = Vec::with_capacity(updates.len());
+            for (row, (text, icon)) in rows.iter_mut().zip(updates) {
+                if row.text != text {
+                    row.text = text;
                 }
+                icons.push(icon);
             }
-            let icons: Vec<_> = updates.into_iter().map(|(_, icon)| icon).collect();
             if *row_icons != icons {
                 *row_icons = icons;
             }
@@ -1066,11 +1096,15 @@ impl Jwm {
 
     /// The ordinal badge and keyboard navigation must agree even after
     /// retagging, a monitor lock or a client ID being reused.
-    fn live_switcher_application(&self, data: &RowData) -> Option<(ClientKey, String)> {
+    fn live_switcher_application(
+        &self,
+        data: &RowData,
+        filter: &LiveFilter<'_>,
+    ) -> Option<(ClientKey, String)> {
         let &RowData::WindowSwitcher { window, client_key } = data else {
             return None;
         };
-        let key = self.live_switcher_client(window, client_key)?;
+        let key = self.matching_switcher_client(window, client_key, filter)?;
         let client = &self.state.clients[key];
         Some((
             key,
@@ -1098,15 +1132,18 @@ impl Jwm {
         if self.features.snap_assist.is_some() || self.touchpad_switcher_active() {
             return false;
         }
+        let query = self.features.system_ui.switcher_query_key();
+        let filter = LiveFilter::parse(&query);
         let Some((_, origin)) = rows
             .get(*selected)
-            .and_then(|row| self.live_switcher_application(&row.data))
+            .and_then(|row| self.live_switcher_application(&row.data, &filter))
         else {
             return false;
         };
         if self.switcher_grouped() {
             let mut members = Vec::new();
             self.visit_switcher_members(
+                &filter,
                 |app| (app == origin).then_some(*selected),
                 |_, _, row| members.push(row),
             );
@@ -1131,7 +1168,7 @@ impl Jwm {
             let offset = if backwards { rows.len() - step } else { step };
             let candidate = &rows[(*selected + offset) % rows.len()];
             if self
-                .live_switcher_application(&candidate.data)
+                .live_switcher_application(&candidate.data, &filter)
                 .is_some_and(|(_, app)| app == origin)
             {
                 self.features.system_ui.move_selection(offset as isize);
@@ -1164,6 +1201,8 @@ impl Jwm {
         // retain just the visible identities and their one-based ordinals.
         let mut counts = Vec::new();
         let mut identities = Vec::with_capacity(visible.len());
+        let query = self.features.system_ui.switcher_query_key();
+        let filter = LiveFilter::parse(&query);
         let grouped = self.switcher_grouped();
         if grouped {
             // A collapsed page has one slot per application. Visit the full
@@ -1185,6 +1224,7 @@ impl Jwm {
                 // comparison per candidate, avoiding a second string hash.
                 let only = slots.iter().next().filter(|_| slots.len() == 1);
                 self.visit_switcher_members(
+                    &filter,
                     |app| match only {
                         Some((&name, &slot)) => (app == name).then_some(slot),
                         None => slots.get(app).copied(),
@@ -1201,14 +1241,16 @@ impl Jwm {
         } else {
             let mut groups = HashMap::new();
             for (index, row) in rows.iter().enumerate() {
-                let identity = self.live_switcher_application(&row.data).map(|(key, app)| {
-                    let group = *groups.entry(app).or_insert_with(|| {
-                        counts.push(0);
-                        counts.len() - 1
-                    });
-                    counts[group] += 1;
-                    (key, group, counts[group])
-                });
+                let identity =
+                    self.live_switcher_application(&row.data, &filter)
+                        .map(|(key, app)| {
+                            let group = *groups.entry(app).or_insert_with(|| {
+                                counts.push(0);
+                                counts.len() - 1
+                            });
+                            counts[group] += 1;
+                            (key, group, counts[group])
+                        });
                 if visible.contains(&index) {
                     identities.push(identity);
                 }
@@ -1295,25 +1337,20 @@ impl Jwm {
     /// Recheck just the chosen card before focus, restore or middle-click.
     /// Filtering the opening snapshot must still be able to see every row.
     pub(crate) fn switcher_action_target(&self, window: u64, key: ClientKey) -> Option<ClientKey> {
+        let query = self.features.system_ui.switcher_query_key();
+        self.matching_switcher_client(window, key, &LiveFilter::parse(&query))
+    }
+
+    fn matching_switcher_client(
+        &self,
+        window: u64,
+        key: ClientKey,
+        filter: &LiveFilter<'_>,
+    ) -> Option<ClientKey> {
         let key = self.live_switcher_client(window, key)?;
-        if let SystemUiState::ListPanel {
-            kind: ListKind::SwitcherCards { .. },
-            query,
-            ..
-        } = &self.features.system_ui
-            && !query.is_empty()
-        {
-            let client = &self.state.clients[key];
-            let query = query.to_lowercase();
-            if !super::window_query::TextFilter::parse(&query).matches(
-                &client.name,
-                &client.class,
-                &client.instance,
-            ) {
-                return None;
-            }
-        }
-        Some(key)
+        filter
+            .matches_client(self, key, &self.state.clients[key])
+            .then_some(key)
     }
 
     /// Focus, close and touchpad preview all act on a frozen row. The same
@@ -2176,6 +2213,61 @@ mod tests {
         assert!(jwm.features.system_ui.select_switcher_row(1));
         assert!(jwm.cycle_switcher_application(true));
         assert_eq!(badges(&jwm), [(None, 1, 1), (Some(104), 2, 2)]);
+    }
+
+    #[test]
+    fn state_changes_retire_stale_switcher_badges_metadata_and_actions_together() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        for id in 100..103 {
+            let mut client = WMClient::new(WindowId::from_raw(id));
+            client.mon = Some(monitor);
+            client.class = "Editor".into();
+            client.name = "Report".into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            client.state.is_urgent = true;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+        }
+        let entries = jwm.window_switcher_snapshot();
+        jwm.install_window_cards(&mut backend, &entries, false, 0);
+        jwm.features.system_ui.set_switcher_card_capacity(3);
+        if let SystemUiState::ListPanel { query, .. } = &mut jwm.features.system_ui {
+            *query = "Is:Urgent".into();
+        }
+        jwm.rebuild_switcher_results();
+        assert_eq!(jwm.switcher_cards().unwrap().cards[0].count, 3);
+        let lost = &entries[1];
+        jwm.state.clients[lost.client_key].state.is_urgent = false;
+        jwm.refresh_switcher_metadata();
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.items[1], "Unavailable window");
+        assert!(parts.icons.is_none_or(|icons| icons[1].is_none()));
+        let cards = jwm.switcher_cards().unwrap().cards;
+        assert_eq!(cards[0].count, 2);
+        assert!(cards[1].window.is_none());
+        assert_eq!(cards[2].ordinal, 2);
+        assert!(
+            jwm.switcher_action_target(lost.window, lost.client_key)
+                .is_none()
+        );
+        assert!(jwm.cycle_switcher_application(false));
+        assert_eq!(
+            jwm.features.system_ui.selected_switcher_window(),
+            Some(entries[2].window)
+        );
+        // Forming a group while filtered must keep its excluded siblings
+        // in the opening set so they can be found after clearing the query.
+        assert!(jwm.toggle_switcher_groups());
+        assert_eq!(jwm.switcher_cards().unwrap().cards[0].count, 2);
+        if let SystemUiState::ListPanel { query, .. } = &mut jwm.features.system_ui {
+            query.clear();
+        }
+        jwm.rebuild_switcher_results();
+        assert_eq!(jwm.switcher_cards().unwrap().cards[0].count, 3);
     }
 
     #[test]

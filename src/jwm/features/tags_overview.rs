@@ -1502,6 +1502,48 @@ mod tests {
     }
 
     #[test]
+    fn workspace_filters_limit_multitag_copies_and_follow_the_selected_monitor() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        for (monitor, id) in [(left, 41), (right, 42)] {
+            let key = attach_window(&mut jwm, monitor, id);
+            jwm.state.clients[key].name = "Cafe\u{301}".into();
+            jwm.state.clients[key].state.tags = 2 | 4;
+            jwm.state.clients[key].state.is_hidden = true;
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "屏幕：其他 工作区：３ 状态：最小化 café".chars() {
+            let key = if ch.is_ascii() {
+                ch as u32
+            } else {
+                0x0100_0000 | ch as u32
+            };
+            assert!(jwm.edit_workspace_search(&mut backend, key, Mods::empty()));
+        }
+        let choice = |jwm: &Jwm| {
+            let grid = jwm.features.system_ui.tags_overview().unwrap();
+            assert_eq!(grid.workspace_heading(), "1 workspace");
+            grid.targets[grid.selected]
+        };
+        assert_eq!(choice(&jwm), (right, 2));
+        jwm.state.sel_mon = Some(right);
+        jwm.refresh_tags_overview();
+        assert_eq!(choice(&jwm), (left, 2));
+        for ch in " -tag:2".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(grid.workspace_heading(), "0 workspaces");
+        assert!(!grid.has_workspace_match());
+    }
+
+    #[test]
     fn workspace_search_respects_monitor_locks_and_updates_titles_without_showing_them() {
         use crate::backend::common_define::Mods;
 

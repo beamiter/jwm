@@ -64,8 +64,14 @@ field and keeps it ready for typing.
 Use quotes for a phrase, a minus sign to exclude a term and `title:`,
 `class:` or `instance:` to search a single field. For example,
 `title:"Sales Report" -instance:personal` skips personal windows. Chinese
-field names also work, as in `标题：“销售报告” -实例：个人`. The
-launcher also supports [location and state filters](launcher.md).
+field names also work, as in `标题：“销售报告” -实例：个人`.
+
+Use the [location and state filters](launcher.md#find-a-window-by-location-or-state)
+to find, for example, `screen:other is:minimized` or `工作区：３ 状态：紧急`.
+When a window belongs to workspaces 1 and 3, `tag:3` highlights only its
+copy on workspace 3. Use `tag:1 tag:3` to find windows belonging to both
+and browse those two workspaces. An excluded tag such as `-tag:1` skips
+that window everywhere.
 
 The header shows your query and the number of matching workspaces.
 Matches stay in place and get an accent tint. Where space permits, their

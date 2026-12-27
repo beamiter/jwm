@@ -24,7 +24,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
 | type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
 | `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |
-| `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
+| `Ctrl+BackSpace` or `Ctrl+W` | delete the selection or the word before the caret |
 | `Ctrl+U` | clear the filter and show the full history |
 | `Ctrl+Z` | undo the last filter edit, including a change to the filter prefix |
 | `Ctrl+Shift+Z` / `Ctrl+Y` | redo a filter edit |
@@ -38,13 +38,19 @@ to [combine several text copies](#combine-text-copies).
 | `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
-| `Delete` / middle click | forget the selected or pointed entry. With search text selected, `Delete` clears that text instead |
+| `Delete` | delete selected search text or the next character. At the end of the filter with no text selected, forget the highlighted entry |
+| middle click | forget the pointed entry |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` | cancel a question, reset the marks, or close when neither is active |
 | `Alt+Ctrl+V` | close the picker and discard marks |
 
-Click inside the search field to replace the entire query. Undo and redo
+Click inside the search field to replace the entire query, or drag to
+select just part of it. Use `Left` / `Right` to move through the text
+and hold `Shift` to extend the selection. The
+[shared editing keys](launcher.md#edit-a-search) apply except for
+`Ctrl+A` and `Ctrl+Delete`, which keep the clipboard actions above.
+Undo and redo
 reapply the text to the current clipboard history. They leave marks and pins
 alone and cannot recover a deleted copy. The last 32 filter edits stay in
 memory only while this picker is open.

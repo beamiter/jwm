@@ -46,11 +46,16 @@ use smithay::{
 };
 use std::{
     sync::{Arc, mpsc::TryRecvError},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 use tiny_skia::Pixmap;
 
-pub(super) type PanelHit = (u64, HitGeometry, Option<PanelSpace>);
+pub(super) type PanelHit = (
+    u64,
+    HitGeometry,
+    Option<PanelSpace>,
+    panel_text::QueryLayout,
+);
 
 #[derive(Default)]
 struct Artwork {
@@ -189,12 +194,12 @@ struct Sheet {
     origin: [f32; 2],
     hit: Option<HitGeometry>,
     preview: Option<(WindowId, Rect)>,
-    blink: bool,
 }
 
 #[derive(Default)]
 pub(super) struct PanelRenderer {
     labels: Labels,
+    query: panel_text::QueryLayout,
     art: Artwork,
     previous: Option<Arc<SystemUiOverlay>>,
     bar: Option<Rect>,
@@ -211,16 +216,8 @@ pub(super) struct PanelRenderer {
     backdrop: super::panel_blur::Backdrop,
     ghost: Option<MemoryRenderBuffer>,
     animating: bool,
-    caret: bool,
+    caret: panel_text::CaretClock,
     scrim: Option<(Id, [f32; 4])>,
-}
-
-fn caret_phase() -> bool {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    panel::query_caret_visible(millis, false)
 }
 
 impl PanelRenderer {
@@ -235,10 +232,7 @@ impl PanelRenderer {
         self.animating
             || self.art.icons.has_pending()
             || self.art.preview.is_some()
-            || self
-                .sheet
-                .as_ref()
-                .is_some_and(|s| s.blink && self.caret != caret_phase())
+            || self.caret.due(Instant::now())
             || self
                 .config
                 .as_ref()
@@ -352,10 +346,7 @@ impl PanelRenderer {
         let old = self.previous.as_deref();
         let mut icons_changed = changed && self.art.update(overlay, old);
         icons_changed |= self.art.poll();
-        let blink = self
-            .sheet
-            .as_ref()
-            .is_some_and(|s| s.blink && self.caret != caret_phase());
+        let blink = self.caret.due(Instant::now());
         if changed || icons_changed || blink || self.sheet.is_none() {
             if geometry_changed
                 || old.is_none_or(|o| o.panel_identity() != overlay.panel_identity())
@@ -364,19 +355,20 @@ impl PanelRenderer {
             }
             let (full, detail) =
                 panel_text::invalidations(old, Some(overlay), geometry_changed || icons_changed);
-            if full || detail {
+            if full || detail || self.query.needs_scroll(overlay) {
                 for (slot, data) in panel_text::updates(
                     overlay,
                     viewport,
                     scale,
                     self.art.rows.as_deref(),
                     |key| self.art.icons.get(key).is_some(),
-                    full,
+                    (full, detail),
+                    &mut self.query,
                 ) {
                     self.labels[slot] = pixmap(data);
                 }
             }
-            self.caret = caret_phase();
+            self.caret.reset_on_edit(old, Some(overlay));
             let painter = Painter {
                 solid,
                 blurred,
@@ -386,6 +378,7 @@ impl PanelRenderer {
                 scale,
                 viewport,
                 labels: &self.labels,
+                query: &self.query,
                 art: &self.art,
                 style: panel::ControlStyle {
                     ui,
@@ -393,7 +386,7 @@ impl PanelRenderer {
                     opacity: 1.,
                 },
             };
-            self.sheet = painter.compose(&mut self.width_floor, bar);
+            self.sheet = painter.compose(&mut self.width_floor, bar, &mut self.caret);
             self.bar = bar;
             self.revision = state.revision;
             self.physical = physical;
@@ -534,7 +527,9 @@ impl PanelRenderer {
                 {
                     b.frame.elements.push(NestedElement::Glass(backdrop));
                 }
-                b.frame.panel_hit = sheet.hit.map(|geometry| (state.revision, geometry, space));
+                b.frame.panel_hit = sheet
+                    .hit
+                    .map(|geometry| (state.revision, geometry, space, self.query.clone()));
             }
         }
         let mut color = UiPalette::faded(ui.scrim, opacity);
@@ -564,6 +559,8 @@ impl PanelRenderer {
         if self.previous.take().is_some() {
             self.sheet = None;
             self.labels = Default::default();
+            self.query = Default::default();
+            self.caret = Default::default();
             self.art = Artwork::default();
             self.config = None;
             self.blurred = false;
@@ -657,6 +654,7 @@ struct Painter<'a> {
     scale: f32,
     viewport: Rect,
     labels: &'a Labels,
+    query: &'a panel_text::QueryLayout,
     art: &'a Artwork,
 }
 
@@ -716,7 +714,6 @@ impl Painter<'_> {
             buffer: sheet_buffer(&base.pixels),
             hit: Some(HitGeometry::for_switcher(geo)),
             preview: None,
-            blink: false,
             switcher: self
                 .overlay
                 .selected
@@ -729,7 +726,12 @@ impl Painter<'_> {
         })
     }
 
-    fn compose(&self, floor: &mut f32, bar: Option<Rect>) -> Option<Sheet> {
+    fn compose(
+        &self,
+        floor: &mut f32,
+        bar: Option<Rect>,
+        caret: &mut panel_text::CaretClock,
+    ) -> Option<Sheet> {
         let overlay = self.overlay;
         if let Some(geo) = overlay.switcher_geometry(self.viewport) {
             return self.switcher(&geo);
@@ -789,7 +791,6 @@ impl Painter<'_> {
         let mut canvas = Canvas::new(bounds, self.scale, self.labels)?;
         let mut hit = None;
         let mut preview = None;
-        let mut blink = false;
         let mut workspace = None;
         if special {
             grids::draw(
@@ -817,8 +818,15 @@ impl Painter<'_> {
                 canvas.picture(image, frame, None);
             }
             let layout = panes.layout(card, &sizes, overlay, overlay.selected);
-            let field =
-                panel_text::SearchField::new(&layout, overlay, &self.style, query, trailing);
+            let field = panel_text::SearchField::new(
+                &layout,
+                overlay,
+                &self.style,
+                query,
+                trailing,
+                self.query,
+                caret,
+            );
             let footer = footer_kind.layout(card, &layout, buttons);
             let labels = picker.layout(&layout, card, &sizes, overlay);
             let image = panel_text::selected_image(
@@ -878,7 +886,6 @@ impl Painter<'_> {
                     .with_side_preview(side),
             );
             preview = overlay.launcher_preview().zip(detail.window);
-            blink = field.blink;
             let hover = self
                 .state
                 .hovered
@@ -949,7 +956,6 @@ impl Painter<'_> {
             origin: canvas.origin,
             hit,
             preview,
-            blink,
         })
     }
 
@@ -971,7 +977,10 @@ impl Painter<'_> {
             style,
             buttons.interaction(SystemUiButton::QueryClear),
         );
-        for control in [field.background, clear, field.caret].into_iter().flatten() {
+        for control in [field.background, clear, field.selection, field.caret]
+            .into_iter()
+            .flatten()
+        {
             c.control(control);
         }
         if let Some(board) = overlay.notices() {

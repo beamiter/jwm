@@ -37,6 +37,13 @@ their numbers.
 Calculator results, commands typed with `>` and restore previews still
 require explicit confirmation. Digits without Ctrl remain search text.
 
+With an empty search, pinned applications come first. Within each group
+the launcher sorts by launch history, then puts desktop entries ahead of
+PATH commands at the same history score. Typing searches the complete
+catalog, and `apps:` lists both sources.
+
+## Edit a search
+
 Search and command input accept up to 256 Unicode code points. Press
 `Backspace` once to remove a whole character, including a letter with
 combining accents or an emoji made of several code points.
@@ -47,28 +54,35 @@ without changing the original name, file path or command arguments.
 Wallpaper, music, video, notification and clipboard searches also recognize
 these spellings.
 
-Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
-whitespace. Press `Ctrl+U` or click the × at the right of a nonempty field to
-clear the search and keep typing. A word ends at Unicode whitespace.
+| Key | Action |
+| --- | --- |
+| `Left` / `Right` | Move by one displayed character |
+| `Ctrl+Left` / `Ctrl+Right` | Move by one word, using Unicode whitespace as the separator |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the start or end of the query. Plain `Home` and `End` still navigate results |
+| Hold `Shift` while moving | Extend the selection. `Shift+Home` and `Shift+End` select to the start or end |
+| `Backspace` / `Delete` | Remove the selection or the character before / after the caret |
+| `Ctrl+Backspace` or `Ctrl+W` / `Ctrl+Delete` | Remove the previous / next word |
+| `Ctrl+A` / `Ctrl+U` | Select or clear the whole query |
 
-`Ctrl+A` selects the field for replacement. Type a new word or press
-`Backspace` to clear the selection. `Ctrl+Z` undoes a search edit and
+Click the field to select the whole query. Click again or hold `Ctrl`
+while clicking to place the caret. Drag to select text or `Shift`+click
+to extend a selection. Typing replaces the selection. Long queries scroll
+to keep the caret in view. Click the × to clear the field and keep typing.
+
+`Ctrl+Z` undoes a search edit and
 `Ctrl+Shift+Z` or `Ctrl+Y` redoes it. Quickly typed words and consecutive
-backspaces form groups. You can also undo clearing the search or changing
-an editable filter prefix. The panel keeps up to 32 changes in memory
-until you leave it. Restoring a query refreshes its results. Press `Enter`
-to act on the displayed choice.
+deletions form groups. Undo also restores the caret or a selected range
+after a replacement, a clear or a filter change. The panel keeps up to
+32 changes in memory until you leave it. Restoring a query refreshes its
+results. Press `Enter` to act on the displayed choice.
 
 Keybinding help, Appearance, wallpaper, music, video, Shell Hub and
 notification searches share these editing controls. In clipboard history
-`Ctrl+A` [marks matching text copies](clipboard.md#combine-text-copies).
-Click inside its search field to select the query for replacement.
+`Ctrl+A` [marks matching text copies](clipboard.md#combine-text-copies)
+and `Ctrl+Delete` still asks to clear history. At the end of a query,
+`Delete` retains its clipboard and notification actions. Horizontal keys
+that navigate panels or adjust a preview keep their existing actions.
 Configured panel shortcuts retain priority.
-
-With an empty search, pinned applications come first. Within each group
-the launcher sorts by launch history, then puts desktop entries ahead of
-PATH commands at the same history score. Typing searches the complete
-catalog, and `apps:` lists both sources.
 
 ## Search scopes
 
@@ -577,11 +591,19 @@ an invalid state or location leaves no window to activate, even after a
 minus sign. The separate restore picker and ordinary application searches
 treat these filters as text.
 
+The Windows scope suggests completions for an unfinished state or screen
+filter. For example, `/is:m` offers `is:minimized` and `is:maximized`.
+`窗口：-状态：最` offers `-状态：最小化` and `-状态：最大化`.
+The suggestions leave the query and the selection unchanged.
+
 ### Find a window by location or state
 
 Use these filters with the text fields above. For instance,
 `/screen:current is:visible class:editor` finds editors already showing
-on the current display. Every condition must match.
+on the current display. Every condition must match. In **Alt+Tab**,
+**Alt+E** and **Alt+O**, type the same terms without the launcher's
+leading slash. Each view keeps its usual set of eligible windows.
+Screen and workspace numbers accept ordinary and full-width digits.
 
 | Filter | Meaning |
 | --- | --- |
@@ -591,6 +613,16 @@ on the current display. Every condition must match.
 | `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |
 | `is:minimized`, `状态：最小化` | Minimized windows only. |
 | `is:sticky`, `状态：粘滞` | Windows set to appear on every tag. |
+| `is:floating`, `状态：浮动` | Windows with floating placement, including floating modes such as picture in picture. |
+| `is:tiled`, `状态：平铺` | Windows with floating placement turned off. |
+| `is:fullscreen`, `状态：全屏` | Fullscreen windows. |
+| `is:maximized`, `状态：最大化` | Windows currently maximized on at least one axis. |
+| `is:pip`, `状态：画中画` | Picture-in-picture windows. |
+| `is:urgent`, `状态：紧急` | Windows marked urgent or requesting attention. |
+
+For example, `/is:urgent -is:fullscreen` skips fullscreen windows.
+`窗口：屏幕：当前 工作区：３ 状态：浮动` finds floating windows on
+workspace 3 of the current screen.
 
 The launcher takes its window list when it opens. Existing rows update
 when a window changes title, class, instance, workspace, screen or visibility.
@@ -599,6 +631,10 @@ If the highlighted window stops matching, choose a result again before
 pressing Enter. A click during a pending refresh shows the updated list
 first. Locking a screen closes any launcher or restore panel containing
 its windows, even when a search hides those rows.
+
+For a window on several workspaces, the detail pane lists its memberships.
+Focusing a visible window keeps the current view. To choose a specific
+workspace as well as a window, use [the workspace grid](tags-overview.md#find-a-workspace).
 
 ### How the two kinds are ordered
 

@@ -1,11 +1,10 @@
-//! Edit history for an open, non-secret shell search. Only text goes into
-//! the history. Results, selections and actions always come from live data.
+//! Editing for an open, non-secret shell search. Only the query and its
+//! caret are reversible. Results and actions always come from live data.
 
-use super::{
-    MAX_SHELL_QUERY_CHARS, SystemUiState, delete_last_query_word, pop_shell_query,
-    push_shell_query, wipe_secret,
-};
+use super::{MAX_SHELL_QUERY_CHARS, SystemUiState, previous_word, wipe_secret};
+use crate::backend::{api::SystemUiQueryCursor as Cursor, common_define::Mods};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -17,14 +16,79 @@ const PAUSE: Duration = Duration::from_secs(1);
 enum Group {
     Typing,
     Backspace,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum QueryMove {
+    Character,
+    Word,
+    Edge,
+}
+
+fn next_word(query: &str) -> usize {
+    let mut in_word = false;
+    for (index, grapheme) in query.grapheme_indices(true) {
+        if grapheme.starts_with(char::is_whitespace) {
+            if in_word {
+                return index;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    query.len()
+}
+
+fn step(query: &str, from: usize, movement: QueryMove, right: bool) -> usize {
+    match (movement, right) {
+        (QueryMove::Edge, true) => query.len(),
+        (QueryMove::Edge, false) => 0,
+        (QueryMove::Word, true) => from + next_word(&query[from..]),
+        (QueryMove::Word, false) => previous_word(&query[..from]),
+        (QueryMove::Character, true) => {
+            from + query[from..].graphemes(true).next().map_or(0, str::len)
+        }
+        (QueryMove::Character, false) => query[..from]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(at, _)| at),
+    }
+}
+
+fn selected(cursor: Cursor) -> Range<usize> {
+    cursor.caret.min(cursor.anchor)..cursor.caret.max(cursor.anchor)
+}
+
+fn collapsed(at: usize) -> Cursor {
+    Cursor {
+        anchor: at,
+        caret: at,
+    }
+}
+
+// An inserted joiner or the removal of a separator can join characters
+// on opposite sides of the edit. Never leave a caret inside the new cluster.
+fn boundary_at_or_after(query: &str, at: usize) -> usize {
+    if at == 0 || at >= query.len() || query.is_ascii() {
+        return at.min(query.len());
+    }
+    query
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .find(|&i| i >= at)
+        .unwrap_or(query.len())
 }
 
 #[derive(Clone)]
-struct Saved(String);
+struct Saved {
+    text: String,
+    selection: Option<Cursor>,
+}
 
 impl Drop for Saved {
     fn drop(&mut self) {
-        wipe_secret(&mut self.0);
+        wipe_secret(&mut self.text);
     }
 }
 
@@ -34,17 +98,23 @@ impl Drop for Saved {
 struct Log {
     entries: VecDeque<Saved>,
     cursor: usize,
+    selection: Option<Cursor>,
     group: Option<(Group, Instant)>,
+    drag_anchor: Option<usize>,
 }
 
 impl Log {
     fn checkpoint(&mut self, before: &str) {
         self.group = None;
+        self.drag_anchor = None;
         self.entries.truncate(self.cursor);
         if self.entries.len() == LIMIT {
             self.entries.pop_front();
         }
-        self.entries.push_back(Saved(before.to_owned()));
+        self.entries.push_back(Saved {
+            text: before.to_owned(),
+            selection: self.selection,
+        });
         self.cursor = self.entries.len();
     }
 
@@ -75,54 +145,135 @@ impl QueryHistory {
         self.push_at(query, ch, Instant::now())
     }
 
-    fn push_at(&mut self, query: &mut String, ch: char, now: Instant) -> bool {
-        let end = query.len();
-        if ch.is_control() || !push_shell_query(query, ch) {
+    fn cursor(&self, query: &str) -> Cursor {
+        self.0
+            .as_ref()
+            .and_then(|log| log.selection)
+            .unwrap_or_else(|| collapsed(query.len()))
+    }
+
+    fn set_cursor(&mut self, query: &str, cursor: Cursor) -> bool {
+        let selection = (cursor != collapsed(query.len())).then_some(cursor);
+        if self.0.as_ref().and_then(|log| log.selection) == selection {
             return false;
         }
-        let before = &query[..end];
         let log = self.log();
-        let same_word = ch.is_whitespace() || !before.ends_with(char::is_whitespace);
-        // A pause inside an accent or emoji sequence must not split that
-        // character across two undo steps.
-        let grouped = same_word && log.recent(Group::Typing, now)
-            || matches!(log.group, Some((Group::Typing, _)))
-                && query
-                    .grapheme_indices(true)
-                    .next_back()
-                    .is_some_and(|(i, _)| i < end);
-        if !grouped {
-            log.checkpoint(before);
+        log.selection = selection;
+        log.group = None;
+        true
+    }
+
+    fn navigate(
+        &mut self,
+        query: &str,
+        movement: QueryMove,
+        right: bool,
+        extend: bool,
+        all: bool,
+    ) -> bool {
+        let old = if all {
+            Cursor {
+                anchor: 0,
+                caret: query.len(),
+            }
+        } else {
+            self.cursor(query)
+        };
+        let span = selected(old);
+        let at = if !extend && !span.is_empty() && matches!(movement, QueryMove::Character) {
+            if right { span.end } else { span.start }
+        } else {
+            step(query, old.caret, movement, right)
+        };
+        let cursor = Cursor {
+            anchor: if extend { old.anchor } else { at },
+            caret: at,
+        };
+        self.set_cursor(query, cursor) || all
+    }
+
+    fn push_at(&mut self, query: &mut String, ch: char, now: Instant) -> bool {
+        let cursor = self.cursor(query);
+        let range = selected(cursor);
+        if ch.is_control() || (range.is_empty() && query.chars().count() >= MAX_SHELL_QUERY_CHARS) {
+            return false;
         }
+        let start = range.start;
+        let log = self.log();
+        let same_word = ch.is_whitespace() || !query[..start].ends_with(char::is_whitespace);
+        let mut grouped = range.is_empty() && same_word && log.recent(Group::Typing, now);
+        // Long pauses while composing a single character still form one edit.
+        if !grouped
+            && range.is_empty()
+            && matches!(log.group, Some((Group::Typing, _)))
+            && !ch.is_ascii()
+        {
+            let mut prefix = query[..start].to_owned();
+            prefix.push(ch);
+            grouped = prefix
+                .grapheme_indices(true)
+                .next_back()
+                .is_some_and(|(i, _)| i < start);
+        }
+        if !grouped {
+            log.checkpoint(query);
+        }
+        query.replace_range(range, ch.encode_utf8(&mut [0; 4]));
+        let at = boundary_at_or_after(query, start + ch.len_utf8());
+        log.selection = (at < query.len()).then(|| collapsed(at));
         log.group = Some((Group::Typing, now));
         true
     }
 
-    pub(super) fn backspace(&mut self, query: &mut String) -> bool {
-        if query.is_empty() {
+    fn erase(&mut self, query: &mut String, right: bool, word: bool) -> bool {
+        let cursor = self.cursor(query);
+        let mut span = selected(cursor);
+        let single = span.is_empty() && !word;
+        if span.is_empty() {
+            let movement = if word {
+                QueryMove::Word
+            } else {
+                QueryMove::Character
+            };
+            let at = step(query, cursor.caret, movement, right);
+            span = cursor.caret.min(at)..cursor.caret.max(at);
+        }
+        if span.is_empty() {
             return false;
         }
         let now = Instant::now();
+        let group = if right {
+            Group::Delete
+        } else {
+            Group::Backspace
+        };
         let log = self.log();
-        if !log.recent(Group::Backspace, now) {
+        if !single || !log.recent(group, now) {
             log.checkpoint(query);
         }
-        log.group = Some((Group::Backspace, now));
-        pop_shell_query(query)
+        let at = span.start;
+        query.replace_range(span, "");
+        let at = boundary_at_or_after(query, at);
+        log.selection = (at < query.len()).then(|| collapsed(at));
+        log.group = single.then_some((group, now));
+        true
     }
 
-    pub(super) fn delete_word(&mut self, query: &mut String) {
-        if !query.is_empty() {
-            self.log().checkpoint(query);
-            delete_last_query_word(query);
-        }
+    pub(super) fn backspace(&mut self, query: &mut String) -> bool {
+        self.erase(query, false, false)
+    }
+
+    pub(super) fn delete_word(&mut self, query: &mut String) -> bool {
+        self.erase(query, false, true)
     }
 
     pub(super) fn clear(&mut self, query: &mut String) -> bool {
         if query.is_empty() {
             return false;
         }
-        self.log().checkpoint(query);
+        let log = self.log();
+        log.checkpoint(query);
+        log.selection = None;
         query.clear();
         true
     }
@@ -131,11 +282,16 @@ impl QueryHistory {
     /// shortcuts at the length limit must leave the redo branch intact.
     pub(super) fn set_scope(&mut self, query: &mut String, next: String) {
         debug_assert!(next.chars().count() <= MAX_SHELL_QUERY_CHARS);
-        self.log().checkpoint(query);
+        let log = self.log();
+        log.checkpoint(query);
+        log.selection = None;
         *query = next;
     }
 
     fn revise(&mut self, query: &mut String, revision: QueryRevision) -> bool {
+        if let QueryRevision::Delete { word } = revision {
+            return self.erase(query, true, word);
+        }
         if let QueryRevision::Replace(ch) = revision {
             if ch.is_control() {
                 return false;
@@ -154,6 +310,7 @@ impl QueryHistory {
         };
         let log = Arc::make_mut(log);
         log.group = None;
+        log.drag_anchor = None;
         let index = match revision {
             QueryRevision::Undo if log.cursor != 0 => {
                 log.cursor -= 1;
@@ -165,7 +322,9 @@ impl QueryHistory {
             }
             _ => return false,
         };
-        std::mem::swap(query, &mut log.entries[index].0);
+        let entry = &mut log.entries[index];
+        std::mem::swap(query, &mut entry.text);
+        std::mem::swap(&mut log.selection, &mut entry.selection);
         true
     }
 }
@@ -173,6 +332,7 @@ impl QueryHistory {
 #[derive(Clone, Copy)]
 pub(crate) enum QueryRevision {
     Replace(char),
+    Delete { word: bool },
     Undo,
     Redo,
 }
@@ -204,6 +364,108 @@ impl SystemUiState {
             } => Some((&mut search.query, &mut search.query_history)),
             _ => None,
         }
+    }
+
+    fn search_log(&self) -> Option<&Log> {
+        self.search_query()?;
+        let history = match self {
+            Self::Launcher { query_history, .. }
+            | Self::Info { query_history, .. }
+            | Self::ListPanel { query_history, .. } => query_history,
+            Self::ControlCenter {
+                search: Some(search),
+                ..
+            } => &search.query_history,
+            _ => return None,
+        };
+        history.0.as_deref()
+    }
+
+    pub(crate) fn search_cursor(&self) -> Option<Cursor> {
+        self.search_log()?.selection
+    }
+
+    // Only the query owns a drag. A fresh panel, prompt, catalog snapshot
+    // or history revision must never inherit the held pointer.
+    pub(crate) fn query_drag_anchor(&self) -> Option<usize> {
+        self.search_log()?.drag_anchor
+    }
+
+    pub(crate) fn end_query_drag(&mut self) {
+        if self.query_drag_anchor().is_some()
+            && let Some((_, history)) = self.query_editor()
+        {
+            history.log().drag_anchor = None;
+        }
+    }
+
+    /// Keep single-click replacement. A second click, Ctrl+click or drag
+    /// targets individual letters. Ignore stale positions inside a cluster.
+    pub(crate) fn press_search_cursor(
+        &mut self,
+        byte: usize,
+        mods: Mods,
+        all: bool,
+    ) -> Option<bool> {
+        let (query, history) = self.query_editor()?;
+        if query.is_empty() || boundary_at_or_after(query, byte) != byte {
+            return None;
+        }
+        let anchor = if mods.contains(Mods::SHIFT) {
+            if all { 0 } else { history.cursor(query).anchor }
+        } else {
+            byte
+        };
+        let log = history.log();
+        log.drag_anchor = Some(anchor);
+        log.group = None;
+        let select_all = !all && !mods.intersects(Mods::SHIFT | Mods::CONTROL);
+        let cursor = if select_all {
+            collapsed(query.len())
+        } else {
+            Cursor {
+                anchor,
+                caret: byte,
+            }
+        };
+        history.set_cursor(query, cursor);
+        Some(select_all)
+    }
+
+    pub(crate) fn drag_search_cursor(&mut self, byte: usize, all: bool) -> bool {
+        let Some(anchor) = self.query_drag_anchor() else {
+            return false;
+        };
+        let Some((query, history)) = self.query_editor() else {
+            return false;
+        };
+        if (all && anchor == byte) || boundary_at_or_after(query, byte) != byte {
+            return false;
+        }
+        history.set_cursor(
+            query,
+            Cursor {
+                anchor,
+                caret: byte,
+            },
+        ) || all
+    }
+
+    pub(crate) fn reset_search_cursor(&mut self) {
+        if let Some((query, history)) = self.query_editor() {
+            history.set_cursor(query, collapsed(query.len()));
+        }
+    }
+
+    pub(crate) fn move_search_cursor(
+        &mut self,
+        movement: QueryMove,
+        right: bool,
+        extend: bool,
+        all: bool,
+    ) -> bool {
+        self.query_editor()
+            .is_some_and(|(query, history)| history.navigate(query, movement, right, extend, all))
     }
 
     pub(crate) fn revise_search_query(
@@ -285,6 +547,95 @@ mod tests {
         assert!(!history.revise(&mut query, Redo));
         assert!(history.revise(&mut query, Undo));
         assert_eq!(query, "新字");
+    }
+
+    #[test]
+    fn directional_selection_survives_undo_and_grouped_insertion_in_the_middle() {
+        let mut history = QueryHistory::default();
+        let mut query = "中e\u{301}👩🏽‍💻🇨🇳!".to_owned();
+        assert!(history.navigate(&query, QueryMove::Character, false, false, false));
+        let end = query.len() - 1;
+        for _ in 0..3 {
+            assert!(history.navigate(&query, QueryMove::Character, false, true, false));
+        }
+        let selection = Cursor {
+            anchor: end,
+            caret: "中".len(),
+        };
+        assert_eq!(history.cursor(&query), selection);
+        assert!(history.push(&mut query, '文'));
+        assert!(history.push(&mut query, '字'));
+        assert_eq!(query, "中文字!");
+        assert_eq!(history.cursor(&query), collapsed("中文字".len()));
+        assert!(history.revise(&mut query, Undo));
+        assert_eq!(query, "中e\u{301}👩🏽‍💻🇨🇳!");
+        assert_eq!(history.cursor(&query), selection);
+        assert!(history.navigate(&query, QueryMove::Character, true, false, false));
+        assert_eq!(history.cursor(&query), collapsed(end));
+        assert!(history.revise(&mut query, Redo));
+        assert_eq!(history.cursor(&query), collapsed("中文字".len()));
+        assert!(history.erase(&mut query, true, false));
+        assert_eq!(query, "中文字");
+    }
+
+    #[test]
+    fn words_respect_unicode_space_and_forward_delete_stops_at_the_next_boundary() {
+        let mut history = QueryHistory::default();
+        let mut query = "  path/to　\u{301}中文　 test ".to_owned();
+        assert!(history.navigate(&query, QueryMove::Edge, false, false, false));
+        assert!(!history.backspace(&mut query));
+        assert!(!history.delete_word(&mut query));
+        assert!(history.navigate(&query, QueryMove::Word, true, false, false));
+        assert_eq!(history.cursor(&query).caret, "  path/to".len());
+        assert!(history.erase(&mut query, true, true));
+        assert_eq!(query, "  path/to　 test ");
+        assert!(history.delete_word(&mut query));
+        assert_eq!(query, "  　 test ");
+        assert_eq!(history.cursor(&query), collapsed(2));
+        assert!(history.revise(&mut query, Undo));
+        assert_eq!(history.cursor(&query), collapsed("  path/to".len()));
+        assert!(history.navigate(&query, QueryMove::Word, false, true, false));
+        assert!(history.erase(&mut query, true, false));
+        assert_eq!(query, "  　 test ");
+        assert!(!history.revise(&mut query, Redo));
+    }
+
+    #[test]
+    fn joining_graphemes_across_an_edit_never_leaves_an_interior_caret() {
+        let mut history = QueryHistory::default();
+        let mut query = "👩💻!".to_owned();
+        history.set_cursor(&query, collapsed("👩".len()));
+        assert!(history.push(&mut query, '\u{200d}'));
+        assert_eq!(history.cursor(&query), collapsed("👩‍💻".len()));
+        assert!(history.backspace(&mut query));
+        assert_eq!(query, "!");
+        let mut query = "🇦-🇧!".to_owned();
+        history.set_cursor(&query, collapsed("🇦".len()));
+        assert!(history.erase(&mut query, true, false));
+        assert_eq!(history.cursor(&query), collapsed("🇦🇧".len()));
+        assert!(history.backspace(&mut query));
+        assert_eq!(query, "!");
+    }
+
+    #[test]
+    fn length_cap_allows_replacement_and_refusals_do_not_truncate_redo() {
+        let mut history = QueryHistory::default();
+        let mut query = "中".repeat(MAX_SHELL_QUERY_CHARS);
+        assert!(!history.push(&mut query, 'a'));
+        assert!(history.0.is_none());
+        assert!(history.navigate(&query, QueryMove::Character, false, true, false));
+        let selection = history.cursor(&query);
+        assert!(!history.push(&mut query, '\r'));
+        assert_eq!(history.cursor(&query), selection);
+        assert!(history.push(&mut query, 'a'));
+        assert_eq!(query.chars().count(), MAX_SHELL_QUERY_CHARS);
+        assert!(history.revise(&mut query, Undo));
+        assert_eq!(history.cursor(&query), selection);
+        history.navigate(&query, QueryMove::Edge, true, false, false);
+        assert!(!history.push(&mut query, 'b'));
+        assert!(!history.erase(&mut query, true, false));
+        assert!(history.revise(&mut query, Redo));
+        assert!(query.ends_with('a'));
     }
 
     #[test]

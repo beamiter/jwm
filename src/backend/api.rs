@@ -1849,6 +1849,14 @@ pub struct WallpaperRow {
     pub detail: String,
 }
 
+/// UTF-8 byte positions on grapheme boundaries in a non-secret search.
+/// Equal endpoints represent a caret. Direction matters when extending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemUiQueryCursor {
+    pub anchor: usize,
+    pub caret: usize,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1944,6 +1952,8 @@ pub struct SystemUiOverlay {
     pub touchpad_swipe_id: Option<u64>,
     /// The search field is selected for replace after a click in it.
     pub query_selected: bool,
+    /// Absent for the default position at the end and for masked text.
+    pub query_cursor: Option<SystemUiQueryCursor>,
     /// While the pointer is dragging the list scroll track, the thumb sits
     /// at this `0..=1` fraction instead of at the windowed-list position.
     pub scroll_drag_t: Option<f32>,
@@ -2149,6 +2159,8 @@ pub enum SystemUiHitTarget {
     Item(usize, f32),
     /// The search field. Not a row and not a dismiss: keep the caret there.
     Query,
+    /// The closest visible grapheme boundary in an editable query.
+    QueryAt(usize),
     /// Clear the search while retaining the active panel and keyboard focus.
     QueryClear,
     Prompt(PromptAction),

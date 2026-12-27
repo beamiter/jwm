@@ -2,8 +2,7 @@
 //! uses only the geometry accepted after a successful host submission.
 use crate::backend::api::{SystemUiButtonState, SystemUiHitTarget, SystemUiOverlay};
 use crate::backend::compositor_common::{
-    panel_scale::PanelSpace,
-    system_ui_panel::{Hit, HitGeometry},
+    panel_scale::PanelSpace, panel_text::QueryLayout, system_ui_panel::HitGeometry,
 };
 
 use std::sync::Arc;
@@ -19,6 +18,7 @@ pub(crate) struct PanelState {
 
 struct Presented {
     geometry: HitGeometry,
+    query: QueryLayout,
     space: Option<PanelSpace>,
     overlay: Arc<SystemUiOverlay>,
 }
@@ -47,6 +47,7 @@ impl PanelState {
                     next.selected = old.selected;
                     next.preview_focus = old.preview_focus;
                     next.query_selected = old.query_selected;
+                    next.query_cursor = old.query_cursor;
                     old == &next
                 });
         if !same_layout {
@@ -77,8 +78,8 @@ impl PanelState {
         true
     }
 
-    pub(crate) fn presented(&mut self, hit: Option<(u64, HitGeometry, Option<PanelSpace>)>) {
-        let Some((revision, geometry, space)) = hit else {
+    pub(crate) fn presented(&mut self, hit: Option<super::panel_render::PanelHit>) {
+        let Some((revision, geometry, space, query)) = hit else {
             self.presented = None;
             return;
         };
@@ -87,6 +88,7 @@ impl PanelState {
         }
         self.presented = self.overlay.clone().map(|overlay| Presented {
             geometry,
+            query,
             space,
             overlay,
         });
@@ -109,27 +111,9 @@ impl PanelState {
             },
             None => (x, y),
         };
-        match frame.geometry.panel_hit(x, y, Some(&frame.overlay)) {
-            Hit::Outside => SystemUiHitTarget::Outside,
-            Hit::Panel => SystemUiHitTarget::Panel,
-            Hit::Preview => SystemUiHitTarget::Preview,
-            Hit::Item(row, x) => SystemUiHitTarget::Item(row, x),
-            Hit::Query => SystemUiHitTarget::Query,
-            Hit::SwitcherApp => SystemUiHitTarget::SwitcherApp,
-            Hit::SwitcherGroup => SystemUiHitTarget::SwitcherGroup,
-            Hit::SnapRatio(ratio) => SystemUiHitTarget::SnapRatio(ratio),
-            Hit::Meeting(action) => SystemUiHitTarget::Meeting(action),
-            Hit::MovePin(action) => SystemUiHitTarget::MovePin(action),
-            Hit::QueryClear => SystemUiHitTarget::QueryClear,
-            Hit::Prompt(action) => SystemUiHitTarget::Prompt(action),
-            Hit::Calendar(action) => SystemUiHitTarget::Calendar(action),
-            Hit::Timeline(id, action) => SystemUiHitTarget::Timeline(id, action),
-            Hit::SearchScope(scope) => SystemUiHitTarget::SearchScope(scope),
-            Hit::PreviewAction(action) => SystemUiHitTarget::PreviewAction(action),
-            Hit::CopyClipboard(id, format) => SystemUiHitTarget::CopyClipboard(id, format),
-            Hit::Notice(button) => SystemUiHitTarget::Notice(button),
-            Hit::Scrollbar(t) => SystemUiHitTarget::Scrollbar(t),
-        }
+        frame
+            .geometry
+            .target(x, y, Some(&frame.overlay), &frame.query)
     }
 
     pub(crate) fn scroll_t(&self, y: f64) -> Option<f32> {
@@ -201,7 +185,7 @@ mod tests {
         panel.set_overlay(Some(overlay()));
         let revision = panel.revision;
         assert_eq!(panel.hit_test(50., 50.), SystemUiHitTarget::Unavailable);
-        panel.presented(Some((revision, geometry(), None)));
+        panel.presented(Some((revision, geometry(), None, Default::default())));
         assert!(matches!(
             panel.hit_test(50., 50.),
             SystemUiHitTarget::Item(0, _)
@@ -210,9 +194,9 @@ mod tests {
         next.items[0] = "Replacement".into();
         panel.set_overlay(Some(next));
         assert_eq!(panel.hit_test(50., 50.), SystemUiHitTarget::Unavailable);
-        panel.presented(Some((revision, geometry(), None)));
+        panel.presented(Some((revision, geometry(), None, Default::default())));
         assert_eq!(panel.hit_test(50., 50.), SystemUiHitTarget::Unavailable);
-        panel.presented(Some((panel.revision, geometry(), None)));
+        panel.presented(Some((panel.revision, geometry(), None, Default::default())));
         assert!(matches!(
             panel.hit_test(50., 50.),
             SystemUiHitTarget::Item(0, _)
@@ -225,7 +209,7 @@ mod tests {
     fn nested_panel_repainting_focus_preserves_hit_geometry_but_lock_retires_it() {
         let mut panel = PanelState::default();
         panel.set_overlay(Some(overlay()));
-        panel.presented(Some((panel.revision, geometry(), None)));
+        panel.presented(Some((panel.revision, geometry(), None, Default::default())));
         panel.set_hover(Some(1));
         panel.set_buttons(SystemUiButtonState {
             hovered: Some(crate::backend::api::SystemUiButton::QueryClear),
@@ -250,7 +234,12 @@ mod tests {
         let mut panel = PanelState::default();
         panel.set_overlay(Some(overlay()));
         let space = PanelSpace::new([-800., 100., 800., 600.], 2.).unwrap();
-        panel.presented(Some((panel.revision, geometry(), Some(space))));
+        panel.presented(Some((
+            panel.revision,
+            geometry(),
+            Some(space),
+            Default::default(),
+        )));
         assert!(matches!(
             panel.hit_test(-700., 200.),
             SystemUiHitTarget::Item(0, _)

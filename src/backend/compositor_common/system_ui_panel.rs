@@ -1153,6 +1153,7 @@ pub(crate) struct HitGeometry {
     /// than picking a list row or dismissing like a scrim click.
     side_preview: Option<Rect>,
     query_field: Option<Rect>,
+    query_origin: Option<f32>,
     query_clear: bool,
     footer_buttons: Option<FooterButtons>,
     clipboard_buttons: Option<ClipboardButtons>,
@@ -1198,6 +1199,43 @@ pub(crate) enum Hit {
 }
 
 impl HitGeometry {
+    /// Map the submitted geometry and the text painted with it to one
+    /// backend-neutral action, in the same logical space as the layout.
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+    pub(crate) fn target(
+        &self,
+        x: f64,
+        y: f64,
+        overlay: Option<&crate::backend::api::SystemUiOverlay>,
+        query: &super::panel_text::QueryLayout,
+    ) -> crate::backend::api::SystemUiHitTarget {
+        use crate::backend::api::SystemUiHitTarget as Target;
+        match self.panel_hit(x, y, overlay) {
+            Hit::Outside => Target::Outside,
+            Hit::Panel => Target::Panel,
+            Hit::Preview => Target::Preview,
+            Hit::Item(row, x) => Target::Item(row, x),
+            Hit::Query => self
+                .query_origin
+                .and_then(|origin| query.nearest(x as f32 - origin))
+                .map_or(Target::Query, Target::QueryAt),
+            Hit::SwitcherApp => Target::SwitcherApp,
+            Hit::SwitcherGroup => Target::SwitcherGroup,
+            Hit::SnapRatio(ratio) => Target::SnapRatio(ratio),
+            Hit::Meeting(action) => Target::Meeting(action),
+            Hit::MovePin(action) => Target::MovePin(action),
+            Hit::QueryClear => Target::QueryClear,
+            Hit::Prompt(action) => Target::Prompt(action),
+            Hit::Calendar(action) => Target::Calendar(action),
+            Hit::Timeline(id, action) => Target::Timeline(id, action),
+            Hit::SearchScope(scope) => Target::SearchScope(scope),
+            Hit::PreviewAction(action) => Target::PreviewAction(action),
+            Hit::CopyClipboard(id, format) => Target::CopyClipboard(id, format),
+            Hit::Notice(button) => Target::Notice(button),
+            Hit::Scrollbar(t) => Target::Scrollbar(t),
+        }
+    }
+
     pub(crate) fn for_switcher(geometry: &super::switcher_cards::Geometry) -> Self {
         let mut hit = Self::new(
             geometry.panel,
@@ -1244,6 +1282,7 @@ impl HitGeometry {
             row_icons: contents.row_icons,
             side_preview: None,
             query_field: contents.query_field,
+            query_origin: contents.query_text.map(|p| p[0]),
             query_clear: false,
             footer_buttons: None,
             clipboard_buttons: None,
@@ -3406,6 +3445,7 @@ mod query_clear_tests {
             row_icons: 0.0,
             side_preview: None,
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
+            query_origin: Some(22.),
             query_clear: false,
             footer_buttons: None,
             clipboard_buttons: None,

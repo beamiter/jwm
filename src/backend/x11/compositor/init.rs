@@ -1001,6 +1001,8 @@ impl<C: CompositorConnection> Compositor<C> {
             annotation_line_uniforms,
             hud_textures: [None; 4],
             sysui_textures: [None; crate::backend::compositor_common::panel_text::SLOTS],
+            sysui_query: Default::default(),
+            sysui_caret: Default::default(),
             sysui_text_dirty: true,
             sysui_detail_dirty: false,
             toast_stack: Default::default(),

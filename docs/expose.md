@@ -26,8 +26,12 @@ of matches and the total remaining windows in that opening set.
 For example, type `title:"Sales Report" -instance:personal` to find the
 report in a work window. Quotes keep the words together. A minus sign
 excludes any window matching the term. The [window switcher](window-switcher.md#find-a-window-while-switching)
-and [workspace grid](tags-overview.md#find-a-workspace) share the same
-`title:`, `class:` and `instance:` filters.
+and [workspace grid](tags-overview.md#find-a-workspace) share these fields
+and the [location and state filters](launcher.md#find-a-window-by-location-or-state).
+Try `screen:other is:urgent` for a window requesting attention on another
+display or `状态：浮动 -状态：画中画` to skip picture-in-picture windows
+when looking for a floating window. Only visible windows qualify, so
+`is:minimized` has no matches here.
 
 Click the search field, press `/`, or press `Ctrl+F` to begin with an empty
 query. These entry actions also let you search for a name starting with
