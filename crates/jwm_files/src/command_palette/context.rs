@@ -42,6 +42,7 @@ impl Scope {
             | "win.toggle-inspector"
             | "win.toggle-pane-focus"
             | "win.select-same-kind"
+            | "win.copy-item-name"
             | "win.open-folder-in-tab"
             | "win.folder-terminal"
             | "win.new-symlink"

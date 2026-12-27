@@ -142,11 +142,15 @@ fn browse_widgets(
     let nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     nav.add_css_class("jwm-toolbar-group");
     let back = gtk::Button::with_label("后退");
+    back.set_widget_name("jwm-files-comparison-back");
     back.set_sensitive(false);
     let forward = gtk::Button::with_label("前进");
+    forward.set_widget_name("jwm-files-comparison-forward");
     forward.set_sensitive(false);
     let up = gtk::Button::with_label("上一级");
+    up.set_widget_name("jwm-files-comparison-up");
     let reload = gtk::Button::with_label("刷新");
+    reload.set_widget_name("jwm-files-comparison-reload");
     for button in [&back, &forward, &up, &reload] {
         nav.append(button);
     }
@@ -545,27 +549,32 @@ fn browse_widgets(
             });
         }
     });
+    let row_targets = Rc::new(crate::drop_copy_ui::FolderRowTargets::default());
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.add_css_class("jwm-file-row");
-        let icon = gtk::Image::new();
-        icon.set_pixel_size(18);
-        icon.set_margin_start(10);
-        icon.set_can_target(false);
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_hexpand(true);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        label.set_margin_end(8);
-        label.set_margin_top(4);
-        label.set_margin_bottom(4);
-        row.append(&icon);
-        row.append(&label);
-        item.set_child(Some(&row));
+    factory.connect_setup({
+        let row_targets = row_targets.clone();
+        move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("jwm-file-row");
+            let icon = gtk::Image::new();
+            icon.set_pixel_size(18);
+            icon.set_margin_start(10);
+            icon.set_can_target(false);
+            let label = gtk::Label::new(None);
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            label.set_margin_end(8);
+            label.set_margin_top(4);
+            label.set_margin_bottom(4);
+            row.append(&icon);
+            row.append(&label);
+            row_targets.setup(item, &row);
+            item.set_child(Some(&row));
+        }
     });
     factory.connect_bind(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -595,68 +604,43 @@ fn browse_widgets(
             }
         }
     });
+    factory.connect_unbind({
+        let row_targets = row_targets.clone();
+        move |_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                row_targets.unbind(item);
+            }
+        }
+    });
+    factory.connect_teardown({
+        let row_targets = row_targets.clone();
+        move |_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                row_targets.teardown(item);
+            }
+        }
+    });
     let listing = gtk::ListView::new(Some(selection.clone()), Some(factory));
     listing.set_widget_name("jwm-files-comparison-list");
     listing.set_enable_rubberband(true);
-    // Single-clicking empty canvas in comparison clears selection cleanly.
     {
-        let empty_press = Rc::new(Cell::new(None::<(f64, f64)>));
-        let click = gtk::GestureClick::new();
-        click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        click.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let listing_press = listing.downgrade();
-        click.connect_pressed({
-            let empty_press = empty_press.clone();
-            move |gesture, count, x, y| {
-                if count != 1
-                    || gesture.current_event_state().intersects(
-                        gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
-                    )
-                {
-                    empty_press.set(None);
-                    return;
+        let state_drag = state.clone();
+        crate::drop_copy_ui::install_pane_drag_source(
+            &listing,
+            &model,
+            row_targets.clone(),
+            move || {
+                let st = state_drag.try_borrow().ok()?;
+                if st.pending.is_some() {
+                    return None;
                 }
-                let on_row = listing_press.upgrade().is_some_and(|list| {
-                    let mut hit = list.pick(x, y, gtk::PickFlags::DEFAULT);
-                    while let Some(widget) = hit {
-                        if widget.has_css_class("jwm-file-row") {
-                            return true;
-                        }
-                        if widget == *list.upcast_ref::<gtk::Widget>() {
-                            break;
-                        }
-                        hit = widget.parent();
-                    }
-                    false
-                });
-                empty_press.set((!on_row).then_some((x, y)));
-            }
-        });
-        let (listing_rel, selection_rel) = (listing.downgrade(), selection.downgrade());
-        click.connect_released(move |_, _, x, y| {
-            if let Some((px, py)) = empty_press.take()
-                && (x - px).hypot(y - py) < 8.0
-                && let (Some(list), Some(sel)) = (listing_rel.upgrade(), selection_rel.upgrade())
-            {
-                let mut hit = list.pick(x, y, gtk::PickFlags::DEFAULT);
-                let mut on_row = false;
-                while let Some(widget) = hit {
-                    if widget.has_css_class("jwm-file-row") {
-                        on_row = true;
-                        break;
-                    }
-                    if widget == *list.upcast_ref::<gtk::Widget>() {
-                        break;
-                    }
-                    hit = widget.parent();
-                }
-                if !on_row {
-                    sel.unselect_all();
-                    list.grab_focus();
-                }
-            }
-        });
-        listing.add_controller(click);
+                Some(crate::drop_copy_ui::PaneSnapshot {
+                    parent: st.parent.clone()?,
+                    path: st.path.clone(),
+                    rows: st.visible.clone(),
+                })
+            },
+        );
     }
     if crate::drop_copy_ui::available() {
         let state_drop = state.clone();
@@ -830,6 +814,519 @@ fn browse_widgets(
             }
         });
         pane.add_controller(side_buttons);
+
+        // Helpers shared by comparison keyboard shortcuts and right-click context menu.
+        let copy_selected_paths = Rc::new({
+            let (state, selection, copy_status, listing_weak) = (
+                state.clone(),
+                selection.clone(),
+                copy_status.clone(),
+                listing.downgrade(),
+            );
+            move || {
+                let Some(list_widget) = listing_weak.upgrade() else {
+                    return;
+                };
+                let selected = selection.selection();
+                let count = selected.size();
+                if count > COPY_BATCH_LIMIT as u64 {
+                    notice(
+                        &copy_status,
+                        &format!("一次最多复制 {COPY_BATCH_LIMIT} 个路径。"),
+                    );
+                    return;
+                }
+                let paths: Vec<PathBuf> = {
+                    let st = state.borrow();
+                    if st.pending.is_some() {
+                        return;
+                    }
+                    if count == 0 {
+                        vec![st.path.clone()]
+                    } else {
+                        selection::positions(&selected)
+                            .filter_map(|pos| {
+                                st.visible
+                                    .get(pos as usize)
+                                    .map(|entry| st.path.join(&entry.name))
+                            })
+                            .collect()
+                    }
+                };
+                crate::copy_ui::copy_paths_to_clipboard(&list_widget, &paths, &copy_status);
+            }
+        });
+        let copy_selected_names = Rc::new({
+            let (state, selection, copy_status, listing_weak) = (
+                state.clone(),
+                selection.clone(),
+                copy_status.clone(),
+                listing.downgrade(),
+            );
+            move || {
+                let Some(list_widget) = listing_weak.upgrade() else {
+                    return;
+                };
+                let selected = selection.selection();
+                let count = selected.size();
+                if count == 0 {
+                    notice(&copy_status, "请选择要复制名称的项目。");
+                    return;
+                }
+                if count > COPY_BATCH_LIMIT as u64 {
+                    notice(
+                        &copy_status,
+                        &format!("一次最多复制 {COPY_BATCH_LIMIT} 个名称。"),
+                    );
+                    return;
+                }
+                let names: Vec<String> = {
+                    let st = state.borrow();
+                    if st.pending.is_some() {
+                        return;
+                    }
+                    selection::positions(&selected)
+                        .filter_map(|pos| {
+                            st.visible
+                                .get(pos as usize)
+                                .map(|entry| jwm_file_core::display_native_name(&entry.name))
+                        })
+                        .collect()
+                };
+                if names.is_empty() {
+                    return;
+                }
+                WidgetExt::display(&list_widget)
+                    .clipboard()
+                    .set_text(&names.join("\n"));
+                notice(
+                    &copy_status,
+                    &if names.len() == 1 {
+                        "已复制名称。".to_string()
+                    } else {
+                        format!("已复制 {} 个名称。", names.len())
+                    },
+                );
+            }
+        });
+        let select_same_kind = Rc::new({
+            let (state, selection) = (state.clone(), selection.clone());
+            move || {
+                let anchor = selection.selected();
+                if anchor == gtk::INVALID_LIST_POSITION {
+                    return;
+                }
+                let matched = {
+                    let st = state.borrow();
+                    if st.pending.is_some() {
+                        return;
+                    }
+                    crate::selection_actions::same_kind_positions(&st.visible, anchor as usize)
+                };
+                if matched.is_empty() {
+                    return;
+                }
+                let next = gtk::Bitset::new_empty();
+                for pos in matched {
+                    next.add(pos);
+                }
+                let mask = gtk::Bitset::new_range(0, selection.n_items());
+                selection.set_selection(&next, &mask);
+            }
+        });
+        let open_selected_folders_in_tabs = Rc::new({
+            let (state, selection, listing_weak) =
+                (state.clone(), selection.clone(), listing.downgrade());
+            move || {
+                let Some(list_widget) = listing_weak.upgrade() else {
+                    return;
+                };
+                let selected = selection.selection();
+                let paths: Vec<PathBuf> = {
+                    let st = state.borrow();
+                    if st.pending.is_some() {
+                        return;
+                    }
+                    selection::positions(&selected)
+                        .filter_map(|pos| {
+                            let entry = st.visible.get(pos as usize)?;
+                            (entry.kind == FileKind::Directory).then(|| st.path.join(&entry.name))
+                        })
+                        .take(8)
+                        .collect()
+                };
+                for path in paths {
+                    let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                    let _ = WidgetExt::activate_action(
+                        &list_widget,
+                        "win.open-path-in-tab",
+                        Some(&bytes.to_variant()),
+                    );
+                }
+            }
+        });
+
+        // Keyboard shortcuts when comparison listing has focus.
+        let list_keys = gtk::EventControllerKey::new();
+        list_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        list_keys.connect_key_pressed({
+            let (selection, back, forward, up, reload) = (
+                selection.clone(),
+                back.downgrade(),
+                forward.downgrade(),
+                up.downgrade(),
+                reload.downgrade(),
+            );
+            let (copy_paths, copy_names, same_kind, open_folders) = (
+                copy_selected_paths.clone(),
+                copy_selected_names.clone(),
+                select_same_kind.clone(),
+                open_selected_folders_in_tabs.clone(),
+            );
+            move |_, key, _, modifiers| {
+                use gtk::gdk::{Key, ModifierType};
+                let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+                match (key, mods) {
+                    (Key::a | Key::A, ModifierType::CONTROL_MASK) => {
+                        selection.select_all();
+                        glib::Propagation::Stop
+                    }
+                    (Key::a | Key::A, m)
+                        if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
+                    {
+                        selection.unselect_all();
+                        glib::Propagation::Stop
+                    }
+                    (Key::m | Key::M, m)
+                        if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
+                    {
+                        same_kind();
+                        glib::Propagation::Stop
+                    }
+                    (Key::c | Key::C, m)
+                        if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
+                    {
+                        copy_paths();
+                        glib::Propagation::Stop
+                    }
+                    (Key::c | Key::C, m)
+                        if m == (ModifierType::CONTROL_MASK | ModifierType::ALT_MASK) =>
+                    {
+                        copy_names();
+                        glib::Propagation::Stop
+                    }
+                    (Key::r | Key::R, ModifierType::CONTROL_MASK) => {
+                        if let Some(btn) = reload.upgrade() {
+                            btn.emit_clicked();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    (Key::Return | Key::KP_Enter, ModifierType::CONTROL_MASK) => {
+                        open_folders();
+                        glib::Propagation::Stop
+                    }
+                    (Key::Left, ModifierType::ALT_MASK) => {
+                        if let Some(btn) = back.upgrade()
+                            && btn.is_sensitive()
+                        {
+                            btn.emit_clicked();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    (Key::Right, ModifierType::ALT_MASK) => {
+                        if let Some(btn) = forward.upgrade()
+                            && btn.is_sensitive()
+                        {
+                            btn.emit_clicked();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    (Key::Up, ModifierType::ALT_MASK) => {
+                        if let Some(btn) = up.upgrade() {
+                            btn.emit_clicked();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    (Key::BackSpace, m) if m.is_empty() => {
+                        if let Some(btn) = up.upgrade() {
+                            btn.emit_clicked();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
+                }
+            }
+        });
+        listing.add_controller(list_keys);
+
+        // Right-click context menu on comparison list rows and empty canvas.
+        let active_menu: Rc<RefCell<Option<gtk::PopoverMenu>>> = Rc::new(RefCell::new(None));
+        listing.connect_destroy({
+            let active_menu = active_menu.clone();
+            move |_| {
+                if let Some(popover) = active_menu.borrow_mut().take() {
+                    popover.unparent();
+                }
+            }
+        });
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(gtk::gdk::BUTTON_SECONDARY);
+        right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        right_click.connect_pressed({
+            let (state, selection, row_targets, listing_weak, copy_status, active_menu) = (
+                state.clone(),
+                selection.clone(),
+                row_targets.clone(),
+                listing.downgrade(),
+                copy_status.clone(),
+                active_menu,
+            );
+            let (copy_to_main, compare, reload, sync_main, open_tab, filter_toggle) = (
+                copy_to_main.downgrade(),
+                compare.downgrade(),
+                reload.downgrade(),
+                sync_main.downgrade(),
+                open_tab.downgrade(),
+                filter_toggle.downgrade(),
+            );
+            let (copy_paths, copy_names, same_kind, open_folders) = (
+                copy_selected_paths.clone(),
+                copy_selected_names.clone(),
+                select_same_kind.clone(),
+                open_selected_folders_in_tabs.clone(),
+            );
+            move |gesture, _, x, y| {
+                let Some(list_widget) = listing_weak.upgrade() else {
+                    return;
+                };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                list_widget.grab_focus();
+                let hit_pos = row_targets
+                    .at(list_widget.upcast_ref(), x, y)
+                    .map(|item| item.position());
+                if let Some(pos) = hit_pos
+                    && !selection.is_selected(pos)
+                {
+                    selection.select_item(pos, true);
+                }
+                let selected = selection.selection();
+                let count = selected.size();
+                let menu = gio::Menu::new();
+                let group = gio::SimpleActionGroup::new();
+
+                if hit_pos.is_some() && count > 0 {
+                    let (single_kind, any_folder, single_pos) = {
+                        let st = state.borrow();
+                        let mut single_kind = None;
+                        let mut any_folder = false;
+                        let mut first_pos = None;
+                        for pos in selection::positions(&selected) {
+                            if first_pos.is_none() {
+                                first_pos = Some(pos);
+                            }
+                            if let Some(entry) = st.visible.get(pos as usize) {
+                                if count == 1 {
+                                    single_kind = Some(entry.kind);
+                                }
+                                if entry.kind == FileKind::Directory {
+                                    any_folder = true;
+                                }
+                            }
+                        }
+                        (single_kind, any_folder, first_pos)
+                    };
+                    let primary_sec = gio::Menu::new();
+                    if single_kind == Some(FileKind::Directory)
+                        && let Some(pos) = single_pos
+                    {
+                        let act = gio::SimpleAction::new("open-folder", None);
+                        let lw = list_widget.downgrade();
+                        act.connect_activate(move |_, _| {
+                            if let Some(lw) = lw.upgrade() {
+                                lw.emit_by_name::<()>("activate", &[&pos]);
+                            }
+                        });
+                        group.add_action(&act);
+                        primary_sec.append(Some("进入目录"), Some("comp.open-folder"));
+                    }
+                    if any_folder {
+                        let act = gio::SimpleAction::new("open-in-tab", None);
+                        let f = open_folders.clone();
+                        act.connect_activate(move |_, _| f());
+                        group.add_action(&act);
+                        primary_sec.append(
+                            Some(if count == 1 {
+                                "在新标签页打开"
+                            } else {
+                                "在新标签页打开选中文件夹"
+                            }),
+                            Some("comp.open-in-tab"),
+                        );
+                    }
+                    if copy_to_main.upgrade().is_some_and(|b| b.is_sensitive()) {
+                        let act = gio::SimpleAction::new("copy-to-main", None);
+                        let btn = copy_to_main.clone();
+                        act.connect_activate(move |_, _| {
+                            if let Some(btn) = btn.upgrade()
+                                && btn.is_sensitive()
+                            {
+                                btn.emit_clicked();
+                            }
+                        });
+                        group.add_action(&act);
+                        let label = if count > 1 {
+                            format!("复制到主栏（{count} 项）")
+                        } else {
+                            "复制到主栏".to_string()
+                        };
+                        primary_sec.append(Some(&label), Some("comp.copy-to-main"));
+                    }
+                    if single_kind == Some(FileKind::Regular) {
+                        let act = gio::SimpleAction::new("compare", None);
+                        let btn = compare.clone();
+                        act.connect_activate(move |_, _| {
+                            if let Some(btn) = btn.upgrade() {
+                                btn.emit_clicked();
+                            }
+                        });
+                        group.add_action(&act);
+                        primary_sec.append(Some("与主栏比较文件内容"), Some("comp.compare"));
+                    }
+                    if primary_sec.n_items() > 0 {
+                        menu.append_section(None, &primary_sec);
+                    }
+
+                    let copy_sec = gio::Menu::new();
+                    if count <= COPY_BATCH_LIMIT as u64 {
+                        let act_path = gio::SimpleAction::new("copy-path", None);
+                        let cp = copy_paths.clone();
+                        act_path.connect_activate(move |_, _| cp());
+                        group.add_action(&act_path);
+                        copy_sec.append(Some("复制完整路径"), Some("comp.copy-path"));
+
+                        let act_name = gio::SimpleAction::new("copy-name", None);
+                        let cn = copy_names.clone();
+                        act_name.connect_activate(move |_, _| cn());
+                        group.add_action(&act_name);
+                        copy_sec.append(Some("复制名称"), Some("comp.copy-name"));
+                    }
+                    if count == 1 {
+                        let act_same = gio::SimpleAction::new("select-same-kind", None);
+                        let sk = same_kind.clone();
+                        act_same.connect_activate(move |_, _| sk());
+                        group.add_action(&act_same);
+                        copy_sec.append(Some("选择同类型/扩展名"), Some("comp.select-same-kind"));
+                    }
+                    if copy_sec.n_items() > 0 {
+                        menu.append_section(None, &copy_sec);
+                    }
+                } else {
+                    let dir_sec = gio::Menu::new();
+                    let act_reload = gio::SimpleAction::new("reload", None);
+                    let r = reload.clone();
+                    act_reload.connect_activate(move |_, _| {
+                        if let Some(btn) = r.upgrade() {
+                            btn.emit_clicked();
+                        }
+                    });
+                    group.add_action(&act_reload);
+                    dir_sec.append(Some("刷新对照目录"), Some("comp.reload"));
+
+                    let act_sync = gio::SimpleAction::new("sync-main", None);
+                    let s = sync_main.clone();
+                    act_sync.connect_activate(move |_, _| {
+                        if let Some(btn) = s.upgrade() {
+                            btn.emit_clicked();
+                        }
+                    });
+                    group.add_action(&act_sync);
+                    dir_sec.append(Some("同步到主栏当前目录"), Some("comp.sync-main"));
+
+                    let act_tab = gio::SimpleAction::new("open-dir-in-tab", None);
+                    let t = open_tab.clone();
+                    act_tab.connect_activate(move |_, _| {
+                        if let Some(btn) = t.upgrade() {
+                            btn.emit_clicked();
+                        }
+                    });
+                    group.add_action(&act_tab);
+                    dir_sec.append(Some("在新标签页打开此目录"), Some("comp.open-dir-in-tab"));
+
+                    let act_filter = gio::SimpleAction::new("filter", None);
+                    let ft = filter_toggle.clone();
+                    act_filter.connect_activate(move |_, _| {
+                        if let Some(btn) = ft.upgrade() {
+                            btn.set_active(true);
+                        }
+                    });
+                    group.add_action(&act_filter);
+                    dir_sec.append(Some("按名称筛选（Ctrl+F）"), Some("comp.filter"));
+
+                    let act_dir_path = gio::SimpleAction::new("copy-dir-path", None);
+                    let (st_c, status_c, lw_c) =
+                        (state.clone(), copy_status.clone(), list_widget.downgrade());
+                    act_dir_path.connect_activate(move |_, _| {
+                        if let Some(lw) = lw_c.upgrade() {
+                            let p = st_c.borrow().path.clone();
+                            crate::copy_ui::copy_paths_to_clipboard(&lw, &[p], &status_c);
+                        }
+                    });
+                    group.add_action(&act_dir_path);
+                    dir_sec.append(Some("复制当前目录路径"), Some("comp.copy-dir-path"));
+                    menu.append_section(None, &dir_sec);
+                }
+
+                let sel_sec = gio::Menu::new();
+                let act_all = gio::SimpleAction::new("select-all", None);
+                let sel_all = selection.clone();
+                act_all.connect_activate(move |_, _| {
+                    sel_all.select_all();
+                });
+                group.add_action(&act_all);
+                sel_sec.append(Some("全选（Ctrl+A）"), Some("comp.select-all"));
+                if count > 0 {
+                    let act_clear = gio::SimpleAction::new("clear-selection", None);
+                    let sel_clear = selection.clone();
+                    act_clear.connect_activate(move |_, _| {
+                        sel_clear.unselect_all();
+                    });
+                    group.add_action(&act_clear);
+                    sel_sec.append(
+                        Some("清除选择（Ctrl+Shift+A）"),
+                        Some("comp.clear-selection"),
+                    );
+                }
+                menu.append_section(None, &sel_sec);
+
+                if let Some(old) = active_menu.borrow_mut().take() {
+                    old.unparent();
+                }
+                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                popover.set_widget_name("jwm-files-comparison-menu");
+                popover.set_parent(&list_widget);
+                popover.set_has_arrow(false);
+                popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                popover.insert_action_group("comp", Some(&group));
+                let active_menu_closed = active_menu.clone();
+                popover.connect_closed(move |p| {
+                    let weak = p.downgrade();
+                    let active_menu = active_menu_closed.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(p) = weak.upgrade() {
+                            if active_menu.borrow().as_ref() == Some(&p) {
+                                active_menu.borrow_mut().take();
+                            }
+                            if p.parent().is_some() {
+                                p.unparent();
+                            }
+                        }
+                    });
+                });
+                active_menu.replace(Some(popover.clone()));
+                popover.popup();
+            }
+        });
+        listing.add_controller(right_click);
     }
     let navigate = |destination: Destination,
                     state: &Rc<RefCell<State>>,
@@ -1215,6 +1712,19 @@ pub(super) fn focus_filter_if_active(window: &impl IsA<gtk::Window>) -> bool {
     {
         entry.grab_focus();
         entry.select_region(0, -1);
+    }
+    true
+}
+
+pub(super) fn trigger_button_if_active(window: &impl IsA<gtk::Window>, button_name: &str) -> bool {
+    let Some(pane) = focused_pane(window) else {
+        return false;
+    };
+    if let Some(btn) =
+        find_descendant_by_name(&pane, button_name).and_then(|w| w.downcast::<gtk::Button>().ok())
+        && btn.is_sensitive()
+    {
+        btn.emit_clicked();
     }
     true
 }

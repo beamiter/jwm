@@ -31,8 +31,21 @@ struct DraggedItem {
     kind: FileKind,
 }
 
+pub(super) struct PaneSnapshot {
+    pub(super) parent: Arc<DirectoryHandle>,
+    pub(super) path: PathBuf,
+    pub(super) rows: Arc<Vec<FileEntry>>,
+}
+
+type PaneSnapshotFn = Rc<dyn Fn() -> Option<PaneSnapshot>>;
+
+enum DragOrigin {
+    Browser(Weak<RefCell<crate::Browser>>),
+    ExternalPane(PaneSnapshotFn),
+}
+
 struct Pending {
-    view: Weak<RefCell<crate::Browser>>,
+    origin: DragOrigin,
     selection: Option<glib::WeakRef<gtk::MultiSelection>>,
     rows: Arc<Vec<FileEntry>>,
     items: Vec<DraggedItem>,
@@ -73,7 +86,7 @@ impl Pending {
             });
         }
         (!items.is_empty()).then_some(Self {
-            view: Rc::downgrade(state),
+            origin: DragOrigin::Browser(Rc::downgrade(state)),
             selection: Some(selection.downgrade()),
             rows: browser.entries.clone(),
             items,
@@ -147,7 +160,7 @@ impl Pending {
                 }
                 if all_valid && !items.is_empty() {
                     return Some(Self {
-                        view: Rc::downgrade(state),
+                        origin: DragOrigin::Browser(Rc::downgrade(state)),
                         selection: None,
                         rows: browser.entries.clone(),
                         items,
@@ -178,7 +191,7 @@ impl Pending {
             return None;
         }
         Some(Self {
-            view: Rc::downgrade(state),
+            origin: DragOrigin::Browser(Rc::downgrade(state)),
             selection: selection.map(|selection| selection.downgrade()),
             rows: browser.entries.clone(),
             items: vec![DraggedItem {
@@ -194,14 +207,78 @@ impl Pending {
         })
     }
 
+    fn capture_pane_drag(
+        snapshot_fn: &PaneSnapshotFn,
+        index: u32,
+        selection: &gtk::MultiSelection,
+        bound: (&crate::row_model::FileRowModel, &glib::Object),
+        was_selected: bool,
+        preserved: Option<&gtk::Bitset>,
+    ) -> Option<Self> {
+        let snap = snapshot_fn()?;
+        let (model, bound_obj) = bound;
+        if !model.represents(&snap.rows) || model.item(index).as_ref() != Some(bound_obj) {
+            return None;
+        }
+        let active_bitset = if was_selected {
+            preserved
+                .filter(|bitset| bitset.size() > 1 && bitset.contains(index))
+                .cloned()
+                .or_else(|| {
+                    let current = selection.selection();
+                    (current.size() > 1 && current.contains(index)).then_some(current)
+                })
+        } else {
+            None
+        };
+        let mut indices: Vec<u32> = if let Some(selected) = active_bitset {
+            let count = selected.size();
+            if count > 1 && count <= COPY_BATCH_LIMIT as u64 {
+                crate::selection::positions(&selected).collect()
+            } else {
+                vec![index]
+            }
+        } else {
+            vec![index]
+        };
+        if let Some(pos) = indices.iter().position(|&candidate| candidate == index) {
+            indices.swap(0, pos);
+        }
+        let mut items = Vec::with_capacity(indices.len());
+        for item_index in indices {
+            let entry = snap.rows.get(item_index as usize)?;
+            if !matches!(entry.kind, FileKind::Regular | FileKind::Directory) {
+                return None;
+            }
+            items.push(DraggedItem {
+                index: item_index,
+                kind: entry.kind,
+                source: copy_ui::StashedCopy {
+                    parent: snap.parent.clone(),
+                    path: snap.path.clone(),
+                    name: entry.name.clone(),
+                    identity: entry.identity?,
+                },
+            });
+        }
+        (!items.is_empty()).then_some(Self {
+            origin: DragOrigin::ExternalPane(Rc::clone(snapshot_fn)),
+            selection: None,
+            rows: snap.rows,
+            items,
+        })
+    }
+
     fn still_current_in_other_window(&self, target: &Shared) -> bool {
-        !self.view.ptr_eq(&Rc::downgrade(target)) && self.still_current()
+        match &self.origin {
+            DragOrigin::Browser(view) => {
+                !view.ptr_eq(&Rc::downgrade(target)) && self.still_current()
+            }
+            DragOrigin::ExternalPane(_) => self.still_current(),
+        }
     }
 
     fn still_current(&self) -> bool {
-        let Some(view) = self.view.upgrade() else {
-            return false;
-        };
         if self.selection.as_ref().is_some_and(|selected| {
             selected.upgrade().is_none_or(|selected| {
                 let current = selected.selection();
@@ -211,18 +288,30 @@ impl Pending {
         }) {
             return false;
         }
-        let Ok(browser) = view.try_borrow() else {
-            return false;
-        };
         let first = self.primary();
-        browser.pending.is_none()
-            && !browser.dialog_open
-            && Arc::ptr_eq(&browser.entries, &self.rows)
-            && browser.path() == &first.source.path
-            && browser
-                .parent
-                .as_ref()
-                .is_some_and(|parent| Arc::ptr_eq(parent, &first.source.parent))
+        match &self.origin {
+            DragOrigin::Browser(view) => {
+                let Some(view) = view.upgrade() else {
+                    return false;
+                };
+                let Ok(browser) = view.try_borrow() else {
+                    return false;
+                };
+                browser.pending.is_none()
+                    && !browser.dialog_open
+                    && Arc::ptr_eq(&browser.entries, &self.rows)
+                    && browser.path() == &first.source.path
+                    && browser
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| Arc::ptr_eq(parent, &first.source.parent))
+            }
+            DragOrigin::ExternalPane(snapshot_fn) => snapshot_fn().is_some_and(|snap| {
+                Arc::ptr_eq(&snap.rows, &self.rows)
+                    && snap.path == first.source.path
+                    && Arc::ptr_eq(&snap.parent, &first.source.parent)
+            }),
+        }
     }
 
     fn into_sources(self) -> Vec<(copy_ui::StashedCopy, FileKind)> {
@@ -599,6 +688,170 @@ fn install_view_source(
         }
     });
     view.add_controller(middle);
+}
+
+/// Enable rubber-band-friendly multi-file drag-and-drop and empty-canvas click
+/// clear on an independent file pane (such as the comparison dual-pane).
+pub(super) fn install_pane_drag_source(
+    view: &gtk::ListView,
+    model: &crate::row_model::FileRowModel,
+    rows: Rc<FolderRowTargets>,
+    snapshot: impl Fn() -> Option<PaneSnapshot> + 'static,
+) {
+    let snapshot: PaneSnapshotFn = Rc::new(snapshot);
+    let view_widget = view.upcast_ref::<gtk::Widget>();
+    let hit = Rc::new({
+        let (view, model) = (view_widget.downgrade(), model.downgrade());
+        move |x, y| {
+            let view = view.upgrade().filter(|view| view.is_mapped())?;
+            let model = model.upgrade()?;
+            let selection = view
+                .property::<Option<gtk::SelectionModel>>("model")
+                .and_downcast::<gtk::MultiSelection>()?;
+            let item = rows.at(&view, x, y)?;
+            let bound = item.item()?;
+            let index = item.position();
+            (selection.model().as_ref() == Some(model.upcast_ref())
+                && model.item(index).as_ref() == Some(&bound))
+            .then_some((index, bound, selection, item))
+        }
+    });
+
+    let pressed = Rc::new(glib::WeakRef::<glib::Object>::new());
+    let was_selected = Rc::new(Cell::new(false));
+    let pressed_selection = Rc::new(RefCell::new(None::<gtk::Bitset>));
+    let empty_press = Rc::new(Cell::new(None::<(f64, f64)>));
+    let activate = Rc::new(Cell::new(false));
+    let source = install_source(view_widget, {
+        let (snapshot, model, view_weak) = (snapshot, model.downgrade(), view_widget.downgrade());
+        let (pressed, was_selected, pressed_selection, empty_press, activate, hit) = (
+            pressed.clone(),
+            was_selected.clone(),
+            pressed_selection.clone(),
+            empty_press.clone(),
+            activate.clone(),
+            hit.clone(),
+        );
+        move |source, x, y| {
+            activate.set(false);
+            empty_press.set(None);
+            if source
+                .current_event_state()
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            {
+                pressed_selection.borrow_mut().take();
+                return None;
+            }
+            let (index, bound, selection, item) = hit(x, y)?;
+            if pressed.upgrade().as_ref() != Some(&bound) {
+                pressed_selection.borrow_mut().take();
+                return None;
+            }
+            if !was_selected.get()
+                && let Some(view) = view_weak.upgrade()
+                && !pointer_on_list_drag_content(&view, &item, x)
+            {
+                pressed_selection.borrow_mut().take();
+                return None;
+            }
+            let preserved = pressed_selection.borrow_mut().take();
+            let pending = Pending::capture_pane_drag(
+                &snapshot,
+                index,
+                &selection,
+                (&model.upgrade()?, &bound),
+                was_selected.get(),
+                preserved.as_ref(),
+            )?;
+            if let Some(preserved) = preserved
+                && pending.items.len() > 1
+            {
+                let mask = gtk::Bitset::new_range(0, selection.n_items());
+                selection.set_selection(&preserved, &mask);
+            } else if !was_selected.get() && !selection.is_selected(index) {
+                selection.set_selected(index);
+            }
+            pending.still_current().then_some(pending)
+        }
+    });
+    source.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed({
+        let (pressed, was_selected, pressed_selection, empty_press, activate, hit) = (
+            pressed.clone(),
+            was_selected.clone(),
+            pressed_selection.clone(),
+            empty_press.clone(),
+            activate.clone(),
+            hit.clone(),
+        );
+        move |click, count, x, y| {
+            let modifiers = click.current_event_state();
+            if let Some((index, bound, selection, _)) = hit(x, y) {
+                empty_press.set(None);
+                let selected_now = selection.is_selected(index);
+                was_selected.set(selected_now);
+                let current = selection.selection();
+                if count == 1
+                    && selected_now
+                    && current.size() > 1
+                    && !modifiers
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                {
+                    pressed_selection.replace(Some(current.copy()));
+                } else {
+                    pressed_selection.replace(None);
+                }
+                let double_click = count == 2
+                    && pressed.upgrade().as_ref() == Some(&bound)
+                    && !modifiers.intersects(
+                        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+                    );
+                pressed.set(Some(&bound));
+                activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
+            } else {
+                was_selected.set(false);
+                pressed_selection.replace(None);
+                pressed.set(None);
+                activate.set(false);
+                if count == 1
+                    && !modifiers
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                {
+                    empty_press.set(Some((x, y)));
+                } else {
+                    empty_press.set(None);
+                }
+            }
+        }
+    });
+    click.connect_released(move |click, _, x, y| {
+        pressed_selection.borrow_mut().take();
+        if activate.replace(false)
+            && let Some((index, bound, _, _)) = hit(x, y)
+            && pressed.upgrade().as_ref() == Some(&bound)
+            && let Some(view) = click.widget()
+        {
+            view.emit_by_name::<()>("activate", &[&index]);
+            return;
+        }
+        if let Some((px, py)) = empty_press.take()
+            && (x - px).hypot(y - py) < 8.0
+            && hit(x, y).is_none()
+            && let Some(view) = click.widget()
+            && let Some(selection) = view
+                .property::<Option<gtk::SelectionModel>>("model")
+                .and_downcast::<gtk::MultiSelection>()
+        {
+            selection.unselect_all();
+            view.grab_focus();
+        }
+    });
+    view_widget.add_controller(click.clone());
+    click.group_with(&source);
 }
 
 #[derive(Default)]

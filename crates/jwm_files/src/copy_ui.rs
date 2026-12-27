@@ -296,6 +296,51 @@ fn pending_cut(buffer: &CopyBuffer) -> bool {
     )
 }
 
+pub(crate) fn copy_paths_to_clipboard(
+    widget: &impl IsA<gtk::Widget>,
+    paths: &[PathBuf],
+    status: &gtk::Label,
+) {
+    if paths.is_empty() {
+        notice(status, "请选择要复制路径的项目。");
+        return;
+    }
+    if paths.len() == 1 {
+        let (text, uri) = crate::native_path::path_text(&paths[0]);
+        gtk::prelude::WidgetExt::display(widget)
+            .clipboard()
+            .set_text(&text);
+        notice(
+            status,
+            if uri {
+                "已复制文件 URI，保留完整路径。"
+            } else {
+                "已复制完整路径。"
+            },
+        );
+        return;
+    }
+    let mut lines = Vec::with_capacity(paths.len());
+    let mut any_uri = false;
+    for path in paths {
+        let (text, uri) = crate::native_path::path_text(path);
+        any_uri |= uri;
+        lines.push(text);
+    }
+    let joined = lines.join("\n");
+    gtk::prelude::WidgetExt::display(widget)
+        .clipboard()
+        .set_text(&joined);
+    notice(
+        status,
+        &if any_uri {
+            format!("已复制 {} 个路径（含文件 URI 编码）。", paths.len())
+        } else {
+            format!("已复制 {} 个完整路径。", paths.len())
+        },
+    );
+}
+
 fn copy_path(
     window: &gtk::ApplicationWindow,
     state: &Shared,
@@ -332,42 +377,59 @@ fn copy_path(
             })
             .collect()
     };
-    if paths.is_empty() {
-        notice(status, "请选择要复制路径的项目。");
+    copy_paths_to_clipboard(window, &paths, status);
+}
+
+fn copy_name(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    selection: &gtk::MultiSelection,
+    status: &gtk::Label,
+) {
+    if crate::comparison::has_focus(window) {
         return;
     }
-    if paths.len() == 1 {
-        let (text, uri) = crate::native_path::path_text(&paths[0]);
-        gtk::prelude::WidgetExt::display(window)
-            .clipboard()
-            .set_text(&text);
+    let selected = selection.selection();
+    let count = selected.size();
+    if count == 0 {
+        notice(status, "请选择要复制名称的项目。");
+        return;
+    }
+    if count > jwm_file_core::COPY_BATCH_LIMIT as u64 {
         notice(
             status,
-            if uri {
-                "已复制文件 URI，保留完整路径。"
-            } else {
-                "已复制完整路径。"
-            },
+            &format!("一次最多复制 {} 个名称。", jwm_file_core::COPY_BATCH_LIMIT),
         );
         return;
     }
-    let mut lines = Vec::with_capacity(paths.len());
-    let mut any_uri = false;
-    for path in &paths {
-        let (text, uri) = crate::native_path::path_text(path);
-        any_uri |= uri;
-        lines.push(text);
+    let names: Vec<String> = {
+        let browser = state.borrow();
+        if browser.pending.is_some() || browser.dialog_open || browser.parent.is_none() {
+            return;
+        }
+        selection::positions(&selected)
+            .filter_map(|pos| {
+                browser
+                    .entries
+                    .get(pos as usize)
+                    .map(|entry| jwm_file_core::display_native_name(&entry.name))
+            })
+            .collect()
+    };
+    if names.is_empty() {
+        notice(status, "请选择要复制名称的项目。");
+        return;
     }
-    let joined = lines.join("\n");
+    let joined = names.join("\n");
     gtk::prelude::WidgetExt::display(window)
         .clipboard()
         .set_text(&joined);
     notice(
         status,
-        &if any_uri {
-            format!("已复制 {} 个路径（含文件 URI 编码）。", paths.len())
+        &if names.len() == 1 {
+            "已复制名称。".to_string()
         } else {
-            format!("已复制 {} 个完整路径。", paths.len())
+            format!("已复制 {} 个名称。", names.len())
         },
     );
 }
@@ -3083,6 +3145,7 @@ pub(super) fn install(
         ("duplicate-file", "创建副本（Ctrl+Shift+D）"),
         ("cut-file", "剪切选中项目（Ctrl+X）"),
         ("copy-item-path", "复制完整路径（Ctrl+Shift+C）"),
+        ("copy-item-name", "复制名称（Ctrl+Alt+C）"),
         ("paste-file", "粘贴到当前目录（Ctrl+V）"),
         ("paste-as-copy", "粘贴为副本（Ctrl+Shift+V）"),
         ("paste-with-record", "粘贴并保留复制记录"),
@@ -3135,6 +3198,8 @@ pub(super) fn install(
                     remote.copy_address(&window.clipboard());
                 }
                 "copy-item-path" => copy_path(&window, &state, &selection, &status),
+                "copy-item-name" if remote.location().is_some() => {}
+                "copy-item-name" => copy_name(&window, &state, &selection, &status),
                 "paste-file" => paste_files(
                     &window,
                     &state,
@@ -3222,7 +3287,11 @@ pub(super) fn install(
         }
         let delete = matches!(key, Key::Delete | Key::KP_Delete)
             && (modifiers - ModifierType::LOCK_MASK).is_empty();
+        let copy_name_key = matches!(key, Key::c | Key::C)
+            && modifiers.contains(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK)
+            && !modifiers.intersects(ModifierType::SHIFT_MASK | ModifierType::SUPER_MASK);
         if !delete
+            && !copy_name_key
             && (!modifiers.contains(ModifierType::CONTROL_MASK)
                 || modifiers.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK))
         {
@@ -3231,6 +3300,7 @@ pub(super) fn install(
         let shifted = modifiers.contains(ModifierType::SHIFT_MASK);
         let action = match (key, shifted) {
             (Key::Delete | Key::KP_Delete, false) if delete => "win.move-to-home-trash",
+            (Key::c | Key::C, false) if copy_name_key => "win.copy-item-name",
             (Key::c | Key::C, true) => "win.copy-item-path",
             (Key::d | Key::D, true) => "win.duplicate-file",
             (Key::c, false) => "win.copy-file",

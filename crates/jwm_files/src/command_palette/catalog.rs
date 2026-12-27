@@ -218,6 +218,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.copy-item-path",
     },
     StaticCommand {
+        title: "复制名称",
+        english: "Copy item name",
+        category: "文件",
+        icon: "edit-copy-symbolic",
+        shortcut: Some("Ctrl+Alt+C"),
+        keywords: "copy name filename basename 名称 文件名 剪贴板",
+        action: "win.copy-item-name",
+    },
+    StaticCommand {
         title: "移到回收站",
         english: "Move to trash",
         category: "文件",

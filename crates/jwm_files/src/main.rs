@@ -2628,7 +2628,13 @@ fn open_window_for_tabs(
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let action = gio::SimpleAction::new("up", None);
         let remote = remote.clone();
+        let window_ref = window.downgrade();
         action.connect_activate(move |_, _| {
+            if window_ref.upgrade().is_some_and(|w| {
+                comparison::trigger_button_if_active(&w, "jwm-files-comparison-up")
+            }) {
+                return;
+            }
             if state.borrow().in_knowledge() {
                 return;
             }
@@ -2652,6 +2658,11 @@ fn open_window_for_tabs(
         let remote = remote.clone();
         let window_ref = window.downgrade();
         action.connect_activate(move |_, _| {
+            if window_ref.upgrade().is_some_and(|w| {
+                comparison::trigger_button_if_active(&w, "jwm-files-comparison-reload")
+            }) {
+                return;
+            }
             if state.borrow().in_knowledge() {
                 if let Some(window) = window_ref.upgrade() {
                     let _ = gtk::prelude::WidgetExt::activate_action(
@@ -2869,7 +2880,19 @@ fn open_window_for_tabs(
         let action = gtk::gio::SimpleAction::new(name, None);
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let remote = remote.clone();
+        let window_ref = window.downgrade();
         action.connect_activate(move |_, _| {
+            let comp_btn = if is_back {
+                "jwm-files-comparison-back"
+            } else {
+                "jwm-files-comparison-forward"
+            };
+            if window_ref
+                .upgrade()
+                .is_some_and(|w| comparison::trigger_button_if_active(&w, comp_btn))
+            {
+                return;
+            }
             if state.borrow().in_knowledge() {
                 return;
             }

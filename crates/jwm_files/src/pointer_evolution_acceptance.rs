@@ -880,6 +880,7 @@ fn native_files_round2_multi_path_tab_tree_drop_folder_menu_and_pane_focus() {
         },
         "entered 00-child",
     );
+    pump_for(120);
     let tree_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-tree-list");
     let tree_workspace_label = visible_label(tree_list.upcast_ref(), "workspace")
         .expect("workspace folder visible in directory tree");
@@ -893,7 +894,9 @@ fn native_files_round2_multi_path_tab_tree_drop_folder_menu_and_pane_focus() {
     pump_for(60);
     xd(&["mousedown", "1"]);
     pump_for(180);
-    move_to(cx + 28, cy);
+    move_to(cx + 14, cy);
+    pump_for(40);
+    move_to(cx + 32, cy);
     until(|| list_drag.drag().is_some(), "tree drag started");
     move_to(rx, ry);
     pump_for(160);
@@ -1262,6 +1265,320 @@ fn native_files_round3_comparison_rubberband_filter_bidirectional_copy_and_same_
 
     println!(
         "GTK4 X11 round3 pointer evolution acceptance passed: Ctrl+Shift+M same-kind selection, comparison rubber-band + empty click clear, comparison Ctrl+F live filter, and bidirectional multi-item pane copy"
+    );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("workspace");
+    let source_pane = home.join("source-pane");
+    let child_dir = source_pane.join("00-child-dir");
+    for dir in [&home, &state_dir, &workspace, &source_pane, &child_dir] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    fs::write(workspace.join("base.txt"), b"base").unwrap();
+    fs::write(workspace.join("extra.txt"), b"extra").unwrap();
+    fs::write(source_pane.join("one.rs"), b"fn one() {}").unwrap();
+    fs::write(source_pane.join("two.RS"), b"fn two() {}").unwrap();
+    fs::write(source_pane.join("doc.md"), b"doc payload").unwrap();
+
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(view_preferences::is_idle, "view preferences loaded");
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.PointerEvolutionRound4")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app
+        .windows()
+        .into_iter()
+        .next()
+        .unwrap()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    window.present();
+
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    until(
+        || {
+            window.is_mapped()
+                && list.is_mapped()
+                && model.n_items() == 2
+                && visible_label(list.upcast_ref(), "base.txt").is_some()
+                && visible_label(list.upcast_ref(), "extra.txt").is_some()
+        },
+        "round4 workspace listing ready",
+    );
+
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*workspace",
+    ]);
+    let xid = xid.lines().next().expect("window xid").to_owned();
+    xd(&["windowsize", &xid, "1320", "760"]);
+    xd(&["windowmove", &xid, "40", "40"]);
+    xd(&["windowfocus", "--sync", &xid]);
+    pump_for(250);
+
+    let move_to = |x: i32, y: i32| {
+        xd(&[
+            "mousemove",
+            "--window",
+            &xid,
+            &x.to_string(),
+            &y.to_string(),
+        ]);
+    };
+    let pos_of = |m: &FileRowModel, name: &str| {
+        (0..m.n_items())
+            .find(|&pos| m.native_name_at(pos).as_deref() == Some(OsStr::new(name)))
+            .expect("row position")
+    };
+    let display = WidgetExt::display(&window);
+    let op_status: gtk::Label = named(window.upcast_ref(), "jwm-files-operation-status");
+
+    // 1. Copy item name(s) via Ctrl+Alt+C (single) and win.copy-item-name (multi).
+    assert!(list.grab_focus());
+    selection.select_item(pos_of(&model, "base.txt"), true);
+    pump_for(80);
+    xd(&["key", "ctrl+alt+c"]);
+    until(
+        || op_status.text().as_str() == "已复制名称。",
+        "Ctrl+Alt+C copied single item name",
+    );
+    assert_eq!(read_clipboard_text(&display), "base.txt");
+
+    selection.select_all();
+    pump_for(60);
+    WidgetExt::activate_action(&window, "win.copy-item-name", None).unwrap();
+    assert_eq!(op_status.text().as_str(), "已复制 2 个名称。");
+    assert_eq!(read_clipboard_text(&display), "base.txt\nextra.txt");
+
+    // 2. Open comparison pane, navigate to source_pane, and drag multiple files OUT to Main Pane.
+    WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == "jwm-files-comparison-list" && w.is_mapped())
+        },
+        "comparison pane mapped",
+    );
+    let comp_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
+    let comp_selection = comp_list
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    let comp_model = comp_selection
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+
+    let edit_path: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-edit-path");
+    let path_entry: gtk::Entry = named(window.upcast_ref(), "jwm-files-comparison-path-entry");
+    edit_path.emit_clicked();
+    until(|| path_entry.is_mapped(), "comparison path entry mapped");
+    path_entry.set_text(&source_pane.to_string_lossy());
+    path_entry.emit_by_name::<()>("activate", &[]);
+    until(
+        || {
+            comp_model.n_items() == 4
+                && visible_label(comp_list.upcast_ref(), "one.rs").is_some()
+                && visible_label(comp_list.upcast_ref(), "two.RS").is_some()
+                && visible_label(comp_list.upcast_ref(), "doc.md").is_some()
+        },
+        "comparison pane loaded source_pane",
+    );
+
+    let comp_drag = {
+        let controllers = comp_list.observe_controllers();
+        (0..controllers.n_items())
+            .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
+            .expect("DragSource on comparison list")
+    };
+    display.clipboard().set_text("round4-keep-clipboard");
+    pump_for(60);
+
+    comp_selection.unselect_all();
+    comp_selection.select_item(pos_of(&comp_model, "one.rs"), false);
+    comp_selection.select_item(pos_of(&comp_model, "two.RS"), false);
+    pump_for(80);
+    let one_label = visible_label(comp_list.upcast_ref(), "one.rs").unwrap();
+    let (sx, sy) = window_point(&window, &one_label, 0.15, 0.5);
+    let (tx, ty) = window_point(&window, &list, 0.50, 0.85);
+    move_to(sx, sy);
+    pump_for(60);
+    xd(&["mousedown", "1"]);
+    pump_for(180);
+    move_to(sx - 28, sy);
+    until(
+        || comp_drag.drag().is_some(),
+        "comparison multi-file drag started",
+    );
+    move_to(tx, ty);
+    pump_for(160);
+    move_to(tx + 2, ty);
+    pump_for(120);
+    xd(&["mouseup", "1"]);
+    until(
+        || {
+            comp_drag.drag().is_none()
+                && workspace.join("one.rs").exists()
+                && workspace.join("two.RS").exists()
+        },
+        "dragging multiple files out of comparison pane copied both into main pane",
+    );
+    assert_eq!(fs::read(workspace.join("one.rs")).unwrap(), b"fn one() {}");
+    assert_eq!(fs::read(workspace.join("two.RS")).unwrap(), b"fn two() {}");
+    assert_eq!(
+        read_clipboard_text(&display),
+        "round4-keep-clipboard",
+        "comparison drag-out must not overwrite clipboard"
+    );
+
+    // 3. Comparison keyboard shortcuts: Ctrl+A, Ctrl+Shift+A, Ctrl+Shift+M, Ctrl+Shift+C, Ctrl+Alt+C, Alt+Up, Alt+Left.
+    assert!(comp_list.grab_focus());
+    until(
+        || crate::comparison::has_focus(&window),
+        "comparison list focused for shortcuts",
+    );
+    xd(&["key", "ctrl+a"]);
+    until(
+        || comp_selection.selection().size() == 4,
+        "Ctrl+A selected all 4 items in comparison pane",
+    );
+    xd(&["key", "ctrl+shift+a"]);
+    until(
+        || comp_selection.selection().is_empty(),
+        "Ctrl+Shift+A cleared comparison selection",
+    );
+    comp_selection.select_item(pos_of(&comp_model, "one.rs"), true);
+    pump_for(60);
+    xd(&["key", "ctrl+shift+m"]);
+    until(
+        || {
+            comp_selection.selection().size() == 2
+                && comp_selection.is_selected(pos_of(&comp_model, "one.rs"))
+                && comp_selection.is_selected(pos_of(&comp_model, "two.RS"))
+        },
+        "Ctrl+Shift+M selected both .rs/.RS files in comparison pane",
+    );
+    xd(&["key", "ctrl+shift+c"]);
+    until(
+        || op_status.text().as_str() == "已复制 2 个完整路径。",
+        "Ctrl+Shift+C copied both comparison full paths",
+    );
+    let expected_paths = format!(
+        "{}\n{}",
+        source_pane.join("one.rs").display(),
+        source_pane.join("two.RS").display()
+    );
+    assert_eq!(read_clipboard_text(&display), expected_paths);
+
+    xd(&["key", "ctrl+alt+c"]);
+    until(
+        || op_status.text().as_str() == "已复制 2 个名称。",
+        "Ctrl+Alt+C copied both comparison item names",
+    );
+    assert_eq!(read_clipboard_text(&display), "one.rs\ntwo.RS");
+
+    xd(&["key", "alt+Up"]);
+    until(
+        || {
+            visible_label(comp_list.upcast_ref(), "▸ source-pane").is_some()
+                && window
+                    .title()
+                    .as_deref()
+                    .is_some_and(|t| t.ends_with("workspace"))
+        },
+        "Alt+Up navigated comparison pane to parent while keeping main pane at workspace",
+    );
+    assert!(comp_list.grab_focus());
+    pump_for(60);
+    xd(&["key", "alt+Left"]);
+    until(
+        || {
+            comp_model.n_items() == 4
+                && visible_label(comp_list.upcast_ref(), "doc.md").is_some()
+                && visible_label(comp_list.upcast_ref(), "▸ 00-child-dir").is_some()
+        },
+        "Alt+Left navigated comparison pane back to source_pane",
+    );
+
+    // 4. Comparison right-click context menu: copy-to-main & open-in-tab.
+    let comp_menu = || {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::PopoverMenu>().ok())
+            .find(|m| m.widget_name() == "jwm-files-comparison-menu" && m.is_visible())
+    };
+    let doc_label = visible_label(comp_list.upcast_ref(), "doc.md").unwrap();
+    let (dx, dy) = window_point(&window, &doc_label, 0.25, 0.5);
+    move_to(dx, dy);
+    pump_for(60);
+    xd(&["click", "3"]);
+    until(
+        || comp_menu().is_some(),
+        "comparison row context menu opened for doc.md",
+    );
+    let menu = comp_menu().unwrap();
+    assert!(menu.activate_action("comp.copy-to-main", None).is_ok());
+    menu.popdown();
+    until(
+        || comp_menu().is_none() && workspace.join("doc.md").exists(),
+        "comparison context menu copy-to-main copied doc.md into workspace",
+    );
+    assert_eq!(fs::read(workspace.join("doc.md")).unwrap(), b"doc payload");
+
+    let tab_bar: gtk::Box = named(window.upcast_ref(), "jwm-files-tab-bar");
+    let tab_count = || {
+        descendants(tab_bar.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("jwm-tab-item"))
+            .count()
+    };
+    let tabs_before = tab_count();
+    let child_label = visible_label(comp_list.upcast_ref(), "▸ 00-child-dir").unwrap();
+    let (cx, cy) = window_point(&window, &child_label, 0.25, 0.5);
+    move_to(cx, cy);
+    pump_for(60);
+    xd(&["click", "3"]);
+    until(
+        || comp_menu().is_some(),
+        "comparison row context menu opened for 00-child-dir",
+    );
+    let menu = comp_menu().unwrap();
+    assert!(menu.activate_action("comp.open-in-tab", None).is_ok());
+    menu.popdown();
+    until(
+        || {
+            comp_menu().is_none()
+                && tab_count() == tabs_before + 1
+                && window
+                    .title()
+                    .as_deref()
+                    .is_some_and(|t| t.contains("00-child-dir"))
+        },
+        "comparison context menu open-in-tab opened 00-child-dir in a new tab",
+    );
+
+    println!(
+        "GTK4 X11 round4 pointer evolution acceptance passed: Ctrl+Alt+C copy-item-name, comparison multi-file drag-out to main pane, comparison keyboard shortcuts (Ctrl+A/Shift+A/Shift+M/Shift+C/Alt+C/Alt+Up/Alt+Left), and comparison right-click context menu"
     );
     window.close();
 }

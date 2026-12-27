@@ -193,6 +193,8 @@ fn show_anchored(
     if selected.size() <= jwm_file_core::COPY_BATCH_LIMIT as u64 {
         names.push("copy-item-path");
         item.append(Some("复制完整路径"), Some("row.copy-item-path"));
+        names.push("copy-item-name");
+        item.append(Some("复制名称"), Some("row.copy-item-name"));
     }
     if can_duplicate {
         names.push("duplicate-file");
