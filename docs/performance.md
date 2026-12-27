@@ -361,6 +361,20 @@ it excludes filesystem reads, image decoding, and compositor rendering.
 Compare runs on the same host and toolchain. It does not measure frame time
 or replace the compositor budgets below.
 
+## Launcher parsing and ranking
+
+Run the two groups together or filter by their full names.
+
+```bash
+cargo bench --locked --bench wm_benchmark -- 'Launcher (parsing|ranking)'
+```
+
+**Launcher parsing** times `parse_query` for English and Chinese application
+names, ASCII and full-width arithmetic, a speed conversion and a mixed
+length. **Launcher ranking** parses the query before timing and measures
+matching and ordering in a catalog of 4,096 applications. Both groups
+exclude drawing and icon loading.
+
 ## Picker filtering microbenchmark
 
 Run the filter against a fixed catalog of 2,000 music files.

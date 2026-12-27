@@ -395,7 +395,7 @@ fn evaluate_quantity_recorded(
     require_operator: bool,
     steps: Option<&mut Vec<Operation>>,
 ) -> Option<f64> {
-    if trimmed.is_empty() || trimmed.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
+    if !can_start_quantity(trimmed) || trimmed.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return None;
     }
     let tokens = tokenize(trimmed)?;
@@ -1651,24 +1651,54 @@ fn math_char(ch: char) -> char {
     }
 }
 
-fn tokenize(text: &str) -> Option<Vec<Token>> {
-    let mut tokens = Vec::new();
-    let bytes: Vec<char> = text.chars().map(math_char).collect();
+// Launcher searches are much more common than arithmetic. Don't copy a
+// non-numeric title just to discover the first byte cannot start a number.
+fn can_start_quantity(text: &str) -> bool {
+    text.chars()
+        .next()
+        .map(math_char)
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '('))
+}
+
+fn math_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|c| c < b' ') {
+        return text.into();
+    }
+    text.chars()
+        .map(|ch| {
+            if ch.is_whitespace() {
+                ' '
+            } else {
+                math_char(ch)
+            }
+        })
+        .collect::<String>()
+        .into()
+}
+
+// Typical calculations fit inline. The expression budget, not the inline
+// capacity, limits longer expressions.
+type Tokens = smallvec::SmallVec<[Token; 16]>;
+
+fn tokenize(text: &str) -> Option<Tokens> {
+    let mut tokens = Tokens::new();
+    let normalized = math_text(text);
+    let bytes = normalized.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
         let ch = bytes[at];
-        if ch.is_whitespace() {
+        if ch.is_ascii_whitespace() {
             at += 1;
             continue;
         }
-        if ch.is_ascii_digit() || ch == '.' {
+        if ch.is_ascii_digit() || ch == b'.' {
             let start = at;
-            while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == '.') {
+            while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
                 at += 1;
             }
-            if matches!(bytes.get(at), Some('e' | 'E')) {
+            if matches!(bytes.get(at), Some(b'e' | b'E')) {
                 at += 1;
-                if matches!(bytes.get(at), Some('+' | '-')) {
+                if matches!(bytes.get(at), Some(b'+' | b'-')) {
                     at += 1;
                 }
                 let exponent_start = at;
@@ -1679,19 +1709,20 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
                     return None;
                 }
             }
-            let literal: String = bytes[start..at].iter().collect();
-            tokens.push(Token::Number(literal.parse().ok()?));
+            // Only ASCII digits, decimal points and exponents advance
+            // these offsets. Unknown UTF-8 bytes fail below.
+            tokens.push(Token::Number(normalized[start..at].parse().ok()?));
             continue;
         }
         tokens.push(match ch {
-            '+' => Token::Plus,
-            '-' => Token::Minus,
-            '*' | 'x' => Token::Star,
-            '/' => Token::Slash,
-            '%' => Token::Percent,
-            '^' => Token::Caret,
-            '(' => Token::Open,
-            ')' => Token::Close,
+            b'+' => Token::Plus,
+            b'-' => Token::Minus,
+            b'*' | b'x' => Token::Star,
+            b'/' => Token::Slash,
+            b'%' => Token::Percent,
+            b'^' => Token::Caret,
+            b'(' => Token::Open,
+            b')' => Token::Close,
             // Anything else means this was never an expression: an
             // application name, most likely.
             _ => return None,
@@ -1739,7 +1770,7 @@ impl Operation {
 }
 
 struct Parser<'a> {
-    tokens: Vec<Token>,
+    tokens: Tokens,
     at: usize,
     steps: Option<&'a mut Vec<Operation>>,
 }
@@ -3502,6 +3533,19 @@ mod tests {
     }
 
     #[test]
+    fn calculator_handles_borrowed_numbers_and_longer_token_lists() {
+        let query = "(1.5e2 + .5) / 2";
+        assert!(matches!(math_text(query), std::borrow::Cow::Borrowed(_)));
+        assert!(!tokenize(query).unwrap().spilled());
+        assert_eq!(evaluate(query), Some(75.25));
+        assert_eq!(evaluate("1e2\u{2009}+\t.5"), Some(100.5));
+        assert_eq!(evaluate("1+2+3+4+5+6+7+8+9+10"), Some(55.0));
+        for query in ["1e界+2", "1＋💡", "1.2.3 + 4", "1e- + 2", "３×３台"] {
+            assert_eq!(evaluate(query), None, "{query}");
+        }
+    }
+
+    #[test]
     fn calculator_accepts_ime_width_and_pasted_math_symbols() {
         for (query, expected) in [
             ("＝（１２＋３）×２", 30.0),
@@ -3715,6 +3759,9 @@ mod calculation_detail_tests {
         assert!(temperature.lines.contains(&"0 °C".into()));
         assert!(temperature.lines.contains(&"= 273.15 K".into()));
         assert!(!temperature.lines.iter().any(|line| line.ends_with("°F")));
+        let duration = calculation_details("1h30min to s").unwrap();
+        assert_eq!(duration.heading, "Time");
+        assert_eq!(duration.lines[0], "1.5 h");
         let storage = calculation_details("1 MiB to B").unwrap();
         assert_eq!(storage.heading, "Storage");
         assert!(storage.lines.contains(&"1 MiB".into()));

@@ -1,7 +1,10 @@
 //! Local, bounded unit conversions for the launcher. Reuse the arithmetic
 //! parser for the quantity and require a complete, compatible pair of units.
 
-use super::{CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, evaluate_quantity, math_char};
+use super::{
+    CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, can_start_quantity, evaluate_quantity,
+    math_text,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dimension {
@@ -118,9 +121,10 @@ fn unit(name: &str) -> Option<Unit> {
         "oz" | "盎司" => (Mass, "oz", 28.349523125),
         "ms" | "毫秒" => (Time, "ms", 0.001),
         "s" | "sec" | "second" | "seconds" | "秒" => (Time, "s", 1.0),
-        "min" | "minute" | "minutes" | "分钟" => (Time, "min", 60.0),
+        "min" | "minute" | "minutes" | "分钟" | "分" => (Time, "min", 60.0),
         "h" | "hr" | "hour" | "hours" | "小时" => (Time, "h", 3600.0),
         "d" | "day" | "days" | "天" => (Time, "d", 86400.0),
+        "wk" | "week" | "weeks" | "周" | "星期" => (Time, "wk", 604800.0),
         "B" | "byte" | "bytes" | "字节" => (Storage, "B", 1.0),
         "kB" | "KB" => (Storage, "kB", 1e3),
         "MB" => (Storage, "MB", 1e6),
@@ -160,16 +164,7 @@ fn parse_conversion(text: &str) -> Result<(f64, Unit, Unit), &'static str> {
     if text.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return Err(EXAMPLE);
     }
-    let normalized: String = text
-        .chars()
-        .map(|ch| {
-            if ch.is_whitespace() {
-                ' '
-            } else {
-                math_char(ch)
-            }
-        })
-        .collect();
+    let normalized = math_text(text);
     let (quantity, destination) = [" to ", "→", "->", "转", " in "]
         .iter()
         .find_map(|separator| normalized.rsplit_once(*separator))
@@ -181,13 +176,62 @@ fn parse_conversion(text: &str) -> Result<(f64, Unit, Unit), &'static str> {
         .find(|c: char| !c.is_ascii() || (c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E' | 'x')))
         .ok_or(EXAMPLE)?;
     let (expression, name) = quantity.split_at(end);
-    let from = unit(name.trim()).ok_or(UNITS)?;
     let to = unit(destination.trim()).ok_or(UNITS)?;
-    if from.dimension != to.dimension {
-        return Err(UNITS);
-    }
-    let input = evaluate_quantity(expression, false).ok_or(EXAMPLE)?;
+    // A complete unit always wins, including m2, ft3 and US fl oz. Only
+    // try multiple components when the entire suffix isn't a single unit.
+    let (input, from) = if let Some(from) = unit(name.trim()) {
+        (evaluate_quantity(expression, false).ok_or(EXAMPLE)?, from)
+    } else {
+        mixed_quantity(quantity.trim(), to.dimension).ok_or(UNITS)?
+    };
     Ok((input, from, to))
+}
+
+// Accept a descending series of decimal quantities such as 1h30min or
+// 5 feet 10 inches. A leading sign applies to the whole series. Operators
+// between components would make the scope of a sign ambiguous.
+fn mixed_quantity(text: &str, dimension: Dimension) -> Option<(f64, Unit)> {
+    use Dimension::*;
+    if !matches!(dimension, Length | Mass | Time | Volume | Storage) {
+        return None;
+    }
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start();
+    let (mut total, first, mut rest) = component(unsigned, dimension)?;
+    if rest.is_empty() {
+        return None;
+    }
+    // Sum in the largest unit for the normal conversion and preview.
+    let mut previous_scale = first.scale;
+    while !rest.is_empty() {
+        let (value, part, tail) = component(rest, dimension)?;
+        // Cubing a length can round an equal unit size up by one ULP
+        // (cm³ versus mL). Neither spelling may repeat the same size.
+        if previous_scale - part.scale <= previous_scale * f64::EPSILON {
+            return None;
+        }
+        total += convert_value(value, &part, &first).ok()?;
+        previous_scale = part.scale;
+        rest = tail;
+    }
+    Some((if negative { -total } else { total }, first))
+}
+
+fn component(text: &str, dimension: Dimension) -> Option<(f64, Unit, &str)> {
+    let end = text.find(|ch: char| !ch.is_ascii_digit() && ch != '.')?;
+    let value = text[..end].parse::<f64>().ok()?;
+    let suffix = text[end..].trim_start();
+    // A digit or dot can also belong to a volume unit (m3, m^3, cu. ft).
+    // Stop at the first complete unit of the requested dimension so that
+    // "1m3cm to mm" still splits as one metre and three centimetres.
+    suffix
+        .match_indices(|ch: char| ch.is_ascii_digit() || ch == '.')
+        .map(|(at, _)| at)
+        .chain(std::iter::once(suffix.len()))
+        .find_map(|at| {
+            let part = unit(suffix[..at].trim_end())?;
+            (part.dimension == dimension).then_some((value, part, &suffix[at..]))
+        })
 }
 
 fn convert_value(input: f64, from: &Unit, to: &Unit) -> Result<f64, &'static str> {
@@ -235,13 +279,7 @@ pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<Cal
     let text = query.trim_start_matches(['=', '＝']).trim_start();
     // Most launcher input is an application name. Avoid allocating a second
     // normalized buffer unless the query can begin with a quantity.
-    if !explicit
-        && !text
-            .chars()
-            .next()
-            .map(math_char)
-            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '('))
-    {
+    if !explicit && !can_start_quantity(text) {
         return None;
     }
     match convert(text, explain) {
@@ -301,6 +339,25 @@ mod tests {
     fn conversions_share_arithmetic_and_accept_ime_input() {
         for (query, number, symbol) in [
             ("1 mi to km", "1.609344", "km"),
+            ("1h30min to s", "5400", "s"),
+            ("＝１小时３０分１５秒转秒", "5415", "s"),
+            ("-1 h 15 min in min", "-75", "min"),
+            ("+1h .5min to s", "3630", "s"),
+            ("1wk 2d 3h to h", "219", "h"),
+            ("2星期转天", "14", "d"),
+            ("5 ft 10 in to cm", "177.8", "cm"),
+            ("5 feet 10 inches in cm", "177.8", "cm"),
+            ("2米5厘米转毫米", "2050", "mm"),
+            ("1lb8oz to g", "680.388555", "g"),
+            ("1 L 250 mL to mL", "1250", "mL"),
+            ("1m3cm to mm", "1030", "mm"),
+            ("1 m3 2 L to L", "1002", "L"),
+            ("1 m^3 2 L to L", "1002", "L"),
+            ("1 ft3 2 in3 to L", "28.34962072", "L"),
+            ("1 cu. ft 2 cu. in to L", "28.34962072", "L"),
+            ("1m³2.5cm³→L", "1000.0025", "L"),
+            ("1 US gal 4 US fl oz to US fl oz", "132", "US fl oz"),
+            ("1GiB512MiB to MiB", "1536", "MiB"),
             ("12 in in ft", "1", "ft"),
             ("1 in -> cm", "2.54", "cm"),
             ("6 feet to in", "72", "in"),
@@ -417,6 +474,22 @@ mod tests {
             "5km to mi extra",
             "5 km to m to cm",
             "1 m + 1 m to cm",
+            "1h30 to s",
+            "1h 2min extra to s",
+            "1h + 2min to s",
+            "1h-2min to s",
+            "--1h30min to s",
+            "1min30h to s",
+            "1h30hours to s",
+            "1 cm³ 2 mL to mL",
+            "1 mL 2 cm3 to mL",
+            "1h30cm to s",
+            "1h30min to g",
+            "1kg 2.3.4g to g",
+            "1GiB512Mb to B",
+            "1C 2F to K",
+            "1m² 2cm² to mm²",
+            "1 km/h 2 ft/s to mph",
             "1 m/s to m",
             "1 km/h to km²",
             "1 ft2 to ft3",

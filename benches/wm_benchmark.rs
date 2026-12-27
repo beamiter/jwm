@@ -858,6 +858,19 @@ fn benchmark_launcher(c: &mut Criterion) {
     use jwm::jwm::features::launcher::{AppCandidate, parse_query, rank_rows};
     use std::hint::black_box;
 
+    let mut group = c.benchmark_group("Launcher parsing");
+    for (case, query) in [
+        ("app", "terminal"),
+        ("localized", "文本编辑器"),
+        ("arithmetic", "(1.5e2 + .5) / 2"),
+        ("ime", "＝（１２＋３）×２"),
+        ("units", "90 km/h to m/s"),
+        ("mixed", "5 ft 10 in to cm"),
+    ] {
+        group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
+    }
+    group.finish();
+
     let mut group = c.benchmark_group("Launcher ranking");
     let names: Vec<_> = (0..4096)
         .map(|i| format!("jwm app {:04}", i * 3583 % 4096))
