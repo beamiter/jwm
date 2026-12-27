@@ -149,18 +149,21 @@ fn suggest(measured: ContrastAnswer, limit: f64) -> Option<ContrastAnswer> {
 }
 
 fn ratio(a: [u8; 4], b: [u8; 4]) -> f64 {
-    // Use double precision for threshold decisions, independent of
-    // compositor color management and the physical monitor.
-    let luminance = |rgb: [u8; 4]| {
-        let linear = |channel: u8| {
-            let c = f64::from(channel) / 255.;
+    // Search candidates and the background share the same 256 possible
+    // channel values. Linearize each once, keeping f64 for WCAG cutoffs.
+    static LINEAR: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|byte| {
+            let c = byte as f64 / 255.;
             if c <= 0.04045 {
                 c / 12.92
             } else {
                 ((c + 0.055) / 1.055).powf(2.4)
             }
-        };
-        0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+        })
+    });
+    let table = &*LINEAR;
+    let luminance = |[r, g, b, _]: [u8; 4]| {
+        0.2126 * table[r as usize] + 0.7152 * table[g as usize] + 0.0722 * table[b as usize]
     };
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
