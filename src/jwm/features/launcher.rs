@@ -1644,6 +1644,7 @@ enum Token {
     Pi,
     // A call includes the opening parenthesis.
     Call(Function),
+    Comma,
     Plus,
     Minus,
     Star,
@@ -1662,6 +1663,10 @@ enum Function {
     Round,
     Floor,
     Ceil,
+    Min,
+    Max,
+    Sum,
+    Avg,
 }
 
 impl Function {
@@ -1673,12 +1678,20 @@ impl Function {
             "四舍五入" => Some(Self::Round),
             "向下取整" => Some(Self::Floor),
             "向上取整" => Some(Self::Ceil),
+            "最小值" | "最小" => Some(Self::Min),
+            "最大值" | "最大" => Some(Self::Max),
+            "求和" | "总和" | "合计" => Some(Self::Sum),
+            "平均值" | "平均" => Some(Self::Avg),
             _ if name.eq_ignore_ascii_case("sqrt") => Some(Self::Sqrt),
             _ if name.eq_ignore_ascii_case("cbrt") => Some(Self::Cbrt),
             _ if name.eq_ignore_ascii_case("abs") => Some(Self::Abs),
             _ if name.eq_ignore_ascii_case("round") => Some(Self::Round),
             _ if name.eq_ignore_ascii_case("floor") => Some(Self::Floor),
             _ if name.eq_ignore_ascii_case("ceil") => Some(Self::Ceil),
+            _ if name.eq_ignore_ascii_case("min") => Some(Self::Min),
+            _ if name.eq_ignore_ascii_case("max") => Some(Self::Max),
+            _ if name.eq_ignore_ascii_case("sum") => Some(Self::Sum),
+            _ if name.eq_ignore_ascii_case("avg") => Some(Self::Avg),
             _ => None,
         }
     }
@@ -1691,18 +1704,57 @@ impl Function {
             Self::Round => "round",
             Self::Floor => "floor",
             Self::Ceil => "ceil",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
         }
     }
 
-    fn apply(self, value: f64) -> f64 {
-        match self {
-            Self::Sqrt => value.sqrt(),
-            Self::Cbrt => value.cbrt(),
-            Self::Abs => value.abs(),
-            Self::Round => value.round(),
-            Self::Floor => value.floor(),
-            Self::Ceil => value.ceil(),
-        }
+    fn apply(self, args: &[f64]) -> Option<f64> {
+        let value = match (self, args) {
+            (Self::Sqrt, [x]) => x.sqrt(),
+            (Self::Cbrt, [x]) => x.cbrt(),
+            (Self::Abs, [x]) => x.abs(),
+            (Self::Round, [x]) => x.round(),
+            (Self::Floor, [x]) => x.floor(),
+            (Self::Ceil, [x]) => x.ceil(),
+            (Self::Min, [_, _, ..]) => args.iter().copied().reduce(f64::min)?,
+            (Self::Max, [_, _, ..]) => args.iter().copied().reduce(f64::max)?,
+            (Self::Sum | Self::Avg, [_, _, ..]) => total(args, self == Self::Avg),
+            _ => return None,
+        };
+        value.is_finite().then_some(value)
+    }
+}
+
+// Neumaier summation keeps small addends when larger terms cancel.
+// For an average, scale very large arguments by a power of two so that
+// the sum fits even when the unscaled total would overflow.
+fn total(args: &[f64], average: bool) -> f64 {
+    let count = args.len() as f64;
+    let scale = if average && args.iter().any(|x| x.abs() > f64::MAX / count) {
+        args.len().next_power_of_two() as f64
+    } else {
+        1.0
+    };
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0;
+    for &x in args {
+        let value = x / scale;
+        let next = sum + value;
+        correction += if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        sum = next;
+    }
+    let result = sum + correction;
+    if average {
+        result / (count / scale)
+    } else {
+        result
     }
 }
 
@@ -1728,9 +1780,10 @@ fn can_start_quantity(text: &str) -> bool {
         Some('圆') => text.starts_with("圆周率"),
         // The longest function name has five characters. Check only the
         // prefix, without normalizing an entire application title.
-        Some('a' | 'c' | 'f' | 'r' | 's' | '平' | '立' | '绝' | '四' | '向') => {
-            chars.take(5).any(|c| c == '(' || c.is_whitespace())
-        }
+        Some(
+            'a' | 'c' | 'f' | 'm' | 'r' | 's' | '平' | '立' | '绝' | '四' | '向' | '最' | '求'
+            | '总' | '合',
+        ) => chars.take(5).any(|c| c == '(' || c.is_whitespace()),
         _ => false,
     }
 }
@@ -1798,6 +1851,7 @@ fn tokenize(normalized: &str) -> Option<(Tokens, usize)> {
             b'^' => Token::Caret,
             b'(' => Token::Open,
             b')' => Token::Close,
+            b',' => Token::Comma,
             _ => {
                 let rest = &normalized[at..];
                 if let Some(tail) = rest
@@ -1838,7 +1892,7 @@ enum Operation {
     Negate(f64),
     Call {
         function: Function,
-        argument: f64,
+        arguments: smallvec::SmallVec<[f64; 4]>,
         result: f64,
     },
 }
@@ -1858,7 +1912,7 @@ impl Operation {
                         result,
                         ..
                     } = self
-                    && shown.is_some_and(|x| function.apply(x) != *result)
+                    && shown.is_some_and(|x| function.apply(&[x]) != Some(*result))
                 {
                     return value.to_string();
                 }
@@ -1883,12 +1937,22 @@ impl Operation {
             Self::Negate(value) => (format!("−{}", render(value, true)), -value),
             Self::Call {
                 function,
-                argument,
+                ref arguments,
                 result,
-            } => (
-                format!("{}({})", function.name(), render(argument, true)),
-                result,
-            ),
+            } => {
+                let mut text = format!("{}(", function.name());
+                for (i, &value) in arguments.iter().enumerate() {
+                    if arguments.len() > 4 && (2..arguments.len() - 1).contains(&i) {
+                        continue;
+                    }
+                    if i > 0 {
+                        text.push_str(if i > 3 { ", …, " } else { ", " });
+                    }
+                    text.push_str(&render(value, true));
+                }
+                text.push(')');
+                (text, result)
+            }
         };
         let result = render(result, false);
         let relation = if rounded { "≈" } else { "=" };
@@ -1981,25 +2045,33 @@ impl Parser<'_> {
                 self.at += 1;
                 Some(std::f64::consts::PI)
             }
-            Some(Token::Open | Token::Call(_)) => {
-                let opener = self.tokens[self.at];
+            Some(Token::Open) => {
                 self.at += 1;
-                let argument = self.expression(0)?;
+                let value = self.expression(0)?;
                 if self.tokens.get(self.at) != Some(&Token::Close) {
                     return None;
                 }
                 self.at += 1;
-                let Token::Call(function) = opener else {
-                    return Some(argument);
-                };
-                let result = function.apply(argument);
-                if !result.is_finite() {
-                    return None;
+                Some(value)
+            }
+            Some(Token::Call(function)) => {
+                let function = *function;
+                self.at += 1;
+                let mut arguments = smallvec::SmallVec::new();
+                loop {
+                    arguments.push(self.expression(0)?);
+                    match self.tokens.get(self.at)? {
+                        Token::Comma => self.at += 1,
+                        Token::Close => break,
+                        _ => return None,
+                    }
                 }
+                self.at += 1;
+                let result = function.apply(&arguments)?;
                 if let Some(steps) = &mut self.steps {
                     steps.push(Operation::Call {
                         function,
-                        argument,
+                        arguments,
                         result,
                     });
                 }
@@ -3664,6 +3736,101 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_accept_expressions_and_leave_minutes_available_as_units() {
+        for (query, expected) in [
+            ("max(2^3, min(10, 6), -2)", 8.0),
+            ("＝平均值（１０，２０，３０）", 20.0),
+            ("-MIN (-2, +4)^2", -4.0),
+            ("2xＳｕＭ（.５，１Ｅ１，－２）", 17.0),
+            ("最大(绝对值(-3), 最小值(10,4))", 4.0),
+            ("合计(最小(5,3),总和(1,2),求和(3,4))", 13.0),
+            ("avg(π, 3*pi)", std::f64::consts::TAU),
+            ("sqrt(最大值(3^2,4^2))", 4.0),
+        ] {
+            assert_eq!(evaluate(query), Some(expected), "{query}");
+            assert_eq!(parse_query(query), QueryMode::Answer(expected), "{query}");
+        }
+        for query in [
+            "min(60, 30)min to s",
+            "平均（２０，４０）分钟转秒",
+            "30min to s",
+        ] {
+            assert_eq!(
+                parse_query(query),
+                QueryMode::Conversion {
+                    value: 1800.0,
+                    unit: "s"
+                },
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_lists_cannot_become_answers_or_partial_conversions() {
+        for query in [
+            "min()",
+            "max(1)",
+            "sum(1,)",
+            "avg(,2)",
+            "min(1,,3)",
+            "max(1 2)",
+            "sum(1;2)",
+            "平均（1，，2）",
+            "sum(1, 2",
+            "1,2+3",
+            "1,000 km to m",
+            "sqrt(1,2)",
+            "(1,2)",
+            "min((1,2),3)",
+            "min(1,2)3",
+            "avg(1,2) extra",
+            "sum(1,2),3 min to s",
+            "sum(1,2m) to cm",
+            "sum(1m,2m) to cm",
+            "min(2,sqrt(-1))",
+            "max(1,1/0)",
+            "min(1,1e999)",
+            "sum(1e308,1e308)^0",
+        ] {
+            assert_eq!(evaluate(query), None, "{query}");
+            assert!(
+                matches!(parse_query(query), QueryMode::Search(_)),
+                "{query}"
+            );
+            assert!(
+                matches!(
+                    parse_for_panel(&format!("={query}")),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{query}"
+            );
+        }
+        for query in ["min", "SUM", "Minimum", "平均值", "Max (Editor)", "1,000"] {
+            assert_eq!(
+                parse_query(query),
+                QueryMode::Search(query.to_lowercase()),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            parse_query("apps:avg(1,2)"),
+            QueryMode::Apps("avg(1,2)".into())
+        );
+    }
+
+    #[test]
+    fn aggregates_handle_large_values_cancellation_and_the_expression_budget() {
+        assert_eq!(evaluate("sum(1e16,1,-1e16)"), Some(1.0));
+        assert_eq!(evaluate("avg(1e308,1e308)"), Some(1e308));
+        assert_eq!(evaluate("avg(-1e308,1e308)"), Some(0.0));
+        let exact = format!("sum({}1)", "1,".repeat(125));
+        assert_eq!(exact.len(), MAX_EXPRESSION_CHARS);
+        assert_eq!(evaluate(&exact), Some(126.0));
+        assert_eq!(evaluate(&exact.replace("sum(", "sum( ")), None);
+    }
+
+    #[test]
     fn incomplete_functions_never_activate_a_partial_answer() {
         for query in [
             "sqrt",
@@ -3973,6 +4140,26 @@ mod calculation_detail_tests {
         let converted = calculation_details("sqrt(81) m to cm").unwrap();
         assert_eq!(converted.heading, "Length");
         assert_eq!(converted.lines[0], "9 m");
+    }
+
+    #[test]
+    fn aggregate_steps_use_computed_arguments_and_bound_long_lists() {
+        let details = calculation_details("avg(min(5,2+1),-3,12)").unwrap();
+        assert_eq!(
+            details.lines,
+            ["2 + 1 = 3", "min(5, 3) = 3", "avg(3, -3, 12) = 4"]
+        );
+        assert_eq!(
+            calculation_details("平均(1,2,2)").unwrap().lines,
+            ["avg(1, 2, 2) ≈ 1.6666666667"]
+        );
+        assert_eq!(
+            calculation_details("sum(1,2,3,4,5,6)").unwrap().lines,
+            ["sum(1, 2, …, 6) = 21"]
+        );
+        let converted = calculation_details("平均（10，20，30）分钟转秒").unwrap();
+        assert_eq!(converted.heading, "Time");
+        assert_eq!(converted.lines[0], "20 min");
     }
 
     #[test]
