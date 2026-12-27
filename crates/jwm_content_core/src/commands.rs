@@ -1,9 +1,11 @@
 //! Shared search ordering for the native applications' typed command catalogs.
 
 mod shortcut;
+mod terms;
 use shortcut::Shortcut;
 pub use shortcut::shortcut_label;
 use std::{borrow::Cow, cmp::Reverse};
+use terms::{Terms, Word};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Command<Id> {
@@ -19,42 +21,48 @@ fn ranked<T, Rank: Ord>(
     catalog: &[T],
     query: &str,
     shortcut: impl Fn(&T) -> Option<&str>,
-    mut score: impl FnMut(&T, &str, &[&str], bool) -> Option<Rank>,
+    mut score: impl FnMut(&T, &str, &[Word], &[Word], bool) -> Option<Rank>,
 ) -> Vec<usize> {
-    let query: String = query
-        .trim()
-        .chars()
-        .take(256)
-        .flat_map(char::to_lowercase)
-        .collect();
+    let query = query.trim();
+    // Never turn an overlong query into a different, actionable prefix.
+    if query.len() > 256 && query.chars().nth(256).is_some() {
+        return Vec::new();
+    }
     if query.is_empty() {
         return (0..catalog.len()).collect();
     }
-    let Some((selector, text)) = Shortcut::parse(&query) else {
+    let query: String = query.chars().flat_map(char::to_lowercase).collect();
+    let (selector, raw) = if let Some(value) = Shortcut::filter_value(&query) {
+        let Some((filter, raw)) = Shortcut::filter(value) else {
+            return Vec::new();
+        };
+        if raw.is_empty() {
+            // A filter alone keeps catalog order and needs no scoring.
+            return catalog
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| filter.rank(shortcut(item)).map(|_| index))
+                .collect();
+        }
+        (Some(filter), raw)
+    } else {
+        (None, query.as_str())
+    };
+    let Some(terms) = Terms::parse(raw, selector.is_some()) else {
         return Vec::new();
     };
-    // A filter alone keeps catalog order and needs no text scoring or sort.
-    if text.is_empty() {
-        return catalog
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| selector.rank(shortcut(item)).map(|_| index))
-            .collect();
-    }
-    // The usual single word already has the right boundaries.
-    let multiple;
-    let words = if text.contains(char::is_whitespace) {
-        multiple = text.split_whitespace().collect::<Vec<_>>();
-        multiple.as_slice()
-    } else {
-        std::slice::from_ref(&text)
-    };
+    let (words, excluded) = terms.parts();
+    let text = terms.positive_text(raw);
+    let selector = selector.unwrap_or_else(|| Shortcut::prefer(&text));
     let mut ranked: Vec<_> = catalog
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
             let exact = selector.rank(shortcut(item))?;
-            Some((score(item, text, words, exact)?, index))
+            Some((
+                score(item, &text, words, excluded, exact && !words.is_empty())?,
+                index,
+            ))
         })
         .collect();
     ranked.sort_unstable();
@@ -91,10 +99,27 @@ fn folded<'a>(text: &'a str, scratch: &'a mut [u8; LABEL_BYTES]) -> Cow<'a, str>
     Cow::Borrowed(label)
 }
 
+// Exclusions are literal even in Files' fuzzy catalog. Never look for a
+// subsequence or combine the end of one field with the start of another.
+fn excluded<'a>(
+    terms: &[Word],
+    title: &str,
+    mut aliases: impl Iterator<Item = &'a str>,
+    shortcut: Option<&'a str>,
+) -> bool {
+    let matches = |label: &str| terms.iter().any(|term| label.contains(term.text));
+    let mut scratch = [0; LABEL_BYTES];
+    matches(title)
+        || aliases.any(|field| matches(&folded(field, &mut scratch)))
+        || terms.iter().any(|term| term.matches_shortcut(shortcut))
+}
+
 /// Return catalog indices, ordered by exact title, exact alternate name or
 /// shortcut, title prefix, then word matches. Catalog order breaks ties.
 /// A leading `key:Ctrl` or `快捷键：Ctrl+Enter` restricts eligible commands.
 /// Use `key:any` for rows with shortcuts and `key:none` for rows without one.
+/// Double quotes require a contiguous phrase. A leading minus excludes a
+/// literal word or phrase. Unfinished filters leave no actionable result.
 pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
     let mut title_buf = [0; LABEL_BYTES];
     let mut alias_buf = [0; LABEL_BYTES];
@@ -102,12 +127,21 @@ pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
         commands,
         query,
         |command| command.shortcut,
-        |command, text, words, exact| {
+        |command, text, words, omit, exact| {
             let title = folded(command.title, &mut title_buf);
-            if title == text {
+            if !omit.is_empty()
+                && excluded(
+                    omit,
+                    &title,
+                    command.keywords.iter().copied(),
+                    command.shortcut,
+                )
+            {
+                return None;
+            }
+            if text.is_empty() || title == text {
                 return Some((0, 0));
             }
-            let alternatives = command.keywords.iter().copied().chain(command.shortcut);
             if exact {
                 return Some((1, 0));
             }
@@ -116,14 +150,19 @@ pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
             // alias still outranks a title prefix. On later words a token
             // prefix in either field beats every remaining alias.
             let mut total = 0;
-            for (index, word) in words.iter().enumerate() {
+            for (index, term) in words.iter().enumerate() {
+                let word = term.text;
                 let ascii = word.is_ascii();
                 let mut best = if prefix {
                     Some(0)
                 } else {
                     word_cost(&title, word)
                 };
-                for field in alternatives.clone() {
+                if best.is_none_or(|cost| cost > 1) && term.matches_shortcut(command.shortcut) {
+                    best = Some(1);
+                }
+                let shortcut = command.shortcut.filter(|_| term.literal.is_none());
+                for field in command.keywords.iter().copied().chain(shortcut) {
                     let can_improve = best.is_none_or(|cost| cost > 1);
                     if index != 0 && !can_improve {
                         break;
@@ -169,6 +208,7 @@ fn word_cost(label: &str, word: &str) -> Option<usize> {
 /// Files and Knowledge include places, paths and tabs. Preserve their fuzzy
 /// scoring and prioritize an exact shortcut over a matching document name.
 /// Fields are the displayed title, searchable aliases and current shortcut.
+/// Quotes and exclusions use the same literal matching as [`matching`].
 pub fn matching_fuzzy<T>(
     catalog: &[T],
     query: &str,
@@ -178,32 +218,48 @@ pub fn matching_fuzzy<T>(
         catalog,
         query,
         |item| fields(item).2,
-        |item, _, words, exact| {
-            if exact {
+        |item, _, words, omit, exact| {
+            if exact && omit.is_empty() {
                 return Some(Reverse(u32::MAX));
             }
-            let (title, keywords, _) = fields(item);
-            score_terms(words, title, keywords).map(Reverse)
+            let (title, keywords, shortcut) = fields(item);
+            score_terms(words, title, keywords, shortcut, omit, exact).map(Reverse)
         },
     )
 }
 
-fn score_terms(terms: &[&str], title: &str, keywords: &str) -> Option<u32> {
-    if terms.is_empty() {
-        return Some(100);
-    }
+fn score_terms(
+    terms: &[Word],
+    title: &str,
+    keywords: &str,
+    shortcut: Option<&str>,
+    omit: &[Word],
+    exact: bool,
+) -> Option<u32> {
     let mut title_buf = [0; LABEL_BYTES];
     let mut keyword_buf = [0; LABEL_BYTES];
     let title_lower = folded(title, &mut title_buf);
+    if !omit.is_empty() && excluded(omit, &title_lower, std::iter::once(keywords), shortcut) {
+        return None;
+    }
+    if exact {
+        return Some(u32::MAX);
+    }
+    if terms.is_empty() {
+        return Some(100);
+    }
     let aliases = std::cell::LazyCell::new(|| folded(keywords, &mut keyword_buf));
     let mut total = 0u32;
-    for &token in terms {
+    for term in terms {
+        let token = term.text;
         let token_score = if title_lower.starts_with(token) {
             400
         } else if title_lower.contains(token) {
             280
-        } else if aliases.contains(token) {
+        } else if aliases.contains(token) || term.matches_shortcut(shortcut) {
             180
+        } else if term.literal.is_some() {
+            return None;
         } else {
             subsequence_score(token, &title_lower, &aliases)?
         };
@@ -365,6 +421,212 @@ mod tests {
         assert!(find("key:none 快捷键：有").is_empty());
     }
 
+    fn check_both(
+        rows: &'static [(&'static str, &'static str, Option<&'static str>)],
+        cases: &[(&str, &[usize])],
+    ) {
+        let commands: Vec<_> = rows
+            .iter()
+            .map(|(title, alias, shortcut)| Command {
+                id: (),
+                title,
+                keywords: std::slice::from_ref(alias),
+                shortcut: *shortcut,
+            })
+            .collect();
+        for &(query, expected) in cases {
+            assert_eq!(matching(&commands, query), expected, "typed {query:?}");
+            assert_eq!(
+                matching_fuzzy(rows, query, |item| *item),
+                expected,
+                "fuzzy {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quotes_and_exclusions_require_contiguous_text_inside_one_field() {
+        check_both(
+            &[
+                ("Open documents", "打开文档", Some("Ctrl+O")),
+                (
+                    "Open recent documents",
+                    "最近文档",
+                    Some("Shift+Ctrl+Return"),
+                ),
+                ("Open documents archive", "归档", None),
+                ("Open", "documents", None),
+            ],
+            &[
+                (r#""OPEN documents""#, &[0, 2]),
+                ("“Open documents” －归档", &[0]),
+                ("＂open documents＂　-archive", &[0]),
+                ("key:any “open documents”", &[0]),
+                ("快捷键：无 “open documents”", &[2]),
+                ("文档 -“open documents”", &[1]),
+                ("-open", &[]),
+                ("-recent -归档", &[0, 3]),
+                ("－＂open documents＂", &[1, 3]),
+                ("-od", &[0, 1, 2, 3]),
+                (r#""od""#, &[]),
+                ("-打开文档", &[1, 2, 3]),
+                (r#"-"open documents" "open documents""#, &[]),
+            ],
+        );
+        assert!(matching(COMMANDS, r#""播放 ouvrir""#).is_empty());
+        assert_eq!(matching(COMMANDS, "open -视频 -播放"), [1]);
+        assert_eq!(matching(COMMANDS, r#"播放 -"open video""#), [2]);
+    }
+
+    #[test]
+    fn exclusions_keep_exact_shortcut_priority_and_respect_aliases() {
+        check_both(
+            &[
+                ("Publish", "发布", Some("Shift+Ctrl+Return")),
+                ("Review", "审核", Some("Control+Enter")),
+                ("Decrease", "缩小", Some("Ctrl+-")),
+                ("Untitled", "草稿", Some(" ")),
+                ("Backup", "备份", None),
+            ],
+            &[
+                ("Ctrl+Shift+Enter -review", &[0]),
+                ("“Control+Shift+Enter”", &[0]),
+                ("Ctrl+Shift+Enter -发布", &[]),
+                ("快捷键：有 －Ｃｔｒｌ＋Ｓｈｉｆｔ＋回车", &[1, 2]),
+                (r#"key:Ctrl -"Ctrl+Shift+Enter""#, &[1, 2]),
+                ("key:Ctrl+Return -审核", &[]),
+                ("Ctrl+-", &[2]),
+                ("key:Ctrl+- -草稿", &[2]),
+                ("-Ctrl+-", &[0, 1, 3, 4]),
+                ("-missing", &[0, 1, 2, 3, 4]),
+            ],
+        );
+    }
+
+    #[test]
+    fn quoted_shortcuts_can_share_a_query_with_words_and_filters() {
+        check_both(
+            &[
+                ("Open video", "打开视频", Some("Control+O")),
+                ("Add track", "加入队列", Some("Ctrl+Return")),
+                ("Queue track", "排队播放", Some("Shift+Ctrl+Enter")),
+                ("Save", "保存", Some("Ctrl+S")),
+                ("Save as", "另存为", Some("Ctrl+Shift+S")),
+            ],
+            &[
+                (r#"open "Ctrl+O""#, &[0]),
+                (r#""Ctrl+Enter" track"#, &[1]),
+                ("key:any “Ｃｔｒｌ＋回车” track", &[1]),
+                ("快捷键：Ｃｔｒｌ “Ctrl+Shift+Return” track", &[2]),
+                ("track -“Ctrl+Enter”", &[2]),
+                ("track －＂Ｃｔｒｌ＋Ｓｈｉｆｔ＋回车＂", &[1]),
+                ("key:none “Ctrl+O”", &[]),
+                ("save “Ctrl+S”", &[3]),
+                ("save -“Ctrl+S”", &[4]),
+                ("save -“Ctrl+Shift+S”", &[3]),
+                ("“Ctrl+S” -save", &[]),
+            ],
+        );
+    }
+
+    #[test]
+    fn adding_a_plus_to_modifier_exclusions_does_not_restore_hidden_actions() {
+        check_both(
+            &[
+                ("Open", "打开", Some("Ctrl+O")),
+                ("Open network", "网络", Some("Ctrl+L")),
+                ("Play", "播放", Some("Ctrl+P")),
+                ("Inspect", "详情", Some("Shift+Control+I")),
+                ("Save as", "另存为", Some("Ctrl+Shift+S")),
+                ("Zoom out", "缩小", Some("Ctrl+-")),
+                ("Zoom in", "放大", Some("Ctrl++")),
+                ("Close", "关闭", Some("Alt+F4")),
+            ],
+            &[
+                ("key:Ctrl -Ctrl", &[]),
+                ("key:Ctrl -Ctrl+", &[]),
+                (r#"key:Ctrl -"Ctrl+""#, &[]),
+                ("快捷键：有 －“Ｃｔｒｌ＋”", &[7]),
+                (r#"key:Ctrl+Shift -"Ctrl+Shift""#, &[]),
+                (r#"key:Ctrl+Shift -"Shift+Ctrl+""#, &[]),
+                ("“Ctrl+Shift”", &[3, 4]),
+                ("“Ctrl+Control”", &[]),
+                ("“Ctrl+” open", &[0, 1]),
+                ("zoom -Ctrl+-", &[6]),
+                ("zoom -Ctrl++", &[5]),
+                ("key:Ctrl+Shift -Ctrl+S", &[3, 4]),
+            ],
+        );
+    }
+
+    #[test]
+    fn quoted_literal_names_survive_and_incomplete_terms_clear_the_selection() {
+        static ROWS: &[(&str, &str, Option<&str>)] = &[
+            ("Review key:none", "ssh://host/a-b", Some("Ctrl+P")),
+            ("-draft", "Review", None),
+            ("a-b", "home/－ＡＢ", None),
+        ];
+        check_both(
+            ROWS,
+            &[
+                ("key:any \"review key:none\"", &[0]),
+                ("key:any “key:none”", &[0]),
+                (r#""-draft""#, &[1]),
+                ("ssh://host/a-b", &[0]),
+                ("home/－ＡＢ", &[2]),
+                ("“home/-ab”", &[]),
+                ("key:any review key:none", &[]),
+            ],
+        );
+        for bad in [
+            "-",
+            "－",
+            "“",
+            "”",
+            "\"\"",
+            "“ ”",
+            "＂open",
+            "--",
+            "-－",
+            "-key:",
+            "－快捷键：",
+            "review -",
+            "review - draft",
+            "review -\"\"",
+            "review -“draft",
+            "review -＂draft“",
+            "key:Ctrl+P －",
+            "key:any -”",
+            "key:none “review",
+            "\"review\"draft",
+            "key:any -\"draft\"extra",
+            "key:ctrl+ \"review\"",
+        ] {
+            check_both(ROWS, &[(bad, &[])]);
+        }
+        let long = format!("review{}-draft", " ".repeat(250));
+        check_both(ROWS, &[(&long, &[])]);
+    }
+
+    #[test]
+    fn surviving_words_keep_normal_and_fuzzy_ranking() {
+        assert_eq!(matching(COMMANDS, "open -recent"), [1, 0]);
+        assert_eq!(matching(COMMANDS, "“open” -recent"), [1, 0]);
+        assert_eq!(matching(COMMANDS, "“play video”"), [2]);
+        let rows = [
+            ("Ctrl+P notes", "文档", None),
+            ("Open preview", "预览", Some("Ctrl+P")),
+            ("Open project", "项目", None),
+        ];
+        let find = |q: &str| matching_fuzzy(&rows, q, |x| *x);
+        assert_eq!(find("Ctrl+P -draft"), [1, 0]);
+        assert_eq!(find("Ctrl+P -预览"), [0]);
+        assert_eq!(find("opn -项目"), [1]);
+        assert_eq!(find("opn “preview”"), [1]);
+        assert!(find("“opn” preview").is_empty());
+        assert_eq!(find("-opn"), [0, 1, 2]);
+    }
+
     #[test]
     fn short_and_long_labels_keep_unicode_case_and_fuzzy_span() {
         let mut scratch = [0; LABEL_BYTES];
@@ -405,8 +667,14 @@ mod tests {
     /// Prefers exact prefix > contiguous substring > ordered subsequence.
     fn score_match(query: &str, title: &str, keywords: &str) -> Option<u32> {
         let lower = query.to_lowercase();
-        let terms = lower.split_whitespace().collect::<Vec<_>>();
-        score_terms(&terms, title, keywords)
+        let terms = lower
+            .split_whitespace()
+            .map(|text| Word {
+                text,
+                literal: None,
+            })
+            .collect::<Vec<_>>();
+        score_terms(&terms, title, keywords, None, &[], false)
     }
 
     #[test]

@@ -18,18 +18,23 @@ Files、Knowledge、Music 和 Video 使用同一套 [GTK 命令面板](../../cra
 空格后可以继续加关键词，例如 Files 的 `key:none bookmark` 或 Music 的 `快捷键：无 均衡器`。
 每次只用一个快捷键筛选条件。
 
+用双引号查找连续文字，在词或短语前加减号可排除结果，例如 `-草稿`、`-"old copies"`。在 Video 输入 `"open video" -network` 后按 **Enter** 可打开本地文件选择框。
+也可用中文引号或全角标点，例如 `快捷键：无 “项目计划” －草稿`。每个短语或排除词都必须在一个字段内连续出现，Files 和 Knowledge 的其他词仍支持模糊匹配。
+减号只在词首表示排除，查找以减号开头的名称时可输入 `"-archive"`。引号未闭合、短语为空或减号后没有内容时，按 **Enter** 不会执行命令。
+
 Video 中按 **Ctrl+O** 打开本地视频，按 **Ctrl+L** 输入网络地址，按 **Ctrl+P** 播放或暂停。
 编辑输入框、使用菜单或打开模态对话框时，这三个快捷键不会触发播放器操作。
 在命令面板输入 `快捷键：有 暂停视频` 可找到播放和暂停操作，暂停后输入 `快捷键：无 下一帧` 可找到逐帧播放。
 
 在 Files、Knowledge、Music 和 Video 中，输入 `key:Ctrl` 查看使用 Ctrl 的操作。
+输入 `key:Ctrl -"Ctrl+Shift"` 可排除同时使用 Shift 的操作。排除完整快捷键时，`-"Ctrl+S"` 会保留使用 **Ctrl+Shift+S** 的操作。
 例如 `key:Ctrl+Shift folder` 查找带有这两个修饰键的文件夹命令。`快捷键：Ｃｔｒｌ＋回车` 精确匹配 **Ctrl+Enter**，不会包含 **Ctrl+Shift+Enter**。
 修饰键可交换顺序，也可使用 `Control` 或 `Return`。请将筛选条件放在开头，组合键内部不加空格。输入到 `key:` 或 `key:Ctrl+` 时没有可执行项。
 重复条件或未输入完整的组合键时，按 **Enter** 会保持面板打开。
 
 Files 和 Knowledge 保留中英文模糊搜索、标签页、位置和资料跳转。Music 还可搜 `加入队列`、`扫描音乐文件夹` 或 `均衡器`。
 Music 和 Video 只提供当前可用的操作，执行前再次检查控件状态。
-Notes 和 Image Viewer 的 [Cairo 命令面板](../native-apps.md) 也支持相同的快捷键筛选。
+Notes 和 Image Viewer 的 [Cairo 命令面板](../native-apps.md) 也支持相同的快捷键筛选、短语和排除词。
 
 ## 表单和设置
 

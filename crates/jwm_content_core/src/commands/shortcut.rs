@@ -88,50 +88,80 @@ pub(super) enum Shortcut {
 }
 
 impl Shortcut {
-    pub(super) fn parse(query: &str) -> Option<(Self, &str)> {
-        let filter = match query.split_once([':', '：']) {
+    pub(super) fn filter_value(input: &str) -> Option<&str> {
+        match input.split_once([':', '：']) {
             Some(("key" | "快捷键", rest)) => Some(rest),
             _ => None,
-        };
-        let (label, text) = match filter {
-            Some(rest) => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
-            None => (query, query),
-        };
+        }
+    }
+
+    pub(super) fn filter(rest: &str) -> Option<(Self, &str)> {
+        let (label, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let text = text.trim_start();
         let label = narrow(label);
-        if filter.is_some() {
-            // A second filter is ambiguous. Never fall through to a title
-            // that happens to contain it, such as a bookmark called "key:none".
-            if text
-                .split_whitespace()
-                .any(|word| matches!(word.split_once([':', '：']), Some(("key" | "快捷键", _))))
-            {
-                return None;
-            }
-            match label.as_ref() {
-                "any" | "有" => return Some((Self::Bound(true), text)),
-                "none" | "无" => return Some((Self::Bound(false), text)),
-                _ => {}
-            }
+        match label.as_ref() {
+            "any" | "有" => return Some((Self::Bound(true), text)),
+            "none" | "无" => return Some((Self::Bound(false), text)),
+            _ => {}
         }
         let (mask, suffix) = parts(&label);
-        let shortcut = match filter {
-            // A plain search like "删除" can refer to many actions. Only
-            // translate it to the Delete key in an explicit shortcut.
-            None if mask == 0 && !suffix.eq_ignore_ascii_case("return") => {
-                Self::Prefer(mask, suffix.into())
-            }
-            None => Self::Prefer(mask, key_name(suffix).into()),
-            Some(_) if suffix.is_empty() || (suffix != "+" && suffix.contains('+')) => return None,
-            Some(_) => match modifier(suffix) {
-                // "key:Ctrl +Enter" is an unfinished chord, not a
-                // modifier search with a keyword from the shortcut.
-                Some(last) if mask & last != 0 || text.starts_with(['+', '＋']) => return None,
-                Some(last) => Self::Modifiers(mask | last),
-                None => Self::Require(mask, key_name(suffix).into()),
-            },
+        if suffix.is_empty() || (suffix != "+" && suffix.contains('+')) {
+            return None;
+        }
+        let selector = match modifier(suffix) {
+            // "key:Ctrl +Enter" is an unfinished chord, not a
+            // modifier search with a keyword from the shortcut.
+            Some(last) if mask & last != 0 || text.starts_with(['+', '＋']) => return None,
+            Some(last) => Self::Modifiers(mask | last),
+            None => Self::Require(mask, key_name(suffix).into()),
         };
-        Some((shortcut, text))
+        Some((selector, text))
+    }
+
+    pub(super) fn prefer(text: &str) -> Self {
+        let label = narrow(text);
+        let (mask, suffix) = parts(&label);
+        Self::prefer_parts(mask, suffix)
+    }
+
+    fn prefer_parts(mask: u8, suffix: &str) -> Self {
+        // A plain search like "删除" can refer to many actions. Only
+        // translate it to the Delete key in an explicit shortcut.
+        if mask == 0 && !suffix.eq_ignore_ascii_case("return") {
+            Self::Prefer(mask, suffix.into())
+        } else {
+            Self::Prefer(mask, key_name(suffix).into())
+        }
+    }
+
+    /// In a phrase or exclusion, Ctrl, Ctrl+ and Ctrl+Shift all describe
+    /// modifiers. Ctrl+- and Ctrl++ already have their final key.
+    pub(super) fn literal(text: &str) -> Self {
+        let label = narrow(text);
+        let (mask, key) = parts(&label);
+        if let Some(last) = modifier(key)
+            && mask & last == 0
+        {
+            Self::Modifiers(mask | last)
+        } else if mask != 0 && key.is_empty() {
+            Self::Modifiers(mask)
+        } else if mask != 0 {
+            Self::Require(mask, key_name(key).into())
+        } else {
+            Self::prefer_parts(mask, key)
+        }
+    }
+
+    pub(super) fn matches_literal(&self, label: &str, text: &str) -> bool {
+        // Only plain text can be a substring. A chord such as Ctrl+S must
+        // never match the first characters of Ctrl+Shift+S.
+        match self {
+            Self::Prefer(..) => {
+                self.rank(Some(label)) == Some(true)
+                    || super::folded(label, &mut [0; super::LABEL_BYTES]).contains(text)
+            }
+            _ => self.rank(Some(label)).is_some(),
+        }
     }
 
     /// None hides the item. True gives an unqualified exact match priority.

@@ -26,8 +26,17 @@ Use `key:any` or `快捷键：有` for results with displayed shortcuts.
 Use `key:none` or `快捷键：无` to browse the rest, including tabs and
 bookmarks. Try `key:none bookmark` to narrow the list as bookmarks load.
 
+Use `key:none bookmark "design notes" -draft` to find bookmarks containing
+the phrase “design notes” and skip drafts. Use `-"old copies"` to exclude
+a whole phrase. Quoted and excluded terms require contiguous text in one
+field. Other words still use fuzzy matching. A minus only starts an
+exclusion at the beginning of a term, so `ssh://host/a-b` stays intact.
+Quote a literal leading minus, as in `"-archive"`. An open quote, empty
+phrase or minus without a term leaves no selection.
+
 Start with `key:Ctrl` to see only commands with a displayed Ctrl shortcut.
-Try `key:Ctrl+Shift folder` to require both modifiers and a word. A complete
+Try `key:Ctrl+Shift folder` to require both modifiers and a word.
+Use `key:Ctrl -"Ctrl+Shift"` to hide actions that also use Shift. A complete
 chord such as `key:Ctrl+F` excludes bindings with extra modifiers and skips
 documents or tabs named “Ctrl+F”. Use either modifier order, without spaces
 inside the chord. `快捷键：Ｃｔｒｌ＋Ｆ` works too. The filter follows the
