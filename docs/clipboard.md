@@ -163,6 +163,11 @@ including lines outside the preview. **Enter** keeps the original formatting.
   Each retained line keeps its original separator unless it becomes the
   last line of a copy that had no final newline.
 
+To find lists you can deduplicate, type `is:duplicates` or `状态：重复行`.
+Add `lines:3..20` to keep lists with 3 through 20 lines, including the
+repeats. The filter checks each full copy independently, using the same
+rules as **Unique lines**. It ignores repeats across different copies.
+
 These keys also work on narrow screens. Custom panel and screenshot
 shortcuts take priority. With marks active, **F3** still selects the comma
 separator. Press **Esc** to clear the marks and return to single-copy
@@ -285,6 +290,7 @@ Combine any of these fields with a phrase. Every field must match.
 | `type:link` | `类型：链接` | A single HTTP or HTTPS address |
 | `type:color` | `类型：颜色` | A standalone HEX, RGB(A) or HSL(A) value with a [color preview](#copy-a-color-in-another-format) |
 | `is:multiline` | `状态：多行` | Copies with two or more lines, as counted in the row label |
+| `is:duplicates` | `状态：重复行` | Text eligible for [Unique lines](#join-lines-or-remove-shared-indentation) |
 
 Use `type:link guide` to find a copied web address or `状态：多行 项目`
 to find a passage containing 项目. Link matching checks the text locally.
@@ -331,8 +337,22 @@ or `字节` for bytes, `K` or `KiB` for 1024 bytes, or `M` or `MiB` for
 it. For example, `width:>=1920 height:>=1080 size:<1M` finds large images
 that take up less than one MiB.
 
-These fields use the custom search mode. A missing or invalid number
-shows no results, including in an exclusion such as `-size:>`. Prefix the
+All six fields accept inclusive ranges. Join two whole numbers with `-`
+or `..` and omit spaces and comparison signs. For example,
+`pos:2-5 lines:2..4 chars:5-20` finds copies in positions 2 through 5
+with 2 to 4 lines and 5 to 20 characters. The same search in Chinese is
+`位置：２－５ 行数：２．．４ 字符数：５－２０`. Use `width:1280-1920 height:720..1080`
+to narrow an image search or `-pos:1-3` to skip the newest three copies.
+
+For size ranges, a single unit at the end applies to both numbers.
+`size:1-2MiB` covers 1 MiB through 2 MiB. With a unit on the first
+number, include a unit on the second as well. For example, use
+`size:1KiB-2MiB` or `size:1KiB-2048B`. With no units, both values are bytes.
+
+These fields use the custom search mode. Missing, invalid or reversed
+bounds show no results, even in exclusions such as `-size:>`,
+`-pos:2-` or `-lines:4..2`. Values must fit within 0 to 4,294,967,295
+after converting any size units to bytes. Prefix the
 query with `literal:` to search for the field text itself. A copy without
 the requested measurement fails a positive comparison and survives an
 exclusion. For example, `-width:1920` keeps text and images of unknown size.

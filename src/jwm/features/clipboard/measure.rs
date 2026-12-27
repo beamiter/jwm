@@ -49,23 +49,36 @@ pub(super) enum Comparison {
     AtMost(usize),
     Greater(usize),
     AtLeast(usize),
+    Inclusive(usize, usize),
 }
 
 impl Comparison {
     pub(super) fn parse(metric: Metric, raw: &str) -> Option<Self> {
-        let (op, quantity) = raw.split_at(raw.find(char::is_numeric)?);
-        let (digits, unit) = quantity.split_at(
-            quantity
-                .find(|ch: char| !ch.is_numeric())
-                .unwrap_or(quantity.len()),
-        );
-        let factor = match (metric, unit) {
-            (_, "") | (Metric::Size, "b" | "字节") => 1,
-            (Metric::Size, "k" | "kib") => 1024,
-            (Metric::Size, "m" | "mib") => 1024 * 1024,
-            _ => return None,
-        };
-        let n = number(digits)?.checked_mul(factor)? as usize;
+        if let Some((start, end)) = raw
+            .split_once(['-', '－'])
+            .or_else(|| raw.split_once(".."))
+            .or_else(|| raw.split_once("．．"))
+        {
+            let (lo, first_unit) = quantity(metric, start)?;
+            let (hi, last_unit) = quantity(metric, end)?;
+            // A single trailing unit covers both bounds. If the first
+            // has a unit, wait for the second so typing 1B-2M cannot
+            // briefly select an unintended range during an exclusion.
+            if first_unit.is_some() && last_unit.is_none() {
+                return None;
+            }
+            let scale = last_unit.unwrap_or(1);
+            let lo = lo.checked_mul(first_unit.unwrap_or(scale))? as usize;
+            let hi = hi.checked_mul(scale)? as usize;
+            return match lo.cmp(&hi) {
+                std::cmp::Ordering::Less => Some(Self::Inclusive(lo, hi)),
+                std::cmp::Ordering::Equal => Some(Self::Equal(lo)),
+                std::cmp::Ordering::Greater => None,
+            };
+        }
+        let (op, value) = raw.split_at(raw.find(char::is_numeric)?);
+        let (n, unit) = quantity(metric, value)?;
+        let n = n.checked_mul(unit.unwrap_or(1))? as usize;
         match op {
             "" | "=" | "＝" => Some(Self::Equal(n)),
             "<" | "＜" => Some(Self::Less(n)),
@@ -83,6 +96,21 @@ impl Comparison {
             Self::AtMost(n) => actual <= n,
             Self::Greater(n) => actual > n,
             Self::AtLeast(n) => actual >= n,
+            Self::Inclusive(lo, hi) => (lo..=hi).contains(&actual),
         }
     }
+}
+
+// Distinguish an omitted size unit from explicit bytes. Both operands are
+// slices of the normalized query and are parsed before inspecting any rows.
+fn quantity(metric: Metric, raw: &str) -> Option<(u32, Option<u32>)> {
+    let (digits, unit) = raw.split_at(raw.find(|ch: char| !ch.is_numeric()).unwrap_or(raw.len()));
+    let factor = match (metric, unit) {
+        (_, "") => None,
+        (Metric::Size, "b" | "ｂ" | "字节") => Some(1),
+        (Metric::Size, "k" | "kib" | "ｋ" | "ｋｉｂ") => Some(1024),
+        (Metric::Size, "m" | "mib" | "ｍ" | "ｍｉｂ") => Some(1024 * 1024),
+        _ => return None,
+    };
+    Some((number(digits)?, factor))
 }

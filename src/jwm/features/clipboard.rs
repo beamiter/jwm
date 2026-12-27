@@ -134,6 +134,19 @@ impl StoredCopy {
         })
     }
 
+    // Keep the duplicate-lines filter in sync with F3. Do not build a
+    // detail excerpt or clone labels when testing the rest of the history.
+    fn text_actions(&self) -> Option<&ClipboardPreview> {
+        let ClipboardEntry::Text { text, .. } = &self.payload else {
+            return None;
+        };
+        self.text_actions
+            .get_or_init(|| {
+                multiline::Multiline::parse(text).map(|lines| Box::new(lines.preview(self.id)))
+            })
+            .as_deref()
+    }
+
     fn row_info(&self) -> &RowInfo {
         self.row_info.get_or_init(|| match &self.payload {
             ClipboardEntry::Text { text, .. } => RowInfo {
@@ -337,15 +350,13 @@ impl ClipboardHistory {
                     }
                 } else if let Some(link) = link::Link::parse(text) {
                     link.detail(id, text, start, caption)
-                } else if let Some(actions) = copy.text_actions.get_or_init(|| {
-                    multiline::Multiline::parse(text).map(|lines| Box::new(lines.preview(id)))
-                }) {
+                } else if let Some(actions) = copy.text_actions() {
                     PickerDetail {
                         category: "Original text",
                         title: String::new(),
                         body: detail_text(text.get(start..)?, start > 0),
                         caption,
-                        clipboard: Some(actions.clone()),
+                        clipboard: Some(Box::new(actions.clone())),
                     }
                 } else {
                     let link = copy.is_link();
@@ -760,6 +771,7 @@ enum ClipboardField {
     Color,
     Link,
     Multiline,
+    Duplicates,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -779,12 +791,20 @@ impl ClipboardCondition {
             ("is" | "状态", "unpinned" | "未置顶") => Pinned(false),
             ("is" | "状态", "marked" | "已标记") => ClipboardField::Marked(true),
             ("is" | "状态", "unmarked" | "未标记") => ClipboardField::Marked(false),
-            // A partial mark filter must not arm an unrelated row, even
+            ("is" | "状态", "duplicates" | "重复行") => ClipboardField::Duplicates,
+            // A partial state filter must not arm an unrelated row, even
             // when excluded. Unknown fields still belong to the phrase.
             ("is" | "状态", state)
-                if ["marked", "unmarked", "已标记", "未标记"]
-                    .iter()
-                    .any(|label| label.starts_with(state)) =>
+                if [
+                    "marked",
+                    "unmarked",
+                    "已标记",
+                    "未标记",
+                    "duplicates",
+                    "重复行",
+                ]
+                .iter()
+                .any(|label| label.starts_with(state)) =>
             {
                 ClipboardField::Invalid
             }
@@ -826,6 +846,9 @@ impl ClipboardCondition {
             }
             ClipboardField::Link => copy.is_link(),
             ClipboardField::Multiline => copy.is_multiline(),
+            ClipboardField::Duplicates => copy.text_actions().is_some_and(|preview| {
+                matches!(preview.actions[2], Some((ClipboardAction::UniqueLines, _)))
+            }),
         };
         found != self.excluded
     }
@@ -876,7 +899,10 @@ impl ClipboardQuery {
             Some(Link) => (ClipboardScope::Links, rest),
             Some(Multiline) => (ClipboardScope::Multiline, rest),
             Some(
-                ClipboardField::Marked(_) | ClipboardField::Measure(..) | ClipboardField::Invalid,
+                ClipboardField::Marked(_)
+                | ClipboardField::Measure(..)
+                | ClipboardField::Duplicates
+                | ClipboardField::Invalid,
             ) => return None,
         };
         // Never reinterpret a literal search or silently change a custom
@@ -2192,6 +2218,8 @@ mod tests {
         assert_eq!(copy.search.chars.get(), Some(&6));
         for query in [
             "chars:6 lines:2 size:9B 中 é",
+            "chars:5-6 lines:2..4 size:9-12B 中 é",
+            "行数：１－２ 字符数：６．．１０ 大小：８－９字节",
             "行数：≥２ 大小：９字节 字符数：＜＝６",
             "lines:>1 -chars:>6 is:multiline",
         ] {
@@ -2229,6 +2257,12 @@ mod tests {
         );
         assert_eq!(indices("width:>=1920 height:1080 size:1K"), [2]);
         assert_eq!(indices("宽度：１９２０ 高度：≤1080 大小：＜1MiB"), [2]);
+        assert_eq!(indices("width:1920-2560 height:768..1080"), [2]);
+        assert_eq!(
+            indices("宽度：１２８０．．１９２０ 高度：１０８０－１４４０"),
+            [2]
+        );
+        assert_eq!(indices("-height:900..1080"), [0, 1]);
         assert_eq!(indices("-width:1920"), [0, 1]);
         assert_eq!(indices("type:image -size:>=1k"), [1]);
         assert_eq!(indices("lines:>=0"), [0]);
@@ -2236,6 +2270,83 @@ mod tests {
             ClipboardQuery::parse("size:1KiB 大小：1024").fields.len(),
             1
         );
+    }
+
+    #[test]
+    fn clipboard_ranges_include_both_bounds_and_share_only_a_trailing_size_unit() {
+        let mut history = ClipboardHistory::new();
+        for bytes in [1, 1024, 1025, 2048, 2049] {
+            assert!(history.record(&"a".repeat(bytes), 1));
+        }
+        assert!(history.toggle_pin(3).unwrap());
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        for query in [
+            "size:1-2KiB",
+            "大小：１．．２ＫｉＢ",
+            "size:1KiB-2048B",
+            "size:1024..2048",
+            "pos:2-4",
+            "chars:1024..2048",
+        ] {
+            assert_eq!(indices(query), [3, 1, 2], "{query}");
+            assert_eq!(ClipboardQuery::scope(query), None);
+        }
+        assert_eq!(indices("size:1KiB-2MiB"), [3, 0, 1, 2]);
+        assert_eq!(indices("size:1B..1K"), [3, 4]);
+        assert_eq!(indices("size:1..2K 位置：３－５"), [3, 2]);
+        assert_eq!(indices("－大小：１－２Ｋ"), [0, 4]);
+        assert_eq!(indices("size:0-4294967295 -pos:2..4"), [0, 4]);
+        assert_eq!(
+            ClipboardQuery::parse("size:1024 大小：１Ｋ－１０２４字节")
+                .fields
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn clipboard_duplicates_follow_cached_unique_lines_eligibility() {
+        let mut history = ClipboardHistory::new();
+        let source = "Alpha\r\nBeta\nAlpha";
+        for text in [
+            source,
+            "Alpha\nalpha\n Alpha",
+            "a\na\n\u{202e}",
+            "is:duplicates",
+        ] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.record_png(&sample_png(20, 10, 0), 2));
+        assert_eq!(history.picker_rows("is:duplicates pos:1-2").count(), 0);
+        assert!(history.entries[4].text_actions.get().is_none());
+        for query in [
+            "IS:DUPLICATES",
+            "状态：重复行",
+            "lines:2..4 is:duplicates beta",
+        ] {
+            let mut rows = history.picker_rows(query);
+            assert_eq!(rows.next().unwrap().0, 4);
+            assert!(rows.next().is_none());
+            assert_eq!(ClipboardQuery::scope(query), None);
+        }
+        assert_eq!(history.picker_rows("-is:duplicates").count(), 4);
+        assert_eq!(
+            history.picker_rows("原文：is:duplicates").next().unwrap().0,
+            1
+        );
+        assert!(history.record(source, 3));
+        let copy = &history.entries[0];
+        assert!(copy.text_actions.get().is_some());
+        assert!(matches!(
+            copy.text_actions().unwrap().actions[2],
+            Some((ClipboardAction::UniqueLines, _))
+        ));
+        assert_eq!(history.picker_rows("is:duplicates").next().unwrap().0, 0);
     }
 
     #[test]
@@ -2253,6 +2364,23 @@ mod tests {
             "-size:4096MiB",
             "size:4294967296",
             "chars:==4",
+            "-pos:2-",
+            "－行数：２．．",
+            "-chars:..4",
+            "-lines:4..2",
+            "－宽度：３－２",
+            "height:1--3",
+            "-width:1...3",
+            "lines:1-2..3",
+            "-size:1M-1023KiB",
+            "-size:1KiB-2048",
+            "-size:1-4096MiB",
+            "-size:4096M-4097M",
+            "-pos:0-4294967296",
+            "chars:>=2..4",
+            "-size:2..4KB",
+            "-is:dup",
+            "－状态：重复",
         ] {
             assert_eq!(ClipboardQuery::scope(query), None, "{query}");
             assert_eq!(history.picker_rows(query).count(), 0, "{query}");
@@ -2272,6 +2400,24 @@ mod tests {
         }
         assert!(history.toggle_pin(2).unwrap());
         assert_eq!(history.picker_rows("位置：＝３").next().unwrap().0, 2);
+        let mut excluded = SystemUiState::clipboard_picker(&history);
+        for ch in "-pos:2-".chars() {
+            excluded.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(excluded.selected_clipboard(), None);
+        excluded.mark_filtered_clipboard_text(&history);
+        assert!(excluded.clipboard_marks().is_none());
+        excluded.push_clipboard_query('3', &history);
+        excluded.mark_filtered_clipboard_text(&history);
+        assert_eq!(
+            excluded
+                .clipboard_marks()
+                .unwrap()
+                .joined(&history)
+                .unwrap(),
+            "three"
+        );
+
         let mut panel = SystemUiState::clipboard_picker(&history);
         assert!(panel.search_prompt().unwrap().contains("pos:<=5 lines:1"));
         for ch in "pos:<=2 lines:1".chars() {
