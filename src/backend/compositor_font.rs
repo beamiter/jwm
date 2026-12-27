@@ -9,6 +9,7 @@
 mod clusters;
 mod color;
 use ab_glyph::{Font, FontArc, GlyphId, ScaleFont, point};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -490,23 +491,33 @@ pub(crate) fn ui_font_pixel_size(description: &str) -> f32 {
         .unwrap_or(18.0)
 }
 
-fn ui_font_family(description: &str) -> String {
-    let mut parts: Vec<&str> = description.split_whitespace().collect();
-    if parts.last().is_some_and(|part| part.parse::<f32>().is_ok()) {
-        parts.pop();
+// Layout and fitting look up the same cached font for every label. Most
+// configured names are already normalized and can be borrowed on a hit.
+fn ui_font_family(description: &str) -> Cow<'_, str> {
+    let mut family = description.trim();
+    let styles = [
+        "regular", "book", "medium", "semibold", "bold", "italic", "oblique",
+    ];
+    for (i, part) in family.split_whitespace().rev().enumerate() {
+        let size = i == 0 && part.parse::<f32>().is_ok();
+        if !size && !styles.iter().any(|style| part.eq_ignore_ascii_case(style)) {
+            break;
+        }
+        family = family[..family.len() - part.len()].trim_end();
     }
-    while parts.last().is_some_and(|part| {
-        matches!(
-            part.to_ascii_lowercase().as_str(),
-            "regular" | "book" | "medium" | "semibold" | "bold" | "italic" | "oblique"
-        )
-    }) {
-        parts.pop();
-    }
-    if parts.is_empty() {
-        "monospace".to_owned()
+    if family.is_empty() {
+        "monospace".into()
+    } else if family.contains("  ") || family.chars().any(|ch| ch != ' ' && ch.is_whitespace()) {
+        let mut normalized = String::with_capacity(family.len());
+        for word in family.split_whitespace() {
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            normalized.push_str(word);
+        }
+        normalized.into()
     } else {
-        parts.join(" ")
+        family.into()
     }
 }
 
@@ -515,17 +526,17 @@ fn load_ui_font(description: &str) -> Option<FontArc> {
         return None;
     }
     let family = ui_font_family(description);
-    if let Some(cached) = UI_FONTS.lock().ok()?.get(&family).cloned() {
+    if let Some(cached) = UI_FONTS.lock().ok()?.get(family.as_ref()).cloned() {
         return cached;
     }
     let font = load_font_candidates(&family, None, FONT_QUERY_TIMEOUT)
         .ok()
         .flatten();
     if let Ok(mut fonts) = UI_FONTS.lock() {
-        if let Some(cached) = fonts.get(&family).cloned() {
+        if let Some(cached) = fonts.get(family.as_ref()).cloned() {
             return cached;
         }
-        cache_ui_font_entry(&mut fonts, family, font.clone());
+        cache_ui_font_entry(&mut fonts, family.into_owned(), font.clone());
     }
     font
 }
@@ -1906,6 +1917,27 @@ mod tests {
         assert_eq!(w, 2 * GLYPH_W * 3);
         assert_eq!(h, GLYPH_H * 3);
         assert_eq!(px.len() as u32, w * h * 4);
+    }
+
+    #[test]
+    fn font_cache_keys_borrow_normal_names_and_fold_internal_whitespace() {
+        for (description, expected) in [
+            ("DejaVu Sans 18", "DejaVu Sans"),
+            (" Noto Sans CJK SC Medium oblique 11.5 ", "Noto Sans CJK SC"),
+            ("字体 BOLD 12", "字体"),
+            ("Font 21 12", "Font 21"),
+            ("  Book 9", "monospace"),
+            ("", "monospace"),
+        ] {
+            let family = ui_font_family(description);
+            assert!(matches!(family, Cow::Borrowed(_)));
+            assert_eq!(family, expected);
+        }
+        assert_eq!(
+            ui_font_family("  Noto\tSans \u{2003} CJK  SC  Semibold  13"),
+            "Noto Sans CJK SC"
+        );
+        assert_eq!(ui_font_family("Boldish Medium 14"), "Boldish");
     }
 
     #[test]
