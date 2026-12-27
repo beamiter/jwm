@@ -218,7 +218,14 @@ mv "$HOME/args.tmp" "$HOME/args"
     # A slash belongs to the speed unit here. In the volume query the
     # first exponent belongs to the number and the second to the unit.
     previous = "120"
-    for query, expected in [("90 km/h to m/s", "25"), ("2^3 ft^3 to L", "226.534772736")]:
+    for query, expected in [
+        ("90 km/h to m/s", "25"),
+        ("2^3 ft^3 to L", "226.534772736"),
+        ("1h30min to s", "5400"),
+        ("1 m3 2 L to L", "1002"),
+        ("5 ft 10 in to cm", "177.8"),
+        ("1 GiB 512 MiB to MiB", "1536"),
+    ]:
         key("alt+r")
         wait(lambda: panel() == "launcher", f"open launcher for {query}")
         type_text(query)
@@ -228,6 +235,28 @@ mv "$HOME/args.tmp" "$HOME/args"
         wait(lambda: selection_owned(expected), f"copy numeric result of {query}")
         assert copies()[0]["preview"] == expected, query
         previous = expected
+
+    key("alt+r")
+    wait(lambda: panel() == "launcher", "invalid mixed units")
+    type_text("=1h30cm to s")
+    key("Return")
+    assert panel() == "launcher" and selection_owned(previous)
+    key("Escape")
+    wait(lambda: not panel(), "dismiss invalid conversion")
+
+    # Read the selection byte for byte, including CRLF and the absence
+    # of a trailing newline when the last duplicate is removed.
+    for raw, expected in [
+        ("Red\r\nBlue\r\nRed\r\n", "Red\r\nBlue\r\n"),
+        ("  Red\nred\nRed\r\nred", "  Red\nred\nRed"),
+    ]:
+        FIXTURE.command(ipc, "clipboard_record", {"text": raw})
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "repeated lines")
+        type_text("is:multiline red")
+        key("F3")
+        wait(lambda: not panel(), "copy unique lines")
+        wait(lambda: selection_owned(expected), "distinct lines in original order")
 
     # Check the actual X selection. IPC previews collapse whitespace, so they
     # cannot distinguish a dedented copy from the original.
