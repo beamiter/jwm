@@ -1,6 +1,9 @@
 //! Shared search keys and grammar. Each picker defines its own fields.
 //! Incomplete terms must leave no actionable row.
 
+mod comparison;
+pub(super) use comparison::Comparison;
+
 use icu_normalizer::ComposingNormalizerBorrowed;
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;

@@ -2699,19 +2699,21 @@ impl SystemUiState {
         center: &super::NotificationCenter,
         now_unix_ms: u64,
         search: Option<String>,
-        view: NoticeView,
+        mut view: NoticeView,
         keep: Option<u32>,
         notice_scope: Option<Arc<NoticeScope>>,
     ) -> Self {
-        let records = view.records(center, search.is_some(), keep);
-        let kind = if search.is_some() {
+        let searching = search.is_some();
+        let records = view.records(center, searching, keep);
+        let query = search.unwrap_or_default();
+        let normalized = lowercase_key(&query);
+        let filter = super::notifications::NotificationSearch::parse(&normalized, now_unix_ms);
+        view.age_snapshot_ms = filter.as_ref().and_then(|f| f.age_snapshot_ms());
+        let kind = if searching {
             ListKind::NotificationSearch(view)
         } else {
             ListKind::Notifications(view)
         };
-        let query = search.unwrap_or_default();
-        let normalized = lowercase_key(&query);
-        let filter = super::notifications::NotificationSearch::parse(&normalized);
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = records
             .into_iter()

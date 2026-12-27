@@ -1,7 +1,7 @@
 //! Parse once per edit. Match only the sender, message and displayed action
 //! labels. Opaque action keys belong to dispatch, never to text search.
 use super::{NotificationAction, NotificationRecord};
-use crate::jwm::features::search_terms::{self, TextTerm};
+use crate::jwm::features::search_terms::{self, Comparison, TextTerm};
 use smallvec::SmallVec;
 
 #[derive(Clone, Copy)]
@@ -13,6 +13,7 @@ enum Field {
     Action,
     State,
     Has,
+    Age,
 }
 
 bitflags::bitflags! {
@@ -59,15 +60,27 @@ impl Flags {
     }
 }
 
+fn age_unit(unit: &str) -> Option<u32> {
+    match unit {
+        "s" | "ｓ" | "秒" => Some(1),
+        "m" | "ｍ" | "分" | "分钟" => Some(60),
+        "h" | "ｈ" | "时" | "小时" => Some(3_600),
+        "d" | "ｄ" | "天" | "日" => Some(86_400),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(in crate::jwm::features) struct NotificationSearch<'a> {
+    now_unix_ms: u64,
+    ages: SmallVec<[(Comparison, bool); 1]>,
     conditions: SmallVec<[(Flags, bool); 2]>,
     text: SmallVec<[TextTerm<'a, Field>; 2]>,
     buttons: SmallVec<[TextTerm<'a, Field>; 1]>,
 }
 
 impl<'a> NotificationSearch<'a> {
-    pub(in crate::jwm::features) fn parse(normalized: &'a str) -> Option<Self> {
+    pub(in crate::jwm::features) fn parse(normalized: &'a str, now_unix_ms: u64) -> Option<Self> {
         use Field::*;
         let terms = search_terms::parse(normalized, |key| match key {
             "app" | "应用" | "发送者" => Some(App),
@@ -77,14 +90,21 @@ impl<'a> NotificationSearch<'a> {
             "action" | "操作" => Some(Action),
             "is" | "状态" => Some(State),
             "has" | "有" => Some(Has),
+            "age" | "距今" | "时间" => Some(Age),
             _ => None,
         })?;
-        let mut filter = Self::default();
+        let mut filter = Self {
+            now_unix_ms,
+            ..Self::default()
+        };
         for term in terms {
             match term.field {
                 Some(field @ (State | Has)) => filter
                     .conditions
                     .push((Flags::choices(field, term.value)?, !term.excluded)),
+                Some(Age) => filter
+                    .ages
+                    .push((Comparison::parse(term.value, age_unit)?, !term.excluded)),
                 Some(Action) => filter.buttons.push(TextTerm::new(term)),
                 _ => filter.text.push(TextTerm::new(term)),
             }
@@ -92,7 +112,27 @@ impl<'a> NotificationSearch<'a> {
         Some(filter)
     }
 
+    pub(in crate::jwm::features) fn age_snapshot_ms(&self) -> Option<u64> {
+        (!self.ages.is_empty()).then_some(self.now_unix_ms)
+    }
+
     fn matches_message(&self, record: &NotificationRecord) -> bool {
+        if !self.ages.is_empty() {
+            // Use the same snapshot as the visible labels. An unknown or
+            // future timestamp cannot satisfy even an excluded age.
+            let posted = record.posted_unix_ms;
+            if posted == 0 || posted > self.now_unix_ms {
+                return false;
+            }
+            let seconds = (self.now_unix_ms - posted) / 1_000;
+            if self
+                .ages
+                .iter()
+                .any(|&(test, required)| test.matches(seconds) != required)
+            {
+                return false;
+            }
+        }
         if !self.conditions.is_empty() {
             let flags = Flags::for_record(record);
             if self

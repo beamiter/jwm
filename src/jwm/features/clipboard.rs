@@ -19,10 +19,10 @@ mod link;
 mod measure;
 mod multiline;
 mod selection;
-use super::search_terms::{NFC, directional_control, lowercase_key, pop_grapheme};
+use super::search_terms::{Comparison, NFC, directional_control, lowercase_key, pop_grapheme};
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
-use measure::{Comparison, Metric};
+use measure::Metric;
 pub use selection::ClipboardSelection;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -815,7 +815,7 @@ impl ClipboardCondition {
             ("is" | "状态", "multiline" | "多行") => Multiline,
             (name, value) => {
                 let metric = Metric::parse(name)?;
-                match Comparison::parse(metric, value) {
+                match metric.comparison(value) {
                     Some(test) => ClipboardField::Measure(metric, test),
                     None => ClipboardField::Invalid,
                 }
@@ -840,7 +840,7 @@ impl ClipboardCondition {
             }
             ClipboardField::Measure(metric, test) => metric
                 .value(copy, index)
-                .is_some_and(|value| test.matches(value)),
+                .is_some_and(|value| test.matches(value as u64)),
             ClipboardField::Color => {
                 matches!(&copy.payload, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
             }

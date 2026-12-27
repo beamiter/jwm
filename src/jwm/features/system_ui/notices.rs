@@ -26,6 +26,8 @@ pub struct NoticeView {
     pub(super) grouped: bool,
     pub(super) expanded: Option<u32>,
     pub(super) confirm: Option<u32>,
+    // A repaint must not display an age outside the filter's interval.
+    pub(super) age_snapshot_ms: Option<u64>,
 }
 
 impl ListKind {
@@ -364,7 +366,9 @@ impl SystemUiState {
             return None;
         }
         let slice = self.pointer_list_slice()?;
-        let now = notifications::now_unix_ms();
+        let now = view
+            .age_snapshot_ms
+            .unwrap_or_else(notifications::now_unix_ms);
         let grouped = view.grouped && !searching;
         let expanded = view
             .expanded
@@ -487,6 +491,30 @@ mod tests {
             1000,
             false,
         )
+    }
+
+    #[test]
+    fn age_filter_cards_and_details_share_the_snapshot_until_refresh() {
+        let mut center = NotificationCenter::new();
+        post(&mut center, "Build", 0);
+        post(&mut center, "Test", 0);
+        let mut panel = SystemUiState::notification_rows(&center, 60_999, Some("age:<2m".into()));
+        let check = |panel: &mut SystemUiState, age: &str| {
+            let board = panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+            assert_eq!(board.rows.len(), 2);
+            assert!(board.rows.iter().all(|row| row.age == age));
+            assert_eq!(board.current.unwrap().row.age, age);
+        };
+        check(&mut panel, "now");
+        panel.move_selection(1);
+        assert!(panel.prepare_notices(&center, [480., 360.], 18.).is_none());
+        check(&mut panel, "now");
+        panel.refresh_notification_center(&center, 61_000);
+        check(&mut panel, "1m");
+        panel.refresh_notification_center(&center, 121_000);
+        assert_eq!(panel.selected_notification(), None);
+        panel.edit_notification_query(&center, NotificationEdit::Clear);
+        assert_eq!(panel.notice_view().unwrap().age_snapshot_ms, None);
     }
 
     #[test]

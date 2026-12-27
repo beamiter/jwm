@@ -1823,6 +1823,116 @@ mod tests {
     }
 
     #[test]
+    fn age_search_compares_whole_seconds_at_both_inclusive_boundaries() {
+        use crate::jwm::features::search_terms::lowercase_key;
+        let mut center = NotificationCenter::new();
+        let id = center.push(&request("Ready"), 1_000, false);
+        let row = center.get(id).unwrap();
+        let matches = |query: &str, elapsed| {
+            NotificationSearch::parse(&lowercase_key(query), 1_000 + elapsed)
+                .unwrap()
+                .visible_actions(row)
+                .is_some()
+        };
+        assert!(matches("age:0s", 999));
+        assert!(matches("AGE:<15M", 899_999));
+        assert!(!matches("age:<15m", 900_000));
+        assert!(matches("距今：＝１５分钟", 900_999));
+        assert!(matches("时间：＞＝１５分 －距今：＞１小时", 900_000));
+        assert!(matches("age:1h-2d", 3_600_000));
+        assert!(matches("age:1h-2d", 172_800_999));
+        assert!(!matches("age:1h-2d", 172_801_000));
+        assert!(!matches("-距今：１小时－２天", 172_800_000));
+        assert!(matches("age:１．．２Ｈ", 3_600_000));
+        assert!(matches("age:1-2h age:≤7200s", 7_200_000));
+        assert!(!matches("age:1-2h age:≥2h", 7_199_999));
+        assert!(matches("age:>4294967295s", u64::MAX - 1_000));
+    }
+
+    #[test]
+    fn invalid_ages_and_unreliable_timestamps_never_activate_an_exclusion() {
+        for value in [
+            "",
+            "<",
+            "1",
+            "m",
+            "1w",
+            "1.5h",
+            "1h-",
+            "1h-2",
+            "1h..60",
+            "2h-90m",
+            "1h-2h-3h",
+            "<1h-2h",
+            "4294967296s",
+            "49711d",
+            "1h..49711d",
+        ] {
+            for prefix in ["age:", "-age:", "－距今："] {
+                let query = format!("{prefix}{value}");
+                assert!(
+                    NotificationSearch::parse(&query, 2_000).is_none(),
+                    "{query}"
+                );
+            }
+        }
+        let mut center = NotificationCenter::new();
+        for posted in [0, 2_001, u64::MAX] {
+            let id = center.push(&request("age:1h"), posted, false);
+            let row = center.get(id).unwrap();
+            for query in ["age:<1d", "-age:>1h", "-age:<1h"] {
+                assert!(
+                    NotificationSearch::parse(query, 2_000)
+                        .unwrap()
+                        .visible_actions(row)
+                        .is_none()
+                );
+            }
+            assert!(
+                NotificationSearch::parse(r#""age:1h""#, 2_000)
+                    .unwrap()
+                    .visible_actions(row)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn age_refresh_disarms_the_expired_result_until_navigation() {
+        use crate::jwm::features::system_ui::{NotificationEdit, SystemUiState};
+        let mut center = NotificationCenter::new();
+        let mut item = request("Ready");
+        item.actions = vec![action("default", "Show"), action("retry-job", "Retry")];
+        let old = center.push(&item, 1_000, false);
+        let new = center.push(&item, 2_000, false);
+        let mut panel = SystemUiState::notification_center(&center, 2_000);
+        panel.edit_notification_query(
+            &center,
+            NotificationEdit::Search("app:test age:<15m action:retry"),
+        );
+        panel.refresh_notification_center(&center, 900_999);
+        panel.move_selection(1);
+        assert_eq!(
+            panel.selected_notification(),
+            Some((old, Some("retry-job".into())))
+        );
+        panel.refresh_notification_center(&center, 901_000);
+        assert_eq!(panel.selected_notification(), None);
+        assert_eq!(panel.notification_action_at(0), None);
+        panel.refresh_notification_center(&center, 901_500);
+        assert_eq!(panel.selected_notification(), None);
+        panel.move_selection(1);
+        assert_eq!(
+            panel.selected_notification(),
+            Some((new, Some("retry-job".into())))
+        );
+        item.replaces_id = new;
+        center.push(&item, 902_000, false);
+        panel.refresh_notification_center(&center, 902_000);
+        assert_eq!(panel.selected_notification_cursor(), Some((new, 0)));
+    }
+
+    #[test]
     fn sender_mute_expires_without_a_timer_and_guards_stale_rows() {
         let mut center = NotificationCenter::new();
         let now = 42_000;

@@ -143,6 +143,8 @@ whose titles mention a backup. Every condition must match.
 | `title:backup`, `标题：备份` | Title |
 | `body:failed`, `正文：失败` | Message body, including text beyond the preview |
 | `action:retry`, `操作：重试` | Button label. Show only matching buttons on matching notifications |
+| `age:<15m`, `距今：＜１５分钟` | Posted or updated less than 15 minutes ago |
+| `age:1h-2d`, `时间：１小时－２天` | Between one hour and two days old, inclusive |
 | `is:critical`, `状态：紧急` | Critical urgency |
 | `is:normal`, `状态：普通` | Normal urgency |
 | `is:low`, `状态：低` | Low urgency |
@@ -156,6 +158,25 @@ with `-` or `－` to exclude it. For example,
 `app:"Build System" -title:draft -is:muted` finds messages from Build System
 whose titles omit “draft” and whose toasts were not suppressed.
 Chinese punctuation works too, as in `应用：“构建 服务” －标题：草稿`.
+
+Try `app:build age:>=1h -age:>=1d action:retry` to find jobs you can retry
+from the past day, skipping the most recent hour. Use whole numbers with
+`s`, `m`, `h` or `d` (seconds, minutes, hours or 24-hour days). Chinese
+units include `秒`, `分`, `分钟`, `时`, `小时`, `日` and `天`. Comparisons
+accept `<`, `<=`, `=`, `>=` and `>`, their full-width forms, `≤` and `≥`.
+Both `age:1-3h` and `距今：１．．３小时` include the two endpoints.
+A single trailing unit applies to both ends. When the first number has a
+unit, the second needs one too.
+
+Age uses whole seconds since the most recent post or replacement.
+`age:1m` means exactly 60 whole seconds. Age stays fixed while you read.
+The next search edit, new message or sender update refreshes the results
+using one timestamp for every row. To refresh a complete query manually,
+append a space. If a background refresh puts the selected message outside
+the requested interval, use `Up` or `Down` to pick another before pressing
+`Enter` or `Delete`. Age filters skip messages with a zero or future
+timestamp even in exclusions. Incomplete, reversed or overflowing intervals (above
+4,294,967,295 seconds) leave no result selected.
 
 To find a button, type `app:build action:"retry job"` or
 `应用：构建 操作：“重试任务”`. Only the matching buttons appear, in
