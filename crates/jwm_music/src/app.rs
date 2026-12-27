@@ -4,7 +4,7 @@ use jwm_music::gapless::{PreparedGapless, QueueToken};
 use jwm_music::lyrics::{
     self, Document as LyricsDocument, Reply as LyricsReply, Request as LyricsRequest,
 };
-use jwm_music::{Library, QueueEntry, QueuePlayback, Track, audio::Engine};
+use jwm_music::{Library, QueueEntry, QueuePlayback, SearchRevision, Track, audio::Engine};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -462,7 +462,7 @@ enum PlaybackJob {
     QueueAutoNext(u64, QueueToken),
 }
 enum Event {
-    Results(u64, Vec<Track>),
+    Results(u64, Vec<Track>, Option<SearchRevision>),
     QueryError(u64, String),
     Roots(Vec<PathBuf>),
     Changed(String),
@@ -657,6 +657,68 @@ fn refresh_queue_rows(
     reused
 }
 
+fn current_library_row(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> bool {
+    list.is_sensitive() && row.index() >= 0 && list.row_at_index(row.index()).as_ref() == Some(row)
+}
+
+fn refresh_library_rows(
+    list: &gtk::ListBox,
+    scroll: &gtk::ScrolledWindow,
+    found: &[Track],
+    identical_snapshot: bool,
+) -> bool {
+    // Only the already-selected top-of-list case is equivalent to the old
+    // rebuild's reset behavior. Never preserve a different selection, focused
+    // library row, scroll position, or a widget across catalog revisions.
+    let focus_in_list = list
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| focus == *list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(list));
+    let top = scroll.vadjustment().value() == scroll.vadjustment().lower()
+        && scroll.hadjustment().value() == scroll.hadjustment().lower();
+    let reuse = identical_snapshot
+        && !found.is_empty()
+        && !list.is_sensitive()
+        && !focus_in_list
+        && top
+        && list.selected_row().is_some_and(|row| row.index() == 0)
+        && list.row_at_index(found.len() as i32).is_none()
+        && found.iter().enumerate().all(|(index, track)| {
+            list.row_at_index(index as i32)
+                .and_then(|row| row.child())
+                .and_then(|child| child.downcast::<gtk::Label>().ok())
+                .is_some_and(|label| label.tooltip_text().as_deref() == Some(track.path.as_str()))
+        });
+    if !reuse {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        for track in found {
+            let title = if track.title.is_empty() {
+                PathBuf::from(&track.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                track.title.clone()
+            };
+            let label = gtk::Label::new(Some(&format!(
+                "{}\n{}  ·  {}",
+                title, track.artist, track.album
+            )));
+            label.set_xalign(0.);
+            label.set_margin_top(8);
+            label.set_margin_bottom(8);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_tooltip_text(Some(&track.path));
+            list.append(&label);
+        }
+    }
+    // The caller publishes the new model before making the list actionable.
+    reuse
+}
+
 // Read committed catalog snapshots on a separate connection while filesystem
 // enumeration and metadata extraction occupy the mutation worker.
 fn query_worker(
@@ -673,7 +735,7 @@ fn query_worker(
             .map_err(|error| error.to_string())
             .and_then(|library| {
                 library
-                    .search_while_current(query, 50, move || {
+                    .search_while_current_snapshot(query, 50, move || {
                         generation.load(Ordering::Acquire) == id
                     })
                     .map_err(|error| error.to_string())
@@ -683,7 +745,7 @@ fn query_worker(
         }
         let sent = events
             .send(match result {
-                Ok(Some(tracks)) => Event::Results(id, tracks),
+                Ok(Some(result)) => Event::Results(id, result.tracks, result.revision),
                 Ok(None) => return true,
                 Err(error) => Event::QueryError(id, error),
             })
@@ -1417,7 +1479,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let generation = Rc::clone(&play_generation);
         let pending_transport = Rc::clone(&pending_transport);
         let status = status.clone();
-        list.connect_row_activated(move |_, row| {
+        list.connect_row_activated(move |list, row| {
+            if !current_library_row(list, row) {
+                return;
+            }
             let tracks = tracks.borrow();
             let Some(track) = tracks.get(row.index() as usize) else {
                 return;
@@ -1785,6 +1850,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         window.add_controller(keys);
     }
     let weak = window.downgrade();
+    let mut rendered_revision = None;
     schedule_reply_pump(notifications, move |only_replies| {
         if weak.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
@@ -1805,31 +1871,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 );
             }
             match event {
-                Event::Results(id, found) if id == query_generation.load(Ordering::Acquire) => {
-                    while let Some(child) = list.first_child() {
-                        list.remove(&child);
-                    }
-                    for track in &found {
-                        let title = if track.title.is_empty() {
-                            PathBuf::from(&track.path)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned()
-                        } else {
-                            track.title.clone()
-                        };
-                        let label = gtk::Label::new(Some(&format!(
-                            "{}\n{}  ·  {}",
-                            title, track.artist, track.album
-                        )));
-                        label.set_xalign(0.);
-                        label.set_margin_top(8);
-                        label.set_margin_bottom(8);
-                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                        label.set_tooltip_text(Some(&track.path));
-                        list.append(&label);
-                    }
+                Event::Results(id, found, revision)
+                    if id == query_generation.load(Ordering::Acquire) =>
+                {
+                    let identical_snapshot = revision.is_some()
+                        && revision == rendered_revision
+                        && *tracks.borrow() == found;
+                    refresh_library_rows(&list, &scroll, &found, identical_snapshot);
+                    rendered_revision = revision;
                     *tracks.borrow_mut() = found;
                     list.select_row(list.row_at_index(0).as_ref());
                     list.set_sensitive(true);
@@ -1851,6 +1900,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     *root_paths.borrow_mut() = paths;
                 }
                 Event::Changed(message) => {
+                    rendered_revision = None;
                     let _ = play_jobs.try_send(PlaybackJob::QueueRead);
                     status.set_text(&message);
                     // Reject any result started before the newly published
@@ -1869,6 +1919,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 Event::QueryError(id, message)
                     if id == query_generation.load(Ordering::Acquire) =>
                 {
+                    rendered_revision = None;
                     status.set_text(&message);
                 }
                 Event::Queue(entries, message) => {
@@ -2402,6 +2453,108 @@ mod tests {
         assert_eq!(queue_row_updates(&before, &after), None);
         after.pop();
         assert_eq!(queue_row_updates(&before, &after), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn native_library_reuses_only_top_identical_snapshot() {
+        gtk::init().expect("GTK display");
+        let list = gtk::ListBox::new();
+        let scroll = gtk::ScrolledWindow::builder().child(&list).build();
+        let tracks: Vec<_> = (0..50)
+            .map(|i| Track {
+                path: format!("/fixture/{i}.wav"),
+                title: format!("Track {i}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_seconds: Some(2.),
+            })
+            .collect();
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, false));
+        list.select_row(list.row_at_index(0).as_ref());
+        list.set_sensitive(false);
+        let original: Vec<_> = (0..50).map(|i| list.row_at_index(i).unwrap()).collect();
+        assert!(refresh_library_rows(&list, &scroll, &tracks, true));
+        for (i, row) in original.iter().enumerate() {
+            assert_eq!(list.row_at_index(i as i32).as_ref(), Some(row));
+            let label = row.child().unwrap().downcast::<gtk::Label>().unwrap();
+            assert_eq!(
+                label.text().as_str(),
+                format!("Track {i}\nArtist  ·  Album")
+            );
+            assert_eq!(
+                label.tooltip_text().as_deref(),
+                Some(tracks[i].path.as_str())
+            );
+        }
+        assert_eq!(list.selected_row().unwrap().index(), 0);
+        assert!(!current_library_row(&list, &original[0]));
+        list.set_sensitive(true);
+        assert!(current_library_row(&list, &original[0]));
+        list.set_sensitive(false);
+        // Identical display values alone are insufficient after a commit.
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, false));
+        assert_ne!(list.row_at_index(0).unwrap(), original[0]);
+        assert_eq!(original[0].index(), -1);
+        list.set_sensitive(true);
+        assert!(!current_library_row(&list, &original[0]));
+        list.set_sensitive(false);
+        list.select_row(list.row_at_index(17).as_ref());
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
+        list.select_row(list.row_at_index(0).as_ref());
+        list.set_sensitive(true);
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
+        list.select_row(list.row_at_index(0).as_ref());
+        list.set_sensitive(false);
+        // Even a matching snapshot falls back if shape or path is not intact.
+        list.remove(&list.row_at_index(49).unwrap());
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
+        list.select_row(list.row_at_index(0).as_ref());
+        let label = list
+            .row_at_index(0)
+            .unwrap()
+            .child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        label.set_tooltip_text(Some("/fixture/other.wav"));
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
+        list.select_row(list.row_at_index(0).as_ref());
+        assert_eq!(list.selected_row().unwrap().index(), 0);
+        // A mapped list scrolled away from its beginning must take the old
+        // rebuild path, not retain a different visible range.
+        let search = gtk::Entry::new();
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scroll.set_vexpand(true);
+        layout.append(&search);
+        layout.append(&scroll);
+        let window = gtk::Window::builder()
+            .default_width(360)
+            .default_height(180)
+            .child(&layout)
+            .build();
+        window.present();
+        search.grab_focus();
+        let adjustment = scroll.vadjustment();
+        let context = gtk::glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while adjustment.upper() <= adjustment.page_size() {
+            assert!(
+                Instant::now() < deadline,
+                "library list did not map with overflow"
+            );
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        adjustment.set_value((adjustment.upper() - adjustment.page_size()) / 2.);
+        assert!(adjustment.value() > adjustment.lower());
+        assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
+        window.close();
+        eprintln!(
+            "MUSIC_LIBRARY_REUSE 50 stable rows; revision, selection, sensitivity, shape, path and scroll fallbacks"
+        );
     }
 
     #[test]
@@ -3022,7 +3175,7 @@ mod tests {
         let result = |id| {
             receipts.recv_timeout(Duration::from_secs(2)).unwrap();
             match replies.try_recv().unwrap() {
-                Event::Results(actual, tracks) => {
+                Event::Results(actual, tracks, _) => {
                     assert_eq!(actual, id);
                     tracks
                         .into_iter()

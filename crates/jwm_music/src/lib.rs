@@ -85,7 +85,14 @@ pub struct ScanSummary {
     pub removed: usize,
     pub diagnostics: Vec<String>,
 }
-type SearchRevision = (i64, u64);
+/// Comparable only between observations on the same live Library connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchRevision(i64, u64);
+
+pub struct SearchRows {
+    pub tracks: Vec<Track>,
+    pub revision: Option<SearchRevision>,
+}
 const SEARCH_CACHE_SLOTS: usize = 4;
 const SEARCH_CACHE_ENTRY_BYTES: usize = 128 * 1024;
 const SEARCH_PROGRESS_OPS: std::ffi::c_int = 10_000;
@@ -540,10 +547,36 @@ impl Library {
         }
     }
 
+    /// Return the existing exact search result with a conservative proof that
+    /// the catalog did not change during the read. A racing commit or an
+    /// unavailable revision still returns the original rows, but never a
+    /// proof that UI objects may be reused. Only the sole query worker may
+    /// compare revisions from its own connection.
+    pub fn search_while_current_snapshot(
+        &mut self,
+        query: &str,
+        limit: usize,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<SearchRows>> {
+        let before = self
+            .connection
+            .is_autocommit()
+            .then(|| self.search_revision().ok())
+            .flatten();
+        let Some(tracks) = self.search_while_current(query, limit, current)? else {
+            return Ok(None);
+        };
+        let revision = before.filter(|revision| {
+            self.connection.is_autocommit()
+                && self.search_revision().ok().as_ref() == Some(revision)
+        });
+        Ok(Some(SearchRows { tracks, revision }))
+    }
+
     fn search_revision(&self) -> Result<SearchRevision> {
         // data_version observes committed changes on other connections.
         // total_changes separately covers this connection, including triggers.
-        Ok((
+        Ok(SearchRevision(
             self.connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))?,
             self.connection.total_changes(),
@@ -1079,6 +1112,80 @@ mod tests {
                 .success()
         );
     }
+    #[test]
+    fn search_snapshot_rejects_same_visible_rows_after_identity_commit() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-music-search-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("catalog.sqlite3");
+        let mut reader = Library::open(&database).unwrap();
+        let writer = Connection::open(&database).unwrap();
+        writer
+            .execute_batch(
+                "INSERT INTO roots VALUES(1,'/music');
+             INSERT INTO tracks VALUES(1,1,'/music/a.flac','old','Fixture','','',NULL);",
+            )
+            .unwrap();
+        let first = reader
+            .search_while_current_snapshot("Fixture", 50, || true)
+            .unwrap()
+            .unwrap();
+        let repeat = reader
+            .search_while_current_snapshot("Fixture ", 50, || true)
+            .unwrap()
+            .unwrap();
+        assert!(first.revision.is_some());
+        assert_eq!(first.revision, repeat.revision);
+        assert_eq!(first.tracks, repeat.tracks);
+        writer
+            .execute("UPDATE tracks SET identity='replacement' WHERE id=1", [])
+            .unwrap();
+        let replacement = reader
+            .search_while_current_snapshot("Fixture", 50, || true)
+            .unwrap()
+            .unwrap();
+        assert!(replacement.revision.is_some());
+        assert_ne!(first.revision, replacement.revision);
+        assert_eq!(first.tracks, replacement.tracks);
+        // A commit during the search must not create a stable proof, even when
+        // its visible row is identical. The predicate runs before and after
+        // this small query; changing on its final call races the revision check.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let path = database.clone();
+        let raced = reader
+            .search_while_current_snapshot("Fixture", 50, move || {
+                if observed.fetch_add(1, Ordering::SeqCst) == 1 {
+                    Connection::open(&path)
+                        .unwrap()
+                        .execute("UPDATE tracks SET identity='again' WHERE id=1", [])
+                        .unwrap();
+                }
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(raced.revision, None);
+        assert_eq!(raced.tracks, first.tracks);
+        assert!(
+            reader
+                .search_while_current_snapshot("Fixture", 50, || false)
+                .unwrap()
+                .is_none()
+        );
+        reader.connection.execute_batch("BEGIN").unwrap();
+        let transactional = reader
+            .search_while_current_snapshot("Fixture", 50, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(transactional.revision, None);
+        reader.connection.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn search_trigger_upgrade_is_transactional_and_keeps_payload_and_identity() {
         let mut db = Connection::open_in_memory().unwrap();

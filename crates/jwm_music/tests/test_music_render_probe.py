@@ -1,18 +1,22 @@
 import copy
 import json
 import tempfile
+import subprocess
 from pathlib import Path
 import unittest
 
-from music_render_probe import instrument_source, instrument_driver, timings, search_timings, summarize, validate
+from music_render_probe import PIN, instrument_source, instrument_driver, timings, search_timings, summarize, validate
 
 HERE = Path(__file__).parent
 
 
 class ProbeTests(unittest.TestCase):
     def test_exact_production_anchors(self):
-        files = [HERE.parent / p for p in ("Cargo.toml", "src/lib.rs", "src/app.rs")]
-        source = [p.read_text() for p in files]
+        # This diagnostic is explicitly pinned, not a test of future product
+        # source. The workflow fetches the exact commit before verification.
+        source = [subprocess.check_output(
+            ["git", "-C", str(HERE), "show", f"{PIN}:crates/jwm_music/{path}"], text=True
+        ) for path in ("Cargo.toml", "src/lib.rs", "src/app.rs")]
         manifest, lib, app = instrument_source(*source)
         self.assertEqual(manifest, source[0])
         self.assertIn("let render_started = Instant::now();", app)

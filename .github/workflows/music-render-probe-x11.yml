@@ -29,6 +29,7 @@ jobs:
           toolchain: '1.92.0'
       - name: Verify diagnostic contracts
         run: |
+          git fetch --depth 1 origin "$BASELINE"
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_music_render_probe.py -v
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_query_pair_receipt.py -v
       - name: Install native desktop dependencies
