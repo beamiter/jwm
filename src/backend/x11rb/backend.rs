@@ -6143,24 +6143,20 @@ mod output_ops {
             true
         }
 
-        /// Get cached outputs or query if cache miss
-        fn get_cached_or_query(&self) -> OutputSnapshot {
-            // Fast path: check cache
-            if let Ok(cache) = self.cached_outputs.lock() {
-                if let Some(ref outputs) = *cache {
-                    return outputs.clone();
-                }
+        // Keep pointer hit tests on the borrowed layout. Only the enumeration
+        // API needs an owned snapshot. Never hold the cache lock over RandR.
+        fn with_cached_outputs<R>(&self, read: impl FnOnce(&OutputSnapshot) -> R) -> R {
+            if let Ok(cache) = self.cached_outputs.lock()
+                && let Some(outputs) = cache.as_ref()
+            {
+                return read(outputs);
             }
 
-            // Cache miss: query X11
             let outputs = self.query_outputs_internal();
-
-            // Update cache
             if let Ok(mut cache) = self.cached_outputs.lock() {
-                *cache = Some(outputs.clone());
+                return read(cache.insert(outputs));
             }
-
-            outputs
+            read(&outputs)
         }
 
         /// Internal query method (does the actual X11 round-trips)
@@ -6377,16 +6373,15 @@ mod output_ops {
         }
 
         fn output_at(&self, x: i32, y: i32) -> Option<OutputId> {
-            let (outputs, _) = self.get_cached_or_query();
-            output_at(&outputs, x, y)
+            self.with_cached_outputs(|(outputs, _)| output_at(outputs, x, y))
         }
 
         fn enumerate_outputs(&self) -> Vec<OutputInfo> {
-            self.get_cached_or_query().0
+            self.enumerate_outputs_with_provenance().0
         }
 
         fn enumerate_outputs_with_provenance(&self) -> OutputSnapshot {
-            self.get_cached_or_query()
+            self.with_cached_outputs(Clone::clone)
         }
 
         fn invalidate_output_cache(&self) {
@@ -6465,6 +6460,35 @@ mod output_ops {
         use super::*;
         use x11rb::protocol::xproto::{AtomEnum, PropMode};
         use x11rb::rust_connection::RustConnection;
+
+        #[test]
+        fn output_hit_tests_borrow_one_snapshot_until_randr_invalidation() {
+            let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+            let (conn, screen) = RustConnection::connect(Some(x11.name())).unwrap();
+            let root = conn.setup().roots[screen].root;
+            let ops = X11OutputOps::new(Arc::new(conn), root, 800, 600);
+            let mut left = fallback_output("Left", 640, 480);
+            left.id = OutputId(u64::MAX);
+            left.x = -640;
+            let outputs = vec![left, fallback_output("Right", 800, 600)];
+            let storage = outputs.as_ptr();
+            *ops.cached_outputs.lock().unwrap() = Some((outputs, false));
+
+            assert_eq!(ops.with_cached_outputs(|(list, _)| list.as_ptr()), storage);
+            assert_eq!(ops.output_at(-1, 200), Some(OutputId(u64::MAX)));
+            assert_eq!(ops.output_at(0, 200), Some(OutputId(0)));
+            assert_eq!(ops.output_at(800, 200), None);
+            let (owned, authoritative) = ops.enumerate_outputs_with_provenance();
+            assert!(!authoritative);
+            assert_ne!(owned.as_ptr(), storage);
+
+            ops.invalidate_output_cache();
+            assert!(ops.cached_outputs.lock().unwrap().is_none());
+            let id = ops.output_at(0, 0).expect("active Xvfb monitor");
+            let fresh = ops.enumerate_outputs();
+            assert_eq!(output_at(&fresh, 0, 0), Some(id));
+            assert!(fresh.iter().all(|output| output.id != OutputId(u64::MAX)));
+        }
 
         #[test]
         fn randr_refresh_uses_scan_flags_not_sync_polarity() {

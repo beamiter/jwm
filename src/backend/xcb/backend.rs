@@ -5192,18 +5192,20 @@ impl XcbOutputOps {
         crate::backend::edid::parse_edid_hdr_from_bytes(xcb_edid_bytes(&reply)?)
     }
 
-    fn get_cached_or_query(&self) -> OutputSnapshot {
-        if let Ok(cache) = self.cached_outputs.lock() {
-            if let Some(outputs) = cache.as_ref() {
-                return outputs.clone();
-            }
+    // Keep pointer hit tests on the borrowed layout. Only the enumeration
+    // API needs an owned snapshot. Never hold the cache lock over RandR.
+    fn with_cached_outputs<R>(&self, read: impl FnOnce(&OutputSnapshot) -> R) -> R {
+        if let Ok(cache) = self.cached_outputs.lock()
+            && let Some(outputs) = cache.as_ref()
+        {
+            return read(outputs);
         }
 
         let outputs = self.query_outputs_internal();
         if let Ok(mut cache) = self.cached_outputs.lock() {
-            *cache = Some(outputs.clone());
+            return read(cache.insert(outputs));
         }
-        outputs
+        read(&outputs)
     }
 
     fn query_outputs_internal(&self) -> OutputSnapshot {
@@ -5446,11 +5448,11 @@ impl XcbOutputOps {
 
 impl OutputOps for XcbOutputOps {
     fn enumerate_outputs(&self) -> Vec<OutputInfo> {
-        self.get_cached_or_query().0
+        self.enumerate_outputs_with_provenance().0
     }
 
     fn enumerate_outputs_with_provenance(&self) -> OutputSnapshot {
-        self.get_cached_or_query()
+        self.with_cached_outputs(Clone::clone)
     }
 
     fn screen_info(&self) -> ScreenInfo {
@@ -5461,8 +5463,7 @@ impl OutputOps for XcbOutputOps {
     }
 
     fn output_at(&self, x: i32, y: i32) -> Option<OutputId> {
-        let (outputs, _) = self.get_cached_or_query();
-        output_at(&outputs, x, y)
+        self.with_cached_outputs(|(outputs, _)| output_at(outputs, x, y))
     }
 
     fn invalidate_output_cache(&self) {
@@ -8899,13 +8900,24 @@ mod parity_tests {
         for invalidate in [false, false, true] {
             if invalidate {
                 ops.invalidate_output_cache();
+                assert!(ops.cached_outputs.lock().unwrap().is_none());
             }
+            // Both the first lookup and subsequent hit tests must visit
+            // the stored vector. Only the public enumeration owns a copy.
+            let storage = ops.with_cached_outputs(|(outputs, _)| outputs.as_ptr());
             let (outputs, authoritative) = ops.enumerate_outputs_with_provenance();
             assert!(
                 authoritative,
                 "all RandR monitor IDs came from real output replies"
             );
             assert_eq!(outputs.len(), expected.len());
+            assert_ne!(outputs.as_ptr(), storage);
+            assert_eq!(
+                ops.output_at(outputs[0].x, outputs[0].y),
+                Some(outputs[0].id)
+            );
+            let cache = ops.cached_outputs.lock().unwrap();
+            assert_eq!(cache.as_ref().unwrap().0.as_ptr(), storage);
             for (id, name) in &expected {
                 let output = outputs.iter().find(|output| output.id == *id).unwrap();
                 assert_eq!(&output.name, name);
