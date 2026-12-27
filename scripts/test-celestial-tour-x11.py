@@ -142,7 +142,8 @@ def run_case(args, backend, work, children):
     def preview(frame):
         return frame.crop((240, 80, 1040, 720)).resize((160, 128), Image.Resampling.BOX)
 
-    def sample(label, matches, bar_visible=False, delay=0, caption=None, full=False, field=None):
+    def sample(label, matches, bar_visible=False, delay=0, caption=None, full=False, field=None,
+               clear_rule=None):
         # Exclude the bar, edges and corners from scene comparisons. Require
         # several settled samples so a fade cannot count as a second scene.
         time.sleep(delay)
@@ -157,6 +158,10 @@ def run_case(args, backend, work, children):
             settled = previous is not None and difference(image, previous) < 1.0
             previous = image
             identified = caption is None or has_caption(frame, field) == caption
+            if clear_rule is not None:
+                # The bright-gold detector goes negative early in the fade.
+                # A click then hides titles for the tour instead of replaying.
+                identified = identified and difference(frame.crop(sun_rule), clear_rule) < 2
             stable = stable + 1 if cyan == bar_visible and settled and identified and matches(image) else 0
             if stable >= 3 and ipc.is_socket():
                 try:
@@ -173,13 +178,16 @@ def run_case(args, backend, work, children):
             time.sleep(.16)
         raise AssertionError(f"{backend} failed to display {label} with bar={bar_visible}")
 
-    sun = sample("00-start", lambda image: bright_area(image) > 8000, True)
+    sun_rule = (71, 607, 108, 609)
+    initial = sample("00-start", lambda image: bright_area(image) > 8000, True, full=True)
+    sun = preview(initial)
     if FIXTURE.query(ipc, "get_version")["backend"] != backend:
         raise AssertionError("unexpected backend")
     click(640, 2)
     sample("01-immersive", lambda image: difference(sun, image) < 5, caption=True)
     if args.all:
-        sample("01-clean", lambda image: difference(sun, image) < 5, caption=False)
+        sample("01-clean", lambda image: difference(sun, image) < 5, caption=False,
+               clear_rule=initial.crop(sun_rule))
         click(640, 1)
         sample("01-replay", lambda image: difference(sun, image) < 5, caption=True)
         click(100, 1)
