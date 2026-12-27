@@ -267,13 +267,17 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     float pixel_radius = sphere_radius / raster_pitch();
     if (pixel_radius <= 64.0 || r2 > MOON_MAX_R2 + 0.5 * edge) return;
     float scale = MOON_HEIGHT_SCALE * smoothstep(64.0, 128.0, pixel_radius);
-    float lod = log2(max(1.0, float(textureSize(earth_map, 0).x) / (2.0 * PI * pixel_radius)));
+    float pitch = float(textureSize(earth_map, 0).x) / (2.0 * PI * pixel_radius);
     // Away from the horizon the camera ray is nearly radial. Reproject
     // onto the sampled shell and refine only where parallax is resolved.
     if (r2 < 0.985) {
+        // A radial pixel spans 1/cos(view) times as much ground near
+        // the limb. Filter both projections over this footprint so a
+        // subpixel camera motion cannot jump between unresolved slopes.
         // A custom map has alpha 255 everywhere. The elevation grid
         // excludes that code even after filtering, so the first terrain
         // lookup also detects the sentinel throughout the disc interior.
+        float lod = log2(max(1.0, pitch / n.z));
         float height = lunar_height(earth_normal(n), lod);
         if (height >= 0.999) return;
         float radius = lunar_radius(height, scale);
@@ -293,6 +297,9 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     // Near grazing incidence multiple ridges can cross a ray. Sweep the
     // radial section front to back, including peaks beyond the tangent.
     // Fixed z samples follow the same section for adjacent radial pixels.
+    // The sweep resolves the radial axis itself. Filter only across
+    // the section to retain the peaks that form the silhouette.
+    float lod = log2(max(1.0, pitch));
     vec2 axis = p * inversesqrt(r2);
     // The entire section spans just these two body-space vectors.
     vec3 radial = earth_normal(vec3(axis, 0.0));
@@ -351,22 +358,23 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
 // the great circle to the Sun, including the drop below the tangent plane.
 // The finite taps soften at distance to avoid flickering between ridges.
 float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angle,
-                       float lod) {
+                       float lod, float pixel_spread) {
     vec3 tangent = normalize(sun - n * mu);
     float solar_slope = mu * inversesqrt(1.0 - mu * mu);
     float distance = step_angle * 1.5;
     float shadow = 0.0;
+    float max_rise = (254.25 / 255.0 - height) * MOON_HEIGHT_SCALE + pixel_spread;
     for (int i = 0; i < 7; ++i) {
         // A nearby ridge has a larger angular uncertainty from the LOLA
         // height quantisation. Keep the finite solar disc for distant
         // peaks. Flat terrain must never shadow itself at grazing light.
         float width = 0.00465 + (0.5*MOON_HEIGHT_SCALE/255.0)/distance;
-        if ((254.25 / 255.0 - height) * MOON_HEIGHT_SCALE <= distance * (solar_slope + 0.5 * distance)
-            || shadow >= 1.0) break;
+        if (max_rise <= distance * (solar_slope + 0.5 * distance) || shadow >= 1.0) break;
         vec3 q = normalize(n + tangent * distance);
         float h = textureLod(earth_map, planet_uv(q), lod + 0.42 * float(i)).a;
         float slope = (h - height) * MOON_HEIGHT_SCALE / distance - 0.5 * distance;
-        shadow = max(shadow,smoothstep(0.0,2.0*width,slope-solar_slope));
+        float spread = pixel_spread / distance;
+        shadow = max(shadow,smoothstep(-spread,2.0*width+spread,slope-solar_slope));
         distance *= 1.60;
     }
     return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
@@ -402,6 +410,14 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         // that level literal so the sampler can bypass mip selection.
         vec2 slope = lod == 0.0 ? lunar_slopes(uv,u,v,0.0) : lunar_slopes(uv,u,v,lod);
         float angle = 2.0 * PI * step_uv.x;
+        // At grazing light a single 88 m rounding step can turn an
+        // almost level crater floor into a staircase of black squares.
+        // Express both terrain and solar rise over the two-tap baseline
+        // in height codes. Fade only the uncertain normal, leaving the
+        // measured relief and slopes above four codes intact.
+        float rise = 2.0 * angle * mu / MOON_HEIGHT_SCALE;
+        float signal = dot(slope,slope) + rise * rise;
+        slope *= smoothstep(1.0, 16.0, signal * (255.0*255.0));
         vec3 e = vec3(n.z,0.0,-n.x) / latitude_cos;
         vec3 north = cross(n,e);
         vec3 tilt = (slope.y * north - (slope.x * polar / latitude_cos) * e) * (0.5 * MOON_HEIGHT_SCALE / angle);
@@ -422,7 +438,12 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
             // both gradients fit in one texel even before convergence.
             if (polar < 1.0 && footprint > polar)
                 height = textureLod(earth_map, uv, lod).a;
-            visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod),resolved);
+            // Estimate the variation in ray clearance over roughly half
+            // a pixel diagonal. Convert to an angular width at each
+            // blocker, keeping distant shadows sharper than nearby ones.
+            float pitch = 2.0 * PI * footprint / size.x;
+            float spread = 0.65 * pitch * (mu + length(tilt));
+            visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod,spread),resolved);
         }
     }
     float lommel = incidence / max(incidence + emission,0.08);

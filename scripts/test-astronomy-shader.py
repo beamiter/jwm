@@ -1994,15 +1994,28 @@ void main() {
   if body=='moon':
    # Lock the same UTC, albedo, view and zoom for both images. A dual
    # pass catches disabled relief or a broken height channel on real data.
-   def tycho(label):
+   def tycho(label,offset=0):
+    frame=celestial_drag_frame(BASE+4.43*86400,body='moon',latitude=-43.3,longitude=-11.36,end=(offset,0))
     image=layout_image(480,270,[(0,0,480,270)],materials={(0,0):'moon'},
-      instant=BASE+4.43*86400,moon_rotating=False,moon_latitude=-43.3,moon_longitude=-11.36,
+      instant=BASE+4.43*86400,body_frames={'moon':frame},
       body_zoom=8,sky_enabled=False)[0].convert('RGB')
+    if not label:return image
     filename=f'{kind}-lola-{label}.png'
     image.save(ROOT/filename)
     results[kind]['moon_relief'].setdefault('frames',[]).append({'file':filename})
     return image
    shaded=tycho('tycho')
+   # Drag one projected pixel across the low Sun in eighth-pixel steps.
+   # Unfiltered ridge shadows used to jump by over 80 luma codes.
+   radius=8*layout_plan(480,270,[(0,0,480,270)])[0]['radius']
+   previous=shaded.convert('L')
+   peak=0
+   for step in range(1,9):
+    moved=tycho(None,step/(8*radius)).convert('L')
+    peak=max(peak,ImageChops.difference(moved,previous).getextrema()[1])
+    previous=moved
+   assert 0<peak<=48,('lunar ridge shadow jumps during a subpixel drag',peak)
+   results[kind]['moon_relief']['tycho_drag_peak']=peak
    actual.putalpha(255)
    flat_texture=upload_filter_fixture(actual)
    textures[body]=flat_texture
