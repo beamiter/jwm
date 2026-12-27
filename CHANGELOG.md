@@ -7,6 +7,15 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- In **Alt+R**, add `to AA` or `to AAA` to a contrast check to copy a
+  passing text color. For example, `contrast: #777 on #fff to AA` copies
+  `#767676`. Add `large` for large text.
+- Use the start or end of a week, month, quarter or year in date and
+  meeting queries. Try `date: end of month +1wd` or `日期：本季度末`.
+- Find windows using `tag:current` or `tag:other`. Each window uses the
+  active workspaces on its own display, even when minimized.
+- In **Ctrl+Alt+V**, mark text entries and press **F4** to separate them
+  with tabs or **F5** for a quoted CSV row. Press **Enter** to copy.
 - Calculate a sum, average, minimum or maximum in **Alt+R**. Try
   `avg(10,20,30) min to s` or `最大值（１２，５）`.
 - Convert bits, bytes and transfer rates, or estimate transfer time with

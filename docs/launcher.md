@@ -408,6 +408,29 @@ checks use the unrounded ratio. A result just below a cutoff can read
 `<4.50:1` to avoid displaying a passing value. This checks one pair of
 colors locally. It does not assess the rest of a page or application.
 
+### Find a passing text color
+
+Keep the background fixed and add `to AA`, `to AAA`, `to AA large` or
+`to AAA large`. **Enter** copies the suggested opaque HEX color. Omit the
+target to copy the ratio as usual.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `contrast: #777 on #fff to AA` | `#767676` (4.48:1 becomes 4.54:1) |
+| `对比度：＃７７７ ＃ｆｆｆ调至ＡＡＡ` | `#595959` |
+| `contrast: #777 on #fff to AA large` | `#777777` (already passes) |
+| `contrast: #000 on #000 to AA` | `#757575` |
+
+Start from the text color as it appears on the background. If it needs
+adjusting, JWM checks two paths in 8-bit sRGB, one towards black and one
+towards white. On each path it finds the first passing color in 255 steps.
+Of those candidates it chooses the smaller RGB distance, preferring the
+darker one on a tie. It does not search the entire color space.
+
+If neither black nor white can meet the target, as in
+`contrast: #777 on #777 to AAA`, the launcher suggests changing the
+background and leaves the clipboard untouched.
+
 ## World clock
 
 Open `Alt+R` and type `time: Tokyo` to see the time there now. To schedule
@@ -441,7 +464,8 @@ You can also use a [weekday or ISO week date](#calendar-dates).
 For example, `time: next Fri 5pm London to Tokyo` uses Friday of the
 next Monday–Sunday week in London. Try `时间：下周五 下午５点 伦敦到东京`
 or `time: 2026-W29-2 5:30pm Beijing to Tokyo`. A scheduled meeting
-takes one date before the time. Use the date calculator to shift it first.
+takes one date expression before the time. It can include shifts and a
+[period boundary](#find-period-boundaries).
 
 Use `to`, `->`, `→`, `到` or `至` between places. Without a time,
 `time: London to Sydney` compares the two cities at the current instant.
@@ -578,6 +602,26 @@ date. Click the answer or press `Enter`
 to copy only the date or signed day count. An unfinished query, invalid
 date or result outside years 0001–9999 shows a hint and leaves the
 clipboard unchanged. Press `Ctrl+U` to clear the query.
+
+### Find period boundaries
+
+Use `start of` or `end of` with `week`, `month`, `quarter` or `year`.
+Weeks run from Monday through Sunday. Calendar quarters start in January,
+April, July and October. Without a date, JWM uses today. In a meeting
+query it uses the date in the first city.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `date: end of month 2024-02-14 +1wd` | `2024-03-01` |
+| `date: 2024-04-22 start of quarter` | `2024-04-01` |
+| `日期：２０２４－０７－０１季度末` | `2024-09-30` |
+| `date: start of week to end of week` | `6` |
+| `time: end of month 2024-02-14 5pm London to Tokyo` | `2024-03-01 02:00 +09:00` |
+
+Each end of a range can use one boundary. You can put it before the date
+or include it among shifts. For example, `2024-01-15 +1mo end of month -1d`
+moves to February 15, then February 29, then February 28. Chinese forms
+include `周初`, `周末`, `月初`, `月底`, `季初`, `季度末`, `年初` and `年底`.
 
 ## Unit conversions
 
@@ -787,6 +831,11 @@ includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
 An empty value, including a trailing comma, leaves no window to activate.
 
+Use `/tag:current is:minimized` to find minimized windows on active
+workspaces. To see windows on inactive workspaces, try `/tag:other` or
+`窗口：工作区：其他`. You can combine names and numbers. For example,
+`/tag:current,3-5` includes active workspaces and workspaces 3 through 5.
+
 Use a hyphen between workspace numbers to include both ends and every
 workspace in between. Try `/tag:1-3,5` or `窗口：工作区：１－３、５` for
 workspaces 1, 2, 3 and 5. Use `/-tag:2-4` to exclude any window belonging
@@ -798,6 +847,8 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | --- | --- |
 | `screen:0`, `screen:current`, `screen:other` | Destination screen by JWM monitor number, selected screen or any other screen. Chinese forms include `屏幕：0`, `屏幕：当前` and `屏幕：其他`. |
 | `tag:3`, `标签：3`, `工作区：3` | One-based workspace number. A window on more than one tag matches each of them. Sticky windows match every configured tag. |
+| `tag:current`, `工作区：当前` | On at least one active workspace of the window's own screen. Includes minimized and sticky windows. |
+| `tag:other`, `工作区：其他` | On no active workspace of the window's own screen. |
 | `is:visible`, `状态：可见` | Showing on an active tag of its own screen, including another screen. |
 | `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |
 | `is:minimized`, `状态：最小化` | Minimized windows only. |
