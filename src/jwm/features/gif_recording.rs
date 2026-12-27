@@ -1021,11 +1021,20 @@ pub(super) mod tests {
                     .collect::<Vec<_>>(),
                 [activate, "Show in Files", "Copy path"]
             );
-            assert!(record.body.contains(path));
+            // A long temporary directory can push the path past the
+            // preview limit. The action must still target the exact file.
+            let body = if failed {
+                format!("encoder error. Source video: {}", artifact.path)
+            } else {
+                path.clone()
+            };
+            record.assert_recording(&body, Some(&artifact));
             assert_eq!(record.suppressed, !failed);
             let id = record.id;
             let restored = parse_history(&serialize_history([record], id)).unwrap();
-            assert!(restored.get(id).unwrap().actions.is_empty());
+            let restored = restored.get(id).unwrap();
+            assert!(restored.actions.is_empty());
+            restored.assert_recording(&body, None);
             assert!(!jwm.dispatch_notification_action(&mut backend, id, "unknown"));
 
             std::fs::rename(path, directory.path(&format!("original-{id}"))).unwrap();

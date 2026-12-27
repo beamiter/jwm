@@ -174,6 +174,14 @@ pub struct NotificationRecord {
     recording_artifact: Option<RecordingArtifact>,
 }
 
+#[cfg(test)]
+impl NotificationRecord {
+    pub(super) fn assert_recording(&self, body: &str, target: Option<&RecordingArtifact>) {
+        assert_eq!(self.body, sanitize(body));
+        assert_eq!(self.recording_artifact.as_ref(), target);
+    }
+}
+
 /// A posting request, before the center assigns an identifier.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotificationRequest {
