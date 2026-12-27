@@ -603,6 +603,25 @@ to copy only the date or signed day count. An unfinished query, invalid
 date or result outside years 0001–9999 shows a hint and leaves the
 clipboard unchanged. Press `Ctrl+U` to clear the query.
 
+### Count weekdays in a range
+
+Put `weekdays`, `workdays` or `business days` before the two dates. In
+Chinese, use `工作日`. The launcher walks in the direction of the second
+date, skipping the starting date and counting the destination if it falls
+on Monday through Friday. It uses the same weekend rules as `+1wd`.
+Press **Enter** to copy the signed number alone.
+
+| Query | Result | Counted days |
+| --- | ---: | --- |
+| `date: weekdays 2024-03-01 to 2024-03-04` | 1 | Monday |
+| `日期：工作日２０２４－０３－０１到２０２４－０３－０３` | 0 | Neither Saturday nor Sunday counts |
+| `date: workdays 2024-03-03 to 2024-03-01` | -1 | Friday, going backwards |
+| `date: weekdays start of week to end of week` | 4 | Tuesday through Friday |
+
+To count a whole workweek, start on Sunday and end on Friday, as in
+`date: weekdays last Sun to this Fri`. To count calendar days, omit the
+keyword. Weekday counts ignore public holidays and weekend work schedules.
+
 ### Find period boundaries
 
 Use `start of` or `end of` with `week`, `month`, `quarter` or `year`.
@@ -690,6 +709,28 @@ Use a capital `B` for bytes. `1 MB` is 1,000,000 bytes and `1 MiB` is
 1,048,576 bytes. Conversions require compatible quantities and absolute
 temperatures at or above zero kelvin. Prefix with `=` for a hint if a
 conversion is invalid, or use `apps:` for literal application searches.
+
+### Calculate travel time, distance or speed
+
+Enter two quantities and the unit you want back. Use `at` to find the time
+for a journey, `for` to find the distance covered, or `over` for the average
+speed. In Chinese, use `按`, `持续` or `用时` respectively.
+
+| Query | Result |
+| --- | --- |
+| `150 km at 60 km/h to min` | 150 min |
+| `1 km 500 m at 5 m/s in min` | 5 min |
+| `1 mi at 60 mph to s` | 60 s |
+| `90 km/h for 1h30min to km` | 135 km |
+| `８０公里每小时持续１小时１５分转公里` | 100 km |
+| `5 km over 25min to km/h` | 12 km/h |
+| `５公里用时２５分钟转公里／小时` | 12 km/h |
+
+The calculation uses a constant speed. To include stops in an average,
+give the total elapsed time. Both inputs must be nonnegative, and the
+quantity you divide by must be positive. Prefix the query with `=` to keep
+the launcher in calculator mode while correcting incompatible units or an
+incomplete expression. **Enter** copies only the number.
 
 ### Estimate a file transfer
 
@@ -831,6 +872,11 @@ includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
 An empty value, including a trailing comma, leaves no window to activate.
 
+Use `/class:editor -is:focused` to find other editors without including
+the window you are using. `/is:focused,urgent` includes both the focused
+window and any urgent windows. With no focused window, `is:focused` alone
+finds nothing.
+
 Use `/tag:current is:minimized` to find minimized windows on active
 workspaces. To see windows on inactive workspaces, try `/tag:other` or
 `窗口：工作区：其他`. You can combine names and numbers. For example,
@@ -849,6 +895,7 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | `tag:3`, `标签：3`, `工作区：3` | One-based workspace number. A window on more than one tag matches each of them. Sticky windows match every configured tag. |
 | `tag:current`, `工作区：当前` | On at least one active workspace of the window's own screen. Includes minimized and sticky windows. |
 | `tag:other`, `工作区：其他` | On no active workspace of the window's own screen. |
+| `is:focused`, `状态：聚焦` | The window with input focus on the selected screen. A remembered selection on another screen does not match. |
 | `is:visible`, `状态：可见` | Showing on an active tag of its own screen, including another screen. |
 | `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |
 | `is:minimized`, `状态：最小化` | Minimized windows only. |

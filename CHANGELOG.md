@@ -7,6 +7,15 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- In **Alt+R**, calculate travel time, distance or average speed.
+  Try `150 km at 60 km/h to min` or `５公里用时２５分钟转公里／小时`.
+- Count weekdays between dates, skipping the start and counting through
+  the end. For example, `date: weekdays last Sun to this Fri` returns 5.
+- Skip the focused window with `-is:focused` in window searches, or use
+  `状态：聚焦` to find it on the selected screen.
+- With text marked in **Ctrl+Alt+V**, press **Ctrl+Shift+Up** or
+  **Ctrl+Shift+Down** to move the highlighted entry to the beginning
+  or end of the copy order, including entries hidden by a filter.
 - In **Alt+R**, add `to AA` or `to AAA` to a contrast check to copy a
   passing text color. For example, `contrast: #777 on #fff to AA` copies
   `#767676`. Add `large` for large text.
