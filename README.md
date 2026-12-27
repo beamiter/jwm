@@ -69,8 +69,9 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Find unpinned desktop apps](docs/launcher.md#filter-applications) | In **Alt+R**, type `apps: is:desktop -is:pinned name:studio`. Press **Ctrl+P** to pin a result. |
-| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1,3 is:urgent,minimized` or `窗口：工作区：１、３ 状态：紧急，最小化`. |
+| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized` or `窗口：工作区：１－３、５ 状态：紧急，最小化`. |
 | [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:<=5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
+| [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
 | [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
 | [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
@@ -96,6 +97,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Browse a workspace’s windows](docs/tags-overview.md#browse-windows-on-one-workspace) | In **Alt+O**, highlight a workspace and press **F2**, or right-click its cell. **Enter** focuses a window and **Esc** returns to the grid. |
 | [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type `title:"sales report" -draft` and use **Tab** to choose a workspace. **Ctrl+Tab** previews its matching windows. **Ctrl+Enter** restores and focuses your choice. |
 | [Read one sender’s notifications](docs/notifications.md#browse-one-sender) | In **Alt+F11**, press **F4** on a message, then type to search that sender. **Esc** restores the previous view. |
+| [Find a notification button](docs/notifications.md#notification-center) | In **Alt+F11**, press **Ctrl+F** and type `action:retry` or `操作：重试`. **Enter** invokes the highlighted button. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
 | [Copy a whole week](docs/calendar.md#select-a-whole-week) | In **Alt+F9**, press **W** or click a week number. Use **Ctrl+Up** or **Ctrl+Down** to change weeks and **Enter** to copy the range. |

@@ -10,14 +10,19 @@ monorepo use independent Semantic Versions.
 - In **Alt+R**, filter **Apps** and **Pinned** by display name, alias,
   source or pin status. Try `apps: is:desktop name:studio -beta`.
 - In **Alt+Tab**, Exposé, the workspace grid and launcher window search,
-  combine alternatives with `tag:1,3 is:urgent,minimized` or
-  `工作区：１、３ 状态：紧急，最小化`. A trailing comma clears the selection.
+  combine ranges and alternatives with `tag:1-3,5 is:urgent,minimized`
+  or `工作区：１－３、５ 状态：紧急，最小化`. Incomplete ranges and lists
+  leave no result selected.
 - In the **Ctrl+K** command palette, use `key:Ctrl+Shift` to find commands
-  with both modifiers or `key:Ctrl+F` for the exact shortcut. Music also
-  understands Chinese search terms such as `加入队列`.
+  with both modifiers or `key:Ctrl+F` for the exact shortcut. Use
+  `key:any` or `key:none` to see commands with or without a shortcut.
+  Music also understands Chinese search terms such as `加入队列`.
 
 ### Notification history
 
+- Type `action:retry` or `操作：重试` to narrow both messages and their
+  buttons. Combine urgency levels with `is:critical,normal`. Use
+  `has:body` to skip messages with no body text.
 - In **Alt+F11**, press **Ctrl+F** and try `app:"Build System" -is:muted`
   to search for a phrase and exclude quiet messages. Use `is:normal` or
   `is:low` to filter by urgency. An unfinished filter clears the selection
@@ -25,6 +30,9 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- Notification search now shares the live window text matcher. Command
+  palettes reuse buffers for common labels and skip sorting when the
+  query contains only a shortcut filter.
 - Scrolling layouts check column width rules only when admitting a window.
   Reordering and building the overview reuse a single set of visible windows
   and avoid creating temporary lists for every column.
@@ -43,6 +51,8 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- Review marked copies with `is:marked` or `状态：已标记`. Use
+  `type:text is:unmarked` to find the text still missing from a batch.
 - Filter by history position, line or character count, size or image
   dimensions. Try `pos:<=5 lines:1` or `位置：≤５ 行数：１` for recent snippets.
   Repeated searches reuse text counts and the ASCII check for long copies.
