@@ -204,54 +204,57 @@ fn split_fragment(raw: &str) -> (&str, &str) {
     raw.split_at(raw.find('#').unwrap_or(raw.len()))
 }
 
+// The picker may inspect every field of every link. Compare borrowed
+// names without allocating a lowercase copy of each one.
 fn protected(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("x-amz-")
-        || name.starts_with("x-goog-")
-        || matches!(
-            name.as_str(),
-            "sig"
-                | "signature"
-                | "signed"
-                | "hmac"
-                | "token"
-                | "access_token"
-                | "id_token"
-                | "refresh_token"
-                | "oauth_signature"
-                | "auth"
-                | "key"
-                | "api_key"
-                | "apikey"
-                | "password"
-                | "code"
-                | "state"
-                | "expires"
-                | "policy"
-                | "key-pair-id"
-        )
+    const KEYS: &[&str] = &[
+        "sig",
+        "signature",
+        "signed",
+        "hmac",
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "oauth_signature",
+        "auth",
+        "key",
+        "api_key",
+        "apikey",
+        "password",
+        "code",
+        "state",
+        "expires",
+        "policy",
+        "key-pair-id",
+    ];
+    let starts = |prefix: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+    };
+    starts("x-amz-") || starts("x-goog-") || KEYS.iter().any(|key| name.eq_ignore_ascii_case(key))
 }
 
 fn tracking(field: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "utm_id",
+        "utm_source_platform",
+        "utm_creative_format",
+        "utm_marketing_tactic",
+        "gclid",
+        "dclid",
+        "fbclid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+    ];
     let name = field.split_once('=').map_or(field, |(key, _)| key);
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "utm_source"
-            | "utm_medium"
-            | "utm_campaign"
-            | "utm_term"
-            | "utm_content"
-            | "utm_id"
-            | "utm_source_platform"
-            | "utm_creative_format"
-            | "utm_marketing_tactic"
-            | "gclid"
-            | "dclid"
-            | "fbclid"
-            | "msclkid"
-            | "mc_cid"
-            | "mc_eid"
-    )
+    KEYS.iter().any(|key| name.eq_ignore_ascii_case(key))
 }
 
 #[cfg(test)]
@@ -259,6 +262,21 @@ mod tests {
     use super::super::{ClipboardHistory, variant};
     use super::*;
     use ClipboardAction::{CleanLink, Host};
+
+    #[test]
+    fn query_names_fold_ascii_only_and_prefixes_respect_utf8_boundaries() {
+        for key in ["X-AmZ-日期", "x-GOOG-header", "oAuth_Signature", "KeY"] {
+            assert!(protected(key), "{key}");
+        }
+        for key in ["X-Amz", "x-goog", "tokenize", "x-amz名", "x-goog名", "Key"] {
+            assert!(!protected(key), "{key}");
+        }
+        assert!(tracking("UtM_sOuRcE=abc"));
+        assert!(tracking("Mc_CiD"));
+        for field in ["utm_source_extra=x", "x=GCLID", "mſclkid=x", "utm%5Fid=1"] {
+            assert!(!tracking(field), "{field}");
+        }
+    }
 
     #[test]
     fn cleaning_splices_raw_query_fields_without_reserializing_the_url() {
