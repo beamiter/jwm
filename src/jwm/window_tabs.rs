@@ -51,22 +51,28 @@ impl Jwm {
     /// wallpaper, and drawing without reserving is what used to put the bar
     /// on top of the status bar.
     pub(crate) fn tab_group_clients(&self, mon_key: MonitorKey) -> Vec<ClientKey> {
+        let mut group = Vec::new();
+        self.tab_group_clients_into(mon_key, &mut group);
+        group
+    }
+
+    fn tab_group_clients_into(&self, mon_key: MonitorKey, group: &mut Vec<ClientKey>) {
+        group.clear();
         if !CONFIG.load().behavior().window_tabs {
-            return Vec::new();
+            return;
         }
         // The fullscreen layout hands the whole output to one window and takes
         // the status bar down with it; the tab strip follows, or it would be
         // the only chrome left floating over the fullscreen surface.
         if let Some(monitor) = self.state.monitors.get(mon_key) {
             if monitor.lt.is_fullscreen_layout() {
-                return Vec::new();
+                return;
             }
         }
         let Some(client_keys) = self.state.monitor_clients.get(mon_key) else {
-            return Vec::new();
+            return;
         };
 
-        let mut group = Vec::new();
         for &client_key in client_keys {
             let Some(client) = self.state.clients.get(client_key) else {
                 continue;
@@ -82,7 +88,8 @@ impl Jwm {
             // it would be the same bug as painting over the status bar, so the
             // monitor loses its bar for as long as one is up.
             if client.state.is_fullscreen {
-                return Vec::new();
+                group.clear();
+                return;
             }
             if client.state.is_floating {
                 continue;
@@ -90,10 +97,8 @@ impl Jwm {
             group.push(client_key);
         }
 
-        if tabs::wants_bar(group.len()) {
-            group
-        } else {
-            Vec::new()
+        if !tabs::wants_bar(group.len()) {
+            group.clear();
         }
     }
 
@@ -131,38 +136,67 @@ impl Jwm {
         Some([area.x as f32, area.y as f32, area.w as f32, reserved as f32])
     }
 
-    /// Build every monitor's bar for the compositor.
-    pub(crate) fn build_window_groups(&self) -> Vec<tabs::TabGroup> {
+    /// Compare borrowed titles and window IDs before building owned cells.
+    /// This runs even when a wallpaper repaint is the only change. Titles
+    /// and focus can change without a restack, so always read the live list.
+    pub(super) fn refresh_window_groups(
+        &self,
+        groups: &mut Vec<tabs::TabGroup>,
+        members: &mut Vec<ClientKey>,
+    ) -> bool {
         let focused = self.get_selected_client_key();
-        let mut groups = Vec::with_capacity(self.state.monitor_order.len());
+        let mut written = 0;
+        let mut changed = false;
         for &mon_key in &self.state.monitor_order {
-            let group = self.tab_group_clients(mon_key);
-            if group.is_empty() {
-                continue;
-            }
-            let Some(bar) = self.monitor_tab_bar(mon_key, group.len()) else {
+            self.tab_group_clients_into(mon_key, members);
+            let Some(bar) = self.monitor_tab_bar(mon_key, members.len()) else {
                 continue;
             };
-            let cells = group
-                .iter()
-                .filter_map(|&client_key| {
-                    let client = self.state.clients.get(client_key)?;
-                    Some(tabs::Tab {
-                        title: client.name.clone(),
-                        active: focused == Some(client_key),
-                        // The client key's FFI value is stable for the whole
-                        // session and means the same thing to both backends,
-                        // so the compositors' dwell tooltip can key on it and
-                        // survive the cell sliding to another index.
-                        window: client_key.data().as_ffi(),
+            let entries = members.iter().filter_map(|&key| {
+                let client = self.state.clients.get(key)?;
+                // The session-stable ID also owns the dwell tooltip after a reorder.
+                Some((
+                    client.name.as_str(),
+                    focused == Some(key),
+                    key.data().as_ffi(),
+                ))
+            });
+            let unchanged = groups.get(written).is_some_and(|group| {
+                group.bar == bar
+                    && group
+                        .tabs
+                        .iter()
+                        .map(|t| (t.title.as_str(), t.active, t.window))
+                        .eq(entries.clone())
+            });
+            if !unchanged {
+                let tabs = entries
+                    .map(|(title, active, window)| tabs::Tab {
+                        title: title.into(),
+                        active,
+                        window,
                     })
-                })
-                .collect::<Vec<_>>();
-            if !tabs::wants_bar(cells.len()) {
-                continue;
+                    .collect();
+                let group = tabs::TabGroup { bar, tabs };
+                if let Some(old) = groups.get_mut(written) {
+                    *old = group;
+                } else {
+                    groups.push(group);
+                }
+                changed = true;
             }
-            groups.push(tabs::TabGroup { bar, tabs: cells });
+            written += 1;
         }
+        members.clear();
+        changed |= groups.len() != written;
+        groups.truncate(written);
+        changed
+    }
+
+    #[cfg(test)]
+    fn build_window_groups(&self) -> Vec<tabs::TabGroup> {
+        let mut groups = Vec::new();
+        self.refresh_window_groups(&mut groups, &mut Vec::new());
         groups
     }
 
@@ -449,7 +483,7 @@ mod tests {
             override_redirect_windows: HashSet::new(),
             or_window_geometries: HashMap::new(),
             scrolling_states: HashMap::new(),
-            pushed_window_groups: Vec::new(),
+            render_buffers: Default::default(),
             last_night_light_update: None,
             night_light_override: None,
             last_battery_poll: None,
@@ -495,6 +529,32 @@ mod tests {
             keys.push(client_key);
         }
         (jwm, monitor_key, keys[0], keys[1])
+    }
+
+    #[test]
+    fn window_groups_reuse_unchanged_tabs_but_follow_titles_and_fullscreen() {
+        let (mut jwm, _, first, second) = jwm_with_tab_group();
+        jwm.state.clients[first].name = "Sky".into();
+        let mut groups = Vec::new();
+        let mut members = Vec::new();
+        assert!(jwm.refresh_window_groups(&mut groups, &mut members));
+        let cells = groups[0].tabs.as_ptr();
+        let title = groups[0].tabs[0].title.as_ptr();
+        for _ in 0..50 {
+            assert!(!jwm.refresh_window_groups(&mut groups, &mut members));
+            assert_eq!(groups[0].tabs.as_ptr(), cells);
+            assert_eq!(groups[0].tabs[0].title.as_ptr(), title);
+        }
+        jwm.state.clients[first].name = "Orion".into();
+        assert!(jwm.refresh_window_groups(&mut groups, &mut members));
+        assert_eq!(groups[0].tabs[0].title, "Orion");
+        jwm.state.clients[second].state.is_fullscreen = true;
+        assert!(jwm.refresh_window_groups(&mut groups, &mut members));
+        assert!(groups.is_empty());
+        assert!(!jwm.refresh_window_groups(&mut groups, &mut members));
+        jwm.state.clients[second].state.is_fullscreen = false;
+        assert!(jwm.refresh_window_groups(&mut groups, &mut members));
+        assert_eq!(groups[0].tabs.len(), 2);
     }
 
     /// The dwell tooltip keys on `Tab::window`, so the id must be stable

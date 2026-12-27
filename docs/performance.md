@@ -209,6 +209,22 @@ precision. `swap` uses the same successful return boundary as
 `swap_duration`. CPU bookkeeping after the swap is outside these stages.
 Wayland has its own stage boundaries. Compare stages within the same backend.
 
+### Repainting behind stationary windows
+
+The window manager reuses the storage for a frame, including animation
+overrides and the lists used to position bars and closing scratchpads.
+Each draw rebuilds visibility and stacking from live clients. An empty
+desktop still submits a frame. Tab delivery compares IDs, titles, focus
+and geometry on each pass and forces a replay when a compositor starts.
+Both renderers borrow the ordered rectangles until a spring needs an
+intermediate rectangle. An animated wallpaper can therefore repaint a
+settled scene without copying the entire window list for interpolation.
+
+When checking steady allocations, hold the window count and wallpaper
+constant. Test a relayout, a tab title change, a scratchpad dismissal and
+the last window closing separately. These exercise different paths from
+a stationary desktop.
+
 ### Reducing fragment work
 
 The X11 and Wayland renderers share the client outline geometry in

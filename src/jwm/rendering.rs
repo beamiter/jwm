@@ -14,6 +14,30 @@ use super::Jwm;
 
 type SceneEntry = (u64, i32, i32, u32, u32);
 
+/// Per-WM capacity, never a memoized scene. Each presentation rebuilds
+/// geometry, visibility, lock state and stacking from live clients.
+#[derive(Default)]
+pub(crate) struct RenderBuffers {
+    frame: Frame,
+    completed: Vec<ClientKey>,
+    overrides: HashMap<ClientKey, Rect>,
+    tabs: TabDelivery,
+}
+
+#[derive(Default)]
+struct Frame {
+    scene: Vec<SceneEntry>,
+    system_windows: Vec<SceneEntry>,
+    secondary_bar_wins: HashSet<WindowId>,
+    closing_scratchpads: HashSet<ClientKey>,
+}
+
+#[derive(Default)]
+struct TabDelivery {
+    groups: Vec<crate::backend::compositor_common::window_tabs::TabGroup>,
+    members: Vec<ClientKey>,
+}
+
 fn compositor_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
 
@@ -185,9 +209,7 @@ impl Jwm {
         // The compositor behind this replay may be freshly created with empty
         // groups, so push unconditionally and keep the delivery cache truthful
         // for the change-gated syncs that follow.
-        let groups = self.build_window_groups();
-        backend.compositor_set_window_groups(groups.clone());
-        self.pushed_window_groups = groups;
+        self.deliver_window_groups(backend, true);
 
         let window_states: Vec<_> = self
             .state
@@ -345,13 +367,17 @@ impl Jwm {
     /// — the compositor answers the push with `needs_render = true`, and the
     /// caller renders on the same pass.
     pub(super) fn sync_window_groups(&mut self, backend: &mut dyn Backend) -> bool {
-        let groups = self.build_window_groups();
-        if groups == self.pushed_window_groups {
-            return false;
+        self.deliver_window_groups(backend, false)
+    }
+
+    fn deliver_window_groups(&mut self, backend: &mut dyn Backend, force: bool) -> bool {
+        let mut tabs = std::mem::take(&mut self.render_buffers.tabs);
+        let changed = self.refresh_window_groups(&mut tabs.groups, &mut tabs.members);
+        if changed || force {
+            backend.compositor_set_window_groups(tabs.groups.clone());
         }
-        backend.compositor_set_window_groups(groups.clone());
-        self.pushed_window_groups = groups;
-        true
+        self.render_buffers.tabs = tabs;
+        changed
     }
 
     fn sync_terminal_slide_clip(&self, backend: &mut dyn Backend) {
@@ -396,12 +422,7 @@ impl Jwm {
         if !groups_changed && !backend.compositor_needs_render() && !self.features.overview.active {
             return;
         }
-        let scene = self.build_compositor_scene(backend, &HashMap::new());
-        let focused = self
-            .get_selected_client_key()
-            .and_then(|ck| self.state.clients.get(ck))
-            .map(|c| c.win.raw());
-        let _ = backend.compositor_render_frame(&scene, focused);
+        let _ = self.render_scene(backend, &HashMap::new());
     }
 
     /// Synchronize the one nested-only drawable copy without moving input.
@@ -460,12 +481,14 @@ impl Jwm {
             return;
         }
         let now = Instant::now();
-        let overrides: HashMap<ClientKey, Rect> = self
-            .animations
-            .active
-            .iter()
-            .map(|(&key, animation)| (key, animation.sample(now).0))
-            .collect();
+        let mut overrides = std::mem::take(&mut self.render_buffers.overrides);
+        overrides.clear();
+        overrides.extend(
+            self.animations
+                .active
+                .iter()
+                .map(|(&key, animation)| (key, animation.sample(now).0)),
+        );
         self.sync_terminal_slide_clip(backend);
         self.sync_window_groups(backend);
         for key in overrides.keys() {
@@ -473,14 +496,11 @@ impl Jwm {
                 backend.compositor_reset_window_reflow(client.win);
             }
         }
-        let scene = self.build_compositor_scene(backend, &overrides);
-        let focused = self
-            .get_selected_client_key()
-            .and_then(|key| self.state.clients.get(key))
-            .map(|client| client.win.raw());
         // Keep the timer-owned trajectory and cleanup intact; do not run the
         // hardware/background polling performed by tick_animations here.
-        match backend.compositor_render_frame(&scene, focused) {
+        let result = self.render_scene(backend, &overrides);
+        self.render_buffers.overrides = overrides;
+        match result {
             Ok(rendered) => log::info!("terminal dismissal first frame: rendered={rendered}"),
             Err(error) => log::warn!("terminal dismissal first frame failed: {error:?}"),
         }
@@ -635,37 +655,20 @@ impl Jwm {
             let groups_changed = composited && self.sync_window_groups(backend);
             if composited && (groups_changed || backend.compositor_needs_render()) {
                 // No animations but compositor has dirty windows (damage, add/remove, resize)
-                let scene = self.build_compositor_scene(backend, &HashMap::new());
-                if scene.is_empty() {
-                    // Log once per second at most
-                    static LAST_EMPTY: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let prev = LAST_EMPTY.load(std::sync::atomic::Ordering::Relaxed);
-                    if now > prev {
-                        LAST_EMPTY.store(now, std::sync::atomic::Ordering::Relaxed);
-                        log::warn!(
-                            "[tick_animations] compositor scene is EMPTY (no windows to render)"
-                        );
-                    }
-                }
-                let focused = self
-                    .get_selected_client_key()
-                    .and_then(|ck| self.state.clients.get(ck))
-                    .map(|c| c.win.raw());
-                let _ = backend.compositor_render_frame(&scene, focused);
+                let _ = self.render_scene(backend, &HashMap::new());
             }
             return;
         }
 
         let now = Instant::now();
         let active_animation_count = self.animations.active.len();
-        let mut completed = Vec::with_capacity(active_animation_count);
-        let mut visual_overrides: HashMap<ClientKey, Rect> =
-            HashMap::with_capacity(active_animation_count);
+        let mut completed = std::mem::take(&mut self.render_buffers.completed);
+        completed.reserve(active_animation_count);
+        let mut visual_overrides = std::mem::take(&mut self.render_buffers.overrides);
+        visual_overrides.clear();
+        if composited {
+            visual_overrides.reserve(active_animation_count);
+        }
 
         // Entries are only removed after the render pass. Borrow them directly
         // instead of allocating a key snapshot and hashing every key again on
@@ -711,16 +714,12 @@ impl Jwm {
             // opened/closed under an animated arrange); deliver before the
             // frame so the strip tracks the layout being animated.
             self.sync_window_groups(backend);
-            let scene = self.build_compositor_scene(backend, &visual_overrides);
-            let focused = self
-                .get_selected_client_key()
-                .and_then(|ck| self.state.clients.get(ck))
-                .map(|c| c.win.raw());
-            let _ = backend.compositor_render_frame(&scene, focused);
+            let _ = self.render_scene(backend, &visual_overrides);
         }
+        self.render_buffers.overrides = visual_overrides;
 
         let terminal_completed = nested_terminal.is_some_and(|key| completed.contains(&key));
-        for key in completed {
+        for key in completed.drain(..) {
             let trace_window = self.state.clients.get(key).map(|client| client.win);
             self.trace_terminal_focus("animation-completing", trace_window, 0);
             if let Some(animation) = self.animations.active.remove(&key)
@@ -741,53 +740,85 @@ impl Jwm {
             }
             self.trace_terminal_focus("animation-completed", trace_window, 0);
         }
+        self.render_buffers.completed = completed;
         if terminal_completed {
             backend.set_terminal_exit_visual(None);
         }
     }
 
-    /// Build an ordered scene for the compositor: Vec<(window_id_raw, x, y, w, h)>
-    /// from bottom to top, using the last_stacking order. For windows with
-    /// active animation overrides, use the interpolated rect instead of actual geometry.
+    fn render_scene(
+        &mut self,
+        backend: &mut dyn Backend,
+        visual_overrides: &HashMap<ClientKey, Rect>,
+    ) -> Result<bool, BackendError> {
+        let mut frame = std::mem::take(&mut self.render_buffers.frame);
+        self.build_compositor_scene_into(backend, visual_overrides, &mut frame);
+        let focused = self
+            .get_selected_client_key()
+            .and_then(|ck| self.state.clients.get(ck))
+            .map(|c| c.win.raw());
+        // An empty stack is valid, e.g. a wallpaper-only desktop. Always
+        // submit it so the last client can disappear from the framebuffer.
+        let result = backend.compositor_render_frame(&frame.scene, focused);
+        self.render_buffers.frame = frame;
+        result
+    }
+
+    #[cfg(test)]
     pub(super) fn build_compositor_scene(
         &self,
         backend: &dyn Backend,
         visual_overrides: &HashMap<ClientKey, Rect>,
     ) -> Vec<SceneEntry> {
+        let mut frame = Frame::default();
+        self.build_compositor_scene_into(backend, visual_overrides, &mut frame);
+        frame.scene
+    }
+
+    /// Build an ordered scene for the compositor: Vec<(window_id_raw, x, y, w, h)>
+    /// from bottom to top, using the last_stacking order. For windows with
+    /// active animation overrides, use the interpolated rect instead of actual geometry.
+    fn build_compositor_scene_into(
+        &self,
+        backend: &dyn Backend,
+        visual_overrides: &HashMap<ClientKey, Rect>,
+        frame: &mut Frame,
+    ) {
+        let Frame {
+            scene,
+            system_windows,
+            secondary_bar_wins,
+            closing_scratchpads,
+        } = frame;
+        scene.clear();
+        system_windows.clear();
+        secondary_bar_wins.clear();
+        closing_scratchpads.clear();
         let estimated_window_count = self.state.client_order.len()
             + self.secondary_bars.len()
             + self.override_redirect_windows.len();
-        let mut scene = Vec::with_capacity(estimated_window_count);
+        scene.reserve(estimated_window_count);
         let debug_compositor = compositor_debug_enabled();
 
         // Secondary bars are appended explicitly after managed windows. Build this
         // lookup once per frame rather than once for every monitor.
-        let secondary_bar_wins: HashSet<WindowId> = self
-            .secondary_bars
-            .values()
-            .filter_map(|bar_instance| {
-                let bar_key = bar_instance.client_key?;
-                Some(self.state.clients.get(bar_key)?.win)
-            })
-            .collect();
+        secondary_bar_wins.extend(self.secondary_bars.values().filter_map(|bar_instance| {
+            let bar_key = bar_instance.client_key?;
+            Some(self.state.clients.get(bar_key)?.win)
+        }));
 
         // Parked scratchpads leave the interactive stack immediately, but
         // their upward slides remain in the visual stack until completion.
-        let closing_scratchpads: HashSet<ClientKey> = self
-            .scratchpads
-            .values()
-            .copied()
-            .filter(|key| {
-                self.state.clients.get(*key).is_some_and(|client| {
-                    client.state.tags == 0 && !client.state.is_hidden && !client.state.is_swallowed
-                }) && visual_overrides.contains_key(key)
-                    && self
-                        .animations
-                        .active
-                        .get(key)
-                        .is_some_and(|animation| animation.kind == AnimationKind::Hide)
-            })
-            .collect();
+        closing_scratchpads.extend(self.scratchpads.values().copied().filter(|key| {
+            self.state.clients.get(*key).is_some_and(|client| {
+                client.state.tags == 0 && !client.state.is_hidden && !client.state.is_swallowed
+            }) && visual_overrides.contains_key(key)
+                && self
+                    .animations
+                    .active
+                    .get(key)
+                    .is_some_and(|animation| animation.kind == AnimationKind::Hide)
+        }));
 
         // Iterate all monitors, using last_stacking order (bottom to top)
         for &mon_key in &self.state.monitor_order {
@@ -820,23 +851,11 @@ impl Jwm {
                 for win_id in
                     self.monitor_stacking_order(mon_key, |key| closing_scratchpads.contains(&key))
                 {
-                    push_scene_window(
-                        self,
-                        &mut scene,
-                        &secondary_bar_wins,
-                        visual_overrides,
-                        win_id,
-                    );
+                    push_scene_window(self, scene, secondary_bar_wins, visual_overrides, win_id);
                 }
             } else if let Some(stacking) = self.last_stacking.get(mon_key) {
                 for &win_id in stacking {
-                    push_scene_window(
-                        self,
-                        &mut scene,
-                        &secondary_bar_wins,
-                        visual_overrides,
-                        win_id,
-                    );
+                    push_scene_window(self, scene, secondary_bar_wins, visual_overrides, win_id);
                 }
             } else if let Some(stack) = self.state.monitor_stack.get(mon_key) {
                 // monitor_stack is top-to-bottom, so traverse it in reverse.
@@ -849,8 +868,8 @@ impl Jwm {
                     }
                     push_scene_window(
                         self,
-                        &mut scene,
-                        &secondary_bar_wins,
+                        scene,
+                        secondary_bar_wins,
                         visual_overrides,
                         client.win,
                     );
@@ -893,7 +912,7 @@ impl Jwm {
             }
         }
 
-        self.apply_touchpad_preview_scene(&mut scene);
+        self.apply_touchpad_preview_scene(scene);
         // Dismissal releases the real input stack immediately. Keep only the
         // terminal's in-flight visual above applications, including a new focus,
         // after workspace-preview substitution too. Security/system UI remains
@@ -907,8 +926,8 @@ impl Jwm {
             && let Some(rect) = visual_overrides.get(&key)
         {
             scene.retain(|entry| entry.0 != client.win.raw());
-            let status_bar_name = CONFIG.load().status_bar_name().to_owned();
-            let mut system_windows = Vec::new();
+            let config = CONFIG.load();
+            let status_bar_name = config.status_bar_name();
             scene.retain(|entry| {
                 let window = WindowId::from_raw(entry.0);
                 let protected = self.override_redirect_windows.contains(&window)
@@ -919,7 +938,7 @@ impl Jwm {
                         .get(&window)
                         .and_then(|key| self.state.clients.get(*key))
                         .is_some_and(|client| {
-                            client.state.is_dock || client.is_status_bar(&status_bar_name)
+                            client.state.is_dock || client.is_status_bar(status_bar_name)
                         });
                 if protected {
                     system_windows.push(*entry);
@@ -933,9 +952,8 @@ impl Jwm {
                 rect.w.max(1) as u32,
                 rect.h.max(1) as u32,
             ));
-            scene.extend(system_windows);
+            scene.append(system_windows);
         }
-        scene
     }
 
     /// A physical layout animation configures its first frame immediately.
@@ -1072,6 +1090,29 @@ impl Jwm {
 
 #[cfg(test)]
 mod maintenance_tick_tests {
+    #[test]
+    fn compositor_scene_discards_old_windows_before_a_wallpaper_only_frame() {
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let jwm = super::Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mut frame = super::Frame::default();
+        frame.scene.push((123, 0, 0, 800, 600));
+        frame.system_windows.push((321, 0, 0, 800, 32));
+        frame
+            .secondary_bar_wins
+            .insert(super::WindowId::from_raw(321));
+        frame
+            .closing_scratchpads
+            .insert(super::ClientKey::default());
+        let capacity = frame.scene.capacity();
+        jwm.build_compositor_scene_into(&backend, &Default::default(), &mut frame);
+        assert!(frame.scene.is_empty());
+        assert!(frame.system_windows.is_empty());
+        assert!(frame.secondary_bar_wins.is_empty());
+        assert!(frame.closing_scratchpads.is_empty());
+        assert_eq!(frame.scene.capacity(), capacity);
+    }
+
     /// The periodic connectivity re-read has to coalesce on the same "is a
     /// read actually running?" predicate the passive openers use. Keying it
     /// on the handle alone reads as harmless — the slot is empty almost all
