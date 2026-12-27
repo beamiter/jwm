@@ -40,11 +40,29 @@ fn query_text(query: &str) -> Option<&str> {
 // never change). Only accept that positive proof; a miss still uses the
 // original full Unicode lowercase, including contextual sigma/expansions.
 fn contains_folded_literal(text: &str, needle: &str) -> bool {
-    needle.is_empty()
-        || (needle.is_ascii()
-            && !needle.bytes().any(|byte| byte.is_ascii_uppercase())
-            && text.contains(needle))
-        || text.to_lowercase().contains(needle)
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && !needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        if text.contains(needle) {
+            return true;
+        }
+        // A case-insensitive ASCII match in an ASCII window is also a
+        // positive proof for whole-string Unicode lowercasing. Check only a
+        // bounded prefix of long mixed-script notes (typically the heading).
+        // A miss never rejects a candidate or changes the Unicode fallback.
+        if text.len() >= 1024 && needle.len() <= 64 {
+            let prefix = &text.as_bytes()[..256];
+            if !prefix.is_ascii()
+                && prefix
+                    .windows(needle.len())
+                    .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+            {
+                return true;
+            }
+        }
+    }
+    text.to_lowercase().contains(needle)
 }
 
 fn matches_query(text: &str, query: &str) -> bool {
@@ -569,6 +587,17 @@ fn indexed(
     Ok(snapshot)
 }
 
+// SQLite owns this text until the next row is advanced. Matching never
+// retains it. Avoid copying large bodies into a temporary Rust String;
+// malformed/non-text cache entries retain the original typed-get error.
+fn matches_row_body(row: &rusqlite::Row<'_>, query: &str) -> Result<bool, String> {
+    if let Ok(body) = row.get_ref(2).map_err(|e| e.to_string())?.as_str() {
+        return Ok(matches_query(body, query));
+    }
+    let body: String = row.get(2).map_err(|e| e.to_string())?;
+    Ok(matches_query(&body, query))
+}
+
 // Current snapshot results and provisional candidates use the same matching,
 // ordering and opened-file stamp checks. The provisional bound counts visited
 // candidates, including stale rows; the current path remains unbounded.
@@ -646,8 +675,7 @@ fn query_snapshot_impl(
         if cancelled.load(Ordering::Relaxed) {
             return Err("搜索已取消。".into());
         }
-        let body: String = row.get(2).map_err(|e| e.to_string())?;
-        if !matches_query(&body, query) {
+        if !matches_row_body(row, query)? {
             continue;
         }
         use std::os::unix::ffi::OsStringExt;
@@ -1014,6 +1042,85 @@ mod tests {
                     contains_folded_literal(text, needle),
                     text.to_lowercase().contains(needle)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_ascii_case_proof_matches_full_unicode_lowering() {
+        let tail = " long mixed body 中文 ΟΣ İ K ".repeat(48);
+        for head in [
+            "中文 NeEdLe!",
+            "NeEdLe 中文",
+            "中文 NEEDLE with Spaces",
+            "中文 ΟΣΑ ΟΣ",
+            "中文 İ K",
+            "纯中文",
+            "ASCII NeEdLe without early Unicode",
+            "中文 e\u{301} é",
+        ] {
+            let text = format!("{head}{tail}");
+            for needle in [
+                "needle",
+                "needle with spaces",
+                "Needle",
+                "missing",
+                "",
+                "ος",
+                "οσ",
+                "i",
+                "i\u{0307}",
+                "k",
+                "é",
+                "e\u{301}",
+                "中文",
+            ] {
+                assert_eq!(
+                    contains_folded_literal(&text, needle),
+                    text.to_lowercase().contains(needle)
+                );
+            }
+        }
+        // Boundaries are byte-based: a partial UTF-8 character cannot
+        // produce an ASCII positive match. The fallback still sees the
+        // whole string, including an occurrence crossing the prefix end.
+        for head in [
+            format!("中文{}NeEdLe", "x".repeat(247)),
+            format!("中文{}中文NeEdLe", "x".repeat(247)),
+            format!("中文{}NeEdLe", "x".repeat(250)),
+        ] {
+            let text = format!("{head}{tail}");
+            assert!(contains_folded_literal(&text, "needle"));
+            assert_eq!(
+                contains_folded_literal(&text, "needle missing"),
+                text.to_lowercase().contains("needle missing")
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_sqlite_text_preserves_matching_and_typed_errors() {
+        let db = Connection::open_in_memory().unwrap();
+        for expression in [
+            "'中文 NeEdLe'",
+            "'<!-- jwm-tags: Work --> Needle'",
+            "'ΟΣΑ ΟΣ'",
+            "CAST(X'FF' AS TEXT)",
+            "X'4142'",
+            "NULL",
+            "42",
+            "1.5",
+        ] {
+            let sql = format!("SELECT 0,0,{expression}");
+            let mut statement = db.prepare(&sql).unwrap();
+            let mut rows = statement.query([]).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            for query in ["needle", "tag:work needle", "ος", "", "missing"] {
+                let baseline = row
+                    .get::<_, String>(2)
+                    .map(|body| matches_query(&body, query))
+                    .map_err(|error| error.to_string());
+                assert_eq!(matches_row_body(row, query), baseline);
             }
         }
     }

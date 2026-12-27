@@ -1,0 +1,116 @@
+--- a/crates/jwm_apps/src/notes_search.rs
++++ b/crates/jwm_apps/src/notes_search.rs
+@@ -49,0 +50,4 @@
++        #[cfg(test)]
++        let proof_enabled = !BENCH_OWNED_BODY.load(Ordering::Relaxed);
++        #[cfg(not(test))]
++        let proof_enabled = true;
+@@ -54 +58 @@
+-        if text.len() >= 1024 && needle.len() <= 64 {
++        if proof_enabled && text.len() >= 1024 && needle.len() <= 64 {
+@@ -593,0 +598,5 @@
++    #[cfg(test)]
++    if BENCH_OWNED_BODY.load(Ordering::Relaxed) {
++        let body: String = row.get(2).map_err(|e| e.to_string())?;
++        return Ok(matches_query(&body, query));
++    }
+@@ -600,0 +610,3 @@
++#[cfg(test)]
++static BENCH_OWNED_BODY: AtomicBool = AtomicBool::new(false);
++
+@@ -1653,0 +1666,95 @@
++    }
++
++    #[test]
++    #[ignore = "paired query body borrowing with real owned notes and SQLite"]
++    fn benchmark_borrowed_row_body() {
++        for (count, repeat) in [(2048, 1024), (8192, 32)] {
++            let fixture = Fixture::new("borrowed-row-bench");
++            let root = fixture.root();
++            let cache = fixture.cache();
++            let body =
++                "Notebook paragraph, stable local text, 中文 and repeated words.\n".repeat(repeat);
++            for index in 0..count {
++                let category = if index % 2 == 0 {
++                    "halfmarker"
++                } else {
++                    "othermarker"
++                };
++                let rare = if index == count / 2 {
++                    "raremarkertoken"
++                } else {
++                    ""
++                };
++                fs::write(
++                    root.join(format!("{index:05}.md")),
++                    format!("Notebook {index}\n{category} {rare}\n{body}"),
++                )
++                .unwrap();
++            }
++            let initial = fixture.scan("");
++            assert!(initial.index_error.is_none());
++            assert_eq!(initial.rows.len(), count);
++            let db = Connection::open(cache_path(&root, &cache)).unwrap();
++            db.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;")
++                .unwrap();
++            db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
++            assert!(preview_order_available(&db).unwrap());
++            for (query, expected) in [
++                ("stable local text", count),
++                ("notebook paragraph", count),
++                ("halfmarker", count / 2),
++                ("raremarkertoken", 1),
++                ("absentmarker", 0),
++                ("", count),
++            ] {
++                BENCH_OWNED_BODY.store(true, Ordering::Relaxed);
++                let mut reference = Snapshot::empty(initial.root_identity);
++                query_snapshot(
++                    &db,
++                    &root,
++                    query,
++                    &AtomicBool::new(false),
++                    None,
++                    &mut reference,
++                )
++                .unwrap();
++                assert_eq!(reference.rows.len(), expected);
++                let run = |old| {
++                    BENCH_OWNED_BODY.store(old, Ordering::Relaxed);
++                    let mut snapshot = Snapshot::empty(initial.root_identity);
++                    let start = Instant::now();
++                    query_snapshot(
++                        &db,
++                        &root,
++                        query,
++                        &AtomicBool::new(false),
++                        None,
++                        &mut snapshot,
++                    )
++                    .unwrap();
++                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
++                    assert_eq!(snapshot.rows, reference.rows);
++                    assert_eq!(snapshot.versions, reference.versions);
++                    assert_eq!(snapshot.metrics.fts_used, reference.metrics.fts_used);
++                    elapsed
++                };
++                for old in [true, false, false, true] {
++                    run(old);
++                }
++                let mut values = Vec::new();
++                for pair in 0..16 {
++                    let (old, new) = if pair % 2 == 0 {
++                        (run(true), run(false))
++                    } else {
++                        let n = run(false);
++                        (run(true), n)
++                    };
++                    values.push((old, new));
++                }
++                println!(
++                    "BORROWED_BODY_BENCH {}",
++                    serde_json::json!({"count":count,"body_bytes":body.len(),"query":query,"matches":expected,"samples_ms":values})
++                );
++            }
++        }
++        BENCH_OWNED_BODY.store(false, Ordering::Relaxed);
