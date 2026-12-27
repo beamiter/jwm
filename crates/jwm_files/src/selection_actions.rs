@@ -3,7 +3,39 @@ use crate::{
     Shared, context_scope::Scope, find_in_folder::Finder, primary_list, row_model::FileRowModel,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use std::rc::Rc;
+use jwm_file_core::{FileEntry, FileKind};
+use std::{ffi::OsStr, path::Path, rc::Rc};
+
+fn normalized_ext(name: &OsStr) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Return every committed row position sharing the anchor entry's kind and,
+/// for regular files, its case-folded extension (including extensionless).
+pub(crate) fn same_kind_positions(entries: &[FileEntry], anchor: usize) -> Vec<u32> {
+    let Some(target) = entries.get(anchor) else {
+        return Vec::new();
+    };
+    let target_ext = (target.kind == FileKind::Regular).then(|| normalized_ext(&target.name));
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            if entry.kind != target.kind {
+                return false;
+            }
+            match &target_ext {
+                Some(ext) => normalized_ext(&entry.name) == *ext,
+                None => true,
+            }
+        })
+        .filter_map(|(idx, _)| u32::try_from(idx).ok())
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 enum Change {
@@ -75,6 +107,10 @@ pub(super) fn append_menu(menu: &gio::Menu) {
         Some("按通配符选择…（Ctrl+M）"),
         Some("win.select-by-pattern"),
     );
+    selection.append(
+        Some("选择同类型/扩展名（Ctrl+Shift+M）"),
+        Some("win.select-same-kind"),
+    );
     menu.append_submenu(Some("选择"), &selection);
 }
 
@@ -126,12 +162,84 @@ pub(super) fn install(
         });
         window.add_action(&action);
     }
+    {
+        let same_kind = gio::SimpleAction::new("select-same-kind", None);
+        let (window_ref, state, selection, model, views, finder) = (
+            window.downgrade(),
+            Rc::downgrade(state),
+            selection.downgrade(),
+            model.downgrade(),
+            views.downgrade(),
+            Rc::downgrade(finder),
+        );
+        same_kind.connect_activate(move |_, _| {
+            let (Some(window), Some(state), Some(selection), Some(model)) = (
+                window_ref.upgrade(),
+                state.upgrade(),
+                selection.upgrade(),
+                model.upgrade(),
+            ) else {
+                return;
+            };
+            if crate::comparison::has_focus(&window)
+                || selection.model().as_ref() != Some(model.upcast_ref())
+            {
+                return;
+            }
+            let current = selection.selection();
+            if current.is_empty() {
+                return;
+            }
+            let anchor = current.minimum() as usize;
+            let matches = {
+                let browser = state.borrow();
+                if Scope::observe(&browser, &model).is_none() {
+                    return;
+                }
+                same_kind_positions(&browser.entries, anchor)
+            };
+            if matches.is_empty() {
+                return;
+            }
+            if let Some(finder) = finder.upgrade() {
+                finder.cancel_pending_selection();
+            }
+            let target = gtk::Bitset::new_empty();
+            for pos in matches {
+                target.add(pos);
+            }
+            let all = gtk::Bitset::new_range(0, model.n_items());
+            if !current.equals(&target) {
+                selection.set_selection(&target, &all);
+            }
+            if views
+                .upgrade()
+                .as_ref()
+                .and_then(primary_list::focused_view)
+                .is_none()
+            {
+                crate::focus_current_view(&views);
+            }
+        });
+        window.add_action(&same_kind);
+    }
     let keys = gtk::EventControllerKey::new();
     #[cfg(test)]
     keys.set_property("name", "jwm-files-selection-shortcuts");
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let stack = views.downgrade();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let masked = modifiers & gtk::accelerator_get_default_mod_mask();
+        if matches!(key, gdk::Key::m | gdk::Key::M)
+            && masked == (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            && let Some(view) = stack
+                .upgrade()
+                .as_ref()
+                .and_then(primary_list::focused_view)
+        {
+            let _ = view.activate_action("win.select-same-kind", None);
+            return glib::Propagation::Stop;
+        }
         if let Some(change) = Change::shortcut(key, modifiers)
             && let Some(view) = stack
                 .upgrade()
@@ -146,4 +254,42 @@ pub(super) fn install(
         }
     });
     views.add_controller(keys);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jwm_file_core::Location;
+
+    fn entry(name: &str, kind: FileKind) -> FileEntry {
+        FileEntry {
+            location: Location::Local(name.into()),
+            name: name.into(),
+            kind,
+            identity: None,
+            bytes: None,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn same_kind_groups_case_folded_extensions_folders_and_extensionless_files() {
+        let entries = [
+            entry("dir-a", FileKind::Directory),
+            entry("dir-b", FileKind::Directory),
+            entry("Makefile", FileKind::Regular),
+            entry("LICENSE", FileKind::Regular),
+            entry("photo.png", FileKind::Regular),
+            entry("banner.PNG", FileKind::Regular),
+            entry("main.rs", FileKind::Regular),
+            entry("link-a", FileKind::Symlink),
+            entry("link-b", FileKind::Symlink),
+        ];
+        assert_eq!(same_kind_positions(&entries, 0), vec![0, 1]);
+        assert_eq!(same_kind_positions(&entries, 2), vec![2, 3]);
+        assert_eq!(same_kind_positions(&entries, 4), vec![4, 5]);
+        assert_eq!(same_kind_positions(&entries, 6), vec![6]);
+        assert_eq!(same_kind_positions(&entries, 7), vec![7, 8]);
+        assert!(same_kind_positions(&entries, 99).is_empty());
+    }
 }

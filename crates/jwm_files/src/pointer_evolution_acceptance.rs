@@ -984,3 +984,284 @@ fn native_files_round2_multi_path_tab_tree_drop_folder_menu_and_pane_focus() {
     );
     window.close();
 }
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_files_round3_comparison_rubberband_filter_bidirectional_copy_and_same_kind_select() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("workspace");
+    let sub_a = workspace.join("00-sub-a");
+    let sub_b = workspace.join("01-sub-b");
+    let dest_dir = home.join("dest-pane");
+    for dir in [&home, &state_dir, &workspace, &sub_a, &sub_b, &dest_dir] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    fs::write(workspace.join("alpha.rs"), b"fn alpha() {}").unwrap();
+    fs::write(workspace.join("BETA.RS"), b"fn beta() {}").unwrap();
+    fs::write(workspace.join("notes.txt"), b"notes").unwrap();
+    fs::write(dest_dir.join("gamma.md"), b"gamma content").unwrap();
+    fs::write(dest_dir.join("delta.md"), b"delta content").unwrap();
+    fs::write(dest_dir.join("other.log"), b"log content").unwrap();
+
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(view_preferences::is_idle, "view preferences loaded");
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.PointerEvolutionRound3")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app
+        .windows()
+        .into_iter()
+        .next()
+        .unwrap()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    window.present();
+
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    until(
+        || {
+            window.is_mapped()
+                && list.is_mapped()
+                && model.n_items() == 5
+                && visible_label(list.upcast_ref(), "alpha.rs").is_some()
+                && visible_label(list.upcast_ref(), "BETA.RS").is_some()
+        },
+        "round3 workspace listing ready",
+    );
+
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*workspace",
+    ]);
+    let xid = xid.lines().next().expect("window xid").to_owned();
+    xd(&["windowsize", &xid, "1320", "760"]);
+    xd(&["windowmove", &xid, "40", "40"]);
+    xd(&["windowfocus", "--sync", &xid]);
+    pump_for(250);
+
+    let move_to = |x: i32, y: i32| {
+        xd(&[
+            "mousemove",
+            "--window",
+            &xid,
+            &x.to_string(),
+            &y.to_string(),
+        ]);
+    };
+    let pos_of = |m: &FileRowModel, name: &str| {
+        (0..m.n_items())
+            .find(|&pos| m.native_name_at(pos).as_deref() == Some(OsStr::new(name)))
+            .expect("row position")
+    };
+
+    // 1. Select same kind / extension via Ctrl+Shift+M (case-folded .rs/.RS) and via action (folders).
+    assert!(list.grab_focus());
+    selection.unselect_all();
+    selection.select_item(pos_of(&model, "alpha.rs"), true);
+    pump_for(80);
+    xd(&["key", "ctrl+shift+m"]);
+    until(
+        || {
+            selection.selection().size() == 2
+                && selection.is_selected(pos_of(&model, "alpha.rs"))
+                && selection.is_selected(pos_of(&model, "BETA.RS"))
+        },
+        "Ctrl+Shift+M selected both alpha.rs and BETA.RS",
+    );
+
+    selection.select_item(pos_of(&model, "00-sub-a"), true);
+    pump_for(60);
+    WidgetExt::activate_action(&window, "win.select-same-kind", None).unwrap();
+    until(
+        || {
+            selection.selection().size() == 2
+                && selection.is_selected(pos_of(&model, "00-sub-a"))
+                && selection.is_selected(pos_of(&model, "01-sub-b"))
+        },
+        "win.select-same-kind selected both folders",
+    );
+
+    // 2. Open comparison pane, navigate to dest_dir, verify rubber-band multi-select & empty click clear.
+    WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == "jwm-files-comparison-list" && w.is_mapped())
+        },
+        "comparison pane mapped",
+    );
+    let comp_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
+    assert!(
+        comp_list.enables_rubberband(),
+        "comparison list must enable rubber-band multi-selection"
+    );
+    let comp_selection = comp_list
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    let comp_model = comp_selection
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+
+    let edit_path: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-edit-path");
+    let path_entry: gtk::Entry = named(window.upcast_ref(), "jwm-files-comparison-path-entry");
+    edit_path.emit_clicked();
+    until(|| path_entry.is_mapped(), "comparison path entry mapped");
+    path_entry.set_text(&dest_dir.to_string_lossy());
+    path_entry.emit_by_name::<()>("activate", &[]);
+    until(
+        || {
+            comp_model.n_items() == 3
+                && visible_label(comp_list.upcast_ref(), "gamma.md").is_some()
+                && visible_label(comp_list.upcast_ref(), "delta.md").is_some()
+                && visible_label(comp_list.upcast_ref(), "other.log").is_some()
+        },
+        "comparison pane loaded dest_dir",
+    );
+
+    comp_selection.unselect_all();
+    pump_for(80);
+    let (rb_x0, rb_y0) = window_point(&window, &comp_list, 0.85, 0.85);
+    let (rb_x1, rb_y1) = window_point(&window, &comp_list, 0.40, 0.08);
+    move_to(rb_x0, rb_y0);
+    pump_for(60);
+    xd(&["mousedown", "1"]);
+    pump_for(120);
+    for step in 1..=6 {
+        let sx = rb_x0 + (rb_x1 - rb_x0) * step / 6;
+        let sy = rb_y0 + (rb_y1 - rb_y0) * step / 6;
+        move_to(sx, sy);
+        pump_for(40);
+    }
+    xd(&["mouseup", "1"]);
+    until(
+        || comp_selection.selection().size() >= 2,
+        "rubber-band drag selected multiple items in comparison pane",
+    );
+
+    let (clear_x, clear_y) = window_point(&window, &comp_list, 0.50, 0.90);
+    move_to(clear_x, clear_y);
+    pump_for(60);
+    xd(&["click", "1"]);
+    until(
+        || comp_selection.selection().is_empty(),
+        "empty-canvas click cleared comparison selection",
+    );
+
+    // 3. Comparison live name filter via Ctrl+F and clear via Escape.
+    assert!(comp_list.grab_focus());
+    until(
+        || crate::comparison::has_focus(&window),
+        "comparison list focused",
+    );
+    xd(&["key", "ctrl+f"]);
+    let comp_filter: gtk::SearchEntry = named(window.upcast_ref(), "jwm-files-comparison-filter");
+    until(
+        || comp_filter.is_visible() && comp_filter.is_mapped(),
+        "Ctrl+F opened comparison live filter",
+    );
+    comp_filter.set_text(".md");
+    until(
+        || {
+            comp_model.n_items() == 2
+                && visible_label(comp_list.upcast_ref(), "gamma.md").is_some()
+                && visible_label(comp_list.upcast_ref(), "delta.md").is_some()
+        },
+        "comparison live filter narrowed list to .md files",
+    );
+    assert!(comp_filter.grab_focus());
+    pump_for(60);
+    xd(&["key", "Escape"]);
+    until(
+        || !comp_filter.is_visible() && comp_filter.text().is_empty() && comp_model.n_items() == 3,
+        "Escape cleared and closed comparison live filter",
+    );
+
+    // 4. Bidirectional one-click multi-item copy without clobbering system clipboard.
+    let display = WidgetExt::display(&window);
+    display.clipboard().set_text("sentinel-clipboard-keep");
+    pump_for(60);
+
+    selection.unselect_all();
+    selection.select_item(pos_of(&model, "alpha.rs"), false);
+    selection.select_item(pos_of(&model, "BETA.RS"), false);
+    let copy_from_main: gtk::Button =
+        named(window.upcast_ref(), "jwm-files-comparison-copy-from-main");
+    until(
+        || {
+            copy_from_main.is_sensitive()
+                && copy_from_main.label().as_deref() == Some("从主栏复制（2）")
+        },
+        "copy-from-main reflects 2 selected main items",
+    );
+    copy_from_main.emit_clicked();
+    until(
+        || {
+            dest_dir.join("alpha.rs").exists()
+                && dest_dir.join("BETA.RS").exists()
+                && comp_model.n_items() == 5
+        },
+        "copy-from-main copied both .rs files into comparison pane",
+    );
+    assert_eq!(
+        fs::read(dest_dir.join("alpha.rs")).unwrap(),
+        b"fn alpha() {}"
+    );
+    assert_eq!(fs::read(dest_dir.join("BETA.RS")).unwrap(), b"fn beta() {}");
+    assert_eq!(
+        read_clipboard_text(&display),
+        "sentinel-clipboard-keep",
+        "copy-from-main must not overwrite system clipboard"
+    );
+
+    comp_selection.unselect_all();
+    comp_selection.select_item(pos_of(&comp_model, "gamma.md"), false);
+    comp_selection.select_item(pos_of(&comp_model, "delta.md"), false);
+    let copy_to_main: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-copy-to-main");
+    until(
+        || {
+            copy_to_main.is_sensitive()
+                && copy_to_main.label().as_deref() == Some("复制到主栏（2）")
+        },
+        "copy-to-main reflects 2 selected comparison items",
+    );
+    copy_to_main.emit_clicked();
+    until(
+        || workspace.join("gamma.md").exists() && workspace.join("delta.md").exists(),
+        "copy-to-main copied both .md files into main pane",
+    );
+    assert_eq!(
+        fs::read(workspace.join("gamma.md")).unwrap(),
+        b"gamma content"
+    );
+    assert_eq!(
+        fs::read(workspace.join("delta.md")).unwrap(),
+        b"delta content"
+    );
+    assert_eq!(
+        read_clipboard_text(&display),
+        "sentinel-clipboard-keep",
+        "copy-to-main must not overwrite system clipboard"
+    );
+
+    println!(
+        "GTK4 X11 round3 pointer evolution acceptance passed: Ctrl+Shift+M same-kind selection, comparison rubber-band + empty click clear, comparison Ctrl+F live filter, and bidirectional multi-item pane copy"
+    );
+    window.close();
+}

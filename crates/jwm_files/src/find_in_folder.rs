@@ -1340,7 +1340,14 @@ pub(super) fn install(
     let action = gio::SimpleAction::new("find-in-folder", None);
     action.connect_activate({
         let finder = finder.clone();
+        let window_weak = window.downgrade();
         move |_, _| {
+            if window_weak
+                .upgrade()
+                .is_some_and(|w| crate::comparison::focus_filter_if_active(&w))
+            {
+                return;
+            }
             if finder
                 .browser
                 .upgrade()

@@ -47,6 +47,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.comparison-pane",
     },
     StaticCommand {
+        title: "在主栏与对照栏之间切换焦点",
+        english: "Switch focus between main and comparison panes",
+        category: "视图",
+        icon: "object-flip-horizontal-symbolic",
+        shortcut: Some("F6"),
+        keywords: "dual pane focus switch comparison 双栏 焦点 切换 对照",
+        action: "win.toggle-pane-focus",
+    },
+    StaticCommand {
         title: "在当前目录查找与过滤",
         english: "Find and filter in this folder",
         category: "查找",
@@ -542,6 +551,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.new-tab",
     },
     StaticCommand {
+        title: "在新标签页打开选中文件夹",
+        english: "Open selected folders in new tabs",
+        category: "标签页",
+        icon: "tab-new-symbolic",
+        shortcut: Some("Ctrl+Enter"),
+        keywords: "open folder tab new 标签页 打开 文件夹",
+        action: "win.open-folder-in-tab",
+    },
+    StaticCommand {
         title: "关闭当前标签页",
         english: "Close current tab",
         category: "标签页",
@@ -659,6 +677,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.select-by-pattern",
     },
     StaticCommand {
+        title: "选择同扩展名 / 同类型项目",
+        english: "Select items with same extension or kind",
+        category: "选区",
+        icon: "edit-select-all-symbolic",
+        shortcut: Some("Ctrl+Shift+M"),
+        keywords: "select same extension kind type 同类型 扩展名 批量 选择",
+        action: "win.select-same-kind",
+    },
+    StaticCommand {
         title: "全选当前目录项目",
         english: "Select all items in this folder",
         category: "选区",
@@ -675,6 +702,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         shortcut: Some("Ctrl+I"),
         keywords: "invert selection 反选",
         action: "win.invert-selection",
+    },
+    StaticCommand {
+        title: "清除当前选区",
+        english: "Clear current selection",
+        category: "选区",
+        icon: "window-close-symbolic",
+        shortcut: Some("Ctrl+Shift+A"),
+        keywords: "clear deselect unselect 清除 取消 选区",
+        action: "win.clear-selection",
     },
     StaticCommand {
         title: "快捷键一览",

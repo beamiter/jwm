@@ -559,7 +559,7 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let comp_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
     let comp_model = comp_list
         .model()
-        .and_downcast::<gtk::SingleSelection>()
+        .and_downcast::<gtk::MultiSelection>()
         .unwrap()
         .model()
         .and_downcast::<FileRowModel>()

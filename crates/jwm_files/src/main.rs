@@ -2405,13 +2405,21 @@ fn open_window_for_tabs(
         side_buttons.set_button(0);
         side_buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
         let window_ref = window.downgrade();
-        side_buttons.connect_pressed(move |gesture, _, _, _| {
+        side_buttons.connect_pressed(move |gesture, _, x, y| {
             let action = match gesture.current_button() {
                 8 => "win.back",
                 9 => "win.forward",
                 _ => return,
             };
             if let Some(window) = window_ref.upgrade() {
+                // Let the comparison pane handle its own back/forward when hovered.
+                let mut hit = window.pick(x, y, gtk::PickFlags::DEFAULT);
+                while let Some(widget) = hit {
+                    if widget.has_css_class(comparison::FOCUS_CLASS) {
+                        return;
+                    }
+                    hit = widget.parent();
+                }
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 let _ = WidgetExt::activate_action(&window, action, None);
             }
@@ -7918,10 +7926,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| widget.downcast::<gtk::ListView>().ok())
             .unwrap();
-        let right_selection = right
-            .model()
-            .and_downcast::<gtk::SingleSelection>()
-            .unwrap();
+        let right_selection = right.model().and_downcast::<gtk::MultiSelection>().unwrap();
         let right_model = right_selection
             .model()
             .and_downcast::<row_model::FileRowModel>()

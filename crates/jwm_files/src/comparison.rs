@@ -1,6 +1,6 @@
 //! An independent local comparison view with an explicit copy destination.
 //! It does not share the main view's navigation history.
-use crate::selection::PrimarySelectionExt;
+use crate::selection::{self, PrimarySelectionExt};
 use crate::{
     copy_ui::{CopyBuffer, notice, paste_into},
     navigation::{Destination, Navigation},
@@ -11,8 +11,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
-    DirectoryChange, DirectoryHandle, DirectoryOrder, FileEntry, FileKind, ListOptions,
-    LocalProvider, Location, ScanId, ScanWorker,
+    COPY_BATCH_LIMIT, DirectoryChange, DirectoryHandle, DirectoryOrder, FileEntry, FileKind,
+    ListOptions, LocalProvider, Location, ScanId, ScanWorker,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -32,6 +32,9 @@ struct State {
     show_hidden: bool,
     navigation: Navigation,
     entries: Arc<Vec<FileEntry>>,
+    visible: Arc<Vec<FileEntry>>,
+    filter: String,
+    unreadable: usize,
     parent: Option<Arc<DirectoryHandle>>,
     watched: Option<ScanId>,
     scan_epoch: u64,
@@ -39,6 +42,41 @@ struct State {
 }
 
 impl State {
+    fn recompute_visible(&mut self) -> Arc<Vec<FileEntry>> {
+        let needle = self.filter.trim().to_lowercase();
+        let visible = if needle.is_empty() {
+            Arc::clone(&self.entries)
+        } else {
+            Arc::new(
+                self.entries
+                    .iter()
+                    .filter(|entry| {
+                        jwm_file_core::display_native_name(&entry.name)
+                            .to_lowercase()
+                            .contains(&needle)
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
+        self.visible = Arc::clone(&visible);
+        visible
+    }
+
+    fn status_text(&self) -> String {
+        let total = self.entries.len();
+        let shown = self.visible.len();
+        let filtered = !self.filter.trim().is_empty();
+        match (filtered, self.unreadable) {
+            (false, 0) => format!("对照目录 · {total} 项"),
+            (false, unreadable) => format!("对照目录 · {total} 项 · {unreadable} 项读取失败"),
+            (true, 0) => format!("对照目录 · 筛选 {shown} / {total} 项"),
+            (true, unreadable) => {
+                format!("对照目录 · 筛选 {shown} / {total} 项 · {unreadable} 项读取失败")
+            }
+        }
+    }
+
     fn request(&mut self, destination: Destination) -> bool {
         if crate::device_release::is_preparing(destination.path()) {
             return false;
@@ -82,6 +120,9 @@ fn browse_widgets(
         show_hidden: false,
         navigation: Navigation::default(),
         entries: Arc::default(),
+        visible: Arc::default(),
+        filter: String::new(),
+        unreadable: 0,
         parent: None,
         watched: None,
         scan_epoch: 0,
@@ -129,6 +170,12 @@ fn browse_widgets(
     hidden_toggle.set_widget_name("jwm-files-comparison-hidden");
     hidden_toggle.set_tooltip_text(Some("在对照栏中显示或隐藏隐藏项"));
     toolbar.append(&hidden_toggle);
+    let filter_toggle = gtk::ToggleButton::new();
+    filter_toggle.set_icon_name("edit-find-symbolic");
+    filter_toggle.set_widget_name("jwm-files-comparison-filter-toggle");
+    filter_toggle.set_tooltip_text(Some("在对照栏按名称筛选（Ctrl+F）"));
+    crate::browser_chrome::accessible_text(&filter_toggle, "在对照栏按名称筛选", Some("Ctrl+F"));
+    toolbar.append(&filter_toggle);
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     toolbar.append(&spacer);
@@ -178,6 +225,15 @@ fn browse_widgets(
     path_row.append(&status);
     header.append(&path_row);
 
+    let filter_entry = gtk::SearchEntry::builder()
+        .hexpand(true)
+        .placeholder_text("按名称筛选对照目录（Esc 关闭）")
+        .visible(false)
+        .build();
+    filter_entry.set_widget_name("jwm-files-comparison-filter");
+    filter_entry.add_css_class("jwm-comparison-filter");
+    header.append(&filter_entry);
+
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.add_css_class("jwm-comparison-actions");
     let paste = gtk::Button::with_label("粘贴副本到此");
@@ -215,54 +271,137 @@ fn browse_widgets(
     });
 
     let model = FileRowModel::new();
-    let selection = gtk::SingleSelection::new(Some(model.clone()));
-    selection.set_autoselect(false);
-    selection.set_can_unselect(true);
+    let selection = gtk::MultiSelection::new(Some(model.clone()));
     let compare = gtk::Button::with_label("比较文件内容");
     compare.set_tooltip_text(Some("只读比较两栏所选的普通文件，不修改文件"));
     compare.set_hexpand(true);
     actions.append(&compare);
 
-    let copy_to_main = gtk::Button::with_label("复制到主栏");
-    copy_to_main.set_widget_name("jwm-files-comparison-copy-to-main");
-    copy_to_main.set_tooltip_text(Some(
-        "将对照栏选中的普通文件复制到主栏当前目录；不覆盖同名文件",
+    let copy_from_main = gtk::Button::with_label("从主栏复制");
+    copy_from_main.set_widget_name("jwm-files-comparison-copy-from-main");
+    copy_from_main.set_tooltip_text(Some(
+        "将主栏选中的一个或多个项目直接复制到对照栏当前目录；不覆盖同名文件",
     ));
-    copy_to_main.set_sensitive(false);
-    copy_to_main.connect_clicked({
-        let (state, source, selection, buffer, copy_status) = (
+    copy_from_main.set_sensitive(false);
+    copy_from_main.connect_clicked({
+        let (state, source, left_selection, copy_status) = (
             state.clone(),
             source.clone(),
-            selection.clone(),
-            buffer.clone(),
+            left_selection.clone(),
             copy_status.clone(),
         );
         move |_| {
-            let selected_row = selection.selected();
-            if selected_row == gtk::INVALID_LIST_POSITION {
+            let selected = left_selection.selection();
+            let count = selected.size();
+            if count == 0 {
+                notice(&copy_status, "请先在主栏选择要复制的项目。");
                 return;
             }
-            let stashed = {
+            if count > COPY_BATCH_LIMIT as u64 {
+                notice(
+                    &copy_status,
+                    &format!("每次最多复制 {COPY_BATCH_LIMIT} 个项目。"),
+                );
+                return;
+            }
+            let items: Option<Vec<(crate::copy_ui::StashedCopy, FileKind)>> = {
+                let browser = source.borrow();
+                if browser.pending.is_some() || browser.dialog_open {
+                    return;
+                }
+                let Some(parent) = browser.parent.clone() else {
+                    return;
+                };
+                selection::positions(&selected)
+                    .map(|pos| {
+                        let entry = browser.entries.get(pos as usize)?;
+                        if entry.kind == FileKind::Other {
+                            return None;
+                        }
+                        Some((
+                            crate::copy_ui::StashedCopy {
+                                parent: parent.clone(),
+                                path: browser.path().clone(),
+                                name: entry.name.clone(),
+                                identity: entry.identity?,
+                            },
+                            entry.kind,
+                        ))
+                    })
+                    .collect()
+            };
+            let Some(items) = items else {
+                notice(&copy_status, "主栏选区包含无法核对或不支持的项目。");
+                return;
+            };
+            let target = {
+                let st = state.borrow();
+                st.parent
+                    .clone()
+                    .filter(|_| st.pending.is_none())
+                    .map(|parent| (parent, st.path.clone()))
+            };
+            let Some((target_parent, target_path)) = target else {
+                notice(&copy_status, "请等待对照目录加载完成。");
+                return;
+            };
+            dispatch_between_panes(&source, &copy_status, target_parent, target_path, items);
+        }
+    });
+    actions.append(&copy_from_main);
+
+    let copy_to_main = gtk::Button::with_label("复制到主栏");
+    copy_to_main.set_widget_name("jwm-files-comparison-copy-to-main");
+    copy_to_main.set_tooltip_text(Some(
+        "将对照栏选中的一个或多个项目复制到主栏当前目录；不覆盖同名文件",
+    ));
+    copy_to_main.set_sensitive(false);
+    copy_to_main.connect_clicked({
+        let (state, source, selection, copy_status) = (
+            state.clone(),
+            source.clone(),
+            selection.clone(),
+            copy_status.clone(),
+        );
+        move |_| {
+            let selected = selection.selection();
+            let count = selected.size();
+            if count == 0 {
+                return;
+            }
+            if count > COPY_BATCH_LIMIT as u64 {
+                notice(
+                    &copy_status,
+                    &format!("每次最多复制 {COPY_BATCH_LIMIT} 个项目。"),
+                );
+                return;
+            }
+            let items: Option<Vec<(crate::copy_ui::StashedCopy, FileKind)>> = {
                 let st = state.borrow();
                 let Some(parent) = st.parent.clone().filter(|_| st.pending.is_none()) else {
                     return;
                 };
-                let Some(entry) = st.entries.get(selected_row as usize) else {
-                    return;
-                };
-                if entry.kind != FileKind::Regular {
-                    notice(&copy_status, "请先在对照栏选中一个普通文件。");
-                    return;
-                }
-                let Some(identity) = entry.identity else {
-                    return;
-                };
-                crate::copy_ui::StashedCopy {
-                    parent,
-                    path: st.path.clone(),
-                    name: entry.name.clone(),
-                    identity,
-                }
+                selection::positions(&selected)
+                    .map(|pos| {
+                        let entry = st.visible.get(pos as usize)?;
+                        if entry.kind == FileKind::Other {
+                            return None;
+                        }
+                        Some((
+                            crate::copy_ui::StashedCopy {
+                                parent: parent.clone(),
+                                path: st.path.clone(),
+                                name: entry.name.clone(),
+                                identity: entry.identity?,
+                            },
+                            entry.kind,
+                        ))
+                    })
+                    .collect()
+            };
+            let Some(items) = items else {
+                notice(&copy_status, "对照栏选区包含无法核对或不支持的项目。");
+                return;
             };
             let main_dest = {
                 let browser = source.borrow();
@@ -276,8 +415,7 @@ fn browse_widgets(
                 notice(&copy_status, "请等待主栏目录加载完成。");
                 return;
             };
-            buffer.replace(Some(crate::copy_ui::StoredCopy::Single(stashed)));
-            paste_into(&source, &buffer, &copy_status, main_parent, main_path);
+            dispatch_between_panes(&source, &copy_status, main_parent, main_path, items);
         }
     });
     actions.append(&copy_to_main);
@@ -295,24 +433,68 @@ fn browse_widgets(
     pane.append(&header);
     check.attach(&result);
     let right_epoch = Rc::new(Cell::new(0u64));
-    selection.connect_selected_notify({
+    let sync_copy_from_main = Rc::new({
+        let (copy_from_main, state, left_selection) = (
+            copy_from_main.downgrade(),
+            Rc::downgrade(&state),
+            left_selection.downgrade(),
+        );
+        move || {
+            let (Some(btn), Some(state), Some(left_sel)) = (
+                copy_from_main.upgrade(),
+                state.upgrade(),
+                left_selection.upgrade(),
+            ) else {
+                return;
+            };
+            let ready = {
+                let Ok(st) = state.try_borrow() else {
+                    return;
+                };
+                st.parent.is_some() && st.pending.is_none()
+            };
+            let count = left_sel.selection().size();
+            let can = ready && count > 0 && count <= COPY_BATCH_LIMIT as u64;
+            btn.set_sensitive(can);
+            btn.set_label(&if count > 1 && can {
+                format!("从主栏复制（{count}）")
+            } else {
+                "从主栏复制".into()
+            });
+        }
+    });
+    left_selection.connect_selection_changed({
+        let sync = sync_copy_from_main.clone();
+        move |_, _, _| sync()
+    });
+    selection.connect_selection_changed({
         let (epoch, check, state, copy_to_main) = (
             right_epoch.clone(),
             check.clone(),
             state.clone(),
             copy_to_main.clone(),
         );
-        move |sel| {
+        move |sel, _, _| {
             epoch.set(epoch.get().wrapping_add(1));
             check.invalidate();
-            let pos = sel.selected();
-            let can_copy = pos != gtk::INVALID_LIST_POSITION
-                && state
-                    .borrow()
-                    .entries
-                    .get(pos as usize)
-                    .is_some_and(|e| e.kind == FileKind::Regular && e.identity.is_some());
+            let selected = sel.selection();
+            let count = selected.size();
+            let can_copy = count > 0 && count <= COPY_BATCH_LIMIT as u64 && {
+                let st = state.borrow();
+                st.parent.is_some()
+                    && st.pending.is_none()
+                    && selection::positions(&selected).all(|pos| {
+                        st.visible
+                            .get(pos as usize)
+                            .is_some_and(|e| e.kind != FileKind::Other && e.identity.is_some())
+                    })
+            };
             copy_to_main.set_sensitive(can_copy);
+            copy_to_main.set_label(&if count > 1 && can_copy {
+                format!("复制到主栏（{count}）")
+            } else {
+                "复制到主栏".into()
+            });
         }
     });
     compare.connect_clicked({
@@ -337,7 +519,7 @@ fn browse_widgets(
                 let left_model = left.model().and_downcast::<FileRowModel>()?;
                 let right_model = right.model().and_downcast::<FileRowModel>()?;
                 if !left_model.represents(&source.entries)
-                    || !right_model.represents(&target.entries)
+                    || !right_model.represents(&target.visible)
                 {
                     return None;
                 }
@@ -354,7 +536,7 @@ fn browse_widgets(
                     )?,
                     right: content_check::Snapshot::selected(
                         target.parent.as_ref()?,
-                        &target.entries,
+                        &target.visible,
                         &target.path,
                         right.selected(),
                         (target.scan_epoch, right_epoch.get()),
@@ -415,6 +597,67 @@ fn browse_widgets(
     });
     let listing = gtk::ListView::new(Some(selection.clone()), Some(factory));
     listing.set_widget_name("jwm-files-comparison-list");
+    listing.set_enable_rubberband(true);
+    // Single-clicking empty canvas in comparison clears selection cleanly.
+    {
+        let empty_press = Rc::new(Cell::new(None::<(f64, f64)>));
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let listing_press = listing.downgrade();
+        click.connect_pressed({
+            let empty_press = empty_press.clone();
+            move |gesture, count, x, y| {
+                if count != 1
+                    || gesture.current_event_state().intersects(
+                        gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
+                    )
+                {
+                    empty_press.set(None);
+                    return;
+                }
+                let on_row = listing_press.upgrade().is_some_and(|list| {
+                    let mut hit = list.pick(x, y, gtk::PickFlags::DEFAULT);
+                    while let Some(widget) = hit {
+                        if widget.has_css_class("jwm-file-row") {
+                            return true;
+                        }
+                        if widget == *list.upcast_ref::<gtk::Widget>() {
+                            break;
+                        }
+                        hit = widget.parent();
+                    }
+                    false
+                });
+                empty_press.set((!on_row).then_some((x, y)));
+            }
+        });
+        let (listing_rel, selection_rel) = (listing.downgrade(), selection.downgrade());
+        click.connect_released(move |_, _, x, y| {
+            if let Some((px, py)) = empty_press.take()
+                && (x - px).hypot(y - py) < 8.0
+                && let (Some(list), Some(sel)) = (listing_rel.upgrade(), selection_rel.upgrade())
+            {
+                let mut hit = list.pick(x, y, gtk::PickFlags::DEFAULT);
+                let mut on_row = false;
+                while let Some(widget) = hit {
+                    if widget.has_css_class("jwm-file-row") {
+                        on_row = true;
+                        break;
+                    }
+                    if widget == *list.upcast_ref::<gtk::Widget>() {
+                        break;
+                    }
+                    hit = widget.parent();
+                }
+                if !on_row {
+                    sel.unselect_all();
+                    list.grab_focus();
+                }
+            }
+        });
+        listing.add_controller(click);
+    }
     if crate::drop_copy_ui::available() {
         let state_drop = state.clone();
         crate::drop_copy_ui::install_dynamic_directory_drop(
@@ -501,6 +744,93 @@ fn browse_widgets(
         .child(&listing)
         .build();
     pane.append(&scroll);
+
+    // Filter toggle, Ctrl+F, and live name filtering inside comparison pane.
+    {
+        let apply_filter = Rc::new({
+            let (state, model, selection, status) = (
+                state.clone(),
+                model.clone(),
+                selection.clone(),
+                status.clone(),
+            );
+            move |text: String| {
+                let (visible, summary) = {
+                    let mut st = state.borrow_mut();
+                    if st.filter == text {
+                        return;
+                    }
+                    st.filter = text;
+                    let visible = st.recompute_visible();
+                    (visible, st.status_text())
+                };
+                selection.unselect_all();
+                model.replace(visible);
+                status.set_text(&summary);
+            }
+        });
+        filter_entry.connect_search_changed({
+            let apply_filter = apply_filter.clone();
+            move |entry| apply_filter(entry.text().to_string())
+        });
+        filter_toggle.connect_toggled({
+            let (filter_entry, listing, apply_filter) = (
+                filter_entry.clone(),
+                listing.downgrade(),
+                apply_filter.clone(),
+            );
+            move |toggle| {
+                let active = toggle.is_active();
+                filter_entry.set_visible(active);
+                if active {
+                    filter_entry.grab_focus();
+                } else {
+                    if !filter_entry.text().is_empty() {
+                        filter_entry.set_text("");
+                    }
+                    apply_filter(String::new());
+                    if let Some(list) = listing.upgrade() {
+                        list.grab_focus();
+                    }
+                }
+            }
+        });
+        let filter_keys = gtk::EventControllerKey::new();
+        filter_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        filter_keys.connect_key_pressed({
+            let filter_toggle = filter_toggle.downgrade();
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape
+                    && let Some(toggle) = filter_toggle.upgrade()
+                {
+                    toggle.set_active(false);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        filter_entry.add_controller(filter_keys);
+
+        // Mouse side buttons (8 = Back, 9 = Forward) navigate comparison pane history.
+        let side_buttons = gtk::GestureClick::new();
+        side_buttons.set_button(0);
+        side_buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (back_weak, forward_weak) = (back.downgrade(), forward.downgrade());
+        side_buttons.connect_pressed(move |gesture, _, _, _| {
+            let target = match gesture.current_button() {
+                8 => back_weak.upgrade(),
+                9 => forward_weak.upgrade(),
+                _ => return,
+            };
+            if let Some(btn) = target {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if btn.is_sensitive() {
+                    btn.emit_clicked();
+                }
+            }
+        });
+        pane.add_controller(side_buttons);
+    }
     let navigate = |destination: Destination,
                     state: &Rc<RefCell<State>>,
                     status: &gtk::Label,
@@ -638,7 +968,7 @@ fn browse_widgets(
                 if state.pending.is_some() || state.parent.is_none() {
                     return;
                 }
-                state.entries.get(row as usize).and_then(|entry| {
+                state.visible.get(row as usize).and_then(|entry| {
                     let Location::Local(path) = &entry.location;
                     (entry.kind == FileKind::Directory).then(|| Destination::Visit(path.clone()))
                 })
@@ -703,16 +1033,12 @@ fn browse_widgets(
                         state.parent = snapshot.local_parent;
                         paste.set_sensitive(state.parent.is_some() && state.pending.is_none());
                         state.entries = Arc::new(snapshot.entries);
-                        let unreadable = snapshot.skipped_entries;
+                        state.unreadable = snapshot.skipped_entries;
+                        let visible = state.recompute_visible();
+                        let summary = state.status_text();
                         let can_back = state.navigation.back().is_some();
                         let can_forward = state.navigation.forward().is_some();
-                        Ok((
-                            state.path.clone(),
-                            state.entries.clone(),
-                            unreadable,
-                            can_back,
-                            can_forward,
-                        ))
+                        Ok((state.path.clone(), visible, summary, can_back, can_forward))
                     }
                     Err(error) => {
                         if guarded_refresh {
@@ -728,24 +1054,21 @@ fn browse_widgets(
                 }
             };
             match update {
-                Ok((committed, entries, unreadable, can_back, can_forward)) => {
+                Ok((committed, visible, summary, can_back, can_forward)) => {
                     back.set_sensitive(can_back);
                     forward.set_sensitive(can_forward);
                     let text = jwm_file_core::display_native_name(committed.as_os_str());
                     path.set_text(&text);
                     path.set_tooltip_text(Some(&text));
-                    selection.set_selected(gtk::INVALID_LIST_POSITION);
-                    let count = entries.len();
-                    model.replace(entries);
-                    status.set_text(&if unreadable == 0 {
-                        format!("对照目录 · {count} 项")
-                    } else {
-                        format!("对照目录 · {count} 项 · {unreadable} 项读取失败")
-                    });
+                    selection.unselect_all();
+                    model.replace(visible);
+                    status.set_text(&summary);
+                    sync_copy_from_main();
                 }
                 Err((error, guarded_refresh)) => {
+                    sync_copy_from_main();
                     if guarded_refresh {
-                        selection.set_selected(gtk::INVALID_LIST_POSITION);
+                        selection.unselect_all();
                         status.set_text("对照目录已变化，请刷新后再粘贴。");
                     } else {
                         status.set_text(&format!("无法读取对照目录：{error}"));
@@ -814,6 +1137,7 @@ impl Controller {
             state.pending = None;
             state.parent = None;
             state.entries = Arc::default();
+            state.visible = Arc::default();
             state.watched = None;
             state.scanner.release_directory()
         };
@@ -848,14 +1172,51 @@ impl Controller {
 }
 
 pub(super) fn has_focus(window: &impl IsA<gtk::Window>) -> bool {
+    focused_pane(window).is_some()
+}
+
+fn focused_pane(window: &impl IsA<gtk::Window>) -> Option<gtk::Widget> {
     let mut focused = gtk::prelude::GtkWindowExt::focus(window);
     while let Some(widget) = focused {
         if widget.has_css_class(FOCUS_CLASS) {
-            return true;
+            return (widget.is_mapped() && widget.root().is_some()).then_some(widget);
         }
         focused = widget.parent();
     }
-    false
+    None
+}
+
+fn find_descendant_by_name(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if widget.widget_name() == name {
+            return Some(widget);
+        }
+        if let Some(found) = find_descendant_by_name(&widget, name) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+pub(super) fn focus_filter_if_active(window: &impl IsA<gtk::Window>) -> bool {
+    let Some(pane) = focused_pane(window) else {
+        return false;
+    };
+    let Some(toggle) = find_descendant_by_name(&pane, "jwm-files-comparison-filter-toggle")
+        .and_then(|w| w.downcast::<gtk::ToggleButton>().ok())
+    else {
+        return false;
+    };
+    toggle.set_active(true);
+    if let Some(entry) = find_descendant_by_name(&pane, "jwm-files-comparison-filter")
+        .and_then(|w| w.downcast::<gtk::SearchEntry>().ok())
+    {
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+    true
 }
 
 pub(super) fn install(
@@ -926,4 +1287,64 @@ pub(super) fn install(
         destroy_controller.close();
     });
     controller
+}
+
+fn dispatch_between_panes(
+    source: &crate::Shared,
+    copy_status: &gtk::Label,
+    target_parent: Arc<DirectoryHandle>,
+    target_path: PathBuf,
+    items: Vec<(crate::copy_ui::StashedCopy, FileKind)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    if items
+        .iter()
+        .all(|(item, _)| item.parent.identity() == target_parent.identity())
+    {
+        notice(copy_status, "请选择不同的目标目录。同名项目不会被覆盖。");
+        return;
+    }
+    if items.len() == 1 {
+        let (item, kind) = items.into_iter().next().unwrap();
+        match kind {
+            FileKind::Regular => {
+                crate::copy_ui::dispatch_regular_copy(
+                    source,
+                    copy_status,
+                    target_parent,
+                    target_path,
+                    item,
+                    false,
+                );
+            }
+            FileKind::Directory => {
+                crate::copy_ui::dispatch_tree_copy(
+                    source,
+                    copy_status,
+                    target_parent,
+                    target_path,
+                    item,
+                );
+            }
+            _ => {
+                crate::copy_ui::dispatch_drop_many_into_current(
+                    source,
+                    copy_status,
+                    target_parent,
+                    target_path,
+                    vec![(item, kind)],
+                );
+            }
+        }
+    } else {
+        crate::copy_ui::dispatch_drop_many_into_current(
+            source,
+            copy_status,
+            target_parent,
+            target_path,
+            items,
+        );
+    }
 }

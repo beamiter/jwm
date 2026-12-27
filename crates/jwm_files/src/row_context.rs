@@ -187,6 +187,8 @@ fn show_anchored(
             names.push("new-symlink");
             item.append(Some("创建符号链接…"), Some("row.new-symlink"));
         }
+        names.push("select-same-kind");
+        item.append(Some("选择同类型/扩展名"), Some("row.select-same-kind"));
     }
     if selected.size() <= jwm_file_core::COPY_BATCH_LIMIT as u64 {
         names.push("copy-item-path");
@@ -1121,8 +1123,9 @@ mod tests {
                             return false;
                         };
                         list.is_mapped()
+                            && list.widget_name() == "jwm-files-comparison-list"
                             && list.model().is_some_and(|model| {
-                                model.is::<gtk::SingleSelection>() && model.n_items() == 4
+                                model.is::<gtk::MultiSelection>() && model.n_items() == 4
                             })
                     })
                 });

@@ -977,10 +977,15 @@
 }
 .jwm-browser #jwm-files-list rubberband,
 .jwm-browser #jwm-files-grid rubberband,
-.jwm-browser #jwm-files-remote-list rubberband {
+.jwm-browser #jwm-files-remote-list rubberband,
+.jwm-browser #jwm-files-comparison-list rubberband {
     background-color: alpha(@theme_selected_bg_color, 0.16);
     border: 1.5px solid @jwm_accent_strong;
     border-radius: 6px;
+}
+.jwm-browser .jwm-comparison-filter {
+    min-height: 28px;
+    border-radius: 8px;
 }
 .jwm-file-drag-preview {
     background-color: @jwm_canvas;

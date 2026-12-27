@@ -325,7 +325,7 @@ fn native_files_evolution_covers_new_file_rename_states_archive_preview_sha256_a
     let comp_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
     let comp_model = comp_list
         .model()
-        .and_downcast::<gtk::SingleSelection>()
+        .and_downcast::<gtk::MultiSelection>()
         .unwrap()
         .model()
         .and_downcast::<FileRowModel>()
