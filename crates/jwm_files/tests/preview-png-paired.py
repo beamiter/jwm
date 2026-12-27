@@ -9,14 +9,18 @@ import re
 import statistics
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("corpus", HERE / "make-preview-benchmark-corpus.py")
 corpus = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(corpus)
+pilot_spec = importlib.util.spec_from_file_location("pilot", HERE / "preview-x11-pixel-pilot.py")
+pilot = importlib.util.module_from_spec(pilot_spec)
+pilot_spec.loader.exec_module(pilot)
 SIZE = (3840, 2160)
 COLORS = {"gray": (146, 146, 146), "rgb": (30, 68, 229)}
+ALPHA_COLORS = {"gray-alpha": (146, 146, 146)}
 SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
 TRIALS = 3
 
@@ -32,10 +36,18 @@ def fixture(root, layout):
     entries = []
     for index, (name, size, rgb) in enumerate(corpus.SPECS, 1):
         if index == 3:
-            name, size, rgb = "03-large-opaque.png", SIZE, COLORS[layout]
+            name, size, rgb = ("03-large-alpha.png" if layout == "gray-alpha" else "03-large-opaque.png",
+                               SIZE, (COLORS | ALPHA_COLORS)[layout])
         image = corpus.fixture_image(index, size, rgb)
         if index == 3 and layout == "gray":
             image = image.convert("L")
+        if index == 3 and layout == "gray-alpha":
+            image = image.convert("LA")
+            draw = ImageDraw.Draw(image)
+            for x, luma, alpha in pilot.ALPHA_PATCHES:
+                cx, cy = round(x * size[0]), round(pilot.ALPHA_Y * size[1])
+                dx, dy = size[0] // 40, size[1] // 40
+                draw.rectangle((cx-dx, cy-dy, cx+dx, cy+dy), fill=(luma, alpha))
         path = images / name
         if path.suffix == ".png":
             image.save(path, compress_level=6)
@@ -45,14 +57,21 @@ def fixture(root, layout):
             raise ValueError("fixture exceeds the production preview envelope")
         with Image.open(path) as read:
             read.load()
-            if index == 3 and (read.mode != ("L" if layout == "gray" else "RGB")
-                               or "transparency" in read.info or read.size != SIZE):
-                raise ValueError("not an opaque packed PNG")
+            if index == 3:
+                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA"}[layout]
+                if read.mode != mode or "transparency" in read.info or read.size != SIZE:
+                    raise ValueError("wrong packed PNG layout")
+                if layout == "gray-alpha" and any(
+                        read.getpixel((round(x*size[0]), round(pilot.ALPHA_Y*size[1]))) != (luma, alpha)
+                        for x, luma, alpha in pilot.ALPHA_PATCHES):
+                    raise ValueError("alpha patch changed")
             rgb_sample = read.convert("RGB").getpixel((size[0] // 2, size[1] // 2))
             if max(abs(a - b) for a, b in zip(rgb, rgb_sample)) > 8:
                 raise ValueError("fixture marker changed")
         entries.append(dict(name=name, size=list(size), bytes=path.stat().st_size,
                             sha256=digest(path), center_rgb=list(rgb), bars=index))
+        if index == 3 and layout == "gray-alpha":
+            entries[-1]["gray_alpha"] = True
     (root / "manifest.json").write_text(json.dumps({
         "schema": "jwm-preview-task-fixture-1", "root": "images", "images": entries,
     }, indent=2) + "\n")
@@ -144,7 +163,10 @@ def receipt(report, manifest, binary_sha, layout):
     }.items()):
         raise ValueError("wrong measurement settings")
     expected = json.loads(manifest.read_text())["images"][2]
-    if expected["name"] != "03-large-opaque.png" or expected["center_rgb"] != list(COLORS[layout]):
+    alpha = layout == "gray-alpha"
+    if (expected["name"] != ("03-large-alpha.png" if alpha else "03-large-opaque.png")
+            or expected["center_rgb"] != list((COLORS | ALPHA_COLORS)[layout])
+            or (expected.get("gray_alpha") is True) != alpha):
         raise ValueError("wrong fixture layout")
     samples = []
     for trial in range(1, TRIALS + 1):
@@ -160,17 +182,24 @@ def receipt(report, manifest, binary_sha, layout):
         cold = measured[0]["elapsed_ms"]
         if not isinstance(cold, (float, int)) or not math.isfinite(cold) or cold <= 0:
             raise ValueError("invalid cold sample")
+        if alpha:
+            witnesses = [r for r in portion if r["event"] == "alpha_pixels"]
+            if [(r.get("mode"), r.get("body")) for r in witnesses] != [
+                    ("fresh-large", expected["name"]), ("revisit-large", expected["name"])]:
+                raise ValueError("missing or mismatched alpha pixel witness")
+            for witness in witnesses:
+                pilot.validate_alpha_pixels(witness["pixels"])
         samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text()),
                         **observer_receipt(portion, measured[0], cold)})
     return samples
 
 
-def summary(root):
+def summary(root, alpha=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in COLORS:
+    for layout in (ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
@@ -209,12 +238,13 @@ def summary(root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    p.add_argument("--fixture", choices=COLORS)
+    p.add_argument("--fixture", choices=COLORS | ALPHA_COLORS)
+    p.add_argument("--alpha", action="store_true")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha), indent=2))
 
 
 if __name__ == "__main__":

@@ -224,6 +224,35 @@ def verify_large_marker(pixel, width, height, rgb, bars):
             x = round(left + ((offset + 0.10 * i - 1 / 8) / 0.75) * (right - left))
             if not near(x, y, color):
                 raise RuntimeError(f"Wrong marker bar or gap {i + 1} in large JPEG")
+    return left, top, right, bottom
+
+
+# Coordinates are in the source image, away from the center/bar probes.
+ALPHA_PATCHES = ((0.19, 0, 0), (0.29, 255, 0), (0.39, 0, 128),
+                 (0.61, 255, 128), (0.71, 0, 255), (0.81, 255, 255))
+ALPHA_Y = 0.30
+
+
+def validate_alpha_pixels(pixels):
+    if len(pixels) != len(ALPHA_PATCHES) or any(
+            len(pixel) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in pixel)
+            for pixel in pixels):
+        raise ValueError("invalid alpha pixel witness")
+    clear_black, clear_white, half_black, half_white, black, white = pixels
+    for c in range(3):
+        if (abs(clear_black[c] - clear_white[c]) > 4 or black[c] > 4
+                or white[c] < 251 or abs(half_black[c] - clear_black[c] * 127 / 255) > 5
+                or abs(half_white[c] - (128 + clear_white[c] * 127 / 255)) > 5):
+            raise ValueError("straight grayscale alpha composition mismatch")
+
+
+def alpha_pixels(pixel, bounds):
+    left, top, right, bottom = bounds
+    y = round(top + ((ALPHA_Y - 1 / 6) / (2 / 3)) * (bottom - top))
+    samples = [pixel(round(left + ((x - 1 / 8) / 0.75) * (right - left)), y)
+               for x, _, _ in ALPHA_PATCHES]
+    validate_alpha_pixels(samples)
+    return samples
 
 
 def check_window_bars(exposure, window, item):
@@ -236,7 +265,9 @@ def check_window_bars(exposure, window, item):
         def pixel(x, y):
             value = lib.XGetPixel(image, x, y)
             return tuple((value >> shift) & 255 for shift in (16, 8, 0))
-        verify_large_marker(pixel, width, height, item["center_rgb"], item["bars"])
+        bounds = verify_large_marker(pixel, width, height, item["center_rgb"], item["bars"])
+        if item.get("gray_alpha") is True:
+            return alpha_pixels(pixel, bounds)
     finally:
         lib.XDestroyImage(image)
 
@@ -445,7 +476,9 @@ def measure(binary, fixture, trials, scenario, emit, report):
                          ownership_ns=owner_verified-window_found,
                          pixel_poll_ns=stamp-owner_verified)
                 if scenario in ("large", "rewrite"):
-                    check_window_bars(exposure, preview, first)
+                    alpha = check_window_bars(exposure, preview, first)
+                    if alpha is not None:
+                        emit("alpha_pixels", trial=trial, mode=mode, body=first["name"], pixels=alpha)
                 xdo("windowfocus", "--sync", str(preview))
                 if scenario == "burst":
                     emit("burst", trial=trial, **measure_burst(exposure, preview, entries, trial - 1))
@@ -472,7 +505,9 @@ def measure(binary, fixture, trials, scenario, emit, report):
                     stamp = wait_pixels(exposure, preview, item["center_rgb"])
                     sample(mode, trial, item, start, stamp)
                     if mode == "revisit-large":
-                        check_window_bars(exposure, preview, item)
+                        alpha = check_window_bars(exposure, preview, item)
+                        if alpha is not None:
+                            emit("alpha_pixels", trial=trial, mode=mode, body=item["name"], pixels=alpha)
                         if trace_path:
                             request = revisit_receipt(trace_path, offset)
                             emit("verified_cache_hit", trial=trial, request_id=request, body=item["name"])
