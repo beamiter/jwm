@@ -233,24 +233,39 @@ fn into_rgba(
     let rgba = if layout == SampleLayout::Rgba {
         bytes
     } else {
-        let pixels = width as usize * height as usize;
         let channels = match layout {
             SampleLayout::Gray => 1,
             SampleLayout::GrayAlpha => 2,
             SampleLayout::Rgb => 3,
             SampleLayout::Rgba => unreachable!(),
         };
-        let mut rgba = Vec::with_capacity(pixels * 4);
-        for row in bytes.chunks_exact(width as usize * channels) {
+        // The decoder has already normalized and bounded the complete
+        // packed samples. Fill the allocated destination by exact row
+        // slices, keeping the same per-row cancellation checks.
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let row_bytes = width as usize * channels;
+        for row in bytes.chunks_exact(row_bytes) {
             ensure_active(cancel)?;
-            for pixel in row.chunks_exact(channels) {
-                let color = match *pixel {
-                    [l] => [l, l, l, 255],
-                    [l, a] => [l, l, l, a],
-                    [r, g, b] => [r, g, b, 255],
-                    _ => return Err(ImageDecodeError::NotStaticPng),
-                };
-                rgba.extend_from_slice(&color);
+            let start = rgba.len();
+            rgba.resize(start + width as usize * 4, 0);
+            let out = rgba[start..].as_chunks_mut::<4>().0;
+            match layout {
+                SampleLayout::Gray => {
+                    for (&l, pixel) in row.iter().zip(out) {
+                        *pixel = [l, l, l, 255];
+                    }
+                }
+                SampleLayout::GrayAlpha => {
+                    for (&[l, a], pixel) in row.as_chunks::<2>().0.iter().zip(out) {
+                        *pixel = [l, l, l, a];
+                    }
+                }
+                SampleLayout::Rgb => {
+                    for (&[r, g, b], pixel) in row.as_chunks::<3>().0.iter().zip(out) {
+                        *pixel = [r, g, b, 255];
+                    }
+                }
+                SampleLayout::Rgba => unreachable!(),
             }
         }
         rgba
@@ -773,6 +788,151 @@ mod tests {
         }
         assert_eq!(exif_orientation(b"II\x2A\x00\xFF\xFF\xFF\xFF"), None);
         assert_eq!(exif_orientation(b"MM\x00\x2A\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x08\x00\x00"), Some(8));
+    }
+
+    fn reference_into_rgba(
+        samples: ImageSamples,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<ImagePreview, ImageDecodeError> {
+        let ImageSamples {
+            width,
+            height,
+            layout,
+            bytes,
+        } = samples;
+        let rgba = if layout == SampleLayout::Rgba {
+            bytes
+        } else {
+            let pixels = width as usize * height as usize;
+            let channels = match layout {
+                SampleLayout::Gray => 1,
+                SampleLayout::GrayAlpha => 2,
+                SampleLayout::Rgb => 3,
+                SampleLayout::Rgba => unreachable!(),
+            };
+            let mut rgba = Vec::with_capacity(pixels * 4);
+            for row in bytes.chunks_exact(width as usize * channels) {
+                ensure_active(cancel)?;
+                for pixel in row.chunks_exact(channels) {
+                    let color = match *pixel {
+                        [l] => [l, l, l, 255],
+                        [l, a] => [l, l, l, a],
+                        [r, g, b] => [r, g, b, 255],
+                        _ => return Err(ImageDecodeError::NotStaticPng),
+                    };
+                    rgba.extend_from_slice(&color);
+                }
+            }
+            rgba
+        };
+        Ok(ImagePreview {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    #[test]
+    fn packed_rgba_expansion_preserves_bytes_and_row_cancellation() {
+        for layout in [
+            SampleLayout::Gray,
+            SampleLayout::GrayAlpha,
+            SampleLayout::Rgb,
+            SampleLayout::Rgba,
+        ] {
+            for width in [1, 3, 17, 127] {
+                for height in [1, 2, 9] {
+                    let samples = || ImageSamples {
+                        width,
+                        height,
+                        layout,
+                        bytes: (0..width as usize * height as usize * layout.channels())
+                            .map(|i| (i.wrapping_mul(119) ^ (i >> 3)) as u8)
+                            .collect(),
+                    };
+                    for stop in 0..=height as usize + 1 {
+                        let count = std::cell::Cell::new(0);
+                        let cancel = || {
+                            let n = count.get();
+                            count.set(n + 1);
+                            n == stop
+                        };
+                        let before = reference_into_rgba(samples(), &cancel);
+                        let calls = count.replace(0);
+                        let after = into_rgba(samples(), &cancel);
+                        assert_eq!(count.get(), calls);
+                        assert_eq!(before, after);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only paired timing"]
+    fn compare_packed_rgba_expansion() {
+        use std::{hint::black_box, time::Instant};
+        for (name, color, layout) in [
+            ("Gray", png::ColorType::Grayscale, SampleLayout::Gray),
+            (
+                "GrayAlpha",
+                png::ColorType::GrayscaleAlpha,
+                SampleLayout::GrayAlpha,
+            ),
+            ("Rgb", png::ColorType::Rgb, SampleLayout::Rgb),
+        ] {
+            let (width, height) = (3840, 2160);
+            for texture in [false, true] {
+                let channels = layout.channels();
+                let bytes: Vec<u8> = (0..width as usize * height as usize * channels)
+                    .map(|i| {
+                        if texture {
+                            ((i % 257).wrapping_mul(7) ^ ((i / 4096) % 251)) as u8
+                        } else {
+                            (((i / channels % width as usize) / 320) * 17
+                                + ((i / (width as usize * channels)) / 360) * 29
+                                + (i % channels) * 47) as u8
+                        }
+                    })
+                    .collect();
+                let png = fixture_png(width, height, color, &bytes, false);
+                assert!(png.len() <= IMAGE_PREVIEW_BYTE_LIMIT);
+                let samples = || ImageSamples {
+                    width,
+                    height,
+                    layout,
+                    bytes: bytes.clone(),
+                };
+                let expected = reference_into_rgba(samples(), &|| false).unwrap();
+                for full in [false, true] {
+                    for control in [false, true] {
+                        for pair in 0..if control { 10 } else { 26 } {
+                            for second in if pair % 2 == 0 {
+                                [false, true]
+                            } else {
+                                [true, false]
+                            } {
+                                let prepared = (!full).then(samples);
+                                let start = Instant::now();
+                                let input = prepared.unwrap_or_else(|| {
+                                    decode_png_samples(&png, Consumer::Preview, &|| false).unwrap()
+                                });
+                                let image = if second && !control {
+                                    into_rgba(black_box(input), &|| false).unwrap()
+                                } else {
+                                    reference_into_rgba(black_box(input), &|| false).unwrap()
+                                };
+                                let ns = start.elapsed().as_nanos();
+                                assert_eq!(image, expected);
+                                println!(
+                                    "RGBA,{name},{texture},{full},{control},{pair},{second},{ns}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn fixture_png(
