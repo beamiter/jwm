@@ -89,14 +89,23 @@ impl ClipboardSelection {
         })
     }
 
-    pub(crate) fn move_mark(&mut self, id: u64, direction: MoveDirection) -> bool {
+    pub(crate) fn move_mark(&mut self, id: u64, direction: MoveDirection, to_edge: bool) -> bool {
         let Some(order) = self.order(id) else {
             return false;
         };
         let Some(next) = direction.neighbor(order.index, order.count) else {
             return false;
         };
-        self.ids.swap(order.index, next);
+        if to_edge {
+            // Rotate the full marked order, including copies hidden by a filter.
+            // The neighbor check above also rejects an already-reached end.
+            match direction {
+                MoveDirection::Up => self.ids[..=order.index].rotate_right(1),
+                MoveDirection::Down => self.ids[order.index..].rotate_left(1),
+            }
+        } else {
+            self.ids.swap(order.index, next);
+        }
         self.changed();
         true
     }
@@ -472,14 +481,14 @@ mod tests {
             .set_separator(ClipboardSeparator::Comma, &history)
             .unwrap();
         let old = marks.revision();
-        assert!(!marks.move_mark(ids[0], MoveDirection::Up));
-        assert!(!marks.move_mark(ids[2], MoveDirection::Down));
-        assert!(!marks.move_mark(u64::MAX, MoveDirection::Up));
+        assert!(!marks.move_mark(ids[0], MoveDirection::Up, false));
+        assert!(!marks.move_mark(ids[2], MoveDirection::Down, false));
+        assert!(!marks.move_mark(u64::MAX, MoveDirection::Up, false));
         assert_eq!(marks.revision(), old);
         assert!(history.record("New arrival", 2));
         history.toggle_pin(2).unwrap();
         marks.refresh(&history);
-        assert!(marks.move_mark(ids[1], MoveDirection::Up));
+        assert!(marks.move_mark(ids[1], MoveDirection::Up, false));
         assert_ne!(marks.revision(), old);
         let detail = marks.detail(&history, Some(ids[1])).unwrap();
         assert_eq!(detail.body, "Paris, Lima, Tokyo");
@@ -487,7 +496,7 @@ mod tests {
         let order = detail.clipboard.unwrap().order.unwrap();
         assert_eq!((order.id, order.index, order.count), (ids[1], 0, 3));
         assert!(order.action(MoveDirection::Up).is_none());
-        assert!(marks.move_mark(ids[1], MoveDirection::Down));
+        assert!(marks.move_mark(ids[1], MoveDirection::Down, false));
         assert_eq!(marks.joined(&history).unwrap(), "Lima, Paris, Tokyo");
         assert!(
             marks
@@ -498,6 +507,36 @@ mod tests {
                 .order
                 .is_none()
         );
+    }
+
+    #[test]
+    fn moving_to_either_end_preserves_every_other_mark_and_updates_the_preview_once() {
+        let mut history = ClipboardHistory::new();
+        let mut marks = ClipboardSelection::default();
+        for value in ["A", "B", "C", "D", "E"] {
+            assert!(history.record(value, 1));
+            marks.toggle(history.entries[0].id, &history).unwrap();
+        }
+        marks
+            .set_separator(ClipboardSeparator::Comma, &history)
+            .unwrap();
+        let id = marks.ids[2];
+        let before = marks.revision();
+        assert!(!marks.move_mark(u64::MAX, MoveDirection::Up, true));
+        for (direction, index, body, revision) in [
+            (MoveDirection::Up, 0, "C, A, B, D, E", before + 1),
+            (MoveDirection::Down, 4, "A, B, D, E, C", before + 2),
+        ] {
+            assert!(marks.move_mark(id, direction, true));
+            assert!(!marks.move_mark(id, direction, true));
+            assert_eq!(marks.revision(), revision);
+            let detail = marks.detail(&history, Some(id)).unwrap();
+            assert_eq!(detail.body, body);
+            assert_eq!(marks.joined(&history).unwrap(), body);
+            let preview = detail.clipboard.unwrap();
+            assert_eq!(preview.id, revision);
+            assert_eq!(preview.order.unwrap().index, index);
+        }
     }
 
     #[test]

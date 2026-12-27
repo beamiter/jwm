@@ -2557,7 +2557,7 @@ impl Jwm {
             ClipboardAction::MoveMarked(id, direction) => {
                 self.features
                     .system_ui
-                    .move_clipboard_mark(expected, id, direction);
+                    .move_clipboard_mark(expected, id, direction, false);
                 self.sync_system_ui(backend);
                 return;
             }

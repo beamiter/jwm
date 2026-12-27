@@ -1580,21 +1580,29 @@ impl Jwm {
                     shortcuts[..3].iter().enumerate().filter(|(_, enabled)| **enabled)
                         .map(|(i, _)| format!("F{}", i + 1)).collect::<Vec<_>>().join("/")
                 };
-                let move_hint = if clipboard_detail.as_ref().and_then(|d| d.clipboard.as_ref())
-                    .is_some_and(|preview| preview.order.is_some())
+                let (move_hint, edge_hint) = if let Some(order) = clipboard_detail.as_ref()
+                    .and_then(|d| d.clipboard.as_ref()?.order)
                 {
-                    crate::backend::api::MoveDirection::hint(
-                        [keys::KEY_Up, keys::KEY_Down].map(|key| !bound(key, Mods::CONTROL))
-                    )
+                    let arrows = [keys::KEY_Up, keys::KEY_Down];
+                    let adjacent = arrows.map(|key| !bound(key, Mods::CONTROL));
+                    let [up, down] = arrows.map(|key| !bound(key, Mods::CONTROL | Mods::SHIFT));
+                    let edges = match (up && order.index > 0, down && order.index + 1 < order.count) {
+                        (true, true) if adjacent == [true; 2] => "+Shift first/last   ",
+                        (true, true) => "Ctrl+Shift+↑/↓ first/last   ",
+                        (true, false) => "Ctrl+Shift+↑ first   ",
+                        (false, true) => "Ctrl+Shift+↓ last   ",
+                        _ => "",
+                    };
+                    (crate::backend::api::MoveDirection::hint(adjacent), edges)
                 } else {
-                    ""
+                    ("", "")
                 };
                 // On compact panes keep the count, separator and move gesture
                 // together, ahead of optional shortcut reminders.
                 let mode = if keys.is_empty() {
-                    format!("{label}   {move_hint}")
+                    format!("{label}   {move_hint}{edge_hint}")
                 } else {
-                    format!("{label}   {move_hint}{keys} separator   ")
+                    format!("{label}   {move_hint}{edge_hint}{keys} separator   ")
                 };
                 let tab = if shortcuts[3] { "F4 Tab   " } else { "" };
                 let csv = if shortcuts[4] { "F5 CSV   " } else { "" };
@@ -5470,7 +5478,7 @@ impl Jwm {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
                     }
-                } else if clean_state == Mods::CONTROL
+                } else if clean_state - Mods::SHIFT == Mods::CONTROL
                     && matches!(keysym, keys::KEY_Up | keys::KEY_Down)
                     && let Some(selection) = self.features.system_ui.clipboard_marks()
                 {
@@ -5480,11 +5488,18 @@ impl Jwm {
                     } else {
                         MoveDirection::Down
                     };
-                    if !repeat
-                        && let Some((id, _)) = self.features.system_ui.clipboard_target()
-                        && let Some(action) = selection.order(id).and_then(|o| o.action(direction))
-                    {
-                        self.apply_clipboard_action(backend, selection.revision(), action);
+                    if !repeat && let Some((id, _)) = self.features.system_ui.clipboard_target() {
+                        let revision = selection.revision();
+                        if self.system_ui_dirty
+                            || self.features.system_ui.move_clipboard_mark(
+                                revision,
+                                id,
+                                direction,
+                                clean_state.contains(Mods::SHIFT),
+                            )
+                        {
+                            self.sync_system_ui(backend);
+                        }
                     }
                 } else if plain && !repeat && clipboard_action_key {
                     let slot = (keysym - keys::KEY_F1) as usize;
@@ -10221,6 +10236,69 @@ mod tests {
             WMArgEnum::Int(0),
         ));
         press(&mut jwm, &mut backend, keys::KEY_Up, Mods::CONTROL, false);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.clipboard_json(), before);
+    }
+
+    #[test]
+    fn clipboard_edge_keys_cross_hidden_marks_and_reject_stale_or_reserved_moves() {
+        use crate::backend::api::{ClipboardAction, MoveDirection};
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let edge = Mods::CONTROL | Mods::SHIFT;
+        let press = |jwm: &mut Jwm, backend: &mut _, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, backend, &input, key, mods, repeat);
+        };
+        let marked = |jwm: &Jwm| {
+            let marks = jwm.features.system_ui.clipboard_marks().unwrap();
+            (
+                marks.revision(),
+                marks.joined(&jwm.features.clipboard).unwrap(),
+            )
+        };
+        for (key, mods) in [
+            (keys::KEY_a, Mods::CONTROL),
+            (keys::KEY_F4, Mods::empty()),
+            (keys::KEY_c, Mods::empty()),
+            (keys::KEY_Down, Mods::empty()),
+        ] {
+            press(&mut jwm, &mut backend, key, mods, false);
+        }
+        let row = jwm.features.system_ui.clipboard_target().unwrap();
+        let original = marked(&jwm);
+        assert_eq!(original.1, "other text\tcd drafts\tcd documents");
+        jwm.mark_system_ui_dirty();
+        press(&mut jwm, &mut backend, keys::KEY_Up, edge, false);
+        press(&mut jwm, &mut backend, keys::KEY_Up, edge, true);
+        assert_eq!(marked(&jwm), original);
+        press(
+            &mut jwm,
+            &mut backend,
+            keys::KEY_Up,
+            edge | Mods::CAPS,
+            false,
+        );
+        jwm.apply_clipboard_action(
+            &mut backend,
+            original.0,
+            ClipboardAction::MoveMarked(row.0, MoveDirection::Down),
+        );
+        assert_eq!(
+            marked(&jwm),
+            (original.0 + 1, "cd documents\tother text\tcd drafts".into())
+        );
+        press(&mut jwm, &mut backend, keys::KEY_Down, edge, false);
+        assert_eq!(marked(&jwm), (original.0 + 2, original.1));
+        assert_eq!(jwm.features.system_ui.clipboard_target(), Some(row));
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("c"));
+        jwm.key_bindings.push(WMKey::new(
+            edge,
+            keys::KEY_Up,
+            Some(Jwm::clipboard_picker),
+            WMArgEnum::Int(0),
+        ));
+        press(&mut jwm, &mut backend, keys::KEY_Up, edge, false);
         assert!(!jwm.features.system_ui.is_active());
         assert_eq!(jwm.clipboard_json(), before);
     }

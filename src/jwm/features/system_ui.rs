@@ -3458,7 +3458,8 @@ impl SystemUiState {
         expected: u64,
         id: u64,
         direction: crate::backend::api::MoveDirection,
-    ) {
+        to_edge: bool,
+    ) -> bool {
         // Focus can move without changing the mark revision. Require both
         // the painted revision and the same highlighted history entry.
         if self
@@ -3470,10 +3471,12 @@ impl SystemUiState {
                 ..
             } = self
             && selection.revision() == expected
-            && selection.move_mark(id, direction)
+            && selection.move_mark(id, direction, to_edge)
         {
             message.clear();
+            return true;
         }
+        false
     }
 
     pub(crate) fn reverse_clipboard_marks(&mut self) {

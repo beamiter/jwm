@@ -33,6 +33,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+A` | add all matching text entries to the selection |
 | `Ctrl+R` with two or more marks | reverse the entire copy order, including hidden marks |
 | `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` with marks | [move the highlighted copy to the start or end](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F4` / `F5` with marks | [separate entries with tabs or format one CSV row](#copy-a-table-row) |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
@@ -157,11 +158,18 @@ the output or **Ctrl+Down** to move it later. On wide displays, the arrow
 buttons beside **Copy** show the number of the item they move. At either
 end, **First** or **Last** replaces the unavailable direction.
 
+To move a numbered copy straight to the **first** or **last** position,
+press **Ctrl+Shift+Up** or **Ctrl+Shift+Down**. The other copies keep their
+relative order, including any hidden by the filter. The highlighted row
+stays in place. An unmarked row or a copy already at the requested end
+stays unchanged. Custom panel shortcuts take priority.
+
 The numbers and preview follow the new order, even if a filter hides some
 of the marked copies. History and the clipboard stay unchanged until you
 copy. For example, after marking `Paris`, `Tokyo` and `Lima`, leave `Lima`
 highlighted. Press **Ctrl+Up**, **F3**, then **Enter** to copy
-`Paris, Lima, Tokyo`.
+`Paris, Lima, Tokyo`. To put `Lima` first instead, press **Ctrl+Shift+Up**,
+**F3**, then **Enter** to copy `Lima, Paris, Tokyo`.
 
 ## Join lines or remove shared indentation
 
