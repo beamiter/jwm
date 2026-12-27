@@ -14,7 +14,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(crate) struct FrameEvidence {
     pub captured_at: Instant,
-    route: PresentationRoute,
+    route: Arc<PresentationRoute>,
     pub token: Option<Token>,
     pub body_drawn: bool,
     pub rect: Option<[f32; 4]>,
@@ -37,8 +37,17 @@ struct PresentationRoute {
     supported: bool,
 }
 static ROUTE: OnceLock<ArcSwap<PresentationRoute>> = OnceLock::new();
-static EVIDENCE: OnceLock<Mutex<Vec<(PresentationRoute, String, FrameEvidence, u64)>>> =
-    OnceLock::new();
+struct Completion {
+    frame: FrameEvidence,
+    output_index: usize,
+    serial: u64,
+}
+impl Completion {
+    fn output(&self) -> &str {
+        &self.frame.route.outputs[self.output_index]
+    }
+}
+static EVIDENCE: OnceLock<Mutex<Vec<Completion>>> = OnceLock::new();
 /// Backend-owned output identities, never producer input. A topology change
 /// invalidates every queued observation from the old route.
 pub(crate) fn presentation_route(mut outputs: Vec<String>, supported: bool) {
@@ -65,29 +74,33 @@ pub(crate) fn invalidate_presentation_evidence() {
     next.supported &= next.generation < u64::MAX;
     current.store(Arc::new(next));
 }
-fn route() -> PresentationRoute {
-    (**ROUTE
+// Every submitted frame retains the exact routing generation it used.
+// The snapshot is immutable, including its owned output names.
+fn route() -> Arc<PresentationRoute> {
+    ROUTE
         .get_or_init(|| ArcSwap::from_pointee(PresentationRoute::default()))
-        .load())
-    .clone()
+        .load_full()
 }
 pub(crate) fn confirm_frame_evidence(output: &str, ticket: FrameEvidence, serial: u64) {
     if serial == 0 {
         return;
     }
-    let route = ticket.route.clone();
-    if route != self::route()
-        || !route.supported
-        || !route.outputs.iter().any(|name| name == output)
-    {
+    if !ticket.route.supported || ticket.route != route() {
         return;
     }
+    let Some(output_index) = ticket.route.outputs.iter().position(|name| name == output) else {
+        return;
+    };
     if let Ok(mut pending) = EVIDENCE.get_or_init(Default::default).try_lock() {
-        // Keep only the latest observation per output, bounded independently
-        // of producer rate. Losing an observation cannot manufacture proof.
-        pending.retain(|(_, name, _, _)| name != output);
+        // Indices belong to the immutable route of their own frame. Match
+        // by name across topology changes and preserve completion order.
+        pending.retain(|entry| entry.output() != output);
         if pending.len() < 64 {
-            pending.push((route, output.into(), ticket, serial));
+            pending.push(Completion {
+                frame: ticket,
+                output_index,
+                serial,
+            });
         }
     }
 }
@@ -242,6 +255,7 @@ pub(crate) fn start(notifier: Option<AsyncUpdateNotifier>) {
                     let mut retired_outputs = std::collections::HashMap::new();
                     let mut presented_token: Option<Token> = None;
                     let mut observed_route = route();
+                    let mut evidence = Vec::new();
                     loop {
                         for reply in client.poll()? {
                             match reply {
@@ -346,14 +360,16 @@ pub(crate) fn start(notifier: Option<AsyncUpdateNotifier>) {
                             retired_outputs.clear();
                             observed_route = current_route.clone();
                         }
-                        let evidence = EVIDENCE
-                            .get_or_init(Default::default)
-                            .lock()
-                            .map(|mut pending| std::mem::take(&mut *pending))
-                            .unwrap_or_default();
-                        for (frame_route, output, frame, serial) in evidence {
+                        // Swap under the lock, then perform all IPC on the
+                        // worker with both queues retaining their capacity.
+                        if let Ok(mut pending) = EVIDENCE.get_or_init(Default::default).lock() {
+                            std::mem::swap(&mut evidence, &mut *pending);
+                        }
+                        for completion in evidence.drain(..) {
+                            let frame = &completion.frame;
+                            let serial = completion.serial;
                             if host.retirement == RetirementCapability::None
-                                || frame_route != current_route
+                                || frame.route != current_route
                                 || !current_route.supported
                             {
                                 continue;
@@ -372,9 +388,9 @@ pub(crate) fn start(notifier: Option<AsyncUpdateNotifier>) {
                             if let Some((ref revoked, after)) = retirement {
                                 if acknowledge_retirement(
                                     &current_route,
-                                    &frame_route,
-                                    output,
-                                    &frame,
+                                    &frame.route,
+                                    completion.output().to_owned(),
+                                    frame,
                                     after,
                                     serial,
                                     &mut retired_outputs,
@@ -623,7 +639,7 @@ mod tests {
         let after = Instant::now();
         let mut ticket = FrameEvidence {
             captured_at: after,
-            route: route.clone(),
+            route: Arc::new(route.clone()),
             token: None,
             body_drawn: false,
             rect: None,
