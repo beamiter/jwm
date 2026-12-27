@@ -6,6 +6,7 @@ use crate::jwm::features::clipboard::parse_color_components;
 
 const EXAMPLE: &str = "Try #172554 on #DBEAFE";
 const OPAQUE: &str = "Use an opaque background";
+const TARGET: &str = "Try to AA, AAA, AA large or AAA large";
 
 pub(in crate::jwm::features) fn body(query: &str) -> Option<&str> {
     let (prefix, text) = query.trim_start().split_once([':', '：'])?;
@@ -28,7 +29,27 @@ fn pair(text: &str) -> Result<ContrastAnswer, &'static str> {
     if text.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return Err("Contrast query too long");
     }
-    let text: String = text.trim().chars().map(math_char).collect();
+    let text: String = text
+        .trim()
+        .chars()
+        .map(math_char)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let (text, goal) = match text
+        .rsplit_once(" to ")
+        .or_else(|| text.rsplit_once("调至"))
+    {
+        Some((pair, goal)) => {
+            let limit = match goal.trim() {
+                "aa large" | "大字aa" => 3.,
+                "aa" | "aaa large" | "大字aaa" => 4.5,
+                "aaa" => 7.,
+                _ => return Err(TARGET),
+            };
+            (pair.trim_end(), Some(limit))
+        }
+        None => (text.as_str(), None),
+    };
     let split = if text.starts_with('#') {
         text.find(char::is_whitespace).ok_or(EXAMPLE)?
     } else {
@@ -61,11 +82,70 @@ fn pair(text: &str) -> Result<ContrastAnswer, &'static str> {
         let composite = (text - base).mul_add(alpha, base);
         foreground[i] = (composite + 255. * f64::EPSILON).round() as u8;
     }
-    Ok(ContrastAnswer {
+    let measured = ContrastAnswer {
         foreground,
         background,
         ratio: ratio(foreground, background),
-    })
+        suggested_from: None,
+    };
+    match goal {
+        None => Ok(measured),
+        Some(limit) => suggest(measured, limit).ok_or("No passing text color · change background"),
+    }
+}
+
+// Search both straight sRGB ramps, holding the background fixed. Starting
+// from a failing pair, each monotone luminance ramp can leave the failing
+// interval only once. Test the rounded pixels that will actually be copied.
+fn suggest(measured: ContrastAnswer, limit: f64) -> Option<ContrastAnswer> {
+    let original = measured.foreground;
+    let answer = ContrastAnswer {
+        suggested_from: Some(original),
+        ..measured
+    };
+    if answer.ratio >= limit {
+        return Some(answer);
+    }
+    let first_passing = |end: u32| {
+        let sample = |step: u32| {
+            let mut foreground = original;
+            for channel in &mut foreground[..3] {
+                let mixed = u32::from(*channel) * (255 - step) + end * step;
+                *channel = ((mixed + 127) / 255) as u8;
+            }
+            ContrastAnswer {
+                foreground,
+                ratio: ratio(foreground, answer.background),
+                ..answer
+            }
+        };
+        let (mut lo, mut hi) = (0, 255);
+        let mut best = sample(hi);
+        if best.ratio < limit {
+            return None;
+        }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            let candidate = sample(mid);
+            if candidate.ratio >= limit {
+                hi = mid;
+                best = candidate;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(best)
+    };
+    [0, 255]
+        .into_iter()
+        .filter_map(first_passing)
+        .min_by_key(|sample| {
+            original
+                .iter()
+                .zip(sample.foreground)
+                .map(|(&a, b)| u32::from(a.abs_diff(b)).pow(2))
+                .sum::<u32>()
+        })
 }
 
 fn ratio(a: [u8; 4], b: [u8; 4]) -> f64 {
@@ -87,6 +167,15 @@ fn ratio(a: [u8; 4], b: [u8; 4]) -> f64 {
 }
 
 impl ContrastAnswer {
+    pub(crate) fn copy_text(self) -> String {
+        if self.suggested_from.is_some() {
+            let [r, g, b, _] = self.foreground;
+            format!("#{r:02X}{g:02X}{b:02X}")
+        } else {
+            self.result()
+        }
+    }
+
     pub(crate) fn result(self) -> String {
         // The display must not round a near miss up to a passing value.
         for limit in [3., 4.5, 7.] {
@@ -125,7 +214,19 @@ impl ContrastAnswer {
     fn details(self) -> CalculationDetails {
         CalculationDetails {
             heading: "WCAG 2.2",
-            caption: "Text contrast".into(),
+            caption: match self.suggested_from {
+                Some(original) if original == self.foreground => {
+                    format!("Already passes · {}", self.result())
+                }
+                Some(original) => {
+                    let before = Self {
+                        ratio: ratio(original, self.background),
+                        ..self
+                    };
+                    format!("{} → {}", before.result(), self.result())
+                }
+                None => "Text contrast".into(),
+            },
             lines: self
                 .checks()
                 .into_iter()
@@ -194,6 +295,54 @@ mod tests {
         let large = answer("contrast: rgba(165,165,165,0.53) #0f0f0f");
         assert_eq!(large, answer("contrast: #5f5f5f #0f0f0f"));
         assert!(large.checks()[2].2);
+    }
+
+    #[test]
+    fn suggestions_return_a_passing_opaque_pixel_and_keep_the_original_pair() {
+        for (query, hex, limit) in [
+            ("contrast: #777 on #fff to AA", "#767676", 4.5),
+            ("contrast: #777 on #fff to AAA", "#595959", 7.),
+            ("contrast: #000 #000 TO aa", "#757575", 4.5),
+            ("contrast: #777 #fff to AA large", "#777777", 3.),
+            ("contrast: #777 #fff to AAA large", "#767676", 4.5),
+            ("contrast: #0000 rgb(0,0,0) to aa", "#757575", 4.5),
+            ("contrast: #777 hsl(0, 0%, 100%) to aaa", "#595959", 7.),
+            ("对比度：＃７７７ ＃ｆｆｆ调至ＡＡＡ", "#595959", 7.),
+            ("对比度：＃７７７ ＃ｆｆｆ 调至 大字ＡＡ", "#777777", 3.),
+            ("contrast: #123456 #fff to AA", "#123456", 4.5),
+        ] {
+            let sample = answer(query);
+            assert_eq!(sample.copy_text(), hex, "{query}");
+            assert!(sample.ratio >= limit);
+            assert_eq!(sample.foreground[3], 255);
+        }
+        let sample = answer("contrast: #777 on #fff to AA");
+        assert_eq!(sample.suggested_from, Some([119, 119, 119, 255]));
+        assert_eq!(sample.background, [255; 4]);
+        assert_eq!(sample.details().caption, "4.48:1 → 4.54:1");
+        assert_eq!(answer("contrast: #777 #fff").copy_text(), "4.48:1");
+        let near = answer("contrast: #05857f #fff to AA");
+        assert!(near.ratio >= 4.5);
+        assert_ne!(near.copy_text(), "#05857F");
+    }
+
+    #[test]
+    fn unavailable_or_partial_contrast_targets_do_not_copy_a_ratio() {
+        for query in [
+            "contrast: #777 on #777 to AAA",
+            "contrast: #777 #fff to",
+            "contrast: #777 #fff to A",
+            "contrast: #777 #fff to AAAA",
+            "contrast: #777 #fff to AA l",
+            "contrast: #000 #fff to AA to AAA",
+            "contrast: #fff #0008 to AA",
+            "对比度：＃１２３ ＃ｆｆｆ调至",
+        ] {
+            assert!(
+                matches!(parse_for_panel(query), (QueryMode::CalculatorHint(_), None)),
+                "{query}"
+            );
+        }
     }
 
     #[test]

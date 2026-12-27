@@ -98,7 +98,7 @@ impl LauncherInline {
         match mode {
             QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
             QueryMode::Date(date) => Some(calculation(date.to_string(), None)),
-            QueryMode::Contrast(answer) => Some(calculation(answer.result(), None)),
+            QueryMode::Contrast(answer) => Some(calculation(answer.copy_text(), None)),
             QueryMode::WorldTime(answer) => Some(calculation(
                 format!("{} {}", answer.time.format("%F %H:%M"), answer.offset),
                 None,
@@ -174,6 +174,11 @@ impl LauncherInline {
                         .collect::<Vec<_>>()
                         .join(" · "),
                     "Enter  Copy all",
+                ),
+                CalculatorVisual::Contrast(answer) if answer.suggested_from.is_some() => (
+                    "Text color",
+                    format!("{result}  ·  {}  ·  {}", answer.result(), answer.summary()),
+                    "Click/Enter  copy HEX    Esc  close",
                 ),
                 CalculatorVisual::Contrast(answer) => (
                     "Color contrast",

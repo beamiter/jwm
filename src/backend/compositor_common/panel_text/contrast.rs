@@ -63,7 +63,7 @@ pub(super) fn compact(
 
 pub(super) fn raster(
     answer: ContrastAnswer,
-    ratio: &str,
+    result: &str,
     panes: panel::PickerPanes,
     desc: &str,
     size: f32,
@@ -77,14 +77,15 @@ pub(super) fn raster(
     specimen(&mut sheet, answer, [pad, pad, w - 2. * pad, h * 0.62], size);
     let room = w * 0.5 - 2. * pad;
     let large = size * 2.2;
-    let measured = font::measure_ui_text_width(ratio, desc, large) as f32;
+    let measured = font::measure_ui_text_width(result, desc, large) as f32;
     let px = large.min((large * (room - 2.) / measured.max(1.)).floor());
-    let value = sheet.label(ratio, px, room, ui.panel_title_ink);
+    let value = sheet.label(result, px, room, ui.panel_title_ink);
     sheet.put(value, pad, h * 0.83);
-    for (label, ink, center) in [
-        ("Text", answer.foreground, 0.764),
-        ("Base", answer.background, 0.896),
-    ] {
+    let (label, text) = match answer.suggested_from {
+        Some(original) => ("From", original),
+        None => ("Text", answer.foreground),
+    };
+    for (label, ink, center) in [(label, text, 0.764), ("Base", answer.background, 0.896)] {
         let [r, g, b, _] = ink;
         let hex = format!("{label}  #{r:02X}{g:02X}{b:02X}");
         let d = (size * 0.9).round();
@@ -153,6 +154,7 @@ mod tests {
             foreground: [23, 37, 84, 255],
             background: [219, 234, 254, 255],
             ratio: 12.044,
+            suggested_from: None,
         };
         for scale in [1., 1.25, 1.5, 2.] {
             let mut sheet = Surface::new(320., 140., "Sans 12", scale).unwrap();

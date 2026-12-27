@@ -15530,6 +15530,30 @@ Keywords=action-only;
     }
 
     #[test]
+    fn launcher_contrast_suggestion_keeps_the_swatch_and_hex_copy_in_sync() {
+        let mut state = launcher_with_windows(&[("contrast:", false)], &[], "");
+        for ch in "contrast: #777 #fff to AA".chars() {
+            state.push_char(ch);
+        }
+        let overlay = state.overlay_parts();
+        assert!(overlay.items[0].contains("#767676"));
+        assert!(overlay.items[0].contains("4.54:1"));
+        assert!(overlay.hint.contains("copy HEX"));
+        assert_eq!(state.computed_result(), Some("#767676"));
+        let detail = state.launcher_detail().unwrap();
+        assert_eq!(detail.title, "#767676");
+        assert_eq!(detail.caption, "4.48:1 → 4.54:1");
+        assert_eq!(state.select_visible_row(0), Some(false));
+        state.push_char('A');
+        assert_eq!(state.computed_result(), Some("#595959"));
+        state.push_char('A');
+        assert_eq!(state.computed_result(), None);
+        assert!(state.calculator_visual().is_none());
+        assert!(state.launcher_detail().is_none());
+        assert_eq!(state.select_visible_row(0), None);
+    }
+
+    #[test]
     fn launcher_clock_is_one_copy_target_and_invalid_edits_leave_none() {
         let mut state = launcher_with_windows(
             &[("time:", false)],

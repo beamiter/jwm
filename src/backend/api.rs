@@ -1729,6 +1729,8 @@ pub struct ContrastAnswer {
     pub foreground: [u8; 4],
     pub background: [u8; 4],
     pub ratio: f64,
+    /// Original composited text color when the copy target is a suggested HEX.
+    pub suggested_from: Option<[u8; 4]>,
 }
 
 /// Only one illustration can occupy the calculator's single copy target.
