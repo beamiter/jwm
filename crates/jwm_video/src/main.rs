@@ -1,6 +1,7 @@
 mod citation_tracks;
 mod knowledge_launch;
 mod palette;
+mod seek_dispatch;
 mod timeline;
 use gtk::prelude::*;
 use jwm_video::Engine;
@@ -420,14 +421,38 @@ fn open_window(
         });
     }
     let update_seek = Rc::new(Cell::new(false));
-    let pending_seek = Rc::new(Cell::new(None));
+    let pending_seek = Rc::new(seek_dispatch::SeekDispatch::default());
     {
         let update_seek = Rc::clone(&update_seek);
         let pending_seek = Rc::clone(&pending_seek);
         let seek_source = seek_source.clone();
+        let engine = engine.clone();
+        let service = service.clone();
+        let weak_window = window.downgrade();
+        let status = status.downgrade();
+        let dispatch = Rc::new(move |(source, position)| {
+            if weak_window.upgrade().is_none() {
+                return;
+            }
+            match engine.seek_for_source(source, position) {
+                Err(error) => {
+                    if let Some(status) = status.upgrade() {
+                        status.set_text(&error);
+                    }
+                }
+                Ok(()) => {
+                    if let Some(service) = &service {
+                        service.expect_seek((position * 1_000_000.) as i64);
+                    }
+                }
+            }
+        });
         seek.connect_value_changed(move |seek| {
             if !update_seek.get() {
-                pending_seek.set(seek_source.get().map(|source| (source, seek.value())));
+                pending_seek.request(
+                    seek_source.get().map(|source| (source, seek.value())),
+                    dispatch.clone(),
+                );
             }
         });
     }
@@ -799,7 +824,9 @@ fn open_window(
         let engine = engine.clone();
         let controls = controls.clone();
         let timeline = timeline.clone();
+        let pending_seek = pending_seek.clone();
         window.connect_close_request(move |_| {
+            pending_seek.close();
             if let Err(error) = engine.checkpoint() {
                 eprintln!("Playback position could not be saved: {error}");
             }
@@ -1153,16 +1180,6 @@ fn open_window(
             shown_queue = queued;
         }
         engine.record_recent_open();
-        if let Some((source, position)) = pending_seek.take() {
-            match engine.seek_for_source(source, position) {
-                Err(error) => status.set_text(&error),
-                Ok(()) => {
-                    if let Some(service) = &service {
-                        service.expect_seek((position * 1_000_000.) as i64);
-                    }
-                }
-            }
-        }
         if checkpoint_at.elapsed() >= Duration::from_secs(5) {
             if let Err(error) = engine.checkpoint() {
                 status.set_text(&error);
@@ -1174,9 +1191,14 @@ fn open_window(
         play.set_sensitive(!opening_anchor);
         let duration = engine.duration();
         update_seek.set(true);
-        seek_source.set(engine.source_generation());
+        let source = engine.source_generation();
+        seek_source.set(source);
         seek.set_range(0., duration.max(1.));
-        seek.set_value(engine.position());
+        // A throttled drag still owns this range. Do not snap the thumb
+        // back to playback until that latest target is dispatched.
+        if !pending_seek.pending_for(source) {
+            seek.set_value(engine.position());
+        }
         load_subtitles.set_sensitive(
             !engine.is_remote()
                 && !engine.subtitles_loading()

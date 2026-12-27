@@ -23,7 +23,7 @@ from seek_window_capture import WindowCapture
 from video_seek_frame_receipt import observe_seek_frame
 
 
-def run(binary, fixture, output, capture_backend):
+def run(binary, fixture, output, capture_backend, burst=False):
     import pyatspi
     from gi.repository import Gio, GLib
 
@@ -198,6 +198,37 @@ def run(binary, fixture, output, capture_backend):
                                verified_ms=(verified-started)/1e6)
                     receipts.append(row)
                     print(json.dumps(row), flush=True)
+                burst_receipt = None
+                if burst:
+                    seek(10)
+                    observe(10, time.monotonic_ns())
+                    scale = wait(find_scale).queryValue()
+                    wait(lambda: abs(scale.currentValue - .4) < .000001)
+                    assert owned()
+                    # Exactly one submission of each successive target;
+                    # no repeated final seek even if an older frame appears.
+                    targets = [15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
+                               65, 70, 75, 80, 85, 90, 85, 70, 65, 60]
+                    started_burst = time.monotonic_ns()
+                    for index, target in enumerate(targets):
+                        if index:
+                            time.sleep(.002)
+                        final_input = time.monotonic_ns()
+                        scale.currentValue = target / 25
+                    proof, _ = observe(60, final_input)
+                    verified = time.monotonic_ns()
+                    # Let any overdue seek surface without another input.
+                    time.sleep(.1)
+                    assert owned() and sample() == (60, 0) and owned()
+                    settled = read_state()
+                    assert settled["Position"] == 2_400_000 and settled["PlaybackStatus"] == "Paused"
+                    burst_receipt = dict(submissions=len(targets), start_frame=10,
+                                         target_frame=60, observed_frame=proof["frame"],
+                                         source=proof["source"], position_us=2_400_000,
+                                         paused=True, same_track=True, same_window=True,
+                                         stable_final=True, input_span_ms=(final_input-started_burst)/1e6,
+                                         final_verified_ms=(verified-final_input)/1e6)
+                    print(json.dumps({"burst": burst_receipt}), flush=True)
                 call(owner, path, service.rsplit(".", 1)[0], "Quit")
                 assert process.wait(timeout=5) == 0
                 assert hashlib.sha256(fixture.read_bytes()).hexdigest() == source_hash
@@ -207,6 +238,8 @@ def run(binary, fixture, output, capture_backend):
                               source_sha256=source_hash,
                               binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                               receipts=receipts, summary=summarize(receipts))
+                if burst:
+                    report["burst"] = burst_receipt
                 with output.open("x") as stream:
                     json.dump(report, stream, indent=2)
                 print(json.dumps(report["summary"]), flush=True)
@@ -227,5 +260,6 @@ if __name__ == "__main__":
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--capture", choices=("import", "xgetimage"), default="import")
+    parser.add_argument("--burst", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(), args.fixture.resolve(), args.output.resolve(), args.capture)
+    run(args.binary.resolve(), args.fixture.resolve(), args.output.resolve(), args.capture, args.burst)
