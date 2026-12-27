@@ -195,6 +195,8 @@ def run_case(binary, backend, work, children):
         ("/tag:1-1 tag:2-2 -tag:3-5 instance:personal", "personal"),
         ("/tag:current -tag:other instance:workbox", "workbox"),
         ("/tag:current,9 instance:personal", "personal"),
+        ('/title:"Sales Report" -is:focused', "workbox"),
+        ('/tag:current -is:focused title:"Sales Report"', "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -203,6 +205,16 @@ def run_case(binary, backend, work, children):
         xdo("key", "Return")
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target} with {text!r}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
+
+    # The currently focused report is the sole eligible result. Its peer
+    # must not be reachable with a numbered shortcut.
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "identify focused window")
+    xdo("type", "--clearmodifiers", "--delay", 30, "/is:focused title:report")
+    xdo("key", "ctrl+2")
+    require(panel() == "launcher" and selected() == targets["personal"], "two focused reports")
+    xdo("key", "Return")
+    wait(lambda: not panel() and selected() == targets["personal"], "focused report")
 
     # Two X11 instances share both title and class. Browse the older match
     # without changing focus, then use the pointer to switch back.
@@ -611,7 +623,8 @@ def run_case(binary, backend, work, children):
 
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "date calculator")
-    for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon"):
+    for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon",
+                    "weekdays today", "weekdays today to"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
         xdo("key", "Return")
@@ -633,6 +646,9 @@ def run_case(binary, backend, work, children):
         ("end of month 2024-02-14 +1wd", "2024-03-01"),
         ("2024-04-22 start of quarter", "2024-04-01"),
         ("start of week to end of week", "6"),
+        ("weekdays start of week to end of week", "4"),
+        ("weekdays 2024-03-01 to 2024-03-03", "0"),
+        ("workdays 2024-03-03 to 2024-03-01", "-1"),
         ("2024-03-01 - 1wd", "2024-02-29"),
     ]:
         xdo("key", "alt+r")
@@ -740,6 +756,18 @@ def run_case(binary, backend, work, children):
     require(newest() == "First Third Second", "separator change copied the selection early")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "Second, First", "reordered comma-separated copies")
+
+    # Jump directly across two marks, then move the last mark to the front.
+    # The highlighted history item stays put after the first move.
+    for line in ("Edge C", "Edge B", "Edge A"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": line})
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "reorder a whole selection")
+    xdo("type", "--clearmodifiers", "--delay", 35, "Edge")
+    xdo("key", "ctrl+a", "F3", "ctrl+shift+Down", "Down", "Down", "ctrl+shift+Up")
+    require(newest() == "Edge A", "moving to an edge copied the selection early")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "Edge C, Edge B, Edge A", "first and last marks")
 
     for line in ("stale", "green", "a\nbcd", "brown"):
         FIXTURE.command(ipc, "clipboard_record", {"text": line})

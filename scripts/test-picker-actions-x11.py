@@ -233,6 +233,9 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("1e-300 TB at 1e24 bps to ms", "8e-309"),
         ("2*pi m to cm", "628.31853071796"),
         ("90 km/h to m/s", "25"),
+        ("150 km at 60 km/h to min", "150"),
+        ("90 km/h for 1h30min to km", "135"),
+        ("5 km over 25min to km/h", "12"),
         ("2^3 ft^3 to L", "226.534772736"),
         ("1h30min to s", "5400"),
         ("1 m3 2 L to L", "1002"),
@@ -254,6 +257,7 @@ mv "$HOME/args.tmp" "$HOME/args"
     for query in (
         "=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)",
         "=1 GB at 0 Mbps to s", "=1e-325 GB at 1 Mbps to s",
+        "=1 km at 0 mph to min", "=1 km over 0s to mph", "=1 MB at 3 m/s to s",
     ):
         key("ctrl+u")
         type_text(query)

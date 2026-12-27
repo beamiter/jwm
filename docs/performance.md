@@ -376,7 +376,10 @@ root and a scheduled world clock query. Data cases cover bit and byte
 rates, transfer time at an average speed and a full-width Chinese query
 for the amount transferred. Date cases cover an ISO week date, two
 consecutive shifts, a month boundary and a Chinese range with a weekday
-adjustment. Contrast cases measure both a ratio and a search for a text
+adjustment. Another case counts weekdays between month boundaries.
+Travel cases cover time for a mixed distance, distance over a mixed
+duration and average speed from a full-width Chinese query.
+Contrast cases measure both a ratio and a search for a text
 color that meets the requested WCAG target.
 **Launcher ranking** parses the query
 before timing and measures matching and ordering in a catalog of 4,096
