@@ -12,23 +12,23 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut inline = 0;
     let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut position = 0;
-    while position < text.len() {
-        if text.as_bytes()[position] == b'`' {
-            let count = text.as_bytes()[position..]
-                .iter()
-                .take_while(|byte| **byte == b'`')
-                .count();
-            runs.entry(count).or_default().push(position);
-            position += count;
-        } else {
-            position += 1;
-        }
+    // Jump between ASCII delimiters rather than visiting every ordinary byte.
+    // Each new cursor is a UTF-8 boundary immediately after a backtick run.
+    while let Some(next) = text[position..].find('`') {
+        position += next;
+        let count = text.as_bytes()[position..]
+            .iter()
+            .take_while(|byte| **byte == b'`')
+            .count();
+        runs.entry(count).or_default().push(position);
+        position += count;
     }
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
         let marker = trimmed.as_bytes().first().copied();
         let count = marker
+            .filter(|marker| matches!(marker, b'`' | b'~'))
             .map(|marker| trimmed.bytes().take_while(|b| *b == marker).count())
             .unwrap_or(0);
         if indent <= 3
@@ -52,32 +52,29 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
         if fence.is_none() {
             let mut start = 0;
             let mut index = 0;
-            while index < line.len() {
-                if line.as_bytes()[index] == b'`' {
-                    let count = line.as_bytes()[index..]
-                        .iter()
-                        .take_while(|b| **b == b'`')
-                        .count();
-                    if inline == 0 {
-                        let has_close = runs.get(&count).is_some_and(|positions| {
-                            positions.last().is_some_and(|last| *last > offset + index)
-                        });
-                        if !has_close {
-                            index += count;
-                            continue;
-                        }
-                        if start < index {
-                            spans.push(offset + start..offset + index);
-                        }
-                        inline = count;
-                    } else if count == inline {
-                        inline = 0;
+            while let Some(next) = line[index..].find('`') {
+                index += next;
+                let count = line.as_bytes()[index..]
+                    .iter()
+                    .take_while(|b| **b == b'`')
+                    .count();
+                if inline == 0 {
+                    let has_close = runs.get(&count).is_some_and(|positions| {
+                        positions.last().is_some_and(|last| *last > offset + index)
+                    });
+                    if !has_close {
+                        index += count;
+                        continue;
                     }
-                    index += count;
-                    start = index;
-                } else {
-                    index += 1;
+                    if start < index {
+                        spans.push(offset + start..offset + index);
+                    }
+                    inline = count;
+                } else if count == inline {
+                    inline = 0;
                 }
+                index += count;
+                start = index;
             }
             if inline == 0 && start < line.len() {
                 spans.push(offset + start..offset + line.len());
@@ -232,37 +229,35 @@ fn extract_inline_tags(
         }
         let start = span.start.max(min_offset);
         let slice = &text[start..span.end];
-        let bytes = slice.as_bytes();
         let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'#' {
-                let prev_ok = i == 0 || {
-                    slice[..i].chars().next_back().is_some_and(|ch| {
-                        ch.is_whitespace() || matches!(ch, '(' | '[' | ',' | '，' | '；' | ';')
+        while let Some(next) = slice[i..].find('#') {
+            i += next;
+            let prev_ok = i == 0 || {
+                slice[..i].chars().next_back().is_some_and(|ch| {
+                    ch.is_whitespace() || matches!(ch, '(' | '[' | ',' | '，' | '；' | ';')
+                })
+            };
+            if prev_ok {
+                let rest = &slice[i + 1..];
+                let len = rest
+                    .find(|ch: char| {
+                        !(ch.is_alphanumeric()
+                            || matches!(ch, '\u{0300}'..='\u{036f}' | '-' | '_' | '/'))
                     })
-                };
-                if prev_ok {
-                    let rest = &slice[i + 1..];
-                    let len = rest
-                        .find(|ch: char| {
-                            !(ch.is_alphanumeric()
-                                || matches!(ch, '\u{0300}'..='\u{036f}' | '-' | '_' | '/'))
-                        })
-                        .unwrap_or(rest.len());
-                    let candidate = &rest[..len];
-                    let has_letter = candidate.chars().any(char::is_alphabetic);
-                    if has_letter
-                        && !candidate.starts_with('-')
-                        && !candidate.starts_with('/')
-                        && candidate.chars().count() <= 64
-                        && valid_tag(candidate)
-                        && out.len() < 64
-                    {
-                        out.insert(candidate.to_lowercase());
-                    }
-                    i += 1 + len;
-                    continue;
+                    .unwrap_or(rest.len());
+                let candidate = &rest[..len];
+                let has_letter = candidate.chars().any(char::is_alphabetic);
+                if has_letter
+                    && !candidate.starts_with('-')
+                    && !candidate.starts_with('/')
+                    && candidate.chars().count() <= 64
+                    && valid_tag(candidate)
+                    && out.len() < 64
+                {
+                    out.insert(candidate.to_lowercase());
                 }
+                i += 1 + len;
+                continue;
             }
             i += 1;
         }
@@ -303,6 +298,52 @@ mod tests {
         );
         assert!(valid_tag("i\u{0307}"));
         assert!(!valid_tag("unresolved spaces"));
+    }
+
+    #[test]
+    fn delimiter_jumps_preserve_exact_spans_and_unicode_tags() {
+        let cases = [
+            (
+                "中文 `#hidden` #Rust\r\n~~~text\n#fenced\n~~~\n<!-- jwm-tags: Work -->\n终点，#复盘",
+                &[
+                    "中文 ",
+                    " #Rust\r\n",
+                    "<!-- jwm-tags: Work -->\n",
+                    "终点，#复盘",
+                ][..],
+                &["rust", "work", "复盘"][..],
+            ),
+            (
+                "开头 ``#hidden\n仍隐藏`` #visible\n末尾 `unmatched #literal",
+                &["开头 ", " #visible\n", "末尾 `unmatched #literal"][..],
+                &["literal", "visible"][..],
+            ),
+            (
+                "---\r\ntags: [Work, 中文]\r\n---\r\n# Heading\n```\n#hidden\n```\n正文 #Rust，#İ\n",
+                &[
+                    "---\r\n",
+                    "tags: [Work, 中文]\r\n",
+                    "---\r\n",
+                    "# Heading\n",
+                    "正文 #Rust，#İ\n",
+                ][..],
+                &["i\u{307}", "rust", "work", "中文"][..],
+            ),
+        ];
+        for (text, expected_spans, expected_tags) in cases {
+            let spans = outside_code_spans(text);
+            let actual: Vec<_> = spans.iter().map(|span| &text[span.clone()]).collect();
+            assert_eq!(actual, expected_spans);
+            assert_eq!(tags(text).into_iter().collect::<Vec<_>>(), expected_tags);
+        }
+        let prefix = "Long notebook line 中文 without delimiters.\n".repeat(2048);
+        let text = format!("{prefix}末尾 `#hidden` #Rust\n<!-- jwm-tags: Work -->");
+        let spans = outside_code_spans(&text);
+        assert_eq!(spans[2048], prefix.len()..prefix.len() + "末尾 ".len());
+        assert_eq!(
+            tags(&text).into_iter().collect::<Vec<_>>(),
+            ["rust", "work"]
+        );
     }
 
     #[test]
