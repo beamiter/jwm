@@ -43,6 +43,25 @@ Week numbers follow ISO 8601. For example, January 1, 2027 falls in
 Press **Enter** to copy `2026-12-28/2027-01-03`. Press **Space** or
 click **Clear** to return to a single date.
 
+## Select a whole month or quarter
+
+In the month view, press **M** for the month containing the highlighted
+day or **Q** for its calendar quarter. Quarters start in January, April,
+July and October. The first day becomes the range anchor and the last
+day is highlighted. These shortcuts replace the current range without
+copying it.
+
+Use **Ctrl+Left** or **Ctrl+Right** for the previous or next whole month.
+Use **Ctrl+Page Up** or **Ctrl+Page Down** for the previous or next whole
+quarter. These keys also work from a single day. For example, from
+February 2024, **M** selects February 1–29. Press **Q** and then **Enter**
+to copy `2024-01-01/2024-03-31`. Press **Ctrl+Page Up** and then **Ctrl+C**
+to copy `2023-10-01/2023-12-31`.
+
+Use **Shift+Left** to shorten the range by one day, or **Space** to keep
+only the highlighted day. Plain arrows and the wheel still move the
+highlight while keeping the anchor in place.
+
 ## Copy a date range
 
 Choose a date and press **Space** or click **Range** to mark one end.
@@ -70,6 +89,9 @@ the range.
 | `Y` | Open the year view or leave it without changing your selection. |
 | `W` | Select the whole week, Monday through Sunday. |
 | `Ctrl+Up` / `Ctrl+Down` | Select the previous or next whole week. |
+| `M` / `Q` | Select the whole month or calendar quarter. |
+| `Ctrl+Left` / `Ctrl+Right` | Select the previous or next whole month. |
+| `Ctrl+Page Up` / `Ctrl+Page Down` | Select the previous or next whole quarter. |
 | `Space` | Mark the current day as a range endpoint, or clear that mark. |
 | `Enter` or `Ctrl+C` | Copy the selected day or range in ISO format. |
 | `Esc` | Return to Control Center if you opened the calendar there, or close the card. |

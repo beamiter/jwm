@@ -51,6 +51,35 @@ impl YearOverview {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CalendarPeriod {
+    Month,
+    Quarter,
+}
+
+impl CalendarPeriod {
+    /// Shift whole calendar periods from the one containing `day`. At the
+    /// date limits keep the previous selection instead of clipping a range.
+    pub(crate) fn bounds(self, day: NaiveDate, step: i32) -> Option<(NaiveDate, NaiveDate)> {
+        let width = match self {
+            Self::Month => 1,
+            Self::Quarter => 3,
+        };
+        let first = day.with_day(1)?.with_month0(day.month0() / width * width)?;
+        let shift = chrono::Months::new(step.unsigned_abs().checked_mul(width)?);
+        let start = if step < 0 {
+            first.checked_sub_months(shift)?
+        } else {
+            first.checked_add_months(shift)?
+        };
+        // Construct the last date directly, even in the last supported December.
+        let year = start.year();
+        let month = start.month() + width - 1;
+        let end = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))?;
+        Some((start, end))
+    }
+}
+
 impl CalendarView {
     pub(crate) fn date(&self, preferred_day: u32) -> Option<NaiveDate> {
         let day = preferred_day.min(days_in_month(self.year, self.month));
@@ -309,6 +338,46 @@ mod tests {
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    }
+
+    #[test]
+    fn whole_periods_include_both_ends_and_move_across_years() {
+        use CalendarPeriod::{Month, Quarter};
+        let leap = date(2024, 2, 29);
+        assert_eq!(Month.bounds(leap, 0), Some((date(2024, 2, 1), leap)));
+        assert_eq!(Month.bounds(date(2024, 3, 31), -1), Month.bounds(leap, 0));
+        assert_eq!(
+            Month.bounds(date(1900, 1, 31), 1),
+            Some((date(1900, 2, 1), date(1900, 2, 28)))
+        );
+        for month in 1..=12 {
+            let first = (month - 1) / 3 * 3 + 1;
+            let last = first + 2;
+            let expected = (
+                date(2024, first, 1),
+                date(2024, last, days_in_month(2024, last)),
+            );
+            for day in [1, days_in_month(2024, month)] {
+                assert_eq!(Quarter.bounds(date(2024, month, day), 0), Some(expected));
+            }
+        }
+        let winter = (date(2023, 10, 1), date(2023, 12, 31));
+        assert_eq!(Quarter.bounds(leap, -1), Some(winter));
+        assert_eq!(Quarter.bounds(winter.1, 1), Quarter.bounds(leap, 0));
+        assert_eq!(Month.bounds(winter.1, 1), Month.bounds(leap, -1));
+    }
+
+    #[test]
+    fn periods_at_calendar_limits_stay_whole_or_do_not_move() {
+        for period in [CalendarPeriod::Month, CalendarPeriod::Quarter] {
+            let (min, max) = (NaiveDate::MIN, NaiveDate::MAX);
+            assert_eq!(period.bounds(min, 0).unwrap().0, min);
+            assert_eq!(period.bounds(max, 0).unwrap().1, max);
+            assert_eq!(period.bounds(min, -1), None);
+            assert_eq!(period.bounds(max, 1), None);
+            assert_eq!(period.bounds(max, i32::MIN), None);
+            assert_eq!(period.bounds(min, i32::MAX), None);
+        }
     }
 
     #[test]

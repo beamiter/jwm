@@ -1716,7 +1716,23 @@ impl Jwm {
                         };
                         let overview = if bound(keys::KEY_y, Mods::empty()) {""} else {"Y  year   "};
                         let week = if bound(keys::KEY_w, Mods::empty()) {""} else {"W  week   "};
-                        let step = if anchor.is_some()
+                        use crate::jwm::features::calendar::CalendarPeriod;
+                        let month = if bound(keys::KEY_m, Mods::empty()) {""} else {"M  month   "};
+                        let quarter = if bound(keys::KEY_q, Mods::empty()) {""} else {"Q  quarter   "};
+                        let whole = |period: CalendarPeriod| {
+                            anchor.is_some_and(|start| period.bounds(selected, 0) == Some((start, selected)))
+                        };
+                        let step = if whole(CalendarPeriod::Month)
+                            && !bound(keys::KEY_Left, Mods::CONTROL)
+                            && !bound(keys::KEY_Right, Mods::CONTROL)
+                        {
+                            "Ctrl+←/→  move month   "
+                        } else if whole(CalendarPeriod::Quarter)
+                            && !bound(keys::KEY_Page_Up, Mods::CONTROL)
+                            && !bound(keys::KEY_Page_Down, Mods::CONTROL)
+                        {
+                            "Ctrl+PgUp/PgDn  move quarter   "
+                        } else if anchor.is_some()
                             && !bound(keys::KEY_Up, Mods::CONTROL)
                             && !bound(keys::KEY_Down, Mods::CONTROL)
                         {
@@ -1730,8 +1746,10 @@ impl Jwm {
                             }else{
                                 "← ↑ ↓ →  month    PgUp / PgDn  year    Enter  open    Esc  back".into()
                             }
-                        }else{
-                            format!("{overview}{week}{range}{step}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close")
+                        } else if anchor.is_some() {
+                            format!("{step}{range}Enter  copy   Shift+←/→  day   Shift+↑/↓  week   Esc  close")
+                        } else {
+                            format!("{overview}{week}{month}{quarter}{range}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close")
                         };
                     } else {
                         parts.title = selected.to_string();
@@ -2422,6 +2440,15 @@ impl Jwm {
             })
     }
 
+    fn select_calendar_range(&mut self, start: chrono::NaiveDate, end: chrono::NaiveDate) {
+        if let crate::jwm::features::SystemUiState::Calendar { anchor, .. } =
+            &mut self.features.system_ui
+        {
+            *anchor = Some(start);
+            self.features.system_ui.select_date(end);
+        }
+    }
+
     pub(crate) fn activate_calendar(
         &mut self,
         backend: &mut dyn Backend,
@@ -2488,10 +2515,7 @@ impl Jwm {
                     } else {
                         (monday, sunday)
                     };
-                if let SystemUiState::Calendar { anchor, .. } = &mut self.features.system_ui {
-                    *anchor = Some(start);
-                }
-                self.features.system_ui.select_date(end);
+                self.select_calendar_range(start, end);
             }
             ToggleRange {
                 selected: day,
@@ -4806,8 +4830,10 @@ impl Jwm {
                 && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
-            let calendar_action_key = matches!(keysym, keys::KEY_space | keys::KEY_y | keys::KEY_w)
-                && self.features.system_ui.selected_date().is_some();
+            let calendar_action_key = matches!(
+                keysym,
+                keys::KEY_space | keys::KEY_y | keys::KEY_w | keys::KEY_m | keys::KEY_q
+            ) && self.features.system_ui.selected_date().is_some();
             let notice_action_key =
                 keysym == keys::KEY_F4 && self.features.system_ui.is_notification_center();
             let meeting_action_key =
@@ -5681,6 +5707,23 @@ impl Jwm {
                 if keysym == keys::KEY_y && clean_state.is_empty() {
                     if !repeat {
                         self.activate_calendar(backend, CalendarAction::ShowYear(selected));
+                    }
+                    return Ok(());
+                }
+                use crate::jwm::features::calendar::CalendarPeriod::{Month, Quarter};
+                let period_step = match keysym {
+                    keys::KEY_m if clean_state.is_empty() && !repeat => Some((Month, 0)),
+                    keys::KEY_q if clean_state.is_empty() && !repeat => Some((Quarter, 0)),
+                    keys::KEY_Left if clean_state == Mods::CONTROL => Some((Month, -1)),
+                    keys::KEY_Right if clean_state == Mods::CONTROL => Some((Month, 1)),
+                    keys::KEY_Page_Up if clean_state == Mods::CONTROL => Some((Quarter, -1)),
+                    keys::KEY_Page_Down if clean_state == Mods::CONTROL => Some((Quarter, 1)),
+                    _ => None,
+                };
+                if let Some((period, step)) = period_step {
+                    if let Some((start, end)) = period.bounds(selected, step) {
+                        self.select_calendar_range(start, end);
+                        self.sync_system_ui(backend);
                     }
                     return Ok(());
                 }
@@ -15314,6 +15357,89 @@ mod tests {
             false,
         );
         assert!(jwm.features.system_ui.is_session_menu());
+    }
+
+    #[test]
+    fn calendar_month_and_quarter_keys_replace_ranges_without_copying() {
+        use crate::jwm::features::SystemUiState;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        let date = |year, month, day| chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let first = date(2024, 1, 31);
+        jwm.features.system_ui = SystemUiState::calendar(first.and_hms_opt(12, 0, 0).unwrap());
+        let mut key = |jwm: &mut Jwm, sym, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, sym, mods, repeat);
+        };
+        let plain = Mods::empty();
+        let ctrl = Mods::CONTROL;
+        key(&mut jwm, keys::KEY_m, plain, true);
+        key(&mut jwm, keys::KEY_q, Mods::SHIFT, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        key(&mut jwm, keys::KEY_space, plain, false);
+        let jan = date(2024, 1, 1);
+        let feb = date(2024, 2, 1);
+        let leap = date(2024, 2, 29);
+        let mar = date(2024, 3, 31);
+        for (sym, mods, start, end) in [
+            (keys::KEY_m, Mods::CAPS, jan, first),
+            (keys::KEY_Right, ctrl, feb, leap),
+            (keys::KEY_q, Mods::NUMLOCK, jan, mar),
+            (
+                keys::KEY_Page_Up,
+                ctrl,
+                date(2023, 10, 1),
+                date(2023, 12, 31),
+            ),
+            (keys::KEY_Page_Down, ctrl, jan, mar),
+            (keys::KEY_Left, ctrl, feb, leap),
+        ] {
+            key(&mut jwm, sym, mods, false);
+            assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(start));
+            assert_eq!(jwm.features.system_ui.selected_date(), Some(end));
+            assert!(matches!(
+                jwm.features.system_ui,
+                SystemUiState::Calendar { copied: None, .. }
+            ));
+        }
+        key(&mut jwm, keys::KEY_y, plain, false);
+        key(&mut jwm, keys::KEY_q, plain, false);
+        key(&mut jwm, keys::KEY_Right, ctrl, false);
+        assert!(jwm.features.system_ui.calendar_overview().is_some());
+        key(&mut jwm, keys::KEY_y, plain, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(feb));
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(leap));
+        key(&mut jwm, keys::KEY_Left, Mods::SHIFT, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(feb));
+        key(&mut jwm, keys::KEY_space, plain, false);
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), None);
+        assert_eq!(
+            jwm.features.system_ui.selected_date(),
+            Some(date(2024, 2, 28))
+        );
+    }
+
+    #[test]
+    fn calendar_period_keys_defer_to_configured_panel_toggles() {
+        use crate::jwm::types::WMKey;
+        for (sym, mods) in [
+            (keys::KEY_m, Mods::empty()),
+            (keys::KEY_q, Mods::empty()),
+            (keys::KEY_Left, Mods::CONTROL),
+            (keys::KEY_Page_Down, Mods::CONTROL),
+        ] {
+            let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+            backend.compositor_enabled = true;
+            jwm.key_bindings.push(WMKey::new(
+                mods,
+                sym,
+                Some(Jwm::session_menu),
+                WMArgEnum::Int(0),
+            ));
+            jwm.calendar(&mut backend, &WMArgEnum::Int(0)).unwrap();
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, sym, mods, false);
+            assert!(jwm.features.system_ui.is_session_menu());
+        }
     }
 
     #[test]
