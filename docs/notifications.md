@@ -142,11 +142,13 @@ whose titles mention a backup. Every condition must match.
 | `app:mail`, `应用：mail`, `发送者：mail` | Sending application's name |
 | `title:backup`, `标题：备份` | Title |
 | `body:failed`, `正文：失败` | Message body, including text beyond the preview |
+| `action:retry`, `操作：重试` | Button label. Show only matching buttons on matching notifications |
 | `is:critical`, `状态：紧急` | Critical urgency |
 | `is:normal`, `状态：普通` | Normal urgency |
 | `is:low`, `状态：低` | Low urgency |
 | `is:muted`, `状态：免打扰` | Toast suppressed by Do Not Disturb or a temporary sender mute |
 | `has:actions`, `有：操作` | At least one action button |
+| `has:body`, `有：正文` | A nonempty message body |
 | `text:app:mail`, `文本：app:mail` | Literal `app:mail` anywhere in the sender, title or body |
 
 Quote a phrase to match the words together in one field. Prefix a term
@@ -154,6 +156,26 @@ with `-` or `－` to exclude it. For example,
 `app:"Build System" -title:draft -is:muted` finds messages from Build System
 whose titles omit “draft” and whose toasts were not suppressed.
 Chinese punctuation works too, as in `应用：“构建 服务” －标题：草稿`.
+
+To find a button, type `app:build action:"retry job"` or
+`应用：构建 操作：“重试任务”`. Only the matching buttons appear, in
+the sender's original order. **Enter** invokes the highlighted button.
+You can still press **Left** and **Right** to switch between matches.
+Clearing the search brings back the other buttons. A search never
+changes the notification stored in history.
+
+Repeated `action:` conditions must match the same button. For example,
+`action:send action:later` finds “Send later” but skips a notification
+that has separate “Send” and “Later” buttons. An exclusion such as
+`-action:delete` skips the entire notification if any button matches.
+The search uses only the displayed label. Plain words still search the
+sender, title and body.
+
+Within `is:` and `has:`, separate alternatives with `,`, `，` or `、`
+without spaces. Try `is:critical,normal -is:muted` or
+`状态：紧急、普通 －状态：免打扰`. Use `has:actions,body` for messages
+with buttons or body text, and `has:actions has:body` to require both.
+A trailing comma or an unknown choice leaves no result selected.
 
 Repeat a field to match words in any order. URLs and unknown prefixes
 remain ordinary text. Quote the whole term to find a literal `"-draft"`

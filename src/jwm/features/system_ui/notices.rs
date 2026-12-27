@@ -146,7 +146,7 @@ impl SystemUiState {
             Some(id),
             Some(Arc::new(scope)),
         );
-        next.restore_notification_cursor(id, *cursor);
+        next.restore_visible_action(id, actions, *cursor);
         *self = next;
     }
 
@@ -172,10 +172,8 @@ impl SystemUiState {
         if let Self::ListPanel { rows, selected, .. } = &mut next {
             *selected = rows.len().max(1);
         }
-        if let Some(r) = original {
-            let cursor =
-                notifications::refreshed_action_index(&scope.actions, scope.cursor, &r.actions);
-            next.restore_notification_cursor(scope.id, cursor);
+        if original.is_some() {
+            next.restore_visible_action(scope.id, &scope.actions, scope.cursor);
         }
         *self = next;
         true
@@ -489,6 +487,131 @@ mod tests {
             1000,
             false,
         )
+    }
+
+    #[test]
+    fn notification_action_queries_match_one_visible_label_and_preserve_original_keys() {
+        let mut center = NotificationCenter::new();
+        let item = NotificationRequest {
+            app: "Build service".into(),
+            summary: "Release".into(),
+            body: "项目 A".into(),
+            urgency: 2,
+            actions: notifications::parse_action_args(&serde_json::json!({
+                "actions": ["default", "Open logs", "opaque", "Retry Café", "test", "Retry tests"]
+            })),
+            ..Default::default()
+        };
+        let id = center.push(&item, 1000, false);
+        let query = |text: &str| SystemUiState::notification_rows(&center, 2000, Some(text.into()));
+        for filter in [
+            r#"app:build action:"retry café" -is:muted,low"#,
+            "正文：项目 操作：“Retry Cafe\u{301}” 状态：普通、紧急 有：正文",
+            "has:body,actions is:muted,critical action:retry action:café",
+        ] {
+            let mut panel = query(filter);
+            assert_eq!(
+                panel.selected_notification(),
+                Some((id, Some("opaque".into()))),
+                "{filter}"
+            );
+            assert_eq!(panel.notification_action_at(0), Some((id, "opaque".into())));
+            assert_eq!(panel.notification_action_at(1), None);
+            assert!(!panel.hover_notification_action(1));
+            let board = panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+            assert_eq!(board.current.unwrap().actions, ["Retry Café"]);
+            assert!(panel.prepare_notices(&center, [480., 360.], 18.).is_none());
+            let strip = panel.selected_action_strip().unwrap();
+            assert!(strip.contains("Retry Café") && !strip.contains("Open logs"));
+        }
+        for filter in [
+            "action:opaque",
+            "opaque",
+            "retry",
+            "action:open action:retry",
+            "action:retry -action:logs",
+            "操作：重试",
+            "-操作：",
+            "action:",
+            "-is:muted,unknown",
+            "is:critical,",
+            "－状态：普通、",
+            "-has:actions,,body",
+            "is:low,normal",
+            "has:unknown",
+            "-has:body",
+            "is:critical is:normal",
+        ] {
+            assert_eq!(query(filter).selected_notification(), None, "{filter}");
+        }
+        assert_eq!(
+            query("-action:other").notification_action_at(2),
+            Some((id, "test".into()))
+        );
+        assert_eq!(center.get(id).unwrap().actions.len(), 3);
+    }
+
+    #[test]
+    fn matching_buttons_keep_their_key_across_search_scope_and_live_reordering() {
+        let mut center = NotificationCenter::new();
+        let mut item = NotificationRequest {
+            app: "Mail".into(),
+            summary: "Inbox".into(),
+            actions: notifications::parse_action_args(&serde_json::json!({
+                "actions": ["default", "Open", "soon", "稍后回复", "all", "回复全部"]
+            })),
+            ..Default::default()
+        };
+        let other = center.push(&item, 1000, false);
+        let id = center.push(&item, 2000, false);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        panel.edit_notification_query(&center, NotificationEdit::Search("操作：回复"));
+        assert_eq!(
+            panel.selected_notification(),
+            Some((id, Some("soon".into())))
+        );
+        panel.move_notification_action(1);
+        assert_eq!(
+            panel.selected_notification(),
+            Some((id, Some("all".into())))
+        );
+        panel.enter_notice_scope(&center, id);
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 2)));
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 1)));
+        item.replaces_id = id;
+        item.actions.swap(1, 2);
+        center.push(&item, 3000, false);
+        panel.refresh_notification_center(&center, 3000);
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 0)));
+        assert_eq!(
+            panel.selected_notification(),
+            Some((id, Some("all".into())))
+        );
+        item.actions.truncate(1);
+        center.push(&item, 4000, false);
+        panel.refresh_notification_center(&center, 4000);
+        assert_eq!(panel.selected_notification(), None);
+        assert_eq!(panel.notification_action_at(0), None);
+        panel.move_selection(1);
+        assert_eq!(panel.selected_notification_cursor(), Some((other, 0)));
+    }
+
+    #[test]
+    fn negative_button_queries_keep_actionless_messages_but_positive_ones_never_do() {
+        let mut center = NotificationCenter::new();
+        let id = center.push(&NotificationRequest::default(), 1000, true);
+        for (text, expected) in [
+            ("action:retry", None),
+            (
+                "-action:retry -has:body,actions is:critical,muted",
+                Some((id, None)),
+            ),
+            ("action:retry -action:logs", None),
+        ] {
+            let panel = SystemUiState::notification_rows(&center, 2000, Some(text.into()));
+            assert_eq!(panel.selected_notification(), expected, "{text}");
+        }
     }
 
     #[test]

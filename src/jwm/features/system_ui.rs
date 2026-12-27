@@ -2713,8 +2713,11 @@ impl SystemUiState {
                     .as_ref()
                     .is_none_or(|scope| scope.app == record.app)
             })
-            .filter(|record| filter.as_ref().is_some_and(|f| f.matches(record)))
-            .map(|record| {
+            .filter_map(|record| {
+                let actions = filter.as_ref()?.visible_actions(record)?;
+                Some((record, actions))
+            })
+            .map(|(record, actions)| {
                 row_icons.push(notification_row_icon(&record.app));
                 let sender = center.sender_mute(record, now_unix_ms);
                 ListRow {
@@ -2727,10 +2730,8 @@ impl SystemUiState {
                     data: RowData::Notification {
                         id: record.id,
                         sender,
-                        cursor: crate::jwm::features::notifications::default_action_index(
-                            &record.actions,
-                        ),
-                        actions: record.actions.clone(),
+                        cursor: super::notifications::default_action_index(&actions),
+                        actions,
                     },
                 }
             })
@@ -2888,14 +2889,8 @@ impl SystemUiState {
                 },
             ..
         }) = self.selected_notification_row()
-            && let Some(record) = center.get(*id)
         {
-            let index = crate::jwm::features::notifications::refreshed_action_index(
-                actions,
-                *cursor,
-                &record.actions,
-            );
-            next.restore_notification_cursor(*id, index);
+            next.restore_visible_action(*id, actions, *cursor);
         }
         if let (
             Self::ListPanel { query_history, .. },
@@ -3027,6 +3022,28 @@ impl SystemUiState {
     /// nothing when that notification is gone — it was closed while the panel
     /// was being rebuilt, and the fresh selection is the right answer then.
     pub fn restore_notification_cursor(&mut self, id: u32, cursor: usize) {
+        self.select_notification_action(id, |_| cursor);
+    }
+
+    // Search can hide the original default button or change the slot of a
+    // surviving key. Resolve against the new, visible buttons on every edit,
+    // history refresh and transition into or out of a sender.
+    fn restore_visible_action(
+        &mut self,
+        id: u32,
+        previous: &[super::notifications::NotificationAction],
+        cursor: usize,
+    ) {
+        self.select_notification_action(id, |visible| {
+            super::notifications::refreshed_action_index(previous, cursor, visible)
+        });
+    }
+
+    fn select_notification_action(
+        &mut self,
+        id: u32,
+        resolve: impl FnOnce(&[super::notifications::NotificationAction]) -> usize,
+    ) {
         let Self::ListPanel {
             kind,
             rows,
@@ -3050,9 +3067,11 @@ impl SystemUiState {
             cursor: at,
             ..
         } = &mut rows[index].data
-            && cursor < actions.len()
         {
-            *at = cursor;
+            let cursor = resolve(actions);
+            if cursor < actions.len() {
+                *at = cursor;
+            }
         }
     }
 

@@ -426,6 +426,28 @@ mv "$HOME/args.tmp" "$HOME/args"
                     break
             else:
                 raise AssertionError("missing notification action")
+            # The second button becomes the first visible choice. Enter
+            # must send its original key even when the default was hidden.
+            choice = FIXTURE.command(ipc, "notify", {
+                "app": "Build", "title": "Failed", "body": "Job 2",
+                "actions": ["default", "Open logs", "retry-job", "Retry"]
+            })["data"]["id"]
+            key("ctrl+u")
+            type_text("action:retry has:body -is:low,")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                 "unfinished group cannot invoke a button")
+            key("Return")
+            type_text("muted")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == choice,
+                 "match by displayed button label")
+            key("Return")
+            for _ in range(12):
+                event = json.loads(events.readline())
+                if event["event"] == "notification/action":
+                    assert event["payload"] == {"id": choice, "action": "retry-job"}, event
+                    break
+            else:
+                raise AssertionError("missing filtered notification action")
     key("Escape")
     wait(lambda: panel() == "notification_center", "leave notification search")
     if panel():

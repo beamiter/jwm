@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+mod search;
+pub(super) use search::NotificationSearch;
+
 use super::gif_recording::{GifNotificationAction, RecordingArtifact};
 
 /// Records kept before the oldest is evicted. Deep enough to cover a work
@@ -852,72 +855,6 @@ pub fn urgency_icon(urgency: u8) -> &'static str {
         0 => "\u{f0f3}", // fa-bell, low
         2 => "\u{f071}", // fa-exclamation-triangle, critical
         _ => "\u{f0a2}", // fa-bell-o, normal
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SearchField {
-    App,
-    Title,
-    Body,
-    Text,
-    State,
-    Has,
-}
-
-/// Parse once per edit, before walking any history. A missing or invalid
-/// value must never turn a negated field into a match for the whole list.
-pub(super) struct NotificationSearch<'a> {
-    terms: Vec<super::search_terms::Term<'a, SearchField>>,
-}
-
-impl<'a> NotificationSearch<'a> {
-    pub(super) fn parse(normalized: &'a str) -> Option<Self> {
-        use SearchField::*;
-        let mut terms = super::search_terms::parse(normalized, |key| match key {
-            "app" | "应用" | "发送者" => Some(App),
-            "title" | "标题" => Some(Title),
-            "body" | "正文" => Some(Body),
-            "text" | "文本" => Some(Text),
-            "is" | "状态" => Some(State),
-            "has" | "有" => Some(Has),
-            _ => None,
-        })?;
-        // Reject by metadata before allocating any lowercased text, even
-        // when the user appends the condition after a long phrase.
-        terms.sort_unstable_by_key(|t| !matches!(t.field, Some(State | Has)));
-        Some(Self { terms })
-    }
-
-    /// Ignore changing age labels and opaque action identifiers. Fold a
-    /// field at most once and never match a phrase across field boundaries.
-    pub(super) fn matches(&self, record: &NotificationRecord) -> bool {
-        use super::search_terms::lowercase_key;
-        use SearchField::*;
-        let app = std::cell::OnceCell::new();
-        let title = std::cell::OnceCell::new();
-        let body = std::cell::OnceCell::new();
-        let app = || app.get_or_init(|| lowercase_key(&record.app));
-        let title = || title.get_or_init(|| lowercase_key(&record.summary));
-        let body = || body.get_or_init(|| lowercase_key(&record.body));
-        self.terms.iter().all(|term| {
-            let value = term.value;
-            let found = match (term.field, value) {
-                (Some(App), _) => app().contains(value),
-                (Some(Title), _) => title().contains(value),
-                (Some(Body), _) => body().contains(value),
-                (Some(Text) | None, _) => {
-                    app().contains(value) || title().contains(value) || body().contains(value)
-                }
-                (Some(State), "critical" | "紧急") => record.urgency == 2,
-                (Some(State), "normal" | "普通") => record.urgency == 1,
-                (Some(State), "low" | "低") => record.urgency == 0,
-                (Some(State), "muted" | "免打扰") => record.suppressed,
-                (Some(Has), "actions" | "操作") => !record.actions.is_empty(),
-                (Some(State | Has), _) => return false,
-            };
-            found != term.excluded
-        })
     }
 }
 
