@@ -1007,6 +1007,24 @@ for es in (False,True):
   return im.getpixel((80,80))[0]
  east,west=shadow_probe(1),shadow_probe(-1)
  assert east+8<west,('shadow did not follow Sun',east,west)
+ # Magnify one isolated light to 20 pixels per texel at the equator.
+ # Equal-radius samples along the axes and diagonals catch square halos.
+ def night_point(column):
+  layer=Image.new('RGBA',(256,128),(0,128,128,255))
+  layer.putpixel((column,64),(0,128,128,0))
+  change_layers(layer)
+  lon=(column+.5)*360/256-180
+  forward=celestial_frame(BASE,latitude=-180/256,longitude=lon)[1][6:]
+  zoom=20*256/(2*math.pi)/layout_plan(257,257,[(0,0,257,257)])[0]['radius']
+  im=layout_image(257,257,[(0,0,257,257)],earth_latitude=-180/256,earth_longitude=lon,
+    frozen_sun=[-v for v in forward],body_zoom=zoom,detail=0,sky_enabled=False)[0]
+  rings=[[im.getpixel((128+i*x,128+i*y))[0] for x,y in [(5,0),(4,3),(-4,-3),(-5,0)]] for i in range(5)]
+  assert all(max(r)-min(r)<=6 for r in rings),('square night light',rings)
+  assert rings[0][0]>210 and all(min(a)>max(b) for a,b in zip(rings,rings[1:])),('night light falloff',rings)
+  return rings
+ lamp,seam_lamp=night_point(128),night_point(0)
+ assert max(abs(a-b) for r,s in zip(lamp,seam_lamp) for a,b in zip(r,s))<=2,('night light seam',lamp,seam_lamp)
+ results[kind]['night_point_rings']=lamp
  # Compare identical lights behind clear air and a uniform cloud volume.
  # An opacity painted onto one shell cannot dim either limb preferentially.
  def sample_cloud_column(cover):
