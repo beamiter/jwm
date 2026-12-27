@@ -163,6 +163,19 @@ Full-width digits work too. Group counts and cycling within an application
 follow the same conditions. If a highlighted window changes state and
 stops matching, releasing the modifier keeps the original focus.
 
+Use `tag:current is:minimized` or `工作区：当前 状态：最小化` to find
+minimized windows on active workspaces. Each window uses the active
+workspaces of **its own screen**. Add `screen:other` to find those windows
+on another screen. A window on several workspaces counts as current if
+any one is active. Sticky windows always count as current.
+
+`tag:other` or `工作区：其他` finds windows with no active workspace on
+their screen. Try `/tag:other` in the launcher or `tag:other` in the
+workspace overview. Alt+Tab and Exposé already limit their opening lists
+to active workspaces, so this filter alone leaves them empty. Use
+`/tag:current,3-5` in the launcher to include active workspaces and
+workspaces 3 through 5. `/-tag:current,3-5` excludes both groups.
+
 To switch to either an urgent or a minimized window on this screen, type
 `screen:current is:urgent,minimized` or `屏幕：当前 状态：紧急，最小化`.
 Separate choices within `is:`, `screen:` or `tag:` with a comma and no

@@ -244,7 +244,6 @@ impl Jwm {
         let mask = config.tagmask();
         let query = crate::jwm::features::search_terms::lowercase_key(query);
         let filter = window_query::LiveFilter::parse(&query);
-        let workspace_mask = filter.workspace_mask();
         grid.window_matches = vec![Vec::new(); grid.cells.len()];
         for (((monitor, _), cells), matches) in grid
             .output_geometry
@@ -258,11 +257,18 @@ impl Jwm {
             let Some(stack) = self.state.monitor_stack.get(*monitor) else {
                 continue;
             };
+            let Some(owner) = self.state.monitors.get(*monitor) else {
+                continue;
+            };
+            let active = owner.get_active_tags();
+            let current = filter.workspace_mask(active, true);
+            let other = filter.workspace_mask(active, false);
             for &key in stack {
                 let Some(client) = self.state.clients.get(key) else {
                     continue;
                 };
                 let tags = client.state.tags & mask;
+                let workspace_mask = if tags & active != 0 { current } else { other };
                 if tags == 0
                     || tags & workspace_mask == 0
                     || tags == mask

@@ -185,13 +185,14 @@ impl<'a> LiveFilter<'a> {
 
     /// A multi-tag window must meet every condition. In the workspace
     /// grid only show its copies on the explicitly requested workspaces.
-    pub(super) fn workspace_mask(&self) -> u32 {
+    pub(super) fn workspace_mask(&self, active: u32, current: bool) -> u32 {
         let Some(filter) = &self.filter else { return 0 };
-        let requested = filter
+        filter
             .conditions
             .iter()
-            .fold(0, |mask, condition| mask | condition.requested_tags());
-        if requested == 0 { u32::MAX } else { requested }
+            .filter_map(|condition| condition.requested_tags(active, current))
+            .reduce(|a, b| a | b)
+            .unwrap_or(u32::MAX)
     }
 
     #[cfg(test)]
@@ -236,6 +237,13 @@ mod tests {
             ),
             ("状态：紧急，画", "Try 状态：紧急，画中画"),
             ("-屏幕：０、当", "Try -屏幕：０、当前"),
+            ("tag:", "Try tag:1   or tag:current   or tag:other"),
+            ("-tag:1-3,c", "Try -tag:1-3,current"),
+            ("－标签：１、其", "Try -工作区：１、其他"),
+            (
+                "工作区：当前、",
+                "Try 工作区：当前、1   or 工作区：当前、其他",
+            ),
             ("tag:1,", "Try tag:1,2   or tag:1,3"),
             ("tag:1-3,", "Try tag:1-3,4   or tag:1-3,5"),
             ("-tag:1,3-", "Try -tag:1,3-5"),
@@ -258,6 +266,7 @@ mod tests {
             r#"title:"draft is:"#,
             "class:editor -is:minimized",
             "tag:1,2 -is:urgent,sticky screen:current,2",
+            "tag:current,1-2 -标签：其他",
             r#""is:urgent,""#,
             "tag:3",
             "screen:0",
@@ -330,12 +339,23 @@ mod tests {
             tag_mask: 0b110,
             monitor: 12,
             visible: true,
-            flags: WindowFlags::FLOATING | WindowFlags::URGENT | WindowFlags::MAXIMIZED,
+            flags: WindowFlags::FLOATING
+                | WindowFlags::URGENT
+                | WindowFlags::MAXIMIZED
+                | WindowFlags::ON_ACTIVE_TAG,
             ..Default::default()
         };
         for (query, expected) in [
             ("screen:１２ tag:2 tag:３ -is:sticky is:visible", true),
             ("tag:1,2 screen:current,12 is:sticky,minimized,urgent", true),
+            ("tag:current screen:other", true),
+            ("标签：当前 －工作区：其他", true),
+            ("tag:1,current,4-5 -tag:other,5", true),
+            ("tag:other,current tag:3", true),
+            ("-tag:other,current", false),
+            ("-tag:current", false),
+            ("tag:other", false),
+            ("tag:current tag:other", false),
             ("工作区：１、３ 屏幕：当前，１２ 状态：平铺、最大化", true),
             ("tag:2,4 tag:3 is:tiled,hidden", false),
             ("tag:1,2 tag:1", false),
@@ -408,6 +428,11 @@ mod tests {
             "tag:1-4294967295",
             "tag:4294967296-31",
             "tag:1-2,4-",
+            "tag:current,",
+            "tag:current,oth",
+            "tag:other,1-",
+            "tag:1-current",
+            "工作区：当前－其他",
             "tag:-2",
             "tag:3--5",
             "tag:1-3-5",
@@ -424,7 +449,7 @@ mod tests {
                 let query = format!("title:report {sign}{term}");
                 let live = LiveFilter::parse(&query);
                 assert!(live.filter.is_none(), "{query}");
-                assert_eq!(live.workspace_mask(), 0, "{query}");
+                assert_eq!(live.workspace_mask(1, true), 0, "{query}");
                 assert!(WindowFilter::ranked(&query).is_none(), "{query}");
             }
         }
@@ -438,7 +463,7 @@ mod tests {
                 expected |= 1 << (last - 1);
                 let query = format!("tag:{first}-{last}");
                 assert_eq!(
-                    LiveFilter::parse(&query).workspace_mask(),
+                    LiveFilter::parse(&query).workspace_mask(1, true),
                     expected,
                     "{query}"
                 );
@@ -460,7 +485,32 @@ mod tests {
             ("-tag:2-4", u32::MAX),
             ("-tag:1,3 is:hidden,urgent", u32::MAX),
         ] {
-            assert_eq!(LiveFilter::parse(query).workspace_mask(), mask, "{query}");
+            assert_eq!(
+                LiveFilter::parse(query).workspace_mask(1, true),
+                mask,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_projects_only_the_alternatives_that_admit_each_window() {
+        let active = 0b101;
+        for (query, tags, expected) in [
+            ("tag:current", 0b111, 0b101),
+            ("tag:other", 0b111, 0),
+            ("tag:other,3", 0b111, 0b100),
+            ("tag:other,3", 0b1010, 0b1010),
+            ("工作区：当前、２", 0b111, 0b111),
+            ("tag:current tag:2-3", 0b111, 0b111),
+            ("-tag:other", 0b111, 0b111),
+        ] {
+            let filter = LiveFilter::parse(query);
+            assert_eq!(
+                tags & filter.workspace_mask(active, tags & active != 0),
+                expected,
+                "{query}"
+            );
         }
     }
 

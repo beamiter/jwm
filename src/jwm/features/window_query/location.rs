@@ -13,17 +13,23 @@ bitflags::bitflags! {
         const MAXIMIZED = 1 << 2;
         const PIP = 1 << 3;
         const URGENT = 1 << 4;
+        // A minimized window can belong to the current view without being visible.
+        const ON_ACTIVE_TAG = 1 << 5;
     }
 }
 
-impl From<&ClientState> for WindowFlags {
-    fn from(state: &ClientState) -> Self {
+impl WindowFlags {
+    fn for_view(state: &ClientState, active_tags: u32) -> Self {
         let mut flags = Self::empty();
         flags.set(Self::FLOATING, state.is_floating);
         flags.set(Self::FULLSCREEN, state.is_fullscreen);
         flags.set(Self::MAXIMIZED, state.is_maximize_realized());
         flags.set(Self::PIP, state.is_pip);
         flags.set(Self::URGENT, state.is_urgent || state.demands_attention);
+        flags.set(
+            Self::ON_ACTIVE_TAG,
+            state.is_sticky || state.tags & active_tags != 0,
+        );
         flags
     }
 }
@@ -58,6 +64,7 @@ impl Jwm {
             None
         };
         let (target, number) = destination.unwrap_or((owner, monitor.num));
+        let flags = WindowFlags::for_view(state, monitor.get_active_tags());
         Some(Location {
             tag_mask: if state.is_sticky {
                 all_tags
@@ -66,11 +73,10 @@ impl Jwm {
             },
             monitor: number,
             on_selected_monitor: self.state.sel_mon == Some(target),
-            visible: !state.is_hidden
-                && (state.is_sticky || state.tags & monitor.get_active_tags() != 0),
+            visible: !state.is_hidden && flags.contains(WindowFlags::ON_ACTIVE_TAG),
             minimized: state.is_hidden,
             sticky: state.is_sticky,
-            flags: WindowFlags::from(state),
+            flags,
         })
     }
 }
@@ -104,6 +110,7 @@ pub(super) struct Condition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Tags(u32),
+    OnActiveTag(bool),
     Screen(i32),
     OnSelectedScreen(bool),
     Visible(bool),
@@ -134,6 +141,11 @@ const SCREENS: &[(&str, &str, Choice)] = &[
     ("current", "当前", Choice::OnSelectedScreen(true)),
     ("other", "其他", Choice::OnSelectedScreen(false)),
     ("0", "0", Choice::Screen(0)),
+];
+
+const RELATIVE_TAGS: &[(&str, &str, Choice)] = &[
+    ("current", "当前", Choice::OnActiveTag(true)),
+    ("other", "其他", Choice::OnActiveTag(false)),
 ];
 
 /// Keep valid choices and the sign when completing a list. Compare parsed
@@ -176,16 +188,38 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
         if let Some(first) = partial.strip_suffix(RANGE_DASHES).and_then(tag_number) {
             suggest(&format!("{partial}{}", (first + 2).min(LAST_TAG)));
         } else {
-            let mask = match used.as_slice() {
-                [Choice::Tags(mask)] => *mask,
-                _ => 0,
+            let mask = used
+                .iter()
+                .find_map(|choice| match choice {
+                    Choice::Tags(mask) => Some(*mask),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let names = RELATIVE_TAGS
+                .iter()
+                .filter(|(_, _, value)| !used.contains(value));
+            let matches = |(en, zh, _): &(&str, &str, Choice)| {
+                en.starts_with(partial) || zh.starts_with(partial)
             };
-            let limit = if mask == 0 { 3 } else { 2 };
-            for n in (1..=LAST_TAG)
-                .filter(|n| mask & (1 << (n - 1)) == 0)
-                .take(limit)
-            {
-                suggest(&n.to_string());
+            if !partial.is_empty() && names.clone().any(matches) {
+                for &(en, zh, _) in names.filter(|&name| matches(name)) {
+                    suggest(choose(en, zh));
+                }
+            } else {
+                // Continue a numeric list with unused numbers. A bare field
+                // also introduces the two relative workspace choices.
+                let numeric = matches!(used.as_slice(), [Choice::Tags(_)]);
+                for n in (1..=LAST_TAG)
+                    .filter(|n| mask & (1 << (n - 1)) == 0)
+                    .take(if numeric { 2 } else { 1 })
+                {
+                    suggest(&n.to_string());
+                }
+                if !numeric {
+                    for &(en, zh, _) in names {
+                        suggest(choose(en, zh));
+                    }
+                }
             }
         }
     } else {
@@ -218,7 +252,16 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
 impl Choice {
     fn parse(field: WindowField, value: &str) -> Option<Self> {
         Some(match field {
-            WindowField::Tag => Self::Tags(tag_mask(value)?),
+            WindowField::Tag => {
+                if let Some(&(_, _, choice)) = RELATIVE_TAGS
+                    .iter()
+                    .find(|&&(en, zh, _)| value == en || value == zh)
+                {
+                    choice
+                } else {
+                    Self::Tags(tag_mask(value)?)
+                }
+            }
             WindowField::Screen => match value {
                 "current" | "当前" => Self::OnSelectedScreen(true),
                 "other" | "其他" => Self::OnSelectedScreen(false),
@@ -243,6 +286,9 @@ impl Choice {
     fn matches(self, location: Location) -> bool {
         match self {
             Self::Tags(mask) => location.tag_mask & mask != 0,
+            Self::OnActiveTag(current) => {
+                location.flags.contains(WindowFlags::ON_ACTIVE_TAG) == current
+            }
             Self::Screen(number) => location.monitor == number,
             Self::OnSelectedScreen(here) => location.on_selected_monitor == here,
             Self::Visible(visible) => location.visible == visible,
@@ -257,15 +303,19 @@ impl Condition {
     pub(super) fn parse(term: WindowTerm<'_>) -> Option<Self> {
         let field = term.field?;
         let mut choices = smallvec::SmallVec::new();
+        let mut tags = 0;
         // Validate the entire list before it becomes actionable, including
         // under negation. Fold tag alternatives into one membership test.
         for value in term.value.split(SEPARATORS) {
             let choice = Choice::parse(field, value)?;
-            if let ([Choice::Tags(mask)], Choice::Tags(bits)) = (choices.as_mut_slice(), choice) {
-                *mask |= bits;
-            } else {
-                choices.push(choice);
+            match choice {
+                Choice::Tags(bits) => tags |= bits,
+                Choice::OnActiveTag(_) if choices.contains(&choice) => {}
+                _ => choices.push(choice),
             }
+        }
+        if tags != 0 {
+            choices.push(Choice::Tags(tags));
         }
         Some(Self {
             choices,
@@ -273,11 +323,21 @@ impl Condition {
         })
     }
 
-    pub(super) fn requested_tags(&self) -> u32 {
-        match self.choices.as_slice() {
-            [Choice::Tags(mask)] if self.required => *mask,
-            _ => 0,
+    pub(super) fn requested_tags(&self, active: u32, current: bool) -> Option<u32> {
+        if !self.required {
+            return None;
         }
+        self.choices
+            .iter()
+            .filter_map(|choice| match choice {
+                Choice::Tags(mask) => Some(*mask),
+                Choice::OnActiveTag(true) => Some(active),
+                // A current multi-tag window never matches "other", even
+                // if a separate number in the list admits that window.
+                Choice::OnActiveTag(false) => Some(if current { 0 } else { !active }),
+                _ => None,
+            })
+            .reduce(|a, b| a | b)
     }
 
     pub(super) fn matches(&self, location: Location) -> bool {

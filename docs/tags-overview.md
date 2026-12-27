@@ -71,6 +71,11 @@ to find, for example, `screen:other is:minimized` or `工作区：３ 状态：�
 When a window belongs to workspaces 1 and 3, `tag:3` highlights only its
 copy on workspace 3.
 
+- `tag:current` or `工作区：当前` highlights copies on active workspaces
+  of each screen, including minimized windows.
+- `tag:other` or `工作区：其他` finds windows with no active workspace on
+  their screen. If workspace 1 is active and a window belongs to both
+  1 and 3, this filter skips the window on both workspaces.
 - `tag:1,3` or `工作区：１、３` finds windows on **either** workspace.
   Only copies on those two workspaces count.
 - `tag:1-3,5` or `工作区：１－３、５` covers workspaces 1, 2, 3 and 5.

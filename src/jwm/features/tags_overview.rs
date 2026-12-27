@@ -1502,6 +1502,69 @@ mod tests {
     }
 
     #[test]
+    fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
+        use crate::backend::common_define::Mods;
+        use crate::jwm::features::launcher::{LauncherRow, WindowEntry, parse_query, rank_rows};
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[right].tag_set = [2; 2];
+        for (monitor, id) in [(left, 41), (right, 42), (left, 43)] {
+            let key = attach_window(&mut jwm, monitor, id);
+            let state = &mut jwm.state.clients[key].state;
+            state.tags = 2 | 4;
+            state.is_hidden = true;
+            state.is_sticky = id == 43;
+        }
+        let snapshot = jwm.launcher_window_snapshot();
+        let results = |windows: &[WindowEntry], query: &str| {
+            let mut ids: Vec<_> = rank_rows(&parse_query(query), &[], windows)
+                .into_iter()
+                .map(|row| match row {
+                    LauncherRow::Window(index) => windows[index].id,
+                    _ => panic!("unexpected non-window result"),
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(results(&snapshot, "/tag:other"), [41]);
+        assert_eq!(results(&snapshot, "/tag:current is:minimized"), [42, 43]);
+        assert_eq!(results(&snapshot, "窗口：工作区：当前 屏幕：其他"), [42]);
+        assert_eq!(results(&snapshot, "/-tag:other is:sticky"), [43]);
+        assert!(results(&snapshot, "/tag:current is:visible").is_empty());
+
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "tag:current".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(grid.workspace_heading(), "1 workspace");
+        assert_eq!(grid.targets[grid.selected], (right, 1));
+
+        // Neither minimized window becomes visible when the views change.
+        // A fresh snapshot must still pick up the new membership.
+        jwm.state.monitors[right].tag_set = [1; 2];
+        assert_eq!(results(&snapshot, "/tag:current"), [42, 43]);
+        assert_eq!(
+            results(&jwm.launcher_window_snapshot(), "/tag:current"),
+            [43]
+        );
+        jwm.refresh_tags_overview();
+        assert!(
+            !jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .has_workspace_match()
+        );
+    }
+
+    #[test]
     fn workspace_filters_limit_multitag_copies_and_follow_the_selected_monitor() {
         use crate::backend::common_define::{Mods, keys};
 
