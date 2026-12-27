@@ -1825,6 +1825,7 @@ fn tokenize(normalized: &str) -> Option<(Tokens, usize)> {
             while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
                 at += 1;
             }
+            let mantissa_end = at;
             if matches!(bytes.get(at), Some(b'e' | b'E')) {
                 at += 1;
                 if matches!(bytes.get(at), Some(b'+' | b'-')) {
@@ -1839,7 +1840,13 @@ fn tokenize(normalized: &str) -> Option<(Tokens, usize)> {
                 }
             }
             // These offsets advance only over ASCII numeric syntax.
-            tokens.push(Token::Number(normalized[start..at].parse().ok()?));
+            let value = normalized[start..at].parse::<f64>().ok()?;
+            // Parsing 1e-325 as zero would silently change calculations.
+            // A zero mantissa such as 0e-325 is still exactly zero.
+            if value == 0.0 && bytes[start..mantissa_end].iter().any(|&b| b > b'0') {
+                return None;
+            }
+            tokens.push(Token::Number(value));
             continue;
         }
         let token = match ch {
@@ -3962,6 +3969,8 @@ mod tests {
             ("1.25E-2*4", 0.05),
             ("1.e2+1", 101.0),
             ("-2e-2+1", 0.98),
+            ("0.0e-325+1", 1.0),
+            ("5e-324*1", f64::from_bits(1)),
         ] {
             assert_eq!(evaluate(query), Some(expected), "{query}");
         }
@@ -3994,8 +4003,18 @@ mod tests {
             );
         }
         for query in [
-            "1e+", "1e-*2", "1e*2", "1e++2", "1e--2", "1e2.3+1", "1ee2+1", ".e2+1", "1..2e3+1",
+            "1e+",
+            "1e-*2",
+            "1e*2",
+            "1e++2",
+            "1e--2",
+            "1e2.3+1",
+            "1ee2+1",
+            ".e2+1",
+            "1..2e3+1",
             "1e999*0",
+            "1e-325+0",
+            ".1E-324+1",
         ] {
             assert_eq!(evaluate(query), None, "{query}");
         }

@@ -229,6 +229,8 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("1 GiB at avg(80,120) Mbps to s", "85.89934592"),
         ("8 Mbps for 1min30s to MB", "90"),
         ("1 GB over 80s to Mbps", "100"),
+        ("1e308 B/s for 1e3 ms to B", "1e308"),
+        ("1e-300 TB at 1e24 bps to ms", "8e-309"),
         ("2*pi m to cm", "628.31853071796"),
         ("90 km/h to m/s", "25"),
         ("2^3 ft^3 to L", "226.534772736"),
@@ -249,7 +251,10 @@ mv "$HOME/args.tmp" "$HOME/args"
 
     key("alt+r")
     wait(lambda: panel() == "launcher", "invalid calculations")
-    for query in ("=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)", "=1 GB at 0 Mbps to s"):
+    for query in (
+        "=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)",
+        "=1 GB at 0 Mbps to s", "=1e-325 GB at 1 Mbps to s",
+    ):
         key("ctrl+u")
         type_text(query)
         key("Return")

@@ -99,14 +99,28 @@ impl<'a> Transfer<'a> {
         if a < 0.0 || b < 0.0 || (!multiply && b == 0.0) {
             return Err("Check transfer size, rate and duration");
         }
+        let combine = |x: f64| if multiply { x * b } else { x / b };
+        let raw = combine(a);
+        // A product or quotient can overflow or lose significant bits
+        // before the unit scale brings it back into range. Move 128
+        // binary places between the operands and the scale in that case.
+        // This covers the unit ratios (under 2^64) plus the 52 bits
+        // needed to normalize even the smallest subnormal result.
+        let (amount, shift) = if raw.is_normal() || a == 0.0 || b == 0.0 {
+            (raw, 1.0)
+        } else {
+            let shift = 2.0_f64.powi(if raw.is_infinite() { -128 } else { 128 });
+            (combine(a * shift), shift)
+        };
         // Evaluate each equivalent directly from the operands. Passing
         // through rounded minutes can turn an exact 80 s into ≈ 80 s.
         let value_for = |to: &Unit| {
-            let value = if multiply {
-                (a * b) * (left.scale * right.scale / to.scale)
+            let scale = if multiply {
+                left.scale * right.scale / to.scale
             } else {
-                (a / b) * (left.scale / (right.scale * to.scale))
+                left.scale / (right.scale * to.scale)
             };
+            let value = amount * (scale / shift);
             if !value.is_finite() || (value == 0.0 && a != 0.0 && b != 0.0) {
                 return Err("Result out of range");
             }
@@ -188,6 +202,21 @@ mod tests {
     }
 
     #[test]
+    fn transfer_scales_preserve_representable_extreme_results() {
+        for (query, expected) in [
+            ("1e308 B/s for 1e3 ms to B", "1e308"),
+            ("1e308 B over 0.25s to GB/s", "4e299"),
+            ("1e-300 TB/s for 3e-24 wk to bit", "1.45152e-305"),
+            ("1e-300 TB at 1e24 bps to ms", "8e-309"),
+        ] {
+            let QueryMode::Conversion { value, .. } = parse_query(query) else {
+                panic!("expected conversion for {query}");
+            };
+            assert_eq!(format_conversion(value), expected, "{query}");
+        }
+    }
+
+    #[test]
     fn transfer_explanation_uses_the_same_inputs_and_unrounded_result() {
         let (_, details) = parse_for_panel("1 GB at 100 Mbps to min");
         let details = details.unwrap();
@@ -222,6 +251,7 @@ mod tests {
             "1 TB over 1s 2h to Gbps",
             "1 B at Mbps to s",
             "1 B at 1e308 Tbps to wk",
+            "1e-325 GB at 1 Mbps to s",
             "1e308 TB over 1e-308 s to bps",
         ] {
             assert!(
