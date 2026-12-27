@@ -22,7 +22,7 @@ to [combine several text copies](#combine-text-copies).
 | `Page Up` / `Page Down` | move by one page, sized for the current display and font |
 | `Home` / `End` | select the first or last matching copy |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
-| type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type, recency, length, size or image dimensions |
+| type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, marks, pin state, content type, recency, length, size or image dimensions |
 | `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the selection or the word before the caret |
 | `Ctrl+U` | clear the filter and show the full history |
@@ -96,6 +96,27 @@ mark too. Once the last mark is gone, the next selection starts with
 single-entry actions such as **F1** for cleaning a link. Closing the
 picker discards all marks. If a custom panel binding uses **Ctrl+Space**,
 use **Shift** and click instead.
+
+### Review marked copies
+
+Type `is:marked` or `状态：已标记` to see only the copies you have lined
+up. The list keeps pins first, and the numbers on the rows show the order
+you will paste. To check just the links in your selection, try
+`is:marked type:link`. **Enter** still copies every marked item, including
+items hidden by the current search.
+
+To pick up the remaining text, type `type:text is:unmarked` and press
+**Ctrl+A**. The newly marked rows disappear from these results. Earlier
+marks keep their place. `is:unmarked` on its own also includes images,
+which **Ctrl+A** skips. Both mark filters support exclusions such as
+`类型：文本 －状态：已标记`.
+
+If a mark change hides the highlighted row, use **Up** or **Down** to
+choose another. **Esc** or a click outside clears all marks and keeps
+the search. Even when that brings the whole list back, you can choose a
+row before copying or deleting anything. These custom searches keep
+**Ctrl+Tab** inactive. Incomplete filters such as `-is:mark` show no rows.
+Use `literal:is:marked` to search for the field text itself.
 
 ### Reorder marked copies
 
@@ -244,6 +265,8 @@ Combine any of these fields with a phrase. Every field must match.
 | --- | --- | --- |
 | `is:pinned` | `状态：置顶` | Pinned copies |
 | `is:unpinned` | `状态：未置顶` | Copies without a pin |
+| `is:marked` | `状态：已标记` | Text [marked for a combined copy](#review-marked-copies) |
+| `is:unmarked` | `状态：未标记` | Remaining text copies and all images |
 | `type:image` | `类型：图片` | PNG images |
 | `type:text` | `类型：文本` | Text, including text that mentions an image |
 | `type:link` | `类型：链接` | A single HTTP or HTTPS address |

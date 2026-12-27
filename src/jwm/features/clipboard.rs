@@ -286,13 +286,13 @@ impl ClipboardHistory {
         })
     }
 
-    pub(super) fn picker_rows(
-        &self,
-        query: &str,
+    pub(super) fn filtered_rows<'a>(
+        &'a self,
+        filter: ClipboardQuery,
+        marks: Option<&'a ClipboardSelection>,
     ) -> impl Iterator<Item = (usize, u64, ClipboardRow)> {
-        let filter = ClipboardQuery::parse(query);
         self.picker_entries().filter_map(move |(index, copy)| {
-            let row = filter.picker_row(copy, index)?;
+            let row = filter.picker_row(copy, index, marks)?;
             Some((index, copy.id, row))
         })
     }
@@ -750,6 +750,7 @@ enum ClipboardField {
     Invalid,
     Pinned(bool),
     Image(bool),
+    Marked(bool),
     Measure(Metric, Comparison),
     Color,
     Link,
@@ -771,6 +772,17 @@ impl ClipboardCondition {
         let field = match stripped.unwrap_or(word).split_once([':', '：'])? {
             ("is" | "状态", "pinned" | "置顶") => Pinned(true),
             ("is" | "状态", "unpinned" | "未置顶") => Pinned(false),
+            ("is" | "状态", "marked" | "已标记") => ClipboardField::Marked(true),
+            ("is" | "状态", "unmarked" | "未标记") => ClipboardField::Marked(false),
+            // A partial mark filter must not arm an unrelated row, even
+            // when excluded. Unknown fields still belong to the phrase.
+            ("is" | "状态", state)
+                if ["marked", "unmarked", "已标记", "未标记"]
+                    .iter()
+                    .any(|label| label.starts_with(state)) =>
+            {
+                ClipboardField::Invalid
+            }
             ("type" | "类型", "image" | "图片") => Image(true),
             ("type" | "类型", "text" | "文本") => Image(false),
             ("type" | "类型", "color" | "颜色") => Color,
@@ -790,13 +802,16 @@ impl ClipboardCondition {
         })
     }
 
-    fn matches(&self, copy: &StoredCopy, index: usize) -> bool {
+    fn matches(&self, copy: &StoredCopy, index: usize, marks: Option<&ClipboardSelection>) -> bool {
         let found = match self.field {
             // An unfinished exclusion must not select every copy.
             ClipboardField::Invalid => return false,
             ClipboardField::Pinned(value) => value == copy.pinned,
             ClipboardField::Image(value) => {
                 value == matches!(copy.payload, ClipboardEntry::Png { .. })
+            }
+            ClipboardField::Marked(value) => {
+                value == marks.is_some_and(|selection| selection.number(copy.id).is_some())
             }
             ClipboardField::Measure(metric, test) => metric
                 .value(copy, index)
@@ -855,7 +870,9 @@ impl ClipboardQuery {
             Some(Color) => (ClipboardScope::Colors, rest),
             Some(Link) => (ClipboardScope::Links, rest),
             Some(Multiline) => (ClipboardScope::Multiline, rest),
-            Some(ClipboardField::Measure(..) | ClipboardField::Invalid) => return None,
+            Some(
+                ClipboardField::Marked(_) | ClipboardField::Measure(..) | ClipboardField::Invalid,
+            ) => return None,
         };
         // Never reinterpret a literal search or silently change a custom
         // combination of fields. Only the leading field is a cycling slot.
@@ -928,13 +945,24 @@ impl ClipboardQuery {
         }
     }
 
-    fn picker_row(&self, copy: &StoredCopy, index: usize) -> Option<ClipboardRow> {
+    pub(super) fn uses_marks(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|condition| matches!(condition.field, ClipboardField::Marked(_)))
+    }
+
+    fn picker_row(
+        &self,
+        copy: &StoredCopy,
+        index: usize,
+        marks: Option<&ClipboardSelection>,
+    ) -> Option<ClipboardRow> {
         let entry = &copy.payload;
         let pinned = copy.pinned;
         if !self
             .fields
             .iter()
-            .all(|condition| condition.matches(copy, index))
+            .all(|condition| condition.matches(copy, index, marks))
         {
             return None;
         }
@@ -1428,9 +1456,15 @@ impl crate::jwm::Jwm {
 mod tests {
     use super::*;
 
+    impl ClipboardHistory {
+        fn picker_rows(&self, query: &str) -> impl Iterator<Item = (usize, u64, ClipboardRow)> {
+            self.filtered_rows(ClipboardQuery::parse(query), None)
+        }
+    }
+
     impl ClipboardQuery {
         fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
-            self.picker_row(&copy(entry, pinned), 0).is_some()
+            self.picker_row(&copy(entry, pinned), 0, None).is_some()
         }
     }
 
@@ -1996,10 +2030,10 @@ mod tests {
         assert!(row.contains("PNG \u{00b7} 4B"));
 
         let filter = ClipboardQuery::parse("type:image");
-        let row = filter.picker_row(&copy(&entry, true), 3).unwrap();
+        let row = filter.picker_row(&copy(&entry, true), 3, None).unwrap();
         assert_eq!(row.text, "\u{f1c5}  \u{f08d}  PNG 1920×1080");
         assert_eq!(row.details, "Pinned  ·  4  ·  133B");
-        let row = filter.picker_row(&copy(&unknown, false), 0).unwrap();
+        let row = filter.picker_row(&copy(&unknown, false), 0, None).unwrap();
         assert_eq!(row.text, "\u{f1c5}  PNG");
         assert_eq!(row.details, "1  ·  4B");
     }
@@ -2251,6 +2285,51 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_mark_filters_combine_with_metadata_exclusions_and_literal_searches() {
+        let mut history = ClipboardHistory::new();
+        for text in ["is:marked -is:mark is:unma", "red", "blue"] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.toggle_pin(1).unwrap());
+        assert!(history.record_png(&sample_png(80, 40, 0), 2));
+        let mut marks = ClipboardSelection::default();
+        marks.toggle(history.entries[1].id, &history).unwrap();
+        marks.toggle(history.entries[2].id, &history).unwrap();
+        let indices = |query| {
+            history
+                .filtered_rows(ClipboardQuery::parse(query), Some(&marks))
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        for query in [
+            "IS:MARKED",
+            "状态：已标记",
+            "-is:unmarked",
+            "－状态：未标记",
+        ] {
+            assert_eq!(indices(query), [2, 1], "{query}");
+            assert_eq!(ClipboardQuery::scope(query), None);
+        }
+        assert_eq!(indices("is:unmarked"), [0, 3]);
+        assert_eq!(indices("-is:marked type:text"), [3]);
+        assert_eq!(indices("状态：未标记 类型：图片"), [0]);
+        assert_eq!(indices("is:marked chars:3 is:pinned"), [2]);
+        assert_eq!(indices("blue 状态：已标记"), [1]);
+        assert_eq!(indices("literal:is:marked"), [3]);
+        assert_eq!(indices("原文：-is:mark"), [3]);
+        for query in [
+            "-is:mark",
+            "is:unma",
+            "－状态：已标",
+            "is:marked is:unmarked",
+        ] {
+            assert!(indices(query).is_empty(), "{query}");
+            assert!(ClipboardQuery::with_scope(query, |_| ClipboardScope::All).is_err());
+        }
+        assert_eq!(marks.joined(&history).unwrap(), "blue\nred");
+    }
+
+    #[test]
     fn excluded_clipboard_fields_keep_phrase_order_literal_dashes_and_custom_scope() {
         let mut history = ClipboardHistory::new();
         for text in [
@@ -2466,7 +2545,7 @@ mod tests {
             assert!(!excerpt.contains(char::is_control));
             assert!(
                 filter
-                    .picker_row(&copy(&entry, true), 0)
+                    .picker_row(&copy(&entry, true), 0, None)
                     .unwrap()
                     .text
                     .ends_with(&excerpt)
@@ -2501,7 +2580,7 @@ mod tests {
                 "{query}"
             );
             for _ in 0..2 {
-                let row = filter.picker_row(&stored, 0).unwrap();
+                let row = filter.picker_row(&stored, 0, None).unwrap();
                 assert_eq!(row.detail_start, prefix.len(), "{query}");
                 assert!(row.text.ends_with(&format!("{}!", preview(original))));
             }
@@ -2514,7 +2593,7 @@ mod tests {
     fn unicode_misses_cache_only_facts_about_the_immutable_copy() {
         let source = "项目 公告 ".repeat(2_000);
         let copy = copy(&text_entry(&source), false);
-        let hits = |query| ClipboardQuery::parse(query).picker_row(&copy, 0);
+        let hits = |query| ClipboardQuery::parse(query).picker_row(&copy, 0, None);
         assert!(hits("is:pinned 未知").is_none());
         assert!(copy.search.already_lower.get().is_none());
         assert!(hits("未知").is_none());
@@ -2531,7 +2610,7 @@ mod tests {
         let entry = text_entry(&text);
         for query in ["visible", "type:text", ""] {
             let row = ClipboardQuery::parse(query)
-                .picker_row(&copy(&entry, false), 0)
+                .picker_row(&copy(&entry, false), 0, None)
                 .unwrap();
             assert_eq!(row.text, format!("\u{f0ea}  {}", preview(&text)));
             assert_eq!(row.details, format!("1  ·  {} chars", text.chars().count()));
@@ -2540,7 +2619,7 @@ mod tests {
         let filter = ClipboardQuery::parse(&query);
         assert!(
             filter
-                .picker_row(&copy(&entry, false), 0)
+                .picker_row(&copy(&entry, false), 0, None)
                 .unwrap()
                 .text
                 .ends_with(&"Y".repeat(67))

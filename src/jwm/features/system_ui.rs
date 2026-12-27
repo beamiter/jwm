@@ -21,7 +21,7 @@ use super::search_terms::{compose_key, lowercase_key};
 use crate::backend::api::{AppearanceScope, ClipboardScope};
 use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
-use crate::jwm::features::clipboard::ClipboardClearScope;
+use crate::jwm::features::clipboard::{ClipboardClearScope, ClipboardQuery};
 use crate::jwm::features::connectivity::BackgroundJob;
 use crate::jwm::features::launcher::{LauncherRow, QueryMode, WindowEntry};
 use crate::jwm::features::shell_hub::ShellHubRoute;
@@ -510,6 +510,13 @@ pub enum PromptKind {
         count: usize,
         pinned: usize,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardRefresh {
+    Edit,
+    History,
+    Marks,
 }
 
 fn clipboard_clear_question(scope: ClipboardClearScope, count: usize, pinned: usize) -> String {
@@ -3162,12 +3169,13 @@ impl SystemUiState {
     /// Keep each thumbnail key aligned with its filtered row. Only visible
     /// rows will publish their image bytes to the compositor.
     fn clipboard_rows(
-        history: &crate::jwm::features::ClipboardHistory,
-        query: &str,
+        history: &super::ClipboardHistory,
+        filter: ClipboardQuery,
+        marks: Option<&super::clipboard::ClipboardSelection>,
     ) -> (Vec<ListRow>, Vec<Option<String>>) {
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
-        for (index, id, row) in history.picker_rows(query) {
+        for (index, id, row) in history.filtered_rows(filter, marks) {
             row_icons.push(row.icon);
             rows.push(ListRow {
                 key: id.to_string(),
@@ -3187,15 +3195,25 @@ impl SystemUiState {
     fn rebuild_clipboard_rows(
         &mut self,
         history: &crate::jwm::features::ClipboardHistory,
-        refreshing: bool,
+        reason: ClipboardRefresh,
     ) {
+        let Some(query) = self.clipboard_query() else {
+            return;
+        };
+        // Changing marks normally only changes the order badges. Avoid
+        // rescanning copies unless the query actually tests membership.
+        if reason == ClipboardRefresh::Marks && !query.contains([':', '：']) {
+            return;
+        }
+        let filter = ClipboardQuery::parse(query);
+        if reason == ClipboardRefresh::Marks && !filter.uses_marks() {
+            return;
+        }
         let viewport = self.list_viewport_anchor();
         let Self::ListPanel {
-            kind,
             rows,
             row_icons,
             selected,
-            query,
             message,
             clipboard_selection,
             prompt,
@@ -3204,25 +3222,29 @@ impl SystemUiState {
         else {
             return;
         };
-        if *kind != ListKind::Clipboard {
-            return;
-        }
         let previous = rows.get(*selected).map(|row| row.key.clone());
-        // A pin change can remove the highlighted row from a filtered list.
+        // A pin or mark change can hide the highlighted copy.
         // Never redirect Enter, Delete or Ctrl+P to its former neighbour.
         // Keep the inactive state across an empty list and later arrivals.
-        let keep_target = refreshing && (previous.is_some() || *selected != 0);
+        let keep_target = match reason {
+            ClipboardRefresh::Edit => false,
+            ClipboardRefresh::History => previous.is_some() || *selected != 0,
+            // Resetting marks can bring rows back into an empty view.
+            // Leave it for the user to choose one before acting on it.
+            ClipboardRefresh::Marks => true,
+        };
         // If the final mark was evicted while browsing another row, Enter
         // must not silently switch to offering that unrelated single copy.
         let remaining = clipboard_selection
             .as_mut()
-            .filter(|_| refreshing)
+            .filter(|_| reason == ClipboardRefresh::History)
             .and_then(|selection| {
                 let before = selection.len();
                 selection.refresh(history);
                 (selection.len() < before).then_some(selection.len())
             });
-        let (next_rows, next_icons) = Self::clipboard_rows(history, query);
+        let (next_rows, next_icons) =
+            Self::clipboard_rows(history, filter, clipboard_selection.as_deref());
         *rows = next_rows;
         *row_icons = next_icons;
         *selected = previous
@@ -3246,7 +3268,7 @@ impl SystemUiState {
     /// Build the clipboard picker with pins first, newest in each group. The
     /// filter starts empty on every open, like the launcher's query.
     pub fn clipboard_picker(history: &crate::jwm::features::ClipboardHistory) -> Self {
-        let (rows, row_icons) = Self::clipboard_rows(history, "");
+        let (rows, row_icons) = Self::clipboard_rows(history, ClipboardQuery::parse(""), None);
         Self::ListPanel {
             list_scroll: None,
             row_limit: None,
@@ -3390,7 +3412,7 @@ impl SystemUiState {
         (selection.len() > 0).then_some(selection)
     }
 
-    pub(crate) fn cancel_clipboard_marks(&mut self) -> bool {
+    pub(crate) fn cancel_clipboard_marks(&mut self, history: &super::ClipboardHistory) -> bool {
         if let Self::ListPanel {
             clipboard_selection: Some(selection),
             prompt: None,
@@ -3401,6 +3423,7 @@ impl SystemUiState {
         {
             selection.clear();
             message.clear();
+            self.rebuild_clipboard_rows(history, ClipboardRefresh::Marks);
             return true;
         }
         false
@@ -3476,6 +3499,8 @@ impl SystemUiState {
             message.clear();
             if let Err(reason) = selection.toggle(id, history) {
                 message.push_str(reason);
+            } else {
+                self.rebuild_clipboard_rows(history, ClipboardRefresh::Marks);
             }
         }
     }
@@ -3509,8 +3534,11 @@ impl SystemUiState {
             // Use the complete filtered list, including off-screen results.
             let ids = rows.iter().map(|row| row.key.parse().ok());
             message.clear();
+            let before = selection.len();
             if let Err(reason) = selection.mark_all_text(ids, history) {
                 message.push_str(reason);
+            } else if selection.len() != before {
+                self.rebuild_clipboard_rows(history, ClipboardRefresh::Marks);
             }
         }
     }
@@ -3607,7 +3635,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        super::clipboard::ClipboardQuery::scope(query).map(|(scope, _)| scope)
+        ClipboardQuery::scope(query).map(|(scope, _)| scope)
     }
 
     pub(crate) fn set_clipboard_filter(
@@ -3626,7 +3654,7 @@ impl SystemUiState {
         else {
             return false;
         };
-        match super::clipboard::ClipboardQuery::with_scope(query, select) {
+        match ClipboardQuery::with_scope(query, select) {
             Ok(next) if *query == next => return false,
             Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => {
                 query_history.set_scope(query, next)
@@ -3641,7 +3669,7 @@ impl SystemUiState {
             }
         }
         self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history, false);
+        self.rebuild_clipboard_rows(history, ClipboardRefresh::Edit);
         true
     }
 
@@ -3657,7 +3685,7 @@ impl SystemUiState {
             && edit(edits, query)
         {
             self.resume_keyboard_viewport();
-            self.rebuild_clipboard_rows(history, false);
+            self.rebuild_clipboard_rows(history, ClipboardRefresh::Edit);
         }
     }
 
@@ -3725,6 +3753,10 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
+            } if self.clipboard_marks().is_some() => "Review copies · is:marked · is:unmarked",
+            Self::ListPanel {
+                kind: ListKind::Clipboard,
+                ..
             } => "Search clipboard · type:link guide · pos:<=5 lines:1",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
@@ -3779,7 +3811,7 @@ impl SystemUiState {
         }
         if self.is_clipboard_picker() {
             self.resume_keyboard_viewport();
-            self.rebuild_clipboard_rows(history, false);
+            self.rebuild_clipboard_rows(history, ClipboardRefresh::Edit);
         } else {
             self.refresh_matches();
         }
@@ -3805,7 +3837,7 @@ impl SystemUiState {
         if !self.is_clipboard_picker() {
             return;
         }
-        self.rebuild_clipboard_rows(history, true);
+        self.rebuild_clipboard_rows(history, ClipboardRefresh::History);
     }
 
     /// Replace the clipboard picker's status line.
@@ -10895,6 +10927,73 @@ mod tests {
             history.record(text, index as u64);
         }
         history
+    }
+
+    #[test]
+    fn clipboard_review_keeps_paste_order_and_never_retargets_a_removed_mark() {
+        let mut history = clipboard_history(&["one", "two", "three"]);
+        assert!(history.toggle_pin(2).unwrap());
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        panel.toggle_clipboard_mark(&history);
+        panel.move_selection(1);
+        panel.toggle_clipboard_mark(&history);
+        assert!(panel.search_prompt().unwrap().contains("is:marked"));
+        for ch in "状态：已标记".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        panel.reverse_clipboard_marks();
+        let mut items = panel.overlay_parts().items;
+        panel.number_clipboard_marks(&mut items);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].starts_with("#2") && items[0].ends_with("one"));
+        assert!(items[1].starts_with("#1") && items[1].ends_with("three"));
+        assert_eq!(panel.selected_clipboard(), Some(2));
+        assert!(history.record("one", 4));
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        panel.toggle_clipboard_mark(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        assert_eq!(panel.clipboard_details().len(), 1);
+        panel.toggle_clipboard_mark(&history);
+        assert_eq!(
+            panel.clipboard_marks().unwrap().joined(&history).unwrap(),
+            "three"
+        );
+        assert!(history.remove(1));
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_details().is_empty());
+        assert!(panel.clipboard_marks().is_none());
+        assert_eq!(panel.selected_clipboard(), None);
+    }
+
+    #[test]
+    fn clipboard_unmarked_rows_follow_toggles_and_preserve_the_bulk_copy_on_overflow() {
+        let log = "x".repeat(super::super::clipboard::MAX_TEXT_BYTES);
+        let history = clipboard_history(&[&log, "small"]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for ch in "type:text -is:marked".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        panel.toggle_clipboard_mark(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        assert_eq!(panel.clipboard_details().len(), 1);
+        panel.mark_filtered_clipboard_text(&history);
+        assert_eq!(
+            panel.clipboard_marks().unwrap().joined(&history).unwrap(),
+            "small"
+        );
+        assert_eq!(panel.clipboard_details().len(), 1);
+        assert!(
+            panel
+                .overlay_parts()
+                .items
+                .last()
+                .unwrap()
+                .contains("256 KiB")
+        );
+        assert!(panel.cancel_clipboard_marks(&history));
+        assert_eq!(panel.clipboard_details().len(), 2);
+        assert_eq!(panel.selected_clipboard(), None);
     }
 
     #[test]

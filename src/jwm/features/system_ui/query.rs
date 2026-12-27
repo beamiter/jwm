@@ -482,7 +482,7 @@ impl SystemUiState {
         }
         self.resume_keyboard_viewport();
         if self.is_clipboard_picker() {
-            self.rebuild_clipboard_rows(clipboard, false);
+            self.rebuild_clipboard_rows(clipboard, super::ClipboardRefresh::Edit);
         } else if self.searching_notifications() {
             self.rebuild_notification_rows(
                 notices,

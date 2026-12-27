@@ -4308,7 +4308,10 @@ impl Jwm {
             self.return_to_settings_launcher(backend);
         } else if self.features.system_ui.cancel_notice_clear()
             || self.features.system_ui.cancel_clipboard_clear()
-            || self.features.system_ui.cancel_clipboard_marks()
+            || self
+                .features
+                .system_ui
+                .cancel_clipboard_marks(&self.features.clipboard)
             || self.features.system_ui.cancel_wifi_passphrase()
         {
             self.sync_system_ui(backend);
@@ -5075,7 +5078,10 @@ impl Jwm {
             if keysym == keys::KEY_Escape && !locked {
                 if self.features.system_ui.close_calendar_overview(false)
                     || self.features.system_ui.cancel_activity_confirmation()
-                    || self.features.system_ui.cancel_clipboard_marks()
+                    || self
+                        .features
+                        .system_ui
+                        .cancel_clipboard_marks(&self.features.clipboard)
                 {
                     self.sync_system_ui(backend);
                 } else if self.features.system_ui.has_launcher_return() {
@@ -9915,6 +9921,47 @@ mod tests {
         jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
             .unwrap();
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_reset_from_an_empty_unmarked_filter_restores_rows_without_arming_one() {
+        for scrim in [false, true] {
+            let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+            let before = jwm.clipboard_json();
+            let mut press = |jwm: &mut Jwm, key, mods| {
+                dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, false);
+            };
+            if scrim {
+                press(&mut jwm, keys::KEY_a, Mods::CONTROL);
+            }
+            for ch in "is:unmarked".chars() {
+                press(&mut jwm, ch as u32, Mods::empty());
+            }
+            if !scrim {
+                press(&mut jwm, keys::KEY_a, Mods::CONTROL);
+            }
+            assert!(jwm.features.system_ui.clipboard_details().is_empty());
+            assert_eq!(jwm.features.system_ui.clipboard_marks().unwrap().len(), 3);
+            if scrim {
+                jwm.dismiss_system_ui_from_pointer(&mut backend);
+            } else {
+                press(&mut jwm, keys::KEY_Escape, Mods::empty());
+            }
+            let panel = &jwm.features.system_ui;
+            assert_eq!(panel.clipboard_query(), Some("is:unmarked"));
+            assert!(panel.clipboard_marks().is_none());
+            assert_eq!(panel.clipboard_details().len(), 3);
+            assert_eq!(panel.selected_clipboard(), None);
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_Delete,
+                Mods::empty(),
+                false,
+            );
+            assert_eq!(jwm.clipboard_json(), before);
+        }
     }
 
     #[test]
