@@ -586,7 +586,11 @@ void main(){
   unif1i(loc(prog,b'camera_basis_enabled'),0)
   unif1i(loc(prog,b'sky_enabled'),0)
   for i in range(9):unif3(loc(prog,f'body_centers[{i}]'.encode()),100.+10.*i,0.,0.)
-  for tilt in (1.,.001):
+  previous_guide=None
+  guide_peak=0
+  # Cross the orbit plane, moving the projected edge about 1/8 pixel per
+  # sample. At precisely zero inclination both sides project onto one line.
+  for tilt in [1.,*(step/162. for step in range(-6,7))]:
    for i in range(8):
     unif3(loc(prog,f'ellipse_centers[{i}]'.encode()),0.,0.,0.)
     unif3(loc(prog,f'ellipse_u[{i}]'.encode()),7.,0.,0.)
@@ -600,6 +604,11 @@ void main(){
     assert 105<len(guide)<280 and all(abs(math.hypot(x-47.5,y-26.5)-20.25)<1.5 for x,y in guide),'missing or imprecise face-on guide'
    else:
     assert len(guide)>30 and all(abs(x-47.5)<23 and abs(y-26.5)<2.5 for x,y in guide),'unbounded or missing edge-on guide'
+    if previous_guide is not None:
+     guide_peak=max(guide_peak,ImageChops.difference(image,previous_guide).getextrema()[1])
+    previous_guide=image
+  assert 0<guide_peak<24,('grazing orbit flashed or stopped moving',guide_peak)
+  results[kind]['grazing_guide_peak_step']=guide_peak
 
   # A real foreground globe must erase the Sun behind it, including the Sun's
   # corona. Compare the actual production frame against an isolated foreground

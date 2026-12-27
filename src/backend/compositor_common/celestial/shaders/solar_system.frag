@@ -385,6 +385,30 @@ bool body_candidate(int body,vec3 offset,vec3 ray,float angular_pixel){
  vec3 miss=cross(offset,ray);
  return dot(miss,miss)<=bound*bound+2e-5*distance2;
 }
+// If the projected minor axis fits under a few pixels the two sides
+// coalesce and the implicit conic loses its gradient. Intersect the
+// in-plane projection of the ray with the unit circle instead. Both
+// crossings remain well defined even when the eye is in the orbit plane.
+float grazing_guide(vec3 eye,vec3 ray,vec3 du,vec3 dv,float den,float height,
+                    float normal_pixel,float angular_pixel){
+ vec2 o=vec2(dot(eye,du),dot(eye,dv));
+ vec2 d=vec2(dot(ray,du),dot(ray,dv));
+ float a=dot(d,d);
+ if(a<=1e-12||normal_pixel<=1e-12)return 0.;
+ float mid=-dot(o,d)/a;
+ vec2 closest=o+mid*d;
+ float chord=1.-dot(closest,closest);
+ // Round off the two endpoints over a pixel instead of cutting at the
+ // discriminant. At tangency both crossings approach the same depth.
+ float margin=max(.00001,abs(mid)*angular_pixel*sqrt(dot(du,du)+dot(dv,dv)));
+ if(chord<=-margin)return 0.;
+ float half_span=sqrt(max(0.,chord)/a);
+ vec2 t=mid+vec2(-half_span,half_span);
+ if(t.y<=0.)return 0.;
+ vec2 distance=abs(den-height/max(t,vec2(1e-6)))/normal_pixel;
+ float nearest=t.x>0.?min(distance.x,distance.y):distance.y;
+ return max(0.,1.-nearest*nearest/1.8)*smoothstep(-margin,margin,chord);
+}
 // Filter each guide in framebuffer pixels. A fixed world-space band vanishes
 // at grazing angles and changes thickness as the camera lens moves.
 float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float pixels){
@@ -403,19 +427,38 @@ float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float 
   if(dot(miss,miss)>bound*bound)continue;
   vec3 normal=cross(u,v);
   float den=dot(ray,normal),height=-dot(eye,normal);
-  if(den*height<=0.)continue;
+  vec3 du=u/dot(u,u),dv=v/dot(v,v);
+  // Projected half-height in line widths, with the perspective factor
+  // approximated at the orbit centre. Interpolate through the handoff.
+  float span=width*angular_pixel;
+  float pixel2=span*span*dot(normal,normal);
+  if(den*height<=0.&&den*den>1.8*pixel2)continue;
+  float small2=pixel2*dot(eye,eye)*dot(eye,eye);
+  float projected2=height*height*radius2;
+  float grazing=0.,weight=0.;
+  if(projected2<36.*small2){
+   weight=1.-smoothstep(4.*small2,36.*small2,projected2);
+   float normal_pixel=width*length(vec2(dot(ray_dx,normal),dot(ray_dy,normal)));
+   grazing=grazing_guide(eye,ray,du,dv,den,height,normal_pixel,angular_pixel);
+  }
+  if(den*height<=0.||weight>=1.){
+   coverage=max(coverage,weight*grazing);
+   continue;
+  }
   // Evaluate the projected ellipse implicitly. Multiplying the intersection
   // point by den avoids dividing by a near-zero ray/plane cosine. The ellipse
   // basis is orthogonal, so the two dual vectors give unit-circle coordinates.
   vec3 point=eye*den+ray*height;
-  vec3 du=u/dot(u,u),dv=v/dot(v,v);
   vec2 q=vec2(dot(point,du),dot(point,dv));
   float f=dot(q,q)-den*den;
   vec3 radial=q.x*du+q.y*dv;
   vec3 gradient=2.*(height*radial+normal*(dot(eye,radial)-den));
   vec2 slope=vec2(dot(gradient,ray_dx),dot(gradient,ray_dy));
   float support2=1.8*width*width*dot(slope,slope);
-  if(f*f<support2)coverage=max(coverage,1.-f*f/support2);
+  if(f*f<support2||weight>0.){
+   float resolved=f*f<support2?1.-f*f/support2:0.;
+   coverage=max(coverage,mix(resolved,grazing,weight));
+  }
  }
  return coverage*coverage;
 }
