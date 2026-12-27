@@ -228,6 +228,7 @@ pointer motion does not perform file I/O or decode a new image each frame.
 | --- | --- | --- |
 | Astronomy Earth | 4096×2048 | The bundled October map's native 5400×2700, requested above 1.3× body scale |
 | Astronomy Moon | 2048×1024 | Optional 8192×4096 LROC colour above 1.3× body scale. Both levels use the 4096×2048 LOLA elevation grid when available. |
+| Mars in both cameras | 1440×720 Viking colour | Optional 5760×2880 MOLA height map loaded in the same worker request |
 | Solar Earth | 2048×1024 | Up to native 5400×2700 when an Earth close-up opens |
 | Shared sky atlas | Up to 4096×2048 | Mip levels select catalogue detail appropriate to the lens and screen footprint |
 
@@ -242,7 +243,9 @@ keep smooth lighting. All images are installed data. JWM downloads
 nothing while running. Sources, checksums and reproduction scripts are listed
 in the [asset attribution](../assets/astronomy/README.md).
 
-High-resolution images use more GPU memory. An 8192×4096 RGBA image alone is
+High-resolution images use more GPU memory. Each native single-channel
+Mars height texture needs 15.82 MiB before mipmaps, about 21.1 MiB with
+the complete chain. The Viking colour texture stays at native size. An 8192×4096 RGBA image alone is
 128 MiB before its mip chain; a complete chain adds approximately one third.
 Detail is loaded only when needed, retained for reuse and released with the
 material. Mipmaps and analytic longitude/pole gradients reduce shimmer when

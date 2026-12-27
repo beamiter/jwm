@@ -103,8 +103,10 @@ and rings while hiding the other bodies and orbit guides. Earth uses the
 bundled NASA October surface, historical MODIS cloud composite and
 [2016 Black Marble night lights](astronomy-wallpaper.md#earth-after-sunset).
 Mercury, Mars and Jupiter load the installed historical MESSENGER, Viking/USGS and
-Cassini map products; their limitations remain visible in the picker's About
-notes. The Mercury map is a shaded monochrome mosaic rather than an albedo map,
+Cassini map products. Mars uses the same optional [MOLA terrain lighting](astronomy-science.md#mars-relief)
+as the globe. Terrain rotates with the map and casts shadows towards the
+night side, preserving the spherical silhouette. Without the grid, Viking
+colour remains visible. The Mercury map is a shaded monochrome mosaic rather than an albedo map,
 and Jupiter's clouds describe a historical observation, not current weather.
 The sky uses the shared 4K NASA full-star atlas, with faint constellation figures
 and four procedural nebula landmarks. Its directions remain attached to a distant
@@ -138,8 +140,7 @@ share the standalone globe viewer's cloud patterns. Look for a polar cap
 on Uranus or bright streaks around a dark vortex on Neptune. The clouds,
 grain and crater-like patterns turn with each body. Details fade as they
 shrink below one pixel, reducing shimmer when zooming or orbiting.
-These effects approximate appearance and do not encode measured terrain
-heights or weather.
+These illustrative patterns carry no measured terrain heights or weather.
 
 Image materials use mipmaps and trilinear minification, with analytic texture
 gradients that remain stable at longitude seams and near the poles. This reduces
@@ -201,8 +202,7 @@ invented geographic features, sunspots or named storms. Image colours are
 decoded once; lighting, clouds, rings and atmospheres are combined in linear
 light before one final filmic tone map and display transfer. The Sun, planets
 and surrounding sky use separate display exposure factors. Their simultaneous
-visibility is not a prediction of one camera exposure. This update requires
-no additional images or runtime downloads.
+visibility is not a prediction of one camera exposure. The renderer uses installed files and makes no runtime downloads.
 
 ## Rotation and time
 
@@ -302,7 +302,8 @@ read locally; the harness does not fetch textures.
 Set `SOLAR_SPIN_VIDEO=1` for a fixed-camera, fixed-orbit self-rotation preview
 (three displayed seconds per saved frame), or `PREVIEW_WIDTH=540 PREVIEW_HEIGHT=960` for portrait coverage, or `SOLAR_VIDEO=1`
 to write ninety orbit/zoom preview frames. `SOLAR_NO_EARTH=1`, `SOLAR_NO_CLOUD=1`,
-`SOLAR_NO_NIGHT=1` and `SOLAR_NO_SKY=1` independently verify
+`SOLAR_NO_NIGHT=1`, `SOLAR_NO_SKY=1`, `SOLAR_NO_MARS=1` and
+`SOLAR_NO_MARS_HEIGHT=1` independently verify
 optional-image fallbacks. The saved `focus-*` and `near-*` images use the real
 close-up cameras. The additional `material-closeups` sheet places the production
 material functions on diagnostic spheres for comparison. `SOLAR_BENCH_ONLY=1`

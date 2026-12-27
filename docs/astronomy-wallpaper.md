@@ -673,6 +673,17 @@ override never picks up terrain from a different installation. Setting
 `wallpaper_moon_texture` explicitly disables elevation, including for images
 with transparency. See [lunar lighting limits](astronomy-science.md#lunar-relief).
 
+### Martian valleys
+
+Zoom over Mars and drag the planet until the long equatorial canyon of
+Valles Marineris crosses the light. The globe uses a low, fixed display
+light so a zoom keeps the same shadow direction. In the Solar System
+close-up the light follows the Sun. Both cameras use the optional
+[MOLA elevation grid](astronomy-science.md#mars-relief) beside the
+1440×720 Viking mosaic. If that grid is missing or invalid, the colour
+image still works with smooth spherical lighting. The terrain affects
+shadows and slopes only. The outline and mouse hit area stay spherical.
+
 ### Sky zoom
 
 Scroll over empty sky to narrow or widen the panorama's perspective lens,

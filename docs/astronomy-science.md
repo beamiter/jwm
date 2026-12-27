@@ -242,12 +242,12 @@ clamping. They do not claim a terrain, weather or photometric validation.
 | Mercury | [MESSENGER PIA16298](https://science.nasa.gov/photojournal/a-world-view/) | Monochrome observed surface mosaic; inherited illumination, seams and small polar no-data regions; not calibrated albedo or true colour |
 | Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 historical surface composite; the cloud layer is a separate historical composite, not current weather |
 | Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC colour with lower-resolution polar coverage. A 2019 LOLA elevation grid supplies radial displacement and relief lighting on the Moon globe. |
-| Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical processed global surface mosaic, retained at native resolution; colours and added lighting are not calibrated radiance |
+| Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical colour mosaic with optional [MOLA relief](#mars-relief). Illumination is a display model |
 | Jupiter | [Cassini PIA07782](https://www.jpl.nasa.gov/images/pia07782-cassinis-best-maps-of-jupiter-cylindrical-map/) | Clouds observed in December 2000; a near-visible reconstruction from two filters; historical storm positions |
 | Sky | [NASA SVS 2020 star maps](https://svs.gsfc.nasa.gov/4851/) | Gaia DR2 faint stars plus Hipparcos/Tycho foreground; a distant catalogue panorama, not a navigable stellar volume |
 | Sun, Venus, Saturn, Uranus, Neptune | Explicitly simplified material | No globally measured default cloud/surface map is supplied; analytic optical layers and broad cloud reflectance are display approximations, not observed activity or terrain |
 
-The new Mercury and Mars assets retain their original JPEG bytes. Jupiter's
+The Mercury and Mars colour maps retain their original JPEG bytes. Jupiter's
 original 3601 × 1801 latitude/longitude grid is resampled once over its full
 domain to 3600 × 1800 for the exact 2:1 decoder contract. It is not enlarged,
 cropped, flipped or supplied with synthetic detail. The attribution file
@@ -261,6 +261,25 @@ excluded from observed materials. An image hosted by a scientific institution
 still needs its own provenance check. Likewise, Venus radar surface imagery
 would require a labelled radar mode; it cannot serve as visible-light cloud
 colour through an opaque atmosphere.
+
+### Mars relief
+
+The globe and perspective camera use the same [registered MOLA map](../assets/astronomy/README.md#mars-relief).
+The map keeps the original 5760 × 2880 grid when the device permits. Height
+differences use 120 metres per code and a reference radius of 3389.5 km.
+An east–west and north–south difference gives the local surface normal.
+The sampling baseline widens with distance and corrects for converging
+meridians. Slope lighting fades at the pole, the silhouette and unresolved
+scales. Near the terminator, up to seven filtered samples towards the Sun
+estimate the local horizon, including curvature. The effective solar
+half-angle uses a representative distance of 1.524 au. A 12% contribution
+from lighting the smooth sphere approximates diffuse daylight in shadow.
+
+The globe uses a fixed oblique display light in camera coordinates. The
+solar system uses the direction to the Sun and rotates the elevation field
+with Viking colour. The model leaves the silhouette and pointer intersection
+spherical. It cannot resolve sub-grid relief or reconstruct current dust
+conditions. Baked illumination in the historical mosaic can remain visible.
 
 ### Lunar relief
 
@@ -484,7 +503,7 @@ move has no physical interpretation.
 
 The renderer approximates twilight scattering above Earth's shadow, airglow
 on the night limb and phase-dependent Earthshine on the lunar surface.
-Shadows close to the lunar terminator sample the installed elevation grid.
+Shadows close to the lunar and Martian terminators sample their elevation grids.
 Fine solar granulation, contrast in the cloud belts and the brightness
 variations across Saturn's rings depend on how much detail a pixel can resolve.
 These effects change the displayed light and leave the source maps intact.
