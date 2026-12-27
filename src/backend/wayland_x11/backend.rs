@@ -5,6 +5,7 @@ use crate::backend::api::{
     OutputOps, PropertyOps, RenderScheduler, SystemUiOverlay, WindowOps,
 };
 use crate::backend::common_define::WindowId;
+use crate::backend::compositor_common::screenshot;
 use crate::backend::error::BackendError;
 use crate::backend::wayland::nested::{self, Host, NestedState, pop_pending_event};
 use crate::backend::wayland::state::JwmWaylandState;
@@ -64,7 +65,7 @@ pub struct WaylandX11Backend {
     /// Stable identity keeps a static lock shield damage-free.
     lock_shield_id: Id,
     needs_render: bool,
-    screenshot_requests: crate::backend::compositor_common::screenshot::ScreenshotQueue,
+    screenshot_requests: screenshot::ScreenshotQueue,
 
     input_ops: wayland_dummy_ops::SharedInputOps,
     key_ops: wayland_key_ops::BindingAwareKeyOps,
@@ -417,41 +418,7 @@ impl BackendDiagnostics for WaylandX11Backend {
 }
 impl CompositorControl for WaylandX11Backend {}
 impl CompositorMedia for WaylandX11Backend {
-    fn take_screenshot_to_file(&mut self, path: &std::path::Path) -> Result<bool, BackendError> {
-        self.screenshot_requests
-            .request_full(path.to_path_buf().into())
-            .map_err(|error| BackendError::Message(error.to_string()))?;
-        self.needs_render = true;
-        Ok(true)
-    }
-    fn take_screenshot_region_to_file(
-        &mut self,
-        path: &std::path::Path,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-    ) -> Result<bool, BackendError> {
-        self.screenshot_requests
-            .request_region(path.to_path_buf().into(), x, y, width, height)
-            .map_err(|error| BackendError::Message(error.to_string()))?;
-        self.needs_render = true;
-        Ok(true)
-    }
-    fn take_screenshot_to_memory(
-        &mut self,
-        target: crate::backend::compositor_common::screenshot::ScreenshotMemorySender,
-    ) -> Result<bool, BackendError> {
-        self.screenshot_requests
-            .request_full(
-                crate::backend::compositor_common::screenshot::ScreenshotDestination::Memory(
-                    target,
-                ),
-            )
-            .map_err(|error| BackendError::Message(error.to_string()))?;
-        self.needs_render = true;
-        Ok(true)
-    }
+    crate::backend::wayland::capture::screenshot_methods!();
 }
 impl CompositorWorkspaceEffects for WaylandX11Backend {
     nested::expose_effects!();
