@@ -881,18 +881,19 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     vec3 from_light=closest-light_centre;
     float axial=dot(from_light,direction);
     vec2 falloff=vec2(1.0+18.0*dot(from_light,from_light),36.0*axial);
-    // Keep the sampling lattice centred at closest approach, including
+    // Normally centre the sampling lattice at closest approach, including
     // grazing chords. Moving the first sample with the sphere's edge would
     // sweep rings through thin shock fronts as the camera turns.
     const int max_samples=24;
     const float cells_per_radius=float(max_samples)*0.5;
     const float stride=1.0/cells_per_radius;
+    const float cluster_frequency=77.0;
     vec3 transmission=vec3(1.0);
     vec3 emission=vec3(0.0);
     // Convert the 50-degree camera to a model-space pixel footprint once.
     float angular_pixel=0.932615316/max(resolution.y,1.0);
     if (motion_pass==1) angular_pixel*=motion_rect.w/motion_grid.y;
-    float front_offset=0.0, colour_lod=0.0;
+    float front_offset=0.0, colour_lod=0.0, cluster_blur=0.0;
     vec3 front=vec3(0.0);
     vec4 colour_rect=vec4(0.0);
     vec2 density=vec2(1.0);
@@ -905,6 +906,15 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float pixel=angular_pixel*length_scale;
         front=nebula_front(closest,direction,closest_t,pixel,target,colour_rect,size,front_offset);
         colour_lod=clamp(log2(max(1.0,pixel*closest_t*size.y*0.5)),0.0,3.0);
+        if (disc) {
+            // Grazing cells can span twenty knots along the long axis.
+            // Filter only the diffuse material over part of that length.
+            // Point sources and the thin photographed front keep their
+            // own footprints, independent of the volume step.
+            cluster_blur=smoothstep(7.5,15.0,cluster_frequency*stride*length_scale);
+            float texels=length(size*direction.xy)*(0.43*stride);
+            colour_lod=max(colour_lod,2.4*cluster_blur*smoothstep(3.0,14.0,texels));
+        }
         // A 12-texel guard keeps the diffuse taps clear at level 3 on
         // downsampled atlases too. Inset the rect just once per ray.
         vec2 guard=min(vec2(0.49),12.0/size)*colour_rect.zw;
@@ -940,13 +950,29 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     float space=margin*shortest;
     bool wide=embedded_sources && deep_sky_mapped && halo2>=gap*gap
            && halo2+half_depth*half_depth>=space*space;
-    limit=wide ? ceil(limit) : floor(limit+0.5);
-    // An eye inside the cloud can still see a partial first cell.
-    float first=closest_t<half_interval ? floor(-closest_t*cells_per_radius) : -limit;
+
+    // Inside a galaxy the closest point shifts by several cells across
+    // the frame, sweeping concentric bands through nearby dust. Anchor
+    // the depth lattice to the eye here and ease back outside the disc.
+    // The bounded half-angle correction flattens the first few samples
+    // towards a plane without the divergent secant of a grazing ray.
+    float shift=0.0;
+    if (resolved && disc) {
+        float radius=length(scaled_origin);
+        float cosine=clamp(closest_t/max(radius,0.001),0.0,1.0);
+        float curve=0.25*(1.0-cosine)/(1.0+cosine);
+        shift=(radius-closest_t+curve)*(1.0-smoothstep(0.95,1.5,radius));
+    }
+    // Move both bounds with the phase. Even a diameter touches at most
+    // 24 cells (2*sqrt(0.90)*12 < 23 plus a partial first cell).
+    float advance=shift*cells_per_radius;
+    float first=wide ? -ceil(limit+advance) : -floor(limit+advance+0.5);
+    limit=wide ? ceil(limit-advance) : floor(limit-advance+0.5);
+    if (closest_t<half_interval) first=floor((-closest_t-shift)*cells_per_radius);
     for (int sample_index=0; sample_index<max_samples; ++sample_index) {
         float cell=first+float(sample_index);
         if (cell>=limit) break;
-        float end=(cell+1.0)*stride;
+        float end=(cell+1.0)*stride+shift;
         // When inside the gas, integrate only the visible part of the
         // nearest cell. Cells beyond the sphere fade continuously to zero.
         float span=clamp(end+closest_t,0.0,stride);
@@ -989,8 +1015,9 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
                 // Recover the mean before the knots shrink below a pixel.
                 vec3 physical=q*extent;
                 float radius2=dot(physical,physical);
-                float clusters=nebula_noise(physical*77.0);
-                float visibility=1.0-smoothstep(0.35,1.0,angular_pixel*length_scale*(closest_t+offset)*77.0);
+                float clusters=nebula_noise(physical*cluster_frequency);
+                float visibility=1.0-smoothstep(0.35,1.0,angular_pixel*length_scale*(closest_t+offset)*cluster_frequency);
+                visibility*=1.0-0.76*cluster_blur;
                 illumination*=mix(1.0,0.49+clusters*clusters*1.83,visibility);
                 illumination+=vec3(72.0,61.0,48.0)*exp2(-radius2*330.0);
             }

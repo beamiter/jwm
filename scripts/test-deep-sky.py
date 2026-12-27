@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -76,6 +77,19 @@ def encoded_credit(channel):
     v = channel / 255
     linear = v * (v * (v * .305306011 + .682171111) + .012522878)
     return round(255 * (.65 * linear)**(1 / 2.2))
+
+
+def disc_ripple(frame):
+    # Looking along the long axis, depth bands trace ellipses with the
+    # volume's 0.78 depth/height ratio. Average around each ellipse to
+    # suppress stars, then reject broad gradients by second differencing.
+    pixels = frame.convert("L").load()
+    w, h = frame.size
+    arc = [(math.cos(i * math.tau / 768), 0.78 * math.sin(i * math.tau / 768))
+           for i in range(768)]
+    profile = [statistics.mean(pixels[int(w/2 + r*x), int(h/2 + r*y)] for x, y in arc)
+               for r in range(24, 230)]
+    return statistics.pstdev(a + c - 2*b for a, b, c in zip(profile, profile[4:], profile[8:]))
 
 
 targets = json.loads((ROOT / "assets/astronomy/deep-sky-catalog.json").read_text())
@@ -284,6 +298,18 @@ for es in (False, True):
         rows.append({"target": target["id"], "fov_degrees": fov, "distance_ly": distance,
                      "mean_source_detail_difference": detail,
                      "mean_source_palette_difference": difference, "observer_difference": depth})
+        # The fitted side views stay outside the discs. Fly into each one
+        # before looking across it. A flat or black frame has no ripples
+        # either, so also require a luminous centre and visible structure.
+        if target["id"] in ("andromeda", "triangulum"):
+            eye_distance = 2.12 if target["id"] == "andromeda" else 1.30
+            interior = render(index, fov, orbit=math.pi / 2, distance=eye_distance)
+            interior.save(args.output / f"{api}-{target['id']}-inside.png")
+            centre = ImageStat.Stat(interior.crop((W//4, H//5, 3*W//4, 4*H//5)).convert("L"))
+            assert 40 < centre.mean[0] < 115 and centre.stddev[0] > 15, (api, target["id"], "flat disc")
+            ripple = disc_ripple(interior)
+            assert ripple < 0.95, (api, target["id"], "concentric dust bands", ripple)
+            rows[-1]["disc_ripple"] = ripple
     # Turn each credit strip white. The gas must never sample a letter
     # or its backing, even in Andromeda's very short image rectangle.
     patch = gl("glTexSubImage2D", None, [U, I, I, I, I, I, U, U, P])
