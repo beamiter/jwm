@@ -592,6 +592,18 @@ def run_case(binary, backend, work, children):
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2024-02-29", "calendar arithmetic")
 
+    for expression, expected in [
+        ("2024-02-29 + 1y", "2025-02-28"),
+        ("2024-01-31 + 1 month", "2024-02-29"),
+        ("2024-03-01 + 1 weekday", "2024-03-04"),
+        ("2024-03-01 - 1wd", "2024-02-29"),
+    ]:
+        xdo("key", "alt+r")
+        wait(lambda: panel() == "launcher", "date offset")
+        xdo("type", "--clearmodifiers", "--delay", 35, "date: " + expression)
+        xdo("key", "Return")
+        wait(lambda: not panel() and newest() == expected, expression)
+
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "world clock")
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2025-03-09 02:30 New York to Tokyo")

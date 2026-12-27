@@ -456,20 +456,41 @@ date or count the days between two dates. Use `today`, `tomorrow` or
 | Query | Text copied with Enter |
 | --- | --- |
 | `date: 2026-09-01 + 2 weeks` | `2026-09-15` |
+| `日期：２０２４－０３－０７减１个星期` | `2024-02-29` |
 | `日期：２０２４－０３－０１减１天` | `2024-02-29` |
+| `date: 2024-01-31 + 1 month` | `2024-02-29` |
+| `日期：２０２４－０２－２９减１年` | `2023-02-28` |
+| `date: 2024-03-01 + 1 weekday` | `2024-03-04` |
+| `日期：２０２４－０３－０３减１个工作日` | `2024-03-01` |
 | `date: 2026-09-01 to 2026-10-01` | `30` |
 | `日期：明天到今天` | `-1` |
 
-Use `+` or `-` (`加`, `减`) with a whole number of days (`d`, `day`, `days`,
-`天`, `日`) or weeks (`w`, `week`, `weeks`, `周`, `星期`). For a range, put
-`to` between spaces, or use `到` or `至`. The result counts calendar days
-from the first date to the second, so identical dates give zero and an
+Use `+` or `-` (`加`, `减`) with a whole number and one unit. Full-width
+digits, operators and letters work too.
+
+- **Days and weeks** accept `d`, `day`, `days`, `天`, `日` and
+  `w`, `week`, `weeks`, `周`, `星期`, `个星期`.
+- **Months and years** accept `mo`, `month`, `months`, `月`, `个月` and
+  `y`, `yr`, `year`, `years`, `年`. The result keeps the day of the month
+  when possible. January 31 plus one month lands on the last day of
+  February. Adding two months to January 31 lands on March 31.
+- **Weekdays** accept `wd`, `工作日`, `个工作日` and the singular or plural forms
+  of `weekday`, `workday` and `business day`. Counting starts after or before
+  the given date. From Saturday or Sunday, adding one weekday gives Monday and
+  subtracting one gives Friday. Zero keeps the original date. Only
+  Monday through Friday count, including public holidays. Weekend
+  make-up workdays are skipped.
+
+For a range, put `to` between spaces, or use `到` or `至`. The result counts
+calendar days from the first date to the second, so identical dates give zero and an
 earlier end date gives a negative number. A 23-hour or 25-hour day
 still counts as one day.
 
 On a wide screen the preview shows weekdays and ISO weeks. A single
-date also shows the day of the year and quarter. On a narrow screen
-the weekday appears beside the date. Click the answer or press `Enter`
+date also shows the day of the year and quarter. For month, year and
+weekday shifts, compare the requested offset with the calendar days
+between the dates. On a narrow screen the weekday appears beside the
+date. Click the answer or press `Enter`
 to copy only the date or signed day count. An unfinished query, invalid
 date or result outside years 0001–9999 shows a hint and leaves the
 clipboard unchanged. Press `Ctrl+U` to clear the query.
@@ -487,6 +508,10 @@ before the source unit supplies the quantity.
 | `2 lb to g` | 907.18474 g |
 | `＝９８．６℉转摄氏度` | 37 °C |
 | `1.5 hours in minutes` | 90 min |
+| `1小时30分转秒` | 5400 s |
+| `5 ft 10 in to cm` | 177.8 cm |
+| `1 GiB 512 MiB to MiB` | 1536 MiB |
+| `1 m3 2 L to L` | 1002 L |
 | `2^10 MiB → GiB` | 1 GiB |
 | `90 km/h to m/s` | 25 m/s |
 | `60 mph转公里/小时` | 96.56064 km/h |
@@ -494,6 +519,13 @@ before the source unit supplies the quantity.
 | `144 in2 in square feet` | 1 ft² |
 | `2^3 ft^3 to L` | 226.534772736 L |
 | `2.5升转立方厘米` | 2500 cm³ |
+
+For durations, lengths, mass, volume and bytes, enter multiple decimal
+amounts in descending unit size. Spaces are optional. For example,
+`1h30min` and `1 h 30 min` both represent 1.5 hours. A leading sign
+applies to the entire amount, so `-1h15min to min` gives −75. Use one
+kind of quantity and each unit size only once. For arithmetic, put the
+expression before a single unit, as in `(1 + 15/60) h to min`.
 
 The answer appears in place of the list. Click it or press `Enter` to
 copy the number alone, ready for a spreadsheet. Typing keeps the
@@ -513,7 +545,7 @@ original quantity for each unit and marks rounded equivalents with `≈`.
 | Speed | m/s, km/h, mph, ft/s, kn |
 | Mass | mg, g, kg, oz, lb |
 | Temperature | C, F, °C, °F, K |
-| Duration | ms, s, min, h, d |
+| Duration | ms, s, min, h, d, wk (7 days) |
 | Bytes | B, kB, MB, GB, TB, KiB, MiB, GiB, TiB |
 
 Type `m2`, `m^2` or `m²` for square metres, and `ft3`, `ft^3` or `ft³`
