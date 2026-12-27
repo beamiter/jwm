@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Run inside xvfb-run and dbus-run-session, with isolated library state."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ import tempfile
 import time
 import pyatspi
 from gi.repository import Gio, GLib
+from restart_receipt import snapshot
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
@@ -459,10 +461,22 @@ os.execv(real, [real, *sys.argv[1:]])
         saved_cursor = queue_state()[1]
         call("org.mpris.MediaPlayer2","Quit")
         assert process.wait(timeout=5) == 0
+        # Capture one closed-process snapshot; retain the original pre-Quit
+        # cursor, exact restart, source, position and equality gates.
+        restart_database = root / "state/jwm/music/library.sqlite3"
+        closed = snapshot(restart_database, queue_second)
+        observed_queue = None
         process = subprocess.Popen([str(binary_dir / "jwm-music")], env=environment,stdout=log,stderr=log)
-        wait(lambda all_nodes: any("▶ Queue Second" in node.name for node in all_nodes))
-        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused" and 1_400_000<=property_value("Position").unpack()<=1_800_000)
-        assert queue_state() == (2,saved_cursor)
+        try:
+            wait(lambda all_nodes: any("▶ Queue Second" in node.name for node in all_nodes))
+            media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused" and 1_400_000<=property_value("Position").unpack()<=1_800_000)
+            observed_queue = queue_state()
+            assert observed_queue == (2,saved_cursor)
+        finally:
+            print("MUSIC_RESTART_RECEIPT", json.dumps({
+                "pre_quit_cursor": saved_cursor, "closed": closed,
+                "asserted_queue": observed_queue, "reopened": snapshot(restart_database, queue_second),
+            }, sort_keys=True), flush=True)
         def checkpoint():
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
                 return database.execute("SELECT queue_id,position_us,state FROM queue_playback").fetchone()

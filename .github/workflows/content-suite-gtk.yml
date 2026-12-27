@@ -158,6 +158,7 @@ jobs:
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
           set -o pipefail
+          /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_restart_receipt.py -v
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \
             2>&1 | tee artifacts/content-suite/music-gtk.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/lyrics-smoke.py \
