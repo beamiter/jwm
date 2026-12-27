@@ -28,29 +28,62 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Verify paired and original observer contracts
+        id: contracts
         run: |
           git fetch --depth 1 origin 8f66608876021fa7f69d801789770d4d99ff2d97
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_music_render_pair.py -v
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_music_render_probe.py -v
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_query_pair_receipt.py -v
       - name: Install native desktop dependencies
+        id: native-deps
         timeout-minutes: 8
         run: |
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x \
-            xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi
-      - name: Exercise native row identity and fallback paths
+            xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi gdb
+      - name: Build native row identity test binary
+        id: row-build
         run: |
-          set -o pipefail
+          set -euo pipefail
           root="$RUNNER_TEMP/music-render-pair"
           mkdir -p "$root"
-          G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked \
-            --manifest-path crates/jwm_music/Cargo.toml --features gtk-app --bin jwm-music \
-            -- --ignored --exact tests::native_library_reuses_only_top_identical_snapshot --nocapture --test-threads=1 \
-            2>&1 | tee "$root/row-identity.log"
+          cargo test --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app --bin jwm-music \
+            --no-run --message-format=json > "$root/row-build.jsonl"
+          bin="$(python3 -c 'import json,sys; v=[r["executable"] for line in open(sys.argv[1]) if (r:=json.loads(line)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-music" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$root/row-build.jsonl")"
+          test -x "$bin"
+          printf '%s\n' "$bin" > "$root/row-binary.txt"
+      - name: Exercise original default-renderer row identity with crash backtrace
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/music-render-pair"
+          bin="$(cat "$root/row-binary.txt")"
+          # Preserve the original renderer and fatal-critical gate. A crash
+          # remains a failure; capture its stack once, not a silent retry.
+          G_DEBUG=fatal-criticals timeout --kill-after=5s 90s dbus-run-session -- xvfb-run -a \
+            gdb --batch --return-child-result -ex 'set disable-randomization off' \
+            -ex 'set debuginfod enabled off' -ex run \
+            -ex 'python gdb.execute("thread apply all bt 12") if gdb.selected_inferior().threads() else None' \
+            --args "$bin" --ignored --exact tests::native_library_reuses_only_top_identical_snapshot \
+            --nocapture --test-threads=1 2>&1 | tee "$root/row-identity.log"
           grep -F '1 passed; 0 failed; 0 ignored' "$root/row-identity.log"
           grep -F 'MUSIC_LIBRARY_REUSE 50 stable rows' "$root/row-identity.log"
+      - name: Exercise identical row identity gate on the matched X11 Cairo renderer
+        if: ${{ !cancelled() && steps.row-build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/music-render-pair"
+          bin="$(cat "$root/row-binary.txt")"
+          # Same native renderer as the existing mapped queue fixture and
+          # both measured applications. This does not excuse default failure.
+          GDK_BACKEND=x11 GSK_RENDERER=cairo G_DEBUG=fatal-criticals \
+            timeout --kill-after=5s 90s dbus-run-session -- xvfb-run -a \
+            "$bin" --ignored --exact tests::native_library_reuses_only_top_identical_snapshot \
+            --nocapture --test-threads=1 2>&1 | tee "$root/row-identity-cairo.log"
+          grep -F '1 passed; 0 failed; 0 ignored' "$root/row-identity-cairo.log"
+          grep -F 'MUSIC_LIBRARY_REUSE 50 stable rows' "$root/row-identity-cairo.log"
       - name: Build exact baseline and candidate with passive observers
+        id: pair-build
+        if: ${{ !cancelled() && steps.contracts.outcome == 'success' && steps.native-deps.outcome == 'success' && steps.row-build.outcome == 'success' }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/music-render-pair"
@@ -72,6 +105,7 @@ jobs:
           if cmp -s "$root/baseline-target/release/jwm-music" "$root/candidate-target/release/jwm-music"; then exit 1; fi
           rustc --version | tee "$root/toolchain.txt"
       - name: Compare exact result publication in twelve private X11 sessions
+        if: ${{ !cancelled() && steps.pair-build.outcome == 'success' }}
         timeout-minutes: 12
         run: |
           set -euo pipefail
@@ -97,6 +131,7 @@ jobs:
           name: music-render-pair-${{ github.sha }}
           path: |
             ${{ runner.temp }}/music-render-pair/row-identity.log
+            ${{ runner.temp }}/music-render-pair/row-identity-cairo.log
             ${{ runner.temp }}/music-render-pair/receipt-*.json
             ${{ runner.temp }}/music-render-pair/receipt-*.log
             ${{ runner.temp }}/music-render-pair/summary.json
