@@ -110,6 +110,26 @@ def first_decode(trace):
             "decode_resize_us": decode + resize, **intervals}
 
 
+# These are serial intervals of the external observer, not exclusive
+# product computation stages. The app can render while each is running.
+OBSERVER = ("input", "discovery", "ownership", "pixel_poll")
+
+
+def observer_receipt(portion, sample, cold):
+    records = [r for r in portion if r["event"] == "observer"]
+    if len(records) != 1:
+        raise ValueError("missing or duplicated external observer receipt")
+    record = records[0]
+    if (record.get("mode"), record.get("body")) != (sample["mode"], sample["body"]):
+        raise ValueError("observer receipt does not identify the initial sample")
+    values = [record.get(name + "_ns") for name in OBSERVER]
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("invalid external observer interval")
+    if not math.isclose(sum(values) / 1e6, cold, rel_tol=0, abs_tol=1e-6):
+        raise ValueError("external observer intervals do not sum to the sample")
+    return {f"observer_{name}_ns": value for name, value in zip(OBSERVER, values)}
+
+
 def receipt(report, manifest, binary_sha, layout):
     rows = [json.loads(line) for line in (report / "events.jsonl").read_text().splitlines()]
     if not rows or rows[-1] != {"event": "status", "status": "passed"}:
@@ -140,7 +160,8 @@ def receipt(report, manifest, binary_sha, layout):
         cold = measured[0]["elapsed_ms"]
         if not isinstance(cold, (float, int)) or not math.isfinite(cold) or cold <= 0:
             raise ValueError("invalid cold sample")
-        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text())})
+        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text()),
+                        **observer_receipt(portion, measured[0], cold)})
     return samples
 
 
@@ -173,6 +194,12 @@ def summary(root):
             for stage in ("decode", "resize", *INTERVALS):
                 values = sorted(row[f"{stage}_us"] / 1000 for row in samples)
                 result[layout][variant][f"{stage}_ms"] = {
+                    "p50": statistics.median(values),
+                    "p95": values[math.ceil(.95 * len(values)) - 1],
+                }
+            for stage in OBSERVER:
+                values = sorted(row[f"observer_{stage}_ns"] / 1e6 for row in samples)
+                result[layout][variant][f"observer_{stage}_ms"] = {
                     "p50": statistics.median(values),
                     "p95": values[math.ceil(.95 * len(values)) - 1],
                 }

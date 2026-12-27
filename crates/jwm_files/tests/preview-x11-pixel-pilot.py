@@ -428,11 +428,22 @@ def measure(binary, fixture, trials, scenario, emit, report):
                 emit("gesture", trial=trial, mode=mode, body=first["name"])
                 start = time.monotonic_ns()
                 key("space")
+                key_returned = time.monotonic_ns()
                 preview = poll(lambda: find_window(r"^JWM Files · Preview$"), "Preview")
+                window_found = time.monotonic_ns()
                 if int(xdo("getwindowpid", str(preview))) != pid:
                     raise RuntimeError("Preview is not owned by the pilot process")
+                owner_verified = time.monotonic_ns()
                 stamp = wait_pixels(exposure, preview, first["center_rgb"])
                 sample(mode, trial, first, start, stamp)
+                if scenario == "large":
+                    # Observe the existing commands; no extra input, X11
+                    # calls or waits before the successful pixel sample.
+                    emit("observer", mode=mode, trial=trial, body=first["name"],
+                         input_ns=key_returned-start,
+                         discovery_ns=window_found-key_returned,
+                         ownership_ns=owner_verified-window_found,
+                         pixel_poll_ns=stamp-owner_verified)
                 if scenario in ("large", "rewrite"):
                     check_window_bars(exposure, preview, first)
                 xdo("windowfocus", "--sync", str(preview))

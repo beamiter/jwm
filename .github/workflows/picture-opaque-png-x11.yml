@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/picture-opaque-png-x11.yml'
       - 'crates/jwm_files/tests/preview-png-paired.py'
+      - 'crates/jwm_files/tests/preview-x11-pixel-pilot.py'
       - 'crates/jwm_files/tests/test-preview-png-paired.py'
       - 'crates/jwm_content_image/src/fit.rs'
 

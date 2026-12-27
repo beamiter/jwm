@@ -79,7 +79,8 @@ class PngPaired(unittest.TestCase):
             def sample(w, h):
                 return {"ms": 50, "output": [w, h], "decode_us": 10,
                         "resize_us": 20, "decode_resize_us": 30,
-                        **{name + "_us": 100 for name in paired.INTERVALS}}
+                        **{name + "_us": 100 for name in paired.INTERVALS},
+                        **{f"observer_{name}_ns": 12_500_000 for name in paired.OBSERVER}}
             valid = [sample(768, 432)] * 3
             with patch.object(paired, "receipt", return_value=valid):
                 summary = paired.summary(root)
@@ -90,6 +91,8 @@ class PngPaired(unittest.TestCase):
                 self.assertEqual(v["resize_ms"], {"p50": .02, "p95": .02})
                 for stage in paired.INTERVALS:
                     self.assertEqual(v[stage + "_ms"], {"p50": .1, "p95": .1})
+                for stage in paired.OBSERVER:
+                    self.assertEqual(v[f"observer_{stage}_ms"], {"p50": 12.5, "p95": 12.5})
             for wrong in ([sample(480, 270)] * 3, [sample(769, 432)] * 3):
                 with patch.object(paired, "receipt", return_value=wrong):
                     with self.assertRaises(ValueError):
@@ -97,6 +100,23 @@ class PngPaired(unittest.TestCase):
             with patch.object(paired, "receipt", return_value=[valid[0], valid[1], sample(960, 540)]):
                 with self.assertRaises(ValueError):
                     paired.summary(root)
+
+    def test_observer_receipt_is_exact_nonnegative_and_scoped(self):
+        sample = dict(mode="fresh-large", body="03-large-opaque.png")
+        valid = dict(event="observer", **sample, input_ns=5_000_000,
+                     discovery_ns=15_000_000, ownership_ns=5_000_000,
+                     pixel_poll_ns=25_000_000)
+        self.assertEqual(paired.observer_receipt([valid], sample, 50),
+                         {"observer_input_ns": 5_000_000,
+                          "observer_discovery_ns": 15_000_000,
+                          "observer_ownership_ns": 5_000_000,
+                          "observer_pixel_poll_ns": 25_000_000})
+        for records in ([], [valid, valid], [dict(valid, body="wrong.png")],
+                        [dict(valid, mode="away")], [dict(valid, input_ns=-1)],
+                        [dict(valid, input_ns=True)], [dict(valid, input_ns=1.5)],
+                        [dict(valid, pixel_poll_ns=24_999_000)]):
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                paired.observer_receipt(records, sample, 50)
 
     def test_receipt_rejects_missing_image_and_trial(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,6 +134,10 @@ class PngPaired(unittest.TestCase):
                 for mode, body in (("fresh-large", image["name"]), ("away", "04-yellow.png"),
                                    ("revisit-large", image["name"])):
                     rows.append(dict(event="sample", mode=mode, body=body, trial=i, elapsed_ms=50))
+                    if mode == "fresh-large":
+                        rows.append(dict(event="observer", mode=mode, body=body, trial=i,
+                                         input_ns=5_000_000, discovery_ns=15_000_000,
+                                         ownership_ns=5_000_000, pixel_poll_ns=25_000_000))
                 rows.append(dict(event="verified_cache_hit", trial=i, body=image["name"]))
                 (report / f"trial-{i}.stderr").write_text(trace())
             rows.append(dict(event="status", status="passed"))
