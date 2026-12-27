@@ -1507,11 +1507,18 @@ impl Jwm {
             });
             if self.features.system_ui.has_meeting() {
                 let arrows = |mods| !bound(keys::KEY_Left, mods) && !bound(keys::KEY_Right, mods);
+                let pages = |mods| !bound(keys::KEY_Page_Up, mods) && !bound(keys::KEY_Page_Down, mods);
                 if arrows(Mods::empty()) {
-                    parts.hint.push_str("    ← / →  15 min");
+                    parts.hint.push_str("    ←/→  15 min");
                 }
                 if arrows(Mods::SHIFT) {
-                    parts.hint.push_str("    Shift + ← / →  1 hour");
+                    parts.hint.push_str("    Shift+←/→  1 h");
+                }
+                if pages(Mods::empty()) {
+                    parts.hint.push_str("    PgUp/PgDn  day");
+                }
+                if pages(Mods::SHIFT) {
+                    parts.hint.push_str("    Shift+PgUp/PgDn  week");
                 }
                 if !bound(keys::KEY_Home, Mods::empty()) {
                     parts.hint.push_str("    Home  Reset");
@@ -4836,10 +4843,15 @@ impl Jwm {
             ) && self.features.system_ui.selected_date().is_some();
             let notice_action_key =
                 keysym == keys::KEY_F4 && self.features.system_ui.is_notification_center();
-            let meeting_action_key =
-                matches!(keysym, keys::KEY_Left | keys::KEY_Right | keys::KEY_Home)
-                    && (clean_state - Mods::SHIFT).is_empty()
-                    && self.features.system_ui.has_meeting();
+            let meeting_action_key = matches!(
+                keysym,
+                keys::KEY_Left
+                    | keys::KEY_Right
+                    | keys::KEY_Home
+                    | keys::KEY_Page_Up
+                    | keys::KEY_Page_Down
+            ) && (clean_state - Mods::SHIFT).is_empty()
+                && self.features.system_ui.has_meeting();
             let workspace_action_key =
                 keysym == keys::KEY_F2 && self.features.system_ui.is_tags_overview();
             if !locked
@@ -4888,16 +4900,16 @@ impl Jwm {
             }
             if meeting_action_key {
                 use crate::backend::api::MeetingAction;
-                let action = match keysym {
-                    keys::KEY_Left => MeetingAction::Earlier,
-                    keys::KEY_Right => MeetingAction::Later,
-                    _ => MeetingAction::Reset,
+                let ui = &mut self.features.system_ui;
+                let shift = clean_state.contains(Mods::SHIFT);
+                let changed = match keysym {
+                    keys::KEY_Left => ui.adjust_meeting(MeetingAction::Earlier, shift),
+                    keys::KEY_Right => ui.adjust_meeting(MeetingAction::Later, shift),
+                    keys::KEY_Page_Up => ui.adjust_meeting_days(if shift { -7 } else { -1 }),
+                    keys::KEY_Page_Down => ui.adjust_meeting_days(if shift { 7 } else { 1 }),
+                    _ => ui.adjust_meeting(MeetingAction::Reset, false),
                 };
-                if self
-                    .features
-                    .system_ui
-                    .adjust_meeting(action, clean_state.contains(Mods::SHIFT))
-                {
+                if changed {
                     self.sync_system_ui(backend);
                 }
                 return Ok(());
@@ -11716,6 +11728,113 @@ mod tests {
             false,
         );
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn meeting_page_keys_step_local_dates_and_home_undoes_mixed_moves() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        let query = "time: 2026-03-07 09:00 New York to London, Tokyo";
+        for ch in query.chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let initial = jwm.features.system_ui.computed_result().unwrap().to_owned();
+        let locks = Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, expected, heading) in [
+            (keys::KEY_Page_Down, locks, "03-08 09:00 -04:00", "+23 h"),
+            (
+                keys::KEY_Page_Up,
+                locks,
+                "03-07 09:00 -05:00",
+                "Meeting planner",
+            ),
+            (
+                keys::KEY_Page_Down,
+                locks | Mods::SHIFT,
+                "03-14 09:00 -04:00",
+                "+167 h",
+            ),
+            (
+                keys::KEY_Right,
+                locks,
+                "03-14 09:15 -04:00",
+                "+167 h 15 min",
+            ),
+            (
+                keys::KEY_Page_Up,
+                Mods::SHIFT,
+                "03-07 09:15 -05:00",
+                "+15 min",
+            ),
+            (
+                keys::KEY_Page_Down,
+                locks,
+                "03-08 09:15 -04:00",
+                "+23 h 15 min",
+            ),
+            (
+                keys::KEY_Home,
+                locks,
+                "03-07 09:00 -05:00",
+                "Meeting planner",
+            ),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            let ui = &jwm.features.system_ui;
+            assert_eq!(ui.search_query(), Some(query));
+            assert!(ui.computed_result().unwrap().contains(expected));
+            assert!(ui.overlay_parts().title.starts_with(heading));
+        }
+        assert_eq!(
+            jwm.features.system_ui.computed_result(),
+            Some(initial.as_str())
+        );
+    }
+
+    #[test]
+    fn meeting_page_keys_leave_an_unavailable_plan_intact_and_yield_to_bindings() {
+        use crate::jwm::types::WMKey;
+        for (start, key, mods) in [
+            (
+                "2026-03-07 02:30 New York",
+                keys::KEY_Page_Down,
+                Mods::empty(),
+            ),
+            ("2026-11-08 01:30 New York", keys::KEY_Page_Up, Mods::SHIFT),
+            ("2099-12-30 21:00 UTC", keys::KEY_Page_Down, Mods::empty()),
+        ] {
+            let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+            jwm.features.system_ui = repeat_test_launcher();
+            let query = format!("time: {start} to London, Tokyo");
+            for ch in query.chars() {
+                jwm.features.system_ui.push_char(ch);
+            }
+            let original = jwm.features.system_ui.computed_result().unwrap().to_owned();
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            let ui = &jwm.features.system_ui;
+            assert!(ui.overlay_parts().title.starts_with("Plan unchanged"));
+            assert_eq!(ui.computed_result(), Some(original.as_str()));
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_Home,
+                Mods::empty(),
+                false,
+            );
+            assert_eq!(
+                jwm.features.system_ui.overlay_parts().title,
+                "Meeting planner"
+            );
+            jwm.key_bindings.push(WMKey::new(
+                mods,
+                key,
+                Some(Jwm::app_launcher),
+                WMArgEnum::Int(0),
+            ));
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            assert!(!jwm.features.system_ui.is_active());
+        }
     }
 
     #[test]

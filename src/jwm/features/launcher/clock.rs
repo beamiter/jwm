@@ -37,6 +37,22 @@ fn checked_time(dt: DateTime<FixedOffset>) -> Result<DateTime<FixedOffset>, &'st
 }
 
 impl ClockAnswer {
+    /// A local day need not last 24 hours. Resolve only the destination
+    /// date in the source city. The displayed offset already disambiguates
+    /// the starting instant, even if an arrow step landed in a fold.
+    pub(crate) fn meeting_day_minutes(&self, days: i32) -> Option<i32> {
+        let start = self.time.and_local_timezone(self.offset).single()?;
+        let local = self
+            .time
+            .checked_add_signed(chrono::TimeDelta::try_days(i64::from(days))?)?;
+        let next = match self.time_zone {
+            Some(zone) => zone.from_local_datetime(&local).single()?.fixed_offset(),
+            None => self.offset.from_local_datetime(&local).single()?,
+        };
+        let elapsed = checked_time(next).ok()? - start;
+        i32::try_from(elapsed.num_minutes()).ok()
+    }
+
     /// Shift the common instant, never an individual wall clock. This also
     /// makes the two occurrences of a repeated local time reversible.
     pub(crate) fn shift_meeting(rows: &[Self], minutes: i32) -> Option<std::sync::Arc<[Self]>> {
@@ -611,6 +627,63 @@ mod tests {
                 assert_eq!(format!("{} {}", row.time.format("%H:%M"), row.offset), time);
             }
             assert_eq!(ClockAnswer::shift_meeting(&next, -minutes).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn meeting_days_keep_the_source_wall_time_and_recompute_every_zone() {
+        for (city, from, days, to, minutes) in [
+            ("New York", "2026-03-07", 1, "2026-03-08", 23 * 60),
+            ("New York", "2026-10-25", 7, "2026-11-01", 169 * 60),
+            (
+                "Australia/Lord_Howe",
+                "2026-10-03",
+                1,
+                "2026-10-04",
+                23 * 60 + 30,
+            ),
+            ("UTC-05", "2026-03-07", 1, "2026-03-08", 24 * 60),
+            ("Tokyo", "2024-03-01", -1, "2024-02-29", -24 * 60),
+        ] {
+            let plan = |date: &str| {
+                let query = format!("time: {date} 09:00 {city} to London, UTC+05:45, Chicago");
+                let QueryMode::Meeting(rows) = parse_query(&query) else {
+                    panic!("{query}")
+                };
+                rows
+            };
+            let rows = plan(from);
+            assert_eq!(rows[0].meeting_day_minutes(days), Some(minutes), "{city}");
+            let next = ClockAnswer::shift_meeting(&rows, minutes).unwrap();
+            assert_eq!(next, plan(to), "{city}");
+            assert_eq!(next[0].meeting_day_minutes(-days), Some(-minutes));
+        }
+    }
+
+    #[test]
+    fn meeting_day_steps_reject_missing_or_ambiguous_targets_not_known_instants() {
+        for (start, days) in [
+            ("2026-03-07 02:30 New York", 1),
+            ("2026-11-08 01:30 New York", -7),
+            ("2011-12-29 09:00 Pacific/Apia", 1),
+            ("1970-01-01 12:00 UTC", -1),
+            ("2099-12-31 12:00 UTC", 1),
+            ("2026-03-01 12:00 London", i32::MAX),
+            ("2026-03-01 12:00 London", i32::MIN),
+        ] {
+            let query = format!("time: {start} to UTC, Tokyo");
+            let QueryMode::Meeting(rows) = parse_query(&query) else {
+                panic!("{query}")
+            };
+            assert_eq!(rows[0].meeting_day_minutes(days), None, "{query}");
+        }
+        let QueryMode::Meeting(rows) = parse_query("time: 2026-11-01 00:30 New York to UTC, Tokyo")
+        else {
+            panic!()
+        };
+        for (step, hours) in [(60, 25), (120, 24)] {
+            let repeated = ClockAnswer::shift_meeting(&rows, step).unwrap();
+            assert_eq!(repeated[0].meeting_day_minutes(1), Some(hours * 60));
         }
     }
 

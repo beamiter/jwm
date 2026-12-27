@@ -24,11 +24,18 @@ pub enum LauncherInline {
         weekday: Option<chrono::Weekday>,
         visual: Option<Box<CalculatorVisual>>,
         meeting_minutes: i32,
+        meeting_blocked: bool,
         detail: Option<Box<PickerDetail>>,
     },
     CalculatorHint(&'static str),
     Command(Vec<String>),
     CommandHint(&'static str),
+}
+
+enum MeetingStep {
+    Minutes(i32),
+    LocalDays(i32),
+    Reset,
 }
 
 fn executable_file(program: &str) -> bool {
@@ -74,6 +81,7 @@ impl LauncherInline {
             result,
             unit,
             meeting_minutes: 0,
+            meeting_blocked: false,
             visual: match mode {
                 QueryMode::WorldTime(answer) => {
                     Some(Box::new(CalculatorVisual::Clock(answer.clone())))
@@ -137,6 +145,7 @@ impl LauncherInline {
                 result,
                 visual: Some(visual),
                 meeting_minutes,
+                meeting_blocked,
                 ..
             } => match visual.as_ref() {
                 CalculatorVisual::Clock(_) => (
@@ -145,7 +154,9 @@ impl LauncherInline {
                     "Click/Enter  copy time    Esc  close",
                 ),
                 CalculatorVisual::Meeting(rows) => (
-                    if *meeting_minutes == 0 {
+                    if *meeting_blocked {
+                        "Plan unchanged  ·  Time unavailable"
+                    } else if *meeting_minutes == 0 {
                         "Meeting planner"
                     } else {
                         let minutes = meeting_minutes.abs();
@@ -448,12 +459,26 @@ impl SystemUiState {
     /// Keep the typed reference intact. Refreshes reuse this exact snapshot;
     /// editing the query builds a new calculation at its original instant.
     pub(crate) fn adjust_meeting(&mut self, action: MeetingAction, hour: bool) -> bool {
+        let step = if hour { 60 } else { 15 };
+        self.step_meeting(match action {
+            MeetingAction::Earlier => MeetingStep::Minutes(-step),
+            MeetingAction::Later => MeetingStep::Minutes(step),
+            MeetingAction::Reset => MeetingStep::Reset,
+        })
+    }
+
+    pub(crate) fn adjust_meeting_days(&mut self, days: i32) -> bool {
+        self.step_meeting(MeetingStep::LocalDays(days))
+    }
+
+    fn step_meeting(&mut self, step: MeetingStep) -> bool {
         let Self::Launcher {
             inline:
                 Some(LauncherInline::Calculation {
                     result,
                     visual: Some(visual),
                     meeting_minutes,
+                    meeting_blocked,
                     ..
                 }),
             restore_targets: None,
@@ -465,20 +490,29 @@ impl SystemUiState {
         let CalculatorVisual::Meeting(rows) = visual.as_mut() else {
             return false;
         };
-        let step = if hour { 60 } else { 15 };
-        let delta = match action {
-            MeetingAction::Earlier => -step,
-            MeetingAction::Later => step,
-            MeetingAction::Reset if *meeting_minutes == 0 => return false,
-            MeetingAction::Reset => -*meeting_minutes,
+        let delta = match step {
+            MeetingStep::Minutes(minutes) => Some(minutes),
+            MeetingStep::LocalDays(days) => {
+                rows.first().and_then(|row| row.meeting_day_minutes(days))
+            }
+            MeetingStep::Reset if *meeting_minutes == 0 => {
+                return std::mem::take(meeting_blocked);
+            }
+            MeetingStep::Reset => Some(-*meeting_minutes),
         };
-        let Some(next) = ClockAnswer::shift_meeting(rows, delta) else {
-            return false;
-        };
-        *result = meeting_text(&next);
-        *meeting_minutes += delta;
-        *rows = next;
-        true
+        // Keep all displayed cities and the copy target together on a gap,
+        // fold or year limit. Only elapsed time is reversible with Home.
+        if let Some(delta) = delta
+            && let Some(next) = ClockAnswer::shift_meeting(rows, delta)
+        {
+            *result = meeting_text(&next);
+            *meeting_minutes += delta;
+            *rows = next;
+            *meeting_blocked = false;
+            true
+        } else {
+            !std::mem::replace(meeting_blocked, true)
+        }
     }
 
     pub(crate) fn calculator_visual(&self) -> Option<CalculatorVisual> {
