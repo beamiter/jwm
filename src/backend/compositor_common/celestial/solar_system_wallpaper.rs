@@ -13,7 +13,7 @@ use crate::backend::compositor_common::{
         CelestialCanvas, CelestialOutput, resolve_celestial_canvases, update_clip_visibility,
     },
     panorama::{PanoramaDrag, PanoramaView},
-    solar_ephemeris::{SolarDateClock, SolarEphemeris},
+    solar_ephemeris::{MOON_COUNT, SolarDateClock, SolarEphemeris, illustrative_moon_centers},
     solar_system::{
         BODY_RADII, SolarCamera, SolarProjection, SolarSpinClock, body_center, scene_phases,
         scene_spin_phases,
@@ -145,6 +145,9 @@ struct SolarProgram {
     ellipse_v: Option<glow::UniformLocation>,
     scientific: Option<glow::UniformLocation>,
     sky_scientific: Option<glow::UniformLocation>,
+    output_linear: Option<glow::UniformLocation>,
+    moons_enabled: Option<glow::UniformLocation>,
+    moon_centers: Option<glow::UniformLocation>,
     focus_enabled: Option<glow::UniformLocation>,
     focused_body: Option<glow::UniformLocation>,
     flight_overview: Option<glow::UniformLocation>,
@@ -195,9 +198,29 @@ impl SolarLayoutKey {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct SolarCanvasCacheKey {
+    clip: (i32, i32, i32, i32),
+    origin: [f32; 2],
+    size: [f32; 2],
+    eye: [f32; 3],
+    basis: [f32; 9],
+    focal: f32,
+    focus: Option<u8>,
+    flight_overview: f32,
+    phases: [f32; 8],
+    surface: f32,
+    spins: [f32; 8],
+    ephemeris: Option<SolarEphemeris>,
+    scientific: bool,
+    output_linear: bool,
+}
+
 #[derive(Default)]
 pub(super) struct SolarSystemWallpaper {
     pub(super) cache: procedural_wallpaper_cache::ProceduralFrameCache,
+    cached_canvases: Vec<Option<SolarCanvasCacheKey>>,
+    cache_refresh: bool,
     enabled: bool,
     powered: bool,
     failed: bool,
@@ -222,6 +245,8 @@ pub(super) struct SolarSystemWallpaper {
     spin_clock: SolarSpinClock,
     sample_spin_seconds: f64,
     earth_pending: Option<wallpaper::DeferredWallpaperLoad>,
+    earth_staged: Option<striped_upload::StagedTextureUpload>,
+    retired_earth_staged: Vec<striped_upload::StagedTextureUpload>,
     earth_texture: Option<glow::Texture>,
     earth_detail_requested: bool,
     cloud_pending: Option<wallpaper::DeferredWallpaperLoad>,
@@ -910,7 +935,58 @@ impl SolarSystemWallpaper {
                     .min()
             })
             .flatten();
-        Some(interaction.map_or(ordinary, |frame| frame.min(ordinary)))
+        let staged = self.earth_staged.is_some().then_some(INTERACTION_INTERVAL);
+        let best = [Some(ordinary), interaction, staged]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(ordinary);
+        Some(best)
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.enabled && !self.failed
+    }
+
+    pub(super) fn ephemeris_unix(&self) -> Option<f64> {
+        (self.enabled && self.ephemeris.is_some()).then(|| self.date_clock.unix_seconds())
+    }
+
+    pub(super) fn status_canvases(&self) -> Vec<crate::backend::api::CelestialCanvasStatus> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.canvases
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let view = self.views.get(&entry.group_key);
+                let focused_body = view.and_then(|v| v.frame_navigation.focus).and_then(|id| {
+                    crate::backend::compositor_common::celestial_catalog::BODIES
+                        .get(usize::from(id))
+                        .map(|b| b.id.to_owned())
+                });
+                let fov_degrees = view.map_or(PanoramaView::default().fov_degrees(), |v| {
+                    v.frame_navigation.panorama.fov_degrees()
+                });
+                let zoom = view.map_or(1.0, |v| {
+                    if v.frame_navigation.camera.distance > 0.0 {
+                        (18.0 / v.frame_navigation.camera.distance).clamp(0.25, 40.0)
+                    } else {
+                        1.0
+                    }
+                });
+                crate::backend::api::CelestialCanvasStatus {
+                    connector: entry.connector.clone(),
+                    scene: "solar-system".to_owned(),
+                    group: entry.group_key.clone(),
+                    visible: self.canvas_visible(index),
+                    focused_body,
+                    zoom,
+                    fov_degrees,
+                }
+            })
+            .collect()
     }
 
     pub(super) fn due(&self) -> bool {
@@ -956,6 +1032,9 @@ impl SolarSystemWallpaper {
     }
     fn take_materials(&mut self) -> Vec<glow::Texture> {
         self.earth_pending = None;
+        if let Some(staged) = self.earth_staged.take() {
+            self.retired_earth_staged.push(staged);
+        }
         self.earth_detail_requested = false;
         self.cloud_pending = None;
         self.sky_pending = None;
@@ -976,7 +1055,14 @@ impl SolarSystemWallpaper {
         // A cancelled close-up was never adopted, so the next activation must
         // be allowed to request it again. Completed uploads and terminal
         // failures have no pending slot: retain their one-attempt throttle.
-        if self.earth_pending.take().is_some() {
+        let cancelled_pending = self.earth_pending.take().is_some();
+        let cancelled_staged = if let Some(staged) = self.earth_staged.take() {
+            self.retired_earth_staged.push(staged);
+            true
+        } else {
+            false
+        };
+        if cancelled_pending || cancelled_staged {
             self.earth_detail_requested = false;
         }
     }
@@ -984,6 +1070,7 @@ impl SolarSystemWallpaper {
     fn needs_earth_detail(&self) -> bool {
         !self.earth_detail_requested
             && self.earth_pending.is_none()
+            && self.earth_staged.is_none()
             && self
                 .views
                 .values()
@@ -1008,6 +1095,13 @@ impl SolarSystemWallpaper {
                 gl.delete_texture(texture);
             }
         }
+        for staged in self.retired_earth_staged.drain(..) {
+            unsafe {
+                staged.abort(gl);
+            }
+        }
+        self.cached_canvases.clear();
+        self.cache_refresh = false;
         self.rendered = false;
         self.presentations.clear();
         self.suspend_interaction();
@@ -1339,7 +1433,7 @@ impl CelestialWallpapers {
         a.frame_changed = changed;
         a.sample_spin_for_frame();
         if changed {
-            self.solar_system_wallpaper.cache.invalidate();
+            self.solar_system_wallpaper.cache_refresh = true;
         }
         changed
     }
@@ -1347,14 +1441,21 @@ impl CelestialWallpapers {
         &mut self,
         gl: &glow::Context,
         quad_vao: glow::VertexArray,
-        cache_ten_bit: bool,
+        precision: procedural_wallpaper_cache::CachePrecision,
+        output_linear: bool,
         repair: Option<(i32, i32, i32, i32)>,
     ) {
         let a = &mut self.solar_system_wallpaper;
+        for staged in a.retired_earth_staged.drain(..) {
+            unsafe {
+                staged.abort(gl);
+            }
+        }
         if !a.enabled || a.failed {
             unsafe {
                 a.cache.cleanup(gl);
             }
+            a.cached_canvases.clear();
             return;
         }
         if !a.powered || a.fully_occluded() {
@@ -1363,6 +1464,23 @@ impl CelestialWallpapers {
         if a.texture_max_edge == 0 {
             a.texture_max_edge =
                 unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(2, 16384) as u32 & !1;
+        }
+        if let Some(staged) = a.earth_staged.as_mut() {
+            match unsafe { staged.advance(gl) } {
+                striped_upload::UploadProgress::InProgress => {}
+                striped_upload::UploadProgress::Ready(texture) => {
+                    a.earth_staged = None;
+                    a.cache.invalidate();
+                    if let Some(previous) = a.earth_texture.replace(texture) {
+                        unsafe {
+                            gl.delete_texture(previous);
+                        }
+                    }
+                }
+                striped_upload::UploadProgress::Failed => {
+                    a.earth_staged = None;
+                }
+            }
         }
         // Adopt only on a full material frame, never on unrelated partial client damage.
         if a.frame_changed {
@@ -1382,26 +1500,34 @@ impl CelestialWallpapers {
             if let Some(load) = a.earth_pending.as_ref() {
                 match SolarSystemWallpaper::poll_material(a.frame_changed, || load.try_recv()) {
                     Some(Ok(data)) => {
-                        a.cache.invalidate();
                         a.earth_pending = None;
                         if data.width == data.height.saturating_mul(2) {
                             unsafe {
                                 gl.active_texture(glow::TEXTURE0);
                             }
-                            let uploaded =
-                                gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
-                            if let Some(texture) = uploaded
-                                && !unsafe {
-                                    procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                        gl, texture,
-                                    )
-                                }
+                            let adopted = if a.earth_texture.is_some()
+                                && striped_upload::should_use_striped_upload(&data)
                             {
-                                log::warn!(
-                                    "solar-system wallpaper: mipmaps unavailable; retaining base texture"
-                                );
-                            }
-                            if let Some(texture) = uploaded {
+                                match unsafe {
+                                    striped_upload::StagedTextureUpload::begin(gl, data)
+                                } {
+                                    Ok(mut upload) => match unsafe { upload.advance(gl) } {
+                                        striped_upload::UploadProgress::Ready(tex) => Some(tex),
+                                        striped_upload::UploadProgress::InProgress => {
+                                            a.earth_staged = Some(upload);
+                                            None
+                                        }
+                                        striped_upload::UploadProgress::Failed => None,
+                                    },
+                                    Err(fallback) => unsafe {
+                                        striped_upload::upload_equirectangular_sync(gl, &fallback)
+                                    },
+                                }
+                            } else {
+                                unsafe { striped_upload::upload_equirectangular_sync(gl, &data) }
+                            };
+                            if let Some(texture) = adopted {
+                                a.cache.invalidate();
                                 if let Some(previous) = a.earth_texture.replace(texture) {
                                     unsafe {
                                         gl.delete_texture(previous);
@@ -1499,8 +1625,9 @@ impl CelestialWallpapers {
         }
         if a.program.is_none() {
             match unsafe {
-                gl_material::create_program(
+                gl_shader_cache::create_or_load_program(
                     gl,
+                    "celestial_solar_system",
                     VERTEX,
                     &crate::backend::compositor_common::panorama::cosmic_shader_source(
                         include_str!("shaders/solar_system.frag"),
@@ -1522,6 +1649,9 @@ impl CelestialWallpapers {
                             ellipse_v: gl.get_uniform_location(program, "ellipse_v[0]"),
                             scientific: gl.get_uniform_location(program, "scientific_mode"),
                             sky_scientific: gl.get_uniform_location(program, "cosmic_scientific"),
+                            output_linear: gl.get_uniform_location(program, "output_linear"),
+                            moons_enabled: gl.get_uniform_location(program, "moons_enabled"),
+                            moon_centers: gl.get_uniform_location(program, "moon_centers[0]"),
                             focus_enabled: gl.get_uniform_location(program, "focus_enabled"),
                             focused_body: gl.get_uniform_location(program, "focused_body"),
                             flight_overview: gl.get_uniform_location(program, "flight_overview"),
@@ -1571,11 +1701,15 @@ impl CelestialWallpapers {
                 }
             }
         }
-        let cached = unsafe {
+        let allocated_precision = unsafe {
             a.cache
-                .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
+                .ensure_precision(gl, self.screen_w, self.screen_h, precision)
         };
-        if cached && a.cache.valid() {
+        let cached = allocated_precision.is_some();
+        let active_linear = output_linear
+            && allocated_precision == Some(procedural_wallpaper_cache::CachePrecision::Rgba16f);
+        let reusable = cached && a.cache.valid();
+        if reusable && !a.cache_refresh {
             unsafe {
                 a.cache.present(
                     gl,
@@ -1589,86 +1723,28 @@ impl CelestialWallpapers {
             a.rendered = true;
             return;
         }
+        if !reusable {
+            a.cached_canvases.clear();
+        }
+        if a.cached_canvases.len() != a.canvases.len() {
+            a.cached_canvases.resize(a.canvases.len(), None);
+        }
         let cache_state = cached.then(|| unsafe { a.cache.begin(gl) });
         let active_repair = if cached { None } else { repair };
         let p = a.program.as_ref().unwrap();
         let (phases, surface) = scene_phases(a.sample_seconds);
+        let spins = scene_spin_phases(a.sample_spin_seconds);
         let geometry = a.ephemeris.as_ref();
-        let mut presentations = Vec::with_capacity(a.canvases.len());
+        a.presentations.clear();
+        let mut program_bound = false;
         unsafe {
-            gl.use_program(Some(p.program));
-            gl.uniform_1_i32(p.basis_enabled.as_ref(), 1);
-            gl.uniform_1_f32_slice(p.phases.as_ref(), &phases);
-            gl.uniform_1_f32(p.surface.as_ref(), surface);
-            gl.uniform_1_f32_slice(p.spins.as_ref(), &scene_spin_phases(a.sample_spin_seconds));
-            gl.uniform_1_i32(
-                p.ephemeris_enabled.as_ref(),
-                i32::from(a.ephemeris.is_some()),
-            );
-            gl.uniform_1_i32(p.scientific.as_ref(), i32::from(a.scientific));
-            gl.uniform_1_i32(p.sky_scientific.as_ref(), i32::from(a.scientific));
-            if let Some(geometry) = &a.ephemeris {
-                gl.uniform_3_f32_slice(p.body_centers.as_ref(), geometry.centers.as_flattened());
-                gl.uniform_3_f32_slice(p.body_axes.as_ref(), geometry.axes.as_flattened());
-                gl.uniform_3_f32_slice(
-                    p.ellipse_centers.as_ref(),
-                    geometry.ellipse_centers.as_flattened(),
-                );
-                gl.uniform_3_f32_slice(p.ellipse_u.as_ref(), geometry.ellipse_u.as_flattened());
-                gl.uniform_3_f32_slice(p.ellipse_v.as_ref(), geometry.ellipse_v.as_flattened());
-            }
-            for (unit, map, enabled, texture) in [
-                (
-                    0,
-                    p.earth_map.as_ref(),
-                    p.earth_enabled.as_ref(),
-                    a.earth_texture,
-                ),
-                (
-                    1,
-                    p.cloud_map.as_ref(),
-                    p.cloud_enabled.as_ref(),
-                    a.cloud_texture,
-                ),
-                (
-                    2,
-                    p.sky_map.as_ref(),
-                    p.sky_enabled.as_ref(),
-                    a.sky_texture
-                        .or_else(|| self.astronomy_wallpaper.sky_texture()),
-                ),
-            ] {
-                gl.active_texture(glow::TEXTURE0 + unit);
-                gl.bind_texture(glow::TEXTURE_2D, texture);
-                gl.uniform_1_i32(map, unit as i32);
-                gl.uniform_1_i32(enabled, i32::from(texture.is_some()));
-            }
-            let elevation = a.planets.iter().find_map(|map| map.elevation);
-            gl.active_texture(glow::TEXTURE10);
-            gl.bind_texture(glow::TEXTURE_2D, elevation);
-            gl.uniform_1_i32(p.mars_height_map.as_ref(), 10);
-            gl.uniform_1_i32(
-                p.mars_height_enabled.as_ref(),
-                i32::from(elevation.is_some()),
-            );
-            for (index, map) in a.planets.iter().enumerate() {
-                let texture = map.texture;
-                let unit = 3 + index as u32;
-                gl.active_texture(glow::TEXTURE0 + unit);
-                gl.bind_texture(glow::TEXTURE_2D, texture);
-                gl.uniform_1_i32(p.planet_maps[index].as_ref(), unit as i32);
-                gl.uniform_1_i32(
-                    p.planet_enabled[index].as_ref(),
-                    i32::from(texture.is_some()),
-                );
-            }
-            gl.bind_vertex_array(Some(quad_vao));
-            gl.enable(glow::SCISSOR_TEST);
             for (index, entry) in a.canvases.iter().enumerate() {
                 if !a.visible_clips.get(index).copied().unwrap_or(true) {
+                    a.cached_canvases[index] = None;
                     continue;
                 }
                 let Some(view) = a.views.get_mut(&entry.group_key) else {
+                    a.cached_canvases[index] = None;
                     continue;
                 };
                 let draw = entry.canvas.clone();
@@ -1681,7 +1757,142 @@ impl CelestialWallpapers {
                 } else {
                     view.frame_navigation.projection(viewport, phases)
                 };
-                if let Some((x, y, w, h)) = draw.repair_clip(active_repair) {
+                let flight_overview = view.flight.as_ref().map_or(0., Flight::overview_weight);
+                let cache_key = SolarCanvasCacheKey {
+                    clip: draw.clip,
+                    origin: draw.origin,
+                    size: draw.size,
+                    eye: projection.eye,
+                    basis: projection.basis,
+                    focal: projection.focal,
+                    focus: projection.focus,
+                    flight_overview,
+                    phases,
+                    surface,
+                    spins,
+                    ephemeris: a.ephemeris,
+                    scientific: a.scientific,
+                    output_linear: active_linear,
+                };
+                let unchanged = reusable && a.cached_canvases[index].as_ref() == Some(&cache_key);
+                if !unchanged && let Some((x, y, w, h)) = draw.repair_clip(active_repair) {
+                    if !program_bound {
+                        program_bound = true;
+                        gl.use_program(Some(p.program));
+                        gl.uniform_1_i32(p.basis_enabled.as_ref(), 1);
+                        gl.uniform_1_f32_slice(p.phases.as_ref(), &phases);
+                        gl.uniform_1_f32(p.surface.as_ref(), surface);
+                        gl.uniform_1_f32_slice(p.spins.as_ref(), &spins);
+                        gl.uniform_1_i32(
+                            p.ephemeris_enabled.as_ref(),
+                            i32::from(a.ephemeris.is_some()),
+                        );
+                        gl.uniform_1_i32(p.scientific.as_ref(), i32::from(a.scientific));
+                        gl.uniform_1_i32(p.sky_scientific.as_ref(), i32::from(a.scientific));
+                        gl.uniform_1_i32(p.output_linear.as_ref(), i32::from(active_linear));
+                        let moon_centers: [[f32; 3]; MOON_COUNT] = if let Some(geometry) =
+                            &a.ephemeris
+                        {
+                            geometry.moon_centers
+                        } else {
+                            let centers: [[f32; 3]; 9] = std::array::from_fn(|body| {
+                                body_center(body as u8, &phases).unwrap_or([0.0; 3])
+                            });
+                            let axes: [[f32; 3]; 9] = std::array::from_fn(|body| {
+                                if body == 0 {
+                                    [0.0, 1.0, 0.0]
+                                } else {
+                                    let obliq = crate::backend::compositor_common::celestial_catalog::BODIES[body]
+                                            .obliquity_degrees
+                                            .to_radians();
+                                    let orbit = crate::backend::compositor_common::solar_system::ORBIT_RADII[body - 1];
+                                    let ny = orbit;
+                                    let nz = -0.025 * (body as f32);
+                                    let inv = 1.0 / ny.hypot(nz);
+                                    [
+                                        obliq.sin() as f32,
+                                        (obliq.cos() as f32) * ny * inv,
+                                        (obliq.cos() as f32) * nz * inv,
+                                    ]
+                                }
+                            });
+                            illustrative_moon_centers(&centers, &axes, a.sample_seconds)
+                        };
+                        gl.uniform_1_i32(p.moons_enabled.as_ref(), 1);
+                        gl.uniform_3_f32_slice(
+                            p.moon_centers.as_ref(),
+                            moon_centers.as_flattened(),
+                        );
+                        if let Some(geometry) = &a.ephemeris {
+                            gl.uniform_3_f32_slice(
+                                p.body_centers.as_ref(),
+                                geometry.centers.as_flattened(),
+                            );
+                            gl.uniform_3_f32_slice(
+                                p.body_axes.as_ref(),
+                                geometry.axes.as_flattened(),
+                            );
+                            gl.uniform_3_f32_slice(
+                                p.ellipse_centers.as_ref(),
+                                geometry.ellipse_centers.as_flattened(),
+                            );
+                            gl.uniform_3_f32_slice(
+                                p.ellipse_u.as_ref(),
+                                geometry.ellipse_u.as_flattened(),
+                            );
+                            gl.uniform_3_f32_slice(
+                                p.ellipse_v.as_ref(),
+                                geometry.ellipse_v.as_flattened(),
+                            );
+                        }
+                        for (unit, map, enabled, texture) in [
+                            (
+                                0,
+                                p.earth_map.as_ref(),
+                                p.earth_enabled.as_ref(),
+                                a.earth_texture,
+                            ),
+                            (
+                                1,
+                                p.cloud_map.as_ref(),
+                                p.cloud_enabled.as_ref(),
+                                a.cloud_texture,
+                            ),
+                            (
+                                2,
+                                p.sky_map.as_ref(),
+                                p.sky_enabled.as_ref(),
+                                a.sky_texture
+                                    .or_else(|| self.astronomy_wallpaper.sky_texture()),
+                            ),
+                        ] {
+                            gl.active_texture(glow::TEXTURE0 + unit);
+                            gl.bind_texture(glow::TEXTURE_2D, texture);
+                            gl.uniform_1_i32(map, unit as i32);
+                            gl.uniform_1_i32(enabled, i32::from(texture.is_some()));
+                        }
+                        let elevation = a.planets.iter().find_map(|map| map.elevation);
+                        gl.active_texture(glow::TEXTURE10);
+                        gl.bind_texture(glow::TEXTURE_2D, elevation);
+                        gl.uniform_1_i32(p.mars_height_map.as_ref(), 10);
+                        gl.uniform_1_i32(
+                            p.mars_height_enabled.as_ref(),
+                            i32::from(elevation.is_some()),
+                        );
+                        for (idx, map) in a.planets.iter().enumerate() {
+                            let texture = map.texture;
+                            let unit = 3 + idx as u32;
+                            gl.active_texture(glow::TEXTURE0 + unit);
+                            gl.bind_texture(glow::TEXTURE_2D, texture);
+                            gl.uniform_1_i32(p.planet_maps[idx].as_ref(), unit as i32);
+                            gl.uniform_1_i32(
+                                p.planet_enabled[idx].as_ref(),
+                                i32::from(texture.is_some()),
+                            );
+                        }
+                        gl.bind_vertex_array(Some(quad_vao));
+                        gl.enable(glow::SCISSOR_TEST);
+                    }
                     gl.scissor(x, y, w, h);
                     gl.uniform_2_f32(p.canvas_origin.as_ref(), draw.origin[0], draw.origin[1]);
                     gl.uniform_2_f32(p.resolution.as_ref(), draw.size[0], draw.size[1]);
@@ -1701,38 +1912,41 @@ impl CelestialWallpapers {
                         p.focused_body.as_ref(),
                         i32::from(projection.focus.unwrap_or(0)),
                     );
-                    gl.uniform_1_f32(
-                        p.flight_overview.as_ref(),
-                        view.flight.as_ref().map_or(0., Flight::overview_weight),
-                    );
+                    gl.uniform_1_f32(p.flight_overview.as_ref(), flight_overview);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
+                if cached {
+                    a.cached_canvases[index] = Some(cache_key);
                 }
                 let presented = SolarPresented {
                     navigation: view.frame_navigation,
                     projection,
                 };
                 view.presented = Some(presented);
-                presentations.push(SolarCanvasPresentation {
+                a.presentations.push(SolarCanvasPresentation {
                     group_key: entry.group_key.clone(),
                     draw,
                     presented,
                 });
             }
-            if let Some((x, y, w, h)) = repair {
-                gl.scissor(x, y, w, h);
-            } else {
-                gl.disable(glow::SCISSOR_TEST);
+            if program_bound {
+                if let Some((x, y, w, h)) = repair {
+                    gl.scissor(x, y, w, h);
+                } else {
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+                gl.bind_vertex_array(None);
+                for unit in (0..11).rev() {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+                gl.use_program(None);
             }
-            gl.bind_vertex_array(None);
-            for unit in (0..11).rev() {
-                gl.active_texture(glow::TEXTURE0 + unit);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-            }
-            gl.use_program(None);
         }
         drop(cache_state);
         if cached {
             a.cache.finish();
+            a.cache_refresh = false;
             unsafe {
                 a.cache.present(
                     gl,
@@ -1745,7 +1959,6 @@ impl CelestialWallpapers {
             }
         }
         a.rendered = true;
-        a.presentations = presentations;
     }
 }
 

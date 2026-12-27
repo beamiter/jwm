@@ -3517,6 +3517,12 @@ pub enum BackendEvent {
         /// Policy at Begin, so queued actions cannot invoke a rebound command.
         config_signature: String,
     },
+    /// Uncovered-desktop touchpad pinch zoom routed to interactive 3D wallpapers.
+    CelestialPinch {
+        root_x: f64,
+        root_y: f64,
+        scale_delta: f64,
+    },
 
     // === Workspace protocol events ===
     /// Switch a monitor's view to `tag_mask`. `monitor` is the policy monitor
@@ -3559,6 +3565,32 @@ pub enum BackendEvent {
         serial: u32,
         pixmap: u32,
     },
+}
+
+/// Per-canvas runtime snapshot reported by `get_celestial_status`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CelestialCanvasStatus {
+    pub connector: String,
+    pub scene: String,
+    pub group: String,
+    pub visible: bool,
+    pub focused_body: Option<String>,
+    pub zoom: f32,
+    pub fov_degrees: f32,
+}
+
+/// Live compositor telemetry for the 3D celestial wallpaper engine.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct CelestialStatusSnapshot {
+    pub configured: bool,
+    pub touring: bool,
+    pub cache_precision: String,
+    pub shader_cache_hits: u64,
+    pub shader_cache_misses: u64,
+    pub shader_cache_writes: u64,
+    pub solar_ephemeris_unix: Option<f64>,
+    pub solar_moons_enabled: bool,
+    pub canvases: Vec<CelestialCanvasStatus>,
 }
 
 /// Result of raising each managed member of `ordered` from bottom to top.
@@ -4592,6 +4624,11 @@ pub trait CompositorControl: Send {
         _zoom_steps: f32,
     ) -> bool {
         false
+    }
+
+    /// Snapshot of active 3D celestial wallpaper state and GPU cache telemetry.
+    fn compositor_celestial_status(&self) -> Option<CelestialStatusSnapshot> {
+        None
     }
 
     fn compositor_set_color_temperature(&mut self, _temperature: f32) {}

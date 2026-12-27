@@ -7,6 +7,19 @@ use super::kepler_ephemeris::{
 };
 use super::solar_system::ORBIT_RADII;
 
+pub(crate) const MOON_COUNT: usize = 6;
+/// Parent planet index in `0..9`: Moon→Earth(3), Io/Europa/Ganymede/Callisto→Jupiter(5), Titan→Saturn(6).
+#[allow(dead_code)]
+pub(crate) const MOON_PARENTS: [usize; MOON_COUNT] = [3, 5, 5, 5, 5, 6];
+/// Display orbital radii in solar-system world units (strictly outside parent globes and Saturn's A ring).
+pub(crate) const MOON_ORBIT_RADII: [f32; MOON_COUNT] = [0.88, 1.24, 1.48, 1.78, 2.12, 2.08];
+/// NASA sidereal orbital periods in Julian days (Moon, Io, Europa, Ganymede, Callisto, Titan).
+pub(crate) const MOON_PERIOD_DAYS: [f64; MOON_COUNT] = [
+    27.321_661, 1.769_138, 3.551_181, 7.154_553, 16.689_018, 15.945_421,
+];
+/// Mean longitude at J2000.0 epoch (radians) so satellites start at realistic non-aligned angles.
+const MOON_EPOCH_PHASE: [f64; MOON_COUNT] = [3.8104, 1.85, 4.12, 0.42, 5.19, 2.74];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SolarEphemeris {
     pub(crate) centers: [[f32; 3]; 9],
@@ -17,6 +30,8 @@ pub(crate) struct SolarEphemeris {
     pub(crate) ellipse_centers: [[f32; 3]; 8],
     pub(crate) ellipse_u: [[f32; 3]; 8],
     pub(crate) ellipse_v: [[f32; 3]; 8],
+    /// Heliocentric display centres of the 6 major natural satellites.
+    pub(crate) moon_centers: [[f32; 3]; MOON_COUNT],
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -43,6 +58,7 @@ impl SolarEphemeris {
             ellipse_centers: [[0.0; 3]; 8],
             ellipse_u: [[0.0; 3]; 8],
             ellipse_v: [[0.0; 3]; 8],
+            moon_centers: [[0.0; 3]; MOON_COUNT],
         };
         for i in 0..8 {
             let scale = f64::from(ORBIT_RADII[i]) / axes[i];
@@ -78,8 +94,94 @@ impl SolarEphemeris {
             result.axes[i + 1] =
                 std::array::from_fn(|axis| (normal[axis] * cos + tangent[axis] * sin) as f32);
         }
+        // Compute analytic major satellite positions relative to their parent
+        // planets. Earth's Moon uses a 5.145°-inclined lunar plane relative to
+        // the ecliptic; Galilean moons and Titan orbit in their parent's
+        // equatorial plane.
+        let days_since_j2000 = jd - 2_451_545.0;
+        let moon_planes: [[f64; 3]; MOON_COUNT] = [
+            // Moon: 5.145° inclination to ecliptic north (+Y).
+            [
+                5.145_f64.to_radians().sin(),
+                5.145_f64.to_radians().cos(),
+                0.0,
+            ],
+            result.axes[5].map(f64::from),
+            result.axes[5].map(f64::from),
+            result.axes[5].map(f64::from),
+            result.axes[5].map(f64::from),
+            result.axes[6].map(f64::from),
+        ];
+        for m in 0..MOON_COUNT {
+            let parent = MOON_PARENTS[m];
+            let plane_normal = unit(moon_planes[m])?;
+            let ref_dir = if plane_normal[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let u = unit(cross(plane_normal, ref_dir))?;
+            let v = unit(cross(plane_normal, u))?;
+            let angle = (MOON_EPOCH_PHASE[m]
+                + std::f64::consts::TAU * (days_since_j2000 / MOON_PERIOD_DAYS[m]))
+                .rem_euclid(std::f64::consts::TAU);
+            let (sin_a, cos_a) = angle.sin_cos();
+            let r = f64::from(MOON_ORBIT_RADII[m]);
+            let p_center = result.centers[parent];
+            result.moon_centers[m] = std::array::from_fn(|axis| {
+                (f64::from(p_center[axis]) + r * (u[axis] * cos_a + v[axis] * sin_a)) as f32
+            });
+        }
         Some(result)
     }
+}
+
+/// Compute major satellite centres for the illustrative orbital tour.
+pub(crate) fn illustrative_moon_centers(
+    centers: &[[f32; 3]; 9],
+    axes: &[[f32; 3]; 9],
+    sample_seconds: f64,
+) -> [[f32; 3]; MOON_COUNT] {
+    let mut out = [[0.0; 3]; MOON_COUNT];
+    // Illustrative speed: 1 simulated lunar orbit ~40s, Galilean moons 3..25s, Titan ~24s.
+    let rates = [0.15, 1.80, 0.92, 0.48, 0.24, 0.28];
+    let tilt = 5.145_f64.to_radians();
+    let planes: [[f64; 3]; MOON_COUNT] = [
+        [tilt.sin(), tilt.cos(), 0.0],
+        axes[5].map(f64::from),
+        axes[5].map(f64::from),
+        axes[5].map(f64::from),
+        axes[5].map(f64::from),
+        axes[6].map(f64::from),
+    ];
+    for m in 0..MOON_COUNT {
+        let parent = MOON_PARENTS[m];
+        let Some(normal) = unit(planes[m]) else {
+            out[m] = centers[parent];
+            continue;
+        };
+        let ref_dir = if normal[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let Some(u) = unit(cross(normal, ref_dir)) else {
+            out[m] = centers[parent];
+            continue;
+        };
+        let Some(v) = unit(cross(normal, u)) else {
+            out[m] = centers[parent];
+            continue;
+        };
+        let angle =
+            (MOON_EPOCH_PHASE[m] + sample_seconds * rates[m]).rem_euclid(std::f64::consts::TAU);
+        let (sin_a, cos_a) = angle.sin_cos();
+        let r = f64::from(MOON_ORBIT_RADII[m]);
+        let p = centers[parent];
+        out[m] =
+            std::array::from_fn(|a| (f64::from(p[a]) + r * (u[a] * cos_a + v[a] * sin_a)) as f32);
+    }
+    out
 }
 
 /// Playback is never allowed to leave the verified UTC-conversion / fitted
@@ -240,6 +342,38 @@ mod tests {
         assert_eq!(clock.unix_seconds(), wall + 201.0);
         clock.sample(202.0, wall + 202.0, 1.0, 30.0);
         assert_eq!(clock.unix_seconds(), wall + 202.0 + 30.0 * 86400.0);
+    }
+
+    #[test]
+    fn major_moons_orbit_cleanly_outside_parents_and_saturn_rings() {
+        use super::super::solar_system::BODY_RADII;
+        let moon_radii = [0.115_f32, 0.085, 0.075, 0.110, 0.100, 0.105];
+        for unix in [MIN_UNIX, 946_728_000.0, 1_792_249_200.0, MAX_UNIX] {
+            let frame = SolarEphemeris::at_unix(unix).unwrap();
+            for m in 0..MOON_COUNT {
+                let parent = MOON_PARENTS[m];
+                let delta: [f32; 3] =
+                    std::array::from_fn(|a| frame.moon_centers[m][a] - frame.centers[parent][a]);
+                let dist = dot(delta, delta).sqrt();
+                assert!(dist.is_finite());
+                assert!((dist - MOON_ORBIT_RADII[m]).abs() < 1e-4);
+                let clearance = if parent == 6 {
+                    // Titan must stay well outside Saturn's outer A ring (2.269 R).
+                    BODY_RADII[6] * 2.269 + moon_radii[m]
+                } else {
+                    BODY_RADII[parent] + moon_radii[m]
+                };
+                assert!(dist > clearance, "moon {m} clipped parent {parent}");
+            }
+        }
+        // Advancing by one Io sidereal period returns Io to the same relative vector.
+        let t0 = SolarEphemeris::at_unix(1_792_249_200.0).unwrap();
+        let t1 = SolarEphemeris::at_unix(1_792_249_200.0 + MOON_PERIOD_DAYS[1] * 86400.0).unwrap();
+        let rel = |f: &SolarEphemeris| -> [f32; 3] {
+            std::array::from_fn(|a| f.moon_centers[1][a] - f.centers[5][a])
+        };
+        let d: [f32; 3] = std::array::from_fn(|a| rel(&t1)[a] - rel(&t0)[a]);
+        assert!(dot(d, d).sqrt() < 0.005);
     }
 
     #[test]

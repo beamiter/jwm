@@ -393,9 +393,16 @@ impl Title {
             self.pending = None;
             let Ok(data) = result else { return };
             if self.program.is_none() {
-                self.program = unsafe { gl_material::create_program(gl, VERTEX, FRAGMENT) }
-                    .map_err(|e| log::warn!("Tour title unavailable: {e}"))
-                    .ok();
+                self.program = unsafe {
+                    super::gl_shader_cache::create_or_load_program(
+                        gl,
+                        "celestial_tour_titles",
+                        VERTEX,
+                        FRAGMENT,
+                    )
+                }
+                .map_err(|e| log::warn!("Tour title unavailable: {e}"))
+                .ok();
             }
             if self.program.is_none() {
                 return;

@@ -34,6 +34,8 @@ pub(crate) mod genie;
 pub(crate) mod gl_material;
 #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
 pub mod gl_pbo;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) mod gl_shader_cache;
 pub(crate) mod image_source;
 #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
 pub(crate) mod kepler_ephemeris;

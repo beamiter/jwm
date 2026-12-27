@@ -91,6 +91,23 @@ pub(super) fn globe_grid((_, _, w, h): Clip) -> Option<[u32; 2]> {
     Some([w, h].map(|v| (f64::from(v) / pitch).ceil() as u32))
 }
 
+/// Hardware GPUs stay native on normal desktops, and only use a gentle
+/// adaptive scale (at most 1.5× pitch, ≥67% linear detail) during active
+/// motion on >6 MP (4K+ / multi-4K) volumetric nebula canvases. Stationary
+/// frames always settle back to 100% native resolution after 120 ms.
+pub(super) fn hardware_volume_grid((_, _, w, h): Clip, volume: bool) -> Option<[u32; 2]> {
+    if !volume || w < 2 || h < 2 {
+        return None;
+    }
+    let area = f64::from(w) * f64::from(h);
+    const ULTRA_HD_AREA: f64 = 6_000_000.0;
+    if area < ULTRA_HD_AREA {
+        return None;
+    }
+    let pitch = (area / 3_686_400.0).sqrt().clamp(1.25, 1.5);
+    Some([w, h].map(|v| (f64::from(v) / pitch).ceil() as u32))
+}
+
 pub(super) fn capacity(clips: impl Iterator<Item = (Clip, CelestialBody)>) -> [u32; 2] {
     clips
         .filter_map(|(clip, body)| match body {
@@ -215,6 +232,16 @@ mod tests {
             ),
             [960, 1280]
         );
+    }
+
+    #[test]
+    fn hardware_volume_grid_activates_only_for_4k_plus_volumetric_motion() {
+        assert_eq!(hardware_volume_grid((0, 0, 1920, 1080), true), None);
+        assert_eq!(hardware_volume_grid((0, 0, 2560, 1440), true), None);
+        assert_eq!(hardware_volume_grid((0, 0, 3840, 2160), false), None);
+        let uhd = hardware_volume_grid((0, 0, 3840, 2160), true).unwrap();
+        assert!(uhd[0] >= 2560 && uhd[0] < 3840);
+        assert!(uhd[1] >= 1440 && uhd[1] < 2160);
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod calendar;
 pub mod capture;
 pub mod capture_plan;
 mod capture_region;
+pub mod celestial_bookmarks;
 pub mod clipboard;
 pub mod connectivity;
 pub mod deferred_grab;
@@ -228,6 +229,8 @@ pub struct FeatureStates {
     pub wallpaper_rotation: wallpaper_rotation::WallpaperRotationState,
     /// Session-only ownership of a celestial tour. Never part of the tag layout.
     pub(crate) celestial_tour: Option<crate::jwm::mouse_handler::CelestialTour>,
+    /// Session-only 3D celestial scene/camera bookmarks (bounded to 32 entries).
+    pub(crate) celestial_bookmarks: celestial_bookmarks::CelestialBookmarkStore,
     pub(crate) dynamic_wallpaper: crate::backend::compositor_common::dynamic_wallpaper::Clock,
     pub(crate) dynamic_theme_cadence: wallpaper_colors::DynamicThemeCadence,
     /// The palette in use and the wallpaper it came from, published over IPC

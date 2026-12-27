@@ -325,9 +325,11 @@ pub(super) unsafe fn with_premultiplied_blend(gl: &glow::Context, draw: impl FnO
 }
 
 pub(super) unsafe fn program(gl: &glow::Context) -> Option<glow::Program> {
-    unsafe { gl_material::create_program(gl, VERTEX, FRAGMENT) }
-        .map_err(|e| log::warn!("Milky Way labels unavailable: {e}"))
-        .ok()
+    unsafe {
+        super::gl_shader_cache::create_or_load_program(gl, "celestial_sky_labels", VERTEX, FRAGMENT)
+    }
+    .map_err(|e| log::warn!("Milky Way labels unavailable: {e}"))
+    .ok()
 }
 
 #[cfg(test)]

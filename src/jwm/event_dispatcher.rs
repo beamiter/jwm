@@ -20624,6 +20624,21 @@ impl EventHandler for Jwm {
                 }
             }
             BackendEvent::GestureSwipe(event) => self.handle_touchpad_input(backend, event),
+            BackendEvent::CelestialPinch {
+                root_x,
+                root_y,
+                scale_delta,
+            } => {
+                if !self.touchpad_modal_active()
+                    && !backend.compositor_session_locked()
+                    && scale_delta.is_finite()
+                    && scale_delta != 0.0
+                {
+                    if !backend.compositor_astronomy_zoom(root_x, root_y, scale_delta) {
+                        backend.compositor_solar_system_zoom(root_x, root_y, scale_delta);
+                    }
+                }
+            }
         }
 
         if self.features.expose_active {

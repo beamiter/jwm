@@ -467,6 +467,29 @@ vec3 earth_nightglow(float view_cos, float mu, float along, float altitude) {
     return vec3(0.000060,0.000175,0.000138)*(dark*extent*slant);
 }
 
+// Subtle night-side geomagnetic aurora oval (~66..74 deg magnetic latitude).
+// Strictly confined to polar night so equatorial nightglow and daytime pixels
+// remain unchanged. Uses smooth longitude ribbons with zero time-boiling noise.
+vec3 earth_aurora(vec3 normal, vec3 sun, float view_cos, bool scientific) {
+    float mu = dot(normal, sun);
+    float night = 1.0 - smoothstep(-0.24, -0.07, mu);
+    if (night <= 0.0) return vec3(0.0);
+    // Approximate geomagnetic dipole north axis (~80.7N, 72.7W in body coords).
+    const vec3 mag_pole = vec3(-0.1544, 0.9868, 0.0480);
+    float mag_sin = abs(dot(normal, mag_pole));
+    // Peak around 70 deg magnetic latitude (sin ~ 0.940), band width ~0.036.
+    float band = exp(-pow((mag_sin - 0.940) / 0.034, 2.0));
+    if (band <= 0.002) return vec3(0.0);
+    float lon = atan(normal.x, normal.z);
+    float curtain = 0.55 + 0.45 * sin(7.0 * lon + 1.3 * sin(3.0 * lon - 0.6));
+    float filaments = 0.72 + 0.28 * sin(19.0 * lon + 2.1 * normal.y);
+    float slant = inversesqrt(max(view_cos * view_cos, 0.0) + 0.10);
+    // 557.7 nm emerald green core with upper 630 nm crimson-violet edge at grazing angles.
+    vec3 tint = mix(vec3(0.07, 0.76, 0.38), vec3(0.38, 0.14, 0.56), smoothstep(0.15, 0.85, 1.0 - view_cos));
+    float intensity = (scientific ? 0.022 : 0.062) * night * band * curtain * filaments * slant;
+    return tint * intensity;
+}
+
 // Integrate the two constant sources in ray order. The upper mass starts
 // at the shell intersection, where the ray is steeper than at the tangent.
 // mu is the solar zenith cosine at the surface or tangent, phase_cos is

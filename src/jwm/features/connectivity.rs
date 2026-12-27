@@ -558,6 +558,18 @@ impl<T: Send + 'static> BackgroundJob<T> {
     pub(crate) fn eva_keepalive(&self) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
         self.slot.clone()
     }
+    /// Construct an already-completed job without spawning a worker thread.
+    /// When attached via [`Self::with_notifier`], it wakes the event loop at once.
+    pub fn ready(value: T) -> Self {
+        Self {
+            slot: std::sync::Arc::new(std::sync::Mutex::new(BackgroundJobState {
+                result: Some(value),
+                notifier: None,
+            })),
+            started: true,
+        }
+    }
+
     pub fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
         #[cfg(test)]
         let test_commands = test_commands::capture();

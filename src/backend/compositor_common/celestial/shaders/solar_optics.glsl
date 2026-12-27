@@ -314,4 +314,53 @@ vec3 solar_optics_tone(vec3 linear) {
     return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);
 }
 
+// Controlled HDR linear shoulder for FP16 scene-linear targets. Preserves
+// SDR midtones while retaining real >1.0 headroom (up to ~2.8x SDR white)
+// for the Sun photosphere, corona, bright stars, night lights and ice rings.
+vec3 solar_hdr_tone(vec3 linear) {
+    vec3 x=max(linear,vec3(0.0));
+    const float peak=2.8;
+    return (x*(peak+0.25*x))/(peak+x);
+}
+
+// Uranus's narrow, low-albedo charcoal-ice ring system (6/5/4/alpha/beta/eta/
+// gamma/delta plus the outer epsilon ring at 1.97..2.01 equatorial radii).
+// Uses pixel-footprint antialiased coverage like Saturn's main rings.
+vec4 uranus_ring_material(float r,float radial_footprint,out float coverage) {
+    coverage=0.0;
+    float width=0.6455*max(abs(radial_footprint),0.00008);
+    if(r<1.62-width || r>2.03+width)return vec4(0.0);
+    // Inner alpha/beta/eta/gamma/delta group (1.64..1.91) and outer epsilon (1.96..2.01).
+    float inner=smoothstep(-width,width,r-1.64)-smoothstep(-width,width,r-1.91);
+    float eps=smoothstep(-width,width,r-1.965)-smoothstep(-width,width,r-2.012);
+    coverage=clamp(inner+eps,0.0,1.0);
+    if(coverage<0.00001)return vec4(0.0);
+    float bands=0.5+0.5*solar_optics_bands(r,54.0,radial_footprint);
+    float fine=0.5+0.5*solar_optics_bands(r,148.0,radial_footprint);
+    float tau=inner*(0.035+0.055*bands*fine)+eps*(0.14+0.12*fine);
+    vec3 srgb=mix(vec3(0.24,0.28,0.32),vec3(0.42,0.48,0.52),eps/(coverage+0.0001));
+    return vec4(pow(srgb,vec3(2.2)),tau);
+}
+
+vec4 uranus_ring_scatter(vec3 relative_point,vec3 ring_normal,
+                         vec3 direction_to_viewer,vec3 direction_to_sun,
+                         float radial_footprint,float sun_angular_radius,
+                         bool scientific,float polar_ratio) {
+    float r=length(relative_point);
+    float coverage;
+    vec4 mat=uranus_ring_material(r,radial_footprint,coverage);
+    float tau=mat.a;
+    if(tau<0.00001)return vec4(0.0);
+    vec3 axis=normalize(ring_normal);
+    vec3 view=normalize(direction_to_viewer),sun=normalize(direction_to_sun);
+    float mu=max(abs(dot(axis,view)),0.012);
+    float alpha=1.0-exp(-tau/mu);
+    float phase=0.65+0.35*pow(max(dot(view,sun),0.0),4.0);
+    float shadow=solar_ring_body_shadow(relative_point,axis,sun,
+                                        radial_footprint,sun_angular_radius,polar_ratio);
+    float gain=(scientific?0.48:0.85)*phase;
+    vec3 color=mat.rgb*(gain*shadow+0.004);
+    return vec4(max(color,vec3(0.0)),clamp(coverage*alpha,0.0,1.0));
+}
+
 #endif

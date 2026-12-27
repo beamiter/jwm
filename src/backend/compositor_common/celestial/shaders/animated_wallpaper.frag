@@ -37,6 +37,9 @@ uniform vec2 sky_rotation;
 // The catalogue program also supports legacy non-panoramic regression views.
 uniform mat3 panorama_view;
 uniform float panorama_fov;
+// Zero retains legacy SDR gamma-encoded output; one emits scene-linear HDR
+// radiance directly into an FP16 render target with >1.0 highlight headroom.
+uniform int output_linear;
 out vec4 frag_color;
 const float PI = 3.141592653589793;
 // JWM_COSMIC_SKY_INCLUDE
@@ -132,6 +135,9 @@ vec3 galaxy_background(vec2 pixel) {
                 }
                 color = color*(1.0-credit.a)+credit.rgb;
             }
+        }
+        if (output_linear != 0 && celestial_body == 11) {
+            return solar_hdr_tone(color);
         }
         return pow(max(color,vec3(0.0)),vec3(1.0/2.2));
     }
@@ -467,6 +473,10 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
     return visibility * (0.48 * incidence + 0.52 * lommel);
 }
 
+vec3 finalize_frag(vec3 encoded) {
+    return output_linear != 0 ? pow(max(encoded, vec3(0.0)), vec3(2.2)) : encoded;
+}
+
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
     if (motion_pass == 2) {
@@ -525,7 +535,7 @@ void main() {
         }
     }
     if (body == 10) {
-        frag_color = vec4(background,1.0);
+        frag_color = vec4(panorama_enabled != 0 && output_linear != 0 ? background : finalize_frag(background), 1.0);
         return;
     }
     if (coverage < 1.0 && body != 3) {
@@ -536,15 +546,18 @@ void main() {
     float inverse_radius = raster_pitch()/max(sphere_radius,1.0);
     float surface_z = giant ? tangent_z + n.z*inversesqrt(quadratic) : n.z;
     vec4 foreground = vec4(0.0);
-    if (body == 6) {
+    if (body == 6 || body == 7) {
         bool in_front;
-        vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
-            inverse_radius,cosmic_scientific!=0,coverage>=1.0,in_front);
+        vec4 ring = body == 6
+            ? planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
+                inverse_radius,cosmic_scientific!=0,coverage>=1.0,in_front)
+            : planet_uranus_ring(p,surface_z,view_to_body,sun_direction,
+                inverse_radius,cosmic_scientific!=0,coverage>=1.0,in_front);
         if (in_front && coverage > 0.0) foreground = ring;
         else background = planet_ring_over(background,ring);
     }
     if (coverage <= 0.0) {
-        frag_color = vec4(background,1.0);
+        frag_color = vec4(finalize_frag(background),1.0);
         return;
     }
     // Orientation changes the view; Earth sunlight remains in geographic space.
@@ -590,8 +603,8 @@ void main() {
             color = planet_shade(body,surface_n,sun_direction,emission,albedo,ring_shadow,cosmic_scientific!=0);
         }
         if (coverage < 1.0) color = mix(background,color,coverage);
-        if (body == 6) color = planet_ring_over(color,foreground);
-        frag_color = vec4(color,1.0);
+        if (body == 6 || body == 7) color = planet_ring_over(color,foreground);
+        frag_color = vec4(finalize_frag(color),1.0);
         return;
     }
     vec4 material = textureGrad(earth_map,uv,uv_dx,uv_dy);
@@ -618,7 +631,7 @@ void main() {
         vec3 color = surface * pow(gain*(1.0+0.065*grain),vec3(1.0/2.2));
         // Opaque lunar pixels must not evaluate a panorama or procedural stars.
         if (coverage < 1.0) color = mix(background,color,coverage);
-        frag_color = vec4(color, 1.0);
+        frag_color = vec4(finalize_frag(color), 1.0);
         return;
     }
     vec3 albedo = pow(surface, vec3(2.2));
@@ -657,8 +670,15 @@ void main() {
                                           vec3(0.0,1.0,0.0),upper_cloud);
     }
 
+    color_linear += earth_aurora(earth_n, sun, view_cos, cosmic_scientific != 0);
     color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),
                               0.0,true,upper_cloud,shadow);
+    if (output_linear != 0) {
+        vec3 hdr = solar_hdr_tone(color_linear);
+        if (coverage < 1.0) hdr = mix(pow(max(background,vec3(0.0)),vec3(2.2)), hdr, coverage);
+        frag_color = vec4(hdr, 1.0);
+        return;
+    }
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) color = mix(background,color,coverage);
     frag_color = vec4(color, 1.0);

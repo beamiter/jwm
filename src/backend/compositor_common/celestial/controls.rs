@@ -134,6 +134,14 @@ macro_rules! delegate_celestial_controls {
                         .solar_system_camera_delta(azimuth, elevation, zoom_steps)
             })
         }
+
+        fn compositor_celestial_status(
+            &self,
+        ) -> Option<$crate::backend::api::CelestialStatusSnapshot> {
+            self.compositor
+                .as_ref()
+                .map(|c| c.celestial.status_snapshot())
+        }
     };
 }
 pub(crate) use delegate_celestial_controls;

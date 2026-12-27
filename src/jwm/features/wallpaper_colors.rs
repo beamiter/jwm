@@ -109,6 +109,70 @@ pub const THEMED_KEYS: [&str; 4] = [
     "behavior.border_glow_color",
 ];
 
+/// Deterministic, high-contrast theme palette for a live 3D celestial scene.
+/// Earth adapts smoothly between sunlit oceanic azure and nocturnal city-gold
+/// using the current solar hour at the configured longitude.
+#[must_use]
+pub fn celestial_palette(scene: &str, earth_night: bool) -> Palette {
+    let (accent, secondary) = match scene {
+        "earth" if earth_night => ([0.94, 0.64, 0.28], [0.31, 0.45, 0.87]),
+        "earth" => ([0.24, 0.61, 0.91], [0.17, 0.71, 0.45]),
+        "moon" => ([0.62, 0.69, 0.78], [0.44, 0.51, 0.61]),
+        "sun" => ([0.96, 0.65, 0.14], [0.91, 0.42, 0.20]),
+        "mercury" => ([0.71, 0.60, 0.52], [0.49, 0.53, 0.58]),
+        "venus" => ([0.91, 0.75, 0.46], [0.79, 0.53, 0.26]),
+        "mars" => ([0.85, 0.40, 0.26], [0.88, 0.60, 0.33]),
+        "jupiter" => ([0.83, 0.58, 0.37], [0.62, 0.39, 0.27]),
+        "saturn" => ([0.89, 0.74, 0.47], [0.42, 0.55, 0.66]),
+        "uranus" => ([0.36, 0.75, 0.81], [0.52, 0.84, 0.78]),
+        "neptune" => ([0.29, 0.49, 0.91], [0.33, 0.71, 0.90]),
+        "solar-system" => ([0.91, 0.66, 0.28], [0.30, 0.53, 0.90]),
+        "galaxy" => ([0.66, 0.44, 0.91], [0.30, 0.72, 0.77]),
+        _ => ([0.24, 0.61, 0.91], [0.30, 0.53, 0.90]),
+    };
+    Palette { accent, secondary }
+}
+
+const CELESTIAL_SOURCE_PREFIX: &str = "celestial:";
+
+fn celestial_theme_source(behavior: &crate::config::BehaviorConfig) -> Option<String> {
+    if !matches!(
+        behavior.wallpaper_effect.as_str(),
+        "astronomy" | "solar-system"
+    ) {
+        return None;
+    }
+    let scene = if behavior.wallpaper_effect == "solar-system" {
+        "solar-system"
+    } else {
+        behavior.wallpaper_astronomy_scene.as_str()
+    };
+    if scene == "earth" {
+        let utc_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        // Local solar hour at the configured Earth longitude.
+        let solar_hour =
+            ((utc_secs / 3600.0) + behavior.wallpaper_earth_longitude / 15.0).rem_euclid(24.0);
+        let phase = if !(6.0..18.5).contains(&solar_hour) {
+            "night"
+        } else {
+            "day"
+        };
+        Some(format!("{CELESTIAL_SOURCE_PREFIX}earth:{phase}"))
+    } else {
+        Some(format!("{CELESTIAL_SOURCE_PREFIX}{scene}"))
+    }
+}
+
+fn parse_celestial_palette(source: &str) -> Option<Palette> {
+    let rest = source.strip_prefix(CELESTIAL_SOURCE_PREFIX)?;
+    if let Some(phase) = rest.strip_prefix("earth:") {
+        return Some(celestial_palette("earth", phase == "night"));
+    }
+    Some(celestial_palette(rest, false))
+}
+
 /// The configuration changes that put `palette` on screen.
 ///
 /// Returns only what actually differs, and nothing at all when the colours
@@ -539,6 +603,9 @@ impl crate::jwm::Jwm {
     fn current_wallpaper_theme_source(&self) -> (bool, String) {
         let cfg = crate::config::CONFIG.load();
         let behavior = cfg.behavior();
+        if let Some(celestial) = celestial_theme_source(behavior) {
+            return (behavior.wallpaper_colors, celestial);
+        }
         let day = if behavior.wallpaper_rotation == "daily" {
             self.features
                 .wallpaper_rotation
@@ -630,6 +697,13 @@ impl crate::jwm::Jwm {
         }
         if !self.features.themed_wallpaper.is_empty() {
             self.features.dynamic_theme_cadence.reset();
+        }
+        if let Some(palette) = parse_celestial_palette(&wallpaper) {
+            self.adopt_extraction(
+                wallpaper,
+                super::connectivity::BackgroundJob::ready(Some(palette)),
+            );
+            return ThemeReconcile::Started;
         }
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
         let path = super::wallpaper::expand_home(&wallpaper, &home);
@@ -787,6 +861,7 @@ impl crate::jwm::Jwm {
             "enabled": behavior.wallpaper_colors,
             "colors_enabled": behavior.wallpaper_colors,
             "image_enabled": image_enabled,
+            "celestial_scene": celestial_theme_source(behavior),
             "rotation": behavior.wallpaper_rotation,
             "current_wallpaper": current_wallpaper,
             "current_wallpapers": current_wallpapers,
@@ -908,6 +983,42 @@ mod tests {
             }
         }
         sample
+    }
+
+    #[test]
+    fn celestial_palettes_cover_all_scenes_and_earth_day_night_shift() {
+        let day = celestial_palette("earth", false);
+        let night = celestial_palette("earth", true);
+        assert_ne!(day.accent, night.accent);
+        for scene in [
+            "earth",
+            "moon",
+            "sun",
+            "mercury",
+            "venus",
+            "mars",
+            "jupiter",
+            "saturn",
+            "uranus",
+            "neptune",
+            "solar-system",
+            "galaxy",
+        ] {
+            let p = celestial_palette(scene, false);
+            for ch in p.accent.into_iter().chain(p.secondary) {
+                assert!((0.0..=1.0).contains(&ch), "{scene}: channel out of range");
+            }
+            assert_ne!(p.accent, p.secondary, "{scene}: stops must form a gradient");
+        }
+        assert_eq!(
+            parse_celestial_palette("celestial:mars"),
+            Some(celestial_palette("mars", false))
+        );
+        assert_eq!(
+            parse_celestial_palette("celestial:earth:night"),
+            Some(night)
+        );
+        assert_eq!(parse_celestial_palette("/home/user/pic.jpg"), None);
     }
 
     #[test]

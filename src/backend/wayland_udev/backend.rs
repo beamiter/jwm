@@ -4415,6 +4415,7 @@ impl UdevBackend {
                             cancel_native_swipe(state);
                             state.gesture_swipe_device = None;
                             state.gesture_pinch_device = Some(device);
+                            state.gesture_pinch_scale = 1.0;
                             if let Some(pointer) = state.seat.get_pointer() {
                                 pointer.gesture_pinch_begin(
                                     state,
@@ -4428,21 +4429,47 @@ impl UdevBackend {
                         }
                         InputEvent::GesturePinchUpdate { event, .. } => {
                             if state.gesture_pinch_device.as_deref() != Some(event.device().sysname()) { return; }
+                            let scale = event.scale();
+                            let prev = state.gesture_pinch_scale;
+                            if scale.is_finite() && scale > 0.0 {
+                                state.gesture_pinch_scale = scale;
+                            }
                             if let Some(pointer) = state.seat.get_pointer() {
-                                pointer.gesture_pinch_update(
-                                    state,
-                                    &smithay::input::pointer::GesturePinchUpdateEvent {
-                                        time: event.time(),
-                                        delta: event.delta(),
-                                        scale: event.scale(),
-                                        rotation: event.rotation(),
-                                    },
-                                );
+                                if !gesture_modal
+                                    && !state.session_locked
+                                    && pointer.current_focus().is_none()
+                                    && scale.is_finite()
+                                    && prev.is_finite()
+                                    && scale > 0.0
+                                    && prev > 0.0
+                                {
+                                    let ratio = scale / prev;
+                                    let steps = (ratio.ln() * 6.0).clamp(-8.0, 8.0);
+                                    if steps.abs() > 1e-4 {
+                                        let loc = pointer.current_location();
+                                        state.push_event(BackendEvent::CelestialPinch {
+                                            root_x: loc.x,
+                                            root_y: loc.y,
+                                            scale_delta: steps,
+                                        });
+                                    }
+                                } else {
+                                    pointer.gesture_pinch_update(
+                                        state,
+                                        &smithay::input::pointer::GesturePinchUpdateEvent {
+                                            time: event.time(),
+                                            delta: event.delta(),
+                                            scale,
+                                            rotation: event.rotation(),
+                                        },
+                                    );
+                                }
                             }
                         }
                         InputEvent::GesturePinchEnd { event, .. } => {
                             if state.gesture_pinch_device.as_deref() != Some(event.device().sysname()) { return; }
                             state.gesture_pinch_device = None;
+                            state.gesture_pinch_scale = 1.0;
                             if let Some(pointer) = state.seat.get_pointer() {
                                 pointer.gesture_pinch_end(
                                     state,

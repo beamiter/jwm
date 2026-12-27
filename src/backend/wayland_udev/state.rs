@@ -568,6 +568,7 @@ pub struct JwmWaylandState {
     pub gesture_swipe_device: Option<String>,
     pub gesture_swipe_id: u64,
     pub gesture_pinch_device: Option<String>,
+    pub gesture_pinch_scale: f64,
     pub gesture_hold_device: Option<String>,
 
     /// XWayland shell state (for associating X11 windows with wl_surfaces).
@@ -4689,6 +4690,7 @@ impl JwmWaylandState {
                 gesture_swipe_device: None,
                 gesture_swipe_id: 0,
                 gesture_pinch_device: None,
+                gesture_pinch_scale: 1.0,
                 gesture_hold_device: None,
 
                 xwayland_shell_state,

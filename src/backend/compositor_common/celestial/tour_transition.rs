@@ -1,6 +1,6 @@
 //! Reuse the outgoing wallpaper-only framebuffer until the next material has
 //! arrived. This never reads the composited desktop or any client pixels.
-use super::super::{animated_wallpaper::AstronomyDraw, gl_material, wallpaper::wallpaper_fade};
+use super::super::{animated_wallpaper::AstronomyDraw, wallpaper::wallpaper_fade};
 use super::{CelestialWallpapers, procedural_wallpaper_cache::ProceduralFrameCache};
 use glow::HasContext;
 use std::time::{Duration, Instant};
@@ -207,7 +207,14 @@ impl CelestialWallpapers {
             && let (Some(old), Some(new)) = (t.old.texture(), new)
         {
             if t.program.is_none() {
-                match unsafe { gl_material::create_program(gl, VERTEX, FRAGMENT) } {
+                match unsafe {
+                    super::gl_shader_cache::create_or_load_program(
+                        gl,
+                        "celestial_tour_transition",
+                        VERTEX,
+                        FRAGMENT,
+                    )
+                } {
                     Ok(program) => t.program = Some(program),
                     Err(error) => log::warn!("celestial transition unavailable: {error}"),
                 }

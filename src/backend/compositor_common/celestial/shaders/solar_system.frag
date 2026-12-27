@@ -11,6 +11,9 @@ uniform vec3 ellipse_centers[8];
 uniform vec3 ellipse_u[8];
 uniform vec3 ellipse_v[8];
 uniform int scientific_mode;
+uniform int output_linear;
+uniform int moons_enabled;
+uniform vec3 moon_centers[6];
 uniform int focus_enabled;
 uniform int focused_body;
 uniform float flight_overview;
@@ -46,6 +49,9 @@ uniform int neptune_enabled;
 const float PI=3.14159265359;
 const float orbit[8]=float[8](2.5,3.6,4.8,6.0,7.5,9.3,11.0,12.7);
 const float radius[9]=float[9](1.12,.23,.40,.46,.33,.90,.76,.58,.55);
+// Major natural satellites: Moon(3), Io/Europa/Ganymede/Callisto(5), Titan(6).
+const int moon_parent[6]=int[6](3,5,5,5,5,6);
+const float moon_radius[6]=float[6](.115,.085,.075,.110,.100,.105);
 // JWM_PLANET_SURFACE_INCLUDE
 const float semimajor_au[8]=float[8](.3871,.7233,1.,1.5237,5.2029,9.537,19.189,30.069);
 // Full right-hand-rule obliquities: >90 degrees naturally rotates retrograde.
@@ -244,6 +250,9 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   color+=earth_mapped_lights(uv,dx,dy,dot(normal,light),dot(normal,-ray));
  }
+ if(earth_enabled!=0){
+  color+=earth_aurora(surface_point(3,direction),surface_point(3,light),max(dot(normal,-ray),0.),scientific_mode!=0);
+ }
  if(cloud_enabled==0 && scientific_mode!=0)return color;
  return earth_cloud_volume(color,direction,-ray,light,direction_dx,direction_dy,-ray_dx,-ray_dy,
                            body_axis(3),upper_cloud);
@@ -358,7 +367,13 @@ vec3 stars(vec3 ray,vec3 ray_dx,vec3 ray_dy,bool isolated){
  float sun_in_frame=(!isolated||focused_body==0)?smoothstep(.50,.90,dot(forward,normalize(-camera_eye))):0.;
  float exposure=mix(.46,.18,sun_in_frame);
  if(isolated&&focused_body==0)exposure=.07;
- return color*exposure;
+ // Subtle heliocentric zodiacal dust glow along the ecliptic plane.
+ float sun_dot=dot(ray,normalize(-camera_eye));
+ float ecliptic=exp(-ray.y*ray.y*28.0);
+ float elongation=pow(max(0.0,0.5+0.5*sun_dot),3.5);
+ vec3 zodiacal=vec3(0.016,0.014,0.011)*ecliptic*(0.18+0.82*elongation)*(scientific_mode!=0?0.35:0.85);
+ if(isolated&&focused_body==0)zodiacal=vec3(0.0);
+ return color*exposure+zodiacal;
 }
 vec3 solar_ray(vec2 pixel,out float inverse_length,out vec3 right,out vec3 up){
  float pixels=max(min(resolution.x,resolution.y),1.);
@@ -463,6 +478,66 @@ float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float 
  }
  return coverage*coverage;
 }
+// Soft penumbra shadow cast by a major moon onto its parent planet
+// (solar eclipses on Earth, Galilean shadow transits on Jupiter, Titan on Saturn).
+float moon_shadow_on_planet(int body,vec3 p,vec3 light){
+ if(moons_enabled==0||(body!=3&&body!=5&&body!=6))return 1.0;
+ float shadow=1.0;
+ for(int m=0;m<6;m++){
+  if(moon_parent[m]!=body)continue;
+  vec3 to_moon=moon_centers[m]-p;
+  float along=dot(to_moon,light);
+  if(along<=0.0)continue;
+  vec3 miss=cross(to_moon,light);
+  float dist=length(miss);
+  float mr=moon_radius[m];
+  float penumbra=max(mr*0.24,along*0.012);
+  shadow*=smoothstep(mr-penumbra,mr+penumbra,dist);
+ }
+ return mix(0.14,1.0,shadow);
+}
+
+// Parent planet shadow on one of its satellites, with subtle copper-red
+// atmospheric refraction during Earth's lunar eclipse.
+vec3 planet_shadow_on_moon(int m,vec3 p,vec3 light){
+ int parent=clamp(moon_parent[m],1,8);
+ vec3 to_parent=center(parent)-p;
+ float along=dot(to_parent,light);
+ if(along<=0.0)return vec3(1.0);
+ vec3 axis=body_axis(parent);
+ float ratio=polar_ratio[parent];
+ vec3 perp=to_parent-light*along;
+ float metric_r=sqrt(max(0.0,dot(perp,spheroid_metric(perp,axis,ratio))));
+ float pr=radius[parent];
+ float penumbra=max(pr*0.09,along*0.010);
+ float vis=smoothstep(pr-penumbra,pr+penumbra,metric_r);
+ vec3 umbra=m==0?vec3(0.075,0.022,0.008):vec3(0.006);
+ return mix(umbra,vec3(1.0),vis);
+}
+
+vec3 shade_moon(int m,vec3 p,vec3 n,vec3 ray){
+ vec3 light=normalize(-p);
+ float mu=max(0.0,dot(n,light));
+ float view_cos=max(0.0,dot(n,-ray));
+ // Distinct reference linear albedos: Moon, Io, Europa, Ganymede, Callisto, Titan.
+ vec3 albedo=vec3(0.14,0.138,0.134);
+ if(m==1)albedo=vec3(0.56,0.44,0.14);
+ else if(m==2)albedo=vec3(0.52,0.50,0.45);
+ else if(m==3)albedo=vec3(0.24,0.21,0.18);
+ else if(m==4)albedo=vec3(0.12,0.11,0.10);
+ else if(m==5)albedo=vec3(0.46,0.30,0.12);
+ float diffuse=m==5?mu:rocky_light(mu,view_cos,vec2(0.42,0.07));
+ vec3 eclipse=planet_shadow_on_moon(m,p,light);
+ float ambient=scientific_mode!=0?0.002:0.015;
+ vec3 color=albedo*(ambient+1.45*diffuse*eclipse);
+ if(m==5){
+  // Titan's dense golden nitrogen-methane haze limb.
+  float limb=pow(1.0-view_cos,2.6)*smoothstep(-0.15,0.35,dot(n,light));
+  color+=vec3(0.42,0.24,0.07)*limb*eclipse;
+ }
+ return color;
+}
+
 // A smooth cubic approximation to the one-pixel projected coverage.
 // A negative cut selects the centre ray. A zero normal keeps four fixed
 // rays for small or overlapping silhouettes.
@@ -505,9 +580,27 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
   }
  }
  if(edge.cut>=0.)return vec3(0);
+ // Major moons around Earth, Jupiter and Saturn (bounded by parent visibility).
+ int hit_moon=-1;
+ if(moons_enabled!=0){
+  for(int m=0;m<6;m++){
+   int parent=moon_parent[m];
+   if(isolated&&focused_body!=parent)continue;
+   vec3 offset=camera_eye-moon_centers[m];
+   float mr=moon_radius[m];
+   vec3 miss=cross(offset,ray);
+   if(dot(miss,miss)>mr*mr)continue;
+   float b=dot(offset,ray);
+   float disc=b*b-(dot(offset,offset)-mr*mr);
+   if(disc<0.)continue;
+   float t=-b-sqrt(disc);
+   if(t>0.&&t<nearest){nearest=t;hit_moon=m;body=-1;}
+  }
+ }
  // A projected pixel interval resolves both ring edges and radial strata.
  // Include fractional coverage even when the centre falls outside the ice.
  float ring_t=1e5,ring_footprint=0.;vec3 ring_point=vec3(0.);
+ int ring_body=-1;
  vec3 sat=center(6);float ring_denom=dot(ray,ring_normal);
  if((!isolated||focused_body==6)&&abs(ring_denom)>.0001){
   float t=dot(sat-camera_eye,ring_normal)/ring_denom;
@@ -519,15 +612,36 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
     vec3 radial=point/max(length(point),.00001);
     vec3 gradient=radial-ring_normal*(dot(radial,ray)/ring_denom);
     ring_footprint=t*length(vec2(dot(gradient,ray_dx),dot(gradient,ray_dy)))/radius[6];
-    ring_t=t;ring_point=point/radius[6];
+    ring_t=t;ring_point=point/radius[6];ring_body=6;
+   }
+  }
+ }
+ // Uranus's tilted dark ring system (1.62..2.03 equatorial radii).
+ vec3 ura=center(7),ura_normal=body_axis(7);float ura_denom=dot(ray,ura_normal);
+ if((!isolated||focused_body==7)&&abs(ura_denom)>.0001){
+  float t=dot(ura-camera_eye,ura_normal)/ura_denom;
+  if(t>0.&&t<nearest&&t<ring_t){
+   vec3 point=camera_eye+ray*t-ura;
+   float r=length(point)/radius[7];
+   float margin=.65*t*angular_pixel/(radius[7]*abs(ura_denom));
+   if(r>=1.62-margin&&r<=2.03+margin){
+    vec3 radial=point/max(length(point),.00001);
+    vec3 gradient=radial-ura_normal*(dot(radial,ray)/ura_denom);
+    ring_footprint=t*length(vec2(dot(gradient,ray_dx),dot(gradient,ray_dy)))/radius[7];
+    ring_t=t;ring_point=point/radius[7];ring_body=7;
    }
   }
  }
  vec4 upper_cloud=vec4(0.);
  float cloud_shadow=0.;
- vec3 color=body<0?stars(ray,ray_dx,ray_dy,isolated):vec3(0);
- if(body<0&&!isolated)
+ vec3 color=(body<0&&hit_moon<0)?stars(ray,ray_dx,ray_dy,isolated):vec3(0);
+ if(body<0&&hit_moon<0&&!isolated)
   color+=vec3(.026,.050,.081)*orbit_coverage(ray,ray_dx,ray_dy,angular_pixel,pixels);
+ if(hit_moon>=0){
+  vec3 mp=camera_eye+ray*nearest;
+  vec3 mn=normalize(mp-moon_centers[clamp(hit_moon,0,5)]);
+  color=shade_moon(hit_moon,mp,mn,ray);
+ }
  if(body>=0){
   vec3 c=center(body),p=camera_eye+ray*nearest,offset=p-c;
   vec3 n=normalize(spheroid_metric(offset,body_axis(body),polar_ratio[body]));
@@ -562,6 +676,7 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
    if(body==6)
     ring_shadow=solar_ring_shadow(offset/radius[6],dpdx/radius[6],dpdy/radius[6],
                                   ring_normal,light,saturn_sun_angle(c));
+   ring_shadow*=moon_shadow_on_planet(body,p,light);
    vec3 albedo=material(body,direction,direction_dx,direction_dy);
    float ambient=scientific_mode!=0?.0012:.018;
    vec3 base=solar_linear(albedo);
@@ -584,8 +699,11 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
  // The same radial optical-depth model transmits the background and shadows
  // Saturn. Reflection and transmission differ on the lit and unlit ring faces.
  if(ring_t<nearest){
-  vec4 ring=solar_ring_scatter(ring_point,ring_normal,-ray,normalize(-sat),
-                              ring_footprint,saturn_sun_angle(sat),scientific_mode!=0,polar_ratio[6]);
+  vec4 ring=ring_body==7
+   ?uranus_ring_scatter(ring_point,ura_normal,-ray,normalize(-ura),
+                        ring_footprint,.00465047/19.189,scientific_mode!=0,polar_ratio[7])
+   :solar_ring_scatter(ring_point,ring_normal,-ray,normalize(-sat),
+                       ring_footprint,saturn_sun_angle(sat),scientific_mode!=0,polar_ratio[6]);
   color=mix(color,ring.rgb,ring.a);
  }
  return color;
@@ -617,7 +735,7 @@ vec3 solar_view(vec2 pixel,bool isolated){
   if(i==0 && next.cut>=0.){edge=next;rays=dot(edge.normal,edge.normal)<.5?5:3;}
   color+=sample_color*weight;
  }
- return tone(color);
+ return output_linear!=0?solar_hdr_tone(color):tone(color);
 }
 void main(){
  vec2 pixel=gl_FragCoord.xy-canvas_origin;
@@ -631,5 +749,5 @@ void main(){
   bool isolated=layer==0&&overview<1.;
   display+=solar_view(pixel,isolated)*(isolated?1.-overview:overview);
  }
- frag_color=vec4(pow(display,vec3(1./2.2)),1.);
+ frag_color=vec4(output_linear!=0?display:pow(display,vec3(1./2.2)),1.);
 }

@@ -3258,6 +3258,204 @@ impl Jwm {
             "get_wallpaper_colors" | "get_wallpaper" | "get_wall" | "get_wc" => {
                 IpcResponse::ok(Some(self.wallpaper_theme_json()))
             }
+            "get_celestial_status" | "get_celestial" => {
+                let behavior = cfg.behavior();
+                let snapshot = backend.compositor_celestial_status();
+                let bookmarks: Vec<_> = self
+                    .features
+                    .celestial_bookmarks
+                    .list()
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "name": b.name,
+                            "effect": b.effect,
+                            "scene": b.scene,
+                            "layout": b.layout,
+                            "presentation": b.presentation,
+                        })
+                    })
+                    .collect();
+                IpcResponse::ok(Some(serde_json::json!({
+                    "effect": behavior.wallpaper_effect,
+                    "scene": behavior.wallpaper_astronomy_scene,
+                    "layout": behavior.wallpaper_astronomy_layout,
+                    "presentation": behavior.wallpaper_astronomy_presentation,
+                    "galaxy_guide": behavior.wallpaper_galaxy_guide,
+                    "solar_orbit_mode": behavior.wallpaper_solar_orbit_mode,
+                    "solar_time_scale": behavior.wallpaper_solar_time_scale,
+                    "solar_time_offset_days": behavior.wallpaper_solar_time_offset_days,
+                    "solar_spin_speed": behavior.wallpaper_solar_spin_speed,
+                    "compositor": snapshot,
+                    "bookmarks": bookmarks,
+                })))
+            }
+            "celestial_focus" => {
+                let Some(target) = args.get("target").and_then(|v| v.as_str()).map(str::trim)
+                else {
+                    return IpcResponse::err(
+                        "celestial_focus requires a string 'target' (scene, constellation or deep-sky ID)",
+                    );
+                };
+                if target.is_empty() || target.len() > 128 || target.chars().any(char::is_control) {
+                    return IpcResponse::err("invalid celestial_focus target");
+                }
+                let connector = args
+                    .get("connector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(conn) = connector
+                    && (conn.len() > 256 || conn.chars().any(char::is_control))
+                {
+                    return IpcResponse::err("invalid connector name");
+                }
+                // Check if target names a sky destination (constellation or deep-sky field).
+                let sky_key = crate::backend::compositor_common::sky_catalog::exact_key(target)
+                    .or_else(|| {
+                        let candidate = format!(
+                            "{}{}",
+                            crate::backend::compositor_common::sky_catalog::PREFIX,
+                            target
+                        );
+                        crate::backend::compositor_common::sky_catalog::destination(&candidate)
+                            .map(|_| candidate)
+                    });
+                if let Some(key) = sky_key {
+                    let mut updated = (**cfg).clone();
+                    let mut changes = vec![(
+                        "behavior.wallpaper_effect".to_owned(),
+                        serde_json::json!("astronomy"),
+                    )];
+                    if let Some(conn) = connector {
+                        let mut outputs = updated.behavior().wallpaper_astronomy_outputs.clone();
+                        crate::config::astronomy::set_output_scene(&mut outputs, conn, "galaxy");
+                        changes.push((
+                            "behavior.wallpaper_astronomy_layout".to_owned(),
+                            serde_json::json!("independent"),
+                        ));
+                        changes.push((
+                            "behavior.wallpaper_astronomy_outputs".to_owned(),
+                            serde_json::json!(outputs),
+                        ));
+                    } else {
+                        changes.push((
+                            "behavior.wallpaper_astronomy_scene".to_owned(),
+                            serde_json::json!("galaxy"),
+                        ));
+                    }
+                    if let Err(error) = updated.set_values(&changes) {
+                        return IpcResponse::err(format!("celestial_focus failed: {error}"));
+                    }
+                    CONFIG.store(std::sync::Arc::new(updated));
+                    self.apply_config_changes(backend);
+                    backend.compositor_astronomy_locate(connector, &key);
+                    return IpcResponse::ok(Some(serde_json::json!({
+                        "focused": key,
+                        "connector": connector,
+                        "kind": "sky",
+                    })));
+                }
+                // Otherwise check if target names one of the 12 built-in celestial scenes.
+                let normalized = target.to_ascii_lowercase();
+                let valid_scene = crate::backend::compositor_common::wallpaper::SCENE_CHOICES
+                    .iter()
+                    .find_map(|(_, scene, _)| (*scene == normalized).then_some(*scene));
+                let Some(scene) = valid_scene else {
+                    return IpcResponse::err(format!(
+                        "unknown celestial target '{target}'; expected a scene (earth/moon/sun/mercury/venus/mars/jupiter/saturn/uranus/neptune/solar-system/galaxy) or sky catalog ID"
+                    ));
+                };
+                let mut updated = (**cfg).clone();
+                let mut changes = vec![(
+                    "behavior.wallpaper_effect".to_owned(),
+                    serde_json::json!("astronomy"),
+                )];
+                if let Some(conn) = connector {
+                    let mut outputs = updated.behavior().wallpaper_astronomy_outputs.clone();
+                    crate::config::astronomy::set_output_scene(&mut outputs, conn, scene);
+                    changes.push((
+                        "behavior.wallpaper_astronomy_layout".to_owned(),
+                        serde_json::json!("independent"),
+                    ));
+                    changes.push((
+                        "behavior.wallpaper_astronomy_outputs".to_owned(),
+                        serde_json::json!(outputs),
+                    ));
+                } else {
+                    changes.push((
+                        "behavior.wallpaper_astronomy_scene".to_owned(),
+                        serde_json::json!(scene),
+                    ));
+                }
+                if let Err(error) = updated.set_values(&changes) {
+                    return IpcResponse::err(format!("celestial_focus failed: {error}"));
+                }
+                CONFIG.store(std::sync::Arc::new(updated));
+                self.apply_config_changes(backend);
+                IpcResponse::ok(Some(serde_json::json!({
+                    "focused": scene,
+                    "connector": connector,
+                    "kind": "scene",
+                })))
+            }
+            "celestial_bookmark" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list");
+                match action {
+                    "list" => IpcResponse::ok(Some(serde_json::json!({
+                        "bookmarks": self.features.celestial_bookmarks.list(),
+                    }))),
+                    "save" => {
+                        let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                            return IpcResponse::err("celestial_bookmark save requires 'name'");
+                        };
+                        match self.features.celestial_bookmarks.save(name, cfg.behavior()) {
+                            Ok(saved) => IpcResponse::ok(Some(serde_json::json!({
+                                "saved": saved,
+                            }))),
+                            Err(error) => IpcResponse::err(error),
+                        }
+                    }
+                    "load" => {
+                        let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                            return IpcResponse::err("celestial_bookmark load requires 'name'");
+                        };
+                        let changes = match self.features.celestial_bookmarks.get(name) {
+                            Ok(bookmark) => bookmark.to_config_changes(),
+                            Err(error) => return IpcResponse::err(error),
+                        };
+                        let mut updated = (**cfg).clone();
+                        if let Err(error) = updated.set_values(&changes) {
+                            return IpcResponse::err(format!(
+                                "celestial_bookmark load failed: {error}"
+                            ));
+                        }
+                        CONFIG.store(std::sync::Arc::new(updated));
+                        self.apply_config_changes(backend);
+                        IpcResponse::ok(Some(serde_json::json!({
+                            "loaded": name.trim(),
+                        })))
+                    }
+                    "delete" => {
+                        let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                            return IpcResponse::err("celestial_bookmark delete requires 'name'");
+                        };
+                        match self.features.celestial_bookmarks.delete(name) {
+                            Ok(removed) => IpcResponse::ok(Some(serde_json::json!({
+                                "deleted": removed,
+                                "name": name.trim(),
+                            }))),
+                            Err(error) => IpcResponse::err(error),
+                        }
+                    }
+                    other => IpcResponse::err(format!(
+                        "unknown celestial_bookmark action '{other}'; expected save, load, list or delete"
+                    )),
+                }
+            }
             "get_idle_status" | "get_idle" | "get_idl" => {
                 IpcResponse::ok(Some(self.idle_status_json(backend)))
             }

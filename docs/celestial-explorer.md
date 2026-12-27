@@ -167,6 +167,28 @@ view mode or rotation period resets its manual pose and zoom; changing the
 Astronomy sky-tour period resets the manual sky view. Restart restores configured
 views and default navigation state.
 
+On native Wayland, two-finger touchpad pinch gestures over uncovered desktop
+smoothly zoom the pointed globe, sky lens, deep-sky volume or Solar System
+camera without intercepting pinch gestures over application windows. When
+`behavior.wallpaper_colors = true`, active 3D scenes also provide harmonious
+live accent palettes (including day/night shifting for Earth), and the native
+picker displays compact scientific reference badges beside each scene and
+deep-sky entry.
+
+### IPC status, focus and session bookmarks
+
+Three typed IPC commands expose 3D celestial state and automation through
+`jwm-tool msg`:
+
+- `get_celestial_status` (alias `get_celestial`): reports active scenes per
+  connector, focus/zoom/FOV, Solar System ephemeris time, FP16/10-bit/8-bit
+  cache precision, shader binary cache hit/miss counters and saved bookmarks.
+- `celestial_focus` (`{"target": "saturn" | "M42" | "Orion", "connector": "DP-1"}`):
+  switches to any of the twelve scenes or flies directly to a constellation or
+  deep-sky field.
+- `celestial_bookmark` (`{"action": "save" | "load" | "list" | "delete", "name": "..."}`):
+  manages up to 32 session-only scene/camera/clock presets atomically.
+
 ## Zoom, maps and detail
 
 To inspect a star near the edge of a screen, point at it and roll the

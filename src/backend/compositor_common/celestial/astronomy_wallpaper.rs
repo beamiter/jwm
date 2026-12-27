@@ -1,5 +1,23 @@
 //! Astronomy is a wallpaper material, rendered below every client window.
-use super::camera_motion::{LensMotion, ZoomMotion, lens_tilt};
+use super::astronomy_materials::{
+    AstronomyDetail, AtlasMap, configured_views, decode_astronomy_sky, decode_celestial_map,
+    decode_earth_layers, load_moon_map,
+};
+#[cfg(test)]
+use super::astronomy_materials::{decode_moon_map, pack_moon_relief};
+use super::astronomy_navigation::{
+    AstronomyDrag, AstronomyNavigation, AstronomyRelease, AstronomySkyDrag, AstronomyZoom,
+    GalaxyFlight, NebulaNavigation, OverviewPullback, SkyGlide, canvas_pointer, galaxy_pick_target,
+    galaxy_target_orientation, panorama_pointer, polar_ratio, surface_radius,
+};
+#[cfg(test)]
+use super::astronomy_navigation::{
+    MAX_BODY_ZOOM, MIN_BODY_ZOOM, ZOOM_LOG_STEP, galaxy_galactic_direction,
+};
+use super::astronomy_programs::AstronomyPrograms;
+use super::camera_motion::LensMotion;
+#[cfg(test)]
+use super::camera_motion::ZoomMotion;
 use super::planet_map::PlanetMap;
 use super::sky_kinetics::SkyKinetics;
 use super::*;
@@ -19,1007 +37,14 @@ use crate::backend::compositor_common::deep_sky::{
     DEEP_SKY_TARGETS, GALAXY_ENTRY_FOV, NebulaView, galactic_to_world, locator_radius,
     omitted_fields,
 };
-use crate::backend::compositor_common::panorama::{PanoramaDrag, PanoramaView, panorama_rotation};
+use crate::backend::compositor_common::panorama::{PanoramaView, panorama_rotation};
 use crate::backend::compositor_common::sky_catalog::{self, Destination};
-use crate::backend::compositor_common::solar_system::BODY_POLAR_RATIOS;
 use glow::HasContext;
 use std::time::{Duration, Instant, SystemTime};
 
-const VERTEX: &str = "#version 330 core\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-const FRAGMENT: &str = include_str!("shaders/animated_wallpaper.frag");
 /// Pointer motion is coalesced independently of the low-power astronomy clock.
 /// A stationary grab still uses the ordinary physical-light refresh cadence.
 const DRAG_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-const MIN_BODY_ZOOM: f64 = 0.35;
-const MAX_BODY_ZOOM: f64 = 8.0;
-const ZOOM_LOG_STEP: f64 = 0.15;
-
-/// CPU picking and the shader share one generated observed-image catalogue.
-fn galaxy_galactic_direction(world: [f64; 3]) -> [f64; 3] {
-    [
-        world[2],
-        -0.3746065934 * world[0] + 0.9271838546 * world[1],
-        -0.9271838546 * world[0] - 0.3746065934 * world[1],
-    ]
-}
-
-fn galaxy_pick_target(
-    shown: PanoramaView,
-    point: [f64; 2],
-    size: [f64; 2],
-    locators: bool,
-) -> Option<u8> {
-    let q = galaxy_galactic_direction(shown.ray(point, size)?);
-    let footprint = shown.angular_pixel_size(point, size)?;
-    let radius = locator_radius(shown.fov_degrees(), size[1]) + 4.5;
-    let mut nearest: Option<(u8, f64)> = None;
-    for (index, target) in DEEP_SKY_TARGETS.iter().enumerate() {
-        let direction = target.direction();
-        if shown.project(galactic_to_world(direction), size).is_none() {
-            continue;
-        }
-        if q.iter().zip(direction).map(|(a, b)| a * b).sum::<f64>() <= 0.0 {
-            continue;
-        }
-        let distance2 = q
-            .iter()
-            .zip(direction)
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f64>()
-            / footprint.powi(2);
-        // The source is rectangular, but the ray marcher clips its volume
-        // to an ellipsoid. Keep blank corners out of the click target.
-        let inside_image = target
-            .image_uv(q)
-            .is_some_and(|[u, v]| (u - 0.5).hypot(v - 0.5) <= 0.475);
-        if (inside_image || (locators && distance2 <= radius * radius))
-            && nearest.is_none_or(|(_, best)| distance2 < best)
-        {
-            nearest = Some((index as u8, distance2));
-        }
-    }
-    nearest.map(|(index, _)| index)
-}
-
-fn galaxy_target_orientation(target: u8) -> Option<CelestialRotation> {
-    let target = DEEP_SKY_TARGETS.get(usize::from(target))?;
-    let axes = [target.right, target.up, target.direction()].map(galactic_to_world);
-    let matrix = std::array::from_fn(|i| axes[i / 3][i % 3] as f32);
-    Some(CelestialRotation::from_matrix(&matrix))
-}
-
-fn polar_ratio(body: CelestialBody) -> f32 {
-    BODY_POLAR_RATIOS
-        .get(body.shader_id() as usize)
-        .copied()
-        .unwrap_or(1.)
-}
-
-/// Length of the visible surface point in equatorial radii. Match the
-/// orthographic shader using the *presented* pole, including axis roll. A
-/// tilted spheroid can be shorter than its equatorial radius at the pointer.
-fn surface_radius(body: CelestialBody, basis: Option<&[f32; 9]>, [x, y]: [f64; 2]) -> Option<f64> {
-    let xy = x * x + y * y;
-    if xy > 1. || !xy.is_finite() || body == CelestialBody::Galaxy {
-        return None;
-    }
-    let ratio = f64::from(polar_ratio(body));
-    let Some(m) = basis.filter(|_| ratio < 1.) else {
-        return Some(1.);
-    };
-    // Solve x² + y² + z² + f (h + v z)² = 1 for the near surface.
-    let f = ratio.recip().powi(2) - 1.;
-    let h = x * f64::from(m[1]) + y * f64::from(m[4]);
-    let v = f64::from(m[7]);
-    let a = 1. + f * v * v;
-    let remaining = 1. - xy - f * h * h / a;
-    (remaining >= 0.).then(|| {
-        let z = (remaining / a).sqrt() - f * h * v / a;
-        (xy + z * z).sqrt()
-    })
-}
-
-/// Logarithmic wheel motion is reversible and independent of event grouping.
-/// Requested, admitted and actually presented scales are deliberately separate:
-/// a fast wheel burst must not change hit testing before its pixels are visible.
-#[derive(Clone, Copy, Default)]
-struct AstronomyZoom {
-    requested_log: f64,
-    admitted_log: f64,
-    motion: Option<ZoomMotion>,
-    // Cursor in units of the unzoomed surface point’s radius, +Y up.
-    anchor: Option<[f64; 2]>,
-    presented: Option<f32>,
-}
-
-impl AstronomyZoom {
-    fn request(&mut self, steps: f64) -> bool {
-        if !steps.is_finite() || steps == 0.0 {
-            return false;
-        }
-        let next = (self.requested_log + steps.clamp(-32.0, 32.0) * ZOOM_LOG_STEP)
-            .clamp(MIN_BODY_ZOOM.ln(), MAX_BODY_ZOOM.ln());
-        if next == self.requested_log {
-            return false;
-        }
-        self.requested_log = next;
-        true
-    }
-
-    fn ease(&mut self, now: Instant) {
-        let target = self.requested_log.exp() as f32;
-        if self.motion.is_some_and(|motion| motion.to == target)
-            || (self.motion.is_none() && self.requested_log == self.admitted_log)
-        {
-            return;
-        }
-        self.motion = Some(ZoomMotion::retarget(self.motion, self.scale(), target, now));
-    }
-
-    fn sample(&mut self, now: Option<Instant>) {
-        if let (Some(motion), Some(now)) = (self.motion, now)
-            && !motion.finished(now)
-        {
-            self.admitted_log = motion.sample(now).0;
-        } else {
-            self.admit();
-        }
-    }
-
-    fn sample_at_cursor(&mut self, now: Option<Instant>, offset: &mut Option<CelestialRotation>) {
-        let start = self.scale();
-        let anchor = self.anchor;
-        self.sample(now);
-        let end = self.scale();
-        if start == end {
-            return;
-        }
-        let Some([x, y]) = anchor else { return };
-        // Undo the change in surface normal under the pointer in the same
-        // camera frame as dragging. Preserve the body's own spin and UTC.
-        // Near the limb continue smoothly towards the horizon: solving asin
-        // all the way to 1 gives unbounded angular velocity on a pullback.
-        let angle = |zoom: f32| {
-            let r = x.hypot(y) / f64::from(zoom);
-            const EDGE: f64 = 0.94;
-            if r <= EDGE {
-                r.asin()
-            } else {
-                let tail = EDGE.acos();
-                let slope = (1. - EDGE * EDGE).sqrt();
-                std::f64::consts::FRAC_PI_2 - tail / (1. + (r - EDGE) / (tail * slope))
-            }
-        };
-        if let Some(turn) = CelestialRotation::axis_angle([-y, x, 0.], angle(start) - angle(end)) {
-            *offset = Some(offset.unwrap_or_default().compose(turn));
-        }
-    }
-
-    fn admit(&mut self) {
-        self.anchor = None;
-        self.motion = None;
-        self.admitted_log = self.requested_log;
-    }
-
-    fn scale(&self) -> f32 {
-        self.admitted_log.exp() as f32
-    }
-
-    fn presented_scale(&self) -> f32 {
-        self.presented.unwrap_or(1.0)
-    }
-}
-
-struct AstronomyDrag {
-    group: String,
-    body: CelestialBody,
-    canvas: AstronomyDraw,
-    arcball: CelestialArcball,
-    motion_pending: bool,
-    orientation: CelestialRotation,
-    pending_point: [f64; 2],
-    pending_before_begin: bool,
-    zoom_before_begin: AstronomyZoom,
-    reset_before_begin: bool,
-}
-
-/// Close-up surfaces are optional and independent from the required startup
-/// textures. A missing, oversized or failed detail image never hides a globe.
-#[derive(Default)]
-struct AstronomyDetail {
-    pending: Option<wallpaper::DeferredWallpaperLoad>,
-    texture: Option<glow::Texture>,
-    attempted: bool,
-}
-
-/// Extra travel uses the original grip and lens. Wheel zoom cancels that
-/// angular path without dropping the lateral return to the optical axis.
-struct SkyGlide {
-    kinetics: SkyKinetics,
-    path: Option<(PanoramaDrag, [f64; 2])>,
-}
-
-struct AstronomySkyDrag {
-    kinetics: Option<SkyKinetics>,
-    observer: [f32; 2],
-    glide_before_begin: Option<SkyGlide>,
-    group: String,
-    canvas: AstronomyDraw,
-    gesture: PanoramaDrag,
-    orientation: CelestialRotation,
-    pending_point: [f64; 2],
-    pending_before_begin: bool,
-    view_before_begin: PanoramaView,
-    requested_before_begin: Option<PanoramaView>,
-    reset_before_begin: bool,
-    origin: [f64; 2],
-    moved: bool,
-    motion_pending: bool,
-    candidate: Option<u8>,
-    nebula_start: Option<NebulaView>,
-    nebula_before_begin: Option<NebulaNavigation>,
-}
-
-#[derive(Clone, Copy)]
-struct GalaxyFlight {
-    overview: PanoramaView,
-    closeup: PanoramaView,
-    log_tangents: [f64; 2],
-    offset: [f64; 2],
-    centred: CelestialRotation,
-    started: Instant,
-    paused_at: Option<Instant>,
-    exiting: bool,
-    start_phase: f64,
-    phase: f64,
-}
-
-impl GalaxyFlight {
-    const RETURN_SECONDS: f64 = 0.9;
-
-    fn new(overview: PanoramaView, closeup: PanoramaView, started: Instant, exiting: bool) -> Self {
-        let tangents =
-            [overview, closeup].map(|v| (f64::from(v.fov_degrees()).to_radians() * 0.5).tan());
-        // Resolve the off-axis target once, in canvas half-heights. Removing
-        // this tilt isolates roll about the target, even on a wide panorama.
-        let local = overview
-            .orientation()
-            .inverse()
-            .compose(closeup.orientation())
-            .matrix();
-        let depth = f64::from(local[8]) * tangents[0];
-        let offset = if depth > 0.0 {
-            [f64::from(local[6]) / depth, f64::from(local[7]) / depth]
-        } else {
-            [0.0; 2]
-        };
-        let centred = overview
-            .orientation()
-            .compose(lens_tilt(offset, tangents[0]));
-        let phase = if exiting { 1.0 } else { 0.0 };
-        Self {
-            overview,
-            closeup,
-            log_tangents: tangents.map(f64::ln),
-            offset,
-            centred,
-            started,
-            paused_at: None,
-            exiting,
-            start_phase: phase,
-            phase,
-        }
-    }
-
-    fn reverse(&mut self, now: Instant) {
-        // Use the last sampled phase, not elapsed time since the last frame.
-        // Even repeated reversals retrace one path without fitting new poses.
-        self.start_phase = self.phase;
-        self.started = now;
-        self.exiting = !self.exiting;
-    }
-
-    fn sample(&mut self, now: Instant) -> (PanoramaView, f32) {
-        let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
-        let duration = if self.exiting {
-            -Self::RETURN_SECONDS
-        } else {
-            super::tour::FIELD_APPROACH.as_secs_f64()
-        };
-        self.phase = self.start_phase + elapsed / duration;
-        // Round within one clock tick so a reversal ending at the deadline
-        // does not schedule an extra identical frame.
-        if self.phase <= 1e-9 {
-            self.phase = 0.0;
-            return (self.overview, 0.0);
-        }
-        if self.phase >= 1.0 - 1e-9 {
-            self.phase = 1.0;
-            return (self.closeup, 1.0);
-        }
-        // Logarithmic perspective magnification keeps the zoom rate consistent
-        // from a wide panorama down to an arcminute field. Once the volume
-        // starts fading in, hold the exact catalogue pose for the whole fade.
-        let ease = |t: f64| t * t * (3.0 - 2.0 * t);
-        let [wide, narrow] = self.log_tangents;
-        let tangent = (wide + (narrow - wide) * ease(self.phase)).exp();
-        let mut view = self.closeup;
-        view.set_fov_degrees((2.0 * tangent.atan()).to_degrees() as f32);
-        if self.phase >= 0.4 {
-            return (view, ease((self.phase - 0.4) / 0.6) as f32);
-        }
-        let pan = ease(self.phase / 0.4);
-        let tilt = lens_tilt(self.offset, tangent * (1.0 - pan));
-        view.set_orientation(
-            self.centred
-                .interpolate(self.closeup.orientation(), pan)
-                .compose(tilt.inverse()),
-        );
-        (view, 0.0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct OverviewPullback {
-    target: PanoramaView,
-    anchor: [f64; 2],
-    started: Instant,
-}
-
-#[derive(Clone, Copy, Default)]
-struct NebulaNavigation {
-    lens: Option<LensMotion>,
-    after_return: Option<OverviewPullback>,
-    // Signed remainder belongs to the wheel gesture, which can outlive
-    // either flight endpoint. A stale remainder never schedules a frame.
-    turn_remaining: Option<(f64, Instant)>,
-    view: NebulaView,
-    presented: Option<NebulaView>,
-    flight: Option<GalaxyFlight>,
-    blend: f32,
-    field_fov: f32,
-    fitted_distance: f32,
-    dolly: Option<ZoomMotion>,
-}
-
-impl NebulaNavigation {
-    fn consume_turn(&mut self, steps: f64, now: Instant) -> f64 {
-        let Some((remaining, last)) = self.turn_remaining.take() else {
-            return steps;
-        };
-        if now.saturating_duration_since(last) >= ZoomMotion::DURATION
-            || steps.signum() != remaining.signum()
-        {
-            return steps;
-        }
-        if steps.abs() < remaining.abs() {
-            self.turn_remaining = Some((remaining - steps, now));
-            return 0.0;
-        }
-        steps - remaining
-    }
-
-    fn animated(&self) -> bool {
-        self.lens.is_some()
-            || self.dolly.is_some()
-            || self.flight.is_some_and(|flight| flight.paused_at.is_none())
-    }
-
-    fn projected_view(&self, sky: PanoramaView) -> NebulaView {
-        let mut camera = self.view;
-        if self.flight.is_some() {
-            let magnification = (sky.fov_degrees() * 0.5).to_radians().tan()
-                / (self.field_fov * 0.5).to_radians().tan();
-            // Keep the approaching volume at catalogue scale while the
-            // overview dominates. Ease surplus inward wheel travel into the
-            // second half of the fade, retracing it exactly on reversal.
-            // An already distant camera must never push in on the way out.
-            if camera.distance < self.fitted_distance {
-                let t = (self.blend * 2.0 - 1.0).max(0.0);
-                let weight = t * t * (3.0 - 2.0 * t);
-                camera.distance =
-                    self.fitted_distance * (camera.distance / self.fitted_distance).powf(weight);
-            }
-            camera.distance = 0.5 + (camera.distance - 0.5) * magnification;
-        }
-        camera
-    }
-
-    fn zoom_target(&self) -> NebulaView {
-        let mut target = self.view;
-        target.distance = self.dolly.map_or(target.distance, |dolly| dolly.to);
-        target
-    }
-
-    fn request_zoom(&mut self, steps: f64, now: Instant) -> bool {
-        let mut target = self.zoom_target();
-        if !target.zoom(steps) {
-            return false;
-        }
-        self.dolly = Some(ZoomMotion::retarget(
-            self.dolly,
-            self.view.distance,
-            target.distance,
-            now,
-        ));
-        true
-    }
-
-    fn pause(&mut self, now: Instant) {
-        self.dolly = None;
-        if let Some(flight) = &mut self.flight {
-            flight.paused_at = Some(now.max(flight.started));
-        }
-    }
-
-    fn resume(&mut self, now: Instant) {
-        if let Some(flight) = &mut self.flight
-            && let Some(paused) = flight.paused_at.take()
-        {
-            flight.started += now.saturating_duration_since(paused);
-        }
-    }
-
-    /// True means the reverse flight reached the saved overview. The caller
-    /// then restores its tour offset and retires the focused navigation state.
-    fn advance(&mut self, now: Instant, panorama: &mut PanoramaView) -> bool {
-        if let Some(dolly) = self.dolly {
-            if dolly.finished(now) {
-                self.view.distance = dolly.to;
-                self.dolly = None;
-            } else {
-                self.view.distance = dolly.sample(now).0.exp() as f32;
-            }
-        }
-        let Some(flight) = self.flight.as_mut() else {
-            return false;
-        };
-        if flight.paused_at.is_some() {
-            return false;
-        }
-        (*panorama, self.blend) = flight.sample(now);
-        let returned = flight.exiting && flight.phase == 0.0;
-        if returned && let Some(pullback) = &mut self.after_return {
-            // Continue from the actual arrival, even when a slow frame skips
-            // the transition. Never start before the last wheel event.
-            let arrival = flight.started
-                + Duration::from_secs_f64(flight.start_phase * GalaxyFlight::RETURN_SECONDS);
-            pullback.started = pullback.started.max(arrival);
-        }
-        if returned || (!flight.exiting && flight.phase == 1.0) {
-            self.flight = None;
-        }
-        returned
-    }
-}
-
-struct AstronomyRelease {
-    /// Continue showing this exact frame until both the release offset and a
-    /// fresh physical-time sample are admitted together by update_clock().
-    presented: [f32; 9],
-    offset: CelestialRotation,
-}
-
-/// X11 positions identify framebuffer pixels. Use the same pixel center and
-/// bottom-left coordinates as gl_FragCoord, retaining the captured canvas when
-/// the pointer crosses a monitor boundary during an active grab.
-fn canvas_pointer(
-    canvas: &AstronomyDraw,
-    root: [f64; 2],
-    screen_height: u32,
-) -> Option<([f64; 2], [f64; 2])> {
-    if !root.iter().all(|component| component.is_finite()) {
-        return None;
-    }
-    let pixel = [root[0] + 0.5, f64::from(screen_height) - root[1] - 0.5];
-    let radius = f64::from(canvas.radius.max(1.0));
-    let point = std::array::from_fn(|axis| {
-        (pixel[axis] - f64::from(canvas.origin[axis]) - f64::from(canvas.size[axis]) * 0.5) / radius
-    });
-    point
-        .iter()
-        .all(|component| component.is_finite())
-        .then_some((pixel, point))
-}
-
-fn panorama_pointer(
-    canvas: &AstronomyDraw,
-    root: [f64; 2],
-    screen_height: u32,
-) -> Option<[f64; 2]> {
-    let (pixel, _) = canvas_pointer(canvas, root, screen_height)?;
-    Some(std::array::from_fn(|axis| {
-        pixel[axis] - f64::from(canvas.origin[axis])
-    }))
-}
-
-fn decode_astronomy_sky(
-    path: &str,
-    max_edge: u32,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<WallpaperImageData> {
-    decode_celestial_map(path, max_edge, 4096, cancelled)
-}
-
-fn open_celestial_map(
-    path: &str,
-    source_edge: u32,
-    max_bytes: u64,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<image::DynamicImage> {
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Acquire) {
-        return None;
-    }
-    let img = match crate::backend::compositor_common::image_source::open_regular_image_bounded(
-        path,
-        source_edge,
-        source_edge / 2,
-        max_bytes,
-    ) {
-        Ok(img) => img,
-        Err(error) => {
-            log::warn!("astronomy wallpaper: optional catalogue/surface unavailable: {error}");
-            return None;
-        }
-    };
-    // A few NASA cylindrical maps retain the duplicated endpoint column/row
-    // (Cassini PIA07782 is 3601×1801). Normalize that one-pixel boundary without
-    // admitting arbitrary non-equirectangular photographs as planetary maps.
-    let exact = img.width() == img.height().saturating_mul(2);
-    let boundary_sample =
-        img.width() >= 1024 && img.width().abs_diff(img.height().saturating_mul(2)) == 1;
-    if cancelled.load(Ordering::Acquire) || (!exact && !boundary_sample) {
-        return None;
-    }
-    Some(img)
-}
-
-/// One worker owns both the colour map and the optional topography. This
-/// preserves the existing atomic swap of base/detail textures on full frames.
-fn load_moon_map(path: String, edge: u32, configured: &str) -> wallpaper::DeferredWallpaperLoad {
-    let catalogue = configured.is_empty();
-    wallpaper::DeferredWallpaperLoad::new(move |cancelled| {
-        decode_moon_map(&path, edge, catalogue, cancelled)
-    })
-}
-
-pub(super) fn terrain_grid(
-    surface: &std::path::Path,
-    name: &str,
-    size: (u32, u32),
-) -> Option<image::GrayImage> {
-    use crate::backend::compositor_common::image_source;
-    // An XDG user map may override just the colour image. Only accept its
-    // sibling, never a different installation's topography.
-    let path = surface.with_file_name(name);
-    let image::DynamicImage::ImageLuma8(grid) =
-        image_source::open_regular_image_bounded(path, size.0, size.1, 8 * 1024 * 1024).ok()?
-    else {
-        return None;
-    };
-    (grid.dimensions() == size && !grid.as_raw().contains(&255)).then_some(grid)
-}
-
-fn decode_moon_map(
-    path: &str,
-    edge: u32,
-    catalogue: bool,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<WallpaperImageData> {
-    use crate::backend::compositor_common::image_source;
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Acquire) || edge < 2 {
-        return None;
-    }
-    // A user-owned base image can also win the detail lookup. Give only
-    // the named 8K catalogue JPEG the larger decode budget.
-    let surface = std::path::Path::new(path);
-    let mut map = if catalogue && surface.ends_with("moon-nasa-lroc-8k.jpg") {
-        let img = image_source::open_lroc_detail(surface).ok()?;
-        if cancelled.load(Ordering::Acquire) {
-            return None;
-        }
-        // Downsample to the GPU limit without creating an 8K float work buffer.
-        let width = img.width().min(edge) & !1;
-        let img = if width < img.width() {
-            img.thumbnail_exact(width, width / 2)
-        } else {
-            img
-        };
-        if cancelled.load(Ordering::Acquire) {
-            return None;
-        }
-        WallpaperImageData {
-            width,
-            height: width / 2,
-            rgba: img.into_rgba8().into_raw().into(),
-            mode: WallpaperMode::Stretch,
-        }
-    } else {
-        decode_celestial_map(path, edge, 8192, cancelled)?
-    };
-    if cancelled.load(Ordering::Acquire) {
-        return None;
-    }
-    let elevation = if catalogue {
-        terrain_grid(surface, "moon-nasa-lola.png", (4096, 2048))
-    } else {
-        None
-    };
-    // Alpha is height data, never transparency. Custom images can have
-    // arbitrary alpha, so explicitly mark every unsupported sample flat.
-    let pixels = std::sync::Arc::get_mut(&mut map.rgba)?;
-    if let Some(grid) = elevation {
-        pack_moon_relief(pixels, map.width, &grid, cancelled)?;
-    } else {
-        for a in pixels.iter_mut().skip(3).step_by(4) {
-            *a = 255;
-        }
-    }
-    (!cancelled.load(Ordering::Acquire)).then_some(map)
-}
-
-/// Bilinear sampling at texel centres is an exact 2 × 2 box for the 2K base.
-/// Wrap longitude and clamp latitude. Filter directly into the colour texture,
-/// with no 4K/8K staging texture or RGBA32F resampling buffer.
-fn pack_moon_relief(
-    rgba: &mut [u8],
-    width: u32,
-    grid: &image::GrayImage,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<()> {
-    let stride = grid.width() as usize;
-    let scale = grid.width() as f64 / f64::from(width);
-    let sample = |index: usize| (index as f64 + 0.5) * scale - 0.5;
-    let columns: Vec<_> = (0..width as usize)
-        .map(|x| {
-            let u = sample(x);
-            let left = (u.floor() as isize).rem_euclid(stride as isize) as usize;
-            (left, (left + 1) % stride, (u - u.floor()) as f32)
-        })
-        .collect();
-    let last = grid.height() as usize - 1;
-    for (y, row) in rgba.chunks_exact_mut(width as usize * 4).enumerate() {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        let v = sample(y).clamp(0., last as f64);
-        let top = v as usize;
-        let bottom = (top + 1).min(last);
-        let fy = (v - top as f64) as f32;
-        let rows = |i| &grid.as_raw()[i * stride..(i + 1) * stride];
-        let (a, b) = (rows(top), rows(bottom));
-        for (pixel, &(left, right, fx)) in row.chunks_exact_mut(4).zip(&columns) {
-            let lerp = |row: &[u8]| f32::from(row[left]) * (1. - fx) + f32::from(row[right]) * fx;
-            pixel[3] = (lerp(a) * (1. - fy) + lerp(b) * fy).round() as u8;
-        }
-    }
-    Some(())
-}
-
-fn decode_celestial_map(
-    path: &str,
-    max_edge: u32,
-    source_edge: u32,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<WallpaperImageData> {
-    decode_map_with_source_size(path, max_edge, source_edge, cancelled).map(|(map, _)| map)
-}
-
-/// Keep the source dimensions for matching terrain before resizing maps
-/// with a duplicated endpoint or reducing them to the driver's texture limit.
-pub(super) fn decode_map_with_source_size(
-    path: &str,
-    max_edge: u32,
-    source_edge: u32,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<(WallpaperImageData, (u32, u32))> {
-    use std::sync::atomic::Ordering;
-    let img = open_celestial_map(path, source_edge, 128 * 1024 * 1024, cancelled)?;
-    let source_size = (img.width(), img.height());
-    let edge = if max_edge == 0 {
-        4096
-    } else {
-        max_edge.min(source_edge) & !1
-    };
-    if edge == 0 {
-        return None;
-    }
-    let width = img.width().min(edge) & !1;
-    if width == 0 {
-        return None;
-    }
-    let img = if img.width() != width || img.height() != width / 2 {
-        // These are independent data channels. Inverse constellation intensity
-        // is not opacity: preserve its RGB even where alpha is zero. image's
-        // resampler filters channels independently and does not premultiply.
-        img.resize_exact(width, width / 2, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
-    if cancelled.load(Ordering::Acquire) {
-        return None;
-    }
-    let rgba = img.into_rgba8();
-    Some((
-        WallpaperImageData {
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba: rgba.into_raw().into(),
-            mode: WallpaperMode::Stretch,
-        },
-        source_size,
-    ))
-}
-
-/// Pack independent Earth masks into the existing cloud sampler. Red is cloud
-/// density, alpha is inverse night radiance so opaque legacy clouds add no light.
-/// Resize the two maps separately: this alpha is data, never opacity.
-fn decode_earth_layers(
-    cloud: Option<&str>,
-    night: Option<&str>,
-    width: u32,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Option<WallpaperImageData> {
-    use std::sync::atomic::Ordering;
-    let width = width.clamp(2, 2048) & !1;
-    let height = width / 2;
-    let load = |path: Option<&str>| {
-        let img = open_celestial_map(path?, 4096, 64 * 1024 * 1024, cancelled)?;
-        let img = if img.width() == width && img.height() == height {
-            img
-        } else {
-            img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
-        };
-        (!cancelled.load(Ordering::Acquire)).then_some(img)
-    };
-    let clouds = load(cloud);
-    let lights = load(night);
-    if cancelled.load(Ordering::Acquire) || (clouds.is_none() && lights.is_none()) {
-        return None;
-    }
-    let have_clouds = clouds.is_some();
-    let mut rgba = clouds.map_or_else(
-        || image::RgbaImage::new(width, height),
-        image::DynamicImage::into_rgba8,
-    );
-    let lights = lights.map(image::DynamicImage::into_luma8);
-    // Reuse the cloud sampler's G/B channels for east/south differences
-    // in coverage. Read only R while writing the other channels in place.
-    // Truncation towards zero keeps opposite slopes symmetric, with 128
-    // for flat and G=0 reserved for the night-only fallback.
-    let slope = |a: u8, b: u8| (128 + (i16::from(a) - i16::from(b)) / 2) as u8;
-    let pixels: &mut [u8] = rgba.as_mut();
-    let stride = width as usize * 4;
-    for y in 0..height as usize {
-        if cancelled.load(Ordering::Acquire) {
-            return None;
-        }
-        let start = y * stride;
-        let north = start.saturating_sub(stride);
-        let south = (start + stride).min(pixels.len() - stride);
-        for x in (0..stride).step_by(4) {
-            let i = start + x;
-            if have_clouds {
-                let west = if x == 0 { i + stride - 4 } else { i - 4 };
-                let east = if x + 4 == stride { start } else { i + 4 };
-                pixels[i + 1] = slope(pixels[east], pixels[west]);
-                pixels[i + 2] = slope(pixels[south + x], pixels[north + x]);
-            }
-            pixels[i + 3] = 255 - lights.as_ref().map_or(0, |map| map.as_raw()[i / 4]);
-        }
-    }
-    Some(WallpaperImageData {
-        width,
-        height,
-        rgba: rgba.into_raw().into(),
-        mode: WallpaperMode::Stretch,
-    })
-}
-
-fn configured_views(behavior: &crate::config::BehaviorConfig) -> (CelestialView, CelestialView) {
-    (
-        CelestialView {
-            rotating: behavior.wallpaper_earth_view == "rotating",
-            latitude: behavior.wallpaper_earth_latitude,
-            longitude: behavior.wallpaper_earth_longitude,
-            roll: behavior.wallpaper_earth_roll,
-            axis: behavior.wallpaper_earth_rotation_axis,
-        },
-        CelestialView {
-            rotating: behavior.wallpaper_moon_view == "rotating",
-            latitude: behavior.wallpaper_moon_latitude,
-            longitude: behavior.wallpaper_moon_longitude,
-            roll: behavior.wallpaper_moon_roll,
-            axis: behavior.wallpaper_moon_rotation_axis,
-        },
-    )
-}
-
-/// Uniform locations belong to one successfully linked program. Keeping them
-/// with its handle prevents stale locations from surviving program recreation.
-struct AstronomyProgram {
-    label_program: Option<glow::Program>,
-    hide_figures: Option<glow::UniformLocation>,
-    omitted_fields: Option<glow::UniformLocation>,
-    sky_observer: Option<glow::UniformLocation>,
-    nebula_observer: Option<glow::UniformLocation>,
-    motion: sky_motion::Program,
-    program: glow::Program,
-    sun_direction: Option<glow::UniformLocation>,
-    view_to_body: Option<glow::UniformLocation>,
-    earth_map: Option<glow::UniformLocation>,
-    moon_material: Option<glow::UniformLocation>,
-    cloud_map: Option<glow::UniformLocation>,
-    clouds_enabled: Option<glow::UniformLocation>,
-    sky_map: Option<glow::UniformLocation>,
-    sky_enabled: Option<glow::UniformLocation>,
-    sky_rotation: Option<glow::UniformLocation>,
-    panorama_enabled: Option<glow::UniformLocation>,
-    panorama_view: Option<glow::UniformLocation>,
-    panorama_fov: Option<glow::UniformLocation>,
-    canvas_origin: Option<glow::UniformLocation>,
-    resolution: Option<glow::UniformLocation>,
-    sphere_radius: Option<glow::UniformLocation>,
-    surface_detail: Option<glow::UniformLocation>,
-    celestial_body: Option<glow::UniformLocation>,
-    surface_mapped: Option<glow::UniformLocation>,
-    cosmic_scientific: Option<glow::UniformLocation>,
-    cosmic_focus_target: Option<glow::UniformLocation>,
-    mars_height_map: Option<glow::UniformLocation>,
-    mars_height_enabled: Option<glow::UniformLocation>,
-    deep_sky_map: Option<glow::UniformLocation>,
-    deep_sky_mapped: Option<glow::UniformLocation>,
-    nebula_orbit: Option<glow::UniformLocation>,
-    nebula_distance: Option<glow::UniformLocation>,
-    nebula_blend: Option<glow::UniformLocation>,
-    deep_sky_locator_radius: Option<glow::UniformLocation>,
-}
-
-impl AstronomyProgram {
-    unsafe fn new(gl: &glow::Context, program: glow::Program, catalogue: bool) -> Self {
-        unsafe {
-            Self {
-                program,
-                label_program: if catalogue {
-                    sky_labels::program(gl)
-                } else {
-                    None
-                },
-                hide_figures: gl.get_uniform_location(program, "hide_figures"),
-                omitted_fields: gl.get_uniform_location(program, "omitted_fields"),
-                sky_observer: gl.get_uniform_location(program, "sky_observer"),
-                nebula_observer: gl.get_uniform_location(program, "nebula_observer"),
-                motion: sky_motion::Program::new(gl, program),
-                sun_direction: gl.get_uniform_location(program, "sun_direction"),
-                view_to_body: gl.get_uniform_location(program, "view_to_body"),
-                earth_map: gl.get_uniform_location(program, "earth_map"),
-                moon_material: gl.get_uniform_location(program, "moon_material"),
-                cloud_map: gl.get_uniform_location(program, "cloud_map"),
-                clouds_enabled: gl.get_uniform_location(program, "clouds_enabled"),
-                sky_map: gl.get_uniform_location(program, "sky_map"),
-                sky_enabled: gl.get_uniform_location(program, "sky_enabled"),
-                sky_rotation: gl.get_uniform_location(program, "sky_rotation"),
-                panorama_enabled: gl.get_uniform_location(program, "panorama_enabled"),
-                panorama_view: gl.get_uniform_location(program, "panorama_view"),
-                panorama_fov: gl.get_uniform_location(program, "panorama_fov"),
-                canvas_origin: gl.get_uniform_location(program, "canvas_origin"),
-                resolution: gl.get_uniform_location(program, "resolution"),
-                sphere_radius: gl.get_uniform_location(program, "sphere_radius"),
-                surface_detail: gl.get_uniform_location(program, "surface_detail"),
-                celestial_body: gl.get_uniform_location(program, "celestial_body"),
-                surface_mapped: gl.get_uniform_location(program, "surface_mapped"),
-                cosmic_scientific: gl.get_uniform_location(program, "cosmic_scientific"),
-                cosmic_focus_target: gl.get_uniform_location(program, "cosmic_focus_target"),
-                mars_height_map: gl.get_uniform_location(program, "mars_height_map"),
-                mars_height_enabled: gl.get_uniform_location(program, "mars_height_enabled"),
-                deep_sky_map: gl.get_uniform_location(program, "deep_sky_map"),
-                deep_sky_mapped: gl.get_uniform_location(program, "deep_sky_mapped"),
-                nebula_orbit: gl.get_uniform_location(program, "nebula_orbit"),
-                nebula_distance: gl.get_uniform_location(program, "nebula_distance"),
-                nebula_blend: gl.get_uniform_location(program, "nebula_blend"),
-                deep_sky_locator_radius: gl
-                    .get_uniform_location(program, "deep_sky_locator_radius"),
-            }
-        }
-    }
-}
-
-/// Compile only programs used by visible canvases. Slot zero is also
-/// the fallback for drivers that reject a constant-input globe shader.
-#[derive(Default)]
-struct AstronomyPrograms {
-    slots: [Option<Box<AstronomyProgram>>; 3],
-    fallback: [bool; 3],
-}
-
-impl AstronomyPrograms {
-    fn slot(&self, body: CelestialBody) -> usize {
-        let index = match body {
-            CelestialBody::Earth => 1,
-            CelestialBody::Moon => 2,
-            _ => 0,
-        };
-        if self.fallback[index] { 0 } else { index }
-    }
-
-    fn source(globe: Option<CelestialBody>) -> String {
-        let mut source =
-            crate::backend::compositor_common::panorama::cosmic_shader_source(FRAGMENT);
-        if let Some(body) = globe {
-            let after_version = source.find('\n').expect("GLSL version line") + 1;
-            source.insert_str(
-                after_version,
-                &format!("#define JWM_GLOBE {}\n", body.shader_id() + 1),
-            );
-        }
-        source
-    }
-
-    unsafe fn ensure(&mut self, gl: &glow::Context, body: CelestialBody) -> Result<(), String> {
-        let mut index = self.slot(body);
-        while self.slots[index].is_none() {
-            let source = Self::source((index != 0).then_some(body));
-            match unsafe { gl_material::create_program(gl, VERTEX, &source) } {
-                Ok(program) => {
-                    self.slots[index] = Some(Box::new(unsafe {
-                        AstronomyProgram::new(gl, program, index == 0)
-                    }));
-                }
-                Err(error) if index != 0 => {
-                    log::warn!(
-                        "astronomy wallpaper: using catalogue program for {body:?} after shader failure: {error}"
-                    );
-                    self.fallback[index] = true;
-                    index = 0;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    fn software(&self) -> bool {
-        self.slots.iter().flatten().any(|p| p.motion.software)
-    }
-
-    unsafe fn cleanup(&mut self, gl: &glow::Context) {
-        for p in std::mem::take(self).slots.into_iter().flatten() {
-            unsafe {
-                if let Some(labels) = p.label_program {
-                    gl.delete_program(labels);
-                }
-                gl.delete_program(p.program);
-            }
-        }
-    }
-}
-
-/// Only navigation is duplicated per scene group. Large decoded maps, textures,
-/// the frame cache and the wallpaper worker remain shared across all outputs.
-#[derive(Default)]
-struct AstronomyNavigation {
-    reset_requested: bool,
-    earth_offset: Option<CelestialRotation>,
-    moon_offset: Option<CelestialRotation>,
-    earth_release: Option<AstronomyRelease>,
-    moon_release: Option<AstronomyRelease>,
-    earth_zoom: AstronomyZoom,
-    moon_zoom: AstronomyZoom,
-    presented_earth: Option<[f32; 9]>,
-    presented_moon: Option<[f32; 9]>,
-    panorama: PanoramaView,
-    requested_panorama: Option<PanoramaView>,
-    sky_offset: CelestialRotation,
-    sky_release: Option<AstronomyRelease>,
-    glide: Option<SkyGlide>,
-    presented_observer: [f32; 2],
-    presented_sky: Option<PanoramaView>,
-    galaxy_overview: Option<PanoramaView>,
-    galaxy_focus: Option<u8>,
-    nebula: NebulaNavigation,
-}
 
 impl AstronomyNavigation {
     fn exchange(&mut self, wallpaper: &mut AstronomyWallpaper) {
@@ -1049,20 +74,6 @@ impl AstronomyNavigation {
         std::mem::swap(&mut self.galaxy_focus, &mut wallpaper.galaxy_focus);
         std::mem::swap(&mut self.nebula, &mut wallpaper.nebula);
     }
-
-    fn zoom(&self, body: CelestialBody) -> &AstronomyZoom {
-        if body == CelestialBody::Moon {
-            &self.moon_zoom
-        } else {
-            &self.earth_zoom
-        }
-    }
-}
-
-#[derive(Default)]
-struct AtlasMap {
-    pending: Option<wallpaper::DeferredWallpaperLoad>,
-    texture: Option<glow::Texture>,
 }
 
 #[derive(PartialEq)]
@@ -1207,13 +218,21 @@ fn changed_frames<'a>(
 
 /// Bound the scratch target by actively moving canvases. A static portrait
 /// display should not reserve space for a landscape drag on another screen.
-fn motion_capacity(frames: &[AstronomyFrame]) -> Option<[u32; 2]> {
-    let size = sky_motion::capacity(
-        frames
-            .iter()
-            .filter(|f| f.moving)
-            .map(|f| (f.canvas.clip, f.body)),
-    );
+fn motion_capacity(frames: &[AstronomyFrame], software: bool) -> Option<[u32; 2]> {
+    if software {
+        let size = sky_motion::capacity(
+            frames
+                .iter()
+                .filter(|f| f.moving)
+                .map(|f| (f.canvas.clip, f.body)),
+        );
+        return (size != [0, 0]).then_some(size);
+    }
+    let size = frames
+        .iter()
+        .filter(|f| f.moving && f.body == CelestialBody::Galaxy)
+        .filter_map(|f| sky_motion::hardware_volume_grid(f.canvas.clip, f.galaxy_focus.is_some()))
+        .fold([0, 0], |[x, y], [w, h]| [x.max(w), y.max(h)]);
     (size != [0, 0]).then_some(size)
 }
 
@@ -1298,6 +317,7 @@ pub(super) struct AstronomyWallpaper {
     body_overrides: std::collections::BTreeMap<String, String>,
     bodies: Vec<CelestialBody>,
     retired: Vec<glow::Texture>,
+    retired_uploads: Vec<striped_upload::StagedTextureUpload>,
     programs: AstronomyPrograms,
     failed: bool,
     powered: bool,
@@ -1396,6 +416,55 @@ impl AstronomyWallpaper {
 
     pub(super) fn tour_visible(&self) -> bool {
         self.enabled && self.powered && !self.failed && self.any_canvas_visible()
+    }
+
+    pub(super) fn status_canvases(&self) -> Vec<crate::backend::api::CelestialCanvasStatus> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.scene_plan
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let active = entry.group_key == self.active_navigation;
+                let (zoom, fov_degrees, focused_body) = if active {
+                    let zoom = if entry.scene == "moon" {
+                        self.moon_zoom.presented_scale()
+                    } else {
+                        self.earth_zoom.presented_scale()
+                    };
+                    let focused = self.galaxy_focus.and_then(|id| {
+                        crate::backend::compositor_common::sky_catalog::FIELDS
+                            .get(usize::from(id))
+                            .map(|f| f.3.to_owned())
+                    });
+                    (zoom, self.panorama.fov_degrees(), focused)
+                } else if let Some(nav) = self.navigation_states.get(&entry.group_key) {
+                    let zoom = if entry.scene == "moon" {
+                        nav.moon_zoom.presented_scale()
+                    } else {
+                        nav.earth_zoom.presented_scale()
+                    };
+                    let focused = nav.galaxy_focus.and_then(|id| {
+                        crate::backend::compositor_common::sky_catalog::FIELDS
+                            .get(usize::from(id))
+                            .map(|f| f.3.to_owned())
+                    });
+                    (zoom, nav.panorama.fov_degrees(), focused)
+                } else {
+                    (1.0, PanoramaView::default().fov_degrees(), None)
+                };
+                crate::backend::api::CelestialCanvasStatus {
+                    connector: entry.connector.clone(),
+                    scene: entry.scene.clone(),
+                    group: entry.group_key.clone(),
+                    visible: self.canvas_visible(index),
+                    focused_body,
+                    zoom,
+                    fov_degrees,
+                }
+            })
+            .collect()
     }
 
     fn canvas_group(&self, index: usize) -> &str {
@@ -3598,12 +2667,16 @@ impl AstronomyWallpaper {
         let query = self.last_power_query.map_or(Duration::ZERO, |last| {
             POWER_QUERY_INTERVAL.saturating_sub(now.saturating_duration_since(last))
         });
+        let staged_upload = (self.earth_detail.staged.is_some()
+            || self.moon_detail.staged.is_some())
+        .then_some(DRAG_FRAME_INTERVAL);
         Some(
             [
                 Some(query),
                 self.clock.deadline(now),
                 self.interaction_deadline(now),
                 self.refine.deadline(now),
+                staged_upload,
             ]
             .into_iter()
             .flatten()
@@ -3631,6 +2704,12 @@ impl AstronomyWallpaper {
         self.sky_pending = None;
         self.earth_detail.pending = None;
         self.moon_detail.pending = None;
+        if let Some(staged) = self.earth_detail.staged.take() {
+            self.retired_uploads.push(staged);
+        }
+        if let Some(staged) = self.moon_detail.staged.take() {
+            self.retired_uploads.push(staged);
+        }
         self.failed = true;
         [
             self.texture.take(),
@@ -3659,6 +2738,11 @@ impl AstronomyWallpaper {
                 gl.delete_texture(texture);
             }
         }
+        for staged in self.retired_uploads.drain(..) {
+            unsafe {
+                staged.abort(gl);
+            }
+        }
     }
 
     pub(super) unsafe fn cleanup(&mut self, gl: &glow::Context) {
@@ -3683,7 +2767,16 @@ impl AstronomyWallpaper {
         self.sky_pending = None;
         self.earth_detail.pending = None;
         self.moon_detail.pending = None;
+        if let Some(staged) = self.earth_detail.staged.take() {
+            self.retired_uploads.push(staged);
+        }
+        if let Some(staged) = self.moon_detail.staged.take() {
+            self.retired_uploads.push(staged);
+        }
         unsafe {
+            for staged in self.retired_uploads.drain(..) {
+                staged.abort(gl);
+            }
             for tex in self
                 .retired
                 .drain(..)
@@ -3820,6 +2913,20 @@ impl CelestialWallpapers {
         detail: &mut AstronomyDetail,
         base_width: u32,
     ) -> bool {
+        if let Some(staged) = detail.staged.as_mut() {
+            match unsafe { staged.advance(gl) } {
+                striped_upload::UploadProgress::InProgress => return false,
+                striped_upload::UploadProgress::Ready(texture) => {
+                    detail.staged = None;
+                    detail.texture = Some(texture);
+                    return true;
+                }
+                striped_upload::UploadProgress::Failed => {
+                    detail.staged = None;
+                    return false;
+                }
+            }
+        }
         let Some(load) = detail.pending.as_ref() else {
             return false;
         };
@@ -3829,16 +2936,39 @@ impl CelestialWallpapers {
                 if data.width != data.height.saturating_mul(2) || data.width <= base_width {
                     return false;
                 }
-                let Some((texture, _, _)) = gl_material::upload_wallpaper_texture(gl, &data) else {
+                if striped_upload::should_use_striped_upload(&data) {
+                    match unsafe { striped_upload::StagedTextureUpload::begin(gl, data) } {
+                        Ok(mut upload) => match unsafe { upload.advance(gl) } {
+                            striped_upload::UploadProgress::Ready(texture) => {
+                                detail.texture = Some(texture);
+                                return true;
+                            }
+                            striped_upload::UploadProgress::InProgress => {
+                                detail.staged = Some(upload);
+                                return false;
+                            }
+                            striped_upload::UploadProgress::Failed => return false,
+                        },
+                        Err(fallback) => {
+                            let Some(texture) = (unsafe {
+                                striped_upload::upload_equirectangular_sync(gl, &fallback)
+                            }) else {
+                                log::warn!(
+                                    "astronomy wallpaper: detail upload unavailable; keeping base map"
+                                );
+                                return false;
+                            };
+                            detail.texture = Some(texture);
+                            return true;
+                        }
+                    }
+                }
+                let Some(texture) =
+                    (unsafe { striped_upload::upload_equirectangular_sync(gl, &data) })
+                else {
                     log::warn!("astronomy wallpaper: detail upload unavailable; keeping base map");
                     return false;
                 };
-                if !unsafe {
-                    procedural_wallpaper_cache::prepare_equirectangular_texture(gl, texture)
-                } {
-                    // A valid base-level image remains usable without mipmaps.
-                    log::warn!("astronomy wallpaper: detail mipmaps unavailable");
-                }
                 detail.texture = Some(texture);
                 true
             }
@@ -4033,6 +3163,12 @@ impl CelestialWallpapers {
             }
             a.retired.extend(a.earth_detail.texture.take());
             a.retired.extend(a.moon_detail.texture.take());
+            if let Some(staged) = a.earth_detail.staged.take() {
+                a.retired_uploads.push(staged);
+            }
+            if let Some(staged) = a.moon_detail.staged.take() {
+                a.retired_uploads.push(staged);
+            }
             a.earth_detail = AstronomyDetail::default();
             a.moon_detail = AstronomyDetail::default();
             a.failed = false;
@@ -4097,13 +3233,17 @@ impl CelestialWallpapers {
         &mut self,
         gl: &glow::Context,
         quad_vao: glow::VertexArray,
-        cache_ten_bit: bool,
+        precision: procedural_wallpaper_cache::CachePrecision,
+        output_linear: bool,
         repair: Option<(i32, i32, i32, i32)>,
     ) {
         let a = &mut self.astronomy_wallpaper;
         unsafe {
             for tex in a.retired.drain(..) {
                 gl.delete_texture(tex);
+            }
+            for staged in a.retired_uploads.drain(..) {
+                staged.abort(gl);
             }
         }
         if a.failed {
@@ -4150,7 +3290,9 @@ impl CelestialWallpapers {
                 || a.labels_pending()
                 || a.sky_pending.is_some()
                 || a.earth_detail.pending.is_some()
+                || a.earth_detail.staged.is_some()
                 || a.moon_detail.pending.is_some()
+                || a.moon_detail.staged.is_some()
                 || a.planet_maps.values().any(|map| map.pending.is_some())
                 || a.deep_sky_atlas
                     .as_ref()
@@ -4351,24 +3493,40 @@ impl CelestialWallpapers {
             if earth_changed || moon_changed {
                 a.cache.invalidate();
             }
-            let visible_bodies: std::collections::BTreeSet<_> = (0..a.draw_plan.len())
-                .filter(|&index| a.canvas_visible(index))
-                .map(|index| a.canvas_body(index))
-                .collect();
+            let mut visible_bodies_mask = 0u16;
+            for index in 0..a.draw_plan.len() {
+                if a.canvas_visible(index) {
+                    visible_bodies_mask |= 1u16 << (a.canvas_body(index).shader_id() as u32);
+                }
+            }
             for (body, map) in &mut a.planet_maps {
-                if visible_bodies.contains(body) && map.poll(gl) {
+                if (visible_bodies_mask & (1u16 << (body.shader_id() as u32))) != 0 && map.poll(gl)
+                {
                     a.cache.invalidate();
                 }
+            }
+        } else {
+            let earth_changed = earth_visible
+                && a.earth_detail.staged.is_some()
+                && Self::poll_astronomy_detail(gl, &mut a.earth_detail, a.earth_width);
+            let moon_changed = moon_visible
+                && a.moon_detail.staged.is_some()
+                && Self::poll_astronomy_detail(gl, &mut a.moon_detail, a.moon_width);
+            if earth_changed || moon_changed {
+                a.cache.invalidate();
             }
         }
         if (earth_visible && a.texture.is_none()) || (moon_visible && a.moon_texture.is_none()) {
             unsafe { a.motion_buffer.cleanup(gl) };
             return;
         }
-        let cached = unsafe {
+        let allocated_precision = unsafe {
             a.cache
-                .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
+                .ensure_precision(gl, self.screen_w, self.screen_h, precision)
         };
+        let cached = allocated_precision.is_some();
+        let active_linear = output_linear
+            && allocated_precision == Some(procedural_wallpaper_cache::CachePrecision::Rgba16f);
         let reusable = cached && a.cache.valid();
         if reusable && !a.cache_refresh {
             unsafe {
@@ -4402,15 +3560,20 @@ impl CelestialWallpapers {
         let repair = if cached { None } else { repair };
         // Earth/Moon-only layouts also use this target. Reuse its allocation
         // throughout a gesture and release it on the final native repaint.
-        let motion_texture = if cached
-            && a.programs.software()
-            && let Some(size) = motion_capacity(&frames)
-        {
-            unsafe { a.motion_buffer.motion_target(gl, size, cache_ten_bit) }
-        } else {
-            unsafe { a.motion_buffer.cleanup(gl) };
-            None
-        };
+        let software_renderer = a.programs.software();
+        let motion_texture =
+            if cached && let Some(size) = motion_capacity(&frames, software_renderer) {
+                unsafe {
+                    a.motion_buffer.motion_target_precision(
+                        gl,
+                        size,
+                        allocated_precision.unwrap_or(precision),
+                    )
+                }
+            } else {
+                unsafe { a.motion_buffer.cleanup(gl) };
+                None
+            };
         unsafe {
             let mut bound = None;
             let elevation = a
@@ -4474,6 +3637,7 @@ impl CelestialWallpapers {
                         program.sky_enabled.as_ref(),
                         i32::from(a.sky_texture.is_some()),
                     );
+                    gl.uniform_1_i32(program.output_linear.as_ref(), i32::from(active_linear));
                 }
                 let canvas = &frame.canvas;
                 let moon = frame.body == CelestialBody::Moon;
@@ -4558,7 +3722,13 @@ impl CelestialWallpapers {
                         gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     });
                 } else if let Some(texture) = motion_texture.filter(|_| frame.moving)
-                    && let Some(grid) = if frame.body == CelestialBody::Galaxy {
+                    && let Some(grid) = if !software_renderer {
+                        (frame.body == CelestialBody::Galaxy)
+                            .then(|| {
+                                sky_motion::hardware_volume_grid(clip, frame.galaxy_focus.is_some())
+                            })
+                            .flatten()
+                    } else if frame.body == CelestialBody::Galaxy {
                         sky_motion::observer_grid(
                             clip,
                             frame.galaxy_focus.is_some(),
@@ -7460,15 +6630,16 @@ mod tests {
         let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
         a.draw_plan[1].clip = (1920, 0, 2160, 3840);
         let mut frames = a.material_frames();
-        assert_eq!(motion_capacity(&frames), None);
+        assert_eq!(motion_capacity(&frames, true), None);
         frames[0].moving = true;
-        assert_eq!(motion_capacity(&frames), Some([960, 540]));
+        assert_eq!(motion_capacity(&frames, true), Some([960, 540]));
+        assert_eq!(motion_capacity(&frames, false), None);
         frames[1].moving = true;
-        assert_eq!(motion_capacity(&frames), Some([960, 1280]));
+        assert_eq!(motion_capacity(&frames, true), Some([960, 1280]));
         frames[0].moving = false;
-        assert_eq!(motion_capacity(&frames), Some([720, 1280]));
+        assert_eq!(motion_capacity(&frames, true), Some([720, 1280]));
         frames[1].moving = false;
-        assert_eq!(motion_capacity(&frames), None);
+        assert_eq!(motion_capacity(&frames, true), None);
     }
 
     #[test]

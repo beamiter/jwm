@@ -737,6 +737,23 @@ impl WaylandCompositor {
             damage.map(|[x, y, w, h]| (x, y, w, h)),
         );
     }
+
+    /// Draw celestial scenes directly into the bound FP16 scene-linear target
+    /// when no windows sit above the wallpaper, keeping >1.0 HDR highlights.
+    pub(super) fn draw_celestial_wallpaper_linear(&mut self, damage: Option<[i32; 4]>) {
+        if !self.celestial.configured() {
+            return;
+        }
+        let Some(quad) = std::num::NonZeroU32::new(self.quad_vao) else {
+            return;
+        };
+        let context = self.material_gl.get_or_insert_with(Self::material_context);
+        self.celestial.draw_linear(
+            context,
+            glow::NativeVertexArray(quad),
+            damage.map(|[x, y, w, h]| (x, y, w, h)),
+        );
+    }
 }
 
 /// One frame's partial-damage verdict, plus what it obliges the next frame
@@ -4644,6 +4661,13 @@ impl WaylandCompositor {
             // sRGB. A negative discriminant deliberately selects the decoder's
             // sRGB fallback while preserving any active damage scissor.
             self.dispatch_scene_linear_decode_pass(gl, &projection, -1, 1.0, None);
+            if visible_scene.is_empty() && self.celestial.configured() {
+                unsafe {
+                    gl.BindFramebuffer(ffi::FRAMEBUFFER, self.linear_fbo);
+                    gl.Viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
+                }
+                self.draw_celestial_wallpaper_linear(damage_scissor);
+            }
         }
         self.frame_profiler.zone_start("windows");
         self.composited_window_bounds.clear();

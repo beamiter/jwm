@@ -506,6 +506,79 @@ fn surfaceless_frame_cache_state_pixels_precision_and_resize() {
                 if !postprocess_active {
                     motion_clip(&gl, es, dst, ten_bit);
                 }
+                // Verify FP16 scene-linear HDR cache preserves >1.0 values when supported.
+                if !ten_bit && !postprocess_active {
+                    assert!(sky_motion::hardware_volume_grid((0, 0, 3840, 2160), true).is_some());
+                    let mut hdr_cache = cache::ProceduralFrameCache::default();
+                    if hdr_cache.ensure_precision(&gl, 8, 8, cache::CachePrecision::Rgba16f)
+                        == Some(cache::CachePrecision::Rgba16f)
+                    {
+                        assert_eq!(hdr_cache.precision(), cache::CachePrecision::Rgba16f);
+                        assert_eq!(hdr_cache.precision().as_str(), "rgba16f");
+                        let hdr_prog = probe_program(
+                            &gl,
+                            es,
+                            "out vec4 o; void main(){ o = vec4(2.25, 1.5, 0.5, 1.0); }",
+                        );
+                        {
+                            let _s = hdr_cache.begin(&gl);
+                            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        }
+                        hdr_cache.finish();
+                        let hdr_dst = gl.create_framebuffer().unwrap();
+                        let hdr_tex = gl.create_texture().unwrap();
+                        gl.bind_texture(glow::TEXTURE_2D, Some(hdr_tex));
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA16F as i32,
+                            8,
+                            8,
+                            0,
+                            glow::RGBA,
+                            glow::HALF_FLOAT,
+                            glow::PixelUnpackData::Slice(None),
+                        );
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(hdr_dst));
+                        gl.framebuffer_texture_2d(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::TEXTURE_2D,
+                            Some(hdr_tex),
+                            0,
+                        );
+                        if gl.check_framebuffer_status(glow::FRAMEBUFFER)
+                            == glow::FRAMEBUFFER_COMPLETE
+                        {
+                            hdr_cache.present(&gl, [(0, 0, 8, 8)]);
+                            let mut fpx = [0f32; 4];
+                            let bytes: &mut [u8] = std::slice::from_raw_parts_mut(
+                                fpx.as_mut_ptr().cast(),
+                                std::mem::size_of_val(&fpx),
+                            );
+                            gl.read_pixels(
+                                4,
+                                4,
+                                1,
+                                1,
+                                glow::RGBA,
+                                glow::FLOAT,
+                                glow::PixelPackData::Slice(Some(bytes)),
+                            );
+                            if gl.get_error() == glow::NO_ERROR {
+                                assert!(
+                                    (fpx[0] - 2.25).abs() < 0.02 && (fpx[1] - 1.5).abs() < 0.02,
+                                    "FP16 HDR >1.0 channel retention failed: {fpx:?}"
+                                );
+                            }
+                        }
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst));
+                        gl.delete_framebuffer(hdr_dst);
+                        gl.delete_texture(hdr_tex);
+                        gl.delete_program(hdr_prog);
+                    }
+                    hdr_cache.cleanup(&gl);
+                }
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
                 gl.delete_framebuffer(dst);
                 gl.delete_texture(tex);

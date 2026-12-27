@@ -97,9 +97,16 @@ apparent alignments are not predictions of real transits. The optional
 [scientific model notes](astronomy-science.md) describe the fitted date range,
 UTC conversion, independent reference checks and accuracy limits.
 
-Perspective, body occlusion, sun-facing lighting and Saturn's ring depth are
-computed in 3D. The close-up retains the focused body, material, illumination
-and rings while hiding the other bodies and orbit guides. Earth uses the
+Perspective, body occlusion, sun-facing lighting, Saturn's and Uranus's ring
+depth, six major natural satellites (Earth's Moon, Jupiter's Galilean moons Io,
+Europa, Ganymede and Callisto, and Saturn's hazy Titan) with mutual eclipse and
+transit shadows, subtle ecliptic zodiacal light, and Earth's night-side
+geomagnetic aurora oval are computed in 3D. When Wayland's FP16 scene-linear
+workspace is active on an uncovered HDR desktop, both celestial shaders output
+linear radiance directly with controlled >1.0 highlight headroom instead of
+gamma-encoding to SDR. The close-up retains the focused body, material,
+illumination, its rings and its satellites while hiding unrelated planets and
+orbit guides. Earth uses the
 bundled NASA October surface, historical MODIS cloud composite and
 [2016 Black Marble night lights](astronomy-wallpaper.md#earth-after-sunset).
 Mercury, Mars and Jupiter load the installed historical MESSENGER, Viking/USGS and

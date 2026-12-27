@@ -49,11 +49,35 @@ pub(super) unsafe fn prepare_equirectangular_texture(
     }
 }
 
+/// Color precision tier for the full-resolution procedural wallpaper cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum CachePrecision {
+    #[default]
+    Rgba8,
+    Rgb10A2,
+    Rgba16f,
+}
+
+impl CachePrecision {
+    #[allow(dead_code)] // Used by Phase 4 celestial diagnostics and standalone cache harness.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba8",
+            Self::Rgb10A2 => "rgb10_a2",
+            Self::Rgba16f => "rgba16f",
+        }
+    }
+
+    fn from_ten_bit(ten_bit: bool) -> Self {
+        if ten_bit { Self::Rgb10A2 } else { Self::Rgba8 }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProceduralFrameCache {
     target: Option<(glow::Framebuffer, glow::Texture)>,
-    size: (u32, u32, bool),
-    failed_size: Option<(u32, u32, bool)>,
+    size: (u32, u32, CachePrecision),
+    failed_size: Option<(u32, u32, CachePrecision)>,
     valid: bool,
 }
 
@@ -76,6 +100,7 @@ impl ProceduralFrameCache {
 
     /// Preserve bindings even on allocation failure. A failed size is not retried
     /// on every repaint; rendering directly remains a correct fallback.
+    #[allow(dead_code)]
     pub(super) unsafe fn ensure(
         &mut self,
         gl: &glow::Context,
@@ -83,18 +108,77 @@ impl ProceduralFrameCache {
         h: u32,
         ten_bit: bool,
     ) -> bool {
-        unsafe { self.allocate(gl, w, h, ten_bit, glow::NEAREST) }
+        unsafe {
+            self.allocate(
+                gl,
+                w,
+                h,
+                CachePrecision::from_ten_bit(ten_bit),
+                glow::NEAREST,
+            )
+        }
+    }
+
+    /// Allocate the requested precision tier (including FP16 scene-linear HDR).
+    /// When `Rgba16f` is unsupported by the driver, gracefully falls back to
+    /// `Rgb10A2` or `Rgba8` and returns the actually allocated tier.
+    #[allow(dead_code)]
+    pub(super) unsafe fn ensure_precision(
+        &mut self,
+        gl: &glow::Context,
+        w: u32,
+        h: u32,
+        precision: CachePrecision,
+    ) -> Option<CachePrecision> {
+        unsafe {
+            if self.allocate(gl, w, h, precision, glow::NEAREST) {
+                return Some(precision);
+            }
+            if precision == CachePrecision::Rgba16f {
+                if self.allocate(gl, w, h, CachePrecision::Rgb10A2, glow::NEAREST) {
+                    return Some(CachePrecision::Rgb10A2);
+                }
+                if self.allocate(gl, w, h, CachePrecision::Rgba8, glow::NEAREST) {
+                    return Some(CachePrecision::Rgba8);
+                }
+            }
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn precision(&self) -> CachePrecision {
+        if self.target.is_some() {
+            self.size.2
+        } else {
+            CachePrecision::Rgba8
+        }
     }
 
     /// A dedicated scratch target for moving sky clips. Normal frame caches
     /// are blitted at 1:1 and never use this texture as their destination.
+    #[allow(dead_code)] // Exercised directly by scripts/test-procedural-wallpaper-cache.rs.
     pub(super) unsafe fn motion_target(
         &mut self,
         gl: &glow::Context,
         size: [u32; 2],
         ten_bit: bool,
     ) -> Option<glow::Texture> {
-        if unsafe { self.allocate(gl, size[0], size[1], ten_bit, glow::LINEAR) } {
+        unsafe { self.motion_target_precision(gl, size, CachePrecision::from_ten_bit(ten_bit)) }
+    }
+
+    #[allow(dead_code)]
+    pub(super) unsafe fn motion_target_precision(
+        &mut self,
+        gl: &glow::Context,
+        size: [u32; 2],
+        precision: CachePrecision,
+    ) -> Option<glow::Texture> {
+        if unsafe { self.allocate(gl, size[0], size[1], precision, glow::LINEAR) } {
+            self.target.map(|pair| pair.1)
+        } else if precision == CachePrecision::Rgba16f
+            && unsafe { self.allocate(gl, size[0], size[1], CachePrecision::Rgb10A2, glow::LINEAR) }
+        {
             self.target.map(|pair| pair.1)
         } else {
             None
@@ -106,10 +190,10 @@ impl ProceduralFrameCache {
         gl: &glow::Context,
         w: u32,
         h: u32,
-        ten_bit: bool,
+        precision: CachePrecision,
         filter: u32,
     ) -> bool {
-        let size = (w, h, ten_bit);
+        let size = (w, h, precision);
         if self.target.is_some() && self.size == size {
             return true;
         }
@@ -139,7 +223,7 @@ impl ProceduralFrameCache {
             };
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            let (format, kind) = storage_format(ten_bit);
+            let (format, kind) = storage_format(precision);
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -235,11 +319,11 @@ impl ProceduralFrameCache {
     }
 }
 
-fn storage_format(ten_bit: bool) -> (u32, u32) {
-    if ten_bit {
-        (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
-    } else {
-        (glow::RGBA8, glow::UNSIGNED_BYTE)
+fn storage_format(precision: CachePrecision) -> (u32, u32) {
+    match precision {
+        CachePrecision::Rgba8 => (glow::RGBA8, glow::UNSIGNED_BYTE),
+        CachePrecision::Rgb10A2 => (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV),
+        CachePrecision::Rgba16f => (glow::RGBA16F, glow::HALF_FLOAT),
     }
 }
 
@@ -316,10 +400,17 @@ mod tests {
     }
     #[test]
     fn cache_storage_preserves_output_precision_with_legal_types() {
-        assert_eq!(storage_format(false), (glow::RGBA8, glow::UNSIGNED_BYTE));
         assert_eq!(
-            storage_format(true),
+            storage_format(CachePrecision::Rgba8),
+            (glow::RGBA8, glow::UNSIGNED_BYTE)
+        );
+        assert_eq!(
+            storage_format(CachePrecision::Rgb10A2),
             (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
+        );
+        assert_eq!(
+            storage_format(CachePrecision::Rgba16f),
+            (glow::RGBA16F, glow::HALF_FLOAT)
         );
     }
 }

@@ -181,12 +181,25 @@ Its decoder shares the regular-file and resource limits of wallpaper loading.
 ## Procedural cache
 
 Astronomy and solar-system rendering cache a full-resolution GPU frame, choosing
-RGBA8 or RGB10_A2 to follow rendering-destination precision, including SDR
-postprocessing targets. Unrelated window damage copies the
-cached image instead of rerunning the procedural shader. Astronomy copies only
-its canvases, preserving static wallpaper gaps. Material, layout/camera, sampled
-time, size, and precision changes invalidate the cache. Allocation failure falls
-back to direct rendering; disable/cleanup releases resources.
+`RGBA8`, `RGB10_A2`, or `RGBA16F` (when Wayland's scene-linear FP16 workspace is
+active on an uncovered HDR desktop, falling back cleanly if the driver lacks
+FP16 color attachments). Unrelated window damage copies the
+cached image instead of rerunning the procedural shader. Astronomy and
+multi-canvas Solar System views reuse unchanged canvases independently, and
+Astronomy copies only its canvases, preserving static wallpaper gaps. Material,
+layout/camera, sampled time, size, and precision changes invalidate only the
+affected cache state. Allocation failure falls back to direct rendering;
+disable/cleanup releases resources.
+
+Linked GL/GLES celestial shader programs are persisted in a private (`0600`)
+atomic disk binary cache bound to the driver fingerprint (`GL_VENDOR`,
+`GL_RENDERER`, `GL_VERSION`, API dialect) and both prepared shader sources,
+eliminating cold-start recompilation stalls across sessions. Large close-up
+maps (≥ 8 MiB, including 5400×2700 Earth and 8192×4096 Moon detail textures)
+stream onto the GPU in bounded 8 MiB horizontal PBO stripes with fence guards
+so the base map stays smooth during upload. On > 6 MP (4K+) displays, active
+volumetric nebula motion can also use gentle adaptive downsampling on hardware
+GPUs and settle back to 100% native resolution 120 ms after movement stops.
 
 Each renderer checks the current resolved output clips against conservative
 opaque client coverage. Hidden clips do not draw or contribute animation work:

@@ -4,7 +4,44 @@ use super::{ListKind, OverlayParts, SystemUiState};
 use crate::backend::api::{WallpaperRow, WallpaperScope};
 use crate::backend::common_define::keys;
 use crate::backend::compositor_common::system_ui_panel::ListBands;
+use crate::backend::compositor_common::{celestial_catalog, sky_catalog};
 use crate::jwm::features::wallpaper;
+
+fn scene_detail_badge(key: &str, scene: Option<&str>) -> String {
+    if let Some(id) = key.strip_prefix(sky_catalog::PREFIX) {
+        if let Some(field) = sky_catalog::FIELDS.iter().find(|f| f.0 == id) {
+            return field.3.to_owned();
+        }
+        return "Sky".to_owned();
+    }
+    match scene {
+        Some("solar-system") => "Live · 8+6".to_owned(),
+        Some("galaxy") => "Live · 12 Deep-Sky".to_owned(),
+        Some(id) => {
+            if let Some(body) = celestial_catalog::BODIES.iter().find(|b| b.id == id) {
+                format!(
+                    "Live · {} km",
+                    format_thousands(body.radius_km.round() as u64)
+                )
+            } else {
+                "Live".to_owned()
+            }
+        }
+        None => "Live".to_owned(),
+    }
+}
+
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 impl WallpaperScope {
     fn category(key: &str) -> Self {
@@ -225,7 +262,7 @@ impl SystemUiState {
                     .and_then(|v| v.to_str())
                     .unwrap_or("")
                     .to_ascii_uppercase(),
-                WallpaperScope::Scenes => "Live".to_owned(),
+                WallpaperScope::Scenes => scene_detail_badge(&row.key, scene),
                 _ => String::new(),
             };
             // Keep the unchanged search vocabulary in the source rows.
@@ -416,6 +453,26 @@ mod tests {
                     .all(|label| !label.contains("F5") && !label.contains("F6"))
             );
         }
+    }
+
+    #[test]
+    fn celestial_scene_rows_show_reference_badges() {
+        assert_eq!(
+            scene_detail_badge("jwm-effect:earth", Some("earth")),
+            "Live · 6,371 km"
+        );
+        assert_eq!(
+            scene_detail_badge("jwm-effect:solar-system", Some("solar-system")),
+            "Live · 8+6"
+        );
+        assert_eq!(
+            scene_detail_badge("jwm-effect:galaxy", Some("galaxy")),
+            "Live · 12 Deep-Sky"
+        );
+        assert_eq!(
+            scene_detail_badge("jwm-wallpaper:sky:orion", Some("galaxy")),
+            "M42"
+        );
     }
 
     #[test]

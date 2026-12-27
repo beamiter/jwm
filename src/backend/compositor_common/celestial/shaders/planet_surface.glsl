@@ -343,8 +343,13 @@ vec3 planet_halo(int body, vec3 limb, vec3 light, float radius2) {
     if (body==1 || body==9) return vec3(0.0);
     float altitude = max(0.0,sqrt(radius2)-1.0);
     if (body!=2 && body<5) return vec3(0.0);
-    float sunlight = smoothstep(-0.04,0.22,dot(limb,normalize(light)));
-    vec3 tint = body>=7 ? vec3(0.037,0.10,0.16) : vec3(0.067,0.077,0.091);
+    float light_cos = dot(limb,normalize(light));
+    // Venus's thick upper haze scatters sunlit twilight farther past the terminator.
+    float sunlight = body==2
+        ? smoothstep(-0.22,0.24,light_cos)
+        : smoothstep(-0.04,0.22,light_cos);
+    vec3 tint = body==2 ? vec3(0.11,0.095,0.068)
+        : (body>=7 ? vec3(0.037,0.10,0.16) : vec3(0.067,0.077,0.091));
     return tint*(0.78*exp(-altitude*244.0)+0.22*exp(-altitude*57.0))*sunlight;
 }
 
@@ -378,6 +383,29 @@ vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
     float footprint=length(vec2(dot(radial,point_dx),dot(radial,point_dy)));
     return solar_ring_scatter(point,vec3(0,1,0),-direction,light,
                               footprint,0.00465/9.58,scientific,polar_ratio[6]);
+}
+
+vec4 planet_uranus_ring(vec2 p, float surface_z, mat3 camera_to_body,
+                        vec3 light, float pixel_width, bool scientific,
+                        bool opaque, out bool in_front) {
+    vec3 origin = camera_to_body*vec3(p,3.0);
+    vec3 direction = camera_to_body*vec3(0,0,-1);
+    in_front = false;
+    if (abs(direction.y)<0.00001) return vec4(0.0);
+    float distance = -origin.y/direction.y;
+    in_front = 3.0-distance>=surface_z;
+    if (distance<0.0 || (opaque && !in_front)) return vec4(0.0);
+    vec3 point = origin+distance*direction;
+    float margin=0.65*pixel_width/abs(direction.y);
+    if (length(point)>2.03+margin || length(point)<1.62-margin) return vec4(0.0);
+    vec3 origin_dx=camera_to_body[0]*pixel_width;
+    vec3 origin_dy=camera_to_body[1]*pixel_width;
+    vec3 point_dx=origin_dx-direction*(origin_dx.y/direction.y);
+    vec3 point_dy=origin_dy-direction*(origin_dy.y/direction.y);
+    vec3 radial=point/max(length(point),0.00001);
+    float footprint=length(vec2(dot(radial,point_dx),dot(radial,point_dy)));
+    return uranus_ring_scatter(point,vec3(0,1,0),-direction,light,
+                               footprint,0.00465/19.19,scientific,polar_ratio[7]);
 }
 
 vec3 planet_ring_over(vec3 background, vec4 ring) {

@@ -1,5 +1,5 @@
 //! Optional mapped planets shared by the globe and perspective renderers.
-use super::astronomy_wallpaper::{decode_map_with_source_size, terrain_grid};
+use super::astronomy_materials::{decode_map_with_source_size, terrain_grid};
 use super::{gl_material, procedural_wallpaper_cache, wallpaper};
 use crate::backend::compositor_common::animated_wallpaper::{
     CelestialBody, resolve_planet_texture,

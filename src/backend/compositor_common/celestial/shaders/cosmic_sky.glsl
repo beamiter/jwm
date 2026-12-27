@@ -997,6 +997,13 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float cosine=clamp(closest_t/max(radius,0.001),0.0,1.0);
         float curve=0.25*(1.0-cosine)/(1.0+cosine);
         shift=(radius-closest_t+curve)*(1.0-smoothstep(0.95,1.5,radius));
+    } else if (resolved && !disc) {
+        // Deterministic ray-indexed Interleaved Gradient Noise micro-offset
+        // breaks up concentric depth slices inside diffuse emission nebulae
+        // identically across direct draws, 1:1 motion passes and monitor offsets.
+        vec2 sample_px=(ray.xy/max(abs(ray.z),0.1))/max(angular_pixel,1e-5);
+        float ign=fract(52.9829189*fract(dot(sample_px,vec2(0.06711056,0.00583715))));
+        shift=(ign-0.5)*0.24*stride;
     }
     // Move both bounds with the phase. Even a diameter touches at most
     // 24 cells (2*sqrt(0.90)*12 < 23 plus a partial first cell).

@@ -1,6 +1,9 @@
 //! Live wallpaper scenes for the X11 and native Wayland GL compositors.
 //! Keep scene clocks and interaction state per compositor. The host supplies
 //! output power, visibility, a current GL context and its repair rectangle.
+mod astronomy_materials;
+mod astronomy_navigation;
+mod astronomy_programs;
 mod astronomy_wallpaper;
 mod camera_motion;
 mod controls;
@@ -10,12 +13,13 @@ mod sky_kinetics;
 mod sky_labels;
 mod sky_motion;
 mod solar_system_wallpaper;
+mod striped_upload;
 mod tour;
 mod tour_titles;
 mod tour_transition;
 
 use super::{
-    gl_material,
+    gl_material, gl_shader_cache,
     wallpaper::{WallpaperImageData, WallpaperMode},
     wallpaper_decode as wallpaper,
 };
@@ -169,10 +173,61 @@ impl CelestialWallpapers {
         ten_bit: bool,
         repair: Option<(i32, i32, i32, i32)>,
     ) {
-        self.draw_astronomy_wallpaper(gl, quad, ten_bit, repair);
-        self.draw_solar_system_wallpaper(gl, quad, ten_bit, repair);
+        let precision = if ten_bit {
+            procedural_wallpaper_cache::CachePrecision::Rgb10A2
+        } else {
+            procedural_wallpaper_cache::CachePrecision::Rgba8
+        };
+        self.draw_astronomy_wallpaper(gl, quad, precision, false, repair);
+        self.draw_solar_system_wallpaper(gl, quad, precision, false, repair);
         self.draw_transition(gl, quad, repair);
         self.draw_title(gl, quad, repair);
+    }
+
+    /// Scene-linear FP16 HDR pass for Wayland's common-linear workspace when
+    /// the desktop is uncovered, preserving >1.0 solar/star/city-light headroom.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn draw_linear(
+        &mut self,
+        gl: &glow::Context,
+        quad: glow::VertexArray,
+        repair: Option<(i32, i32, i32, i32)>,
+    ) {
+        let precision = procedural_wallpaper_cache::CachePrecision::Rgba16f;
+        self.draw_astronomy_wallpaper(gl, quad, precision, true, repair);
+        self.draw_solar_system_wallpaper(gl, quad, precision, true, repair);
+        self.draw_transition(gl, quad, repair);
+        self.draw_title(gl, quad, repair);
+    }
+
+    pub(crate) fn status_snapshot(&self) -> crate::backend::api::CelestialStatusSnapshot {
+        let stats = gl_shader_cache::stats();
+        let astronomy_prec = self.astronomy_wallpaper.cache.precision();
+        let solar_prec = self.solar_system_wallpaper.cache.precision();
+        let precision = if solar_prec == procedural_wallpaper_cache::CachePrecision::Rgba16f
+            || astronomy_prec == procedural_wallpaper_cache::CachePrecision::Rgba16f
+        {
+            procedural_wallpaper_cache::CachePrecision::Rgba16f
+        } else if solar_prec == procedural_wallpaper_cache::CachePrecision::Rgb10A2
+            || astronomy_prec == procedural_wallpaper_cache::CachePrecision::Rgb10A2
+        {
+            procedural_wallpaper_cache::CachePrecision::Rgb10A2
+        } else {
+            procedural_wallpaper_cache::CachePrecision::Rgba8
+        };
+        let mut canvases = self.astronomy_wallpaper.status_canvases();
+        canvases.extend(self.solar_system_wallpaper.status_canvases());
+        crate::backend::api::CelestialStatusSnapshot {
+            configured: self.configured,
+            touring: self.touring(),
+            cache_precision: precision.as_str().to_owned(),
+            shader_cache_hits: stats.hits,
+            shader_cache_misses: stats.misses,
+            shader_cache_writes: stats.writes,
+            solar_ephemeris_unix: self.solar_system_wallpaper.ephemeris_unix(),
+            solar_moons_enabled: self.solar_system_wallpaper.is_active(),
+            canvases,
+        }
     }
 
     /// # Safety
