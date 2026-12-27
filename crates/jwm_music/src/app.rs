@@ -2479,6 +2479,8 @@ mod tests {
         for (query, expected) in [
             ("快捷键：Ｃｔｒｌ＋回车", Enqueue),
             ("key:Ctrl 暂停", PlayPause),
+            ("key:any 队列", Enqueue),
+            ("快捷键：无 队列", ClearQueue),
             ("均衡器", Effects),
             ("重置音效", ResetEffects),
         ] {

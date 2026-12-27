@@ -14,10 +14,14 @@ Files、Knowledge、Music 和 Video 使用同一套 [GTK 命令面板](../../cra
 没有匹配项时，按 **Ctrl+U** 或点击“清空搜索”恢复列表。也可以按 **Tab** 选中按钮，松开 **Enter** 后焦点回到搜索框。
 直接在无匹配项的搜索框按 **Enter** 会保持面板打开。按 **Esc** 关闭面板。
 
-在 Files、Knowledge 和 Music 中，输入 `key:Ctrl` 查看使用 Ctrl 的操作，空格后可加关键词。
+输入 `key:any` 或 `快捷键：有` 查看标有快捷键的结果，输入 `key:none` 或 `快捷键：无` 查找其余结果。
+空格后可以继续加关键词，例如 Files 的 `key:none bookmark` 或 Music 的 `快捷键：无 均衡器`。
+每次只用一个快捷键筛选条件。Video 当前没有标注快捷键，`key:none` 会保留全部可用操作。
+
+在 Files、Knowledge 和 Music 中，输入 `key:Ctrl` 查看使用 Ctrl 的操作。
 例如 `key:Ctrl+Shift folder` 查找带有这两个修饰键的文件夹命令。`快捷键：Ｃｔｒｌ＋回车` 精确匹配 **Ctrl+Enter**，不会包含 **Ctrl+Shift+Enter**。
 修饰键可交换顺序，也可使用 `Control` 或 `Return`。请将筛选条件放在开头，组合键内部不加空格。输入到 `key:` 或 `key:Ctrl+` 时没有可执行项。
-只有面板里显示快捷键的操作会出现在筛选结果中。Video 当前没有标注快捷键，直接搜 `字幕` 或 `截图` 即可。
+重复条件或未输入完整的组合键时，按 **Enter** 会保持面板打开。
 
 Files 和 Knowledge 保留中英文模糊搜索、标签页、位置和资料跳转。Music 还可搜 `加入队列`、`扫描音乐文件夹` 或 `均衡器`。
 Music 和 Video 只提供当前可用的操作，执行前再次检查控件状态。

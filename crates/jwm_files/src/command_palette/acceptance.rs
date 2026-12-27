@@ -200,7 +200,9 @@ fn native_palette_late_bookmarks_preserve_selection_context_and_shortcuts() {
     assert_eq!(late.search.selection_bounds(), Some((1, 5)));
     assert!(old.list.row_at_index(0).is_none());
     late.first_match("Remote test", "Remote test");
-    late.first_match("Delayed target", "Delayed target");
+    late.search.set_text("key:any Delayed target");
+    assert!(late.list.row_at_index(0).is_none());
+    late.first_match("快捷键：无 Delayed target", "Delayed target");
     late.dismiss(true);
     until(|| {
         owner

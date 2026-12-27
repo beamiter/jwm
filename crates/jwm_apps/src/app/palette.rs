@@ -959,10 +959,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_filters_select_only_the_bound_command_in_each_app() {
+    fn shortcut_filters_select_the_matching_command_in_each_app() {
         for (notes, query, expected) in [
             (true, "key:Ctrl+S", Action::Save),
             (true, "快捷键：Shift＋Ctrl＋Ｓ", Action::SaveAs(false)),
+            (true, "key:none minimize", Action::Minimize),
+            (false, "快捷键：有 全屏", Action::Fullscreen),
             (false, "key:F11", Action::Fullscreen),
         ] {
             let app = App::new(notes, Vec::new()).unwrap();

@@ -22,6 +22,10 @@ Knowledge mode also lists documents for quick opening. Enter a Chinese or
 English term, or type a displayed shortcut such as `Alt+P` to find its action.
 An exact shortcut match comes first.
 
+Use `key:any` or `快捷键：有` for results with displayed shortcuts.
+Use `key:none` or `快捷键：无` to browse the rest, including tabs and
+bookmarks. Try `key:none bookmark` to narrow the list as bookmarks load.
+
 Start with `key:Ctrl` to see only commands with a displayed Ctrl shortcut.
 Try `key:Ctrl+Shift folder` to require both modifiers and a word. A complete
 chord such as `key:Ctrl+F` excludes bindings with extra modifiers and skips

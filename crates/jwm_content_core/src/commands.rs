@@ -19,7 +19,7 @@ fn ranked<T, Rank: Ord>(
     catalog: &[T],
     query: &str,
     shortcut: impl Fn(&T) -> Option<&str>,
-    score: impl Fn(&T, &str, &[&str], bool) -> Option<Rank>,
+    mut score: impl FnMut(&T, &str, &[&str], bool) -> Option<Rank>,
 ) -> Vec<usize> {
     let query: String = query
         .trim()
@@ -33,71 +33,120 @@ fn ranked<T, Rank: Ord>(
     let Some((selector, text)) = Shortcut::parse(&query) else {
         return Vec::new();
     };
-    let words: Vec<_> = text.split_whitespace().collect();
+    // A filter alone keeps catalog order and needs no text scoring or sort.
+    if text.is_empty() {
+        return catalog
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| selector.rank(shortcut(item)).map(|_| index))
+            .collect();
+    }
+    // The usual single word already has the right boundaries.
+    let multiple;
+    let words = if text.contains(char::is_whitespace) {
+        multiple = text.split_whitespace().collect::<Vec<_>>();
+        multiple.as_slice()
+    } else {
+        std::slice::from_ref(&text)
+    };
     let mut ranked: Vec<_> = catalog
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
             let exact = selector.rank(shortcut(item))?;
-            Some((score(item, text, &words, exact)?, index))
+            Some((score(item, text, words, exact)?, index))
         })
         .collect();
     ranked.sort_unstable();
     ranked.into_iter().map(|(_, index)| index).collect()
 }
 
-// Most aliases are already lowercase, including Chinese keywords.
-fn folded(text: &str) -> Cow<'_, str> {
-    // Unicode titlecase (e.g. ǅ) can fold even when is_uppercase is false.
-    if text.chars().any(|c| {
-        match c {
-            c if c.is_ascii() => c.is_ascii_uppercase(),
-            '\u{4e00}'..='\u{9fff}' => false, // CJK unified ideographs
-            _ => !c.to_lowercase().eq([c]),
+// Reuse a small workspace for labels with only ASCII case changes. Paths
+// may be longer and Unicode lowercase can expand or depend on context.
+const LABEL_BYTES: usize = 192;
+fn folded<'a>(text: &'a str, scratch: &'a mut [u8; LABEL_BYTES]) -> Cow<'a, str> {
+    let mut change = false;
+    for ch in text.chars() {
+        match ch {
+            'A'..='Z' if !change => {
+                change = true;
+                if text.is_ascii() {
+                    break;
+                }
+            }
+            '\0'..='\x7f' | '\u{4e00}'..='\u{9fff}' => {}
+            _ if !ch.to_lowercase().eq([ch]) => return Cow::Owned(text.to_lowercase()),
+            _ => {}
         }
-    }) {
-        Cow::Owned(text.to_lowercase())
-    } else {
-        Cow::Borrowed(text)
     }
+    if !change {
+        return Cow::Borrowed(text);
+    }
+    let Some(buffer) = scratch.get_mut(..text.len()) else {
+        return Cow::Owned(text.to_ascii_lowercase());
+    };
+    buffer.copy_from_slice(text.as_bytes());
+    let label = std::str::from_utf8_mut(buffer).expect("copied a UTF-8 label");
+    label.make_ascii_lowercase();
+    Cow::Borrowed(label)
 }
 
 /// Return catalog indices, ordered by exact title, exact alternate name or
 /// shortcut, title prefix, then word matches. Catalog order breaks ties.
 /// A leading `key:Ctrl` or `快捷键：Ctrl+Enter` restricts eligible commands.
+/// Use `key:any` for rows with shortcuts and `key:none` for rows without one.
 pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
+    let mut title_buf = [0; LABEL_BYTES];
+    let mut alias_buf = [0; LABEL_BYTES];
     ranked(
         commands,
         query,
         |command| command.shortcut,
         |command, text, words, exact| {
-            if words.is_empty() {
-                return Some((0, 0));
-            }
-            let title = folded(command.title);
+            let title = folded(command.title, &mut title_buf);
             if title == text {
                 return Some((0, 0));
             }
             let alternatives = command.keywords.iter().copied().chain(command.shortcut);
-            if exact || alternatives.clone().any(|field| folded(field) == text) {
+            if exact {
                 return Some((1, 0));
             }
-            if title.starts_with(text) {
-                return Some((2, 0));
-            }
-            let cost = words.iter().try_fold(0, |total, word| {
-                let title_cost = word_cost(&title, word);
-                if title_cost == Some(0) {
-                    return Some(total);
+            let prefix = title.starts_with(text);
+            // Fold aliases once during the first word, where an exact full
+            // alias still outranks a title prefix. On later words a token
+            // prefix in either field beats every remaining alias.
+            let mut total = 0;
+            for (index, word) in words.iter().enumerate() {
+                let ascii = word.is_ascii();
+                let mut best = if prefix {
+                    Some(0)
+                } else {
+                    word_cost(&title, word)
+                };
+                for field in alternatives.clone() {
+                    let can_improve = best.is_none_or(|cost| cost > 1);
+                    if index != 0 && !can_improve {
+                        break;
+                    }
+                    // An ASCII field cannot expand or produce a non-ASCII
+                    // word when lowercased, even for an exact phrase.
+                    if (!ascii || field.len() < word.len()) && field.is_ascii() {
+                        continue;
+                    }
+                    let alias = folded(field, &mut alias_buf);
+                    if index == 0 && alias == text {
+                        return Some((1, 0));
+                    }
+                    if can_improve && let Some(cost) = word_cost(&alias, word) {
+                        best = Some(best.map_or(cost + 1, |current| current.min(cost + 1)));
+                    }
                 }
-                let cost = alternatives
-                    .clone()
-                    .filter_map(|field| word_cost(&folded(field), word).map(|cost| cost + 1))
-                    .chain(title_cost)
-                    .min()?;
-                Some(total + cost)
-            })?;
-            Some((3, cost))
+                if prefix {
+                    return Some((2, 0));
+                }
+                total += best?;
+            }
+            Some((3, total))
         },
     )
 }
@@ -143,8 +192,10 @@ fn score_terms(terms: &[&str], title: &str, keywords: &str) -> Option<u32> {
     if terms.is_empty() {
         return Some(100);
     }
-    let title_lower = folded(title);
-    let aliases = std::cell::LazyCell::new(|| folded(keywords));
+    let mut title_buf = [0; LABEL_BYTES];
+    let mut keyword_buf = [0; LABEL_BYTES];
+    let title_lower = folded(title, &mut title_buf);
+    let aliases = std::cell::LazyCell::new(|| folded(keywords, &mut keyword_buf));
     let mut total = 0u32;
     for &token in terms {
         let token_score = if title_lower.starts_with(token) {
@@ -153,35 +204,33 @@ fn score_terms(terms: &[&str], title: &str, keywords: &str) -> Option<u32> {
             280
         } else if aliases.contains(token) {
             180
-        } else if let Some(gap_penalty) = subsequence_penalty(token, title_lower.chars()) {
-            120u32.saturating_sub(gap_penalty)
         } else {
-            // Preserve subsequences that span the title and alias list,
-            // without concatenating every path on each keystroke.
-            let combined = title_lower.chars().chain([' ']).chain(aliases.chars());
-            let gap_penalty = subsequence_penalty(token, combined)?;
-            70u32.saturating_sub(gap_penalty)
+            subsequence_score(token, &title_lower, &aliases)?
         };
         total = total.saturating_add(token_score);
     }
     Some(total)
 }
 
-fn subsequence_penalty(needle: &str, haystack: impl Iterator<Item = char>) -> Option<u32> {
+// Preserve the original span across the title, separator and aliases,
+// scanning each only once. A match completed in the title scores higher.
+fn subsequence_score(needle: &str, title: &str, aliases: &str) -> Option<u32> {
     let mut chars = needle.chars();
     let mut wanted = chars.next()?;
     let mut matched_span = 0u32;
     let mut started = false;
-    for ch in haystack {
-        if started {
-            matched_span = matched_span.saturating_add(1);
-        }
-        if ch == wanted {
-            started = true;
-            if let Some(next) = chars.next() {
-                wanted = next;
-            } else {
-                return Some(matched_span.min(60));
+    for (field, score) in [(title, 120), (" ", 70), (aliases, 70)] {
+        for ch in field.chars() {
+            if started {
+                matched_span = matched_span.saturating_add(1);
+            }
+            if ch == wanted {
+                started = true;
+                if let Some(next) = chars.next() {
+                    wanted = next;
+                } else {
+                    return Some(score - matched_span.min(60));
+                }
             }
         }
     }
@@ -268,6 +317,11 @@ mod tests {
         for (query, expected) in [
             ("key:ctrl", &[0, 1, 3][..]),
             ("key:ctrl 队列", &[0, 1]),
+            ("key:ANY", &[0, 1, 3, 4]),
+            ("快捷键：有 队列", &[0, 1]),
+            ("key:none", &[2]),
+            ("快捷键：无 play", &[2]),
+            ("key:none add", &[]),
             ("KEY:control+shift 队列", &[1]),
             ("快捷键：Ｃｔｒｌ＋回车", &[0]),
             ("key:Ctrl+Shift+Return", &[1]),
@@ -278,6 +332,9 @@ mod tests {
             ("key: ctrl", &[]),
             ("快捷键：Ctrl＋", &[]),
             ("key:Ctrl+Ctrl", &[]),
+            ("key:Ctrl +Enter", &[]),
+            ("key:Ctrl++Enter", &[]),
+            ("key:Ctrl+Control+Enter", &[]),
             ("key:Ctrl+Shift+Alt", &[]),
             ("key:Enter", &[]),
         ] {
@@ -292,6 +349,37 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn availability_follows_visible_shortcuts_and_rejects_conflicting_filters() {
+        let rows = [
+            ("key:none", "bookmark", Some("Ctrl+N")),
+            ("快捷键：有", "bookmark", None),
+            ("Hidden shortcut", "bookmark", Some("  ")),
+        ];
+        let find = |q: &str| matching_fuzzy(&rows, q, |item| *item);
+        assert_eq!(find("key:any"), [0]);
+        assert_eq!(find("key:none"), [1, 2]);
+        assert!(find("key:any key:none").is_empty());
+        assert!(find("key:none 快捷键：有").is_empty());
+    }
+
+    #[test]
+    fn short_and_long_labels_keep_unicode_case_and_fuzzy_span() {
+        let mut scratch = [0; LABEL_BYTES];
+        for label in [
+            "Mixed 中英文",
+            "İstanbul",
+            "ΟΣ",
+            "ǅuro",
+            &"AB".repeat(LABEL_BYTES),
+        ] {
+            assert_eq!(folded(label, &mut scratch), label.to_lowercase());
+        }
+        assert_eq!(subsequence_score("abc", "a-b-c", ""), Some(116));
+        assert_eq!(subsequence_score("abc", "a-b", "c"), Some(66));
+        assert_eq!(subsequence_score("abc", "ignored", "a-b-c"), Some(66));
     }
 
     #[test]
