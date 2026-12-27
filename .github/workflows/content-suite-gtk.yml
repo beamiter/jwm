@@ -135,6 +135,11 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --lib
+          GDK_BACKEND=x11 GSK_RENDERER=cairo G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --bin jwm-video -- --ignored --exact tests::native_queue_caption_keeps_widget_identity_across_source_changes \
+            --nocapture --test-threads=1 2>&1 | tee artifacts/content-suite/video-queue-caption.log
+          grep -F '1 passed; 0 failed; 0 ignored;' artifacts/content-suite/video-queue-caption.log
+          grep -F 'VIDEO_QUEUE_CAPTION 640 refreshes, 4 text changes, 0 widget replacements' artifacts/content-suite/video-queue-caption.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test knowledge_playback -- --nocapture 2>&1 | tee artifacts/content-suite/video-knowledge-playback.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
