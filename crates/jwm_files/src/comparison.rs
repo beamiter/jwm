@@ -415,6 +415,87 @@ fn browse_widgets(
     });
     let listing = gtk::ListView::new(Some(selection.clone()), Some(factory));
     listing.set_widget_name("jwm-files-comparison-list");
+    if crate::drop_copy_ui::available() {
+        let state_drop = state.clone();
+        crate::drop_copy_ui::install_dynamic_directory_drop(
+            &listing,
+            move || {
+                let state = state_drop.try_borrow().ok()?;
+                if state.pending.is_some() {
+                    return None;
+                }
+                Some((state.parent.clone()?, state.path.clone()))
+            },
+            source,
+            copy_status,
+        );
+    }
+    {
+        let middle = gtk::GestureClick::new();
+        middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+        middle.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let state_mid = state.clone();
+        let listing_weak = listing.downgrade();
+        middle.connect_pressed(move |gesture, _, x, y| {
+            let Some(list_widget) = listing_weak.upgrade() else {
+                return;
+            };
+            let Some(hit) = list_widget.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                return;
+            };
+            let mut cursor = Some(hit);
+            let row_box = loop {
+                let Some(widget) = cursor else {
+                    break None;
+                };
+                if widget == *list_widget.upcast_ref::<gtk::Widget>() {
+                    break None;
+                }
+                if widget.has_css_class("jwm-file-row") {
+                    break Some(widget);
+                }
+                cursor = widget.parent();
+            };
+            let Some(row_box) = row_box else {
+                return;
+            };
+            let Some(icon) = row_box.first_child() else {
+                return;
+            };
+            let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(name_tip) = label.tooltip_text() else {
+                return;
+            };
+            let folder_path = {
+                let Ok(state) = state_mid.try_borrow() else {
+                    return;
+                };
+                if state.pending.is_some() {
+                    return;
+                }
+                state
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.kind == FileKind::Directory
+                            && jwm_file_core::display_native_name(&entry.name) == name_tip.as_str()
+                    })
+                    .map(|entry| state.path.join(&entry.name))
+            };
+            if let Some(path) = folder_path {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                let _ = WidgetExt::activate_action(
+                    &list_widget,
+                    "win.open-path-in-tab",
+                    Some(&bytes.to_variant()),
+                );
+            }
+        });
+        listing.add_controller(middle);
+    }
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .child(&listing)

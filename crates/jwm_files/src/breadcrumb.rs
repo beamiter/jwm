@@ -29,6 +29,7 @@ fn label(path: &Path) -> String {
 }
 
 type Navigate = Rc<dyn Fn(PathBuf)>;
+type DropAttach = Rc<dyn Fn(&gtk::Button, PathBuf)>;
 
 pub(super) struct Breadcrumb {
     pub(super) container: gtk::Box,
@@ -37,12 +38,30 @@ pub(super) struct Breadcrumb {
     compact: Cell<bool>,
     navigate: Navigate,
     open_in_tab: Navigate,
+    drop_attach: Option<DropAttach>,
 }
 
 impl Breadcrumb {
+    #[cfg(test)]
     pub(super) fn with_new_tab(
         navigate: impl Fn(PathBuf) + 'static,
         open_in_tab: impl Fn(PathBuf) + 'static,
+    ) -> Rc<Self> {
+        Self::build(navigate, open_in_tab, None)
+    }
+
+    pub(super) fn with_new_tab_and_drop(
+        navigate: impl Fn(PathBuf) + 'static,
+        open_in_tab: impl Fn(PathBuf) + 'static,
+        drop_attach: Option<DropAttach>,
+    ) -> Rc<Self> {
+        Self::build(navigate, open_in_tab, drop_attach)
+    }
+
+    fn build(
+        navigate: impl Fn(PathBuf) + 'static,
+        open_in_tab: impl Fn(PathBuf) + 'static,
+        drop_attach: Option<DropAttach>,
     ) -> Rc<Self> {
         let container = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         container.set_hexpand(true);
@@ -78,6 +97,7 @@ impl Breadcrumb {
             compact: Cell::new(false),
             navigate: Rc::new(navigate),
             open_in_tab: Rc::new(open_in_tab),
+            drop_attach,
         });
         let copy_epoch = Rc::new(Cell::new(0u64));
         copy_path.connect_clicked({
@@ -281,6 +301,9 @@ impl Breadcrumb {
             }
         });
         button.add_controller(keys);
+        if let Some(attach) = &self.drop_attach {
+            attach(&button, path.to_path_buf());
+        }
         button
     }
 }

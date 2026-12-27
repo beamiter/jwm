@@ -4,9 +4,10 @@ use crate::{
 };
 use gtk::{gdk, glib, prelude::*};
 use gtk4 as gtk;
-use jwm_file_core::{FileEntry, FileKind};
+use jwm_file_core::{COPY_BATCH_LIMIT, DirectoryHandle, FileEntry, FileKind};
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -24,18 +25,137 @@ pub(super) fn available() -> bool {
     })
 }
 
-struct Pending {
-    view: Weak<RefCell<crate::Browser>>,
-    selection: Option<glib::WeakRef<gtk::MultiSelection>>,
-    rows: Arc<Vec<FileEntry>>,
+struct DraggedItem {
     index: u32,
     source: copy_ui::StashedCopy,
     kind: FileKind,
 }
 
+struct Pending {
+    view: Weak<RefCell<crate::Browser>>,
+    selection: Option<glib::WeakRef<gtk::MultiSelection>>,
+    rows: Arc<Vec<FileEntry>>,
+    items: Vec<DraggedItem>,
+}
+
 impl Pending {
+    fn primary(&self) -> &DraggedItem {
+        &self.items[0]
+    }
+
     fn capture_selection(state: &Shared, selection: &gtk::MultiSelection) -> Option<Self> {
-        Self::capture(state, selection.selected(), Some(selection), None)
+        let selected = selection.selection();
+        let count = selected.size();
+        if count == 0 || count > COPY_BATCH_LIMIT as u64 {
+            return None;
+        }
+        let browser = state.try_borrow().ok()?;
+        if browser.pending.is_some() || browser.dialog_open {
+            return None;
+        }
+        let parent = browser.parent.as_ref()?.clone();
+        let path = browser.path().clone();
+        let mut items = Vec::with_capacity(count as usize);
+        for index in crate::selection::positions(&selected) {
+            let entry = browser.entries.get(index as usize)?;
+            if !matches!(entry.kind, FileKind::Regular | FileKind::Directory) {
+                return None;
+            }
+            items.push(DraggedItem {
+                index,
+                kind: entry.kind,
+                source: copy_ui::StashedCopy {
+                    parent: parent.clone(),
+                    path: path.clone(),
+                    name: entry.name.clone(),
+                    identity: entry.identity?,
+                },
+            });
+        }
+        (!items.is_empty()).then_some(Self {
+            view: Rc::downgrade(state),
+            selection: Some(selection.downgrade()),
+            rows: browser.entries.clone(),
+            items,
+        })
+    }
+
+    fn capture_view_drag(
+        state: &Shared,
+        index: u32,
+        selection: &gtk::MultiSelection,
+        bound: (&crate::row_model::FileRowModel, &glib::Object),
+        was_selected: bool,
+        preserved: Option<&gtk::Bitset>,
+    ) -> Option<Self> {
+        let active_bitset = if was_selected {
+            preserved
+                .filter(|bitset| bitset.size() > 1 && bitset.contains(index))
+                .cloned()
+                .or_else(|| {
+                    let current = selection.selection();
+                    (current.size() > 1 && current.contains(index)).then_some(current)
+                })
+        } else {
+            None
+        };
+        if let Some(selected) = active_bitset {
+            let count = selected.size();
+            if count > 1 && count <= COPY_BATCH_LIMIT as u64 {
+                let browser = state.try_borrow().ok()?;
+                if browser.pending.is_some() || browser.dialog_open {
+                    return None;
+                }
+                let (model, bound_obj) = bound;
+                if !model.represents(&browser.entries)
+                    || model.item(index).as_ref() != Some(bound_obj)
+                {
+                    return None;
+                }
+                let parent = browser.parent.as_ref()?.clone();
+                let path = browser.path().clone();
+                let mut items = Vec::with_capacity(count as usize);
+                // Put the clicked item first so drag previews show it as the lead item.
+                let mut indices: Vec<u32> = crate::selection::positions(&selected).collect();
+                if let Some(pos) = indices.iter().position(|&candidate| candidate == index) {
+                    indices.swap(0, pos);
+                }
+                let mut all_valid = true;
+                for item_index in indices {
+                    let Some(entry) = browser.entries.get(item_index as usize) else {
+                        all_valid = false;
+                        break;
+                    };
+                    let Some(identity) = entry.identity else {
+                        all_valid = false;
+                        break;
+                    };
+                    if !matches!(entry.kind, FileKind::Regular | FileKind::Directory) {
+                        all_valid = false;
+                        break;
+                    }
+                    items.push(DraggedItem {
+                        index: item_index,
+                        kind: entry.kind,
+                        source: copy_ui::StashedCopy {
+                            parent: parent.clone(),
+                            path: path.clone(),
+                            name: entry.name.clone(),
+                            identity,
+                        },
+                    });
+                }
+                if all_valid && !items.is_empty() {
+                    return Some(Self {
+                        view: Rc::downgrade(state),
+                        selection: None,
+                        rows: browser.entries.clone(),
+                        items,
+                    });
+                }
+            }
+        }
+        Self::capture(state, index, None, Some(bound))
     }
 
     fn capture(
@@ -61,14 +181,16 @@ impl Pending {
             view: Rc::downgrade(state),
             selection: selection.map(|selection| selection.downgrade()),
             rows: browser.entries.clone(),
-            index,
-            kind: entry.kind,
-            source: copy_ui::StashedCopy {
-                parent: browser.parent.as_ref()?.clone(),
-                path: browser.path().clone(),
-                name: entry.name.clone(),
-                identity: entry.identity?,
-            },
+            items: vec![DraggedItem {
+                index,
+                kind: entry.kind,
+                source: copy_ui::StashedCopy {
+                    parent: browser.parent.as_ref()?.clone(),
+                    path: browser.path().clone(),
+                    name: entry.name.clone(),
+                    identity: entry.identity?,
+                },
+            }],
         })
     }
 
@@ -81,23 +203,33 @@ impl Pending {
             return false;
         };
         if self.selection.as_ref().is_some_and(|selected| {
-            selected
-                .upgrade()
-                .is_none_or(|selected| selected.selected() != self.index)
+            selected.upgrade().is_none_or(|selected| {
+                let current = selected.selection();
+                current.size() != self.items.len() as u64
+                    || self.items.iter().any(|item| !current.contains(item.index))
+            })
         }) {
             return false;
         }
         let Ok(browser) = view.try_borrow() else {
             return false;
         };
+        let first = self.primary();
         browser.pending.is_none()
             && !browser.dialog_open
             && Arc::ptr_eq(&browser.entries, &self.rows)
-            && browser.path() == &self.source.path
+            && browser.path() == &first.source.path
             && browser
                 .parent
                 .as_ref()
-                .is_some_and(|parent| Arc::ptr_eq(parent, &self.source.parent))
+                .is_some_and(|parent| Arc::ptr_eq(parent, &first.source.parent))
+    }
+
+    fn into_sources(self) -> Vec<(copy_ui::StashedCopy, FileKind)> {
+        self.items
+            .into_iter()
+            .map(|item| (item.source, item.kind))
+            .collect()
     }
 }
 
@@ -118,20 +250,31 @@ pub(super) fn is_active_drag(drag: &gdk::Drag) -> bool {
     ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|offer| is_ours(offer, drag)))
 }
 
-pub(super) fn upload_source(drag: &gdk::Drag) -> Option<Result<SelectedSource, &'static str>> {
+pub(super) fn upload_sources(
+    drag: &gdk::Drag,
+) -> Option<Result<Vec<SelectedSource>, &'static str>> {
     ACTIVE.with_borrow(|active| {
         let offer = active.as_ref().filter(|offer| is_ours(offer, drag))?;
         let pending = &offer.pending;
-        let source = &pending.source;
-        Some(if pending.kind == FileKind::Regular {
-            Ok(SelectedSource::observed(
-                source.path.join(&source.name),
-                source.parent.identity(),
-                source.identity,
-            ))
-        } else {
-            Err("请拖入要上传的本地普通文件。")
-        })
+        if pending
+            .items
+            .iter()
+            .any(|item| item.kind != FileKind::Regular)
+        {
+            return Some(Err("请拖入要上传的本地普通文件。"));
+        }
+        let sources = pending
+            .items
+            .iter()
+            .map(|item| {
+                SelectedSource::observed(
+                    item.source.path.join(&item.source.name),
+                    item.source.parent.identity(),
+                    item.source.identity,
+                )
+            })
+            .collect();
+        Some(Ok(sources))
     })
 }
 
@@ -146,21 +289,22 @@ fn take_offer(drag: &gdk::Drag) -> Option<Pending> {
 
 fn install_source(
     widget: &impl IsA<gtk::Widget>,
-    prepare: impl Fn(f64, f64) -> Option<Pending> + 'static,
+    prepare: impl Fn(&gtk::DragSource, f64, f64) -> Option<Pending> + 'static,
 ) -> gtk::DragSource {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
     let prepared = Rc::new(RefCell::new(None::<Pending>));
     source.connect_prepare({
         let prepared = prepared.clone();
-        move |_, x, y| {
-            let pending = prepare(x, y);
+        move |source, x, y| {
+            let pending = prepare(source, x, y);
             let content = pending.as_ref().and_then(|pending| {
-                let native = crate::system_transfer::provider(
-                    &[pending.source.path.join(&pending.source.name)],
-                    false,
-                )
-                .ok()?;
+                let paths: Vec<_> = pending
+                    .items
+                    .iter()
+                    .map(|item| item.source.path.join(&item.source.name))
+                    .collect();
+                let native = crate::system_transfer::provider(&paths, false).ok()?;
                 Some(gdk::ContentProvider::new_union(&[
                     gdk::ContentProvider::for_value(&OFFER.to_value()),
                     native,
@@ -172,18 +316,25 @@ fn install_source(
     });
     source.connect_drag_begin(move |_, drag| {
         if let Some(pending) = prepared.take() {
+            let first = pending.primary();
             let preview = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             preview.add_css_class("jwm-file-drag-preview");
             let icon = gtk::Image::new();
-            crate::row_model::FileIcon::for_entry(pending.kind, &pending.source.name).apply(&icon);
+            crate::row_model::FileIcon::for_entry(first.kind, &first.source.name).apply(&icon);
             icon.set_pixel_size(20);
             let name = gtk::Label::new(Some(&jwm_file_core::display_native_name(
-                &pending.source.name,
+                &first.source.name,
             )));
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             name.set_max_width_chars(28);
             preview.append(&icon);
             preview.append(&name);
+            if pending.items.len() > 1 {
+                let badge = gtk::Label::new(Some(&format!("共 {} 项", pending.items.len())));
+                badge.add_css_class("jwm-drag-count-badge");
+                badge.add_css_class("jwm-numeric");
+                preview.append(&badge);
+            }
             gtk::DragIcon::for_drag(drag).set_child(Some(&preview));
             drag.set_hotspot(-10, -12);
             ACTIVE.with_borrow_mut(|active| {
@@ -207,6 +358,29 @@ fn install_source(
 
 pub(super) type RowDragView = Rc<RefCell<Weak<RefCell<crate::Browser>>>>;
 
+/// In ListView, distinguish dragging on a row's primary content area from
+/// dragging on the trailing blank area (right-hand whitespace or metadata
+/// columns), which starts rubber-band marquee selection when the row was not
+/// already selected.
+fn pointer_on_list_drag_content(view: &gtk::Widget, item: &gtk::ListItem, x: f64) -> bool {
+    let Some(row) = item.child() else {
+        return true;
+    };
+    let Some(icon) = row.first_child() else {
+        return true;
+    };
+    let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
+        return true;
+    };
+    let Some(bounds) = label.compute_bounds(view) else {
+        return true;
+    };
+    let (text_w, _) = label.layout().pixel_size();
+    let text_right = bounds.x() + (text_w as f32).min(bounds.width()) + 24.0;
+    let content_right = text_right.max(bounds.x() + bounds.width() * 0.62);
+    (x as f32) <= content_right
+}
+
 /// One pair of gestures per view, independent of recycled rows and grid tiles.
 /// GTK normally activates on the second press. Defer that press until release
 /// so an immediate drag after selecting a file cannot also open it.
@@ -229,28 +403,69 @@ fn install_view_source(
             let index = item.position();
             (selection.model().as_ref() == Some(model.upcast_ref())
                 && model.item(index).as_ref() == Some(&bound))
-            .then_some((index, bound, selection))
+            .then_some((index, bound, selection, item))
         }
     });
 
     let pressed = Rc::new(glib::WeakRef::<glib::Object>::new());
+    let was_selected = Rc::new(Cell::new(false));
+    let pressed_selection = Rc::new(RefCell::new(None::<gtk::Bitset>));
+    let empty_press = Rc::new(Cell::new(None::<(f64, f64)>));
     let activate = Rc::new(Cell::new(false));
     let source = install_source(view, {
-        let (state, model) = (Rc::downgrade(state), model.downgrade());
-        let (pressed, activate, hit) = (pressed.clone(), activate.clone(), hit.clone());
-        move |x, y| {
+        let (state, model, view_weak) = (Rc::downgrade(state), model.downgrade(), view.downgrade());
+        let (pressed, was_selected, pressed_selection, empty_press, activate, hit) = (
+            pressed.clone(),
+            was_selected.clone(),
+            pressed_selection.clone(),
+            empty_press.clone(),
+            activate.clone(),
+            hit.clone(),
+        );
+        move |source, x, y| {
             activate.set(false);
-            let (index, bound, selection) = hit(x, y)?;
-            if pressed.upgrade().as_ref() != Some(&bound) {
+            empty_press.set(None);
+            // Ctrl+Drag / Shift+Drag always belong to rubber-band selection.
+            if source
+                .current_event_state()
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            {
+                pressed_selection.borrow_mut().take();
                 return None;
             }
-            let pending = Pending::capture(
+            let (index, bound, selection, item) = hit(x, y)?;
+            if pressed.upgrade().as_ref() != Some(&bound) {
+                pressed_selection.borrow_mut().take();
+                return None;
+            }
+            // In a full ListView, dragging from the blank whitespace to the right
+            // of an unselected filename starts rubber-band selection instead of
+            // dragging that single file.
+            if view_weak
+                .upgrade()
+                .is_some_and(|view| view.is::<gtk::ListView>() && !was_selected.get())
+                && let Some(view) = view_weak.upgrade()
+                && !pointer_on_list_drag_content(&view, &item, x)
+            {
+                pressed_selection.borrow_mut().take();
+                return None;
+            }
+            let preserved = pressed_selection.borrow_mut().take();
+            let pending = Pending::capture_view_drag(
                 &state.upgrade()?,
                 index,
-                None,
-                Some((&model.upgrade()?, &bound)),
+                &selection,
+                (&model.upgrade()?, &bound),
+                was_selected.get(),
+                preserved.as_ref(),
             )?;
-            if !selection.is_selected(index) {
+            if let Some(preserved) = preserved
+                && pending.items.len() > 1
+            {
+                // Restore the multi-selection if GTK's item press handler collapsed it.
+                let mask = gtk::Bitset::new_range(0, selection.n_items());
+                selection.set_selection(&preserved, &mask);
+            } else if !was_selected.get() && !selection.is_selected(index) {
                 selection.set_selected(index);
             }
             pending.still_current().then_some(pending)
@@ -261,30 +476,129 @@ fn install_view_source(
     click.set_button(gdk::BUTTON_PRIMARY);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
     click.connect_pressed({
-        let (pressed, activate, hit) = (pressed.clone(), activate.clone(), hit.clone());
+        let (pressed, was_selected, pressed_selection, empty_press, activate, hit) = (
+            pressed.clone(),
+            was_selected.clone(),
+            pressed_selection.clone(),
+            empty_press.clone(),
+            activate.clone(),
+            hit.clone(),
+        );
         move |click, count, x, y| {
-            let bound = hit(x, y).map(|(_, bound, _)| bound);
-            let double_click = count == 2
-                && bound.is_some()
-                && pressed.upgrade() == bound
-                && !click
-                    .current_event_state()
-                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
-            pressed.set(bound.as_ref());
-            activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
+            let modifiers = click.current_event_state();
+            if let Some((index, bound, selection, _)) = hit(x, y) {
+                empty_press.set(None);
+                // Record selection before GTK's item click handler mutates it.
+                let selected_now = selection.is_selected(index);
+                was_selected.set(selected_now);
+                let current = selection.selection();
+                if count == 1
+                    && selected_now
+                    && current.size() > 1
+                    && !modifiers
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                {
+                    pressed_selection.replace(Some(current.copy()));
+                } else {
+                    pressed_selection.replace(None);
+                }
+                let double_click = count == 2
+                    && pressed.upgrade().as_ref() == Some(&bound)
+                    && !modifiers.intersects(
+                        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+                    );
+                pressed.set(Some(&bound));
+                activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
+            } else {
+                was_selected.set(false);
+                pressed_selection.replace(None);
+                pressed.set(None);
+                activate.set(false);
+                if count == 1
+                    && !modifiers
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                {
+                    empty_press.set(Some((x, y)));
+                } else {
+                    empty_press.set(None);
+                }
+            }
         }
     });
-    click.connect_released(move |click, _, x, y| {
-        if activate.replace(false)
-            && let Some((index, bound, _)) = hit(x, y)
-            && pressed.upgrade().as_ref() == Some(&bound)
-            && let Some(view) = click.widget()
-        {
-            view.emit_by_name::<()>("activate", &[&index]);
+    click.connect_released({
+        let (pressed, pressed_selection, empty_press, activate, hit) = (
+            pressed.clone(),
+            pressed_selection.clone(),
+            empty_press.clone(),
+            activate.clone(),
+            hit.clone(),
+        );
+        move |click, _, x, y| {
+            pressed_selection.borrow_mut().take();
+            if activate.replace(false)
+                && let Some((index, bound, _, _)) = hit(x, y)
+                && pressed.upgrade().as_ref() == Some(&bound)
+                && let Some(view) = click.widget()
+            {
+                view.emit_by_name::<()>("activate", &[&index]);
+                return;
+            }
+            if let Some((px, py)) = empty_press.take()
+                && (x - px).hypot(y - py) < 8.0
+                && hit(x, y).is_none()
+                && let Some(view) = click.widget()
+                && let Some(selection) = view
+                    .property::<Option<gtk::SelectionModel>>("model")
+                    .and_downcast::<gtk::MultiSelection>()
+            {
+                selection.unselect_all();
+                view.grab_focus();
+            }
         }
     });
     view.add_controller(click.clone());
     click.group_with(&source);
+
+    // Middle-clicking a folder opens it directly in a new tab.
+    let middle = gtk::GestureClick::new();
+    middle.set_button(gdk::BUTTON_MIDDLE);
+    middle.set_propagation_phase(gtk::PropagationPhase::Capture);
+    middle.connect_pressed({
+        let (state, hit) = (Rc::downgrade(state), hit.clone());
+        move |gesture, _, x, y| {
+            let Some((index, _, _, _)) = hit(x, y) else {
+                return;
+            };
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let folder_path = {
+                let Ok(browser) = state.try_borrow() else {
+                    return;
+                };
+                if browser.pending.is_some() || browser.dialog_open {
+                    return;
+                }
+                browser
+                    .entries
+                    .get(index as usize)
+                    .filter(|entry| entry.kind == FileKind::Directory)
+                    .map(|entry| browser.path().join(&entry.name))
+            };
+            if let Some(path) = folder_path
+                && let Some(view) = gesture.widget()
+            {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                let _ = WidgetExt::activate_action(
+                    &view,
+                    "win.open-path-in-tab",
+                    Some(&bytes.to_variant()),
+                );
+            }
+        }
+    });
+    view.add_controller(middle);
 }
 
 #[derive(Default)]
@@ -553,8 +867,29 @@ fn accepts_destination(drag: &gdk::Drag, identity: jwm_file_core::FileIdentity) 
         active.as_ref().is_some_and(|offer| {
             is_ours(offer, drag)
                 && offer.pending.still_current()
-                && identity != offer.pending.source.identity
-                && identity != offer.pending.source.parent.identity()
+                && identity != offer.pending.primary().source.parent.identity()
+                && offer
+                    .pending
+                    .items
+                    .iter()
+                    .all(|item| identity != item.source.identity)
+        })
+    })
+}
+
+fn accepts_path_destination(drag: &gdk::Drag, target_path: &Path) -> bool {
+    ACTIVE.with_borrow(|active| {
+        active.as_ref().is_some_and(|offer| {
+            is_ours(offer, drag)
+                && offer.pending.still_current()
+                && target_path != offer.pending.primary().source.path
+                && offer.pending.items.iter().all(|item| {
+                    if item.kind != FileKind::Directory {
+                        return true;
+                    }
+                    let source_dir = item.source.path.join(&item.source.name);
+                    !target_path.starts_with(&source_dir)
+                })
         })
     })
 }
@@ -629,13 +964,16 @@ pub(super) fn install_view(
             let item = targets.row_ancestor(&view, &hit)?;
             let bound = item.item()?;
             let folder = Pending::capture(&state, item.position(), None, Some((&model, &bound)))?;
-            (folder.kind == FileKind::Directory
-                && accepts_destination(drag, folder.source.identity))
-            .then_some(ViewDrop {
-                state,
-                rows: folder.rows,
-                folder: Some((item, folder.source)),
-            })
+            let (kind, folder_source) = {
+                let first = folder.primary();
+                (first.kind, first.source.clone())
+            };
+            (kind == FileKind::Directory && accepts_destination(drag, folder_source.identity))
+                .then_some(ViewDrop {
+                    state,
+                    rows: folder.rows,
+                    folder: Some((item, folder_source)),
+                })
         }
     });
     let indicate = Rc::new({
@@ -678,13 +1016,7 @@ pub(super) fn install_view(
             let status = status.upgrade()?;
             let pending = take_offer(&drag)?;
             Some(match site.folder {
-                Some((_, folder)) => copy_ui::dispatch_drop_into_folder(
-                    &site.state,
-                    &status,
-                    folder,
-                    pending.source,
-                    pending.kind,
-                ),
+                Some((_, folder)) => dispatch_into_folder(&site.state, &status, folder, pending),
                 None => dispatch_current(&site.state, &status, pending),
             })
         };
@@ -693,6 +1025,101 @@ pub(super) fn install_view(
         accepted
     });
     view.add_controller(target);
+}
+
+/// Allow dropping internal JWM Files copy drags onto a fixed target directory
+/// (such as a breadcrumb ancestor button or sidebar place shortcut).
+pub(super) fn install_path_drop(
+    widget: &impl IsA<gtk::Widget>,
+    target_path: PathBuf,
+    state: &Shared,
+    status: &gtk::Label,
+) {
+    let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
+    target.set_preload(true);
+    let path_accept = target_path.clone();
+    target.connect_accept(move |_, drop| {
+        drop.actions() == gdk::DragAction::COPY
+            && drop
+                .drag()
+                .is_some_and(|drag| accepts_path_destination(&drag, &path_accept))
+    });
+    let state_weak = Rc::downgrade(state);
+    let status_weak = status.downgrade();
+    target.connect_drop(move |target, marker, _, _| {
+        if !marker.get::<u64>().is_ok_and(|value| value == OFFER) {
+            return false;
+        }
+        let Some(drag) = target_drag(target) else {
+            return false;
+        };
+        if !accepts_path_destination(&drag, &target_path) {
+            return false;
+        }
+        let (Some(state), Some(status)) = (state_weak.upgrade(), status_weak.upgrade()) else {
+            return false;
+        };
+        let Some(pending) = take_offer(&drag) else {
+            return false;
+        };
+        copy_ui::dispatch_drop_into_path(
+            &state,
+            &status,
+            target_path.clone(),
+            pending.into_sources(),
+        )
+    });
+    widget.add_controller(target);
+}
+
+/// Allow dropping internal JWM Files copy drags onto a dynamically navigated
+/// local directory pane (such as the comparison pane).
+pub(super) fn install_dynamic_directory_drop(
+    widget: &impl IsA<gtk::Widget>,
+    resolve: impl Fn() -> Option<(Arc<DirectoryHandle>, PathBuf)> + 'static,
+    state: &Shared,
+    status: &gtk::Label,
+) {
+    let resolve = Rc::new(resolve);
+    let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
+    target.set_preload(true);
+    target.connect_accept({
+        let resolve = resolve.clone();
+        move |_, drop| {
+            drop.actions() == gdk::DragAction::COPY
+                && drop.drag().is_some_and(|drag| {
+                    resolve().is_some_and(|(parent, path)| {
+                        accepts_destination(&drag, parent.identity())
+                            && accepts_path_destination(&drag, &path)
+                    })
+                })
+        }
+    });
+    let state_weak = Rc::downgrade(state);
+    let status_weak = status.downgrade();
+    target.connect_drop(move |target, marker, _, _| {
+        if !marker.get::<u64>().is_ok_and(|value| value == OFFER) {
+            return false;
+        }
+        let Some(drag) = target_drag(target) else {
+            return false;
+        };
+        let Some((parent, path)) = resolve() else {
+            return false;
+        };
+        if !accepts_destination(&drag, parent.identity()) || !accepts_path_destination(&drag, &path)
+        {
+            return false;
+        }
+        let (Some(state), Some(status)) = (state_weak.upgrade(), status_weak.upgrade()) else {
+            return false;
+        };
+        let Some(pending) = take_offer(&drag) else {
+            return false;
+        };
+        dispatch_into_directory(&state, &status, parent, path, pending)
+    });
+    widget.add_controller(target);
 }
 
 pub(super) fn install(
@@ -705,7 +1132,7 @@ pub(super) fn install(
     install_source(source_handle, {
         let state = Rc::downgrade(state);
         let selection = selection.downgrade();
-        move |_, _| Pending::capture_selection(&state.upgrade()?, &selection.upgrade()?)
+        move |_, _, _| Pending::capture_selection(&state.upgrade()?, &selection.upgrade()?)
     });
 
     let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
@@ -758,10 +1185,17 @@ pub(super) fn install(
                 let pending = Pending::capture_selection(&state, &selection);
                 handle.set_visible(pending.is_some());
                 if let Some(pending) = pending {
-                    handle.set_tooltip_text(Some(&format!(
-                        "{SOURCE}：{}",
-                        trash_ui::display_path(&pending.source.name)
-                    )));
+                    if pending.items.len() == 1 {
+                        handle.set_text(SOURCE);
+                        handle.set_tooltip_text(Some(&format!(
+                            "{SOURCE}：{}",
+                            trash_ui::display_path(&pending.primary().source.name)
+                        )));
+                    } else {
+                        let count = pending.items.len();
+                        handle.set_text(&format!("{SOURCE}（{count} 项）"));
+                        handle.set_tooltip_text(Some(&format!("{SOURCE}：{count} 个项目")));
+                    }
                 }
             }
         }
@@ -773,6 +1207,53 @@ pub(super) fn install(
         let update = update.clone();
         glib::idle_add_local_once(move || update());
     });
+}
+
+fn dispatch_into_folder(
+    state: &Shared,
+    status: &gtk::Label,
+    folder: copy_ui::StashedCopy,
+    pending: Pending,
+) -> bool {
+    if pending.items.len() == 1 {
+        let item = pending.items.into_iter().next().unwrap();
+        copy_ui::dispatch_drop_into_folder(state, status, folder, item.source, item.kind)
+    } else {
+        copy_ui::dispatch_drop_many_into_folder(state, status, folder, pending.into_sources())
+    }
+}
+
+fn dispatch_into_directory(
+    state: &Shared,
+    status: &gtk::Label,
+    parent: Arc<DirectoryHandle>,
+    path: PathBuf,
+    pending: Pending,
+) -> bool {
+    if pending.items.len() == 1 {
+        let item = pending.items.into_iter().next().unwrap();
+        match item.kind {
+            FileKind::Regular => {
+                copy_ui::dispatch_regular_copy(state, status, parent, path, item.source, false)
+            }
+            FileKind::Directory => {
+                if parent.identity() == item.source.parent.identity() {
+                    copy_ui::notice(status, "请选择不同的目标目录。同名项目不会被覆盖。");
+                    return false;
+                }
+                copy_ui::dispatch_tree_copy(state, status, parent, path, item.source)
+            }
+            _ => false,
+        }
+    } else {
+        copy_ui::dispatch_drop_many_into_current(
+            state,
+            status,
+            parent,
+            path,
+            pending.into_sources(),
+        )
+    }
 }
 
 fn dispatch_current(state: &Shared, status: &gtk::Label, pending: Pending) -> bool {
@@ -795,17 +1276,5 @@ fn dispatch_current(state: &Shared, status: &gtk::Label, pending: Pending) -> bo
         return false;
     };
     // true only acknowledges enqueue; the terminal receipt is separate.
-    match pending.kind {
-        FileKind::Regular => {
-            copy_ui::dispatch_regular_copy(state, status, parent, path, pending.source, false)
-        }
-        FileKind::Directory => {
-            if parent.identity() == pending.source.parent.identity() {
-                copy_ui::notice(status, "请选择不同的目标目录。同名项目不会被覆盖。");
-                return false;
-            }
-            copy_ui::dispatch_tree_copy(state, status, parent, path, pending.source)
-        }
-        _ => false,
-    }
+    dispatch_into_directory(state, status, parent, path, pending)
 }

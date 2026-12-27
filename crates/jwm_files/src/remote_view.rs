@@ -164,6 +164,7 @@ impl RemoteView {
         let selection = gtk::MultiSelection::new(Some(entries.clone()));
         let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
         list.set_widget_name("jwm-files-remote-list");
+        list.set_enable_rubberband(true);
         crate::browser_chrome::accessible_text(&list, "远程目录", None);
 
         let scroller = gtk::ScrolledWindow::builder()
@@ -621,6 +622,52 @@ impl RemoteView {
             );
         });
         self.pane.add_controller(click);
+
+        // Single-clicking empty canvas clears selection without interrupting rubber-band drags.
+        let empty_press = Rc::new(Cell::new(None::<(f64, f64)>));
+        let primary_click = gtk::GestureClick::new();
+        primary_click.set_button(gdk::BUTTON_PRIMARY);
+        primary_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        primary_click.connect_pressed({
+            let (weak, empty_press) = (Rc::downgrade(self), empty_press.clone());
+            move |gesture, count, x, y| {
+                if count != 1
+                    || gesture
+                        .current_event_state()
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                {
+                    empty_press.set(None);
+                    return;
+                }
+                let on_row = weak.upgrade().is_some_and(|view| {
+                    let list = view.list.upcast_ref::<gtk::Widget>();
+                    list.pick(x, y, gtk::PickFlags::DEFAULT)
+                        .and_then(|hit| view.rows.for_widget(list, &hit))
+                        .is_some()
+                });
+                empty_press.set((!on_row).then_some((x, y)));
+            }
+        });
+        primary_click.connect_released({
+            let (weak, empty_press) = (Rc::downgrade(self), empty_press.clone());
+            move |_, _, x, y| {
+                if let Some((px, py)) = empty_press.take()
+                    && (x - px).hypot(y - py) < 8.0
+                    && let Some(view) = weak.upgrade()
+                {
+                    let list = view.list.upcast_ref::<gtk::Widget>();
+                    let on_row = list
+                        .pick(x, y, gtk::PickFlags::DEFAULT)
+                        .and_then(|hit| view.rows.for_widget(list, &hit))
+                        .is_some();
+                    if !on_row {
+                        view.selection.unselect_all();
+                        view.focus();
+                    }
+                }
+            }
+        });
+        self.list.add_controller(primary_click);
 
         let keys = gtk::EventControllerKey::new();
         #[cfg(test)]

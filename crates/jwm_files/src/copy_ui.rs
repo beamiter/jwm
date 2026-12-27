@@ -1402,6 +1402,148 @@ pub(super) fn dispatch_drop_into_folder(
     )
 }
 
+pub(super) fn dispatch_drop_many_into_current(
+    state: &Shared,
+    status: &gtk::Label,
+    parent: Arc<DirectoryHandle>,
+    path: PathBuf,
+    items: Vec<(StashedCopy, FileKind)>,
+) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let inputs = items
+        .into_iter()
+        .map(|(source, kind)| TransferSource::Observed(source, kind))
+        .collect();
+    dispatch_many(state, status, parent, path, inputs, SelectionIntent::Copy)
+}
+
+pub(super) fn dispatch_drop_many_into_folder(
+    state: &Shared,
+    status: &gtk::Label,
+    folder: StashedCopy,
+    items: Vec<(StashedCopy, FileKind)>,
+) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let operations = state.borrow().copy_operations.clone();
+    let target_path = folder.path.join(&folder.name);
+    let detail = format!(
+        "{} 个项目 → {}",
+        items.len(),
+        crate::trash_ui::display_path(target_path.as_os_str())
+    );
+    let parent = folder.parent.clone();
+    let initial_status = format!("正在复制：{detail}");
+    let path_for_worker = target_path.clone();
+    transfer_queue::submit(
+        state,
+        status,
+        Job {
+            parent,
+            path: target_path,
+            operation: "复制到文件夹",
+            detail,
+            initial_status,
+            run: Box::new(move |cancel, progress| {
+                let target = folder
+                    .parent
+                    .open_listed_child(&folder.path, &folder.name, folder.identity)
+                    .map_err(|_| String::from("目标文件夹已变化或不可访问，未写入。"))?;
+                let target = Arc::new(target);
+                let count = items.len();
+                let mut stop = false;
+                let results = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (source, kind))| {
+                        let name = source.name.clone();
+                        if stop || cancel.check().is_err() {
+                            return (name, BatchStatus::NotStarted);
+                        }
+                        if target.identity() == source.parent.identity()
+                            || target.identity() == source.identity
+                        {
+                            return (name, BatchStatus::ExistingTarget);
+                        }
+                        let report = |phase| progress.update_item(index, count, phase);
+                        report(CopyProgress::Preparing);
+                        let transfer = copy_operations::Transfer {
+                            cancel,
+                            progress,
+                            report: &report,
+                        };
+                        let result = copy_selected_item(
+                            &operations,
+                            &source,
+                            kind,
+                            &target,
+                            &path_for_worker,
+                            &transfer,
+                            copy_operations::ReversalScope::BatchMember,
+                        );
+                        stop |=
+                            matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
+                        (name, result)
+                    });
+                let report = BatchCopyReport::from_operations(&path_for_worker, "复制", results)
+                    .with_transfer_destination(&target);
+                Ok(MutationOutcome::BatchOperation(report))
+            }),
+        },
+    )
+}
+
+pub(super) fn dispatch_drop_into_path(
+    state: &Shared,
+    status: &gtk::Label,
+    target_path: PathBuf,
+    items: Vec<(StashedCopy, FileKind)>,
+) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let operations = state.borrow().copy_operations.clone();
+    let detail = if items.len() == 1 {
+        format!(
+            "{} → {}",
+            crate::trash_ui::display_path(items[0].0.path.join(&items[0].0.name).as_os_str()),
+            crate::trash_ui::display_path(target_path.as_os_str())
+        )
+    } else {
+        format!(
+            "{} 个项目 → {}",
+            items.len(),
+            crate::trash_ui::display_path(target_path.as_os_str())
+        )
+    };
+    prepare_job(state, status, detail, move |cancel| {
+        cancel.check().map_err(|_| String::from("已取消复制。"))?;
+        let target = DirectoryHandle::open(&target_path)
+            .map_err(|_| String::from("目标目录不可访问，未写入。"))?;
+        let target = Arc::new(target);
+        if items
+            .iter()
+            .all(|(source, _)| target.identity() == source.parent.identity())
+        {
+            return Err("请选择不同的目标目录。同名项目不会被覆盖。".into());
+        }
+        let inputs = items
+            .into_iter()
+            .map(|(source, kind)| TransferSource::Observed(source, kind))
+            .collect();
+        Ok(many_job(
+            target,
+            target_path,
+            inputs,
+            BatchMode::Transfer(SelectionIntent::Copy),
+            operations,
+        ))
+    })
+}
+
 fn copy_into_listed_folder(
     operations: &copy_operations::Client,
     folder: &StashedCopy,

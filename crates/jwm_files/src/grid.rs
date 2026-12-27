@@ -302,6 +302,7 @@ pub(crate) fn new(
         .min_columns(1)
         .max_columns(12)
         .single_click_activate(false)
+        .enable_rubberband(true)
         .build();
     let thumbnails = Rc::new(RefCell::new(Weak::<Thumbnails>::new()));
     let action = gio::SimpleAction::new_stateful("grid-thumbnails", None, &true.to_variant());

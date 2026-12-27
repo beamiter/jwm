@@ -358,14 +358,14 @@ pub(super) fn install_upload_drop<K: 'static>(
             drop: drop.clone(),
             action: gdk::DragAction::empty(),
         };
-        if let Some(source) = drop
+        if let Some(sources) = drop
             .drag()
             .as_ref()
-            .and_then(crate::drop_copy_ui::upload_source)
+            .and_then(crate::drop_copy_ui::upload_sources)
         {
-            match source {
-                Ok(source) => {
-                    if receive(key, vec![source]) {
+            match sources {
+                Ok(sources) => {
+                    if receive(key, sources) {
                         receipt.accept();
                     }
                 }

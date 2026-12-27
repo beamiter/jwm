@@ -75,6 +75,8 @@ mod path_completion_acceptance;
 mod path_completion_ui;
 mod path_query;
 mod permissions_ui;
+#[cfg(all(test, target_os = "linux"))]
+mod pointer_evolution_acceptance;
 mod popup_list;
 mod preview_race;
 mod preview_ui;
@@ -160,6 +162,7 @@ mod trash_ui;
 mod trash_undo_ui;
 #[cfg(target_os = "linux")]
 mod tree;
+mod type_ahead;
 #[cfg(all(test, target_os = "linux"))]
 mod ui_evolution_acceptance;
 #[cfg(all(test, target_os = "linux"))]
@@ -1520,6 +1523,7 @@ fn open_window_for_tabs(
         }),
     );
     list.set_widget_name("jwm-files-list");
+    list.set_enable_rubberband(true);
     let grid_rows = Rc::new(drop_copy_ui::FolderRowTargets::default());
     let (grid, grid_zoom, initialize_grid) = grid::new(
         &window,
@@ -1699,6 +1703,7 @@ fn open_window_for_tabs(
     let comparison_split = gtk::Paned::new(gtk::Orientation::Horizontal);
     let primary_overlay = gtk::Overlay::new();
     primary_overlay.set_child(Some(&views));
+    type_ahead::install(&primary_overlay, &views, &list, &grid, &selection, &model);
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
     let remote_view = remote_view::RemoteView::new();
@@ -1807,39 +1812,63 @@ fn open_window_for_tabs(
         quick_bar.set_widget_name("jwm-files-selection-quick-bar");
         quick_bar.add_css_class("jwm-selection-quick-bar");
         quick_bar.set_visible(false);
-        for (icon, action, tip, danger) in [
+        let mut preview_btn = None;
+        let mut rename_btn = None;
+        for (icon, action, tip, danger, id) in [
             (
                 "view-reveal-symbolic",
                 "win.quick-preview",
                 "快速预览（Space）",
                 false,
+                Some("jwm-files-quick-preview"),
             ),
             (
                 "edit-copy-symbolic",
                 "win.copy-file",
                 "复制所选项目（Ctrl+C）",
                 false,
+                None,
+            ),
+            (
+                "edit-cut-symbolic",
+                "win.cut-file",
+                "剪切所选项目（Ctrl+X）",
+                false,
+                Some("jwm-files-quick-cut"),
             ),
             (
                 "document-edit-symbolic",
                 "win.rename",
                 "重命名（F2）",
                 false,
+                Some("jwm-files-quick-rename"),
             ),
             (
                 "dialog-information-symbolic",
                 "win.item-properties",
                 "查看属性（Alt+Enter）",
                 false,
+                None,
             ),
             (
                 "user-trash-symbolic",
                 "win.move-to-home-trash",
                 "移到回收站（Delete）",
                 true,
+                None,
+            ),
+            (
+                "window-close-symbolic",
+                "win.clear-selection",
+                "清除选区（Ctrl+Shift+A）",
+                false,
+                Some("jwm-files-quick-clear"),
             ),
         ] {
             let btn = gtk::Button::from_icon_name(icon);
+            if let Some(widget_name) = id {
+                btn.set_widget_name(widget_name);
+            }
             btn.add_css_class("flat");
             if danger {
                 btn.add_css_class("jwm-quick-danger");
@@ -1847,7 +1876,43 @@ fn open_window_for_tabs(
             btn.set_action_name(Some(action));
             btn.set_tooltip_text(Some(tip));
             browser_chrome::accessible_text(&btn, tip, None);
+            if action == "win.quick-preview" {
+                preview_btn = Some(btn.clone());
+            } else if action == "win.rename" {
+                rename_btn = Some(btn.clone());
+            }
             quick_bar.append(&btn);
+        }
+        if let (Some(preview_btn), Some(rename_btn)) = (preview_btn, rename_btn) {
+            let (preview_weak, rename_weak, model_weak) = (
+                preview_btn.downgrade(),
+                rename_btn.downgrade(),
+                model.downgrade(),
+            );
+            selection.connect_selection_changed(move |sel, _, _| {
+                let (Some(preview_btn), Some(rename_btn), Some(model)) = (
+                    preview_weak.upgrade(),
+                    rename_weak.upgrade(),
+                    model_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                let selected = sel.selection();
+                let count = selected.size();
+                let single_regular = count == 1
+                    && model
+                        .item(selected.minimum())
+                        .and_downcast::<glib::BoxedAnyObject>()
+                        .is_some_and(|item| {
+                            item.borrow::<row_model::RowPresentation>().kind == FileKind::Regular
+                        });
+                preview_btn.set_visible(single_regular);
+                rename_btn.set_tooltip_text(Some(if count > 1 {
+                    "批量重命名（F2）"
+                } else {
+                    "重命名（F2）"
+                }));
+            });
         }
         summary
             .bind_property("visible", &quick_bar, "visible")
@@ -2280,8 +2345,38 @@ fn open_window_for_tabs(
             &copy_status,
             None,
         );
+        for (index, (_, place_path)) in locations.iter().enumerate() {
+            if let Some(row) = places.row_at_index(index as i32) {
+                drop_copy_ui::install_path_drop(&row, place_path.clone(), &state, &copy_status);
+            }
+        }
     }
-    let breadcrumb = breadcrumb::Breadcrumb::with_new_tab(
+    // Mouse side buttons (Back = 8, Forward = 9) navigate history across the browser.
+    {
+        let side_buttons = gtk::GestureClick::new();
+        side_buttons.set_button(0);
+        side_buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let window_ref = window.downgrade();
+        side_buttons.connect_pressed(move |gesture, _, _, _| {
+            let action = match gesture.current_button() {
+                8 => "win.back",
+                9 => "win.forward",
+                _ => return,
+            };
+            if let Some(window) = window_ref.upgrade() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let _ = WidgetExt::activate_action(&window, action, None);
+            }
+        });
+        window.add_controller(side_buttons);
+    }
+    let breadcrumb_drop = row_drag_enabled.then(|| {
+        let (state, status) = (state.clone(), copy_status.clone());
+        Rc::new(move |button: &gtk::Button, path: PathBuf| {
+            drop_copy_ui::install_path_drop(button, path, &state, &status);
+        }) as Rc<dyn Fn(&gtk::Button, PathBuf)>
+    });
+    let breadcrumb = breadcrumb::Breadcrumb::with_new_tab_and_drop(
         {
             let (state, address, status) = (state.clone(), address.clone(), status.clone());
             move |path| start_scan(&state, path, &address, &status)
@@ -2299,6 +2394,7 @@ fn open_window_for_tabs(
                 }
             }
         },
+        breadcrumb_drop,
     );
     location_bar.add_named(&breadcrumb.container, Some("path"));
     location_bar.set_visible_child_name("path");

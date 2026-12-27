@@ -219,7 +219,6 @@ impl FileRowModel {
         Arc::ptr_eq(&self.imp().state.borrow().entries, entries)
     }
 
-    #[cfg(test)]
     pub(crate) fn native_name_at(&self, position: u32) -> Option<std::ffi::OsString> {
         use glib::subclass::prelude::ObjectSubclassIsExt;
 
