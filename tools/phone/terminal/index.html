@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#10151d">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="五终端">
+  <meta name="format-detection" content="telephone=no">
+  <title>五终端 · JTerm Remote</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="stylesheet" href="/terminal.css">
+  <script defer src="/terminal.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></symbol>
+    <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0M12 14v3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16m7-7-7 7-7-7M5 22h14"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M4 10a8 8 0 0 1 13-4l3 3m0-5v5h-5m5 5a8 8 0 0 1-13 4l-3-3m0 5v-5h5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-exit" viewBox="0 0 24 24"><path d="M11 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6m-1-8h11m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="4"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="3"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-enter" viewBox="0 0 24 24"><path d="M20 5v7a2 2 0 0 1-2 2H4m5-5-5 5 5 5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3h.1"/></symbol>
+    <symbol id="i-resize" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 6 6-6 6m8 0h6"/></symbol>
+  </svg>
+
+  <main id="login">
+    <section class="pair-card" aria-labelledby="welcome">
+      <div class="brand"><img src="/icon.svg" width="32" height="32" alt="">JTerm <span>Remote</span></div>
+      <svg class="diagram" viewBox="0 0 324 146" aria-hidden="true">
+        <defs>
+          <pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="#43505c"/></pattern>
+          <linearGradient id="glass" x2=".28" y2="1"><stop stop-color="#213037"/><stop offset="1" stop-color="#111820"/></linearGradient>
+          <linearGradient id="edge"><stop stop-color="#92e7c1"/><stop offset="1" stop-color="#365e57"/></linearGradient>
+        </defs>
+        <rect width="324" height="146" fill="url(#grid)" opacity=".7"/>
+        <g fill="#111922" stroke="#394a54">
+          <rect x="33" y="26" width="122" height="77" rx="9"/>
+          <rect x="46" y="36" width="122" height="77" rx="9"/>
+        </g>
+        <rect x="59" y="46" width="122" height="77" rx="9" fill="url(#glass)" stroke="#517166"/>
+        <path d="M59 65h122" stroke="#33414b"/>
+        <circle cx="71" cy="56" r="2" fill="#ff977b"/><circle cx="79" cy="56" r="2" fill="#f3cb7c"/><circle cx="87" cy="56" r="2" fill="#81dfb7"/>
+        <g fill="none" stroke-linecap="round" stroke-width="3">
+          <path d="m73 78 5 4-5 4m12-4h33" stroke="#87edc0"/>
+          <path d="M73 95h42m7 0h12m-61 11h20" stroke="#57707b"/>
+          <path d="M101 106h5" stroke="#a1bffa"/>
+          <path d="M181 82h20q11 0 11-11v-6q0-9 10-9h19" stroke="#73b99e" stroke-width="1.5" stroke-dasharray="4 5"/>
+        </g>
+        <circle cx="181" cy="82" r="4" fill="#84efc2"/><circle cx="212" cy="70" r="3" fill="#84efc2"/>
+        <rect x="235" y="16" width="57" height="105" rx="12" fill="url(#glass)" stroke="url(#edge)" stroke-width="1.5"/>
+        <g fill="none" stroke-linecap="round">
+          <path d="M257 23h13m-13 91h13" stroke="#648c84" stroke-width="2.4"/>
+          <path d="m246 45 4 4-4 4m10 0h8M246 68h24" stroke="#8becc3" stroke-width="3"/>
+          <path d="M246 77h31m-31 9h17" stroke="#68828f" stroke-width="3"/>
+        </g>
+      </svg>
+      <h1 id="welcome">连接五终端</h1>
+      <p class="description" id="intro">正在检查配对状态…</p>
+      <form id="pair-form" hidden>
+        <label for="pin" class="sr">8 位配对码</label>
+        <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" required autocomplete="one-time-code" enterkeyhint="go" maxlength="11" spellcheck="false" placeholder="00000000" aria-describedby="intro login-alert">
+        <button id="connect" class="primary" type="submit" disabled>连接终端<svg><use href="#i-arrow"/></svg></button>
+      </form>
+      <button id="retry" class="primary" hidden>重新连接<svg><use href="#i-refresh"/></svg></button>
+      <div role="alert" id="login-alert"></div>
+      <button id="help" class="link"><svg><use href="#i-help"/></svg>如何配对</button>
+      <footer><svg><use href="#i-lock"/></svg><span id="origin"></span></footer>
+    </section>
+  </main>
+
+  <main id="workspace" hidden>
+    <aside id="sidebar" aria-labelledby="sessions-title">
+      <header class="top">
+        <div class="brand"><img src="/icon.svg" width="29" height="29" alt="">JTerm <span>Remote</span></div>
+        <button id="exit" class="icon" aria-label="断开连接" title="断开连接"><svg><use href="#i-exit"/></svg></button>
+      </header>
+      <div id="directory">
+        <div class="heading">
+          <div><h1 id="sessions-title" tabindex="-1">选择终端</h1><p id="count" aria-live="polite">正在查找机器…</p></div>
+          <button class="icon" id="search" aria-label="查找终端" aria-expanded="false" aria-controls="filter"><svg><use href="#i-search"/></svg></button>
+          <button class="icon" id="refresh" aria-label="刷新列表"><svg><use href="#i-refresh"/></svg></button>
+        </div>
+        <div id="filter" hidden>
+          <input id="query" type="search" placeholder="查找机器、终端或标签" aria-label="查找机器、终端或标签" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" maxlength="96">
+          <button class="link" id="cancel-search">取消</button>
+        </div>
+        <p id="no-matches" role="status" hidden>没有匹配的终端。</p>
+        <p id="list-error" class="warning" role="status" hidden></p>
+        <div id="machines"></div>
+      </div>
+      <footer><svg><use href="#i-lock"/></svg><span id="connected-info"></span></footer>
+    </aside>
+    <section id="empty" aria-label="尚未选择终端">
+      <svg><use href="#i-terminal"/></svg>
+      <h2>选择一个终端</h2><p>从左侧的在线机器打开实时画面。</p>
+    </section>
+    <section id="terminal" hidden aria-labelledby="pane-title">
+      <header class="top" id="pane-top">
+        <button id="back" class="icon" aria-label="切换终端"><svg><use href="#i-back"/></svg></button>
+        <div id="badge" class="badge"></div>
+        <div class="pane-name"><h2 id="pane-title" tabindex="-1"></h2><p id="pane-host"></p></div>
+        <button id="lock" class="mode" hidden><svg><use href="#i-unlock"/></svg>锁定</button>
+        <button id="settings" class="icon" aria-label="终端选项"><svg><use href="#i-more"/></svg></button>
+      </header>
+      <div id="console-wrap">
+        <div id="screen" role="region" aria-label="终端画面" tabindex="0" dir="ltr"><div id="rows"></div></div>
+        <div class="overlay" id="waiting" hidden><span id="wait-text">正在读取画面…</span><button class="link" id="reload" hidden>重新读取</button></div>
+        <button id="bottom" class="icon" aria-label="回到最新输出" hidden><svg><use href="#i-down"/></svg></button>
+      </div>
+      <div id="statusbar">
+        <span id="live" role="status">正在连接</span>
+        <span id="dimensions"></span>
+        <span id="clip" hidden>已截取</span>
+        <button id="wrap" aria-pressed="true">自动换行</button>
+      </div>
+      <div id="warning" class="warning" role="alert" hidden></div>
+      <div id="review">
+        <div class="review-copy"><svg><use href="#i-lock"/></svg><span id="access">只读</span></div>
+        <button id="arm" class="primary" disabled><svg><use href="#i-keyboard"/></svg>启用输入</button>
+      </div>
+      <div id="controls" hidden>
+        <nav id="shortcuts" aria-label="常用按键"><div id="keys"></div>
+          <button id="more" aria-label="更多按键"><svg><use href="#i-keyboard"/></svg></button>
+        </nav>
+        <form id="composer" autocomplete="off">
+          <input id="text" aria-label="终端输入" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入命令或文本">
+          <button id="submit-mode" type="button" aria-label="发送时附加回车" aria-pressed="true" title="发送时附加回车"><svg><use href="#i-enter"/></svg></button>
+          <button class="primary" id="send" type="submit" aria-label="发送"><svg><use href="#i-send"/></svg></button>
+        </form>
+      </div>
+    </section>
+  </main>
+  <dialog id="sheet" aria-labelledby="sheet-title">
+    <div class="sheet-head"><h2 id="sheet-title"></h2><button id="close" class="icon" aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+    <div id="sheet-body"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>请启用 JavaScript 后连接终端。</noscript>
+</body>
+</html>

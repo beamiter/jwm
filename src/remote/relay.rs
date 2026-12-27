@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod phone_host;
 mod server;
 mod status;
+pub mod terminal;
 pub use phone_host::PhoneRelay;
 pub use server::{
     check_relay_config, run_relay, run_relay_configured, run_relay_with_phone,

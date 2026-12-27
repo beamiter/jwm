@@ -66,14 +66,19 @@ pub(super) enum Action {
 }
 
 struct Exchange {
+    queued: Instant,
     request: Action,
     reply: mpsc::Sender<Reply>,
 }
 
 fn dispatch_one(send: &mpsc::Sender<Exchange>, request: Action) -> RemoteResult<Reply> {
     let (reply, received) = mpsc::channel();
-    send.send(Exchange { request, reply })
-        .map_err(|_| "phone sharing ended")?;
+    send.send(Exchange {
+        queued: Instant::now(),
+        request,
+        reply,
+    })
+    .map_err(|_| "phone sharing ended")?;
     Ok(received.recv()?)
 }
 
@@ -83,9 +88,18 @@ pub(super) enum Incoming {
 }
 
 impl Incoming {
-    fn accept(&self, stop: &AtomicBool) -> RemoteResult<Option<TcpStream>> {
+    fn accept(
+        &self,
+        stop: &AtomicBool,
+        terminal_interrupted: Option<&AtomicBool>,
+    ) -> RemoteResult<Option<TcpStream>> {
         let socket = match self {
-            Self::Relay(relay) => return relay.accept(stop),
+            Self::Relay(relay) => {
+                return match terminal_interrupted {
+                    Some(reset) => jwm::remote::relay::terminal::accept_phone(relay, stop, reset),
+                    None => relay.accept(stop),
+                };
+            }
             Self::Local(socket) => socket,
         };
         let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
@@ -120,9 +134,12 @@ impl Incoming {
     }
 }
 
+// All handlers reuse the TLS, origin checks, connection budget and
+// shutdown path. A terminal listener never constructs a desktop session.
 pub(super) enum Handler {
     Desktop(Box<Session>),
     Locked(Box<super::lock_keyboard::Keyboard>),
+    Terminals(Box<super::terminal::Gateway>),
 }
 
 impl Handler {
@@ -130,22 +147,79 @@ impl Handler {
         match self {
             Self::Desktop(session) => session.active(),
             Self::Locked(keyboard) => keyboard.active(),
+            Self::Terminals(gateway) => gateway.active(),
         }
     }
+
+    fn answer(&mut self, request: Action, queued: Instant) -> RemoteResult<Reply> {
+        match (self, request) {
+            (Self::Terminals(gateway), Action::Api(request)) => {
+                if queued.elapsed() > Duration::from_secs(2) {
+                    return Ok(Reply::Status(503));
+                }
+                Ok(gateway.handle(request))
+            }
+            (Self::Terminals(_), _) => Ok(Reply::Status(404)),
+            (Self::Locked(keyboard), Action::Api(request)) => keyboard.handle(request),
+            (Self::Locked(_), _) => Ok(Reply::Status(403)),
+            (Self::Desktop(session), Action::Api(request)) => session.handle(request),
+            (Self::Desktop(session), Action::Capture(subscription, since)) => {
+                session.video(&subscription, since)
+            }
+            #[cfg(feature = "remote-direct")]
+            (Self::Desktop(session), Action::Channel(sub, op)) => session.channel(&sub, op),
+        }
+    }
+}
+
+pub(super) fn serve_terminals(
+    incoming: Incoming,
+    config: Arc<ServerConfig>,
+    authority: &str,
+    gateway: super::terminal::Gateway,
+    stop: &AtomicBool,
+) -> RemoteResult<()> {
+    serve_owner(
+        incoming,
+        config,
+        authority,
+        Handler::Terminals(Box::new(gateway)),
+        stop,
+    )
 }
 
 pub(super) fn serve(
     incoming: Incoming,
     config: Arc<ServerConfig>,
     authority: &str,
-    mut session: Handler,
+    session: Handler,
 ) -> RemoteResult<()> {
+    serve_owner(
+        incoming,
+        config,
+        authority,
+        session,
+        &AtomicBool::new(false),
+    )
+}
+
+fn serve_owner(
+    incoming: Incoming,
+    config: Arc<ServerConfig>,
+    authority: &str,
+    mut session: Handler,
+    stop: &AtomicBool,
+) -> RemoteResult<()> {
+    let terminal_reset = match &session {
+        Handler::Terminals(gateway) => Some(gateway.interrupted.clone()),
+        Handler::Desktop(_) | Handler::Locked(_) => None,
+    };
+    let terminal = terminal_reset.is_some();
     let relayed = matches!(incoming, Incoming::Relay(_));
     if let Incoming::Local(listener) = &incoming {
         listener.set_nonblocking(true)?;
     }
     let _signals = ShareSignals::install()?;
-    let stop = AtomicBool::new(false);
     let failure = OnceLock::new();
     let reusable = AtomicUsize::new(0);
     let media = AtomicUsize::new(0);
@@ -156,25 +230,22 @@ pub(super) fn serve(
         let (send, receive) = mpsc::channel();
         let workers = 6;
         for _ in 0..workers {
-            let (source, config, send, stop) = (&incoming, &config, send.clone(), &stop);
+            let (source, config, send, stop) = (&incoming, &config, send.clone(), stop);
             let failure = &failure;
-            let pool = relayed.then_some(&reusable);
-            let media = &media;
+            let interrupted = terminal_reset.as_deref();
+            let limits = Worker {
+                terminal,
+                pool: (relayed || terminal).then_some(&reusable),
+                media: &media,
+            };
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    match source.accept(stop) {
+                    match source.accept(stop, interrupted) {
                         Ok(Some(stream)) => {
                             // A broken browser connection must not revoke another
                             // request. Never log bytes containing credentials.
-                            let _ = exchange(
-                                stream,
-                                config.clone(),
-                                authority,
-                                &send,
-                                pool,
-                                media,
-                                stop,
-                            );
+                            let _ =
+                                exchange(stream, config.clone(), authority, &send, &limits, stop);
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -190,7 +261,7 @@ pub(super) fn serve(
             });
         }
         drop(send);
-        let result = dispatch(&receive, &mut session, &stop);
+        let result = dispatch(&receive, &mut session, stop);
         stop.store(true, Ordering::Relaxed);
         drop(receive);
         drop(session); // release any held buttons before waiting for TLS shutdown
@@ -206,24 +277,15 @@ fn dispatch(
 ) -> RemoteResult<()> {
     while !stop.load(Ordering::Relaxed) && !exit_requested() && session.active()? {
         match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(Exchange { request, reply }) => {
+            Ok(Exchange {
+                queued,
+                request,
+                reply,
+            }) => {
                 if stop.load(Ordering::Relaxed) || exit_requested() || !session.active()? {
                     break;
                 }
-                let response = match (&mut *session, request) {
-                    (Handler::Locked(keyboard), Action::Api(request)) => {
-                        keyboard.handle(request)?
-                    }
-                    (Handler::Locked(_), _) => Reply::Status(403),
-                    (Handler::Desktop(session), Action::Api(request)) => session.handle(request)?,
-                    (Handler::Desktop(session), Action::Capture(subscription, since)) => {
-                        session.video(&subscription, since)?
-                    }
-                    #[cfg(feature = "remote-direct")]
-                    (Handler::Desktop(session), Action::Channel(sub, op)) => {
-                        session.channel(&sub, op)?
-                    }
-                };
+                let response = session.answer(request, queued)?;
                 let _ = reply.send(response);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -323,13 +385,18 @@ impl Drop for Persistent<'_> {
     }
 }
 
+struct Worker<'a> {
+    terminal: bool,
+    pool: Option<&'a AtomicUsize>,
+    media: &'a AtomicUsize,
+}
+
 fn exchange(
     socket: TcpStream,
     config: Arc<ServerConfig>,
     authority: &str,
     send: &mpsc::Sender<Exchange>,
-    pool: Option<&AtomicUsize>,
-    media: &AtomicUsize,
+    worker: &Worker<'_>,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
     use std::io::BufRead;
@@ -352,7 +419,11 @@ fn exchange(
         if stop.load(Ordering::Relaxed) || stream.fill_buf()?.is_empty() {
             break;
         }
-        let request = http::read_request(&mut stream, authority);
+        let request = if worker.terminal {
+            http::read_terminal_request(&mut stream, authority)
+        } else {
+            http::read_request(&mut stream, authority)
+        };
         stream.sock.deadline = Instant::now() + IO_LIMIT;
         let request = match request {
             Ok(request) => request,
@@ -362,12 +433,15 @@ fn exchange(
             }
         };
         if number == 1 && request.keep_alive && request.path != "/challenge" {
-            persistent = pool.and_then(Persistent::acquire);
+            persistent = worker.pool.and_then(Persistent::acquire);
         }
         let keep = persistent.is_some() && number < MAX_REQUESTS && request.keep_alive;
         let reply;
         let mut frame_id = None;
-        let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" {
+        let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" && worker.terminal
+        {
+            super::terminal::asset(&request.path)
+        } else if request.method == "GET" {
             match request.path.as_str() {
                 "/" | "/connect" => (
                     200,
@@ -413,7 +487,7 @@ fn exchange(
             // Even two streaming clients must leave room for input and
             // revocation. Other clients can still poll JPEG.
             let _slot = if matches!(request.path.as_str(), "/stream" | "/direct") {
-                let Some(slot) = Persistent::acquire(media) else {
+                let Some(slot) = Persistent::acquire(worker.media) else {
                     http::respond(&mut stream, 429, "text/plain", &[], false, None)?;
                     break;
                 };
@@ -472,6 +546,10 @@ fn exchange(
                 }
             }
         };
+        if worker.terminal {
+            // Terminal RPCs have their own bounded round-trip budget.
+            stream.sock.deadline = Instant::now() + IO_LIMIT;
+        }
         if !http::respond(&mut stream, status, mime, body, keep, frame_id)? {
             break;
         }

@@ -25,8 +25,8 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const PAIR_WINDOW: Duration = Duration::from_secs(120);
-const SESSION_LIMIT: Duration = Duration::from_secs(30 * 60);
-const IDLE: Duration = Duration::from_secs(90);
+pub(super) const SESSION_LIMIT: Duration = Duration::from_secs(30 * 60);
+pub(super) const IDLE: Duration = Duration::from_secs(90);
 const INPUT_LEASE: Duration = Duration::from_secs(4);
 const LOCK_POLL: Duration = Duration::from_millis(250);
 
@@ -114,12 +114,12 @@ impl FrameCache {
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Pair {
+pub(super) enum Pair {
     Pin { pin: String },
     Device(Proof),
 }
 
-enum Grant {
+pub(super) enum Grant {
     // No browser can access the desktop until it proves possession again.
     Standby,
     Waiting {
@@ -136,7 +136,7 @@ enum Grant {
 }
 
 impl Grant {
-    fn new(pin: String, now: Instant) -> Self {
+    pub(super) fn new(pin: String, now: Instant) -> Self {
         Self::Waiting {
             pin: Zeroizing::new(pin),
             attempts: 5,
@@ -144,7 +144,7 @@ impl Grant {
         }
     }
 
-    fn expired(&self, now: Instant) -> bool {
+    pub(super) fn expired(&self, now: Instant) -> bool {
         match self {
             Self::Waiting { until, .. } => now >= *until,
             Self::Paired { last, until, .. } => now >= *until || now.duration_since(*last) >= IDLE,
@@ -155,7 +155,7 @@ impl Grant {
 
     // The indicator follows the authorization deadline. Redrawing it never
     // counts as activity or extends the invitation.
-    fn progress(&self, now: Instant) -> (bool, u64, u8) {
+    pub(super) fn progress(&self, now: Instant) -> (bool, u64, u8) {
         let (paired, deadline, attempts) = match self {
             Self::Waiting {
                 until, attempts, ..
@@ -172,7 +172,7 @@ impl Grant {
         )
     }
 
-    fn pair(&mut self, supplied: &str, now: Instant) -> Result<&str, u16> {
+    pub(super) fn pair(&mut self, supplied: &str, now: Instant) -> Result<&str, u16> {
         if self.expired(now) {
             return Err(429);
         }
@@ -190,7 +190,7 @@ impl Grant {
         Ok(self.issue(now))
     }
 
-    fn issue(&mut self, now: Instant) -> &str {
+    pub(super) fn issue(&mut self, now: Instant) -> &str {
         *self = Self::Paired {
             token: Zeroizing::new(generate_session_key().1),
             last: now,
@@ -202,7 +202,7 @@ impl Grant {
         token
     }
 
-    fn authorize(&mut self, supplied: Option<&str>, now: Instant) -> bool {
+    pub(super) fn authorize(&mut self, supplied: Option<&str>, now: Instant) -> bool {
         if self.expired(now) {
             return false;
         }

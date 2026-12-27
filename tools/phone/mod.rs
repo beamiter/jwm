@@ -15,6 +15,7 @@ mod services;
 mod session;
 mod setup;
 mod shortcuts;
+pub(crate) mod terminal;
 mod transport;
 pub(crate) mod wake;
 

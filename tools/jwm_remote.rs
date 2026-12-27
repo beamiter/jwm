@@ -252,6 +252,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Control selected JTerm sessions from a phone without sharing a desktop.
+    Terminal {
+        #[command(subcommand)]
+        action: phone::terminal::Action,
+    },
     /// Share this X11 desktop with phone browsers over HTTPS.
     Phone(phone::PhoneArgs),
     /// Manage paired browsers and automatic access after JWM X11 login.
@@ -1016,6 +1021,7 @@ fn main() -> std::process::ExitCode {
 
 fn diagnostic_command(command: &Command) -> &'static str {
     match command {
+        Command::Terminal { .. } => "terminal",
         Command::Phone(_) => "phone",
         Command::PhoneAccess { .. } => "phone_access",
         Command::Wake { .. } => "wake",
@@ -1757,6 +1763,7 @@ fn run(command: Command) -> RemoteResult<()> {
 
 fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
+        Command::Terminal { action } => phone::terminal::run(action),
         Command::Phone(args) => phone::run(args),
         Command::PhoneAccess { action } => phone::access::run(action),
         Command::Wake { action } => phone::wake::run(action),

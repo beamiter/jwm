@@ -22,6 +22,7 @@ pub struct PhoneWindow {
 pub enum PhoneCode<'a> {
     Temporary(&'a str),
     Browser(&'a str),
+    Terminals(&'a str),
 }
 
 struct Invitation {
@@ -331,6 +332,7 @@ impl PhoneWindow {
         let (title, pin) = match code {
             PhoneCode::Temporary(pin) => ("Share with phone", pin),
             PhoneCode::Browser(pin) => ("Add browser", pin),
+            PhoneCode::Terminals(pin) => ("JTerm Remote", pin),
         };
         let dialog = Dialog::new(title, Mode::Phone)?;
         let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
@@ -362,23 +364,28 @@ impl PhoneWindow {
     /// Reuse the same non-modal stop control for a foreground desktop host.
     /// Do not take focus, even briefly, while waiting for the viewer.
     pub fn desktop(id: &str, allow_input: bool) -> RemoteResult<Self> {
-        Self::indicator(id, allow_input, Some(ShareProgress::Connecting))
+        Self::indicator(
+            id,
+            allow_input,
+            Some(ShareProgress::Connecting),
+            "Desktop sharing",
+        )
     }
 
     pub fn automatic_phone(id: &str, allow_input: bool) -> RemoteResult<Self> {
-        Self::indicator(id, allow_input, None)
+        Self::indicator(id, allow_input, None, "Automatic phone access")
+    }
+
+    pub fn terminal_standby(id: &str, allow_input: bool) -> RemoteResult<Self> {
+        Self::indicator(id, allow_input, None, "JTerm Remote")
     }
 
     fn indicator(
         id: &str,
         allow_input: bool,
         desktop: Option<ShareProgress>,
+        title: &'static str,
     ) -> RemoteResult<Self> {
-        let title = if desktop.is_some() {
-            "Desktop sharing"
-        } else {
-            "Automatic phone access"
-        };
         let dialog = Dialog::new(title, Mode::Phone)?;
         let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
         let mut window = Self {
@@ -596,6 +603,19 @@ impl PhoneWindow {
                         self.machine.as_deref().unwrap_or_default()
                     ),
                 )
+            } else if d.title == "JTerm Remote" {
+                if time == 0 {
+                    (
+                        "JTerm · Waiting for phone",
+                        format!(
+                            "{} · {}",
+                            self.permission,
+                            self.machine.as_deref().unwrap_or_default()
+                        ),
+                    )
+                } else {
+                    ("JTerm · Phone connected", format!("{mode} · {time} min"))
+                }
             } else if time == 0 {
                 let status = match self.machine.as_deref() {
                     Some(name) => format!("{} · {name}", self.permission),

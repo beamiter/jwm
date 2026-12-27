@@ -65,8 +65,29 @@ pub(super) fn read_request(
     stream: &mut impl BufRead,
     authority: &str,
 ) -> Result<Request, Rejection> {
+    read_for(stream, authority, Surface::Desktop)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Desktop,
+    Terminal,
+}
+
+pub(super) fn read_terminal_request(
+    stream: &mut impl BufRead,
+    authority: &str,
+) -> Result<Request, Rejection> {
+    read_for(stream, authority, Surface::Terminal)
+}
+
+fn read_for(
+    stream: &mut impl BufRead,
+    authority: &str,
+    surface: Surface,
+) -> Result<Request, Rejection> {
     let mut head = Vec::new();
-    parse_request(stream, authority, &mut head).map_err(|status| Rejection {
+    parse_request(stream, authority, &mut head, surface).map_err(|status| Rejection {
         status,
         is_get: head.starts_with(b"GET "),
     })
@@ -76,6 +97,7 @@ fn parse_request(
     stream: &mut impl BufRead,
     authority: &str,
     head: &mut Vec<u8>,
+    surface: Surface,
 ) -> Result<Request, u16> {
     let mut bounded = stream.by_ref().take(MAX_HEADERS);
     loop {
@@ -100,15 +122,24 @@ fn parse_request(
         "/connect/" => "/connect",
         path => path,
     };
-    let expected = match path {
-        "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
-        | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
-        | "/transfer.js" => "GET",
-        "/challenge" | "/pair" | "/lock-keys" | "/frame" | "/stream" | "/feedback" | "/input"
-        | "/disconnect" | "/clipboard" | "/files" | "/audio" | "/wake" | "/join" | "/direct" => {
-            "POST"
+    let terminal = surface == Surface::Terminal;
+    let expected = if terminal {
+        match path {
+            "/" | "/connect" | "/terminal.js" | "/terminal.css" | "/icon.svg"
+            | "/app.webmanifest" => "GET",
+            "/challenge" | "/pair" | "/list" | "/frame" | "/input" | "/disconnect" => "POST",
+            _ => return Err(404),
         }
-        _ => return Err(404),
+    } else {
+        match path {
+            "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
+            | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
+            | "/transfer.js" => "GET",
+            "/challenge" | "/pair" | "/lock-keys" | "/frame" | "/stream" | "/feedback"
+            | "/input" | "/disconnect" | "/clipboard" | "/files" | "/audio" | "/wake" | "/join"
+            | "/direct" => "POST",
+            _ => return Err(404),
+        }
     };
     if method != expected {
         return Err(405);
@@ -231,7 +262,12 @@ fn parse_request(
         Some(b"1") if matches!(path, "/frame" | "/stream" | "/input" | "/direct") => true,
         _ => return Err(400),
     };
+    if terminal && (frame_id.is_some() || save_data || detail || check_layout) {
+        return Err(400);
+    }
     let limit = match path {
+        "/input" if terminal => 16 * 1024,
+        "/pair" if terminal => 4096,
         "/direct" => 16 * 1024,
         "/files" | "/clipboard" => 200 * 1024, // one 128 KiB Base64 block or escaped 32 KiB text
         _ => MAX_BODY,
@@ -239,19 +275,18 @@ fn parse_request(
     if length > limit {
         return Err(413);
     }
-    if (length > 0)
-        != matches!(
-            path,
-            "/pair"
-                | "/lock-keys"
-                | "/input"
-                | "/feedback"
-                | "/clipboard"
-                | "/files"
-                | "/wake"
-                | "/direct"
-        )
-    {
+    let body_required = matches!(
+        path,
+        "/pair"
+            | "/lock-keys"
+            | "/input"
+            | "/feedback"
+            | "/clipboard"
+            | "/files"
+            | "/wake"
+            | "/direct"
+    ) || (terminal && path == "/frame");
+    if (length > 0) != body_required {
         return Err(400);
     }
     let mut body = vec![0; length];

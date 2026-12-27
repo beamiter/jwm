@@ -1,0 +1,11 @@
+{
+  "name": "五终端 · JTerm Remote",
+  "short_name": "五终端",
+  "lang": "zh-CN",
+  "start_url": "/connect",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0c1016",
+  "theme_color": "#10151d",
+  "icons": [{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]
+}

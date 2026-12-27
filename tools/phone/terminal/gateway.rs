@@ -1,0 +1,347 @@
+//! Single-owner API. A fresh, acknowledged view of the same PTY is required
+//! for every input sequence. Neither the gateway nor the browser retries input.
+use super::{Directory, device, wire};
+use crate::phone::{
+    http::Request,
+    session::{Grant, IDLE, Pair, Reply, SESSION_LIMIT},
+};
+use crate::picker_ui::PhoneWindow;
+use jwm::remote::RemoteResult;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const VIEW_LEASE: Duration = Duration::from_secs(8);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    machine: String,
+    pane: String,
+    view: u32,
+    #[serde(default)]
+    known: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Write {
+    machine: String,
+    pane: String,
+    view: u32,
+    seq: u32,
+    generation: u32,
+    input: wire::Input,
+}
+
+struct View {
+    id: u32,
+    machine: String,
+    pane: String,
+    retired: bool,
+    frame: Option<Seen>,
+}
+
+struct Seen {
+    owner: u64,
+    generation: u32,
+    revision: String,
+    writable: bool,
+    updated: Instant,
+}
+
+pub(in crate::phone) struct Gateway {
+    pub(super) window: Option<PhoneWindow>,
+    pub(in crate::phone) interrupted: Arc<AtomicBool>,
+    grant: Grant,
+    device: Option<device::Device>,
+    checked: Instant,
+    machines: BTreeMap<String, Arc<Directory>>,
+    allow_input: bool,
+    view: Option<View>,
+    last_seq: u32,
+}
+
+fn json(value: impl Serialize) -> Result<Reply, u16> {
+    serde_json::to_vec(&value).map(Reply::Json).map_err(|_| 500)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, u16> {
+    serde_json::from_slice(bytes).map_err(|_| 400)
+}
+
+impl Gateway {
+    pub(super) fn new(
+        pin: String,
+        device: Option<device::Device>,
+        machines: BTreeMap<String, Arc<Directory>>,
+        allow_input: bool,
+    ) -> Self {
+        let checked = Instant::now();
+        let grant = if device.as_ref().is_some_and(device::Device::trusted) {
+            Grant::Standby
+        } else {
+            Grant::new(pin, checked)
+        };
+        Self {
+            window: None,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            grant,
+            device,
+            checked,
+            machines,
+            allow_input,
+            view: None,
+            last_seq: 0,
+        }
+    }
+
+    fn trusted(&self) -> bool {
+        self.device.as_ref().is_some_and(device::Device::trusted)
+    }
+
+    fn disconnect(&mut self) {
+        self.view = None;
+        self.last_seq = 0;
+        self.grant = if self.trusted() {
+            Grant::Standby
+        } else {
+            Grant::Closed
+        };
+    }
+
+    pub(in crate::phone) fn active(&mut self) -> RemoteResult<bool> {
+        let now = Instant::now();
+        if self.interrupted.swap(false, Ordering::AcqRel)
+            && let Some(view) = &mut self.view
+        {
+            // A new connection can keep an unexpired login. A prior write
+            // lease cannot survive, even when the target PTY is local.
+            view.retired = true;
+            view.frame = None;
+        }
+        if self.grant.expired(now) {
+            self.disconnect();
+        }
+        if matches!(self.grant, Grant::Closed) {
+            return Ok(false);
+        }
+        if let Some(window) = &mut self.window {
+            let (paired, seconds, attempts) = self.grant.progress(now);
+            if !window.poll(paired, seconds, attempts)? {
+                self.grant = Grant::Closed;
+                self.view = None;
+                return Ok(false);
+            }
+        }
+        if now.duration_since(self.checked) >= Duration::from_millis(500) {
+            self.checked = now;
+            if let Some(device) = &mut self.device
+                && device.trusted()
+                && !device.refresh()?
+            {
+                self.grant = Grant::Closed;
+                self.view = None;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(in crate::phone) fn handle(&mut self, request: Request) -> Reply {
+        self.api(request, Instant::now())
+            .unwrap_or_else(Reply::Status)
+    }
+
+    fn api(&mut self, request: Request, now: Instant) -> Result<Reply, u16> {
+        if self.grant.expired(now) {
+            return Err(401);
+        }
+        match request.path.as_str() {
+            "/challenge" => {
+                return match &mut self.device {
+                    Some(device) => json(device.challenge(now)),
+                    None => json(json!({"temporary":true})),
+                };
+            }
+            "/pair" => {
+                let token = match parse::<Pair>(&request.body)? {
+                    Pair::Pin { pin } => {
+                        let token = self.grant.pair(&pin, now)?.to_owned();
+                        // A PIN never persists a browser or leaves the QR usable.
+                        self.device = None;
+                        token
+                    }
+                    Pair::Device(proof) => {
+                        let device = self.device.as_mut().ok_or(401u16)?;
+                        if !device.verify(proof, now).map_err(|_| 503u16)? {
+                            return Err(401);
+                        }
+                        self.grant.issue(now).to_owned()
+                    }
+                };
+                self.view = None;
+                self.last_seq = 0;
+                eprintln!("JTerm • phone connected");
+                return json(
+                    json!({"token":token, "remembered":self.trusted(), "control":self.allow_input,
+                        "lifetime": SESSION_LIMIT.as_secs(), "idle": IDLE.as_secs(),
+                        "max_input":wire::MAX_INPUT_TEXT}),
+                );
+            }
+            _ => (),
+        }
+        if !self.grant.authorize(request.bearer.as_deref(), now) {
+            return Err(401);
+        }
+        match request.path.as_str() {
+            "/disconnect" => {
+                self.disconnect();
+                eprintln!("JTerm • phone disconnected");
+                Ok(Reply::Status(204))
+            }
+            "/list" => {
+                let machines = self
+                    .machines
+                    .iter()
+                    .map(|(id, machine)| {
+                        let (online, mut panes) = machine.catalog();
+                        for pane in &mut panes {
+                            pane.writable &= self.allow_input;
+                        }
+                        json!({"id":id, "online":online, "panes":panes})
+                    })
+                    .collect::<Vec<_>>();
+                json(json!({"machines":machines}))
+            }
+            "/frame" => self.frame(parse(&request.body)?),
+            "/input" => self.input(parse(&request.body)?, now),
+            _ => Err(404),
+        }
+    }
+
+    fn frame(&mut self, read: Read) -> Result<Reply, u16> {
+        let Read {
+            machine,
+            pane,
+            view,
+            mut known,
+        } = read;
+        let dir = self.machines.get(&machine).ok_or(404u16)?;
+        if view == 0 || known.len() > 32 {
+            return Err(400);
+        }
+        if let Some(current) = &self.view
+            && (view < current.id
+                || (view == current.id && (machine != current.machine || pane != current.pane)))
+        {
+            return Err(409);
+        }
+        if self.view.as_ref().is_none_or(|current| view > current.id) {
+            self.view = Some(View {
+                id: view,
+                machine,
+                pane: pane.clone(),
+                retired: false,
+                frame: None,
+            });
+        }
+        let current = self.view.as_mut().unwrap();
+        if current.retired {
+            return json(wire::Reply::Gone);
+        }
+        let Some(owner) = dir.owner(&pane) else {
+            current.frame = None;
+            current.retired = true;
+            return json(wire::Reply::Gone);
+        };
+        // A silent broker reconnect can occur between heartbeats. Require
+        // a new phone view and local unlock even if the PTY survived it.
+        if current
+            .frame
+            .as_ref()
+            .is_some_and(|seen| seen.owner != owner)
+        {
+            current.frame = None;
+            current.retired = true;
+            return json(wire::Reply::Gone);
+        }
+        if current
+            .frame
+            .as_ref()
+            .is_none_or(|seen| seen.revision != known)
+        {
+            known.clear();
+        }
+        let full = known.is_empty();
+        let mut reply = dir.bound(wire::Request::Read { pane, known }, Some(owner));
+        match &mut reply {
+            wire::Reply::Frame { frame } => {
+                frame.writable &= self.allow_input;
+                current.frame = Some(Seen {
+                    owner,
+                    generation: frame.generation,
+                    revision: frame.revision.clone(),
+                    writable: frame.writable && self.allow_input,
+                    updated: Instant::now(),
+                });
+            }
+            wire::Reply::Unchanged if !full => {
+                if let Some(seen) = &mut current.frame {
+                    seen.updated = Instant::now();
+                }
+            }
+            _ => current.frame = None,
+        }
+        json(reply)
+    }
+
+    fn input(&mut self, write: Write, now: Instant) -> Result<Reply, u16> {
+        if !self.allow_input {
+            return Err(403);
+        }
+        if let Some(device) = &mut self.device
+            && !device.refresh().unwrap_or(false)
+        {
+            self.grant = Grant::Closed;
+            return Err(401);
+        }
+        if !write.input.valid() {
+            return Err(400);
+        }
+        if write.seq <= self.last_seq {
+            return Err(409);
+        }
+        // Consume before dispatch. A timed-out acknowledgement is ambiguous.
+        self.last_seq = write.seq;
+        let current = self.view.as_mut().ok_or(409u16)?;
+        let seen = current.frame.as_ref().ok_or(409u16)?;
+        if current.id != write.view
+            || current.machine != write.machine
+            || current.pane != write.pane
+            || seen.generation != write.generation
+            || now.saturating_duration_since(seen.updated) > VIEW_LEASE
+        {
+            return Err(409);
+        }
+        if !seen.writable {
+            return Err(403);
+        }
+        let dir = self.machines.get(&write.machine).ok_or(404u16)?;
+        let reply = dir.bound(
+            wire::Request::Write {
+                pane: write.pane,
+                generation: write.generation,
+                input: write.input,
+            },
+            Some(seen.owner),
+        );
+        if !matches!(reply, wire::Reply::Accepted) {
+            current.frame = None;
+        }
+        json(reply)
+    }
+}

@@ -1,0 +1,572 @@
+//! Terminal-only phone sharing. Keep broker sockets, host keys, remembered
+//! browsers and the HTTP allowlist separate from the desktop service.
+mod broker;
+mod gateway;
+
+use super::{Incoming, PhoneArgs, device, transport};
+use crate::RelayArgs;
+use crate::picker_ui::{PhoneCode, PhoneWindow};
+use broker::{Directory, Local};
+use clap::{Args, Subcommand};
+pub(super) use gateway::Gateway;
+use jwm::remote::RemoteResult;
+use jwm::remote::key::load_key_file;
+use jwm::remote::relay::terminal::{Route, wire};
+use jwm::remote::relay::{Endpoint, PhoneRelay, RelayTarget};
+use jwm::remote::relay_setup::{self, ensure_private_dir};
+use qrcode::{QrCode, render::unicode::Dense1x2};
+use serde::{Deserialize, Serialize};
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    flag,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::net::{SocketAddrV4, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use wire::App;
+use zeroize::Zeroizing;
+
+const APPS: [App; 5] = [App::Anvil, App::Forge, App::Ember, App::Frost, App::Aether];
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Action {
+    /// Serve one HTTPS page for local apps and/or invited machines.
+    Serve(Serve),
+    /// Create a private invitation on the gateway, one per remote machine.
+    Invite {
+        #[command(flatten)]
+        relay: RelayArgs,
+        /// New owner-only file. Transfer it securely to this one host.
+        #[arg(long, short)]
+        output: PathBuf,
+    },
+    /// Share selected local apps through an outbound JWM terminal route.
+    Host {
+        /// Owner-only invitation from "terminal invite" on the gateway.
+        #[arg(long)]
+        invite: PathBuf,
+        /// Comma-separated anvil,forge,ember,frost,aether or all.
+        #[arg(long, value_parser = apps)]
+        apps: Selection,
+        /// Permit writes if the app and gateway also allow them.
+        #[arg(long)]
+        allow_input: bool,
+    },
+    /// Revoke the saved terminal browser for this route, including live access.
+    Forget {
+        #[arg(long, value_name = "ID[@HOST[:PORT]]")]
+        relay: relay_setup::RelayRoute,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Selection(BTreeSet<App>);
+
+fn apps(value: &str) -> Result<Selection, String> {
+    if value == "all" {
+        return Ok(Selection(APPS.into_iter().collect()));
+    }
+    let mut selected = BTreeSet::new();
+    for name in value.split(',') {
+        let app = APPS
+            .into_iter()
+            .find(|app| app.name() == name)
+            .ok_or("choose anvil,forge,ember,frost,aether or all")?;
+        if !selected.insert(app) {
+            return Err(format!("duplicate application {name}"));
+        }
+    }
+    Ok(Selection(selected))
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "On Wi-Fi: jwm-remote terminal serve --apps all --allow-lan --allow-input\nVia JWM: jwm-remote terminal serve --relay phone@relay.example.org:48221 --peer office --apps all --remember --allow-input\nOnly the chosen live PTYs are shared. Input can run commands as their owner. Ctrl+C stops sharing."
+)]
+pub(crate) struct Serve {
+    /// Local machine label, using JWM ID syntax.
+    #[arg(long, default_value = "local", value_name = "ID")]
+    name: String,
+    /// Share these local apps. Omit for a gateway with only remote peers.
+    #[arg(long, value_parser = apps)]
+    apps: Option<Selection>,
+    /// Invited machine on the same relay. Repeat for more machines.
+    #[arg(long, requires = "relay", value_name = "ID")]
+    peer: Vec<String>,
+    /// Listen on one IPv4 address. Defaults to loopback port 48222.
+    #[arg(long, conflicts_with = "relay", value_name = "IP:PORT")]
+    listen: Option<SocketAddrV4>,
+    /// Opt in to one private Wi-Fi/LAN address.
+    #[arg(long, conflicts_with = "relay")]
+    allow_lan: bool,
+    #[command(flatten)]
+    relay: RelayArgs,
+    /// Public DNS name or IPv4 for the relay URL and certificate.
+    #[arg(long, requires = "relay", value_parser = super::public_host)]
+    public_host: Option<String>,
+    /// Remember a browser after QR pairing for this exact route and scope.
+    #[arg(long, requires = "relay")]
+    remember: bool,
+    /// Permit PTY input. Read-only unless every participant opts in.
+    #[arg(long)]
+    allow_input: bool,
+    /// PEM certificate chain trusted by the phone.
+    #[arg(long, requires = "tls_key", value_name = "PATH")]
+    cert: Option<PathBuf>,
+    /// Owner-only PEM private key for --cert.
+    #[arg(long, requires = "cert", value_name = "PATH")]
+    tls_key: Option<PathBuf>,
+    /// Show pairing and a Stop button in an X11 window. No desktop capture.
+    #[arg(long, conflicts_with = "pair_file")]
+    gui: bool,
+    /// Write the short-lived invitation to a new private JSON file instead of a TTY.
+    #[arg(long, value_name = "PATH")]
+    pair_file: Option<PathBuf>,
+}
+
+fn terminal_dir() -> RemoteResult<PathBuf> {
+    let dir = relay_setup::current_remote_dir()?;
+    ensure_private_dir(&dir)?;
+    let dir = dir.join("terminals");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn phone_dir(target: &RelayTarget) -> RemoteResult<PathBuf> {
+    let dir = terminal_dir()?.join("phones");
+    ensure_private_dir(&dir)?;
+    let dir = dir.join(device::digest(target.as_str()));
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn endpoint(args: &RelayArgs) -> RemoteResult<(RelayTarget, PathBuf)> {
+    let Endpoint::Relay {
+        target, key_file, ..
+    } = args.endpoint(None)?
+    else {
+        return Err("select a terminal relay with --relay ID@HOST:PORT".into());
+    };
+    Ok((target, key_file))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invitation {
+    jterm_version: u8,
+    target: RelayTarget,
+    relay_key: Zeroizing<Vec<u8>>,
+    terminal_key: Zeroizing<Vec<u8>>,
+}
+
+impl Invitation {
+    fn route(&self) -> RemoteResult<Route> {
+        if self.jterm_version != 1 {
+            return Err("unsupported terminal invitation version".into());
+        }
+        Route::new(&self.target, &self.relay_key, &self.terminal_key)
+    }
+}
+
+fn save_new(path: &Path, data: &impl Serialize) -> RemoteResult<()> {
+    // A bare filename has an empty parent. Use "." for directory fsync.
+    device::save(&std::env::current_dir()?.join(path), data, false)
+}
+
+fn invite(relay: RelayArgs, output: PathBuf) -> RemoteResult<()> {
+    let (target, key_file) = endpoint(&relay)?;
+    let relay_key = Zeroizing::new(load_key_file(&key_file)?);
+    let dir = terminal_dir()?;
+    if target.id().len() > 43 {
+        return Err("terminal ID must be at most 43 characters".into());
+    }
+    let (_, terminal_key, reused) = relay_setup::host_key_for_invite(&dir, target.id())?;
+    let invite = Invitation {
+        jterm_version: 1,
+        target,
+        relay_key,
+        terminal_key,
+    };
+    invite.route()?;
+    save_new(&output, &invite)?;
+    eprintln!(
+        "Private invitation for {} written to {}. Transfer securely and keep mode 600.",
+        invite.target.id(),
+        output.display()
+    );
+    if reused {
+        eprintln!("Reused the existing terminal host key for this machine ID.");
+    }
+    Ok(())
+}
+
+pub(crate) fn run(action: Action) -> RemoteResult<()> {
+    match action {
+        Action::Serve(args) => serve(args),
+        Action::Invite { relay, output } => invite(relay, output),
+        Action::Forget { relay } => {
+            let target = relay.resolve(relay_setup::current_remote_dir)?;
+            let dir = phone_dir(&target)?;
+            let lock = fs::File::open(&dir)?;
+            lock.lock()?;
+            match fs::remove_file(dir.join("paired.json")) {
+                Ok(()) => eprintln!("Terminal browser revoked."),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("No saved terminal browser for this route.")
+                }
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        }
+        Action::Host {
+            invite,
+            apps,
+            allow_input,
+        } => {
+            let invitation: Invitation =
+                device::read(&invite)?.ok_or("missing terminal invitation")?;
+            let route = invitation.route()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            for signal in [SIGINT, SIGTERM, SIGHUP] {
+                flag::register(signal, stop.clone())?;
+            }
+            let local = Local::serve(&apps.0, allow_input, stop.clone())?;
+            eprintln!(
+                "JTerm • {} • {} • {} • Ctrl+C to stop",
+                invitation.target.id(),
+                names(&apps.0),
+                mode(allow_input)
+            );
+            let result = route.serve(&stop, |request| local.directory.handle(request));
+            stop.store(true, Ordering::Release);
+            result
+        }
+    }
+}
+
+fn mode(input: bool) -> &'static str {
+    if input {
+        "PTY input enabled"
+    } else {
+        "read only"
+    }
+}
+
+fn names(apps: &BTreeSet<App>) -> String {
+    apps.iter()
+        .map(|app| app.name())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn serve(args: Serve) -> RemoteResult<()> {
+    let Serve {
+        name,
+        apps,
+        peer,
+        listen,
+        allow_lan,
+        relay,
+        public_host,
+        remember,
+        allow_input,
+        cert,
+        tls_key,
+        gui,
+        pair_file,
+    } = args;
+    let selected = apps.map(|selection| selection.0).unwrap_or_default();
+    if selected.is_empty() && peer.is_empty() {
+        return Err("select local --apps and/or one or more remote --peer machines".into());
+    }
+    if peer.len() > 16 {
+        return Err("a gateway supports up to 16 remote machines".into());
+    }
+    relay_setup::validate_id(&name)?;
+    let args = PhoneArgs {
+        listen,
+        allow_lan,
+        relay,
+        public_host,
+        remember,
+        allow_input,
+        cert,
+        tls_key,
+        ..Default::default()
+    };
+    let mut device = None;
+    let mut routes = BTreeMap::new();
+    let (incoming, config, fingerprint, authority) = if args.relay.relay.is_some() {
+        let (target, key_file) = endpoint(&args.relay)?;
+        let host = match &args.public_host {
+            Some(host) => host.clone(),
+            None => super::public_host(
+                target
+                    .address()
+                    .rsplit_once(':')
+                    .ok_or("missing relay port")?
+                    .0,
+            )?,
+        };
+        let dir = remember.then(|| phone_dir(&target)).transpose()?;
+        let (config, fingerprint) = super::server_config(&args, &host, dir.as_deref())?;
+        let mut scope = format!("jterm-v1\n{name}\n{}\n{allow_input}", names(&selected));
+        if !peer.is_empty() {
+            let keys = terminal_dir()?;
+            let relay_key = Zeroizing::new(load_key_file(&key_file)?);
+            let mut ids = peer;
+            ids.sort();
+            for id in ids {
+                relay_setup::validate_id(&id)?;
+                if (!selected.is_empty() && id == name) || routes.contains_key(&id) {
+                    return Err(format!("duplicate machine ID {id}").into());
+                }
+                let key = Zeroizing::new(load_key_file(&relay_setup::peer_key_path(&keys, &id))
+                    .map_err(|e| format!("missing or invalid terminal key for {id}, run terminal invite first ({e})"))?);
+                let machine = format!("{id}@{}", target.address()).parse::<RelayTarget>()?;
+                scope.push_str(&format!("\n{id}\n{}", device::digest(&*key)));
+                routes.insert(id, Route::new(&machine, &relay_key, &key)?);
+            }
+        }
+        let relay = PhoneRelay::connect(target.clone(), &key_file)?;
+        let authority = super::authority(&host, relay.port());
+        if let Some(dir) = dir {
+            device = Some(device::Device::load(
+                &dir,
+                &target,
+                &authority,
+                &fingerprint,
+                Some(device::digest(scope)),
+                allow_input,
+            )?);
+        }
+        (
+            Incoming::Relay(Box::new(relay)),
+            config,
+            fingerprint,
+            authority,
+        )
+    } else {
+        let addr = super::address(&args)?;
+        let host = addr.ip().to_string();
+        let (config, fingerprint) = super::server_config(&args, &host, None)?;
+        let listener = TcpListener::bind(addr)?;
+        let authority = super::authority(&host, listener.local_addr()?.port());
+        (Incoming::Local(listener), config, fingerprint, authority)
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let local = Local::serve(&selected, allow_input, stop.clone())?;
+    let mut machines = BTreeMap::new();
+    if !selected.is_empty() {
+        machines.insert(name, local.directory.clone());
+    }
+    for (id, route) in routes {
+        let remote = Directory::new(allow_input, true);
+        remote.follow(route, stop.clone())?;
+        machines.insert(id, remote);
+    }
+    let pin = format!("{:08}", rand::random_range(0..100_000_000u32));
+    let address = format!("https://{authority}/connect");
+    eprintln!(
+        "JTerm • {} • {} • Ctrl+C to stop",
+        machines.keys().cloned().collect::<Vec<_>>().join(", "),
+        mode(allow_input)
+    );
+    let mut window = None;
+    if !gui {
+        eprintln!("{address}\nCertificate SHA-256: {fingerprint}");
+    }
+    let relay_id = args.relay.relay.as_ref().map(|route| route.id());
+    if device.as_ref().is_some_and(device::Device::trusted) {
+        eprintln!("Waiting for the paired browser.");
+        if gui {
+            window = Some(PhoneWindow::terminal_standby(
+                relay_id.ok_or("remembered access requires a relay")?,
+                allow_input,
+            )?);
+        }
+    } else {
+        let url = Zeroizing::new(match device.as_ref().and_then(device::Device::ticket) {
+            Some(ticket) => format!("{address}#pair={ticket}"),
+            None => address,
+        });
+        if gui {
+            let loopback = match &incoming {
+                Incoming::Local(listener) => listener.local_addr()?.ip().is_loopback(),
+                Incoming::Relay(_) => false,
+            };
+            window = Some(PhoneWindow::new(
+                &url,
+                PhoneCode::Terminals(&pin),
+                &fingerprint,
+                allow_input,
+                relay_id,
+                loopback,
+            )?);
+        } else if let Some(path) = pair_file {
+            save_new(
+                &path,
+                &serde_json::json!({"url":url.as_str(), "pin":pin, "fingerprint":fingerprint}),
+            )?;
+            eprintln!(
+                "Private 2-minute invitation written to {}. Remove it after pairing.",
+                path.display()
+            );
+        } else if io::stderr().is_terminal() {
+            let qr = QrCode::new(url.as_bytes())?.render::<Dense1x2>().build();
+            for line in qr.lines() {
+                eprintln!("\x1b[30;107m{line}\x1b[0m");
+            }
+            if remember {
+                eprintln!("Scan to remember this browser. PIN access lasts one session.");
+            }
+            eprintln!("Verify the certificate. Pair within 2 minutes • 5 attempts • PIN: {pin}");
+        } else {
+            return Err(
+                "pairing requires an interactive TTY, --gui or --pair-file PATH for a private invitation"
+                    .into(),
+            );
+        }
+    }
+    let mut gateway = Gateway::new(pin, device, machines, allow_input);
+    gateway.window = window;
+    transport::serve_terminals(incoming, config, &authority, gateway, &stop)
+}
+
+pub(super) fn asset(path: &str) -> (u16, &'static str, &'static [u8]) {
+    match path {
+        "/" | "/connect" => (
+            200,
+            "text/html; charset=utf-8",
+            include_bytes!("index.html"),
+        ),
+        "/terminal.css" => (
+            200,
+            "text/css; charset=utf-8",
+            include_bytes!("terminal.css"),
+        ),
+        "/terminal.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_bytes!("terminal.js"),
+        ),
+        "/icon.svg" => (200, "image/svg+xml", include_bytes!("icon.svg")),
+        "/app.webmanifest" => (
+            200,
+            "application/manifest+json",
+            include_bytes!("app.webmanifest"),
+        ),
+        _ => (404, "text/plain", &[]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phone::http::{read_request, read_terminal_request};
+
+    #[test]
+    fn strict_app_selection_and_invitation_versions() {
+        for choice in [
+            "",
+            "all,ember",
+            "shell",
+            "anvil,anvil",
+            "ember,",
+            "aether/..",
+        ] {
+            assert!(apps(choice).is_err());
+        }
+        assert_eq!(apps("all").unwrap().0.len(), 5);
+        assert_eq!(
+            apps("ember,forge").unwrap().0,
+            BTreeSet::from([App::Ember, App::Forge])
+        );
+        let mut invitation = Invitation {
+            jterm_version: 1,
+            target: "office@relay.example:48221".parse().unwrap(),
+            relay_key: Zeroizing::new(vec![1; 32]),
+            terminal_key: Zeroizing::new(vec![2; 32]),
+        };
+        assert!(invitation.route().is_ok());
+        invitation.jterm_version = 2;
+        assert!(invitation.route().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("invite.jterm");
+        save_new(&file, &invitation).unwrap();
+        assert!(save_new(&file, &invitation).is_err());
+        assert_eq!(
+            device::read::<Invitation>(&file)
+                .unwrap()
+                .unwrap()
+                .target
+                .id(),
+            "office"
+        );
+    }
+
+    #[test]
+    fn desktop_and_terminal_have_disjoint_http_contracts() {
+        let packet = |path: &str, len: usize, host: &str| {
+            format!(
+                "POST /{path} HTTP/1.1\r\nHost: phone\r\nOrigin: https://{host}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{}",
+                "x".repeat(len)
+            )
+        };
+        for path in [
+            "join",
+            "direct",
+            "files",
+            "clipboard",
+            "audio",
+            "stream",
+            "wake",
+            "input?x=y",
+        ] {
+            assert!(
+                read_terminal_request(&mut packet(path, 0, "phone").as_bytes(), "phone").is_err()
+            );
+        }
+        let lock_keys = packet("lock-keys", 1, "phone");
+        assert!(read_request(&mut lock_keys.as_bytes(), "phone").is_ok());
+        assert!(read_terminal_request(&mut lock_keys.as_bytes(), "phone").is_err());
+        for (path, len) in [("frame", 10), ("input", 8000), ("list", 0)] {
+            let p = packet(path, len, "phone");
+            assert!(read_terminal_request(&mut p.as_bytes(), "phone").is_ok());
+            assert!(read_request(&mut p.as_bytes(), "phone").is_err());
+            assert!(
+                read_terminal_request(&mut packet(path, len, "other").as_bytes(), "phone").is_err()
+            );
+        }
+        for (path, len) in [
+            ("frame", 0),
+            ("input", 16385),
+            ("challenge", 1),
+            ("list", 1),
+        ] {
+            assert!(
+                read_terminal_request(&mut packet(path, len, "phone").as_bytes(), "phone").is_err()
+            );
+        }
+        for path in [
+            "/",
+            "/terminal.css",
+            "/terminal.js",
+            "/icon.svg",
+            "/app.webmanifest",
+            "/connect",
+        ] {
+            let get = format!("GET {path} HTTP/1.1\r\nHost: phone\r\n\r\n");
+            let parsed = read_terminal_request(&mut get.as_bytes(), "phone").unwrap();
+            let response = asset(&parsed.path);
+            assert_eq!(response.0, 200);
+            assert!(!response.2.is_empty());
+        }
+    }
+}

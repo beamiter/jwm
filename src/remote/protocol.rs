@@ -686,6 +686,22 @@ pub(super) fn relay_server_handshake(
     handshake::server(stream, psk, rand::random(), handshake::RELAY)
 }
 
+/// Terminal hosts use the established v3 transport with a purpose separate
+/// from both relay admission and desktop control. Bind the selected route too.
+pub(super) fn terminal_handshake(
+    stream: &mut std::net::TcpStream,
+    psk: &[u8],
+    route: &str,
+    host: bool,
+) -> Result<SessionKeys, ProtocolError> {
+    let purpose = format!("jwm-remote/terminal-v1/transport-v3/key-envelope-v1/{route}");
+    if host {
+        handshake::server(stream, psk, rand::random(), purpose.as_bytes())
+    } else {
+        handshake::client(stream, psk, rand::random(), purpose.as_bytes())
+    }
+}
+
 fn write_transport_prefix(prefix: &mut [u8]) {
     prefix[..TRANSPORT_MAGIC.len()].copy_from_slice(TRANSPORT_MAGIC);
     prefix[TRANSPORT_MAGIC.len()..].copy_from_slice(&TRANSPORT_VERSION.to_be_bytes());

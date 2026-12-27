@@ -541,6 +541,25 @@ lines, window titles, and arbitrary environment variables. Review
 [support bundles](docs/support-bundles.md) before attaching a
 report to a public issue.
 
+## Control terminal tabs from a phone
+
+A single mobile page can list live Anvil, Forge, Ember, Frost and Aether
+tabs on multiple Linux machines. The phone receives a bounded text grid.
+Input targets the selected PTY even when another desktop window has focus.
+Use updated terminal binaries. Start with read-only access on trusted Wi-Fi.
+
+```bash
+jwm-remote terminal serve --apps all --allow-lan
+```
+
+Add `--allow-input` to allow commands as the terminal owner. Confirm the
+target on the phone before typing. The command works on Wayland and X11.
+On X11, `--gui` shows the QR code and a stop control. For one bookmark
+across several machines, use `terminal invite` and `terminal host` with a
+dedicated JWM phone route. See [五终端手机遥控](docs/terminal-remote.zh-CN.md).
+With the updated binary on your PATH, `scripts/jterm-phone` guides you
+through sharing, invitations and revocation in Chinese.
+
 ## Control JWM from a phone
 
 On the X11 desktop, open **Remote Control** and press **Ctrl+P**. Choose

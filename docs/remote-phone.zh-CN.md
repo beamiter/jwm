@@ -8,6 +8,8 @@
   <img src="images/remote-phone-zoom.png" width="230" alt="切换到第一块屏幕后，触控板准星、拖动按钮、双击和 Shift 组合键">
 </p>
 
+只想在多台电脑上查看和操作 Anvil、Forge、Ember、Frost、Aether 的终端标签时，请用[五终端手机遥控](terminal-remote.zh-CN.md)。它有独立的 HTTPS 入口和配对权限。
+
 ## 从桌面发起共享
 
 1. 在电脑上按 **Alt+R**，搜索 **Remote Control**，选择应用并回车。新版 JWM X11 也可用 **Super+R** 或运行 `jwm-remote pick`。打开面板后按 **Ctrl+P**，也可以输入 `phone` 选择 **Share with phone…**。

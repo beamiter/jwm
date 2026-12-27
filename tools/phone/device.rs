@@ -26,7 +26,7 @@ const MAX_CHALLENGES: usize = 16;
 pub(super) const MAX_BROWSERS: usize = 12;
 const ROUTE_VERSION: u8 = 1;
 
-fn digest(text: impl AsRef<[u8]>) -> String {
+pub(super) fn digest(text: impl AsRef<[u8]>) -> String {
     Sha256::digest(text)
         .iter()
         .map(|b| format!("{b:02x}"))
