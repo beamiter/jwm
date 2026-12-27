@@ -7,6 +7,16 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- In **Alt+R**, enter an ISO week date, a weekday or several shifts.
+  Try `date: 2020-W53-5`, `date: 2024-01-31 +1mo +1wd` or
+  `日期：本周一到下周五`. Meetings accept the same weekday and week dates,
+  as in `时间：下周五 下午５点 伦敦到东京`.
+- In **Alt+F9**, use **M** to select a whole month or **Q** for a quarter.
+  **Ctrl+Left/Right** moves by whole months and **Ctrl+Page Up/Down** by
+  quarters. Press **Enter** to copy the selected interval.
+- Search the shortcut guide by keys, action, phrase or exclusion.
+  Press **Alt+Shift+/** and try `key:ctrl+alt+v action:clipboard`
+  or `操作：录屏 －按键：Print`.
 - Combine functions and unit conversions in **Alt+R**. Try `sqrt(81) m to cm`,
   `绝对值（−１２）英寸转厘米` or `round(2*pi)`.
 - Plan a meeting using `5pm`, `5:30 PM`, `noon`, `midnight` or `下午5点`.
@@ -33,6 +43,8 @@ monorepo use independent Semantic Versions.
 
 ### Notification history
 
+- In **Alt+F11**, press **Ctrl+F** to filter by time since the last post
+  or update. Try `age:<15m`, `age:1h-2d action:retry` or `距今：１－３小时`.
 - Type `action:retry` or `操作：重试` to narrow both messages and their
   buttons. Combine urgency levels with `is:critical,normal`. Use
   `has:body` to skip messages with no body text.

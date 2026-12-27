@@ -75,7 +75,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
 | [Control JWM Video](crates/jwm_video/README.md) | **Ctrl+O** opens a file, **Ctrl+L** opens a URL and **Ctrl+P** plays or pauses. In **Ctrl+K**, try `key:Ctrl+L` or `打开网址`. |
 | [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. In Video, try `"open video" -network`. |
-| [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
+| [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and try `key:ctrl+alt+v`, `alt record -audio` or `操作：剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
 | [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
 | [Calculate a result](docs/launcher.md#arithmetic) | In **Alt+R**, try `sqrt(3^2 + 4^2)`, `ceil(120/7)` or `平方根（８１）米转厘米`. **Enter** copies the number. |
 | [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 5:30pm Los Angeles to Tokyo` or `时间：明天 上午9点 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
@@ -93,17 +93,18 @@ not a new tiling paradigm and not a feature-count race.
 | [Find the Orion Nebula](docs/astronomy-wallpaper.md#find-a-constellation-or-nebula) | Press **Ctrl+Alt+W**, type `M42` and choose **Orion Nebula**. Close the picker, drag to orbit the 3D model and right-click to see its place in the Milky Way panorama. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
 | [Preview a time of day](docs/wallpaper.md#preview-a-time-of-day) | Open **Ctrl+Alt+W** and highlight a timed HEIC image. Click or drag along the timeline to preview an hour. Click **Live** to return to the running clock. |
-| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and try `date: 2024-01-31 + 1 month`, `日期：今天加5个工作日` or `日期：今天到明天`. Weekdays skip Saturday and Sunday. |
+| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and try `date: 2024-01-31 +1mo +1wd`, `date: 2020-W53-5` or `日期：本周一到下周五`. Weekdays skip Saturday and Sunday. |
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
 | [Browse a workspace’s windows](docs/tags-overview.md#browse-windows-on-one-workspace) | In **Alt+O**, highlight a workspace and press **F2**, or right-click its cell. **Enter** focuses a window and **Esc** returns to the grid. |
 | [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type `title:"sales report" -draft` and use **Tab** to choose a workspace. **Ctrl+Tab** previews its matching windows. **Ctrl+Enter** restores and focuses your choice. |
 | [Read one sender’s notifications](docs/notifications.md#browse-one-sender) | In **Alt+F11**, press **F4** on a message, then type to search that sender. **Esc** restores the previous view. |
-| [Find a notification button](docs/notifications.md#notification-center) | In **Alt+F11**, press **Ctrl+F** and type `action:retry` or `操作：重试`. **Enter** invokes the highlighted button. |
+| [Find a notification button](docs/notifications.md#notification-center) | In **Alt+F11**, press **Ctrl+F** and type `action:retry age:<1h` or `操作：重试 距今：＜１小时`. **Enter** invokes the highlighted button. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
 | [Copy a whole week](docs/calendar.md#select-a-whole-week) | In **Alt+F9**, press **W** or click a week number. Use **Ctrl+Up** or **Ctrl+Down** to change weeks and **Enter** to copy the range. |
+| [Copy a month or quarter](docs/calendar.md#select-a-whole-month-or-quarter) | In **Alt+F9**, press **M** for the whole month or **Q** for the quarter. Use **Ctrl+Page Up** for the previous quarter, then **Enter** to copy the range. |
 | [Browse a year](docs/calendar.md#browse-a-year) | In **Alt+F9**, press **Y** or click the month heading. Move with the arrow keys, use **Enter** to open a month or **Esc** to go back. |
 | [Copy a date range](docs/calendar.md#copy-a-date-range) | In **Alt+F9**, press **Space** to mark a date, then use **Shift** with the arrow keys to extend the range. **Enter** copies both dates in chronological order. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |
