@@ -44,6 +44,21 @@ pub struct Palette {
     pub list: gtk::ListBox,
 }
 
+/// A main-thread handle for additional results delivered by the host.
+/// It does not keep the palette alive. Batches submitted after dismissal
+/// have no effect, even when the caller still owns the GTK widgets.
+pub struct PaletteUpdates<'a, T> {
+    append: Box<dyn Fn(Vec<T>) + 'a>,
+}
+
+impl<T> PaletteUpdates<'_, T> {
+    /// Append to the catalog and rerank against the current query. Keep
+    /// the highlighted item by its catalog identity, not its visible row.
+    pub fn append(&self, additions: Vec<T>) {
+        (self.append)(additions);
+    }
+}
+
 impl Palette {
     /// Bind one snapshot of typed items. The ranker returns distinct catalog
     /// indices in display order. The same mapping drives click and Return.
@@ -55,6 +70,20 @@ impl Palette {
         describe: impl Fn(&T) -> Row<'_>,
         execute: impl Fn(&T) + 'static,
     ) -> Self {
+        Self::with_updates(window, labels, catalog, rank, describe, execute).0
+    }
+
+    /// Show an initial catalog immediately. Hosts may submit further
+    /// results on the GTK thread while the user searches or navigates.
+    /// The host retains control of worker scheduling and cancellation.
+    pub fn with_updates<'a, T: 'static>(
+        window: &impl IsA<gtk::Window>,
+        labels: Labels,
+        catalog: Vec<T>,
+        rank: impl Fn(&[T], &str) -> Vec<usize> + 'static,
+        describe: impl Fn(&T) -> Row<'_> + 'a,
+        execute: impl Fn(&T) + 'static,
+    ) -> (Self, PaletteUpdates<'a, T>) {
         let window = window.as_ref();
         install_styles(window);
         window.add_css_class("jwm-command-palette");
@@ -127,13 +156,14 @@ impl Palette {
         append_hint(&footer, "Esc", labels.close);
         root.append(&footer);
 
-        let catalog = Rc::new(catalog);
-        // Build each widget once. A query only changes its position and
-        // membership in the visible list.
+        // A query changes the order and membership of existing widgets.
+        // Each added item also gets one widget for its entire lifetime.
         let rows: Vec<_> = catalog
             .iter()
             .map(|item| build_row(describe(item)))
             .collect();
+        let rows = Rc::new(RefCell::new(rows));
+        let catalog = Rc::new(RefCell::new(catalog));
         let visible = Rc::new(RefCell::new(Vec::<usize>::new()));
         let adjustment = scroll.vadjustment();
         list.connect_row_selected({
@@ -148,31 +178,45 @@ impl Palette {
                 }
             }
         });
-        let refresh = {
+        let refresh = Rc::new({
             let clear = clear.clone();
             let visible = visible.clone();
             let list = list.downgrade();
             let catalog = catalog.clone();
+            let rows = rows.clone();
             let adjustment = adjustment.clone();
-            move |query: &str| {
+            move |query: &str, appending: bool| {
                 let Some(list) = list.upgrade() else { return };
-                let indices = rank(&catalog, query);
+                let indices = rank(&catalog.borrow(), query);
+                let current = list.selected_row().filter(|_| appending);
+                let selected = current.as_ref().and_then(|row| {
+                    let old = usize::try_from(row.index()).ok()?;
+                    let key = visible.borrow().get(old).copied()?;
+                    let new = indices.iter().position(|&i| i == key)?;
+                    Some((new, old != new, row.has_focus()))
+                });
                 if *visible.borrow() != indices {
-                    // A detached GtkListBoxRow can keep its selected flag
-                    // after the list forgets it. Clear both before reuse.
-                    list.unselect_all();
-                    while let Some(row) = list.row_at_index(0) {
-                        list.remove(&row);
-                    }
-                    for &index in &indices {
-                        list.append(&rows[index]);
+                    let append_only = appending && indices.starts_with(&visible.borrow());
+                    let from = if append_only {
+                        visible.borrow().len()
+                    } else {
+                        // Clear selection before reusing a detached row.
+                        list.unselect_all();
+                        while let Some(row) = list.row_at_index(0) {
+                            list.remove(&row);
+                        }
+                        0
+                    };
+                    for &index in &indices[from..] {
+                        let row = rows.borrow()[index].clone();
+                        list.append(&row);
                     }
                     visible.replace(indices);
                 }
                 let total = visible.borrow().len();
                 // A permanently attached placeholder can appear in the AT-SPI
                 // tree even when the list contains matches.
-                let can_clear = total == 0 && !query.is_empty() && !catalog.is_empty();
+                let can_clear = total == 0 && !query.is_empty() && !catalog.borrow().is_empty();
                 navigation.set_visible(total != 0);
                 recovery.set_visible(can_clear);
                 clear.set_visible(can_clear);
@@ -180,13 +224,59 @@ impl Palette {
                 if total == 0 {
                     count.set_text(&(labels.count)(0, 0));
                 } else {
-                    list.select_row(list.row_at_index(0).as_ref());
+                    let (position, moved, focused) = selected.unwrap_or_default();
+                    if let Some(row) = list.row_at_index(position as i32) {
+                        list.select_row(Some(&row));
+                        // Selection signals do not fire when only the total changes.
+                        count.set_text(&(labels.count)(position + 1, total));
+                        if focused {
+                            row.grab_focus();
+                        }
+                        if moved {
+                            reveal_after_layout(&row, &list, &adjustment);
+                        }
+                    }
                 }
-                adjustment.set_value(adjustment.lower());
+                if selected.is_none() {
+                    adjustment.set_value(adjustment.lower());
+                }
             }
+        });
+        let updates = PaletteUpdates {
+            append: Box::new({
+                let window = window.downgrade();
+                let search = search.downgrade();
+                let refresh = Rc::downgrade(&refresh);
+                let catalog = Rc::downgrade(&catalog);
+                let rows = Rc::downgrade(&rows);
+                move |items: Vec<T>| {
+                    let Some(owner) = window.upgrade().filter(|w| w.is_visible()) else {
+                        return;
+                    };
+                    if items.is_empty() {
+                        return;
+                    }
+                    let (Some(catalog), Some(rows), Some(search), Some(refresh)) = (
+                        catalog.upgrade(),
+                        rows.upgrade(),
+                        search.upgrade(),
+                        refresh.upgrade(),
+                    ) else {
+                        return;
+                    };
+                    let added: Vec<_> =
+                        items.iter().map(|item| build_row(describe(item))).collect();
+                    if !owner.is_visible() {
+                        return;
+                    }
+                    catalog.borrow_mut().extend(items);
+                    rows.borrow_mut().extend(added);
+                    refresh(&search.text(), true);
+                }
+            }),
         };
-        refresh("");
-        search.connect_changed(move |entry| refresh(&entry.text()));
+        refresh("", false);
+        search.connect_changed(move |entry| refresh(&entry.text(), false));
 
         let activate = Rc::new({
             let window = window.downgrade();
@@ -203,7 +293,7 @@ impl Palette {
                     && !fired.replace(true)
                 {
                     window.destroy();
-                    execute(&catalog[index]);
+                    execute(&catalog.borrow()[index]);
                 }
             }
         });
@@ -218,7 +308,7 @@ impl Palette {
         });
         list.connect_row_activated(move |_, row| activate(row));
         bind_navigation(window, &search, &list, &clear, adjustment);
-        Self { root, search, list }
+        (Self { root, search, list }, updates)
     }
 }
 
@@ -413,6 +503,23 @@ fn navigate(list: &gtk::ListBox, adjustment: &gtk::Adjustment, delta: i32, page:
     }
     list.select_row(Some(&next));
     reveal(&next, list, adjustment);
+}
+
+fn reveal_after_layout(row: &gtk::ListBoxRow, list: &gtk::ListBox, adjustment: &gtk::Adjustment) {
+    // A row can move by several pages when a late batch ranks above it.
+    // Tick callbacks run before layout, so wait for the next allocation.
+    let row = row.downgrade();
+    let adjustment = adjustment.clone();
+    let first = Cell::new(true);
+    list.add_tick_callback(move |list, _| {
+        if first.take() {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(row) = row.upgrade().filter(|row| row.is_selected()) {
+            reveal(&row, list, &adjustment);
+        }
+        glib::ControlFlow::Break
+    });
 }
 
 fn reveal(row: &gtk::ListBoxRow, list: &gtk::ListBox, adjustment: &gtk::Adjustment) {

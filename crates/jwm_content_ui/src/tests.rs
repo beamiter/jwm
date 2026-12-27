@@ -436,3 +436,94 @@ fn validation_exposes_and_retires_the_accessible_description() {
         assert_eq!(linked, !text.is_empty());
     }
 }
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn palette_late_results_keep_the_query_selection_and_activation_identity() {
+    for filtered in [false, true] {
+        let window = gtk::Window::builder()
+            .default_width(430)
+            .default_height(320)
+            .build();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let renders = Cell::new(0);
+        let (palette, updates) = Palette::with_updates(
+            &window,
+            Labels {
+                search: "Search commands",
+                placeholder: "Filter",
+                empty: "No matches",
+                clear: "Clear search",
+                close: "Close",
+                count: |i, n| format!("{i}/{n}"),
+                hints: &[],
+            },
+            vec![(3, "project A".to_owned()), (4, "project Z".to_owned())],
+            |catalog, query| {
+                let mut indices: Vec<_> = (0..catalog.len())
+                    .filter(|&i| catalog[i].1.contains(query))
+                    .collect();
+                indices.sort_by_key(|&i| &catalog[i].1);
+                indices
+            },
+            |(_, label)| {
+                renders.set(renders.get() + 1);
+                Row {
+                    title: label,
+                    subtitle: None,
+                    icon: None,
+                    badge: None,
+                    shortcut: None,
+                }
+            },
+            {
+                let calls = calls.clone();
+                move |item| calls.borrow_mut().push(item.0)
+            },
+        );
+        window.set_child(Some(&palette.root));
+        window.present();
+        let count = palette
+            .root
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        palette.search.grab_focus();
+        let query = if filtered { "remote" } else { "project" };
+        palette.search.set_text(query);
+        palette.search.select_region(1, 4);
+        let selected = palette.list.row_at_index(1);
+        palette.list.select_row(selected.as_ref());
+        updates.append(vec![(7, "project B".into()), (9, "remote link".into())]);
+        assert_eq!(palette.search.text(), query);
+        assert_eq!(palette.search.selection_bounds(), Some((1, 4)));
+        assert_eq!(renders.get(), 4);
+        if filtered {
+            assert_eq!(count.text(), "1/1");
+        } else {
+            assert_eq!(count.text(), "3/3");
+            let chosen = selected.unwrap();
+            assert_eq!(palette.list.selected_row().as_ref(), Some(&chosen));
+            chosen.grab_focus();
+            updates.append(vec![(15, "project ZZ".into())]);
+            assert_eq!(count.text(), "3/4");
+            updates.append((20..60).map(|id| (id, format!("project {id}"))).collect());
+            assert_eq!(count.text(), "43/44");
+            assert_eq!(palette.list.selected_row().as_ref(), Some(&chosen));
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                Some(chosen.upcast_ref::<gtk::Widget>())
+            );
+        }
+        let rendered = renders.get();
+        palette.search.emit_activate();
+        assert_eq!(calls.borrow().as_slice(), [if filtered { 9 } else { 4 }]);
+        assert!(!window.is_visible());
+        updates.append(vec![(55, query.into())]);
+        palette.search.emit_activate();
+        assert_eq!(renders.get(), rendered);
+        assert_eq!(calls.borrow().len(), 1);
+    }
+}
