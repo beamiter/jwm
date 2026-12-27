@@ -154,6 +154,10 @@ The CPU computes each planet centre and the corresponding ellipse's centre
 and two axes from the same date and elements. The shader's guides and mouse
 picking use this shared geometry. A planet therefore remains on its visible
 inclined ellipse, and clicking it follows the same position used to draw it.
+Viewed edge-on, the near and far arcs can fall within the same pixel. The
+renderer then projects the viewing ray onto the orbit plane and filters
+both crossings together. This keeps the guide visible through a plane crossing
+and limits its ends to the projected orbit.
 
 A close-up isolates the selected body and its own rings, hiding other bodies
 and orbital guides so an enlarged neighbour cannot obscure the inspection.
@@ -291,6 +295,8 @@ remaining peak cannot change the shadow. This test accounts for both the
 Sun's elevation and the steepest apparent ridge found so far. The renderer
 skips the search on unlit slopes and where the pixel footprint has already
 suppressed terrain shadows. Narrow ridges or distant peaks can be missed.
+The estimated local slope and the surface area covered by a pixel determine
+how gradually the shadow changes as the camera moves across a ridge.
 
 The orthographic camera ray intersects a radially displaced surface.
 Away from the limb, the renderer projects onto the local height shell
@@ -408,7 +414,10 @@ or lateral diffusion between cloud banks.
 A blue-colour mask inferred from the surface image limits GGX ocean
 reflection. The mask and roughness are estimates. The
 [2016 Black Marble grayscale composite](../assets/astronomy/README.md#earth-at-night)
-provides the geographic light pattern. Its emission fades in as the solar
+provides the geographic light pattern. At high magnification both Earth
+views reconstruct each light from a three-by-three neighbourhood. A radial
+filter softens square texel boundaries. A compact core preserves peaks
+that stand out from their neighbours. Emission fades in as the solar
 elevation descends from approximately −1° to −12°. Dense clouds reduce
 the visible light. Warm colours and brightness are artistic choices.
 
@@ -529,7 +538,10 @@ gas colour and local detail. Close-ups place observed features along a
 modelled curved ionization front or a tilted galaxy disc. Local contrast
 uses the luminance of the published colours. In M31 and M33 only the
 positive residual above the surrounding light is added to the modelled
-disc. A wider sample softens unresolved stars as the camera moves. This
+disc. A wider sample softens unresolved stars as the camera moves. Inside
+each disc, the sampling grid shifts towards the observer. This keeps the
+nearest layers of dust from breaking into concentric bands as the camera
+turns. The integration budget stays at up to 24 samples per ray. This
 display processing does not preserve stellar magnitudes.
 
 Intervening dust absorbs more blue light than red. The depth of each
