@@ -37,8 +37,8 @@ fn query_text(query: &str) -> Option<&str> {
 
 // A literal occurrence of an ASCII lowercase needle survives Unicode
 // lowercasing of the whole haystack (ASCII lowercase, digits and punctuation
-// never change). Only accept that positive proof; a miss still uses the
-// original full Unicode lowercase, including contextual sigma/expansions.
+// never change). A bounded mixed-script path also avoids Unicode folding
+// when no non-ASCII lowercase mapping can introduce a needle byte.
 fn contains_folded_literal(text: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -50,15 +50,29 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
         // A case-insensitive ASCII match in an ASCII window is also a
         // positive proof for whole-string Unicode lowercasing. Check only a
         // bounded prefix of long mixed-script notes (typically the heading).
-        // A miss never rejects a candidate or changes the Unicode fallback.
+        // If that check misses, the guarded ASCII path below can still
+        // decide the full text without changing the Unicode fallback.
         if text.len() >= 1024 && needle.len() <= 64 {
             let prefix = &text.as_bytes()[..256];
-            if !prefix.is_ascii()
-                && prefix
+            if !prefix.is_ascii() {
+                if prefix
                     .windows(needle.len())
                     .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-            {
-                return true;
+                {
+                    return true;
+                }
+                // For an ASCII lowercase needle, non-ASCII UTF-8 bytes
+                // separate potential matches. The only non-ASCII Unicode
+                // lower mappings that can introduce ASCII are Kelvin sign
+                // (k) and dotted capital I (i + combining dot). If either
+                // can affect this needle, use the original Unicode path.
+                // Contextual Greek sigma stays non-ASCII. The exhaustive
+                // scalar test below guards this against Unicode upgrades.
+                if (!needle.contains('k') || !text.contains('K'))
+                    && (!needle.contains('i') || !text.contains('İ'))
+                {
+                    return text.to_ascii_lowercase().contains(needle);
+                }
             }
         }
     }
@@ -1170,6 +1184,50 @@ mod tests {
     }
 
     #[test]
+    fn ascii_lowercase_mapping_exceptions_and_mixed_misses_are_exact() {
+        // Re-evaluate the mapping table with every supported Rust/Unicode
+        // version. The fast path depends on this exact, narrow property,
+        // not on normalizing or omitting Unicode from the searched note.
+        let mut introduces_ascii = Vec::new();
+        for ch in (128..=0x10ffff).filter_map(char::from_u32) {
+            if ch.to_lowercase().any(|c| c.is_ascii()) {
+                introduces_ascii.push(ch);
+            }
+        }
+        assert_eq!(introduces_ascii, ['İ', 'K']);
+        for middle in ["", "ΟΣ", "ΟΣΑ", "K", "İ", "İK", "e\u{301}", "中文", "Å"] {
+            for head in ["中文", "中文 NeEdLe", "中文 NEEDLE missing"] {
+                let text = format!("{head}{} {middle} NeEdLe", " longBody 中文 Σ ".repeat(1024));
+                for needle in [
+                    "needle",
+                    "needle missing",
+                    "zz",
+                    "a",
+                    "k",
+                    "i",
+                    "ki",
+                    "i k",
+                    "k needle",
+                    "i needle",
+                    "longbody",
+                    "ος",
+                    "οσ",
+                    "i\u{0307}",
+                    "Needle",
+                    "中文",
+                    "",
+                ] {
+                    assert_eq!(
+                        contains_folded_literal(&text, needle),
+                        text.to_lowercase().contains(needle),
+                        "{middle:?} {head:?} {needle:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn borrowed_sqlite_text_preserves_matching_and_typed_errors() {
         let db = Connection::open_in_memory().unwrap();
         for expression in [
@@ -1249,6 +1307,37 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn indexed_short_ascii_queries_keep_late_hits_and_unicode_exceptions() {
+        let fixture = Fixture::new("mixed-short-query");
+        let root = fixture.root();
+        let body = "中文 ΟΣ ".repeat(400);
+        for (name, marker) in [
+            ("late.md", "XY"),
+            ("kelvin.md", "K"),
+            ("dotted.md", "İ"),
+            ("miss.md", "Ω"),
+        ] {
+            fs::write(root.join(name), format!("中文\n{body}{marker}")).unwrap();
+        }
+        for (query, expected) in [
+            ("xy", Some("late.md")),
+            ("k", Some("kelvin.md")),
+            ("i", Some("dotted.md")),
+            ("zz", None),
+            ("ki", None),
+        ] {
+            let result = fixture.scan(query);
+            assert!(!result.metrics.fts_used);
+            assert_eq!(result.rows.len(), usize::from(expected.is_some()));
+            if let Some(name) = expected {
+                assert_eq!(result.rows[0].0, root.join(name));
+                assert!(result.versions.contains_key(&root.join(name)));
+            }
+            assert!(result.index_error.is_none());
+        }
     }
 
     #[test]

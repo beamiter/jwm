@@ -14,11 +14,11 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False):
-    if (casefold or tagged) and not broad:
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False):
+    if (casefold or tagged or short) and not broad:
         raise ValueError("special fixture requires broad filter")
-    if casefold and tagged:
-        raise ValueError("tagged and casefold fixtures are distinct")
+    if sum((casefold, tagged, short)) > 1:
+        raise ValueError("special fixtures are distinct")
     keys = BROAD_KEYS if broad else KEYS
     success = BROAD_SUCCESS if broad else SUCCESS
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline_sha,candidate_sha)):
@@ -33,6 +33,9 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
             raise ValueError("incomplete or mislabelled fixture session")
         if broad and receipt.get("casefold_fixture", False) is not casefold:
             raise ValueError("mislabelled casefold fixture")
+        if receipt.get("short_fixture", False) is not short or (
+                short and receipt.get("late_casefold_witness") is not True):
+            raise ValueError("mislabelled short fixture or missing late casefold witness")
         if receipt.get("tagged_fixture", False) is not tagged or (
                 tagged and receipt.get("code_decoy_excluded") is not True):
             raise ValueError("mislabelled tagged fixture or missing code-decoy witness")
@@ -58,6 +61,8 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     result = {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
             "scope":scope,"casefold_fixture":casefold}
+    if short:
+        result.update(short_fixture=True, late_casefold_witness=True)
     if tagged:
         result.update(tagged_fixture=True, code_decoy_excluded=True)
     return result
@@ -73,6 +78,7 @@ def main():
     special = p.add_mutually_exclusive_group()
     special.add_argument("--casefold",action="store_true")
     special.add_argument("--tagged",action="store_true")
+    special.add_argument("--short",action="store_true")
     args = p.parse_args()
     receipts=[]
     for path in args.receipts:
@@ -80,7 +86,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")
