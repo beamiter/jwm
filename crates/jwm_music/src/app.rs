@@ -658,7 +658,14 @@ fn refresh_queue_rows(
 }
 
 fn current_library_row(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> bool {
-    list.is_sensitive() && row.index() >= 0 && list.row_at_index(row.index()).as_ref() == Some(row)
+    // A retained row may already have been removed by a newer result.
+    // GTK's row index lookup is not safe on a detached row on all versions.
+    // Verify its actual widget parent before consulting the list sequence.
+    if !list.is_sensitive() || row.parent().as_ref() != Some(list.upcast_ref::<gtk::Widget>()) {
+        return false;
+    }
+    let index = row.index();
+    index >= 0 && list.row_at_index(index).as_ref() == Some(row)
 }
 
 fn refresh_library_rows(
@@ -2495,8 +2502,21 @@ mod tests {
         // Identical display values alone are insufficient after a commit.
         assert!(!refresh_library_rows(&list, &scroll, &tracks, false));
         assert_ne!(list.row_at_index(0).unwrap(), original[0]);
-        assert_eq!(original[0].index(), -1);
+        // Removal must detach the old widget. Do not call GTK's index
+        // routine on it: the underlying sequence iterator may be stale.
+        assert!(original[0].parent().is_none());
         list.set_sensitive(true);
+        assert!(!current_library_row(&list, &original[0]));
+        assert!(current_library_row(&list, &list.row_at_index(0).unwrap()));
+        // Even a live row with index zero in another list is not a row
+        // of this library, and cannot activate the current track.
+        let foreign_list = gtk::ListBox::new();
+        foreign_list.append(&original[0]);
+        assert_eq!(foreign_list.row_at_index(0).as_ref(), Some(&original[0]));
+        assert!(current_library_row(&foreign_list, &original[0]));
+        assert!(!current_library_row(&list, &original[0]));
+        foreign_list.remove(&original[0]);
+        assert!(original[0].parent().is_none());
         assert!(!current_library_row(&list, &original[0]));
         list.set_sensitive(false);
         list.select_row(list.row_at_index(17).as_ref());

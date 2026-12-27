@@ -7,6 +7,8 @@ on:
       - '.github/workflows/music-render-pair-x11.yml'
       - 'crates/jwm_music/tests/music_render_pair.py'
       - 'crates/jwm_music/tests/test_music_render_pair.py'
+      - 'crates/jwm_music/src/app.rs'
+      - 'crates/jwm_music/src/lib.rs'
 
 permissions:
   contents: read
@@ -43,6 +45,9 @@ jobs:
             xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi gdb
       - name: Build native row identity test binary
         id: row-build
+        env:
+          # Keep source lines in crash stacks without changing Release timing.
+          CARGO_PROFILE_TEST_DEBUG: '1'
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/music-render-pair"
