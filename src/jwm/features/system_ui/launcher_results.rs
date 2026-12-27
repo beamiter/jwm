@@ -9,8 +9,9 @@ use crate::backend::api::{
     CalculatorVisual, ClockAnswer, LauncherScope, MeetingAction, MoveDirection, PickerDetail,
     PinMove,
 };
-use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
+use crate::jwm::features::launcher::{AgentEntry, CalculationDetails, window_heading};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
+use crate::jwm::features::search_terms::{directional_control, pop_grapheme};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -278,9 +279,13 @@ pub(super) enum RefreshSource<'a> {
 
 // Bound untrusted catalog fields before they reach the shared text rasterizer.
 pub(crate) fn detail_line(value: &str, limit: usize) -> String {
-    let mut chars = value.chars().take(limit * 2).filter(|ch| !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    let mut chars = value.chars().take(limit.saturating_mul(2)).filter(|&ch| {
+        !ch.is_control() && !directional_control(ch) && !matches!(ch, '\u{2028}' | '\u{2029}')
+    });
     let mut out: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
+    if let Some(next) = chars.next() {
+        out.push(next);
+        pop_grapheme(&mut out);
         out.push('…');
     }
     out
@@ -513,6 +518,8 @@ impl SystemUiState {
         else {
             return None;
         };
+        const TITLE_LIMIT: usize = 120;
+        let window_title;
         let (category, title, body, caption) = match matches.get(*selected)? {
             LauncherRow::App(index) => {
                 let entry = entries.get(*index)?;
@@ -549,13 +556,14 @@ impl SystemUiState {
             }
             LauncherRow::Window(index) => {
                 let entry = windows.get(*index)?;
+                window_title = window_heading(&entry.title, TITLE_LIMIT);
                 let location = entry.tag.map_or_else(
                     || "All workspaces".into(),
                     |tag| format!("Workspace {}", tag + 1),
                 );
                 (
                     "Window",
-                    entry.title.as_str(),
+                    window_title.as_ref(),
                     {
                         let state = if entry.minimized {
                             "Minimized"
@@ -669,7 +677,7 @@ impl SystemUiState {
         };
         Some(PickerDetail {
             category,
-            title: detail_line(title, 120),
+            title: detail_line(title, TITLE_LIMIT),
             body,
             caption: caption.into(),
             ..Default::default()
@@ -1005,7 +1013,26 @@ mod tests {
         assert_eq!(detail_line("Editor\n\r\tTools", 80), "EditorTools");
         assert_eq!(detail_line("中文应用程序", 4), "中文应用…");
         assert_eq!(detail_line("Editor", 6), "Editor");
+        assert_eq!(detail_line("国际👩🏽‍💻助手", 4), "国际…");
+        assert_eq!(detail_line("X\u{202e}Y\u{2069}Z", 5), "XYZ");
         assert!(SystemUiState::default().launcher_detail().is_none());
+    }
+
+    #[test]
+    fn launcher_detail_distinguishes_long_window_paths_without_changing_the_target() {
+        let mut state = launcher();
+        let path = format!("/home/{}/chapter-2/report.txt", "folder/".repeat(60));
+        if let SystemUiState::Launcher {
+            selected, windows, ..
+        } = &mut state
+        {
+            windows[0].title.clone_from(&path);
+            *selected = 1;
+        }
+        let title = state.launcher_detail().unwrap().title;
+        assert!(title.starts_with("report.txt · …"));
+        assert!(title.ends_with("/chapter-2"));
+        assert_eq!(state.selected_window_entry().unwrap().title, path);
     }
 
     fn launcher() -> SystemUiState {

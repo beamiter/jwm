@@ -18,6 +18,10 @@ Clicking inside the detail pane keeps the launcher open. Short or narrow
 displays retain the full-width list.
 
 Type `/` or `windows:` and move between windows with the arrow keys.
+When a window title is a file path under `/` or `~/`, the result lists
+the filename before the directory so that similar paths are easier to
+tell apart. Search still matches the original title.
+
 On X11 and Wayland the pane shows the selected window's live contents
 when it belongs to an active workspace on an unlocked display. A minimized
 window can show its last retained image without restoring it. Windows on

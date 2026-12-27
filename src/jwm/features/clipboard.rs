@@ -18,7 +18,7 @@
 mod link;
 mod multiline;
 mod selection;
-use super::search_terms::{NFC, lowercase_key, pop_grapheme};
+use super::search_terms::{NFC, directional_control, lowercase_key, pop_grapheme};
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 pub use selection::ClipboardSelection;
@@ -416,16 +416,6 @@ impl ClipboardHistory {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-}
-
-fn directional_control(ch: char) -> bool {
-    matches!(ch,
-        '\u{061c}'
-        | '\u{200e}'
-        | '\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// Bounded display copy with line structure retained and directional controls removed.

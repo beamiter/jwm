@@ -12,6 +12,7 @@
 use crate::backend::common_define::{Mods, keys};
 use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
+use crate::jwm::features::search_terms::{directional_control, grapheme_tail, pop_grapheme};
 use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
 
 /// Application names used for display may be truncated or shared by unrelated
@@ -434,7 +435,7 @@ fn card_label(value: &str, limit: usize) -> String {
     for ch in value.chars() {
         if ch.is_whitespace() {
             space = !label.is_empty();
-        } else if !ch.is_control() {
+        } else if !ch.is_control() && !directional_control(ch) {
             if space {
                 if count == limit {
                     break;
@@ -443,10 +444,13 @@ fn card_label(value: &str, limit: usize) -> String {
                 count += 1;
                 space = false;
             }
+            label.push(ch);
             if count == limit {
+                // Include one extra scalar to see if the boundary falls
+                // inside an extended grapheme before dropping the overflow.
+                pop_grapheme(&mut label);
                 break;
             }
-            label.push(ch);
             count += 1;
         }
     }
@@ -465,9 +469,7 @@ pub(super) fn card_title(value: &str) -> String {
         && value.chars().nth(LIMIT).is_some()
     {
         let keep = LIMIT - prefix.len() - 1;
-        if let Some((at, _)) = value.char_indices().rev().nth(keep - 1) {
-            return format!("{prefix}…{}", card_label(&value[at..], keep));
-        }
+        return format!("{prefix}…{}", card_label(grapheme_tail(value, keep), keep));
     }
     card_label(value, LIMIT)
 }
@@ -2489,6 +2491,16 @@ mod tests {
         }
         assert_eq!(card_title("/short/name.txt"), "/short/name.txt");
         assert!(card_title(&format!("Notes {}", "x".repeat(300))).starts_with("Notes "));
+    }
+
+    #[test]
+    fn window_cards_keep_complete_graphemes_at_both_ends() {
+        assert_eq!(card_label("Quick 👩🏽‍💻 note", 9), "Quick");
+        assert_eq!(card_label("A 🇨🇳 🇧🇷", 6), "A 🇨🇳");
+        assert_eq!(card_label("Ab\u{202e}c\u{2069}d", 5), "Abcd");
+        let file = "x".repeat(197);
+        let path = format!("/{}👩🏽‍💻{file}", "folder/".repeat(80));
+        assert_eq!(card_title(&path), format!("/…{file}"));
     }
 
     #[test]

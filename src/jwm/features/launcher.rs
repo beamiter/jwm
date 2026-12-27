@@ -22,7 +22,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::search_terms::lowercase_key;
+use super::search_terms::{directional_control, grapheme_tail, lowercase_key, pop_grapheme};
 use super::window_query::{WindowField, WindowTerm, window_terms};
 use crate::backend::api::LauncherScope;
 use crate::backend::compositor_common::row_icons::WINDOW_ROW_GLYPH;
@@ -699,17 +699,8 @@ impl AgentEntry {
             ellipsize(&one_line(&self.provider), 8),
             {
                 let pane = one_line(&self.pane_id);
-                if pane.chars().count() > 10 {
-                    format!(
-                        "…{}",
-                        pane.chars()
-                            .rev()
-                            .take(8)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<String>()
-                    )
+                if pane.chars().nth(10).is_some() {
+                    format!("…{}", grapheme_tail(&pane, 8))
                 } else {
                     pane
                 }
@@ -1397,6 +1388,28 @@ pub(super) fn rank_rows_with_controls<'a, T>(
     rows
 }
 
+/// Truncating a path hides the distinguishing filename on short lists
+/// and in the details pane. Lead with the leaf and retain the nearest
+/// directories. Matching and activation always use the original entry.
+pub(super) fn window_heading(title: &str, budget: usize) -> std::borrow::Cow<'_, str> {
+    let path = title.trim();
+    if (path.starts_with('/') || path.starts_with("~/"))
+        && let Some((parent, name)) = path.rsplit_once('/')
+        && !matches!(parent, "" | "~")
+        && !name.trim().is_empty()
+    {
+        let room = budget.saturating_sub(name.chars().take(budget).count() + 3);
+        if room < 2 {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        if parent.chars().nth(room).is_none() {
+            return format!("{name} · {parent}").into();
+        }
+        return format!("{name} · …{}", grapheme_tail(parent, room - 1)).into();
+    }
+    title.into()
+}
+
 /// One window row: a marker, what the window calls itself, and where it is
 /// when that is not "right here".
 ///
@@ -1405,6 +1418,7 @@ pub(super) fn rank_rows_with_controls<'a, T>(
 pub fn window_row(entry: &WindowEntry) -> String {
     let title = one_line(&entry.title);
     let class = one_line(&entry.class);
+    let title = window_heading(&title, MAX_TITLE_CHARS);
     let name = ellipsize(
         if title.is_empty() { &class } else { &title },
         MAX_TITLE_CHARS,
@@ -1452,17 +1466,28 @@ pub fn window_row(entry: &WindowEntry) -> String {
 /// notifications module collapses control characters for the same reason.
 fn one_line(text: &str) -> String {
     text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .filter(|&ch| !directional_control(ch))
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect::<String>()
         .trim()
         .to_string()
 }
 
 fn ellipsize(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
+    if limit == 0 {
+        return String::new();
     }
-    let mut out: String = text.chars().take(limit - 1).collect();
+    let Some((end, _)) = text.char_indices().nth(limit) else {
+        return text.to_string();
+    };
+    let mut out = text[..end].to_owned();
+    pop_grapheme(&mut out);
     out.push('\u{2026}');
     out
 }
@@ -3094,6 +3119,45 @@ mod tests {
         let entry = window(1, "Firefox — GitHub", "Firefox");
         let row = window_row(&entry);
         assert_eq!(row.matches("Firefox").count(), 1, "{row}");
+    }
+
+    #[test]
+    fn path_titles_keep_the_filename_and_neighboring_directory_first() {
+        let parent = format!("/home/shared/{}/results", "folder/".repeat(90));
+        let path = format!("{parent}/report-1.txt");
+        let entry = window(1, &path, "Editor");
+        let row = window_row(&entry);
+        assert!(row.starts_with(&format!("{WINDOW_ROW_GLYPH}report-1.txt · …")));
+        assert!(row.contains("/results"));
+        assert_ne!(
+            row,
+            window_row(&window(2, &format!("{parent}/report-2.txt"), "Editor"))
+        );
+        assert_eq!(entry.title, path);
+        assert_eq!(window_heading("~/work/draft", 48), "draft · ~/work");
+        assert_eq!(window_heading("~/work/draft", 14), "draft · ~/work");
+        for title in [
+            "/",
+            "~/project",
+            "/tmp/folder/",
+            "Editor · /home/note",
+            "https://example.test/guide",
+        ] {
+            assert_eq!(window_heading(title, 48), title);
+        }
+    }
+
+    #[test]
+    fn short_labels_stop_before_partial_emoji_accents_and_flags() {
+        for glyph in ["👩🏽‍💻", "e\u{301}", "🇨🇳"] {
+            let label = format!("Title {glyph} extra");
+            for cut in 1..=glyph.chars().count() {
+                assert_eq!(ellipsize(&label, 6 + cut), "Title …");
+                assert_eq!(grapheme_tail(&label, 6 + cut - 1), " extra");
+            }
+        }
+        let title = "e\u{301}\u{202e}ditor\u{2069}\u{2028}Draft";
+        assert_eq!(one_line(title), "e\u{301}ditor Draft");
     }
 
     #[test]

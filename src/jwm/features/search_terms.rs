@@ -34,6 +34,35 @@ pub(super) fn pop_grapheme(text: &mut String) -> bool {
     true
 }
 
+/// A suffix of at most `limit` code points, keeping whole displayed
+/// characters. Titles and IDs can share a long prefix but differ at the end.
+pub(super) fn grapheme_tail(text: &str, mut limit: usize) -> &str {
+    let mut start = text.len();
+    for (at, cluster) in text.grapheme_indices(true).rev() {
+        let Some(left) = limit.checked_sub(cluster.chars().count()) else {
+            break;
+        };
+        start = at;
+        limit = left;
+        if limit == 0 {
+            break;
+        }
+    }
+    &text[start..]
+}
+
+/// Strip formatting controls from display copies only. Never change the
+/// underlying title, path, command or text offered to the clipboard.
+pub(super) fn directional_control(ch: char) -> bool {
+    matches!(ch,
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Term<'a, F> {
     pub(super) field: Option<F>,
