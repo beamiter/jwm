@@ -1,5 +1,5 @@
-//! Transfer estimates use byte counts, bytes per second and seconds.
-//! There is no network access or implicit choice of line speed.
+//! Constant-rate calculations for distances and data transfers.
+//! Both quantities and the output unit must be explicit.
 
 use super::super::{format_conversion, tokenize};
 use super::{CalculationDetails, Dimension, QueryMode, Tokens, UNITS, Unit, quantity};
@@ -56,21 +56,18 @@ pub(super) fn data_unit(name: &str) -> Option<Unit> {
     })
 }
 
-pub(super) struct Transfer<'a> {
+pub(super) struct RateQuery<'a> {
     first: &'a str,
     second: &'a str,
-    left: Dimension,
-    right: Dimension,
-    heading: &'static str,
 }
 
-impl<'a> Transfer<'a> {
+impl<'a> RateQuery<'a> {
     pub(super) fn parse(text: &'a str, target: Dimension) -> Option<Self> {
         use Dimension::*;
-        let (separator, chinese, left, right, heading) = match target {
-            Time => (" at ", "按", Storage, DataRate, "Transfer time"),
-            Storage => (" for ", "持续", DataRate, Time, "Transferred data"),
-            DataRate => (" over ", "用时", Storage, Time, "Average data rate"),
+        let (separator, chinese) = match target {
+            Time => (" at ", "按"),
+            Storage | Length => (" for ", "持续"),
+            DataRate | Speed => (" over ", "用时"),
             _ => return None,
         };
         let (first, second) = text
@@ -79,9 +76,6 @@ impl<'a> Transfer<'a> {
         Some(Self {
             first,
             second: second.trim(),
-            left,
-            right,
-            heading,
         })
     }
 
@@ -92,12 +86,33 @@ impl<'a> Transfer<'a> {
         target: Unit,
         explain: bool,
     ) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
-        let (a, left) = quantity(self.first, start, tokens, self.left)?;
-        let (tokens, start) = tokenize(self.second).ok_or(UNITS)?;
-        let (b, right) = quantity(self.second, start, tokens, self.right)?;
-        let multiply = target.dimension == Dimension::Storage;
+        use Dimension::*;
+        let (second_tokens, second_start) = tokenize(self.second).ok_or(UNITS)?;
+        // Only a time target is shared. The rate must be a single unit,
+        // whereas the first operand may contain mixed lengths or sizes.
+        let (first_dim, second_dim, heading) = match target.dimension {
+            Time if super::unit(self.second[second_start..].trim())
+                .is_some_and(|u| u.dimension == Speed) =>
+            {
+                (Length, Speed, "Travel time")
+            }
+            Time => (Storage, DataRate, "Transfer time"),
+            Length => (Speed, Time, "Distance"),
+            Speed => (Length, Time, "Average speed"),
+            Storage => (DataRate, Time, "Transferred data"),
+            DataRate => (Storage, Time, "Average data rate"),
+            _ => return Err(UNITS),
+        };
+        let (a, left) = quantity(self.first, start, tokens, first_dim)?;
+        let (b, right) = quantity(self.second, second_start, second_tokens, second_dim)?;
+        let multiply = matches!(target.dimension, Storage | Length);
+        let travel = matches!(first_dim, Length | Speed);
         if a < 0.0 || b < 0.0 || (!multiply && b == 0.0) {
-            return Err("Check transfer size, rate and duration");
+            return Err(if travel {
+                "Check distance, speed and duration"
+            } else {
+                "Check transfer size, rate and duration"
+            });
         }
         let combine = |x: f64| if multiply { x * b } else { x / b };
         let raw = combine(a);
@@ -115,14 +130,10 @@ impl<'a> Transfer<'a> {
         // Evaluate each equivalent directly from the operands. Passing
         // through rounded minutes can turn an exact 80 s into ≈ 80 s.
         let value_for = |to: &Unit| {
-            let scale = if multiply {
-                left.scale * right.scale / to.scale
-            } else {
-                left.scale / (right.scale * to.scale)
-            };
-            let value = amount * (scale / shift);
+            let (numerator, denominator) = scales(&left, &right, to);
+            let value = amount * ((numerator / denominator) / shift);
             if value >= f64::MAX {
-                return upper_limit(a, b, &left, &right, to);
+                return upper_limit(a, b, multiply, numerator, denominator);
             }
             if !value.is_finite() || (value == 0.0 && a != 0.0 && b != 0.0) {
                 return Err("Result out of range");
@@ -142,8 +153,13 @@ impl<'a> Transfer<'a> {
             ];
             super::append_equivalents(&mut lines, target.symbol, &target, value_for);
             CalculationDetails {
-                heading: self.heading,
-                caption: "Constant rate, no overhead".into(),
+                heading,
+                caption: if travel {
+                    "Distance = speed × time"
+                } else {
+                    "Constant rate, no overhead"
+                }
+                .into(),
                 lines,
             }
         });
@@ -157,27 +173,43 @@ impl<'a> Transfer<'a> {
     }
 }
 
-// Rounding the quantity and the unit ratio separately can put a result
-// on the wrong side of the last finite float. Only at that boundary,
-// compare to the overflow midpoint (1 - 2^-54) * 2^1024. Scale both
-// sides down by 2^128 and keep the residual of the product or quotient.
-fn upper_limit(a: f64, b: f64, left: &Unit, right: &Unit, to: &Unit) -> Result<f64, &'static str> {
+// Keep numerator and denominator separate until the last division.
+// Travel uses tenths of a millimetre, milliseconds and distance per
+// hour. All supported lengths and speeds are integral in these units,
+// including inches, mph and knots. This also avoids an extra rounding
+// when dividing e.g. a distance in kilometres by a speed in km/h.
+fn scales(left: &Unit, right: &Unit, to: &Unit) -> (f64, f64) {
+    use Dimension::*;
+    const HOUR_MS: f64 = 3_600_000.;
+    let length = |u: &Unit| (u.scale * 10_000.).round();
+    let speed = |u: &Unit| (u.scale * 36_000_000.).round();
+    let millis = |u: &Unit| u.scale * 1000.;
+    match to.dimension {
+        Length => (speed(left) * millis(right), HOUR_MS * length(to)),
+        Speed => (length(left) * HOUR_MS, millis(right) * speed(to)),
+        Time if right.dimension == Speed => (length(left) * HOUR_MS, speed(right) * millis(to)),
+        Storage => (left.scale * millis(right), to.scale * 1000.),
+        _ => (left.scale * 1000., (right.scale * 1000.) * to.scale),
+    }
+}
+
+// Compare to the overflow midpoint (1 - 2^-54) * 2^1024 only at the
+// upper limit. Keep the residual of the scaled product or quotient.
+fn upper_limit(
+    a: f64,
+    b: f64,
+    multiply: bool,
+    numerator: f64,
+    denominator: f64,
+) -> Result<f64, &'static str> {
     let x = a * 2.0_f64.powi(-128);
-    // Express time in milliseconds so the ratio has binary-exact terms.
-    let (amount, residual, numerator, denominator) = if to.dimension == Dimension::Storage {
+    let (amount, residual) = if multiply {
         let product = x * b;
-        let rate_time = left.scale * (right.scale * 1000.0);
-        (
-            product,
-            x.mul_add(b, -product),
-            rate_time,
-            to.scale * 1000.0,
-        )
+        (product, x.mul_add(b, -product))
     } else {
         let quotient = x / b;
         let remainder = (-quotient).mul_add(b, x);
-        let rate_time = (right.scale * 1000.0) * to.scale;
-        (quotient, remainder / b, left.scale * 1000.0, rate_time)
+        (quotient, remainder / b)
     };
     let bound = denominator * 2.0_f64.powi(1024 - 128);
     let difference = amount.mul_add(numerator, -bound) + residual * numerator;
@@ -233,6 +265,95 @@ mod tests {
             );
             assert!(details.unwrap().lines.len() <= 4);
         }
+    }
+
+    #[test]
+    fn journeys_use_compatible_lengths_speeds_and_durations() {
+        for (query, expected, unit, heading) in [
+            ("150 km at 60 km/h to min", "150", "min", "Travel time"),
+            ("1 mi at 60 mph to s", "60", "s", "Travel time"),
+            ("1 km 500 m at 5 m/s in min", "5", "min", "Travel time"),
+            ("１８５２米按１节转秒", "3600", "s", "Travel time"),
+            ("90 km/h for 1h30min to km", "135", "km", "Distance"),
+            ("1 ft/s for 250ms to in", "3", "in", "Distance"),
+            ("2 mph for 30min to m", "1609.344", "m", "Distance"),
+            (
+                "８０公里每小时持续１小时１５分转公里",
+                "100",
+                "km",
+                "Distance",
+            ),
+            ("5 km over 25min to km/h", "12", "km/h", "Average speed"),
+            (
+                "＝５公里用时２５分钟转公里／小时",
+                "12",
+                "km/h",
+                "Average speed",
+            ),
+            ("(1+2) mi over 1h30min to mph", "2", "mph", "Average speed"),
+            ("0 m over 1 ms to kn", "0", "kn", "Average speed"),
+            ("1e308 m at 1e308 m/s to s", "1", "s", "Travel time"),
+            ("1e308 m/s for 1000ms to m", "1e308", "m", "Distance"),
+        ] {
+            let (mode, details) = parse_for_panel(query);
+            assert_eq!(mode, parse_query(query));
+            let QueryMode::Conversion {
+                value,
+                unit: symbol,
+            } = mode
+            else {
+                panic!("expected conversion for {query}: {mode:?}");
+            };
+            assert_eq!(format_conversion(value), expected, "{query}");
+            assert_eq!(unit, symbol);
+            let details = details.unwrap();
+            assert_eq!(details.heading, heading);
+            assert_eq!(details.caption, "Distance = speed × time");
+        }
+        let (_, details) = parse_for_panel("avg(60,120) km/h for 1h30min to km");
+        assert_eq!(
+            details.unwrap().lines[..3],
+            ["90 km/h", "× 1.5 h", "= 135000 m"]
+        );
+    }
+
+    #[test]
+    fn invalid_journeys_never_mix_data_with_distance_or_copy_partial_results() {
+        for query in [
+            "1 km at 0 mph to s",
+            "1 mi at 3 MB/s to h",
+            "1 GB at 2 m/s to min",
+            "5 km over 0min to km/h",
+            "5 km over 1h to Mbps",
+            "100 MB over 1s to mph",
+            "1 km/h for 2 min to MB",
+            "5 Mbps for 1 min to m",
+            "1 km for 1h to mph",
+            "-1 m at 1 m/s to s",
+            "1 m/s for -1h to km",
+            "1 ft/s for 1 h 1 h to ft",
+            "5 km over 20 to mph",
+            "1 m at 1 m/s at 1 m/s to s",
+            "1 km at mph to s",
+            "1e308 km over 1e-308s to mph",
+            "1e-300 mm at 1e300 mph to wk",
+        ] {
+            assert!(
+                matches!(parse_query(query), QueryMode::Search(_)),
+                "{query}"
+            );
+            assert!(
+                matches!(
+                    parse_query(&format!("={query}")),
+                    QueryMode::CalculatorHint(_)
+                ),
+                "{query}"
+            );
+        }
+        assert!(matches!(
+            parse_query("apps:5 km over 25min to km/h"),
+            QueryMode::Apps(_)
+        ));
     }
 
     #[test]

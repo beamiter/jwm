@@ -163,8 +163,8 @@ pub(super) fn convert(
         .find_map(|separator| normalized.rsplit_once(*separator))
         .ok_or(CALCULATOR_EXAMPLE)?;
     let to = unit(destination.trim()).ok_or(UNITS)?;
-    if let Some(transfer) = transfer::Transfer::parse(source, to.dimension) {
-        return transfer.solve(unit_start, tokens, to, explain);
+    if let Some(query) = transfer::RateQuery::parse(source, to.dimension) {
+        return query.solve(unit_start, tokens, to, explain);
     }
     let (input, from) = quantity(source, unit_start, tokens, to.dimension)?;
     let value = convert_value(input, &from, &to)?;
