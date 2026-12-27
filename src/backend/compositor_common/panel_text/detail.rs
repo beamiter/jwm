@@ -150,7 +150,17 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
     let category = render(heading_text, small, inner / 2, ui.item_ink);
     let remaining =
         inner.saturating_sub((category.1 as f32 / scale + DOT_SLOT + 12.).ceil() as u32);
-    let caption = render(&detail.caption, small, remaining, ui.hint_ink);
+    // A suggested color puts its final ratio at the end of the caption.
+    // Drop the comparison before losing that ratio on narrow split panes.
+    let caption = if let Some(crate::backend::api::CalculatorVisual::Contrast(answer)) =
+        &overlay.calculator_visual
+        && answer.suggested_from.is_some()
+        && font::measure_ui_text_width(&detail.caption, desc, small) > remaining
+    {
+        render(&answer.result(), small, remaining, ui.hint_ink)
+    } else {
+        render(&detail.caption, small, remaining, ui.hint_ink)
+    };
     if let Some(preview) = &detail.clipboard {
         // Each label has its own slot. A hover only repaints the underlying
         // choice control, leaving the transparent text textures intact.
