@@ -116,6 +116,9 @@ pub struct LaunchEntry {
     /// never during the scan, so a theme walk cannot slow the catalog worker
     /// down by a directory read per entry.
     pub icon: Option<String>,
+    /// A desktop file may have a non-UTF-8 or oversized ID. Its applications
+    /// still belong to the desktop catalog, even without a usable ID.
+    from_desktop_file: bool,
     /// Exact desktop app ID (without .desktop) and optional explicit X11 class.
     pub(crate) desktop_id: Option<String>,
     pub(crate) startup_wm_class: Option<String>,
@@ -136,7 +139,7 @@ impl LaunchEntry {
         icon: Option<String>,
         search: String,
     ) -> Self {
-        let sort_key = name.to_lowercase();
+        let sort_key = lowercase_key(&name);
         Self {
             name,
             display_name: None,
@@ -144,6 +147,7 @@ impl LaunchEntry {
             command,
             terminal,
             icon,
+            from_desktop_file: false,
             desktop_id: None,
             startup_wm_class: None,
             search: compose_key(search),
@@ -3702,7 +3706,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard · type:link guide",
+            } => "Search clipboard · type:link guide · pos:<=5 lines:1",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
                 ..
@@ -7300,11 +7304,13 @@ impl SystemUiState {
                         "↑/↓ select a result   Ctrl+Tab scope   Esc close".into()
                     } else if let Some(QueryMode::Windows(ref needle)) = mode {
                         if self.launcher_shortcuts_enabled() {
-                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance:   tag:2 screen:0 is:floating".into()
+                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance:   tag:1,3 screen:0 is:floating".into()
                         } else {
                             super::window_query::filter_hint(needle)
                                 .unwrap_or_else(|| r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into())
                         }
+                    } else if matches!(mode, Some(QueryMode::Apps(_) | QueryMode::Pinned(_))) && matches.is_empty() {
+                        "Try name:editor -beta   alias:photo   is:desktop or is:path   Ctrl+U clear".into()
                     } else if self.selected_launcher_control().is_some() {
                         "Enter or Ctrl+1–9 show in Control Center   Ctrl+Tab scope   Esc close".into()
                     } else if let Some(LauncherRow::App(index)) = matches.get(*selected)
@@ -8349,7 +8355,7 @@ fn scan_desktop_dir(
             let search = format!("{} {}", label.to_lowercase(), exec.to_lowercase());
             let mut entry = LaunchEntry::new(name, command, terminal, icon, search);
             if label != entry.name {
-                entry.sort_key = label.to_lowercase();
+                entry.sort_key = lowercase_key(&label);
                 entry.display_name = Some(label);
             }
             entry.description = comment.map(|(_, raw)| {
@@ -8357,6 +8363,7 @@ fn scan_desktop_dir(
                 launcher_results::detail_line(value.trim(), 160)
             });
             entry.aliases = aliases;
+            entry.from_desktop_file = true;
             entry.desktop_id = desktop_id;
             entry.startup_wm_class = startup_wm_class;
             entries.push(entry);
@@ -13285,6 +13292,39 @@ mod tests {
     }
 
     #[test]
+    fn launcher_source_filters_do_not_depend_on_a_utf8_desktop_id() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let file = std::ffi::OsStr::from_bytes(b"edit-\xff.desktop");
+        fs::write(
+            root.path().join(file),
+            "[Desktop Entry]\nName=Editor\nExec=edit\n",
+        )
+        .unwrap();
+        let mut entries = Vec::new();
+        scan_desktop_dir(
+            root.path(),
+            &mut entries,
+            &mut HashSet::new(),
+            &mut ApplicationScanBudget::default(),
+            &[],
+        );
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].desktop_id.is_none());
+        let mut state = launcher_with(&[], "");
+        state.set_launcher_entries(entries.into());
+        for ch in "apps: is:desktop".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.selected_launch().unwrap().id, "Editor");
+        state.clear_search_query();
+        for ch in "apps: is:path".chars() {
+            state.push_char(ch);
+        }
+        assert!(state.selected_launch().is_none());
+    }
+
+    #[test]
     fn launcher_displays_and_expands_translations_without_changing_history_ids() {
         let root = std::env::temp_dir().join(format!(
             "jwm-desktop-translations-{}-{:016x}",
@@ -13308,7 +13348,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
         assert_eq!(entries[0].sort_key, "éditeur %k");
         let entries: Arc<[LaunchEntry]> = entries.into();
-        for query in ["éditeur", "e\u{301}diteur", "original", "writer"] {
+        for query in [
+            "éditeur",
+            "e\u{301}diteur",
+            "original",
+            "writer",
+            "apps: name:e\u{301}diteur alias:writer",
+        ] {
             let mut state = launcher_with(&[], "");
             state.set_launcher_entries(Arc::clone(&entries));
             for ch in query.chars() {
@@ -14905,6 +14951,33 @@ Keywords=action-only;
         assert_eq!(launcher.search_query().unwrap(), format!("/{query}"));
         assert!(launcher.set_launcher_scope(LauncherScope::All));
         assert_eq!(launcher.search_query(), Some(query.as_str()));
+    }
+
+    #[test]
+    fn launcher_app_filters_never_retarget_a_removed_pin_or_an_incomplete_edit() {
+        let mut state = launcher_with(&[("Editor", false), ("Edit beta", false)], "");
+        for ch in "apps: is:unpinned name:edit".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.overlay_parts().items.len(), 2);
+        assert!(state.toggle_launcher_pin(Some(1), |_| Ok(())).unwrap());
+        assert_eq!(state.overlay_parts().items, ["Edit beta"]);
+        assert!(state.selected_launch().is_none());
+        state.move_selection(1);
+        assert_eq!(state.selected_launch().unwrap().id, "Edit beta");
+        for ch in " -name:".chars() {
+            state.push_char(ch);
+        }
+        assert!(state.selected_launch().is_none());
+        assert!(state.launcher_command().is_none());
+        assert_eq!(state.visible_row_target(0), None);
+        assert_eq!(state.select_launcher_shortcut(0), None);
+        assert!(state.overlay_parts().hint.contains("name:editor"));
+        assert!(!state.toggle_launcher_pin(None, |_| unreachable!()).unwrap());
+        for ch in "draft".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.selected_launch().unwrap().id, "Edit beta");
     }
 
     #[test]

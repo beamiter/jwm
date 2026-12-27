@@ -6,6 +6,9 @@
 //! over usage counts, one over the query itself — so both live here, pure and
 //! tested, rather than tangled into the panel that draws them.
 
+mod app_filter;
+pub(super) use app_filter::AppFields;
+use app_filter::AppFilter;
 mod clock;
 mod contrast;
 mod conversion;
@@ -602,8 +605,7 @@ pub struct AppCandidate<'a> {
     /// Lowercased name and command, the haystack the entry already keeps.
     pub search: &'a str,
     pub aliases: &'a [String],
-    /// Precomputed case-insensitive display-name key used only as the final
-    /// deterministic tie-breaker. Borrowing it keeps sorting allocation-free.
+    /// Lowercase, NFC display name for name filters and stable tie-breaking.
     pub sort_key: &'a str,
     /// This entry's frecency, looked up by the caller.
     pub usage: u32,
@@ -611,6 +613,17 @@ pub struct AppCandidate<'a> {
     pub pin_order: Option<usize>,
     /// A visible desktop entry, rather than an executable discovered on PATH.
     pub desktop: bool,
+}
+
+impl<'a> AppCandidate<'a> {
+    fn fields(&self) -> AppFields<'a> {
+        AppFields {
+            search: self.search,
+            aliases: self.aliases,
+            name: self.sort_key,
+            desktop: self.desktop,
+        }
+    }
 }
 
 /// An explicitly registered terminal session. Status comes from the provider,
@@ -1165,9 +1178,9 @@ pub fn rank_rows(
         apps,
         windows,
         &[],
-        |app| (app.search, app.aliases),
+        AppCandidate::fields,
         |app| app.pin_order,
-        |app| (app.usage, app.desktop, app.sort_key),
+        |app| app.usage,
     )
 }
 
@@ -1179,9 +1192,9 @@ pub(super) fn rank_rows_with_controls<'a, T>(
     apps: &'a [T],
     windows: &[WindowEntry],
     controls: &[super::system_ui::LauncherControl],
-    fields: impl Fn(&'a T) -> (&'a str, &'a [String]),
+    fields: impl Fn(&'a T) -> AppFields<'a>,
     pin_order: impl Fn(&T) -> Option<usize>,
-    preference: impl Fn(&'a T) -> (u32, bool, &'a str),
+    usage: impl Fn(&T) -> u32,
 ) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
         QueryMode::Answer(_)
@@ -1206,13 +1219,24 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         QueryMode::Search(needle) => (needle.as_str(), true, !needle.is_empty()),
     };
 
-    let (text, filters) = if matches!(mode, QueryMode::Windows(_)) {
-        let Some(parsed) = WindowFilter::ranked(needle) else {
-            return Vec::new();
-        };
-        parsed
-    } else {
-        (needle.into(), WindowFilter::default())
+    let mut filters = WindowFilter::default();
+    let mut app_filter = AppFilter::default();
+    let text = match mode {
+        QueryMode::Windows(_) => {
+            let Some((words, parsed)) = WindowFilter::ranked(needle) else {
+                return Vec::new();
+            };
+            filters = parsed;
+            words
+        }
+        QueryMode::Apps(_) | QueryMode::Pinned(_) => {
+            let Some((words, parsed)) = AppFilter::ranked(needle) else {
+                return Vec::new();
+            };
+            app_filter = parsed;
+            words
+        }
+        _ => needle.into(),
     };
     let query = SearchQuery::new(&text);
     let ranked_windows = if want_windows {
@@ -1224,19 +1248,24 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         Vec::new()
     };
 
-    let app_score = |app| {
-        if needle.is_empty() {
+    let app_score = |entry: AppFields<'_>| {
+        if !app_filter.matches(entry) {
+            return None;
+        }
+        if text.is_empty() {
             return Some(MatchScore::Subsequence(0));
         }
-        let (search, aliases) = fields(app);
-        query.app_score(search, aliases)
+        query.app_score(entry.search, entry.aliases)
     };
     if matches!(mode, QueryMode::Pinned(_)) {
         // In the manually arranged list a query only filters. Keep the
         // stored order even when two names have different match scores.
+        if !app_filter.matches_pin(true) {
+            return Vec::new();
+        }
         let pinned = apps.iter().enumerate().filter_map(|(index, app)| {
             let slot = pin_order(app)?;
-            app_score(app)?;
+            app_score(fields(app))?;
             Some((slot, index))
         });
         return best_matches(pinned)
@@ -1247,14 +1276,18 @@ pub(super) fn rank_rows_with_controls<'a, T>(
     let prefer_desktop = needle.is_empty() && matches!(mode, QueryMode::Search(_));
     let ranked_apps = if want_apps {
         best_matches(apps.iter().enumerate().filter_map(|(index, app)| {
-            let score = app_score(app)?;
-            let (usage, desktop, name) = preference(app);
+            let entry = fields(app);
+            let score = app_score(entry)?;
+            let pinned = pin_order(app).is_some();
+            if !app_filter.matches_pin(pinned) {
+                return None;
+            }
             let rank = (
                 Reverse(score),
-                pin_order(app).is_none(),
-                Reverse(usage),
-                prefer_desktop && !desktop,
-                name,
+                !pinned,
+                Reverse(usage(app)),
+                prefer_desktop && !entry.desktop,
+                entry.name,
             );
             Some((rank, index))
         }))
@@ -2455,6 +2488,95 @@ mod tests {
     }
 
     #[test]
+    fn app_fields_separate_display_labels_commands_and_individual_aliases() {
+        let aliases = [
+            "photo library".to_owned(),
+            "相册".to_owned(),
+            "beta".to_owned(),
+        ];
+        let apps = [
+            AppCandidate {
+                aliases: &aliases,
+                ..app("café studio /opt/editor --open", "café studio", 3)
+            },
+            app("editor studio edit", "editor studio", 0),
+            AppCandidate {
+                desktop: false,
+                ..app("editor", "editor", 10)
+            },
+        ];
+        let search = |query| rank_rows(&parse_query(query), &apps, &[]);
+        for query in [
+            r#"apps: name:"Café Studio" alias:photo"#,
+            "应用：名称：Cafe\u{301} 关键词：相册 状态：桌面",
+            "apps: is:desktop -name:editor edt",
+            "apps: “photo library” -is:path",
+            "apps: alias:beta -name:beta",
+            "应用：别名：相册 －状态：命令",
+            "apps: \"/opt/editor --open\"",
+        ] {
+            assert_eq!(search(query), [LauncherRow::App(0)], "{query}");
+        }
+        assert_eq!(
+            search("apps: name:editor is:desktop -alias:beta"),
+            [LauncherRow::App(1)]
+        );
+        assert_eq!(
+            search("应用：状态：命令 名称：editor"),
+            [LauncherRow::App(2)]
+        );
+        for query in [
+            "apps: name:photo",
+            "apps: alias:editor",
+            "apps: \"studio /opt\"",
+            "apps: \"library 相册\"",
+            "apps: is:desktop is:path",
+            "apps: -is:des",
+            "apps: alias:",
+            "apps: name:“café",
+            "apps: -",
+        ] {
+            assert!(search(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn app_conditions_precede_the_limit_and_preserve_manual_pin_order() {
+        let mut apps = vec![app("studio", "studio", 20); MAX_RESULTS + 2];
+        apps[0].pin_order = Some(1);
+        apps[MAX_RESULTS].pin_order = Some(0);
+        apps[MAX_RESULTS + 1].desktop = false;
+        let search = |query| rank_rows(&parse_query(query), &apps, &[]);
+        assert_eq!(search("apps:is:path"), [LauncherRow::App(MAX_RESULTS + 1)]);
+        assert_eq!(
+            search("apps: is:pinned"),
+            [LauncherRow::App(0), LauncherRow::App(MAX_RESULTS)]
+        );
+        assert_eq!(
+            search("收藏：状态：桌面 -name:beta"),
+            [LauncherRow::App(MAX_RESULTS), LauncherRow::App(0)]
+        );
+        assert!(search("pinned:-is:pinned").is_empty());
+        assert_eq!(search("apps:is:unpinned").len(), MAX_RESULTS);
+    }
+
+    #[test]
+    fn only_explicit_app_scopes_interpret_app_conditions() {
+        let apps = [app("is:path", "is:path", 0), app("url:demo", "url:demo", 0)];
+        for query in ["is:path", "apps:\"is:path\""] {
+            assert_eq!(
+                rank_rows(&parse_query(query), &apps, &[])[0],
+                LauncherRow::App(0)
+            );
+        }
+        assert_eq!(
+            rank_rows(&parse_query("apps:url:demo"), &apps, &[]),
+            [LauncherRow::App(1)]
+        );
+        assert!(rank_rows(&parse_query("apps:is:path"), &apps, &[]).is_empty());
+    }
+
+    #[test]
     fn launcher_only_reads_preferences_needed_to_rank_matching_apps() {
         let aliases = ["画板".to_owned()];
         let apps = [
@@ -2468,6 +2590,10 @@ mod tests {
         ];
         for (query, pins, history) in [
             ("apps:missing", 0, 0),
+            ("apps:name:missing", 0, 0),
+            ("apps:is:path", 0, 0),
+            ("apps:alias:画板 is:unpinned", 1, 0),
+            ("apps:is:pinned", 3, 1),
             ("应用：画板 paint", 1, 1),
             ("pinned:画板", 3, 0),
             ("windows:paint", 0, 0),
@@ -2481,14 +2607,14 @@ mod tests {
                 &apps,
                 &[],
                 &[],
-                |app| (app.search, app.aliases),
+                AppCandidate::fields,
                 |app| {
                     pin_reads.set(pin_reads.get() + 1);
                     app.pin_order
                 },
                 |app| {
                     history_reads.set(history_reads.get() + 1);
-                    (app.usage, app.desktop, app.sort_key)
+                    app.usage
                 },
             );
             assert_eq!(rows, rank_rows(&mode, &apps, &[]), "{query}");

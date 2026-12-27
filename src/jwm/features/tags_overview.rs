@@ -1503,7 +1503,7 @@ mod tests {
 
     #[test]
     fn workspace_filters_limit_multitag_copies_and_follow_the_selected_monitor() {
-        use crate::backend::common_define::Mods;
+        use crate::backend::common_define::{Mods, keys};
 
         let mut backend = LockSpyBackend::new();
         let mut jwm = jwm_on_two_monitors(&mut backend);
@@ -1541,6 +1541,22 @@ mod tests {
         let grid = jwm.features.system_ui.tags_overview().unwrap();
         assert_eq!(grid.workspace_heading(), "0 workspaces");
         assert!(!grid.has_workspace_match());
+
+        // The windows live on tags 2 and 3. A trailing comma must leave
+        // no target, and completing the list should show only tag 3.
+        assert!(jwm.edit_workspace_search(&mut backend, keys::KEY_u, Mods::CONTROL));
+        for ch in "screen:other is:urgent,minimized tag:1,".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert!(!grid.has_workspace_match());
+        assert!(jwm.edit_workspace_search(&mut backend, '3' as u32, Mods::empty()));
+        assert_eq!(choice(&jwm), (left, 2));
+        for ch in ",2".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(grid.workspace_heading(), "2 workspaces");
     }
 
     #[test]

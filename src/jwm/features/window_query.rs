@@ -281,24 +281,9 @@ impl<'a> WindowFilter<'a> {
     /// The launcher ranks ordinary words. Quotes, exclusions and named
     /// fields stay strict, just like every term in the three live pickers.
     pub(super) fn ranked(needle: &'a str) -> Option<(Cow<'a, str>, Self)> {
-        let terms = window_terms(needle)?;
-        let strict = |term: &WindowTerm<'_>| term.field.is_some() || term.excluded || term.quoted;
         let mut filter = Self::default();
-        if !terms.iter().any(strict) {
-            return Some((needle.into(), filter));
-        }
-        let mut text = String::new();
-        for term in terms {
-            if strict(&term) {
-                filter.push(term)?;
-            } else {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(term.value);
-            }
-        }
-        Some((text.into(), filter))
+        let text = super::search_terms::ranked(needle, window_field, |term| filter.push(term))?;
+        Some((text, filter))
     }
 
     pub(super) fn matches(
@@ -365,16 +350,10 @@ impl<'a> LiveFilter<'a> {
     /// grid only show its copies on the explicitly requested workspaces.
     pub(super) fn workspace_mask(&self) -> u32 {
         let Some(filter) = &self.filter else { return 0 };
-        let mut requested = 0;
-        for condition in &filter.conditions {
-            if let Condition::Tag {
-                bit,
-                required: true,
-            } = *condition
-            {
-                requested |= bit;
-            }
-        }
+        let requested = filter
+            .conditions
+            .iter()
+            .fold(0, |mask, condition| mask | condition.requested_tags());
         if requested == 0 { u32::MAX } else { requested }
     }
 
@@ -413,6 +392,13 @@ mod tests {
             ("-状态：画", "Try -状态：画中画"),
             ("-屏幕：当", "Try -屏幕：当前"),
             ("标题：浮动 -screen:o", "Try -screen:other"),
+            (
+                "-is:urgent,m",
+                "Try -is:urgent,minimized   or -is:urgent,maximized",
+            ),
+            ("状态：紧急，画", "Try 状态：紧急，画中画"),
+            ("-屏幕：０、当", "Try -屏幕：０、当前"),
+            ("tag:1,", "Try tag:1,2   or tag:1,3"),
             (r#"title:"状态：浮" is:u"#, "Try is:urgent"),
         ] {
             assert_eq!(
@@ -425,6 +411,8 @@ mod tests {
             "title:is:",
             r#"title:"draft is:"#,
             "class:editor -is:minimized",
+            "tag:1,2 -is:urgent,sticky screen:current,2",
+            r#""is:urgent,""#,
             "tag:3",
             "screen:0",
             "https:",
@@ -501,6 +489,17 @@ mod tests {
         };
         for (query, expected) in [
             ("screen:１２ tag:2 tag:３ -is:sticky is:visible", true),
+            ("tag:1,2 screen:current,12 is:sticky,minimized,urgent", true),
+            ("工作区：１、３ 屏幕：当前，１２ 状态：平铺、最大化", true),
+            ("tag:2,4 tag:3 is:tiled,hidden", false),
+            ("tag:1,2 tag:1", false),
+            ("tag:1,4", false),
+            ("-tag:1,4 -is:tiled,hidden -screen:current,2", true),
+            ("-tag:1,3", false),
+            ("－状态：隐藏，紧急", false),
+            ("-screen:12,0", false),
+            ("-is:visible,hidden", false),
+            ("is:tiled,floating -is:sticky,pip", true),
             ("屏幕：其他 状态：最大化 状态：浮动 状态：紧急", true),
             ("-is:tiled -is:pip -is:fullscreen -is:minimised", true),
             ("is:maximised class:editor -title:draft", true),
@@ -536,6 +535,45 @@ mod tests {
                 expected,
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_alternatives_cancel_the_entire_group_even_when_excluded() {
+        for term in [
+            "is:urgent,",
+            "is:urgent,unknown",
+            "is:hidden,,visible",
+            "状态：紧急， 最小化",
+            "tag:,2",
+            "tag:1,0",
+            "tag:1,32",
+            "工作区：２、",
+            "screen:,current",
+            "screen:0,",
+            "screen:other,-1",
+            "屏幕：当前，２１４７４８３６４８",
+        ] {
+            for sign in ["", "-"] {
+                let query = format!("title:report {sign}{term}");
+                let live = LiveFilter::parse(&query);
+                assert!(live.filter.is_none(), "{query}");
+                assert_eq!(live.workspace_mask(), 0, "{query}");
+                assert!(WindowFilter::ranked(&query).is_none(), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_grid_limits_copies_to_positive_tag_choices() {
+        for (query, mask) in [
+            ("tag:1,3", 0b101),
+            ("工作区：３、１，３", 0b101),
+            ("tag:1,3 tag:2 -tag:4", 0b111),
+            ("tag:1,31", (1 << 30) | 1),
+            ("-tag:1,3 is:hidden,urgent", u32::MAX),
+        ] {
+            assert_eq!(LiveFilter::parse(query).workspace_mask(), mask, "{query}");
         }
     }
 
@@ -709,6 +747,9 @@ mod tests {
         ));
         assert!(matches(r#""-name" "class:ab""#, "class:ab -name", "", ""));
         assert!(matches("2026-05", "2026-05-01", "", ""));
+        assert!(matches("title:one,two", "One,Two", "", ""));
+        assert!(!matches("title:one,two", "Two", "", ""));
+        assert!(matches("报告、草稿", "报告、草稿", "", ""));
     }
 
     #[test]

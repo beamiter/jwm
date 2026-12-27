@@ -33,6 +33,11 @@ display or `状态：浮动 -状态：画中画` to skip picture-in-picture wind
 when looking for a floating window. Only visible windows qualify, so
 `is:minimized` has no matches here.
 
+List alternatives within a filter to compare windows across screens or
+states. For example, `screen:0,2 is:urgent,fullscreen` finds visible
+windows on screen 0 or 2 that are urgent or fullscreen. Try
+`状态：紧急、全屏` to search all screens. Commas in titles remain literal.
+
 Click the search field, press `/`, or press `Ctrl+F` to begin with an empty
 query. These entry actions also let you search for a name starting with
 `m`, since `M` keeps its workspace-move shortcut while the query is empty

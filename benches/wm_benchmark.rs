@@ -887,6 +887,7 @@ fn benchmark_launcher(c: &mut Criterion) {
             ("sparse", "11"),
             ("reversed", "app jwm"),
             ("localized", "编辑 jwm"),
+            ("scoped", "apps: is:desktop name:jwm -alias:editor 11"),
             ("miss", "no such app"),
         ] {
             let mode = parse_query(query);
@@ -937,11 +938,13 @@ fn benchmark_clipboard(c: &mut Criterion) {
         }
         measure_edits(case, &history, "");
     }
-    // Both filters can inspect an entire unbroken line. Exercise repeated
+    // Each filter can inspect an entire unbroken line. Exercise repeated
     // edits after classification for accepted links and rejected one-liners.
     for (case, query) in [
         ("long links", "type:link "),
         ("single lines rejected", "is:multiline "),
+        ("cached line count", "lines:>=3 "),
+        ("Chinese query over ASCII links", "项目"),
     ] {
         let mut history = ClipboardHistory::new();
         let tail = "a".repeat(64 * 1024);
