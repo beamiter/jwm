@@ -1124,6 +1124,8 @@ build_and_install_jwm() {
         /usr/local/share/jwm/astronomy/mercury-nasa-messenger.jpg
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/mars-nasa-viking.jpg" \
         /usr/local/share/jwm/astronomy/mars-nasa-viking.jpg
+    sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/mars-nasa-mola.png" \
+        /usr/local/share/jwm/astronomy/mars-nasa-mola.png
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/jupiter-nasa-cassini.jpg" \
         /usr/local/share/jwm/astronomy/jupiter-nasa-cassini.jpg
     sudo install -Dm644 "$PROJECT_ROOT/assets/astronomy/README.md" \

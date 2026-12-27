@@ -26,6 +26,7 @@ ASSETS = {
     "deep-sky-atlas.jpg": "3b58ff6787337f932d07e3c3932b64c490d20d755c545f28d3e953a5047da1e9",
     "deep-sky-catalog.json": "38432f400e794b54cb34e03d05657a807acc666aff512088221520d6ef8ce728",
     "mercury-nasa-messenger.jpg": "6a99105fd4bcf9649977b5f163db0303bfe07c48354bcc3f1bc69ccd9566a438",
+    "mars-nasa-mola.png": "fee3172fbc6023891aac34f772c65f16e95794a120bd2c4038c89fbceaeac42e",
     "mars-nasa-viking.jpg": "12ec6bf02ebd42a246edc778cb2ce8c595b4d9f0892badf0bfff8abb2303c780",
     "jupiter-nasa-cassini.jpg": "147a68a29590299a052d402cda76c29877ba5ebd4a6cab752aeb5e5166f507ec",
 }
@@ -60,8 +61,15 @@ HISTORICAL_ASSETS = {
         "mercury-nasa-messenger.jpg", "mars-nasa-viking.jpg", "jupiter-nasa-cassini.jpg",
         "deep-sky-atlas.jpg", "deep-sky-catalog.json", "earth-nasa-night.jpg",
     ),
+    "astronomy-moon-relief": (
+        OCTOBER, JANUARY, "moon-nasa-lroc.jpg", "moon-nasa-lroc-8k.jpg",
+        "earth-nasa-clouds.jpg", "milkyway-nasa-gaia.jpg", "galaxy-nasa-4k.png",
+        "mercury-nasa-messenger.jpg", "mars-nasa-viking.jpg", "jupiter-nasa-cassini.jpg",
+        "deep-sky-atlas.jpg", "deep-sky-catalog.json", "earth-nasa-night.jpg",
+        "moon-nasa-lola.png",
+    ),
 }
-VERSION = "astronomy-moon-relief"
+VERSION = "astronomy-mars-relief"
 VERSION_DIR = Path("usr/local/lib/jwm/versions")
 
 
@@ -204,6 +212,6 @@ with tempfile.TemporaryDirectory(prefix="jwm-astronomy-assets-") as tmp:
         assert not active_payload.exists()
         check_preserved()
 
-print("test-astronomy-assets: PASS (Earth/Moon/8K/LOLA/cloud/night/panorama/Mercury/Mars/Jupiter hashes/modes; "
+print("test-astronomy-assets: PASS (Earth/Moon/8K/LOLA/cloud/night/panorama/Mercury/Mars/MOLA/Jupiter hashes/modes; "
       f"{len(HISTORICAL_ASSETS)} historical upgrade/rollback/uninstall + fresh install/uninstall cases; "
       "user overrides and explicit January paths)")

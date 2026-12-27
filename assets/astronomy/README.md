@@ -258,11 +258,44 @@ display textures can include aesthetic processing and are not scientific
 measurement products. Geographic features are observations; the rendered
 colours and added illumination are not calibrated radiance.
 
-The original north-up map and longitude sequence are preserved without
-upscaling or a horizontal flip. Recognizable landmarks are consistent with a
-prime-meridian-centred, east-increasing grid, but that is a visual check, not
-independent georeferencing metadata embedded in this JPEG. JWM does not claim
-an epoch-calibrated Martian prime meridian from this asset alone.
+The colour map stays north-up at its original resolution. The registration
+check below supports east-increasing longitude centred on the prime meridian.
+The JPEG alone does not establish an epoch-calibrated rotation.
+
+## Mars relief
+
+Credit: NASA / Mars Global Surveyor, Mars Orbiter Laser Altimeter (MOLA)
+team, NASA Planetary Data System. The
+[16 pixels per degree collection](https://pds.nasa.gov/ds-view/pds/viewCollection.jsp?identifier=urn%3Anasa%3Apds%3Amgs_mola_topography_derived%3Adata_meg016)
+supplies topography relative to the Martian areoid. The gridded product
+includes interpolation between ground tracks. The 120 m display step is
+a storage choice, independent of the instrument's precision.
+
+- Source [MEGT90N000EB](https://pds-geosciences.wustl.edu/mgs/urn-nasa-pds-mgs_mola_topography_derived/meg016/megt90n000eb.img) and [PDS4 label](https://pds-geosciences.wustl.edu/mgs/urn-nasa-pds-mgs_mola_topography_derived/meg016/megt90n000eb.xml)
+- Source SHA256 `d18d9b9ab8c5516d02e157dd2cde0f1d0d160c21940e953ba22391269a545e7b`
+- File `mars-nasa-mola.png` (5760 × 2880, single channel, 2,726,270 bytes)
+- PNG SHA256 `fee3172fbc6023891aac34f772c65f16e95794a120bd2c4038c89fbceaeac42e`
+- Decoded R8 SHA256 `2881281352367499e9236f55ebe92d07f567eb0b33f4581a0163ba87ad864c8f`
+
+Read signed big-endian metres from north to south. Rotate longitude by
+2880 columns to change 0…360° east into −180…180° east. Keep all samples.
+Round each height to the nearest 120 m and add 72. The resulting codes
+span 4…248. Code 255 is reserved.
+
+As a registration check, average the raw heights in 4 × 4 cells to match
+Viking. Compare the sum of absolute row and column gradients with that of
+the greyscale mosaic. Excluding 106 rows at either pole and removing each
+row's mean, circular correlation peaks at zero shift in both axes (0.346,
+versus 0.049 after reversing longitude). The renderer tests check Olympus
+Mons and Hellas independently.
+
+Run from the repository root with NumPy and Pillow. Use the second command
+to check every decoded value across different PNG compressor versions.
+
+```sh
+python3 scripts/prepare-astronomy-mars-relief.py /path/to/megt90n000eb.img
+python3 scripts/prepare-astronomy-mars-relief.py /path/to/megt90n000eb.img --check
+```
 
 ## Jupiter: observed Cassini cloud mosaic
 

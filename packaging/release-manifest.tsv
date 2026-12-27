@@ -67,4 +67,5 @@ repo-file	assets/astronomy/deep-sky-atlas.jpg	share/jwm/astronomy/deep-sky-atlas
 repo-file	assets/astronomy/deep-sky-catalog.json	share/jwm/astronomy/deep-sky-catalog.json	-	0644
 repo-file	assets/astronomy/mercury-nasa-messenger.jpg	share/jwm/astronomy/mercury-nasa-messenger.jpg	-	0644
 repo-file	assets/astronomy/mars-nasa-viking.jpg	share/jwm/astronomy/mars-nasa-viking.jpg	-	0644
+repo-file	assets/astronomy/mars-nasa-mola.png	share/jwm/astronomy/mars-nasa-mola.png	-	0644
 repo-file	assets/astronomy/jupiter-nasa-cassini.jpg	share/jwm/astronomy/jupiter-nasa-cassini.jpg	-	0644
