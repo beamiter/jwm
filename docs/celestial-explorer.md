@@ -85,7 +85,7 @@ right-click retain the controls above once the new scene is visible.
 When a tour reaches a deep-sky field, JWM holds the previous image while
 the new material loads. The 1.4-second approach starts when the compositor
 begins revealing the field. A slow texture upload or a first-time shader
-build therefore leaves the full approach visible. Only the arriving
+build does not shorten that camera move. Only the arriving
 display or shared group waits. The other cameras keep moving. If a
 loader stalls, the transition can proceed after three seconds.
 
@@ -103,8 +103,10 @@ The identification clears after 4.7 seconds. Staying on the same subject,
 dragging it or zooming it keeps the view clear. To record a sequence without
 titles, click empty sky while the name is visible. Click again to identify
 the current subject and resume automatic titles. A click on a Solar System
-target or Milky Way locator still opens it. Image credits remain visible,
-and leaving the tour clears the temporary choice. Use `"lines"` or `"off"`
+target or Milky Way locator still opens it. The telescope credits stay
+visible below the title. On a short display the title moves to the upper
+left. If all three lines cannot fit, JWM keeps the credits and omits the
+title. Leaving the tour clears the temporary choice. Use `"lines"` or `"off"`
 for a tour without these titles. With reduced
 motion, each new view opens directly and the title appears without a fade.
 
@@ -378,6 +380,9 @@ not establish a frame rate, power saving or driver result on a particular GPU.
 Run `python3 scripts/test-celestial-tour-x11.py --all` after building the
 debug JWM binary to exercise the gestures on both X11 backends. The test
 uses private Xvfb displays, simulated monitor power and a managed test bar.
+It checks the settled identification at every stop and compares each line
+of telescope credit with that field's atlas entry. At Orion the script also
+hides the title and checks that every pixel in the credit strip stays put.
 Add `--evidence-dir /tmp/jwm-tour` to save a frame at every stop.
 
 The deep-sky renderer can be checked independently with

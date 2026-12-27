@@ -68,18 +68,64 @@ impl Subject {
     }
 }
 
+/// Physical pixels occupied by the longest plate credit for this canvas,
+/// including its bottom margin and feather. Match the reflow breakpoints
+/// in cosmic_sky.glsl. Reserve one stable band across the entire catalogue.
+fn credit_band(subject: Subject, [width, height]: [i32; 2]) -> i32 {
+    if !matches!(subject, Subject::Field(_)) {
+        return 0;
+    }
+    if height < 240 {
+        match width {
+            720.. => 56,
+            380.. => 70,
+            304.. => 84,
+            _ => 98,
+        }
+    } else {
+        match width {
+            900.. => 95,
+            480.. => 112,
+            390.. => 129,
+            _ => 146,
+        }
+    }
+}
+
+/// Ink occupies the middle half of the title texture. Keep it above the
+/// credit and away from the central object. On a short display the upper
+/// left has more room than the gap between the centre and the credit.
+fn title_lift(subject: Subject, size: [i32; 2], texture_height: i32) -> i32 {
+    let band = credit_band(subject, size);
+    if band == 0 {
+        return 0;
+    }
+    let lower = (band - texture_height / 4).max(0);
+    let top = texture_height * 3 / 4;
+    if lower + top > size[1] / 2 {
+        (size[1] - top - size[1] / 24).max(0)
+    } else {
+        lower
+    }
+}
+
 fn rasterize(
     subject: Subject,
     size: [i32; 2],
     font: &str,
     cancel: &AtomicBool,
 ) -> Option<WallpaperImageData> {
+    if size[0] <= 0 || size[1] <= 0 {
+        return None;
+    }
     let scale = (size[1] as f32 / 920.)
         .min(size[0] as f32 / 820.)
         .clamp(0.45, 3.0);
     let px = |n: f32| (n * scale).round() as usize;
     let left = px(81.);
     let height = px(320.);
+    let lift = title_lift(subject, size, height as i32);
+    let band = credit_band(subject, size);
     let mut width = 0;
     let mut rows = Vec::new();
     let gold = [255, 208, 139, 255];
@@ -101,12 +147,24 @@ fn rasterize(
         } else {
             line
         };
-        let (rgba, w, h) =
-            compositor_font::render_ui_text_to_rgba(label, font, pitch * scale, [255; 4]);
-        let (w, h) = (w as usize, h as usize);
         let x = left + px(x);
+        let available = (size[0] as usize).saturating_sub(x + px(16.));
+        let render =
+            |text| compositor_font::render_ui_text_to_rgba(text, font, pitch * scale, [255; 4]);
+        let mut raster = render(label);
+        if raster.1 as usize > available && label != line {
+            // Drop decorative tracking before sacrificing any letters of
+            // the name or catalogue number on a narrow portrait output.
+            raster = render(line);
+        }
+        let (rgba, w, h) = raster;
+        let (w, h) = (w as usize, h as usize);
         let y = px(y).saturating_sub(h / 2);
-        if w == 0 || h == 0 || x + w > size[0] as usize || y + h > height {
+        if w == 0 || h == 0 || w > available || y + h > height {
+            return None;
+        }
+        let top = lift + (height - y) as i32;
+        if top > size[1] || top - (h as i32) < band {
             return None;
         }
         width = width.max(x + w + px(150.));
@@ -185,9 +243,8 @@ impl CelestialWallpapers {
             .filter(|_| a_visible)
             .chain(s.tour_canvases().filter(|_| s_visible))
             .find(|c| c.connector == t.connector)?;
-        if c.canvas.clip.2 < 400 || c.canvas.clip.3 < 240 {
-            return None;
-        }
+        // Portrait and short outputs may still fit the entire caption.
+        // Let the rasterizer decide from the real glyph and credit bounds.
         let subject = match c.scene.as_str() {
             "solar-system" => match s.settled_focus(&c.group_key)? {
                 Some(i) if usize::from(i) < BODIES.len() => Subject::Body(i.into()),
@@ -255,12 +312,18 @@ impl CelestialWallpapers {
             let loc = |name| gl.get_uniform_location(program, name);
             let sx = 2. / self.screen_w as f32;
             let sy = 2. / self.screen_h as f32;
+            let size = [canvas.clip.2, canvas.clip.3];
+            let lift = title_lift(subject, size, th as i32);
             gl.uniform_4_f32(
                 loc("rect").as_ref(),
                 canvas.clip.0 as f32 * sx - 1.,
-                canvas.clip.1 as f32 * sy - 1.,
+                (canvas.clip.1 + lift) as f32 * sy - 1.,
                 tw as f32 * sx,
                 th as f32 * sy,
+            );
+            gl.uniform_1_f32(
+                loc("credit_end").as_ref(),
+                (credit_band(subject, size) - lift) as f32 / th as f32,
             );
             gl.uniform_1_f32(loc("opacity").as_ref(), title.opacity);
             gl.uniform_1_i32(loc("ink").as_ref(), 0);
@@ -366,6 +429,7 @@ void main() {
 const FRAGMENT: &str = r#"#version 330 core
 uniform sampler2D ink;
 uniform float opacity;
+uniform float credit_end;
 in vec2 uv;
 out vec4 frag_color;
 void main() {
@@ -376,12 +440,51 @@ void main() {
                    * (1.-smoothstep(0.12,0.46,abs(uv.y-0.46)));
     vec2 d = vec2(0.,1.5)/vec2(textureSize(ink,0));
     shade += (1.-shade)*0.72*texture(ink,uv-d).a;
+    shade *= smoothstep(credit_end, credit_end+0.075, 1.-uv.y);
     frag_color = opacity*vec4(glyph.rgb*glyph.a,glyph.a+(1.-glyph.a)*shade);
 }"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_identifications_leave_the_credit_band_and_the_centre_clear() {
+        let subject = Subject::Field(4);
+        for (size, band, th) in [
+            ([320, 180], 84, 144),
+            ([480, 200], 70, 144),
+            ([720, 230], 56, 144),
+            ([320, 240], 146, 144),
+            ([390, 844], 129, 152),
+            ([640, 360], 112, 144),
+            ([1280, 800], 95, 278),
+            ([1920, 1080], 95, 376),
+            ([1080, 1920], 95, 421),
+        ] {
+            assert_eq!(credit_band(subject, size), band);
+            let lift = title_lift(subject, size, th);
+            let bottom = lift + th / 4;
+            let top = lift + th * 3 / 4;
+            assert!(bottom >= band && top <= size[1], "{size:?}");
+            assert!(top <= size[1] / 2 || bottom >= size[1] / 2, "{size:?}");
+            for other in [Subject::Galaxy, Subject::System, Subject::Body(3)] {
+                assert_eq!(credit_band(other, size), 0);
+                assert_eq!(title_lift(other, size, th), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_unusable_title_surfaces_do_not_start_a_partial_caption() {
+        let cancel = AtomicBool::new(false);
+        for size in [[-1, 200], [1920, 0], [0, 0]] {
+            assert!(rasterize(Subject::Field(0), size, "sans", &cancel).is_none());
+        }
+        cancel.store(true, Ordering::Release);
+        assert!(rasterize(Subject::Galaxy, [1280, 800], "sans", &cancel).is_none());
+    }
+
     #[test]
     fn tour_identifications_use_the_physical_catalogues() {
         assert_eq!(Subject::Body(3).lines()[1], "地球");
