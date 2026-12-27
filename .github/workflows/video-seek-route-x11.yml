@@ -8,6 +8,8 @@ on:
       - 'crates/jwm_video/tests/gtk-seek-compare.py'
       - 'crates/jwm_video/tests/seek_pair_receipt.py'
       - 'crates/jwm_video/tests/test_seek_pair_receipt.py'
+      - 'crates/jwm_video/tests/seek_window_capture.py'
+      - 'crates/jwm_video/tests/test_seek_window_capture.py'
   workflow_dispatch:
 
 permissions:
@@ -37,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p test_seek_pair_receipt.py -v
+          /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_seek*.py' -v
           mkdir -p artifacts/video-seek-route
           cargo build --locked --release --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video \
             --target-dir "$RUNNER_TEMP/video-seek-route"
@@ -45,27 +47,34 @@ jobs:
           /usr/bin/python3 crates/jwm_video/tests/make-knowledge-video.py "$RUNNER_TEMP/marked-video.mkv" --frame-witness 0
           /usr/bin/python3 scripts/knowledge-notes/video_frame_witness.py "$RUNNER_TEMP/marked-video.mkv" --source 0
           sha256sum "$RUNNER_TEMP/marked-video.mkv" | tee artifacts/video-seek-route/fixture.sha256
-      - name: Compare 24 exact frame seeks on the same player
+      - name: Compare each observer on 24 exact frame seeks
         run: |
           set -euo pipefail
-          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/private-runtime.XXXXXX")"
-          export XDG_CONFIG_HOME="$RUNNER_TEMP/private-config"
-          export XDG_STATE_HOME="$RUNNER_TEMP/private-state"
-          export XDG_DATA_HOME="$RUNNER_TEMP/private-data"
-          export XDG_CACHE_HOME="$RUNNER_TEMP/private-cache"
           export GTK_A11Y=atspi NO_AT_BRIDGE=0 GIO_USE_VFS=local GTK_USE_PORTAL=0 GDK_BACKEND=x11
-          cleanup() {
-            if command -v fusermount3 >/dev/null; then
-              for mount in doc gvfs; do fusermount3 -u -z "$XDG_RUNTIME_DIR/$mount" 2>/dev/null || true; done
-            fi
-          }
-          trap cleanup EXIT
-          xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- \
-            /usr/bin/python3 crates/jwm_video/tests/gtk-seek-compare.py \
-            --binary "$RUNNER_TEMP/video-seek-route/release/jwm-video" \
-            --fixture "$RUNNER_TEMP/marked-video.mkv" \
-            --output artifacts/video-seek-route/seek-receipts.json \
-            2>&1 | tee artifacts/video-seek-route/driver.log
+          for capture in import xgetimage; do
+            (
+              export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/private-runtime.XXXXXX")"
+              export XDG_CONFIG_HOME="$RUNNER_TEMP/private-config-$capture"
+              export XDG_STATE_HOME="$RUNNER_TEMP/private-state-$capture"
+              export XDG_DATA_HOME="$RUNNER_TEMP/private-data-$capture"
+              export XDG_CACHE_HOME="$RUNNER_TEMP/private-cache-$capture"
+              cleanup() {
+                if command -v fusermount3 >/dev/null; then
+                  for mount in doc gvfs; do fusermount3 -u -z "$XDG_RUNTIME_DIR/$mount" 2>/dev/null || true; done
+                fi
+              }
+              trap cleanup EXIT
+              xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- \
+                /usr/bin/python3 crates/jwm_video/tests/gtk-seek-compare.py \
+                --binary "$RUNNER_TEMP/video-seek-route/release/jwm-video" \
+                --fixture "$RUNNER_TEMP/marked-video.mkv" --capture "$capture" \
+                --output "artifacts/video-seek-route/$capture-receipts.json" \
+                2>&1 | tee "artifacts/video-seek-route/$capture-driver.log"
+            )
+          done
+          /usr/bin/python3 crates/jwm_video/tests/seek_pair_receipt.py \
+            artifacts/video-seek-route/import-receipts.json artifacts/video-seek-route/xgetimage-receipts.json \
+            | tee artifacts/video-seek-route/observer-summary.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -18,11 +18,12 @@ from seek_pair_receipt import PLAN, summarize
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/knowledge-notes"))
-from video_frame_witness import sample_window, verify_fixture
+from video_frame_witness import frame_id, sample_window, verify_fixture
+from seek_window_capture import WindowCapture
 from video_seek_frame_receipt import observe_seek_frame
 
 
-def run(binary, fixture, output):
+def run(binary, fixture, output, capture_backend):
     import pyatspi
     from gi.repository import Gio, GLib
 
@@ -99,6 +100,7 @@ def run(binary, fixture, output):
                 raise AssertionError("bounded accessibility traversal exceeded")
 
             receipts = []
+            capture = None
             try:
                 owner = wait(lambda: dbus("GetNameOwner", service))
                 assert dbus("GetConnectionUnixProcessID", owner) == process.pid
@@ -107,6 +109,8 @@ def run(binary, fixture, output):
                     return current[0] if len(current) == 1 else None
 
                 window = wait(single_window)
+                if capture_backend == "xgetimage":
+                    capture = WindowCapture(os.environ["DISPLAY"], window)
 
                 def owned():
                     if (process.poll() is not None or windows() != [window]
@@ -136,10 +140,38 @@ def run(binary, fixture, output):
                     call(owner, path, player, "SetPosition",
                          GLib.Variant("(ox)", (track, frame * 40_000)))
 
+                def sample():
+                    if capture is None:
+                        return sample_window(window)
+                    with capture.grab() as pixels:
+                        return frame_id(pixels)
+
                 def observe(frame, started):
-                    return wait(lambda: observe_seek_frame(
+                    first_position = None
+
+                    def timed_state():
+                        nonlocal first_position
+                        current = read_state()
+                        if (first_position is None and current["PlaybackStatus"] == "Paused"
+                                and current["Position"] == frame * 40_000):
+                            first_position = time.monotonic_ns()
+                        return current
+
+                    proof = wait(lambda: observe_seek_frame(
                         frame * 40_000_000, 0, started, time.monotonic_ns, owned,
-                        lambda: sample_window(window), read_state=read_state))
+                        sample, read_state=timed_state))
+                    assert first_position is not None
+                    return proof, first_position
+
+                # Untimed cross-check: both image routes must identify the
+                # same owned, paused frame; do not use this as a timing sample.
+                seek(10)
+                observe(10, time.monotonic_ns())
+                assert owned() and sample_window(window) == (10, 0) and owned()
+                if capture is not None:
+                    assert sample() == (10, 0) and owned()
+                checked = read_state()
+                assert checked["Position"] == 400_000 and checked["PlaybackStatus"] == "Paused"
 
                 for index, (start, target, arm) in enumerate(PLAN):
                     seek(start)
@@ -154,12 +186,13 @@ def run(binary, fixture, output):
                     else:
                         seek(target)
                     dispatch = time.monotonic_ns()
-                    proof = observe(target, started)
+                    proof, first_position = observe(target, started)
                     verified = time.monotonic_ns()
                     row = dict(index=index, start_frame=start, target_frame=target,
                                arm=arm, observed_frame=proof["frame"], source=proof["source"],
                                position_us=target * 40_000, paused=True, same_track=True,
                                same_window=True, dispatch_ms=(dispatch-started)/1e6,
+                               position_ready_ms=(first_position-started)/1e6,
                                sample_start_ms=proof["sample_start_ns_after_seek"]/1e6,
                                sample_end_ms=proof["sample_end_ns_after_seek"]/1e6,
                                verified_ms=(verified-started)/1e6)
@@ -170,6 +203,7 @@ def run(binary, fixture, output):
                 assert hashlib.sha256(fixture.read_bytes()).hexdigest() == source_hash
                 report = dict(scope="native X11 observed pixels and exact MPRIS position; "
                                     "AT-SPI slider versus direct MPRIS, not physical input or first paint",
+                              capture_backend=capture_backend,
                               source_sha256=source_hash,
                               binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                               receipts=receipts, summary=summarize(receipts))
@@ -177,6 +211,8 @@ def run(binary, fixture, output):
                     json.dump(report, stream, indent=2)
                 print(json.dumps(report["summary"]), flush=True)
             finally:
+                if capture is not None:
+                    capture.close()
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=5)
@@ -190,5 +226,6 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--capture", choices=("import", "xgetimage"), default="import")
     args = parser.parse_args()
-    run(args.binary.resolve(), args.fixture.resolve(), args.output.resolve())
+    run(args.binary.resolve(), args.fixture.resolve(), args.output.resolve(), args.capture)
