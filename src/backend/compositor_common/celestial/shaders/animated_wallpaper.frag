@@ -481,8 +481,8 @@ void main() {
         // Partial solar pixels need the glow behind the disc as well. Using
         // bare sky here produces a dark seam between photosphere and halo.
         if (body == 0) {
-            background = planet_solar_sky(background,radius2,sphere_radius,
-                                          resolution,cosmic_scientific!=0);
+            background = planet_solar_sky(background,earth_normal(vec3(p,0.0)),radius2,
+                sphere_radius,resolution,raster_pitch()/max(sphere_radius,1.0),cosmic_scientific!=0);
         }
     }
     if (body == 10) {

@@ -134,6 +134,28 @@ vec3 solar_linear(vec3 encoded){
 }
 // JWM_EARTH_LAYERS_INCLUDE
 vec3 rotate_y(vec3 n,float a){float s=sin(a),c=cos(a);return vec3(c*n.x-s*n.z,n.y,s*n.x+c*n.z);}
+vec3 solar_corona(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
+                 float visible_depth,float angular_pixel,bool scientific) {
+    vec3 offset=sun_center-origin;
+    float along=dot(offset,ray);
+    // A foreground opaque object masks the envelope entirely. The caller
+    // composites a nearer translucent ring after this pass using its alpha.
+    if(along<=0.0 || visible_depth<=along || sun_radius<=0.0)return vec3(0.0);
+    vec3 miss=cross(offset,ray);
+    float impact2=dot(miss,miss)/(sun_radius*sun_radius);
+    const float extent=solar_corona_extent;
+    if(impact2>=extent*extent || impact2<1.0)return vec3(0.0);
+    float impact=sqrt(impact2);
+    float half_chord=sqrt(extent*extent-impact2)*sun_radius;
+    float near_depth=max(0.0,along-half_chord);
+    float far_depth=min(visible_depth,along+half_chord);
+    if(far_depth<=near_depth)return vec3(0.0);
+    float column=solar_corona_column((far_depth-along)/sun_radius,impact)
+                -solar_corona_column((near_depth-along)/sun_radius,impact);
+    vec3 radial=rotate_y((ray*along-offset)/(sun_radius*impact),surface_phase);
+    return solar_corona_light(radial,impact,column,angular_pixel*along/sun_radius,scientific);
+}
+
 // World-to-body rigid transform. Only albedo enters this frame; normals,
 // Sun direction and terminator remain in world coordinates.
 vec3 surface_point(int body,vec3 n){

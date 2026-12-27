@@ -85,11 +85,11 @@ vec3 solar_photosphere(vec3 body_normal,float view_cos,float footprint,bool scie
     // Bounded quadratic limb darkening; the subtly warmer limb is visible
     // light, not a narrowband H-alpha/EUV false-colour image. Exposure is a
     // display choice, independent of the compressed scene's geometric scales.
-    vec3 limb=vec3(1.0)-vec3(0.44,0.54,0.62)*edge
-                              -vec3(0.18,0.21,0.22)*edge*edge;
+    vec3 limb=vec3(1.0)-vec3(0.51,0.59,0.66)*edge
+                              -vec3(0.18,0.18,0.17)*edge*edge;
     // Leave room under the filmic shoulder for the resolved bright granules.
     // The illustrative display has a warmer white balance.
-    vec3 emission=scientific?vec3(1.96,1.68,1.43):vec3(2.26,1.27,0.55);
+    vec3 emission=scientific?vec3(1.83,1.60,1.36):vec3(2.26,1.27,0.55);
     return emission*limb*solar_granulation(body_normal,footprint,scientific);
 }
 
@@ -100,7 +100,7 @@ vec3 solar_glow_tint(bool scientific) {
 // Three image-space scales keep the immediate shoulder compact and give
 // the outer glow a gradual, dim tail. Both views use the same exposure.
 vec3 solar_glow_profile(float core,float shoulder,float tail,bool scientific) {
-    float lobe=0.14*exp(-core)+0.115*exp(-shoulder)+0.038*exp(-tail);
+    float lobe=0.159*exp(-core)+0.109*exp(-shoulder)+0.026*exp(-tail);
     return solar_glow_tint(scientific)*lobe;
 }
 
@@ -120,33 +120,31 @@ float solar_corona_column(float z,float impact) {
     return (atan(z/impact)+z*impact/(square+z*z))/(2.0*square*impact);
 }
 
-vec3 solar_corona(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
-                 float visible_depth,float angular_pixel,bool scientific) {
-    vec3 offset=sun_center-origin;
-    float along=dot(offset,ray);
-    // A foreground opaque object masks the envelope entirely. The caller
-    // composites a nearer translucent ring after this pass using its alpha.
-    if(along<=0.0 || visible_depth<=along || sun_radius<=0.0)return vec3(0.0);
-    vec3 miss=cross(offset,ray);
-    float impact2=dot(miss,miss)/(sun_radius*sun_radius);
-    const float extent=3.8;
-    if(impact2>=extent*extent || impact2<1.0)return vec3(0.0);
-    float impact=sqrt(impact2);
-    float half_chord=sqrt(extent*extent-impact2)*sun_radius;
-    float near_depth=max(0.0,along-half_chord);
-    float far_depth=min(visible_depth,along+half_chord);
-    if(far_depth<=near_depth)return vec3(0.0);
-    float column=solar_corona_column((far_depth-along)/sun_radius,impact)
-                -solar_corona_column((near_depth-along)/sun_radius,impact);
+const float solar_corona_extent=3.8;
+
+// Approximate the angular structure at the tangent of the column, where
+// the weight peaks. Sampling on the solar sphere avoids a longitude seam
+// and keeps the fans registered during a roll or a change of viewing pole.
+// This is an enhanced display exposure, never a map of active regions.
+vec3 solar_corona_light(vec3 radial,float impact,float column,float pixel,bool scientific) {
     float altitude=impact-1.0;
-    float edge_width=clamp(angular_pixel*along/sun_radius,0.0001,0.08);
-    float coverage=smoothstep(0.0,edge_width,altitude);
-    // The real white-light corona is vastly fainter than the photosphere.
-    // This restrained, separately enhanced display exposure makes its envelope
-    // legible; it is not quantitative coronal flux or a screen-space bloom PSF.
-    float intensity=column*(0.012*exp(-altitude*5.5)+0.0012)
-                    *coverage*(scientific?1.0:1.65);
-    return vec3(1.0,0.98,0.94)*intensity;
+    float coverage=smoothstep(0.0,clamp(pixel,0.0001,0.08),altitude);
+    float footprint=pixel/impact;
+    // Broader fans contain thinner radial filaments. Shear their roots a
+    // little as the envelope opens out. Filter angular detail at distance.
+    float shear=altitude/(0.6+altitude);
+    vec3 p=normalize(radial*vec3(1.0,1.0+0.52*shear,1.0));
+    float fan=solar_filtered_noise(p*4.8+vec3(3.2,1.8,9.3),footprint*6.0)
+              *solar_optics_detail(footprint,6.0);
+    float bundle=solar_filtered_noise(p*19.0+fan,footprint*28.0)
+                 *solar_optics_detail(footprint,28.0);
+    float fibers=0.0;
+    float detail=solar_optics_detail(footprint,160.0);
+    if(detail>0.0)fibers=detail*solar_filtered_noise(p*119.0+bundle+fan,footprint*130.0);
+    float structure=clamp(0.68+fan*1.55+bundle*0.80+fibers*0.61*exp(-altitude*3.0),0.04,2.1);
+    float falloff=0.018*exp(-altitude*3.6)+0.0016;
+    float intensity=column*falloff*coverage*(0.25+structure*structure);
+    return (scientific?vec3(1.0,0.98,0.94):vec3(1.6,1.15,0.66))*intensity;
 }
 
 vec3 solar_imaging_glow(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,

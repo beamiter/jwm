@@ -349,9 +349,13 @@ analytic granulation, following the qualitative features described by
 [NASA's solar-physics reference](https://solarscience.msfc.nasa.gov/surface.shtml).
 Granules follow the rotating solar surface. The renderer smooths them as
 their projected size approaches a pixel. They are illustrative and encode
-no observed sunspots or active regions. Both views use the same angular
-profile for the pale outer glow. The globe viewer lowers the sky exposure
-around the Sun and combines sky and glow in linear light.
+no observed sunspots or active regions. Both cameras integrate a faint
+envelope along the visible part of each ray, weighting the column by the
+inverse fourth power of distance from the centre. Broad fans and finer
+filaments sample a common rotating field at the closest point on that ray.
+The display enhances their contrast and filters detail smaller than a pixel.
+The warm lens glow has its own angular profile. The globe viewer lowers the
+sky exposure around the Sun and combines these contributions in linear light.
 In visible light the real corona is normally overwhelmed by
 the photosphere, as described in [NASA's Sun facts](https://science.nasa.gov/sun/facts/).
 The glow therefore does not represent calibrated coronal radiance or a plasma

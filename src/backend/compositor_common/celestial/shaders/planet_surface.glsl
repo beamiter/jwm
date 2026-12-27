@@ -232,11 +232,19 @@ vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo
 // Use the Solar System viewer's nominal lens for the display glow.
 // The disc geometry and coverage remain orthographic. Lower the sky
 // exposure for this bright source before combining it with the glow.
-vec3 planet_solar_sky(vec3 sky,float radius2,float radius_pixels,vec2 size,bool scientific) {
+vec3 planet_solar_sky(vec3 sky,vec3 radial,float radius2,float radius_pixels,
+                      vec2 size,float pixel_width,bool scientific) {
     float pitch=1.0/(1.5*max(min(size.x,size.y),1.0));
     float angle=atan(radius_pixels*pitch);
     float limb=max(0.0,atan(sqrt(radius2)*radius_pixels*pitch)-angle);
     vec3 glow=solar_lens_glow(limb,angle,pitch,scientific);
+    if(radius2>1.0 && radius2<solar_corona_extent*solar_corona_extent) {
+        float impact=sqrt(radius2);
+        float chord=sqrt(solar_corona_extent*solar_corona_extent-radius2);
+        // Orthographic rays traverse both halves of the envelope.
+        float column=2.0*solar_corona_column(chord,impact);
+        glow+=solar_corona_light(normalize(radial),impact,column,pixel_width,scientific);
+    }
     vec3 linear=0.24*pow(max(sky,vec3(0.0)),vec3(2.2))+glow;
     return pow(solar_optics_tone(linear),vec3(1.0/2.2));
 }

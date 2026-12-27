@@ -455,6 +455,20 @@ for es in (False,True):
     if max(saturn.getpixel((x,y)))>40 and max(abs(a-b) for a,b in zip(saturn.getpixel((x,y)),sky_image.getpixel((x,y))))>20:ring_pixels+=1
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
  catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
+ if H>=240 and W>=H:
+  # With no atlas, the same coronal structures must follow a camera roll
+  # exactly. Test an annulus outside the bright disc, excluding silhouettes.
+  base_sun=catalogue_image(0,sky=False)
+  half_turn=catalogue_image(0,sky=False,roll=180)
+  aligned=half_turn.transpose(Image.Transpose.ROTATE_180)
+  band=Image.new('L',(W,H))
+  brush=ImageDraw.Draw(band)
+  for r,value in ((.49*H,255),(.44*H,0)):
+   brush.ellipse((W/2-r,H/2-r,W/2+r,H/2+r),fill=value)
+  rotation=ImageStat.Stat(ImageChops.difference(base_sun,half_turn),band).mean[1]
+  residual=ImageStat.Stat(ImageChops.difference(base_sun,aligned),band).mean[1]
+  assert rotation>2. and residual<.1,('coronal registration',rotation,residual)
+  catalogue_metrics['corona_roll']=dict(change=rotation,aligned_error=residual)
  catalogue_metrics['oblate_outline_probes']=outline_probes
  catalogue_metrics['planet_maps']=inputs
  if H>=240 and W>=H:
