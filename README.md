@@ -72,6 +72,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized` or `窗口：工作区：１－３、５ 状态：紧急，最小化`. |
 | [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:<=5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
+| [Control JWM Video](crates/jwm_video/README.md) | **Ctrl+O** opens a file, **Ctrl+L** opens a URL and **Ctrl+P** plays or pauses. In **Ctrl+K**, try `key:Ctrl+L` or `打开网址`. |
 | [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
 | [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
@@ -84,13 +85,13 @@ not a new tiling paradigm and not a feature-count race.
 | [Isolate an app while switching](docs/window-switcher.md#isolate-the-highlighted-app) | Hold **Alt** in **Alt+Tab**. Highlight a window and press **F2** to see only that app. Press **F2** again to restore all matches. |
 | [Arrange pinned apps](docs/launcher.md#arrange-pinned-applications) | Open **Alt+R**, press **Ctrl+Shift+Tab** for Pinned and move an app with **Ctrl+Up** or **Ctrl+Down**. |
 | [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **Ctrl+A** adds all matching text. **Ctrl+R** reverses the selection. **Ctrl+Up** and **Ctrl+Down** reorder a marked entry. **F1**, **F2** and **F3** choose newlines, spaces or commas. **Enter** copies the marked texts in order. |
-| [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
+| [Clean up multiline text](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose a multiline copy. **F1** joins lines, **F2** removes shared indentation and **F3** removes duplicate lines. **Enter** keeps the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
 | [Find the Orion Nebula](docs/astronomy-wallpaper.md#find-a-constellation-or-nebula) | Press **Ctrl+Alt+W**, type `M42` and choose **Orion Nebula**. Close the picker, drag to orbit the 3D model and right-click to see its place in the Milky Way panorama. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
 | [Preview a time of day](docs/wallpaper.md#preview-a-time-of-day) | Open **Ctrl+Alt+W** and highlight a timed HEIC image. Click or drag along the timeline to preview an hour. Click **Live** to return to the running clock. |
-| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and enter `date: today + 2w` or `日期：今天到明天`. **Enter** copies the result. |
+| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and try `date: 2024-01-31 + 1 month`, `日期：今天加5个工作日` or `日期：今天到明天`. Weekdays skip Saturday and Sunday. |
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
@@ -112,7 +113,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
-| [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `90 km/h to m/s`, `3亩转平方米` or `1.5 hours in minutes`. Press **Enter** to copy the number. |
+| [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `5 ft 10 in to cm`, `1小时30分转秒` or `90 km/h to m/s`. Press **Enter** to copy the number. |
 | [Find a copied link](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V**, type `guide` and choose **Links** or press **Ctrl+Tab** twice. Press **Enter** to copy the selected link. |
 | [Quiet one notification sender](docs/notifications.md#notification-center) | Press **Alt+F11**, select a message and press **m** for one hour of quiet. Press it again to resume. |
 | [Find files](docs/file-workspace.md) | Press **Ctrl+F** in a folder or **Ctrl+Shift+F** for subfolders. Try `all: budget 2026 -draft` or `组合：预算 2026 -草稿`. |

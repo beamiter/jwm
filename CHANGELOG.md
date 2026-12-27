@@ -7,6 +7,13 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Convert mixed quantities in **Alt+R** with `5 ft 10 in to cm` or
+  `1小时30分转秒`. **Enter** copies just the number.
+- Shift a date by months, years or weekdays. `date: 2024-01-31 + 1mo`
+  gives February 29. Weekday shifts skip Saturday and Sunday.
+- In JWM Video, **Ctrl+O** opens a local video, **Ctrl+L** opens a URL
+  and **Ctrl+P** plays or pauses. Search **Ctrl+K** by shortcut or try
+  `打开链接` and `暂停视频`.
 - In **Alt+R**, filter **Apps** and **Pinned** by display name, alias,
   source or pin status. Try `apps: is:desktop name:studio -beta`.
 - In **Alt+Tab**, Exposé, the workspace grid and launcher window search,
@@ -30,6 +37,9 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- The launcher skips arithmetic for ordinary app names and parses short
+  ASCII calculations directly from the input. Clipboard previews reuse
+  line counts and actions when revisiting a multiline copy.
 - Notification search now shares the live window text matcher. Command
   palettes reuse buffers for common labels and skip sorting when the
   query contains only a shortcut filter.
@@ -51,6 +61,9 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- In **Ctrl+Alt+V**, select multiline text and press **F3** to keep
+  the first occurrence of each line in order. The original stays in
+  history. When entries are marked, **F3** still selects commas.
 - Review marked copies with `is:marked` or `状态：已标记`. Use
   `type:text is:unmarked` to find the text still missing from a batch.
 - Filter by history position, line or character count, size or image
