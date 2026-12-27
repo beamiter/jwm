@@ -866,6 +866,9 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("ime", "＝（１２＋３）×２"),
         ("units", "90 km/h to m/s"),
         ("mixed", "5 ft 10 in to cm"),
+        ("functions", "round(sqrt(3^2 + 4^2))"),
+        ("function_units", "平方根（８１）米转厘米"),
+        ("clock", "time: 2026-07-14 5:30pm Beijing to Tokyo"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

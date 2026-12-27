@@ -320,11 +320,29 @@ another writer could have reused.
 
 ## Arithmetic
 
-A query containing an operator is treated as a question rather than a search:
+Press `Alt+R` and type an expression such as `1920*0.6` to see the answer
+`1152`. Combine operators, functions and units in the same query.
 
-```
-1920*0.6   →   =  1152
-```
+| Query | Result |
+| --- | --- |
+| `sqrt(3^2 + 4^2)` | 5 |
+| `＝立方根（−２７）` | −3 |
+| `abs(-5) + round(2.5)` | 8 |
+| `ceil(120 / 7)` | 18 |
+| `floor(-1.2)` | −2 |
+| `2 * pi * 5` | 31.4159265359 |
+| `平方根（８１）米转厘米` | 900 cm |
+
+Enclose one argument in parentheses. English names ignore case. Both
+`sqrt` (平方根, √) and `cbrt` (立方根, ∛) accept expressions. Only the
+cube root accepts negative arguments. `abs` (绝对值) returns the absolute
+value. `ceil` (向上取整) rounds toward positive infinity and `floor`
+(向下取整) toward negative infinity. `round` (四舍五入) rounds to the
+nearest integer, with ties away from zero.
+
+Use `pi`, `π` or `圆周率` in expressions. Include a multiplication sign in
+`2*pi`. To copy the constant itself, type `=pi`. A plain `pi` still
+searches for applications.
 
 `Enter` copies the result to the clipboard (and to the [clipboard
 history](clipboard.md)). `+ - * / % ^` work (`x` also multiplies), with
@@ -341,12 +359,17 @@ When space permits, the launcher shows the answer on the left and the
 steps in evaluation order on the right. For `(84+36)*1.25-8`, the pane
 shows how 120 becomes 150 and then 142. Longer calculations keep the
 first two steps and the final step, with a count of omitted steps.
+A step marked `≈` uses a shortened decimal. Calculations use the full
+floating-point value. For example, in `floor(0.29*100)` the product is
+`28.999999999999996`. The final step shows those digits to explain why
+rounding down gives 28.
+
 Click the answer or press `Enter` to copy it. The steps are read-only.
 
 Calculator expressions are limited to 256 characters, including parentheses
 and operators, to bound recursive parsing work.
 
-Arithmetic requires an operator, so `42` remains a search. Queries like
+Bare numbers such as `42` remain searches. Queries like
 `gtk+`, `c++` and `re-search` also stay searches. Start with `=` or
 `＝` to keep the calculator open while editing. With this prefix an
 incomplete or invalid calculation, including division by zero, shows a
@@ -379,7 +402,7 @@ colors locally. It does not assess the rest of a page or application.
 ## World clock
 
 Open `Alt+R` and type `time: Tokyo` to see the time there now. To schedule
-a call, enter a date, a 24-hour time, the starting city and a destination.
+a call, enter a date, a time, the starting city and a destination.
 Click the answer or press `Enter` to copy the destination date, time and
 UTC offset. The clock takes a snapshot on each edit, so the minute you
 copy always matches the card. Add a space to refresh a current-time query.
@@ -387,9 +410,21 @@ copy always matches the card. Add a space to refresh a current-time query.
 | Query | Text copied with Enter |
 | --- | --- |
 | `time: 2026-07-14 17:30 San Francisco to Tokyo` | `2026-07-15 09:30 +09:00` |
+| `time: 2026-07-14 5:30 PM San Francisco to Tokyo` | `2026-07-15 09:30 +09:00` |
+| `时间：２０２６－０７－１４ 下午５：３０ 北京到东京` | `2026-07-14 18:30 +09:00` |
+| `time: 2026-07-14 midnight Tokyo to UTC` | `2026-07-13 15:00 +00:00` |
 | `time: 2026-07-14 09:00 Europe/London to Shanghai` | `2026-07-14 16:00 +08:00` |
 | `时间：２０２４－０２－２９ ２３：４５ 北京到东京` | `2024-03-01 00:45 +09:00` |
 | `time: 2024-12-31 19:00 UTC to UTC+05:45` | `2025-01-01 00:45 +05:45` |
+
+Use a 24-hour time such as `17:30` or an hour from 1 to 12 with `am` or
+`pm`. Try `5pm`, `5 PM` or `5:30pm`. For Chinese, put `上午` or `下午` first,
+as in `上午 9:15` or `下午5点`. Whole hours also accept `下午5` or `下午5时`.
+Leave a space before the starting city. A bare hour such as `5` or
+unfinished minutes such as `5:3pm` leave the clipboard unchanged.
+
+`12am`, `midnight` and `午夜` mean 00:00 at the start of the chosen day.
+`12pm`, `noon`, `中午` and `正午` mean 12:00. Results use the 24-hour clock.
 
 Omit the date for today in the starting city, or use `today`, `tomorrow`
 or `yesterday` (`今天`, `明天`, `昨天`). Try `时间：明天 09:00 北京到纽约`.
@@ -412,8 +447,8 @@ For a repeated hour, give the offset you mean. For example, New York's
 
 To compare the current time in several cities, type `time: Tokyo, London, Beijing`.
 To plan a meeting, add the date, time and starting city before `to`. Try
-`time: 2026-07-14 17:30 San Francisco to Tokyo, London, Beijing`
-or `时间：2026-07-14 17:30 旧金山到东京、伦敦，北京`.
+`time: 2026-07-14 5:30pm San Francisco to Tokyo, London, Beijing`
+or `时间：2026-07-14 下午5:30 旧金山到东京、伦敦，北京`.
 
 The first city sets the meeting time. Wide panels show each destination's
 date relative to the starting city and mark local time on a 24-hour

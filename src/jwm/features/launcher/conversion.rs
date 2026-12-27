@@ -1,10 +1,7 @@
 //! Local, bounded unit conversions for the launcher. Reuse the arithmetic
 //! parser for the quantity and require a complete, compatible pair of units.
 
-use super::{
-    CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, can_start_quantity, evaluate_quantity,
-    math_text,
-};
+use super::{CALCULATOR_EXAMPLE, CalculationDetails, QueryMode, Tokens, evaluate_tokens};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dimension {
@@ -156,35 +153,36 @@ impl Unit {
     }
 }
 
-const EXAMPLE: &str = "Try 2 * 3 or 5 km to mi";
 const UNITS: &str = "Use compatible units, e.g. 5 km to mi";
 
-fn parse_conversion(text: &str) -> Result<(f64, Unit, Unit), &'static str> {
-    // Limit normalization and all subsequent scans, including incomplete input.
-    if text.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
-        return Err(EXAMPLE);
-    }
-    let normalized = math_text(text);
+pub(super) fn convert(
+    normalized: &str,
+    unit_start: usize,
+    tokens: Tokens,
+    explain: bool,
+) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
     let (quantity, destination) = [" to ", "→", "->", "转", " in "]
         .iter()
         .find_map(|separator| normalized.rsplit_once(*separator))
-        .ok_or(EXAMPLE)?;
-    // Find the first unit character from the left. A suffix like ft^3 has
-    // digits of its own. Keep scientific notation and the 'x' multiplication
-    // alias in the expression, then let the arithmetic parser validate it.
-    let end = quantity
-        .find(|c: char| !c.is_ascii() || (c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E' | 'x')))
-        .ok_or(EXAMPLE)?;
-    let (expression, name) = quantity.split_at(end);
+        .ok_or(CALCULATOR_EXAMPLE)?;
+    let name = quantity.get(unit_start..).ok_or(CALCULATOR_EXAMPLE)?;
     let to = unit(destination.trim()).ok_or(UNITS)?;
     // A complete unit always wins, including m2, ft3 and US fl oz. Only
     // try multiple components when the entire suffix isn't a single unit.
     let (input, from) = if let Some(from) = unit(name.trim()) {
-        (evaluate_quantity(expression, false).ok_or(EXAMPLE)?, from)
+        (
+            evaluate_tokens(tokens, false, None).ok_or(CALCULATOR_EXAMPLE)?,
+            from,
+        )
     } else {
         mixed_quantity(quantity.trim(), to.dimension).ok_or(UNITS)?
     };
-    Ok((input, from, to))
+    let value = convert_value(input, &from, &to)?;
+    let mode = QueryMode::Conversion {
+        value,
+        unit: to.symbol,
+    };
+    Ok((mode, explain.then(|| equivalents(input, &from, &to))))
 }
 
 // Accept a descending series of decimal quantities such as 1h30min or
@@ -261,34 +259,6 @@ fn convert_value(input: f64, from: &Unit, to: &Unit) -> Result<f64, &'static str
     Ok(value)
 }
 
-fn convert(
-    text: &str,
-    explain: bool,
-) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
-    let (input, from, to) = parse_conversion(text)?;
-    let value = convert_value(input, &from, &to)?;
-    let mode = QueryMode::Conversion {
-        value,
-        unit: to.symbol,
-    };
-    Ok((mode, explain.then(|| equivalents(input, &from, &to))))
-}
-
-pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<CalculationDetails>)> {
-    let explicit = query.starts_with(['=', '＝']);
-    let text = query.trim_start_matches(['=', '＝']).trim_start();
-    // Most launcher input is an application name. Avoid allocating a second
-    // normalized buffer unless the query can begin with a quantity.
-    if !explicit && !can_start_quantity(text) {
-        return None;
-    }
-    match convert(text, explain) {
-        Ok(converted) => Some(converted),
-        Err(message) if explicit => Some((QueryMode::CalculatorHint(message), None)),
-        Err(_) => None,
-    }
-}
-
 fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
     let (heading, alternatives): (_, &[&str]) = match to.dimension {
         Dimension::Length => ("Length", &["m", "km", "ft", "mi"]),
@@ -333,12 +303,18 @@ fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jwm::features::launcher::{format_conversion, parse_query};
+    use crate::jwm::features::launcher::{MAX_EXPRESSION_CHARS, format_conversion, parse_query};
 
     #[test]
     fn conversions_share_arithmetic_and_accept_ime_input() {
         for (query, number, symbol) in [
             ("1 mi to km", "1.609344", "km"),
+            ("sqrt(81) m to cm", "900", "cm"),
+            ("＝绝对值（−１２）英寸转厘米", "30.48", "cm"),
+            ("(2 + cbrt(-1)) ft3 to L", "28.316846592", "L"),
+            ("2*pi m to cm", "628.31853071796", "cm"),
+            ("π米转厘米", "314.15926535898", "cm"),
+            ("sqrt(0.25)h in min", "30", "min"),
             ("1h30min to s", "5400", "s"),
             ("＝１小时３０分１５秒转秒", "5415", "s"),
             ("-1 h 15 min in min", "-75", "min"),

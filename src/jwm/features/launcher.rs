@@ -372,33 +372,47 @@ const MAX_EXPRESSION_CHARS: usize = 256;
 
 /// Evaluate `query` as arithmetic, or return `None` if it is not.
 ///
-/// An operator is required: a query of `42` is somebody looking for an
-/// application, not asking what 42 is. Division by zero returns `None` too —
-/// an `inf` in the panel answers nothing.
+/// Bare numbers and names remain application searches. Use an operator,
+/// a function or an explicit `=pi`. Division by zero returns `None`.
 #[must_use]
 pub fn evaluate(query: &str) -> Option<f64> {
-    evaluate_expression(query, None)
+    let (QueryMode::Answer(value), _) = calculate(query.trim(), false).ok()? else {
+        return None;
+    };
+    Some(value)
 }
 
-fn evaluate_expression(query: &str, steps: Option<&mut Vec<Operation>>) -> Option<f64> {
-    let trimmed = query.trim().trim_start_matches(['=', '＝']).trim();
-    evaluate_quantity_recorded(trimmed, true, steps)
+const CALCULATOR_EXAMPLE: &str = "Try 2 * 3 or 5 km to mi";
+
+// One normalization and one tokenization for arithmetic and conversions.
+// Never evaluate or record steps for an incomplete expression followed by text.
+fn calculate(
+    query: &str,
+    explain: bool,
+) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
+    let text = query.trim_start_matches(['=', '＝']).trim_start();
+    if !can_start_quantity(text) || text.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
+        return Err(CALCULATOR_EXAMPLE);
+    }
+    let normalized = math_text(text);
+    let (tokens, end) = tokenize(&normalized).ok_or(CALCULATOR_EXAMPLE)?;
+    if end != normalized.len() {
+        return conversion::convert(&normalized, end, tokens, explain);
+    }
+    // A bare "pi" can be an application name. "=pi" explicitly asks for π.
+    let explicit_pi = query.starts_with(['=', '＝']) && matches!(tokens.as_slice(), [Token::Pi]);
+    let mut steps = Vec::new();
+    let value = evaluate_tokens(tokens, !explicit_pi, explain.then_some(&mut steps))
+        .ok_or(CALCULATOR_EXAMPLE)?;
+    let details = (!steps.is_empty()).then(|| CalculationDetails::arithmetic(&steps));
+    Ok((QueryMode::Answer(value), details))
 }
 
-// A unit supplies the intent that a bare number alone would lack.
-fn evaluate_quantity(trimmed: &str, require_operator: bool) -> Option<f64> {
-    evaluate_quantity_recorded(trimmed, require_operator, None)
-}
-
-fn evaluate_quantity_recorded(
-    trimmed: &str,
+fn evaluate_tokens(
+    tokens: Tokens,
     require_operator: bool,
     steps: Option<&mut Vec<Operation>>,
 ) -> Option<f64> {
-    if !can_start_quantity(trimmed) || trimmed.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
-        return None;
-    }
-    let tokens = tokenize(trimmed)?;
     // Inspect parsed operators so aliases agree with the tokenizer and a
     // sign inside a scientific literal does not turn a lone number into an
     // expression.
@@ -412,6 +426,7 @@ fn evaluate_quantity_recorded(
                     | Token::Slash
                     | Token::Percent
                     | Token::Caret
+                    | Token::Call(_)
             )
         })
     {
@@ -990,16 +1005,13 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     if let Some(response) = dates::parse(trimmed, explain) {
         return response;
     }
-    let mut steps = Vec::new();
-    if let Some(value) = evaluate_expression(query, explain.then_some(&mut steps)) {
-        let details =
-            (explain && !steps.is_empty()).then(|| CalculationDetails::arithmetic(&steps));
-        return (QueryMode::Answer(value), details);
+    match calculate(trimmed, explain) {
+        Ok(response) => response,
+        Err(message) if trimmed.starts_with(['=', '＝']) => {
+            (QueryMode::CalculatorHint(message), None)
+        }
+        Err(_) => (QueryMode::Search(lowercase_key(trimmed)), None),
     }
-    if let Some(response) = conversion::parse(trimmed, explain) {
-        return response;
-    }
-    (QueryMode::Search(lowercase_key(trimmed)), None)
 }
 
 /// Preserve the original phrase and subsequence ordering. Matching all
@@ -1629,6 +1641,9 @@ pub fn launch_command(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Token {
     Number(f64),
+    Pi,
+    // A call includes the opening parenthesis.
+    Call(Function),
     Plus,
     Minus,
     Star,
@@ -1637,6 +1652,58 @@ enum Token {
     Caret,
     Open,
     Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Function {
+    Sqrt,
+    Cbrt,
+    Abs,
+    Round,
+    Floor,
+    Ceil,
+}
+
+impl Function {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "平方根" | "√" => Some(Self::Sqrt),
+            "立方根" | "∛" => Some(Self::Cbrt),
+            "绝对值" => Some(Self::Abs),
+            "四舍五入" => Some(Self::Round),
+            "向下取整" => Some(Self::Floor),
+            "向上取整" => Some(Self::Ceil),
+            _ if name.eq_ignore_ascii_case("sqrt") => Some(Self::Sqrt),
+            _ if name.eq_ignore_ascii_case("cbrt") => Some(Self::Cbrt),
+            _ if name.eq_ignore_ascii_case("abs") => Some(Self::Abs),
+            _ if name.eq_ignore_ascii_case("round") => Some(Self::Round),
+            _ if name.eq_ignore_ascii_case("floor") => Some(Self::Floor),
+            _ if name.eq_ignore_ascii_case("ceil") => Some(Self::Ceil),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sqrt => "sqrt",
+            Self::Cbrt => "cbrt",
+            Self::Abs => "abs",
+            Self::Round => "round",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+        }
+    }
+
+    fn apply(self, value: f64) -> f64 {
+        match self {
+            Self::Sqrt => value.sqrt(),
+            Self::Cbrt => value.cbrt(),
+            Self::Abs => value.abs(),
+            Self::Round => value.round(),
+            Self::Floor => value.floor(),
+            Self::Ceil => value.ceil(),
+        }
+    }
 }
 
 // Normalize IME width and pasted symbols only inside the calculator.
@@ -1654,10 +1721,18 @@ fn math_char(ch: char) -> char {
 // Launcher searches are much more common than arithmetic. Don't copy a
 // non-numeric title just to discover the first byte cannot start a number.
 fn can_start_quantity(text: &str) -> bool {
-    text.chars()
-        .next()
-        .map(math_char)
-        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '('))
+    let mut chars = text.chars().map(|c| math_char(c).to_ascii_lowercase());
+    match chars.next() {
+        Some('0'..='9' | '.' | '+' | '-' | '(' | 'π' | 'Π' | '√' | '∛') => true,
+        Some('p') => chars.next() == Some('i'),
+        Some('圆') => text.starts_with("圆周率"),
+        // The longest function name has five characters. Check only the
+        // prefix, without normalizing an entire application title.
+        Some('a' | 'c' | 'f' | 'r' | 's' | '平' | '立' | '绝' | '四' | '向') => {
+            chars.take(5).any(|c| c == '(' || c.is_whitespace())
+        }
+        _ => false,
+    }
 }
 
 fn math_text(text: &str) -> std::borrow::Cow<'_, str> {
@@ -1680,9 +1755,10 @@ fn math_text(text: &str) -> std::borrow::Cow<'_, str> {
 // capacity, limits longer expressions.
 type Tokens = smallvec::SmallVec<[Token; 16]>;
 
-fn tokenize(text: &str) -> Option<Tokens> {
+// Both arithmetic and conversions scan exactly the same expression. Only
+// a conversion may consume a nonempty suffix, and it must be a known unit.
+fn tokenize(normalized: &str) -> Option<(Tokens, usize)> {
     let mut tokens = Tokens::new();
-    let normalized = math_text(text);
     let bytes = normalized.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -1709,12 +1785,11 @@ fn tokenize(text: &str) -> Option<Tokens> {
                     return None;
                 }
             }
-            // Only ASCII digits, decimal points and exponents advance
-            // these offsets. Unknown UTF-8 bytes fail below.
+            // These offsets advance only over ASCII numeric syntax.
             tokens.push(Token::Number(normalized[start..at].parse().ok()?));
             continue;
         }
-        tokens.push(match ch {
+        let token = match ch {
             b'+' => Token::Plus,
             b'-' => Token::Minus,
             b'*' | b'x' => Token::Star,
@@ -1723,22 +1798,49 @@ fn tokenize(text: &str) -> Option<Tokens> {
             b'^' => Token::Caret,
             b'(' => Token::Open,
             b')' => Token::Close,
-            // Anything else means this was never an expression: an
-            // application name, most likely.
-            _ => return None,
-        });
+            _ => {
+                let rest = &normalized[at..];
+                if let Some(tail) = rest
+                    .strip_prefix(['π', 'Π'])
+                    .or_else(|| rest.strip_prefix("圆周率"))
+                {
+                    at = normalized.len() - tail.len();
+                    tokens.push(Token::Pi);
+                } else if rest.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("pi")) {
+                    at += 2;
+                    tokens.push(Token::Pi);
+                } else if let Some((name, tail)) = rest.split_once('(')
+                    && let Some(function) = Function::parse(name.trim_end())
+                {
+                    at = normalized.len() - tail.len();
+                    tokens.push(Token::Call(function));
+                } else {
+                    break;
+                }
+                continue;
+            }
+        };
+        tokens.push(token);
         at += 1;
     }
-    (!tokens.is_empty()).then_some(tokens)
+    (!tokens.is_empty()).then_some((tokens, at))
 }
 
 /// At most one per operator in the bounded expression. Keep the original
 /// operands until the entire expression has parsed successfully.
-struct Operation {
-    left: Option<f64>,
-    symbol: &'static str,
-    right: f64,
-    result: f64,
+enum Operation {
+    Binary {
+        left: f64,
+        symbol: &'static str,
+        right: f64,
+        result: f64,
+    },
+    Negate(f64),
+    Call {
+        function: Function,
+        argument: f64,
+        result: f64,
+    },
 }
 
 impl Operation {
@@ -1746,24 +1848,49 @@ impl Operation {
         let mut rounded = false;
         let mut render = |value: f64, operand: bool| {
             let rendered = format_result(value);
-            rounded |= rendered.parse::<f64>().ok() != Some(value);
-            if operand && value < 0. {
+            let shown = rendered.parse::<f64>().ok();
+            if shown != Some(value) {
+                // Keep all digits if shortening an argument would cross an
+                // integer or half-integer boundary, e.g. floor(0.29 * 100).
+                if operand
+                    && let Self::Call {
+                        function: function @ (Function::Round | Function::Floor | Function::Ceil),
+                        result,
+                        ..
+                    } = self
+                    && shown.is_some_and(|x| function.apply(x) != *result)
+                {
+                    return value.to_string();
+                }
+                rounded = true;
+            }
+            if operand && value < 0. && !matches!(self, Self::Call { .. }) {
                 format!("({rendered})")
             } else {
                 rendered
             }
         };
-        let mut text = String::new();
-        if let Some(left) = self.left {
-            text.push_str(&render(left, true));
-            text.push(' ');
-        }
-        text.push_str(self.symbol);
-        if self.left.is_some() {
-            text.push(' ');
-        }
-        text.push_str(&render(self.right, true));
-        let result = render(self.result, false);
+        let (text, result) = match *self {
+            Self::Binary {
+                left,
+                symbol,
+                right,
+                result,
+            } => (
+                format!("{} {symbol} {}", render(left, true), render(right, true)),
+                result,
+            ),
+            Self::Negate(value) => (format!("−{}", render(value, true)), -value),
+            Self::Call {
+                function,
+                argument,
+                result,
+            } => (
+                format!("{}({})", function.name(), render(argument, true)),
+                result,
+            ),
+        };
+        let result = render(result, false);
         let relation = if rounded { "≈" } else { "=" };
         format!("{text} {relation} {result}")
     }
@@ -1814,8 +1941,8 @@ impl Parser<'_> {
                 return None;
             }
             if let Some(steps) = &mut self.steps {
-                steps.push(Operation {
-                    left: Some(left),
+                steps.push(Operation::Binary {
+                    left,
                     symbol,
                     right,
                     result,
@@ -1837,12 +1964,7 @@ impl Parser<'_> {
                 if self.at > start + 1
                     && let Some(steps) = &mut self.steps
                 {
-                    steps.push(Operation {
-                        left: None,
-                        symbol: "−",
-                        right: value,
-                        result: -value,
-                    });
+                    steps.push(Operation::Negate(value));
                 }
                 Some(-value)
             }
@@ -1855,14 +1977,33 @@ impl Parser<'_> {
                 self.at += 1;
                 value.is_finite().then_some(value)
             }
-            Some(Token::Open) => {
+            Some(Token::Pi) => {
                 self.at += 1;
-                let inner = self.expression(0)?;
+                Some(std::f64::consts::PI)
+            }
+            Some(Token::Open | Token::Call(_)) => {
+                let opener = self.tokens[self.at];
+                self.at += 1;
+                let argument = self.expression(0)?;
                 if self.tokens.get(self.at) != Some(&Token::Close) {
                     return None;
                 }
                 self.at += 1;
-                Some(inner)
+                let Token::Call(function) = opener else {
+                    return Some(argument);
+                };
+                let result = function.apply(argument);
+                if !result.is_finite() {
+                    return None;
+                }
+                if let Some(steps) = &mut self.steps {
+                    steps.push(Operation::Call {
+                        function,
+                        argument,
+                        result,
+                    });
+                }
+                Some(result)
             }
             _ => None,
         }
@@ -3497,6 +3638,79 @@ mod tests {
     }
 
     #[test]
+    fn functions_compose_with_power_signs_and_full_width_input() {
+        for (query, expected) in [
+            ("sqrt(3^2 + 4^2)", 5.0),
+            ("＝ＳＱＲＴ（４９）", 7.0),
+            ("平方根（８１）", 9.0),
+            ("√(16) + ∛(-8)", 2.0),
+            ("立方根(-27)", -3.0),
+            ("abs (-2^2)", 4.0),
+            ("-sqrt(9)^2", -9.0),
+            ("(-sqrt(9))^2", 9.0),
+            ("ABS(ceil(-3.7)) + floor(4.8)", 7.0),
+            ("向上取整(-2.1) - 向下取整(-2.1)", 1.0),
+            ("round(-2.5) + 四舍五入(1.5)", -1.0),
+            ("绝对值（−３．５）", 3.5),
+            ("2xround(1e-2 * 151)", 4.0),
+            ("pi * 2", std::f64::consts::TAU),
+            ("π^2 / PI", std::f64::consts::PI),
+            ("＝圆周率", std::f64::consts::PI),
+            ("=ＰＩ", std::f64::consts::PI),
+        ] {
+            assert_eq!(evaluate(query), Some(expected), "{query}");
+            assert_eq!(parse_query(query), QueryMode::Answer(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn incomplete_functions_never_activate_a_partial_answer() {
+        for query in [
+            "sqrt",
+            "sqrt(9",
+            "sqrt()",
+            "sqrt(-4)^0",
+            "cbrt(1e309)",
+            "abs(-1/0)",
+            "round(1,2)",
+            "floor(2)3",
+            "2pi",
+            "sqrt(9)foo",
+            "√9",
+            "pi()",
+            "PIlot",
+            "sqrt(9) m to kg",
+            "平方根（４）米转",
+        ] {
+            assert_eq!(evaluate(query), None, "{query}");
+            assert!(
+                matches!(parse_query(query), QueryMode::Search(_)),
+                "{query}"
+            );
+            assert!(
+                matches!(
+                    parse_query(&format!("={query}")),
+                    QueryMode::CalculatorHint(_)
+                ),
+                "{query}"
+            );
+        }
+        for query in ["pi", "Π", "π", "圆周率", "Calculator (GTK)", "向上取整"] {
+            assert!(
+                matches!(parse_query(query), QueryMode::Search(_)),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            parse_query("apps:sqrt(4)"),
+            QueryMode::Apps("sqrt(4)".into())
+        );
+        let nested = |n| format!("{}1{}", "abs(".repeat(n), ")".repeat(n));
+        assert_eq!(evaluate(&nested(51)), Some(1.0));
+        assert_eq!(evaluate(&nested(52)), None);
+    }
+
+    #[test]
     fn powers_bind_before_unary_signs_on_either_side() {
         assert_eq!(evaluate("-2^2"), Some(-4.0));
         assert_eq!(evaluate("(-2)^2"), Some(4.0));
@@ -3536,7 +3750,7 @@ mod tests {
     fn calculator_handles_borrowed_numbers_and_longer_token_lists() {
         let query = "(1.5e2 + .5) / 2";
         assert!(matches!(math_text(query), std::borrow::Cow::Borrowed(_)));
-        assert!(!tokenize(query).unwrap().spilled());
+        assert!(!tokenize(query).unwrap().0.spilled());
         assert_eq!(evaluate(query), Some(75.25));
         assert_eq!(evaluate("1e2\u{2009}+\t.5"), Some(100.5));
         assert_eq!(evaluate("1+2+3+4+5+6+7+8+9+10"), Some(55.0));
@@ -3742,6 +3956,36 @@ mod calculation_detail_tests {
             ["3 ^ 2 = 9", "2 ^ 9 = 512"]
         );
         assert_eq!(calculation_details("1/4").unwrap().lines, ["1 ÷ 4 = 0.25"]);
+    }
+
+    #[test]
+    fn function_details_use_the_actual_arguments_and_evaluation_order() {
+        let details = calculation_details("sqrt(9 + 7) + abs(-2)").unwrap();
+        assert_eq!(
+            details.lines,
+            ["9 + 7 = 16", "sqrt(16) = 4", "abs(-2) = 2", "4 + 2 = 6"]
+        );
+        assert_eq!(
+            calculation_details("sqrt(2)").unwrap().lines,
+            ["sqrt(2) ≈ 1.4142135624"]
+        );
+        assert!(calculation_details("=sqrt(-1)^0").is_none());
+        let converted = calculation_details("sqrt(81) m to cm").unwrap();
+        assert_eq!(converted.heading, "Length");
+        assert_eq!(converted.lines[0], "9 m");
+    }
+
+    #[test]
+    fn rounding_steps_never_display_an_argument_on_the_wrong_side_of_a_boundary() {
+        for (query, step) in [
+            ("floor(0.29*100)", "floor(28.999999999999996) = 28"),
+            ("ceil((0.1+0.2)*10)", "ceil(3.0000000000000004) = 4"),
+            ("round(-0.49999999999)", "round(-0.49999999999) = 0"),
+            ("round(1/3)", "round(0.3333333333) ≈ 0"),
+        ] {
+            let details = calculation_details(query).unwrap();
+            assert_eq!(details.lines.last().unwrap(), step, "{query}");
+        }
     }
 
     #[test]

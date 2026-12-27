@@ -370,10 +370,11 @@ cargo bench --locked --bench wm_benchmark -- 'Launcher (parsing|ranking)'
 ```
 
 **Launcher parsing** times `parse_query` for English and Chinese application
-names, ASCII and full-width arithmetic, a speed conversion and a mixed
-length. **Launcher ranking** parses the query before timing and measures
-matching and ordering in a catalog of 4,096 applications. Both groups
-exclude drawing and icon loading.
+names, ASCII and full-width arithmetic, a speed conversion, a mixed
+length, nested functions, a Chinese conversion with a square root and
+a scheduled world clock query. **Launcher ranking** parses the query
+before timing and measures matching and ordering in a catalog of 4,096
+applications. Both groups exclude drawing and icon loading.
 
 ## Picker filtering microbenchmark
 

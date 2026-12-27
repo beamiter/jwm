@@ -219,6 +219,10 @@ mv "$HOME/args.tmp" "$HOME/args"
     # first exponent belongs to the number and the second to the unit.
     previous = "120"
     for query, expected in [
+        ("sqrt(3^2 + 4^2)", "5"),
+        ("abs(-5)+round(2.5)", "8"),
+        ("sqrt(81) m to cm", "900"),
+        ("2*pi m to cm", "628.31853071796"),
         ("90 km/h to m/s", "25"),
         ("2^3 ft^3 to L", "226.534772736"),
         ("1h30min to s", "5400"),
@@ -237,10 +241,12 @@ mv "$HOME/args.tmp" "$HOME/args"
         previous = expected
 
     key("alt+r")
-    wait(lambda: panel() == "launcher", "invalid mixed units")
-    type_text("=1h30cm to s")
-    key("Return")
-    assert panel() == "launcher" and selection_owned(previous)
+    wait(lambda: panel() == "launcher", "invalid calculations")
+    for query in ("=1h30cm to s", "=sqrt(-1)^0", "=abs(42"):
+        key("ctrl+u")
+        type_text(query)
+        key("Return")
+        assert panel() == "launcher" and selection_owned(previous), query
     key("Escape")
     wait(lambda: not panel(), "dismiss invalid conversion")
 
@@ -253,10 +259,18 @@ mv "$HOME/args.tmp" "$HOME/args"
         FIXTURE.command(ipc, "clipboard_record", {"text": raw})
         key("ctrl+alt+v")
         wait(lambda: panel() == "clipboard_picker", "repeated lines")
-        type_text("is:multiline red")
+        # A partial exclusion must not target an unrelated copy, even
+        # briefly. The completed range includes both boundary counts.
+        type_text("is:duplicates red -lines:5-")
+        key("F3")
+        key("Return")
+        assert panel() == "clipboard_picker" and selection_owned(previous)
+        key("ctrl+u")
+        type_text("is:duplicates lines:3-4 pos:1..2 red")
         key("F3")
         wait(lambda: not panel(), "copy unique lines")
         wait(lambda: selection_owned(expected), "distinct lines in original order")
+        previous = expected
 
     # Check the actual X selection. IPC previews collapse whitespace, so they
     # cannot distinguish a dedented copy from the original.
