@@ -105,6 +105,8 @@ struct StoredCopy {
     row_info: OnceLock<RowInfo>,
     link: OnceLock<bool>,
     multiline: OnceLock<bool>,
+    // Only bounded action labels, never the excerpt or a set of copied lines.
+    text_actions: OnceLock<Option<Box<ClipboardPreview>>>,
     search: SearchFacts,
 }
 
@@ -228,6 +230,7 @@ impl ClipboardHistory {
             row_info: OnceLock::new(),
             link: OnceLock::new(),
             multiline: OnceLock::new(),
+            text_actions: OnceLock::new(),
             search: SearchFacts::default(),
         });
     }
@@ -334,13 +337,15 @@ impl ClipboardHistory {
                     }
                 } else if let Some(link) = link::Link::parse(text) {
                     link.detail(id, text, start, caption)
-                } else if let Some(lines) = multiline::Multiline::parse(text) {
+                } else if let Some(actions) = copy.text_actions.get_or_init(|| {
+                    multiline::Multiline::parse(text).map(|lines| Box::new(lines.preview(id)))
+                }) {
                     PickerDetail {
                         category: "Original text",
                         title: String::new(),
                         body: detail_text(text.get(start..)?, start > 0),
                         caption,
-                        clipboard: Some(Box::new(lines.preview(id))),
+                        clipboard: Some(actions.clone()),
                     }
                 } else {
                     let link = copy.is_link();
@@ -729,7 +734,7 @@ pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
         | ClipboardAction::MoveMarked(..) => None,
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
         ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
-        ClipboardAction::JoinLines | ClipboardAction::Dedent => {
+        ClipboardAction::JoinLines | ClipboardAction::Dedent | ClipboardAction::UniqueLines => {
             multiline::Multiline::parse(text)?.copy(action)
         }
     }
@@ -1416,7 +1421,7 @@ impl crate::jwm::Jwm {
                     "kind": "text",
                     "pinned": copy.pinned,
                     "preview": preview(text),
-                    "chars": text.chars().count(),
+                    "chars": copy.search.char_count(text),
                     "captured_unix_ms": captured_unix_ms,
                 }),
                 ClipboardEntry::Png {
@@ -1476,6 +1481,7 @@ mod tests {
             row_info: OnceLock::new(),
             link: OnceLock::new(),
             multiline: OnceLock::new(),
+            text_actions: OnceLock::new(),
             search: SearchFacts::default(),
         }
     }
@@ -2750,44 +2756,17 @@ mod tests {
 
     #[test]
     fn clipboard_json_exposes_png_metadata_never_bytes() {
-        let mut history = ClipboardHistory::new();
-        history.record("hello", 1_000);
-        let png = sample_png(10, 20, 5);
-        history.record_png(&png, 2_000);
-
-        // Exercise the JSON shape helpers used by `clipboard_json` without
-        // constructing a full `Jwm`.
-        let items: Vec<serde_json::Value> = history
-            .entries()
-            .enumerate()
-            .map(|(index, entry)| match entry {
-                ClipboardEntry::Text {
-                    text,
-                    captured_unix_ms,
-                } => serde_json::json!({
-                    "index": index,
-                    "kind": "text",
-                    "preview": preview(text),
-                    "chars": text.chars().count(),
-                    "captured_unix_ms": captured_unix_ms,
-                }),
-                ClipboardEntry::Png {
-                    bytes,
-                    width,
-                    height,
-                    captured_unix_ms,
-                } => serde_json::json!({
-                    "index": index,
-                    "kind": "png",
-                    "preview": png_preview_label(bytes.len(), *width, *height),
-                    "bytes": bytes.len(),
-                    "width": width,
-                    "height": height,
-                    "captured_unix_ms": captured_unix_ms,
-                }),
-            })
-            .collect();
-
+        let mut backend = PngOfferBackend::with_set_png();
+        let mut jwm = crate::Jwm::new_with_runtime_backend(&mut backend, "test").expect("test jwm");
+        jwm.features.clipboard.record("中😀a\r\n", 1_000);
+        jwm.features
+            .clipboard
+            .record_png(&sample_png(10, 20, 5), 2_000);
+        let chars = &jwm.features.clipboard.entries[1].search.chars;
+        assert!(chars.get().is_none());
+        let report = jwm.clipboard_json();
+        assert_eq!(chars.get(), Some(&5));
+        let items = &report["entries"];
         assert_eq!(items[0]["kind"], "png");
         assert_eq!(items[0]["width"], 10);
         assert_eq!(items[0]["height"], 20);

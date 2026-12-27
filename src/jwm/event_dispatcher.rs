@@ -5519,17 +5519,31 @@ mod tests {
 
     #[test]
     fn clipboard_multiline_clicks_match_on_release_and_keep_the_original() {
-        use crate::backend::api::ClipboardAction::{Dedent, JoinLines};
+        use crate::backend::api::ClipboardAction::{Dedent, JoinLines, UniqueLines};
         use crate::jwm::features::{ClipboardEntry, SystemUiState};
-        let raw = "  first\n    second\n";
-        for (action, expected) in [(JoinLines, "first second"), (Dedent, "first\n  second\n")] {
+        let raw = "  first\n    second\n  first\n";
+        for (action, expected, reserved) in [
+            (JoinLines, "first second first", false),
+            (Dedent, "first\n  second\nfirst\n", false),
+            (UniqueLines, "  first\n    second\n", false),
+            (UniqueLines, "  first\n    second\n", true),
+        ] {
             let mut jwm = empty_jwm();
             let mut backend = RenderSpyBackend::new();
+            if reserved {
+                jwm.key_bindings.push(crate::jwm::types::WMKey::new(
+                    Mods::empty(),
+                    keys::KEY_F3,
+                    Some(Jwm::app_launcher),
+                    WMArgEnum::Int(0),
+                ));
+            }
             jwm.features.clipboard.record(raw, 1);
             jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
             jwm.sync_system_ui(&mut backend);
             let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
             assert!(overlay.hint.contains("F1 Join lines") && overlay.hint.contains("F2 Dedent"));
+            assert_eq!(overlay.hint.contains("F3 Unique lines"), !reserved);
             let (id, _) = jwm.features.system_ui.clipboard_target().unwrap();
             backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(id, JoinLines);
             capture_press(&mut jwm, &mut backend, 60., 10.);

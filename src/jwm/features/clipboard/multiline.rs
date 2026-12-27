@@ -4,6 +4,14 @@ use super::{
     ClipboardAction, ClipboardPreview, MAX_TEXT_BYTES, directional_control, parse_color_literal,
 };
 
+// Compare complete lines without the delimiter, preserving every space, tab
+// and Unicode scalar. Yield the first occurrence with its own line ending.
+fn unique_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut seen = std::collections::HashSet::new();
+    text.split_inclusive('\n')
+        .filter(move |line| seen.insert(line.trim_end_matches(['\r', '\n'])))
+}
+
 pub(super) struct Multiline<'a> {
     text: &'a str,
     lines: usize,
@@ -68,6 +76,7 @@ impl<'a> Multiline<'a> {
             let plural = if count == 1 { "" } else { "s" };
             (ClipboardAction::Dedent, format!("{count} {unit}{plural}"))
         });
+        let unique = unique_lines(self.text).count();
         ClipboardPreview {
             id,
             swatch: None,
@@ -79,7 +88,12 @@ impl<'a> Multiline<'a> {
                     format!("{} lines → 1", self.lines),
                 )),
                 dedent,
-                None,
+                (unique < self.lines).then(|| {
+                    (
+                        ClipboardAction::UniqueLines,
+                        format!("{} → {unique}", self.lines),
+                    )
+                }),
             ],
             shortcuts: [true; 3],
         }
@@ -95,6 +109,20 @@ impl<'a> Multiline<'a> {
                         out.push(' ');
                     }
                     out.push_str(line);
+                }
+            }
+            ClipboardAction::UniqueLines => {
+                out.extend(unique_lines(self.text));
+                if out.len() == self.text.len() {
+                    return None;
+                }
+                // Dropping an unterminated final duplicate must not append
+                // a newline to what the user pastes.
+                if !self.text.ends_with('\n') && out.ends_with('\n') {
+                    out.pop();
+                    if out.ends_with('\r') {
+                        out.pop();
+                    }
                 }
             }
             ClipboardAction::Dedent if !self.indent.is_empty() => {
@@ -124,7 +152,7 @@ fn compact(c: char) -> bool {
 mod tests {
     use super::super::{ClipboardHistory, variant};
     use super::*;
-    use ClipboardAction::{Dedent, JoinLines};
+    use ClipboardAction::{Dedent, JoinLines, UniqueLines};
 
     #[test]
     fn joining_preserves_inner_spaces_and_hard_wrapped_han() {
@@ -154,6 +182,47 @@ mod tests {
     }
 
     #[test]
+    fn unique_lines_keep_first_occurrences_and_their_exact_formatting() {
+        for (text, expected) in [
+            (
+                "first\r\nsecond\nfirst\r\nthird\nsecond",
+                "first\r\nsecond\nthird",
+            ),
+            ("a\r\na", "a"),
+            ("A\na\nA\n", "A\na\n"),
+            ("  中 \r\n中\n  中 \n\t中\n中\n", "  中 \r\n中\n\t中\n"),
+            ("a\n\nb\n\n \n \n", "a\n\nb\n \n"),
+            ("é\ne\u{301}\né", "é\ne\u{301}"),
+        ] {
+            assert_eq!(variant(text, UniqueLines).as_deref(), Some(expected));
+        }
+        for text in ["a\nb", "a\n a", "a\na ", "a\nA"] {
+            assert!(Multiline::parse(text).unwrap().preview(1).actions[2].is_none());
+            assert_eq!(variant(text, UniqueLines), None);
+        }
+    }
+
+    #[test]
+    fn unique_lines_preview_counts_the_full_copy_and_preserves_the_original() {
+        let first = "界".repeat(900);
+        let raw = format!("{first}\n{first}\nmatch");
+        let mut history = ClipboardHistory::new();
+        history.record(&raw, 1);
+        let id = history.entries[0].id;
+        let detail = history.detail(id, raw.find("match").unwrap()).unwrap();
+        assert_eq!(detail.body, "…match");
+        let actions = detail.clipboard.unwrap().actions;
+        assert_eq!(actions[1], None);
+        assert_eq!(actions[2], Some((UniqueLines, "3 → 2".into())));
+        assert!(history.entries[0].text_actions.get().is_some());
+        assert_eq!(variant(&raw, UniqueLines), Some(format!("{first}\nmatch")));
+        assert_eq!(
+            history.detail(id, 0).unwrap().clipboard.unwrap().actions,
+            actions
+        );
+    }
+
+    #[test]
     fn text_actions_require_two_visible_lines_and_leave_color_actions_alone() {
         for text in [
             "one line\n",
@@ -161,12 +230,13 @@ mod tests {
             "\nhttps://user:password@example.org\n",
             "rgb(255,\n 0, 0)",
             "a\nb\0",
-            "a\nb\u{202e}",
+            "a\na\nb\u{202e}",
             "a\nb\rc",
             "a\nb\u{2028}c",
         ] {
             assert_eq!(variant(text, JoinLines), None);
             assert_eq!(variant(text, Dedent), None);
+            assert_eq!(variant(text, UniqueLines), None);
         }
     }
 
@@ -192,6 +262,9 @@ mod tests {
     fn output_stays_within_the_history_budget_even_for_many_lines() {
         let text = "a\n".repeat(MAX_TEXT_BYTES / 2);
         assert_eq!(variant(&text, JoinLines).unwrap().len(), MAX_TEXT_BYTES - 1);
-        assert_eq!(variant(&(text + "x"), JoinLines), None);
+        assert_eq!(variant(&text, UniqueLines).as_deref(), Some("a\n"));
+        let too_long = text + "x";
+        assert_eq!(variant(&too_long, JoinLines), None);
+        assert_eq!(variant(&too_long, UniqueLines), None);
     }
 }

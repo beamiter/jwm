@@ -1,4 +1,4 @@
-//! Picker detail. Only these four small textures change on a
+//! Picker detail. Only these small textures change on a
 //! selection move. Images reuse the selected row's asynchronous upload
 //! or the window source already managed by the compositor.
 
@@ -17,7 +17,10 @@ const DOT_SLOT: f32 = 16.;
 const HEADER_GAP: f32 = 20.;
 const TEXT_GAP: f32 = 6.;
 const MEDIA_GAP: f32 = 12.;
-pub(super) const SLOTS: usize = 4;
+// Three clipboard actions may occupy all standard slots below the header.
+// Keep an independent, non-interactive excerpt only when all three are used.
+const EXTRA_EXCERPT: usize = 4;
+pub(super) const SLOTS: usize = EXTRA_EXCERPT + 1;
 
 /// Keep original paragraph breaks and indentation. The last line must
 /// signal that the excerpt continues, even when clipped at a line break.
@@ -107,7 +110,9 @@ fn action_strip([left, top, width, height]: Rect) -> [Rect; 3] {
 pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -> [Bitmap; SLOTS] {
     if let Some(board) = overlay.notices() {
         let config = crate::config::CONFIG.load();
-        return super::notices::detail(board, config.system_ui_font(), board.metrics.font, scale);
+        let [a, b, c, d] =
+            super::notices::detail(board, config.system_ui_font(), board.metrics.font, scale);
+        return [a, b, c, d, Bitmap::default()];
     }
     let panes = panel::PickerPanes::new(overlay, viewport);
     let (Some(detail), Some(width)) = (&overlay.picker_detail, panes.detail_width()) else {
@@ -224,9 +229,8 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             row.put(value, right, row_h * 0.5);
             slots[i + 1] = row.image;
         }
-        // Links and multiline text use the third, unbound slot for the
-        // original excerpt. The other slots remain independent button labels.
-        if preview.actions[2].is_none() {
+        let multiline = matches!(preview.actions[0], Some((ClipboardAction::JoinLines, _)));
+        if preview.actions[2].is_none() || multiline {
             let separator = preview.separator();
             let count = preview.actions.iter().flatten().count() + usize::from(separator.is_some());
             let room = (pane_height - height - 40. - count as f32 * (row_h + 6.)).floor();
@@ -301,15 +305,17 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 }
                 return slots;
             }
-            if matches!(
-                preview.actions[0],
-                Some((crate::backend::api::ClipboardAction::JoinLines, _))
-            ) {
+            if multiline {
                 // The header identifies the original. Spending a second
                 // line on a title can hide the entire snippet on short lists.
                 let limit = ((room - 4.) / pitch).floor().clamp(0., 10.) as usize;
                 let text = excerpt(&detail.body, desc, size, inner, limit);
-                slots[3] = font::render_ui_rows(&text, desc, size, scale, ui.item_ink, pitch);
+                let slot = if preview.actions[2].is_some() {
+                    EXTRA_EXCERPT
+                } else {
+                    3
+                };
+                slots[slot] = font::render_ui_rows(&text, desc, size, scale, ui.item_ink, pitch);
                 return slots;
             }
             let title = render(&detail.title, heading, inner, ui.panel_title_ink);
@@ -363,13 +369,25 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             && let Some(body) =
                 super::contrast::checks(*answer, inner as f32, desc, size, scale, ui)
         {
-            return [category, caption, Bitmap::default(), body];
+            return [
+                category,
+                caption,
+                Bitmap::default(),
+                body,
+                Bitmap::default(),
+            ];
         }
         // Keep one operation per line, including when numbers are long.
         let body = font::fit_ui_text_lines(&detail.body, desc, size, inner);
         let pitch = (size * 1.8).round().max(font::ui_line_height(desc, size));
         let body = font::render_ui_rows(&body, desc, size, scale, ui.item_ink, pitch);
-        return [category, caption, Bitmap::default(), body];
+        return [
+            category,
+            caption,
+            Bitmap::default(),
+            body,
+            Bitmap::default(),
+        ];
     }
     let title = render(&detail.title, heading, inner, ui.panel_title_ink);
 
@@ -383,7 +401,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
     let limit = ((pane_height - fixed) / pitch).floor().clamp(0., 16.) as usize;
     let body = excerpt(&detail.body, desc, size, inner, limit);
     let body = font::render_ui_rows(&body, desc, size, scale, ui.item_ink, pitch);
-    [category, caption, title, body]
+    [category, caption, title, body, Bitmap::default()]
 }
 
 #[derive(Default)]
@@ -404,7 +422,7 @@ impl Detail {
         layout: &panel::PanelContents,
         overlay: &SystemUiOverlay,
         style: &ControlStyle<'_>,
-        [category, caption, title, body]: [Size; SLOTS],
+        [category, caption, title, body, extra]: [Size; SLOTS],
         has_image: bool,
         has_window: bool,
         buttons: SystemUiButtonState,
@@ -482,12 +500,16 @@ impl Detail {
                     fill: UiPalette::faded(rgba, style.opacity),
                     stroke: Some(ink(0.28)),
                 });
-            } else if preview.actions[2].is_none()
-                && body.1 > 0.
-                && body.1 <= room
-                && body.0 <= width
-            {
-                out.positions[3] = Some((left, (content_y + (room - body.1) * 0.5).round()));
+            } else {
+                let (slot, excerpt) = if preview.actions[2].is_some() {
+                    (EXTRA_EXCERPT, extra)
+                } else {
+                    (3, body)
+                };
+                if excerpt.1 > 0. && excerpt.1 <= room && excerpt.0 <= width {
+                    out.positions[slot] =
+                        Some((left, (content_y + (room - excerpt.1) * 0.5).round()));
+                }
             }
             let mut next = first;
             let mut targets = [None; 6];
@@ -800,7 +822,12 @@ mod tests {
                 false,
                 Default::default(),
             );
-            assert!(detail.positions.iter().all(Option::is_some));
+            assert!(
+                detail.positions[..EXTRA_EXCERPT]
+                    .iter()
+                    .all(Option::is_some)
+            );
+            assert!(detail.positions[EXTRA_EXCERPT].is_none());
             let swatch = detail.controls[3].as_ref().unwrap().rect;
             assert!(swatch[1] + swatch[3] < detail.positions[1].unwrap().1);
             let hit = hit.with_clipboard_buttons(detail.clipboard_buttons);
@@ -844,7 +871,8 @@ mod tests {
                 );
                 let hit = panel::HitGeometry::new(card, &layout, 3)
                     .with_clipboard_buttons(view.clipboard_buttons);
-                assert!(view.positions.iter().all(Option::is_some));
+                assert!(view.positions[..EXTRA_EXCERPT].iter().all(Option::is_some));
+                assert!(view.positions[EXTRA_EXCERPT].is_none());
                 let button = view.controls[4].as_ref().unwrap().rect;
                 for (i, option) in ClipboardSeparator::ALL.into_iter().enumerate() {
                     let [x, y, w, h] = view.controls[i + 5].as_ref().unwrap().rect;
@@ -932,10 +960,11 @@ mod tests {
                 );
             }
             // A short list still needs room to preview the source, even
-            // when both actions are present. Missing actions stay inert.
-            for indented in [false, true] {
+            // when all actions are present. Missing actions stay inert.
+            for (indented, repeated) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 use crate::backend::api::{
-                    ClipboardAction::{Dedent, JoinLines},
+                    ClipboardAction::{Dedent, JoinLines, UniqueLines},
                     ClipboardPreview,
                 };
                 let mut text = overlay.clone();
@@ -952,7 +981,7 @@ mod tests {
                         actions: [
                             Some((JoinLines, "3 lines → 1".into())),
                             indented.then(|| (Dedent, "2 spaces".into())),
-                            None,
+                            repeated.then(|| (UniqueLines, "3 → 2".into())),
                         ],
                         shortcuts: [true; 3],
                     })),
@@ -968,18 +997,31 @@ mod tests {
                     false,
                     Default::default(),
                 );
-                assert!(view.positions[3].is_some());
-                assert_eq!(view.controls[5].is_some(), indented);
+                let slot = if repeated { EXTRA_EXCERPT } else { 3 };
+                assert!(view.positions[slot].is_some());
                 let desc = crate::config::CONFIG.load();
                 let size = font::ui_font_pixel_size(desc.system_ui_font());
-                assert!(sizes[3].1 >= 3. * size, "missing snippet at scale {scale}");
+                let lines = if repeated && indented { 2. } else { 3. };
+                assert!(
+                    sizes[slot].1 >= lines * size,
+                    "missing snippet at scale {scale}"
+                );
                 let hit = panel::HitGeometry::new(card, &layout, 3)
                     .with_clipboard_buttons(view.clipboard_buttons);
-                let [x, y, w, h] = view.controls[4].as_ref().unwrap().rect;
-                assert_eq!(
-                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
-                    panel::Hit::CopyClipboard(9, JoinLines)
-                );
+                for (index, action) in [
+                    (4, Some(JoinLines)),
+                    (5, indented.then_some(Dedent)),
+                    (6, repeated.then_some(UniqueLines)),
+                ] {
+                    assert_eq!(view.controls[index].is_some(), action.is_some());
+                    if let Some(action) = action {
+                        let [x, y, w, h] = view.controls[index].as_ref().unwrap().rect;
+                        assert_eq!(
+                            hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                            panel::Hit::CopyClipboard(9, action)
+                        );
+                    }
+                }
             }
             let blank = Detail::layout(
                 &layout,
@@ -1020,10 +1062,11 @@ mod tests {
         let slots = partial(&overlay, viewport);
         assert_eq!(slots.len(), SLOTS);
         assert!(
-            slots
+            slots[..EXTRA_EXCERPT]
                 .iter()
                 .all(|(i, w)| *i >= panel_text::DETAIL_START && *w > 0)
         );
+        assert_eq!(slots[EXTRA_EXCERPT].1, 0);
         let empty = |overlay: &SystemUiOverlay, vp| {
             assert!(partial(overlay, vp).iter().all(|(_, w)| *w == 0))
         };

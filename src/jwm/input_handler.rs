@@ -10773,6 +10773,8 @@ mod tests {
             ("one\ntwo", keys::KEY_F2, false),
             ("  one\n  two", keys::KEY_F2, true),
             ("  one\n  two", keys::KEY_F3, false),
+            ("one\ntwo\none", keys::KEY_F3, true),
+            ("  one\n  one", keys::KEY_F3, true),
         ] {
             let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
             jwm.features.clipboard.record(text, 4);

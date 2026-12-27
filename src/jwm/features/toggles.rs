@@ -2577,6 +2577,7 @@ impl Jwm {
             ClipboardAction::CleanLink => ("Clean link copied".into(), "Could not copy link"),
             ClipboardAction::Host => ("Host copied".into(), "Could not copy link"),
             ClipboardAction::JoinLines => ("Copied as one line".into(), "Could not copy text"),
+            ClipboardAction::UniqueLines => ("Copied unique lines".into(), "Could not copy text"),
             ClipboardAction::Dedent => (
                 "Copied without shared indentation".into(),
                 "Could not copy text",

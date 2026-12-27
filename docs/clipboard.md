@@ -35,7 +35,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
-| `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
+| `F1` / `F2` / `F3` | [join lines, remove shared indentation or remove duplicate lines](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` | delete selected search text or the next character. At the end of the filter with no text selected, forget the highlighted entry |
@@ -154,6 +154,19 @@ including lines outside the preview. **Enter** keeps the original formatting.
   nonblank line. For example, lines starting with two and six spaces
   become lines with zero and four. Line endings and blank lines stay in
   place. The action appears only when the lines share indentation.
+- **F3** keeps the first occurrence of each distinct line in its original
+  order. For example, a list of `Paris`, `Tokyo`, `Paris` becomes two lines,
+  `Paris` followed by `Tokyo`. **Unique lines** appears only for repeats
+  and shows the line counts before and after, such as **3 → 2**. Case,
+  spaces, tabs and exact Unicode characters matter. Repeated empty lines
+  collapse to one. LF and CRLF count as the same separator for comparison.
+  Each retained line keeps its original separator unless it becomes the
+  last line of a copy that had no final newline.
+
+These keys also work on narrow screens. Custom panel and screenshot
+shortcuts take priority. With marks active, **F3** still selects the comma
+separator. Press **Esc** to clear the marks and return to single-copy
+actions.
 
 These actions work with LF and CRLF line breaks. Text with bidirectional
 controls, other control characters besides tabs and line breaks, or
