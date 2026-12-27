@@ -203,7 +203,7 @@ fn resample_integral<const OPAQUE: bool>(
 }
 
 /// Preserve the normalized sample layout through downsampling. A full-sized
-/// gray/RGB-to-RGBA expansion is unnecessary for a smaller opaque raster.
+/// gray/RGB/gray-alpha-to-RGBA expansion is unnecessary for a smaller raster.
 pub(super) fn fit_samples(
     samples: ImageSamples,
     width: u32,
@@ -219,10 +219,10 @@ pub(super) fn fit_samples(
         bytes: &samples.bytes,
     };
     match samples.layout {
-        SampleLayout::Gray => resample_opaque_packed::<1>(raster, width, height, cancel),
-        SampleLayout::Rgb => resample_opaque_packed::<3>(raster, width, height, cancel),
-        // Alpha-bearing samples retain the existing premultiplied-alpha path.
-        _ => fit_image(into_rgba(samples, cancel)?, width, height, cancel),
+        SampleLayout::Gray => resample_packed::<1>(raster, width, height, cancel),
+        SampleLayout::Rgb => resample_packed::<3>(raster, width, height, cancel),
+        SampleLayout::GrayAlpha => resample_packed::<2>(raster, width, height, cancel),
+        SampleLayout::Rgba => fit_image(into_rgba(samples, cancel)?, width, height, cancel),
     }
 }
 
@@ -233,7 +233,7 @@ struct Raster<'a> {
     bytes: &'a [u8],
 }
 
-fn resample_opaque_packed<const CHANNELS: usize>(
+fn resample_packed<const CHANNELS: usize>(
     image: Raster<'_>,
     width: u32,
     height: u32,
@@ -258,12 +258,12 @@ fn resample_opaque_packed<const CHANNELS: usize>(
                 _ => {}
             }
         }
-        return resample_integral_opaque_packed::<CHANNELS>(image, width, height, cancel);
+        return resample_integral_packed::<CHANNELS>(image, width, height, cancel);
     }
-    resample_weighted_opaque_packed::<CHANNELS>(image, width, height, cancel)
+    resample_weighted_packed::<CHANNELS>(image, width, height, cancel)
 }
 
-fn resample_weighted_opaque_packed<const CHANNELS: usize>(
+fn resample_weighted_packed<const CHANNELS: usize>(
     image: Raster<'_>,
     width: u32,
     height: u32,
@@ -287,6 +287,7 @@ fn resample_weighted_opaque_packed<const CHANNELS: usize>(
         let bottom = top + image.height;
         for &(left, right, first, end) in &columns {
             let mut rgb = [0_u64; 3];
+            let mut alpha = 0_u64;
             for sy in top / height..bottom.div_ceil(height) {
                 // A very small viewport may reduce thousands of source rows
                 // into one output row. Keep cancellation responsive there too.
@@ -301,6 +302,10 @@ fn resample_weighted_opaque_packed<const CHANNELS: usize>(
                     let weight = u64::from(wx) * u64::from(wy);
                     if CHANNELS == 1 {
                         rgb[0] += weight * u64::from(pixel[0]);
+                    } else if CHANNELS == 2 {
+                        let a = weight * u64::from(pixel[1]);
+                        alpha += a;
+                        rgb[0] += a * u64::from(pixel[0]);
                     } else {
                         for (sum, sample) in rgb.iter_mut().zip(pixel) {
                             *sum += weight * u64::from(*sample);
@@ -308,13 +313,17 @@ fn resample_weighted_opaque_packed<const CHANNELS: usize>(
                     }
                 }
             }
-            if CHANNELS == 1 {
-                rgb = [rgb[0]; 3];
+            if CHANNELS == 2 {
+                push_gray_alpha(&mut rgba, rgb[0], alpha, area);
+            } else {
+                if CHANNELS == 1 {
+                    rgb = [rgb[0]; 3];
+                }
+                for sum in rgb {
+                    rgba.push(((sum + area / 2) / area) as u8);
+                }
+                rgba.push(255);
             }
-            for sum in rgb {
-                rgba.push(((sum + area / 2) / area) as u8);
-            }
-            rgba.push(255);
         }
     }
     Ok(ImagePreview {
@@ -365,7 +374,7 @@ fn resample_square_rgb<const SCALE: usize>(
     })
 }
 
-fn resample_integral_opaque_packed<const CHANNELS: usize>(
+fn resample_integral_packed<const CHANNELS: usize>(
     image: Raster<'_>,
     width: u32,
     height: u32,
@@ -381,26 +390,37 @@ fn resample_integral_opaque_packed<const CHANNELS: usize>(
         ensure_active(cancel)?;
         for x in 0..width {
             let mut rgb = [0_u64; 3];
+            let mut alpha = 0_u64;
             for sy in y * y_scale..(y + 1) * y_scale {
                 if y_scale >= 32 && sy % 32 == 0 {
                     ensure_active(cancel)?;
                 }
                 let start = sy as usize * stride + x as usize * span;
                 for pixel in image.bytes[start..start + span].as_chunks::<CHANNELS>().0 {
-                    rgb[0] += u64::from(pixel[0]);
-                    if CHANNELS != 1 {
-                        rgb[1] += u64::from(pixel[1]);
-                        rgb[2] += u64::from(pixel[2]);
+                    if CHANNELS == 2 {
+                        let a = u64::from(pixel[1]);
+                        alpha += a;
+                        rgb[0] += a * u64::from(pixel[0]);
+                    } else {
+                        rgb[0] += u64::from(pixel[0]);
+                        if CHANNELS != 1 {
+                            rgb[1] += u64::from(pixel[1]);
+                            rgb[2] += u64::from(pixel[2]);
+                        }
                     }
                 }
             }
-            if CHANNELS == 1 {
-                rgb = [rgb[0]; 3];
+            if CHANNELS == 2 {
+                push_gray_alpha(&mut rgba, rgb[0], alpha, area);
+            } else {
+                if CHANNELS == 1 {
+                    rgb = [rgb[0]; 3];
+                }
+                for sum in rgb {
+                    rgba.push(((sum + area / 2) / area) as u8);
+                }
+                rgba.push(255);
             }
-            for sum in rgb {
-                rgba.push(((sum + area / 2) / area) as u8);
-            }
-            rgba.push(255);
         }
     }
     Ok(ImagePreview {
@@ -410,9 +430,124 @@ fn resample_integral_opaque_packed<const CHANNELS: usize>(
     })
 }
 
+// Grayscale is also the premultiplied RGB value in all three channels.
+// Keep the general filter's integer rounding and zero-alpha RGB exactly.
+fn push_gray_alpha(rgba: &mut Vec<u8>, luma_alpha: u64, alpha: u64, area: u64) {
+    let luma = (luma_alpha + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+    rgba.extend_from_slice(&[luma, luma, luma, ((alpha + area / 2) / area) as u8]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_gray_alpha_matches_rounding_hidden_luma_and_tall_cancellation() {
+        use std::cell::Cell;
+        for (w, h, width, height) in [(8, 128, 2, 2), (9, 129, 2, 2), (7, 5, 3, 2)] {
+            for opacity in [0, 1, 128, 255] {
+                let make = || ImageSamples {
+                    width: w,
+                    height: h,
+                    layout: SampleLayout::GrayAlpha,
+                    bytes: (0..w * h).flat_map(|p| [(p * 31) as u8, opacity]).collect(),
+                };
+                let expected = fit_image(
+                    into_rgba(make(), &|| false).unwrap(),
+                    width,
+                    height,
+                    &|| false,
+                )
+                .unwrap();
+                assert_eq!(
+                    fit_samples(make(), width, height, &|| false).unwrap(),
+                    expected
+                );
+                if opacity == 0 {
+                    assert!(expected.rgba.iter().all(|&v| v == 0));
+                }
+                for stop in 1..=12 {
+                    let reference_calls = Cell::new(0);
+                    let packed_calls = Cell::new(0);
+                    let check = |calls: &Cell<u32>| {
+                        calls.set(calls.get() + 1);
+                        calls.get() >= stop
+                    };
+                    let expanded = into_rgba(make(), &|| false).unwrap();
+                    assert_eq!(
+                        fit_image(expanded, width, height, &|| check(&reference_calls)),
+                        fit_samples(make(), width, height, &|| check(&packed_calls)),
+                    );
+                    assert_eq!(reference_calls.get(), packed_calls.get());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired normalized gray-alpha expansion and Fit; not GUI latency"]
+    fn compare_packed_gray_alpha_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        let path = std::env::var("JWM_PNG_ALPHA_BENCH").unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let samples = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+        assert_eq!(samples.layout, SampleLayout::GrayAlpha);
+        assert_eq!((samples.width, samples.height), (3840, 2160));
+        let cancel = || false;
+        let copy = || ImageSamples {
+            width: samples.width,
+            height: samples.height,
+            layout: samples.layout,
+            bytes: samples.bytes.clone(),
+        };
+        for (w, h) in [(768, 432), (640, 360), (1001, 563)] {
+            let size = PreviewSize::Fit {
+                width: w,
+                height: h,
+            };
+            let (width, height) = size.dimensions(samples.width, samples.height).unwrap();
+            let expected =
+                fit_image(into_rgba(copy(), &cancel).unwrap(), width, height, &cancel).unwrap();
+            for aa in [false, true] {
+                let trials = if aa { 10 } else { 26 };
+                for i in 0..trials {
+                    let mut stages = [[0.0; 2]; 2];
+                    for arm in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let input = copy();
+                        let old = arm == 0 || aa;
+                        let start = Instant::now();
+                        let result = if old {
+                            fit_image(into_rgba(input, &cancel).unwrap(), width, height, &cancel)
+                        } else {
+                            fit_samples(input, width, height, &cancel)
+                        }
+                        .unwrap();
+                        stages[arm][0] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                        drop(result);
+                        let start = Instant::now();
+                        let result = if old {
+                            let input =
+                                decode_png_samples(&bytes, Consumer::Preview, &cancel).unwrap();
+                            fit_image(into_rgba(input, &cancel).unwrap(), width, height, &cancel)
+                                .unwrap()
+                        } else {
+                            decode_preview_image(&bytes, PreviewFormat::Png, size, &cancel)
+                                .unwrap()
+                                .image
+                        };
+                        stages[arm][1] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                    }
+                    eprintln!(
+                        "gray_alpha,{w},{h},{width},{height},{aa},{i},{:.6},{:.6},{:.6},{:.6}",
+                        stages[0][0], stages[1][0], stages[0][1], stages[1][1]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "paired packed RGB decode and Fit; not display latency"]
@@ -437,7 +572,7 @@ mod tests {
             (6, 640, 360),
             (8, 480, 270),
         ] {
-            let old = resample_integral_opaque_packed::<3>(raster, w, h, &|| false).unwrap();
+            let old = resample_integral_packed::<3>(raster, w, h, &|| false).unwrap();
             let mut fit = [Vec::new(), Vec::new()];
             let mut total = [Vec::new(), Vec::new()];
             let mut decode = [Vec::new(), Vec::new()];
@@ -445,9 +580,9 @@ mod tests {
                 for a in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
                     let start = Instant::now();
                     let result = if a == 0 {
-                        resample_integral_opaque_packed::<3>(raster, w, h, &|| false)
+                        resample_integral_packed::<3>(raster, w, h, &|| false)
                     } else {
-                        resample_opaque_packed::<3>(raster, w, h, &|| false)
+                        resample_packed::<3>(raster, w, h, &|| false)
                     }
                     .unwrap();
                     let elapsed = start.elapsed().as_secs_f64() * 1000.;
@@ -466,7 +601,7 @@ mod tests {
                             bytes: &input.bytes,
                         };
                         (
-                            resample_integral_opaque_packed::<3>(input, w, h, &|| false).unwrap(),
+                            resample_integral_packed::<3>(input, w, h, &|| false).unwrap(),
                             dec,
                         )
                     } else {
@@ -509,9 +644,9 @@ mod tests {
                     bytes: &bytes,
                 };
                 let expected =
-                    resample_integral_opaque_packed::<3>(raster, width, height, &|| false).unwrap();
+                    resample_integral_packed::<3>(raster, width, height, &|| false).unwrap();
                 assert_eq!(
-                    resample_opaque_packed::<3>(raster, width, height, &|| false).unwrap(),
+                    resample_packed::<3>(raster, width, height, &|| false).unwrap(),
                     expected
                 );
                 for stop in 1..=height + 1 {
@@ -522,10 +657,8 @@ mod tests {
                         calls.get() >= stop
                     };
                     assert_eq!(
-                        resample_opaque_packed::<3>(raster, width, height, &|| check(&new_calls)),
-                        resample_integral_opaque_packed::<3>(raster, width, height, &|| check(
-                            &old_calls
-                        ))
+                        resample_packed::<3>(raster, width, height, &|| check(&new_calls)),
+                        resample_integral_packed::<3>(raster, width, height, &|| check(&old_calls))
                     );
                     assert_eq!(new_calls.get(), old_calls.get());
                 }
@@ -641,7 +774,11 @@ mod tests {
                 }
             }
         }
-        for layout in [SampleLayout::Gray, SampleLayout::Rgb] {
+        for layout in [
+            SampleLayout::Gray,
+            SampleLayout::Rgb,
+            SampleLayout::GrayAlpha,
+        ] {
             let make = || ImageSamples {
                 width: 127,
                 height: 257,

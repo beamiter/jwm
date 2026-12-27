@@ -8,6 +8,8 @@ on:
       - 'crates/jwm_files/tests/preview-png-paired.py'
       - 'crates/jwm_files/tests/preview-x11-pixel-pilot.py'
       - 'crates/jwm_files/tests/test-preview-png-paired.py'
+      - 'crates/jwm_content_image/src/fit.rs'
+      - 'crates/jwm_content_image/src/lib.rs'
 
 permissions:
   contents: read
@@ -20,8 +22,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      BASELINE: 22bc2aab167f18f18a68850a46c64c23cc35c4be
-      CANDIDATE: c9da0d8b5f185c94b8a282578f67dc11b86314f8
+      BASELINE: b55266e47e8dbc6256b44bccec51dde8f7f6e06f
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,7 +45,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/png-paired"
           for variant in baseline candidate; do
-            if [[ "$variant" == baseline ]]; then sha=$BASELINE; else sha=$CANDIDATE; fi
+            if [[ "$variant" == baseline ]]; then sha=$BASELINE; else sha=$GITHUB_SHA; fi
             git fetch --depth 1 origin "$sha"
             checkout="$RUNNER_TEMP/png-paired/$variant-source"
             git worktree add --detach "$checkout" "$sha"

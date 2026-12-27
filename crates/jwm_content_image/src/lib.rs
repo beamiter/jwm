@@ -294,7 +294,11 @@ pub fn decode_preview_image(
                 backend: "png",
                 ..Default::default()
             };
-            let image = if matches!(samples.layout, SampleLayout::Gray | SampleLayout::Rgb) {
+            let packed_fit = matches!(samples.layout, SampleLayout::Gray | SampleLayout::Rgb)
+                || (samples.layout == SampleLayout::GrayAlpha
+                    && size.dimensions(source_width, source_height)?
+                        != (source_width, source_height));
+            let image = if packed_fit {
                 timings.decode = start.elapsed();
                 let (width, height) = size.dimensions(source_width, source_height)?;
                 let resize = Instant::now();
@@ -303,7 +307,8 @@ pub fn decode_preview_image(
                 image
             } else {
                 // Preserve the original conversion, cancellation and timing
-                // boundary for every alpha-bearing PNG, including tRNS.
+                // boundary when no gray-alpha reduction is needed, or for
+                // RGBA PNG (including RGB tRNS).
                 let image = into_rgba(samples, cancel)?;
                 timings.decode = start.elapsed();
                 let (width, height) = size.dimensions(source_width, source_height)?;
@@ -984,6 +989,7 @@ mod tests {
         let cases: &[PngFixture] = &[
             (Grayscale, &[10, 20, 50, 255], &[], &[]),
             (Grayscale, &[10, 20, 50, 255], &[], &[0, 10]),
+            (GrayscaleAlpha, &[255, 0, 0, 0, 20, 128, 80, 255], &[], &[]),
             (
                 Rgb,
                 &[1, 2, 3, 40, 50, 60, 80, 90, 100, 200, 201, 202],
