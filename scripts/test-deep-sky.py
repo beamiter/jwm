@@ -92,6 +92,18 @@ def disc_ripple(frame):
     return statistics.pstdev(a + c - 2*b for a, b, c in zip(profile, profile[4:], profile[8:]))
 
 
+def stellar_profile(core, floor):
+    """Approximate excess light above the gas, horizontal centroid and RMS width."""
+    background = (floor / 255)**2.2
+    light = [max(0, (v / 255)**2.2 - background) for v in core.convert("L").tobytes()]
+    flux = sum(light)
+    assert flux > 22 and max(light) > 0.2, ("lost stellar core", flux, max(light))
+    columns = [sum(light[x::core.width]) / flux for x in range(core.width)]
+    centre = sum(x*p for x, p in enumerate(columns))
+    width = math.sqrt(sum((x-centre)**2*p for x, p in enumerate(columns)))
+    return flux, centre, width
+
+
 targets = json.loads((ROOT / "assets/astronomy/deep-sky-catalog.json").read_text())
 shaders = ROOT / "src/backend/compositor_common/celestial/shaders"
 source = (shaders / "animated_wallpaper.frag").read_text()
@@ -310,6 +322,31 @@ for es in (False, True):
             ripple = disc_ripple(interior)
             assert ripple < 0.95, (api, target["id"], "concentric dust bands", ripple)
             rows[-1]["disc_ripple"] = ripple
+        if target["id"] == "triangulum":
+            # Move two isolated M33 cores by a pixel in eighths. Fixed camera
+            # poses exclude real changes in distance and dust transmission.
+            origin = location("canvas_origin")
+            for angle, box, floor, flux_limit, width_limit in (
+                (85, (503, 450, 517, 482), 55, 0.012, 1.53),
+                (95, (260, 110, 291, 149), 135, 0.025, 1.19),
+            ):
+                profiles = []
+                for step in range(9):
+                    shift_local(origin, step / 8, 0)
+                    frame = render(index, fov, orbit=math.radians(angle), distance=eye_distance)
+                    if step == 0:
+                        frame.save(args.output / f"{api}-triangulum-{angle}.png")
+                    profiles.append(stellar_profile(frame.crop(box), floor))
+                shift_local(origin, 0, 0)
+                flux, centres, widths = zip(*profiles)
+                error = max(abs(x - centres[0] - i/8) for i, x in enumerate(centres))
+                variation = (max(flux) - min(flux)) / statistics.mean(flux)
+                assert variation < flux_limit and error < 0.045, (api, angle, variation, error)
+                assert max(widths) < width_limit, (api, angle, "blurred core", widths)
+                rows[-1][f"core_{angle}"] = {
+                    "mean_flux": statistics.mean(flux), "flux_variation": variation,
+                    "max_error_px": error, "mean_sigma_px": statistics.mean(widths),
+                }
     # Turn each credit strip white. The gas must never sample a letter
     # or its backing, even in Andromeda's very short image rectangle.
     patch = gl("glTexSubImage2D", None, [U, I, I, I, I, I, U, U, P])

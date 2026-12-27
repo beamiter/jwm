@@ -721,12 +721,25 @@ vec3 nebula_detail(vec3 rgb, vec3 local, vec3 wing, bool disc) {
     return min(vec3(1.0),rgb*(1.0+contrast/max(brightness,0.15)));
 }
 
+vec3 nebula_front_sample(vec2 coord, float lod, vec3 local, bool disc) {
+    vec3 rgb=textureLod(deep_sky_map,coord,lod).rgb;
+    vec3 wing=disc ? textureLod(deep_sky_map,coord,min(4.0,lod+1.0)).rgb : rgb;
+    rgb=nebula_detail(rgb,local,wing,disc);
+    return rgb*(rgb*(rgb*0.305306011+0.682171111)+0.012522878);
+}
+
+// Apply the column's E/(1+E) shoulder to the isolated stellar contribution
+// E=scale*linear/(1-0.84*linear) before integrating its clipped core.
+vec3 disc_highlight(vec3 linear, float scale) {
+    return linear*scale/(1.0+(scale-0.84)*linear);
+}
+
 // Keep the observed filaments on a curved ionization front within the
 // volume. Its depth is illustrative. Resolve the intersection analytically:
 // repeating the same star in every depth sample makes streaks on a dolly.
 // The two spiral fields follow their own tilted stellar discs.
 vec3 nebula_front(vec3 closest, vec3 direction, float eye_depth, float pixel,
-                  int target, vec4 rect, vec2 size, out float offset) {
+                  vec3 ray, vec3 extent, int target, vec4 rect, vec2 size, out float offset) {
     offset=0.0;
     float visibility=smoothstep(0.10,0.67,abs(direction.z));
     if (visibility==0.0) return vec3(0.0);
@@ -765,22 +778,44 @@ vec3 nebula_front(vec3 closest, vec3 direction, float eye_depth, float pixel,
     vec2 inset=min(vec2(0.49),24.0/size); // 1.5 texels at the coarsest level (4)
     // Fit the whole front into the usable region. Clamping a sampling
     // coordinate to a bright border texel paints it across a long streak.
-    vec2 uv=vec2(0.5,0.475)+hit.xy*vec2(0.515,-0.50);
+    vec2 fit=vec2(0.515,-0.50);
     if (disc) {
         // The caption takes up a large fraction of the narrow M31 crop.
         // Keep the remaining stellar cores round in model space.
         vec2 visible=size*(1.0-2.0*inset);
-        float aspect=DEEP_SKY_HALF_SIZE_LY[target].x/DEEP_SKY_HALF_SIZE_LY[target].y;
-        uv.x=0.5+hit.x*0.50*min(1.0,aspect*visible.y/visible.x);
+        fit.x=0.50*min(1.0,extent.x*visible.y/visible.x);
     }
+    vec2 uv=vec2(0.5,0.475)+hit.xy*fit;
     if (target==9) uv=vec2(0.50,0.56)+hit.xy*vec2(0.41,-0.44);
     if (target==11) uv=vec2(0.56,0.60)+hit.xy*vec2(0.41,-0.44);
     vec2 coord=rect.xy+mix(inset,1.0-inset,uv)*rect.zw;
-    vec3 rgb=textureLod(deep_sky_map,coord,lod).rgb;
     vec3 local=textureLod(deep_sky_map,coord,clamp(lod+1.4,3.0,4.0)).rgb;
-    vec3 wing=disc ? textureLod(deep_sky_map,coord,min(4.0,lod+1.0)).rgb : rgb;
-    rgb=nebula_detail(rgb,local,wing,disc);
-    vec3 linear=rgb*(rgb*(rgb*0.305306011+0.682171111)+0.012522878);
+    vec3 linear=nebula_front_sample(coord,lod,local,disc);
+    // Mips filter the photograph before local contrast and clipping, so a
+    // resolved star seen obliquely can still jump between adjacent pixels.
+    // Only integrate bright cores along the foreshortened disc direction.
+    float bright=max(linear.r,max(linear.g,linear.b));
+    if (disc && bright>0.0002 && lod<2.0) {
+        vec3 normal=normalize(vec3(-slope,1.0)/extent);
+        float mu=dot(normal,ray);
+        float blend=(1.0-smoothstep(0.32,0.70,abs(mu)))*smoothstep(0.0002,0.018,bright)
+                    *(1.0-smoothstep(1.0,2.0,lod));
+        if (blend>0.0) {
+            vec3 along=normalize(ray-normal*mu);
+            float span=pixel*(eye_depth+offset)/max(abs(mu),0.001);
+            // Three-point Gauss-Legendre on a pixel, +/-sqrt(3/5)/2.
+            // Keep the side taps and their mip wings within the atlas inset.
+            vec2 delta=(along.xy/extent.xy)*fit*(0.38729833*span);
+            delta=clamp(delta,-4.0/size,4.0/size)*rect.zw*(1.0-2.0*inset);
+            vec3 lo=nebula_front_sample(coord-delta,lod,local,true);
+            vec3 hi=nebula_front_sample(coord+delta,lod,local,true);
+            float scale=2.3*visibility*visibility;
+            vec3 sides=0.5*(disc_highlight(lo,scale)+disc_highlight(hi,scale));
+            vec3 average=mix(disc_highlight(linear,scale),sides,(5.0/9.0)*blend);
+            // Undo the shoulder before combining with the gas and dust.
+            return average/(1.0-average);
+        }
+    }
     // The common shoulder acts on the entire integrated column, including
     // the near dust and embedded stars. Reserve headroom for the bright cores.
     return linear/(1.0-0.84*linear)*(2.3*visibility*visibility);
@@ -904,7 +939,7 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         colour_rect.w=DEEP_SKY_CREDIT_RECT[target].y-colour_rect.y;
         vec2 size=colour_rect.zw*vec2(textureSize(deep_sky_map,0));
         float pixel=angular_pixel*length_scale;
-        front=nebula_front(closest,direction,closest_t,pixel,target,colour_rect,size,front_offset);
+        front=nebula_front(closest,direction,closest_t,pixel,ray,extent,target,colour_rect,size,front_offset);
         colour_lod=clamp(log2(max(1.0,pixel*closest_t*size.y*0.5)),0.0,3.0);
         if (disc) {
             // Grazing cells can span twenty knots along the long axis.
