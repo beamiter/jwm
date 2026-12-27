@@ -163,6 +163,14 @@ Full-width digits work too. Group counts and cycling within an application
 follow the same conditions. If a highlighted window changes state and
 stops matching, releasing the modifier keeps the original focus.
 
+To switch to either an urgent or a minimized window on this screen, type
+`screen:current is:urgent,minimized` or `屏幕：当前 状态：紧急，最小化`.
+Separate choices within `is:`, `screen:` or `tag:` with a comma and no
+spaces. A minus sign excludes all listed choices. For example,
+`-is:fullscreen,pip` skips both fullscreen and picture-in-picture windows.
+Releasing the modifier after a trailing comma or an invalid choice
+leaves focus where it was.
+
 The header shows your query and the number of matches. On longer lists
 the counter shows the visible range within the matches. The switcher keeps
 your highlight if it still matches, otherwise it selects the most recent

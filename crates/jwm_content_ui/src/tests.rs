@@ -73,17 +73,25 @@ fn palette_preserves_typed_identity_after_reordering_and_empty_results() {
             .unwrap();
         assert_eq!(position.text(), "1/2");
         let open = list.row_at_index(1).unwrap();
-        for query in ["open", "打开", "Ctrl+O"] {
+        for query in [
+            "open",
+            "打开",
+            "Ctrl+O",
+            "key:control 打开",
+            "快捷键：Ｃｔｒｌ＋Ｏ",
+        ] {
             palette.search.set_text(query);
             assert_eq!(list.selected_row().as_ref(), Some(&open));
             assert_eq!(open.index(), 0);
         }
         assert_eq!(position.text(), "1/1");
-        palette.search.set_text("no match");
-        assert_eq!(position.text(), "0/0");
-        palette.search.emit_activate();
-        assert!(calls.borrow().is_empty());
-        assert!(window.is_visible());
+        for query in ["key:", "key:Ctrl+", "key:Alt open", "no match"] {
+            palette.search.set_text(query);
+            assert_eq!(position.text(), "0/0");
+            palette.search.emit_activate();
+            assert!(calls.borrow().is_empty());
+            assert!(window.is_visible());
+        }
         let clear = list
             .first_child()
             .unwrap()

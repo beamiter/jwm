@@ -77,42 +77,68 @@ impl MusicCommand {
             &'static [&'static str],
             Option<&'static str>,
         ) = match self {
-            PlayPause => ("Play or pause", &["transport", "resume"], Some("Ctrl+P")),
-            Stop => ("Stop playback", &["transport", "halt"], None),
-            Next => ("Next queued track", &["skip", "forward"], None),
-            Previous => ("Previous queued track", &["back", "restart"], None),
-            PlayQueue => ("Play queue", &["playlist", "resume"], None),
+            PlayPause => (
+                "Play or pause",
+                &["transport", "resume", "播放", "暂停", "继续"],
+                Some("Ctrl+P"),
+            ),
+            Stop => ("Stop playback", &["transport", "halt", "停止播放"], None),
+            Next => (
+                "Next queued track",
+                &["skip", "forward", "下一首", "队列"],
+                None,
+            ),
+            Previous => (
+                "Previous queued track",
+                &["back", "restart", "上一首", "队列"],
+                None,
+            ),
+            PlayQueue => ("Play queue", &["playlist", "resume", "播放队列"], None),
             Enqueue => (
                 "Add selected track to queue",
-                &["enqueue", "playlist"],
+                &["enqueue", "playlist", "加入队列", "添加到队列"],
                 Some("Ctrl+Enter"),
             ),
             RemoveQueued => (
                 "Remove selected queued track",
-                &["playlist", "delete"],
+                &["playlist", "delete", "移出队列", "从队列移除"],
                 None,
             ),
-            ClearQueue => ("Clear queue", &["playlist", "empty"], None),
-            AddFolder => ("Add music folder", &["library", "root", "import"], None),
+            ClearQueue => ("Clear queue", &["playlist", "empty", "清空队列"], None),
+            AddFolder => (
+                "Add music folder",
+                &["library", "root", "import", "添加音乐文件夹", "导入"],
+                None,
+            ),
             ScanFolder => (
                 "Scan selected music folder",
-                &["library", "refresh", "index"],
+                &["library", "refresh", "index", "扫描音乐文件夹", "刷新"],
                 None,
             ),
             RemoveFolder => (
                 "Remove selected music folder",
-                &["library", "root", "unindex"],
+                &["library", "root", "unindex", "移除音乐文件夹"],
                 None,
             ),
-            Search => ("Search music library", &["find", "artist", "album"], None),
+            Search => (
+                "Search music library",
+                &["find", "artist", "album", "搜索音乐库", "歌手", "专辑"],
+                None,
+            ),
             Effects => (
                 "Show audio effects",
-                &["equalizer", "replaygain", "sound"],
+                &["equalizer", "replaygain", "sound", "音效", "均衡器"],
                 None,
             ),
             ResetEffects => (
                 "Reset audio effects",
-                &["equalizer", "replaygain", "neutral"],
+                &[
+                    "equalizer",
+                    "replaygain",
+                    "neutral",
+                    "重置音效",
+                    "重置均衡器",
+                ],
                 None,
             ),
         };
@@ -2423,6 +2449,64 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GLib idle and timeout sources target the process-default context.
+    // Keep the lock through teardown so unrelated tests can still run in parallel.
+    static MAIN_CONTEXT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_command_palette_matches_music_shortcuts_and_chinese_keywords() {
+        use MusicCommand::*;
+
+        fn find_search(widget: &gtk::Widget) -> Option<gtk::SearchEntry> {
+            if let Some(search) = widget.downcast_ref::<gtk::SearchEntry>() {
+                return Some(search.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                if let Some(search) = find_search(&next) {
+                    return Some(search);
+                }
+                child = next.next_sibling();
+            }
+            None
+        }
+
+        gtk::init().expect("GTK display");
+        let owner = gtk::Window::new();
+        owner.present();
+        for (query, expected) in [
+            ("快捷键：Ｃｔｒｌ＋回车", Enqueue),
+            ("key:Ctrl 暂停", PlayPause),
+            ("均衡器", Effects),
+            ("重置音效", ResetEffects),
+        ] {
+            let commands = [ClearQueue, ResetEffects, Effects, PlayPause, Enqueue]
+                .map(MusicCommand::descriptor)
+                .to_vec();
+            let result = Rc::new(Cell::new(None));
+            let selected = result.clone();
+            jwm_content_ui::present_with_icons(&owner, commands, MusicCommand::icon, move |id| {
+                selected.set(Some(id));
+            });
+            let search = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter(|window| {
+                    window.widget_name() == "jwm-command-palette" && window.is_visible()
+                })
+                .find_map(|window| find_search(&window))
+                .expect("music command search");
+            search.set_text("key:Ctrl+");
+            search.emit_activate();
+            assert!(result.get().is_none());
+            search.set_text(query);
+            search.emit_activate();
+            assert!(result.get() == Some(expected), "{query}");
+        }
+        owner.close();
+    }
+
     fn queue_fixture(count: usize, current: usize, changed: Option<usize>) -> Vec<QueueEntry> {
         (0..count)
             .map(|index| QueueEntry {
@@ -2868,6 +2952,7 @@ mod tests {
 
     #[test]
     fn query_dispatch_idle_coalesces_and_does_not_duplicate_periodic_flush() {
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own default main context");
         let (jobs, requests) = mpsc::sync_channel(1);
@@ -2901,6 +2986,7 @@ mod tests {
     #[test]
     #[ignore = "paired GLib main-loop dispatch timing; not a display latency gate"]
     fn query_dispatch_idle_timing() {
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own default main context");
         let mut samples = [Vec::new(), Vec::new()];
@@ -2965,6 +3051,7 @@ mod tests {
     #[test]
     fn reply_pump_orders_replies_and_keeps_periodic_fallback_and_shutdown() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let (mut notify, receiver) = futures_channel::mpsc::channel(0);
@@ -3023,6 +3110,7 @@ mod tests {
     #[test]
     fn reply_pump_nested_context_does_not_reenter_or_lose_pending_work() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let (mut notify, receiver) = futures_channel::mpsc::channel(0);
@@ -3064,6 +3152,7 @@ mod tests {
     #[ignore = "local main-context delivery timing; no GUI or SQL timing claim"]
     fn reply_pump_delivery_timing() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let mut samples = [Vec::new(), Vec::new()];

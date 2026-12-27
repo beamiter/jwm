@@ -5,6 +5,17 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Desktop search
+
+- In **Alt+R**, filter **Apps** and **Pinned** by display name, alias,
+  source or pin status. Try `apps: is:desktop name:studio -beta`.
+- In **Alt+Tab**, Exposé, the workspace grid and launcher window search,
+  combine alternatives with `tag:1,3 is:urgent,minimized` or
+  `工作区：１、３ 状态：紧急，最小化`. A trailing comma clears the selection.
+- In the **Ctrl+K** command palette, use `key:Ctrl+Shift` to find commands
+  with both modifiers or `key:Ctrl+F` for the exact shortcut. Music also
+  understands Chinese search terms such as `加入队列`.
+
 ### Notification history
 
 - In **Alt+F11**, press **Ctrl+F** and try `app:"Build System" -is:muted`
@@ -13,6 +24,10 @@ monorepo use independent Semantic Versions.
   until the query is complete.
 
 ### Desktop performance
+
+- Scrolling layouts check column width rules only when admitting a window.
+  Reordering and building the overview reuse a single set of visible windows
+  and avoid creating temporary lists for every column.
 
 - Live window search now classifies each word once per edit. Mixed Chinese
   and ASCII terms such as `标题：销售报告A` can skip case conversion on
@@ -27,6 +42,10 @@ monorepo use independent Semantic Versions.
   surface attached so the compositor can present the same frame.
 
 ### Clipboard history
+
+- Filter by history position, line or character count, size or image
+  dimensions. Try `pos:<=5 lines:1` or `位置：≤５ 行数：１` for recent snippets.
+  Repeated searches reuse text counts and the ASCII check for long copies.
 
 - Exclude fields with `-` or `－`. Try `type:text -type:link -is:multiline`
   to collect single-line text without standalone links. The picker reuses

@@ -103,11 +103,13 @@ and the separate restore picker keep their own controls.
 | Query | Results |
 | --- | --- |
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
+| `apps: is:desktop -is:pinned name:studio` or `应用：状态：桌面 －状态：收藏 名称：studio` | Unpinned desktop applications with studio in the displayed name |
 | `pinned: studio`, `favorites: studio`, `收藏：studio` or `固定：studio` | Pinned applications matching studio |
 | `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
 | `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
 | `/"build report" -draft` or `窗口：“构建 报告” -草稿` | Windows containing the phrase and no occurrence of the excluded word |
 | `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
+| `/tag:1,3 is:urgent,minimized` or `窗口：工作区：１、３ 状态：紧急，最小化` | Urgent or minimized windows on workspace 1 or 3 |
 | `settings: dnd` or `设置：勿扰` | Do Not Disturb in Control Center |
 | `settings: brightness` or `设置：亮度` | Display brightness, when available |
 | `settings: bar size` or `设置：状态栏大小` | Status bar size on all screens |
@@ -129,6 +131,33 @@ matches. Each word can come from a different field on the same result.
 For example, a translated keyword and the original application name can
 both contribute. A single word cannot span two window fields or join
 unrelated keyword aliases.
+
+### Filter applications
+
+Choose **Apps** or **Pinned** to narrow the catalog. For example, enter
+`apps: is:desktop name:"Visual Studio" -beta` to skip PATH commands and
+beta builds. Use `pinned: alias:photo` to find pinned apps that list
+photo as a keyword or alternate name.
+
+| Filter | What it checks |
+| --- | --- |
+| `name:` / `名称：` | The visible, localized name |
+| `alias:` / `别名：` / `关键词：` | One alternate name, generic name or keyword from a desktop file |
+| `is:desktop` / `状态：桌面` | An application discovered from a desktop file |
+| `is:path` / `状态：命令` | An executable discovered on PATH |
+| `is:pinned` / `状态：收藏` | A pinned application |
+| `is:unpinned` / `状态：未收藏` | An application you have not pinned |
+
+All conditions must match. Use `-` or `－` to exclude one. Named text
+fields and quoted phrases require a consecutive, case-insensitive match.
+A phrase without a field can match the display name, command or one alias.
+Quote a complete term to find literal text such as `"-beta"` or `"is:path"`.
+The remaining words keep their usual ranking. **Pinned** keeps manual order.
+
+An incomplete filter clears the results until you finish typing. If you
+pin a result under `apps: is:unpinned`, use an arrow key to select another
+application before pressing Enter. **All** keeps its usual free-text and
+command handling.
 
 ### Pin an application
 
@@ -588,8 +617,9 @@ Use straight double quotes or a pair of Chinese quotes (`“”`). Both
 `-` and `－` exclude a term. Other words keep the usual launcher ranking.
 A missing value, an unclosed quote or
 an invalid state or location leaves no window to activate, even after a
-minus sign. The separate restore picker and ordinary application searches
-treat these filters as text.
+minus sign. The separate restore picker and **All** treat window fields
+as ordinary text. **Apps** and **Pinned** have their own
+[application filters](#filter-applications).
 
 The Windows scope suggests completions for an unfinished state or screen
 filter. For example, `/is:m` offers `is:minimized` and `is:maximized`.
@@ -604,6 +634,12 @@ on the current display. Every condition must match. In **Alt+Tab**,
 **Alt+E** and **Alt+O**, type the same terms without the launcher's
 leading slash. Each view keeps its usual set of eligible windows.
 Screen and workspace numbers accept ordinary and full-width digits.
+
+Separate alternatives within a single `tag:`, `screen:` or `is:` filter
+with `,`, `，` or `、` and no spaces. For example, `/tag:1,3 -is:urgent,sticky`
+includes windows from either workspace and excludes both urgent and sticky
+windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
+An empty value, including a trailing comma, leaves no window to activate.
 
 | Filter | Meaning |
 | --- | --- |

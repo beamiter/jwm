@@ -17,7 +17,6 @@ use crate::core::models::{ClientKey, MonitorKey, ScrollingState};
 use crate::core::types::Rect;
 use crate::jwm::Jwm;
 use log::debug;
-use std::collections::HashSet;
 
 impl Jwm {
     /// Step 1 of the layout pipeline: monitor parameters plus the tileable
@@ -187,70 +186,46 @@ impl Jwm {
             return;
         };
 
-        let default_border = CONFIG.load().border_px() as i32;
-
-        let visible_keys: Vec<ClientKey> = raw_clients.iter().map(|&(k, _, _)| k).collect();
-        let default_column_widths = visible_keys
-            .iter()
-            .filter_map(|&key| {
-                self.scrolling_default_column_width_for_client(key)
-                    .map(|width| (key, width))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-
-        let sel = self.state.monitors.get(mon_key).and_then(|m| m.sel);
-        let (columns_keys, column_width_factors, focus_col, viewport_x) = {
-            let state = match self.scrolling_state_for_monitor_mut_or_default(mon_key) {
-                Some(state) => state,
-                None => return,
-            };
-
-            // Sync columns with currently visible clients
-            let newly_inserted = Self::sync_scrolling_columns(state, &visible_keys);
-            for key in newly_inserted {
-                if let Some(width_factor) = default_column_widths.get(&key).copied() {
-                    if let Some(col_idx) = state.columns.iter().position(|col| col.contains(&key)) {
-                        state.column_width_factors[col_idx] = width_factor;
-                    }
-                }
-            }
-
-            // Determine focus column and keep the per-column focus memory aligned
-            // with normal focus changes outside explicit scrolling commands.
-            let focus_col = if let Some(sel_key) = sel {
-                state.remember_focus(sel_key);
-                state.focused_column_index().unwrap_or(0)
-            } else {
-                state.focused_column_index().unwrap_or(0)
-            };
-
-            (
-                state.columns.clone(),
-                state.column_width_factors.clone(),
-                focus_col,
-                state.viewport_x,
-            )
+        let Some(state_key) = self.scrolling_state_key(mon_key) else {
+            return;
         };
+        let config = CONFIG.load();
+        let rules = &config.behavior().scrolling_column_width_rules;
+        let clients = &self.state.clients;
+        let state = self
+            .scrolling_states
+            .entry(state_key)
+            .or_insert_with(ScrollingState::new);
+        state.sync_visible_clients(raw_clients.iter().map(|&(key, _, _)| key), |key| {
+            let client = clients.get(key)?;
+            super::scrolling::scrolling_column_width_rule_for_window(
+                &client.name,
+                &client.class,
+                &client.instance,
+                rules,
+            )
+        });
+        if let Some(key) = self.state.monitors.get(mon_key).and_then(|m| m.sel) {
+            state.remember_focus(key);
+        }
+        let focus_col = state.focused_column_index().unwrap_or(0);
 
-        // Build layout clients grouped by column
-        let columns: Vec<Vec<LayoutClient<ClientKey>>> = columns_keys
+        // Borrow the live strip directly. The pure engine only needs the
+        // layout fields, not a second owned copy of the nested key vectors.
+        let default_border = config.border_px() as i32;
+        let columns: Vec<Vec<_>> = state
+            .columns
             .iter()
-            .map(|col| {
-                col.iter()
-                    .map(|&key| LayoutClient {
-                        key,
-                        factor: self
-                            .state
-                            .clients
-                            .get(key)
-                            .map(|c| c.state.client_fact)
-                            .unwrap_or(1.0),
-                        border_w: self
-                            .state
-                            .clients
-                            .get(key)
-                            .map(|c| c.geometry.border_w)
-                            .unwrap_or(default_border),
+            .map(|column| {
+                column
+                    .iter()
+                    .map(|&key| {
+                        let client = clients.get(key);
+                        LayoutClient {
+                            key,
+                            factor: client.map_or(1.0, |c| c.state.client_fact),
+                            border_w: client.map_or(default_border, |c| c.geometry.border_w),
+                        }
                     })
                     .collect()
             })
@@ -259,50 +234,14 @@ impl Jwm {
         let scroll_params = ScrollingParams {
             screen_area: params.screen_area,
             column_width_ratio: params.m_fact,
-            column_width_factors,
+            column_width_factors: state.column_width_factors.clone(),
             gap: params.gap,
-            viewport_x,
+            viewport_x: state.viewport_x,
         };
-
         let (results, new_vp_x) =
             core_layout::calculate_scrolling(&scroll_params, &columns, focus_col);
-
-        // Update viewport
-        if let Some(state) = self.scrolling_state_for_monitor_mut(mon_key) {
-            state.viewport_x = new_vp_x;
-        }
-
+        state.viewport_x = new_vp_x;
         self.apply_layout_results(backend, mon_key, params.screen_area, params.gap, results);
-    }
-
-    pub(crate) fn sync_scrolling_columns(
-        state: &mut ScrollingState,
-        visible_clients: &[ClientKey],
-    ) -> Vec<ClientKey> {
-        state.ensure_column_metadata();
-
-        // 1. Remove clients that are no longer visible
-        for col in &mut state.columns {
-            col.retain(|k| visible_clients.contains(k));
-        }
-
-        // 2. Remove empty columns while preserving width factors for retained columns
-        state.retain_non_empty_columns();
-
-        // 3. Find new clients not in any column
-        let existing: HashSet<ClientKey> = state.columns.iter().flatten().copied().collect();
-        let new_clients: Vec<ClientKey> = visible_clients
-            .iter()
-            .filter(|k| !existing.contains(k))
-            .copied()
-            .collect();
-
-        // 4. Insert new clients as individual columns (at the end)
-        for key in new_clients.iter().copied() {
-            state.insert_new_client(key);
-        }
-
-        new_clients
     }
 
     pub(crate) fn fullscreen_layout(&mut self, backend: &mut dyn Backend, mon_key: MonitorKey) {

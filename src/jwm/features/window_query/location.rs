@@ -1,5 +1,6 @@
 //! Shared predicates for both ranked results and the live window pickers.
 //! Evaluate these first so a window on the wrong screen needs no text work.
+use super::super::search_terms::number;
 use super::{WindowField, WindowTerm};
 use crate::core::models::{ClientKey, ClientState, WMClient};
 use crate::jwm::Jwm;
@@ -74,36 +75,40 @@ impl Jwm {
     }
 }
 
+// Only metadata accepts lists. Punctuation in a window title stays literal.
+const SEPARATORS: [char; 3] = [',', '，', '、'];
+
+#[derive(Debug)]
+pub(super) struct Condition {
+    choices: smallvec::SmallVec<[Choice; 2]>,
+    required: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Condition {
-    Tag { bit: u32, required: bool },
-    Screen { number: i32, required: bool },
+enum Choice {
+    Tags(u32),
+    Screen(i32),
     OnSelectedScreen(bool),
     Visible(bool),
-    Minimized(bool),
-    Sticky(bool),
+    Minimized,
+    Sticky,
     Flag(WindowFlags, bool),
 }
 
 // Keep the values offered while typing and the executable predicates
 // together. Resolve the name (and any negation) once, before visiting clients.
-type StateName = (&'static str, &'static str, fn(bool) -> Condition);
-const STATES: &[StateName] = {
-    use Condition::{Flag, Minimized, Sticky, Visible};
+const STATES: &[(&str, &str, Choice)] = {
+    use Choice::{Flag, Minimized, Sticky, Visible};
     &[
-        ("floating", "浮动", |yes| Flag(WindowFlags::FLOATING, yes)),
-        ("tiled", "平铺", |yes| Flag(WindowFlags::FLOATING, !yes)),
-        ("urgent", "紧急", |yes| Flag(WindowFlags::URGENT, yes)),
-        ("visible", "可见", Visible),
-        ("hidden", "隐藏", |yes| Visible(!yes)),
+        ("floating", "浮动", Flag(WindowFlags::FLOATING, true)),
+        ("tiled", "平铺", Flag(WindowFlags::FLOATING, false)),
+        ("urgent", "紧急", Flag(WindowFlags::URGENT, true)),
+        ("visible", "可见", Visible(true)),
+        ("hidden", "隐藏", Visible(false)),
         ("minimized", "最小化", Minimized),
-        ("maximized", "最大化", |yes| {
-            Flag(WindowFlags::MAXIMIZED, yes)
-        }),
-        ("fullscreen", "全屏", |yes| {
-            Flag(WindowFlags::FULLSCREEN, yes)
-        }),
-        ("pip", "画中画", |yes| Flag(WindowFlags::PIP, yes)),
+        ("maximized", "最大化", Flag(WindowFlags::MAXIMIZED, true)),
+        ("fullscreen", "全屏", Flag(WindowFlags::FULLSCREEN, true)),
+        ("pip", "画中画", Flag(WindowFlags::PIP, true)),
         ("sticky", "粘滞", Sticky),
     ]
 };
@@ -115,8 +120,25 @@ fn examples(
     field: &str,
     names: impl Iterator<Item = &'static str> + Clone,
 ) -> String {
-    let prefix = if names.clone().any(|name| name.starts_with(term.value)) {
-        term.value
+    // Keep complete choices when suggesting the rest of a list. Never
+    // copy an invalid prefix into an example the user might try.
+    let (complete, partial) = match term.value.rsplit_once(SEPARATORS) {
+        Some((head, tail))
+            if Condition::parse(WindowTerm {
+                value: head,
+                ..term
+            })
+            .is_some() =>
+        {
+            (&term.value[..term.value.len() - tail.len()], tail)
+        }
+        _ => ("", term.value),
+    };
+    let used = |name| complete.split(SEPARATORS).any(|v| v == name);
+    let all_used = names.clone().all(used);
+    let names = names.filter(|&name| all_used || !used(name));
+    let prefix = if names.clone().any(|name| name.starts_with(partial)) {
+        partial
     } else {
         ""
     };
@@ -127,6 +149,7 @@ fn examples(
             hint.push('-');
         }
         hint.push_str(field);
+        hint.push_str(complete);
         hint.push_str(name);
     }
     hint.push_str("   Ctrl+U clear");
@@ -152,70 +175,81 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
         WindowField::Tag => Some(examples(
             term,
             choose("tag:", "工作区："),
-            ["1"].into_iter(),
+            ["1", "2", "3"].into_iter(),
         )),
         _ => None,
     }
 }
 
-/// Accept ASCII and full-width decimal digits without changing literal titles.
-fn number(value: &str) -> Option<u32> {
-    value.chars().try_fold(0u32, |acc, ch| {
-        let digit = match ch {
-            '0'..='9' => ch as u32 - '0' as u32,
-            '０'..='９' => ch as u32 - '０' as u32,
-            _ => return None,
-        };
-        acc.checked_mul(10)?.checked_add(digit)
-    })
-}
-
-impl Condition {
-    pub(super) fn parse(term: WindowTerm<'_>) -> Option<Self> {
-        let required = !term.excluded;
-        // A bad value must fail even under negation. Otherwise releasing
-        // Alt partway through "-is:minimized" could focus an unrelated row.
-        Some(match term.field? {
+impl Choice {
+    fn parse(field: WindowField, value: &str) -> Option<Self> {
+        Some(match field {
             WindowField::Tag => {
-                let n = number(term.value).filter(|n| (1..=31).contains(n))?;
-                Self::Tag {
-                    bit: 1 << (n - 1),
-                    required,
-                }
+                let n = number(value).filter(|n| (1..=31).contains(n))?;
+                Self::Tags(1 << (n - 1))
             }
-            WindowField::Screen => match term.value {
-                "current" | "当前" => Self::OnSelectedScreen(required),
-                "other" | "其他" => Self::OnSelectedScreen(!required),
-                _ => Self::Screen {
-                    number: i32::try_from(number(term.value)?).ok()?,
-                    required,
-                },
+            WindowField::Screen => match value {
+                "current" | "当前" => Self::OnSelectedScreen(true),
+                "other" | "其他" => Self::OnSelectedScreen(false),
+                _ => Self::Screen(i32::try_from(number(value)?).ok()?),
             },
             WindowField::State => {
-                let value = match term.value {
+                let value = match value {
                     "minimised" => "minimized",
                     "maximised" => "maximized",
                     "黏滞" => "粘滞",
                     other => other,
                 };
-                let &(_, _, make) = STATES
+                let &(_, _, choice) = STATES
                     .iter()
                     .find(|&&(en, zh, _)| value == en || value == zh)?;
-                make(required)
+                choice
             }
             _ => return None,
         })
     }
 
-    pub(super) fn matches(self, location: Location) -> bool {
+    fn matches(self, location: Location) -> bool {
         match self {
-            Self::Tag { bit, required } => (location.tag_mask & bit != 0) == required,
-            Self::Screen { number, required } => (location.monitor == number) == required,
+            Self::Tags(mask) => location.tag_mask & mask != 0,
+            Self::Screen(number) => location.monitor == number,
             Self::OnSelectedScreen(here) => location.on_selected_monitor == here,
             Self::Visible(visible) => location.visible == visible,
-            Self::Minimized(minimized) => location.minimized == minimized,
-            Self::Sticky(sticky) => location.sticky == sticky,
+            Self::Minimized => location.minimized,
+            Self::Sticky => location.sticky,
             Self::Flag(flag, required) => location.flags.contains(flag) == required,
         }
+    }
+}
+
+impl Condition {
+    pub(super) fn parse(term: WindowTerm<'_>) -> Option<Self> {
+        let field = term.field?;
+        let mut choices = smallvec::SmallVec::new();
+        // Validate the entire list before it becomes actionable, including
+        // under negation. Fold tag alternatives into one membership test.
+        for value in term.value.split(SEPARATORS) {
+            let choice = Choice::parse(field, value)?;
+            if let ([Choice::Tags(mask)], Choice::Tags(bit)) = (choices.as_mut_slice(), choice) {
+                *mask |= bit;
+            } else {
+                choices.push(choice);
+            }
+        }
+        Some(Self {
+            choices,
+            required: !term.excluded,
+        })
+    }
+
+    pub(super) fn requested_tags(&self) -> u32 {
+        match self.choices.as_slice() {
+            [Choice::Tags(mask)] if self.required => *mask,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn matches(&self, location: Location) -> bool {
+        self.choices.iter().any(|choice| choice.matches(location)) == self.required
     }
 }

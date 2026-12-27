@@ -298,6 +298,7 @@ Run the CPU benchmarks on the same host and toolchain for both revisions.
 
 ```sh
 cargo bench --locked --bench wm_benchmark -- 'Layout geometry'
+cargo bench --locked --bench wm_benchmark -- 'Scrolling State Steady Sync'
 cargo bench --locked --bench wm_benchmark -- 'X11 sparse damage'
 ```
 
@@ -305,6 +306,13 @@ The layout cases place 8, 32 or 128 weighted clients on an output left of the
 origin. They measure grid, centered master, three columns and scrolling with
 the last column focused. Each iteration includes allocating the layout result.
 The input columns and client lists are prepared before timing.
+
+The scrolling state cases use 16 or 256 one-window columns. `sync_visible`
+reconciles the same visible clients on every iteration, as happens during
+a focus change. `overview_strip` builds the normalized rectangles that
+the workspace overview uses. `retain_no_empty` measures column compaction
+on its own. These timings exclude window configuration, drawing and display
+latency.
 
 With X11 enabled, the damage cases submit 1, 8, 16, 17 or 32 disjoint 10×10
 rectangles to a 1920×1080 tracker. They measure tracking, the repair bounding

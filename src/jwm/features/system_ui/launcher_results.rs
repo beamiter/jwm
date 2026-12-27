@@ -953,19 +953,18 @@ impl SystemUiState {
             entries.as_ref(),
             windows,
             controls,
-            |entry| (&entry.search, &entry.aliases),
+            |entry| launcher::AppFields {
+                search: &entry.search,
+                aliases: &entry.aliases,
+                name: &entry.sort_key,
+                desktop: entry.from_desktop_file,
+            },
             |entry| {
                 usage
                     .pins
                     .position(entry.desktop_id.as_deref(), &entry.name)
             },
-            |entry| {
-                (
-                    usage.score(&entry.name, *now.get_or_init(launcher::now_seconds)),
-                    entry.desktop_id.is_some(),
-                    entry.sort_key.as_str(),
-                )
-            },
+            |entry| usage.score(&entry.name, *now.get_or_init(launcher::now_seconds)),
         );
         if restore_targets.is_none() {
             let mut session_rows = launcher::split_layout_rows(&mode);
@@ -995,7 +994,8 @@ impl SystemUiState {
                     ) => {
                         let old = &old[before];
                         let new = &entries[after];
-                        old.desktop_id == new.desktop_id
+                        old.from_desktop_file == new.from_desktop_file
+                            && old.desktop_id == new.desktop_id
                             && old.name == new.name
                             && old.command == new.command
                             && old.terminal == new.terminal

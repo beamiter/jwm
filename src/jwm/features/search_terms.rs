@@ -127,3 +127,70 @@ pub(super) fn parse<F>(
         input = rest;
     }
 }
+
+/// Split a scoped launcher query into ranked words and mandatory conditions.
+/// Preserve the exact spacing of ordinary searches for phrase ranking. Most
+/// edits contain no syntax, so they don't need a token vector or a new string.
+pub(super) fn ranked<'a, F>(
+    input: &'a str,
+    field_for: impl Fn(&str) -> Option<F>,
+    mut condition: impl FnMut(Term<'a, F>) -> Option<()>,
+) -> Option<Cow<'a, str>> {
+    if !input.contains([':', '：', '"', '“', '-', '－']) {
+        return Some(input.into());
+    }
+    let terms = parse(input, field_for)?;
+    let strict = |term: &Term<'_, F>| term.field.is_some() || term.excluded || term.quoted;
+    if !terms.iter().any(strict) {
+        return Some(input.into());
+    }
+    let mut words = String::new();
+    for term in terms {
+        if strict(&term) {
+            condition(term)?;
+        } else {
+            if !words.is_empty() {
+                words.push(' ');
+            }
+            words.push_str(term.value);
+        }
+    }
+    Some(words.into())
+}
+
+/// Numeric filters accept ASCII and full-width digits without changing text.
+pub(super) fn number(value: &str) -> Option<u32> {
+    if value.is_empty() {
+        return None;
+    }
+    value.chars().try_fold(0u32, |acc, ch| {
+        let digit = match ch {
+            '0'..='9' => ch as u32 - '0' as u32,
+            '０'..='９' => ch as u32 - '０' as u32,
+            _ => return None,
+        };
+        acc.checked_mul(10)?.checked_add(digit)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_filters_require_a_complete_bounded_number() {
+        assert_eq!(number("０"), Some(0));
+        assert_eq!(number("４29496729５"), Some(u32::MAX));
+        for invalid in ["", "-1", "3.5", " 4", "１２Ｍ", "4294967296"] {
+            assert_eq!(number(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ordinary_ranked_searches_keep_spacing_and_borrow_the_input() {
+        for input in ["one  two", "网页 搜索", "https://example.org", "a-b  c"] {
+            let words = ranked(input, |_| None::<()>, |_| unreachable!()).unwrap();
+            assert!(matches!(words, Cow::Borrowed(s) if s == input));
+        }
+    }
+}

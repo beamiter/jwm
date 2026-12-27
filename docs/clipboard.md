@@ -22,7 +22,7 @@ to [combine several text copies](#combine-text-copies).
 | `Page Up` / `Page Down` | move by one page, sized for the current display and font |
 | `Home` / `End` | select the first or last matching copy |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
-| type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
+| type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type, recency, length, size or image dimensions |
 | `BackSpace` | delete one whole character from the filter, including a combined accent or emoji |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the selection or the word before the caret |
 | `Ctrl+U` | clear the filter and show the full history |
@@ -270,6 +270,36 @@ words `is:pinned` themselves, use `literal:is:pinned` or `原文：is:pinned`.
 If a pin change or removal takes the highlighted copy out of the results,
 choose another row with the arrows or edit the query. Until then, Enter,
 Delete and Ctrl+P leave the remaining copies alone.
+
+### Filter by position, length or size
+
+To collect short snippets, type `pos:<=5 lines:1 chars:<80` and press
+**Ctrl+A**. This marks single-line text shorter than 80 characters among
+the five most recent copies. With no earlier marks, **Enter** copies
+just those snippets. Pins still appear first. The same query in Chinese
+is `位置：≤５ 行数：１ 字符数：＜８０`.
+
+| Filter | Chinese equivalent | Matches |
+| --- | --- | --- |
+| `pos:<=5` | `位置：≤5` | The five most recent entries across the whole history, including images |
+| `lines:>=3` | `行数：≥3` | Text with at least three lines, ignoring one final line break |
+| `chars:<80` | `字符数：<80` | Fewer than 80 Unicode code points in the original text, including line breaks |
+| `size:>1MiB` | `大小：>1MiB` | More than one MiB of UTF-8 text or encoded PNG data |
+| `width:1920` | `宽度：1920` | Images exactly 1920 pixels wide |
+| `height:>=1080` | `高度：≥1080` | Images at least 1080 pixels tall |
+
+Use a whole number for an exact match, or put `=`, `<`, `<=`, `>`, `>=`,
+`≤` or `≥` before it with no spaces. Size defaults to bytes. Append `B`
+or `字节` for bytes, `K` or `KiB` for 1024 bytes, or `M` or `MiB` for
+1024 KiB. Comparisons use the exact byte count even when the label rounds
+it. For example, `width:>=1920 height:>=1080 size:<1M` finds large images
+that take up less than one MiB.
+
+These fields use the custom search mode. A missing or invalid number
+shows no results, including in an exclusion such as `-size:>`. Prefix the
+query with `literal:` to search for the field text itself. A copy without
+the requested measurement fails a positive comparison and survives an
+exclusion. For example, `-width:1920` keeps text and images of unknown size.
 
 ## Pointer
 

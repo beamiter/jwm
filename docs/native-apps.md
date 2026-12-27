@@ -27,6 +27,13 @@ window. Search by title, alternate wording or shortcut, then select with
 Up/Down or Page Up/Page Down and press Enter, or click a result. Escape
 restores the preceding editing or viewing state.
 
+In the command palette, start with `key:Ctrl` to see actions with a Ctrl
+shortcut. Add words to narrow the list, such as `key:Ctrl+Shift preview`
+in Notes. A complete shortcut matches exactly. For example, `key:Ctrl+S`
+selects Save, while `快捷键：Shift＋Ctrl＋Ｓ` selects Save As.
+In Image Viewer, try `key:F11` for fullscreen. The document outline and
+line jump keep their own search rules.
+
 The command palette and document outline show the selected position and
 total matches. With an empty query, Home and End select the first and last
 results. Otherwise they move the text cursor. Press **Ctrl+U** or click the

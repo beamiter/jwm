@@ -188,6 +188,8 @@ def run_case(binary, backend, work, children):
         ("/screen:current tag:1 is:visible class:xmessage instance:personal", "personal"),
         ('/title:"Sales Report" -instance:personal', "workbox"),
         ('/"Sales Report" -workbox', "personal"),
+        ("/tag:9,1 is:minimized,visible instance:workbox", "workbox"),
+        ("/screen:other,current -is:minimized,urgent instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -629,6 +631,14 @@ def run_case(binary, backend, work, children):
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "Second, First", "reordered comma-separated copies")
 
+    for line in ("stale", "green", "a\nbcd", "brown"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": line})
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "filter recent text")
+    xdo("type", "--clearmodifiers", "--delay", 35, "pos:<=3 lines:1 chars:5")
+    xdo("key", "ctrl+a", "F3", "Return")
+    wait(lambda: not panel() and newest() == "brown, green", "combine recent single-line copies")
+
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "color actions")
@@ -659,10 +669,12 @@ def run_case(binary, backend, work, children):
     pins = work / "XDG_DATA_HOME/jwm/launcher-pins"
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "pin application")
-    xdo("type", "--clearmodifiers", "--delay", 40, "apps:navigationfixture")
+    xdo("type", "--clearmodifiers", "--delay", 40, "apps:is:desktop -is:pinned name:navigationfixture")
     xdo("key", "ctrl+p")
     wait(lambda: pins.exists() and pins.read_text().strip() == "desktop org.jwm.Navigation",
          "pin saved")
+    xdo("key", "Return")
+    require(panel() == "launcher", "pinning left an excluded app active")
     xdo("key", "Escape")
     wait(lambda: not panel(), "close launcher")
     xdo("key", "alt+r")

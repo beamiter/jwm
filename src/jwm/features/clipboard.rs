@@ -16,11 +16,13 @@
 //! decoder for those formats.
 
 mod link;
+mod measure;
 mod multiline;
 mod selection;
 use super::search_terms::{NFC, directional_control, lowercase_key, pop_grapheme};
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
+use measure::{Comparison, Metric};
 pub use selection::ClipboardSelection;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -123,6 +125,9 @@ impl StoredCopy {
 
     fn is_multiline(&self) -> bool {
         *self.multiline.get_or_init(|| {
+            if let Some(&lines) = self.search.lines.get() {
+                return lines > 1;
+            }
             matches!(&self.payload, ClipboardEntry::Text { text, .. } if text.lines().nth(1).is_some())
         })
     }
@@ -130,7 +135,7 @@ impl StoredCopy {
     fn row_info(&self) -> &RowInfo {
         self.row_info.get_or_init(|| match &self.payload {
             ClipboardEntry::Text { text, .. } => RowInfo {
-                shape: text_shape(text, false),
+                shape: text_shape(text, &self.search, false),
                 icon: None,
             },
             ClipboardEntry::Png { bytes, .. } => RowInfo {
@@ -534,8 +539,8 @@ pub fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 
 /// Compact labels keep the single-string picker API stable. The panel has
 /// its own trailing column with room for the full unit.
-fn text_shape(text: &str, compact: bool) -> String {
-    let lines = text.lines().count();
+fn text_shape(text: &str, search: &SearchFacts, compact: bool) -> String {
+    let lines = search.line_count(text);
     if lines > 1 {
         return if compact {
             format!("{lines}L")
@@ -543,7 +548,7 @@ fn text_shape(text: &str, compact: bool) -> String {
             format!("{lines} lines")
         };
     }
-    let count = text.chars().count();
+    let count = search.char_count(text);
     if compact {
         format!("{count}c")
     } else if count == 1 {
@@ -565,7 +570,7 @@ pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
         ClipboardEntry::Text { text, .. } => format!(
             "\u{f0ea} {:>2}  {:<6} {}",
             index + 1,
-            text_shape(text, true),
+            text_shape(text, &SearchFacts::default(), true),
             preview(text)
         ),
         ClipboardEntry::Png {
@@ -742,8 +747,10 @@ pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
 // Check cheap metadata before fields that can inspect the entire payload.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ClipboardField {
+    Invalid,
     Pinned(bool),
     Image(bool),
+    Measure(Metric, Comparison),
     Color,
     Link,
     Multiline,
@@ -769,7 +776,13 @@ impl ClipboardCondition {
             ("type" | "类型", "color" | "颜色") => Color,
             ("type" | "类型", "link" | "链接") => Link,
             ("is" | "状态", "multiline" | "多行") => Multiline,
-            _ => return None,
+            (name, value) => {
+                let metric = Metric::parse(name)?;
+                match Comparison::parse(metric, value) {
+                    Some(test) => ClipboardField::Measure(metric, test),
+                    None => ClipboardField::Invalid,
+                }
+            }
         };
         Some(Self {
             field,
@@ -777,12 +790,17 @@ impl ClipboardCondition {
         })
     }
 
-    fn matches(&self, copy: &StoredCopy) -> bool {
+    fn matches(&self, copy: &StoredCopy, index: usize) -> bool {
         let found = match self.field {
+            // An unfinished exclusion must not select every copy.
+            ClipboardField::Invalid => return false,
             ClipboardField::Pinned(value) => value == copy.pinned,
             ClipboardField::Image(value) => {
                 value == matches!(copy.payload, ClipboardEntry::Png { .. })
             }
+            ClipboardField::Measure(metric, test) => metric
+                .value(copy, index)
+                .is_some_and(|value| test.matches(value)),
             ClipboardField::Color => {
                 matches!(&copy.payload, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
             }
@@ -837,6 +855,7 @@ impl ClipboardQuery {
             Some(Color) => (ClipboardScope::Colors, rest),
             Some(Link) => (ClipboardScope::Links, rest),
             Some(Multiline) => (ClipboardScope::Multiline, rest),
+            Some(ClipboardField::Measure(..) | ClipboardField::Invalid) => return None,
         };
         // Never reinterpret a literal search or silently change a custom
         // combination of fields. Only the leading field is a cycling slot.
@@ -912,7 +931,11 @@ impl ClipboardQuery {
     fn picker_row(&self, copy: &StoredCopy, index: usize) -> Option<ClipboardRow> {
         let entry = &copy.payload;
         let pinned = copy.pinned;
-        if !self.fields.iter().all(|condition| condition.matches(copy)) {
+        if !self
+            .fields
+            .iter()
+            .all(|condition| condition.matches(copy, index))
+        {
             return None;
         }
         let mut detail_start = 0;
@@ -954,7 +977,7 @@ impl ClipboardQuery {
             }
         };
         let marker = if pinned { "Pinned  ·  " } else { "" };
-        // Reject filtered copies before hashing a screenshot or counting lines.
+        // Filter before hashing a screenshot or building the displayed label.
         let info = copy.row_info();
         Some(ClipboardRow {
             detail_start,
@@ -1085,17 +1108,30 @@ fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
     text[..end].find(needle)
 }
 
-/// Cache two facts about an immutable payload. A full history can hold
+/// Cache small facts about an immutable payload. A full history can hold
 /// 12.5 MiB of text. Never retain a folded copy or a previous query.
 #[derive(Debug, Default)]
 struct SearchFacts {
+    lines: OnceLock<usize>,
+    chars: OnceLock<usize>,
+    ascii: OnceLock<bool>,
     already_lower: OnceLock<bool>,
     composed_prefix: OnceLock<usize>,
 }
 
 impl SearchFacts {
+    fn line_count(&self, text: &str) -> usize {
+        *self.lines.get_or_init(|| text.lines().count())
+    }
+
+    fn char_count(&self, text: &str) -> usize {
+        *self.chars.get_or_init(|| text.chars().count())
+    }
+
     fn find(&self, text: &str, needle: &str, decomposed: Option<&str>) -> Option<usize> {
-        if !needle.is_ascii() && text.is_ascii() {
+        // A Chinese or accented query cannot match an ASCII-only payload.
+        // Do that scan at most once, even for a full history of long logs.
+        if !needle.is_ascii() && *self.ascii.get_or_init(|| text.is_ascii()) {
             return None;
         }
         if let Some(at) = prefix_hit(text, needle) {
@@ -2082,6 +2118,136 @@ mod tests {
             assert!(!filter.matches(&text, false));
             assert!(!filter.matches(image, true));
         }
+    }
+
+    #[test]
+    fn non_ascii_clipboard_queries_reuse_the_ascii_check_after_recopying() {
+        let mut history = ClipboardHistory::new();
+        let log = "X".repeat(MAX_TEXT_BYTES);
+        assert!(history.record(&log, 1));
+        assert!(history.record("中文", 2));
+        assert_eq!(history.picker_rows("中文").count(), 1);
+        assert_eq!(history.entries[0].search.ascii.get(), Some(&false));
+        assert!(history.record(&log, 3));
+        let copy = &history.entries[0];
+        assert_eq!(copy.search.ascii.get(), Some(&true));
+        assert_eq!(history.picker_rows("é").count(), 0);
+        assert!(copy.search.already_lower.get().is_none());
+        assert!(copy.row_info.get().is_none());
+        assert_eq!(history.picker_rows("xxx").count(), 1);
+    }
+
+    #[test]
+    fn clipboard_counts_use_original_text_and_reuse_the_work_for_row_labels() {
+        let mut history = ClipboardHistory::new();
+        let source = "中\r\ne\u{301}\n";
+        assert!(history.record(source, 1));
+        assert_eq!(history.picker_rows("lines:2 size:>1K chars:6").count(), 0);
+        let copy = &history.entries[0];
+        assert!(copy.search.lines.get().is_none());
+        assert!(copy.search.chars.get().is_none());
+        assert_eq!(history.picker_rows("lines:2 chars:<6").count(), 0);
+        assert!(copy.row_info.get().is_none());
+        assert_eq!(copy.search.lines.get(), Some(&2));
+        assert_eq!(copy.search.chars.get(), Some(&6));
+        for query in [
+            "chars:6 lines:2 size:9B 中 é",
+            "行数：≥２ 大小：９字节 字符数：＜＝６",
+            "lines:>1 -chars:>6 is:multiline",
+        ] {
+            let (_, _, row) = history.picker_rows(query).next().expect(query);
+            assert_eq!(row.details, "1  ·  2 lines");
+        }
+        assert!(history.record("short", 2));
+        assert!(history.record(source, 3));
+        assert_eq!(history.entries[0].search.chars.get(), Some(&6));
+        let (_, _, row) = history.picker_rows("chars:<=5").next().unwrap();
+        assert_eq!(row.details, "2  ·  5 chars");
+        assert_eq!(history.entries[1].search.lines.get(), Some(&1));
+    }
+
+    #[test]
+    fn clipboard_image_measurements_use_header_and_payload_length_before_thumbnail_work() {
+        let mut history = ClipboardHistory::new();
+        assert!(history.record_png(&sample_png(1920, 1080, 1024 - 33), 1));
+        assert!(history.record_png(b"unknown", 2));
+        assert!(history.record("1920x1080", 3));
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert!(indices("width:<1920").is_empty());
+        assert!(indices("height:>1080").is_empty());
+        assert!(indices("size:>1KiB").is_empty());
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|copy| copy.row_info.get().is_none())
+        );
+        assert_eq!(indices("width:>=1920 height:1080 size:1K"), [2]);
+        assert_eq!(indices("宽度：１９２０ 高度：≤1080 大小：＜1MiB"), [2]);
+        assert_eq!(indices("-width:1920"), [0, 1]);
+        assert_eq!(indices("type:image -size:>=1k"), [1]);
+        assert_eq!(indices("lines:>=0"), [0]);
+        assert_eq!(
+            ClipboardQuery::parse("size:1KiB 大小：1024").fields.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn clipboard_numeric_fields_are_custom_and_invalid_exclusions_have_no_results() {
+        let mut history = ClipboardHistory::new();
+        assert!(history.record("-size:> lines: widths:8", 1));
+        for query in [
+            "lines:",
+            "-size:>",
+            "－高度：",
+            "width:-1",
+            "chars:>= 1",
+            "pos:1.5",
+            "type:text -lines:2M",
+            "-size:4096MiB",
+            "size:4294967296",
+            "chars:==4",
+        ] {
+            assert_eq!(ClipboardQuery::scope(query), None, "{query}");
+            assert_eq!(history.picker_rows(query).count(), 0, "{query}");
+        }
+        assert_eq!(ClipboardQuery::scope("lines:1"), None);
+        assert_eq!(ClipboardQuery::scope("type:text pos:<=5"), None);
+        assert_eq!(history.picker_rows("literal:-size:> lines:").count(), 1);
+        assert_eq!(history.picker_rows("widths:8").count(), 1);
+    }
+
+    #[test]
+    fn clipboard_position_uses_recency_across_pins_bulk_selection_and_new_copies() {
+        use crate::jwm::features::SystemUiState;
+        let mut history = ClipboardHistory::new();
+        for text in ["old", "two", "three"] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.toggle_pin(2).unwrap());
+        assert_eq!(history.picker_rows("位置：＝３").next().unwrap().0, 2);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert!(panel.search_prompt().unwrap().contains("pos:<=5 lines:1"));
+        for ch in "pos:<=2 lines:1".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(1));
+        assert!(history.record("four", 2));
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        panel.mark_filtered_clipboard_text(&history);
+        assert_eq!(
+            panel.clipboard_marks().unwrap().joined(&history).unwrap(),
+            "four\nthree"
+        );
     }
 
     #[test]

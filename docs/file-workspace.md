@@ -22,6 +22,14 @@ Knowledge mode also lists documents for quick opening. Enter a Chinese or
 English term, or type a displayed shortcut such as `Alt+P` to find its action.
 An exact shortcut match comes first.
 
+Start with `key:Ctrl` to see only commands with a displayed Ctrl shortcut.
+Try `key:Ctrl+Shift folder` to require both modifiers and a word. A complete
+chord such as `key:Ctrl+F` excludes bindings with extra modifiers and skips
+documents or tabs named “Ctrl+F”. Use either modifier order, without spaces
+inside the chord. `快捷键：Ｃｔｒｌ＋Ｆ` works too. The filter follows the
+current view and its configured shortcuts. An unfinished `key:` or
+`key:Ctrl+` leaves no selected action.
+
 Use **↑/↓** or **Page Up/Page Down** to select a result and keep typing to
 refine the query. The header tracks the selection and result count.
 With an empty search, **Home** and **End** jump to the first and last results.

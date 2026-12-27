@@ -2,6 +2,7 @@
 //! invoked by name even though its keyboard binding is local to that view.
 use super::{Shared, StaticCommand, gtk};
 use gtk::prelude::*;
+use jwm_content_core::commands::shortcut_label;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Scope {
@@ -76,54 +77,6 @@ impl Scope {
             return command.shortcut.map(str::to_owned);
         };
         let (key, mods) = gtk::accelerator_parse(accel)?;
-        Some(chord(&gtk::accelerator_get_label(key, mods)))
-    }
-}
-
-/// GTK can print Shift+Ctrl+I while the shortcuts view uses Ctrl+Shift+I.
-/// Accept either spelling, keep the key itself (including a literal '+'),
-/// and leave the underlying application accelerators untouched.
-pub(super) fn chord(text: &str) -> String {
-    let mut keys = [false; 6];
-    let mut rest = text.trim();
-    while let Some((prefix, tail)) = rest.split_once('+') {
-        let index = match prefix.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" | "primary" => 0,
-            "shift" => 1,
-            "alt" => 2,
-            "super" => 3,
-            "meta" => 4,
-            "hyper" => 5,
-            _ => break,
-        };
-        keys[index] = true;
-        rest = tail.trim();
-    }
-    let mut result = String::new();
-    for (enabled, label) in keys
-        .into_iter()
-        .zip(["Ctrl+", "Shift+", "Alt+", "Super+", "Meta+", "Hyper+"])
-    {
-        if enabled {
-            result.push_str(label);
-        }
-    }
-    result.push_str(if rest.eq_ignore_ascii_case("return") {
-        "Enter"
-    } else {
-        rest
-    });
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn shortcut_aliases_do_not_change_target_keys() {
-        assert_eq!(chord("Shift+Ctrl+I"), "Ctrl+Shift+I");
-        assert_eq!(chord(" Control + Shift + Return "), "Ctrl+Shift+Enter");
-        assert_eq!(chord("Ctrl++"), "Ctrl++");
-        assert_eq!(chord("C++"), "C++");
+        Some(shortcut_label(&gtk::accelerator_get_label(key, mods)))
     }
 }

@@ -79,7 +79,7 @@ execution. Components own reusable interaction and presentation rules.
 | Compositor menus, search fields and scrolling | [Panel geometry](../src/backend/compositor_common/system_ui_panel.rs) and [text layout](../src/backend/compositor_common/panel_text.rs) for X11 and Wayland |
 | GTK form fields, response buttons, feedback and segmented controls | [Forms](../crates/jwm_content_ui/src/forms.rs) and [form styles](../crates/jwm_content_ui/src/forms.css) |
 | GTK context menus | [Menus](../crates/jwm_content_ui/src/menu.rs) and [menu styles](../crates/jwm_content_ui/src/menu.css) |
-| GTK command search | [Shared command palette](../crates/jwm_content_ui/src/lib.rs) used by Files, Knowledge, Music and Video. The media apps share [command matching](../crates/jwm_content_core/src/commands.rs). |
+| Command search | [Shortcut filters and ranking](../crates/jwm_content_core/src/commands.rs) serve the [GTK palette](../crates/jwm_content_ui/src/lib.rs) in Files, Knowledge, Music and Video and the [Cairo palette](../crates/jwm_apps/src/app/palette.rs) in Notes and Image Viewer. Files and Knowledge use fuzzy scoring. |
 | Files and Knowledge | [Files chrome](../crates/jwm_files/src/browser_chrome.rs), [stylesheet](../crates/jwm_files/src/browser.css) and [Knowledge UI](../crates/jwm_files/src/knowledge_ui.rs). Keep the knowledge engine independent of GTK. |
 | Native Notes and Image Viewer | [Cairo/Pango controls](../crates/jwm_apps/src/ui.rs) and the [native theme adapter](../crates/jwm_apps/src/theme.rs) |
 
