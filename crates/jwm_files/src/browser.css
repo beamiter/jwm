@@ -963,7 +963,11 @@
     border-radius: 10px;
 }
 .jwm-browser #jwm-files-location-bar button:drop(active),
-.jwm-browser .navigation-sidebar row:drop(active) {
+.jwm-browser .navigation-sidebar row:drop(active),
+.jwm-browser #jwm-files-gtk-bookmark-row:drop(active),
+.jwm-browser #jwm-files-tree-list > row:drop(active),
+.jwm-browser #jwm-files-tree-list treeexpander:drop(active),
+.jwm-browser .jwm-tab:drop(active) {
     background-color: @jwm_accent_med;
     box-shadow: inset 0 0 0 1.5px @jwm_accent;
     border-radius: 8px;

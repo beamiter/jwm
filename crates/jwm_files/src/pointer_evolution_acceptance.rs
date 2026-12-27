@@ -614,3 +614,373 @@ fn native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead()
     );
     window.close();
 }
+
+fn read_clipboard_text(display: &gtk::gdk::Display) -> String {
+    let result = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let done = result.clone();
+    display
+        .clipboard()
+        .read_text_async(gio::Cancellable::NONE, move |res| {
+            done.replace(Some(
+                res.ok()
+                    .flatten()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
+            ));
+        });
+    until(
+        || result.borrow().is_some(),
+        "clipboard text read completed",
+    );
+    result.borrow_mut().take().unwrap()
+}
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_files_round2_multi_path_tab_tree_drop_folder_menu_and_pane_focus() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("workspace");
+    let child_dir = workspace.join("00-child");
+    let tab_target = home.join("tab-target");
+    for dir in [&home, &state_dir, &workspace, &child_dir, &tab_target] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    fs::write(workspace.join("alpha.txt"), b"alpha round2").unwrap();
+    fs::write(workspace.join("beta.txt"), b"beta round2").unwrap();
+    fs::write(child_dir.join("child-a.txt"), b"from child").unwrap();
+
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(view_preferences::is_idle, "view preferences loaded");
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.PointerEvolutionRound2")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app
+        .windows()
+        .into_iter()
+        .next()
+        .unwrap()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    window.present();
+
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    until(
+        || {
+            window.is_mapped()
+                && list.is_mapped()
+                && model.n_items() == 3
+                && visible_label(list.upcast_ref(), "alpha.txt").is_some()
+                && visible_label(list.upcast_ref(), "beta.txt").is_some()
+        },
+        "workspace listing ready",
+    );
+
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*workspace",
+    ]);
+    let xid = xid.lines().next().expect("window xid").to_owned();
+    xd(&["windowsize", &xid, "1280", "760"]);
+    xd(&["windowmove", &xid, "40", "40"]);
+    xd(&["windowfocus", "--sync", &xid]);
+    pump_for(250);
+
+    let move_to = |x: i32, y: i32| {
+        xd(&[
+            "mousemove",
+            "--window",
+            &xid,
+            &x.to_string(),
+            &y.to_string(),
+        ]);
+    };
+    let pos_of = |name: &str| {
+        (0..model.n_items())
+            .find(|&pos| model.native_name_at(pos).as_deref() == Some(OsStr::new(name)))
+            .expect("row position")
+    };
+
+    // 1. Contextual quick bar adapts open-in-tab button for folder selection vs file selection.
+    let quick_open_tab: gtk::Button = named(window.upcast_ref(), "jwm-files-quick-open-tab");
+    let quick_preview: gtk::Button = named(window.upcast_ref(), "jwm-files-quick-preview");
+    selection.unselect_all();
+    selection.select_item(pos_of("00-child"), true);
+    until(
+        || quick_open_tab.is_visible() && !quick_preview.is_visible(),
+        "quick bar shows open-in-tab when folder is selected",
+    );
+    selection.select_item(pos_of("alpha.txt"), true);
+    until(
+        || !quick_open_tab.is_visible() && quick_preview.is_visible(),
+        "quick bar hides open-in-tab when regular file is selected",
+    );
+
+    // 2. Multi-selection full path copy (Ctrl+Shift+C / win.copy-item-path).
+    selection.unselect_all();
+    selection.select_item(pos_of("alpha.txt"), false);
+    selection.select_item(pos_of("beta.txt"), false);
+    pump_for(60);
+    WidgetExt::activate_action(&window, "win.copy-item-path", None).unwrap();
+    let copied = read_clipboard_text(&WidgetExt::display(&window));
+    let expected = format!(
+        "{}\n{}",
+        workspace.join("alpha.txt").display(),
+        workspace.join("beta.txt").display()
+    );
+    assert_eq!(
+        copied, expected,
+        "multi-selection copy-item-path copies all paths"
+    );
+    let op_status: gtk::Label = named(window.upcast_ref(), "jwm-files-operation-status");
+    assert_eq!(op_status.text().as_str(), "已复制 2 个完整路径。");
+
+    // 3. Multi-file drag & drop onto another Tab in the tab strip!
+    let target_bytes = tab_target.as_os_str().as_encoded_bytes().to_vec();
+    WidgetExt::activate_action(
+        &window,
+        "win.open-path-in-tab",
+        Some(&target_bytes.to_variant()),
+    )
+    .unwrap();
+    until(
+        || {
+            window
+                .title()
+                .as_deref()
+                .is_some_and(|t| t.contains("tab-target"))
+        },
+        "second tab opened at tab-target",
+    );
+    WidgetExt::activate_action(&window, "win.jump-tab-1", None).unwrap();
+    until(
+        || {
+            window
+                .title()
+                .as_deref()
+                .is_some_and(|t| t.ends_with("workspace"))
+                && visible_label(list.upcast_ref(), "alpha.txt").is_some()
+        },
+        "returned to tab 1 workspace",
+    );
+    selection.unselect_all();
+    selection.select_item(pos_of("alpha.txt"), false);
+    selection.select_item(pos_of("beta.txt"), false);
+    pump_for(80);
+    let list_drag = {
+        let controllers = list.observe_controllers();
+        (0..controllers.n_items())
+            .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
+            .expect("DragSource on list")
+    };
+    let tab_bar: gtk::Box = named(window.upcast_ref(), "jwm-files-tab-bar");
+    let target_tab_btn = descendants(tab_bar.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| {
+            b.has_css_class("jwm-tab")
+                && b.is_mapped()
+                && descendants(b.upcast_ref())
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .any(|l| l.text().as_str() == "tab-target")
+        })
+        .expect("tab-target tab button");
+    let alpha_label = visible_label(list.upcast_ref(), "alpha.txt").unwrap();
+    let (ax, ay) = window_point(&window, &alpha_label, 0.1, 0.5);
+    let (tx, ty) = window_point(&window, &target_tab_btn, 0.5, 0.5);
+    move_to(ax, ay);
+    pump_for(60);
+    xd(&["mousedown", "1"]);
+    pump_for(180);
+    move_to(ax + 28, ay);
+    until(|| list_drag.drag().is_some(), "tab multi-file drag started");
+    move_to(tx, ty);
+    pump_for(160);
+    move_to(tx + 2, ty);
+    until(
+        || {
+            target_tab_btn
+                .state_flags()
+                .contains(gtk::StateFlags::DROP_ACTIVE)
+        },
+        "target tab highlighted for file drop",
+    );
+    xd(&["mouseup", "1"]);
+    until(
+        || {
+            list_drag.drag().is_none()
+                && tab_target.join("alpha.txt").exists()
+                && tab_target.join("beta.txt").exists()
+        },
+        "multi-file drop onto tab copied both files into tab-target",
+    );
+    assert_eq!(
+        fs::read(tab_target.join("alpha.txt")).unwrap(),
+        b"alpha round2"
+    );
+    assert_eq!(
+        fs::read(tab_target.join("beta.txt")).unwrap(),
+        b"beta round2"
+    );
+
+    // 4. Double-click empty space in tab strip opens a new tab.
+    let tab_count = || {
+        descendants(tab_bar.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("jwm-tab-item"))
+            .count()
+    };
+    let tabs_before = tab_count();
+    let tab_scroll: gtk::ScrolledWindow = named(window.upcast_ref(), "jwm-files-tab-strip-scroll");
+    let (esx, esy) = window_point(&window, &tab_scroll, 0.85, 0.5);
+    move_to(esx, esy);
+    pump_for(60);
+    xd(&["click", "--repeat", "2", "--delay", "40", "1"]);
+    until(
+        || tab_count() == tabs_before + 1,
+        "double-clicking empty tab bar opened a new tab",
+    );
+    WidgetExt::activate_action(&window, "win.close-tab", None).unwrap();
+    until(|| tab_count() == tabs_before, "closed newly opened tab");
+
+    // 5. Directory Tree drag-and-drop & middle-click open-in-tab.
+    WidgetExt::activate_action(&window, "win.jump-tab-1", None).unwrap();
+    until(
+        || {
+            window
+                .title()
+                .as_deref()
+                .is_some_and(|t| t.ends_with("workspace"))
+        },
+        "on workspace tab before entering child",
+    );
+    let child_pos = pos_of("00-child");
+    list.emit_by_name::<()>("activate", &[&child_pos]);
+    until(
+        || {
+            window
+                .title()
+                .as_deref()
+                .is_some_and(|t| t.contains("00-child"))
+                && visible_label(list.upcast_ref(), "child-a.txt").is_some()
+        },
+        "entered 00-child",
+    );
+    let tree_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-tree-list");
+    let tree_workspace_label = visible_label(tree_list.upcast_ref(), "workspace")
+        .expect("workspace folder visible in directory tree");
+    let tree_expander = tree_workspace_label
+        .ancestor(gtk::TreeExpander::static_type())
+        .expect("TreeExpander ancestor");
+    let child_a = visible_label(list.upcast_ref(), "child-a.txt").unwrap();
+    let (cx, cy) = window_point(&window, &child_a, 0.1, 0.5);
+    let (rx, ry) = window_point(&window, &tree_workspace_label, 0.5, 0.5);
+    move_to(cx, cy);
+    pump_for(60);
+    xd(&["mousedown", "1"]);
+    pump_for(180);
+    move_to(cx + 28, cy);
+    until(|| list_drag.drag().is_some(), "tree drag started");
+    move_to(rx, ry);
+    pump_for(160);
+    move_to(rx + 2, ry);
+    until(
+        || {
+            tree_expander
+                .state_flags()
+                .contains(gtk::StateFlags::DROP_ACTIVE)
+        },
+        "directory tree row highlighted for drop",
+    );
+    xd(&["mouseup", "1"]);
+    until(
+        || list_drag.drag().is_none() && workspace.join("child-a.txt").exists(),
+        "dropping onto directory tree copied child-a.txt into workspace",
+    );
+    assert_eq!(
+        fs::read(workspace.join("child-a.txt")).unwrap(),
+        b"from child"
+    );
+
+    let tabs_before_tree_mid = tab_count();
+    move_to(rx, ry);
+    pump_for(60);
+    xd(&["click", "2"]);
+    until(
+        || tab_count() == tabs_before_tree_mid + 1,
+        "middle-clicking directory tree folder opened a new tab",
+    );
+    WidgetExt::activate_action(&window, "win.close-tab", None).unwrap();
+    until(
+        || tab_count() == tabs_before_tree_mid,
+        "closed tree middle-click tab",
+    );
+
+    // 6. Empty-canvas folder context menu includes select-all and selects all rows.
+    WidgetExt::activate_action(&window, "win.jump-tab-1", None).unwrap();
+    selection.unselect_all();
+    pump_for(60);
+    let (ex, ey) = window_point(&window, &list, 0.5, 0.85);
+    move_to(ex, ey);
+    pump_for(60);
+    xd(&["click", "3"]);
+    let folder_menu = || {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::PopoverMenu>().ok())
+            .find(|m| m.widget_name() == "jwm-files-folder-menu" && m.is_visible())
+    };
+    until(
+        || folder_menu().is_some(),
+        "empty-canvas folder context menu opened",
+    );
+    let menu = folder_menu().unwrap();
+    assert!(menu.activate_action("folder.select-all", None).is_ok());
+    until(
+        || selection.selection().size() == u64::from(model.n_items()) && model.n_items() > 0,
+        "folder context menu select-all selected every item",
+    );
+
+    // 7. F6 toggles focus between main pane and comparison dual pane.
+    WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == "jwm-files-comparison-list" && w.is_mapped())
+        },
+        "comparison dual pane mapped",
+    );
+    assert!(list.grab_focus());
+    pump_for(60);
+    assert!(!crate::comparison::has_focus(&window));
+    xd(&["key", "F6"]);
+    until(
+        || crate::comparison::has_focus(&window),
+        "F6 moved focus into comparison pane",
+    );
+    xd(&["key", "F6"]);
+    until(
+        || !crate::comparison::has_focus(&window),
+        "second F6 returned focus to main pane",
+    );
+
+    println!(
+        "GTK4 X11 round2 pointer evolution acceptance passed: multi-path Ctrl+Shift+C, quick-bar folder tab button, tab-strip multi-drop + double-click new tab, directory tree drop + middle-click, folder menu select-all, and F6 dual-pane focus switch"
+    );
+    window.close();
+}

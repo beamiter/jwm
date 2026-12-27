@@ -10,7 +10,7 @@ use crate::{
     remote_workspace::Workspace,
     remote_write_ui::{COPY_BEFORE_UPLOAD, Writer},
     row_model::FileRowModel,
-    selection::{self, ObservedSelection, PrimarySelectionExt},
+    selection::{self, ObservedSelection},
     system_transfer,
     transfer_queue::{self, CaptureSlot, Job, Reservation},
 };
@@ -296,34 +296,78 @@ fn pending_cut(buffer: &CopyBuffer) -> bool {
     )
 }
 
-fn copy_path(window: &gtk::ApplicationWindow, state: &Shared, selected: u32, status: &gtk::Label) {
+fn copy_path(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    selection: &gtk::MultiSelection,
+    status: &gtk::Label,
+) {
     if crate::comparison::has_focus(window) {
         return;
     }
-    let path = {
+    let selected = selection.selection();
+    let count = selected.size();
+    if count == 0 {
+        notice(status, "请选择要复制路径的项目。");
+        return;
+    }
+    if count > jwm_file_core::COPY_BATCH_LIMIT as u64 {
+        notice(
+            status,
+            &format!("一次最多复制 {} 个路径。", jwm_file_core::COPY_BATCH_LIMIT),
+        );
+        return;
+    }
+    let paths: Vec<PathBuf> = {
         let browser = state.borrow();
         if browser.pending.is_some() || browser.dialog_open || browser.parent.is_none() {
             return;
         }
-        browser
-            .entries
-            .get(selected as usize)
-            .map(|entry| browser.path().join(&entry.name))
+        selection::positions(&selected)
+            .filter_map(|pos| {
+                browser
+                    .entries
+                    .get(pos as usize)
+                    .map(|entry| browser.path().join(&entry.name))
+            })
+            .collect()
     };
-    let Some(path) = path else {
+    if paths.is_empty() {
         notice(status, "请选择要复制路径的项目。");
         return;
-    };
-    let (text, uri) = crate::native_path::path_text(&path);
+    }
+    if paths.len() == 1 {
+        let (text, uri) = crate::native_path::path_text(&paths[0]);
+        gtk::prelude::WidgetExt::display(window)
+            .clipboard()
+            .set_text(&text);
+        notice(
+            status,
+            if uri {
+                "已复制文件 URI，保留完整路径。"
+            } else {
+                "已复制完整路径。"
+            },
+        );
+        return;
+    }
+    let mut lines = Vec::with_capacity(paths.len());
+    let mut any_uri = false;
+    for path in &paths {
+        let (text, uri) = crate::native_path::path_text(path);
+        any_uri |= uri;
+        lines.push(text);
+    }
+    let joined = lines.join("\n");
     gtk::prelude::WidgetExt::display(window)
         .clipboard()
-        .set_text(&text);
+        .set_text(&joined);
     notice(
         status,
-        if uri {
-            "已复制文件 URI，保留完整路径。"
+        &if any_uri {
+            format!("已复制 {} 个路径（含文件 URI 编码）。", paths.len())
         } else {
-            "已复制完整路径。"
+            format!("已复制 {} 个完整路径。", paths.len())
         },
     );
 }
@@ -3090,7 +3134,7 @@ pub(super) fn install(
                 "copy-item-path" if remote.location().is_some() => {
                     remote.copy_address(&window.clipboard());
                 }
-                "copy-item-path" => copy_path(&window, &state, selection.selected(), &status),
+                "copy-item-path" => copy_path(&window, &state, &selection, &status),
                 "paste-file" => paste_files(
                     &window,
                     &state,

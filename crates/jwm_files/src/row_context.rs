@@ -137,7 +137,7 @@ fn show_anchored(
     }
     let open = gio::Menu::new();
     if single {
-        names.extend(["open-selection", "rename", "copy-item-path"]);
+        names.extend(["open-selection", "rename"]);
         open.append(Some("打开"), Some("row.open-selection"));
     }
     if can_open_tabs {
@@ -183,11 +183,14 @@ fn show_anchored(
             item.append(Some("快速预览"), Some("row.quick-preview"));
         }
         item.append(Some("重命名…"), Some("row.rename"));
-        item.append(Some("复制完整路径"), Some("row.copy-item-path"));
         if kind != FileKind::Other {
             names.push("new-symlink");
             item.append(Some("创建符号链接…"), Some("row.new-symlink"));
         }
+    }
+    if selected.size() <= jwm_file_core::COPY_BATCH_LIMIT as u64 {
+        names.push("copy-item-path");
+        item.append(Some("复制完整路径"), Some("row.copy-item-path"));
     }
     if can_duplicate {
         names.push("duplicate-file");

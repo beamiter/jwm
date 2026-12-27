@@ -1813,6 +1813,7 @@ fn open_window_for_tabs(
         quick_bar.add_css_class("jwm-selection-quick-bar");
         quick_bar.set_visible(false);
         let mut preview_btn = None;
+        let mut open_tab_btn = None;
         let mut rename_btn = None;
         for (icon, action, tip, danger, id) in [
             (
@@ -1821,6 +1822,13 @@ fn open_window_for_tabs(
                 "快速预览（Space）",
                 false,
                 Some("jwm-files-quick-preview"),
+            ),
+            (
+                "tab-new-symbolic",
+                "win.open-folder-in-tab",
+                "在新标签页打开（Ctrl+Enter）",
+                false,
+                Some("jwm-files-quick-open-tab"),
             ),
             (
                 "edit-copy-symbolic",
@@ -1878,20 +1886,27 @@ fn open_window_for_tabs(
             browser_chrome::accessible_text(&btn, tip, None);
             if action == "win.quick-preview" {
                 preview_btn = Some(btn.clone());
+            } else if action == "win.open-folder-in-tab" {
+                btn.set_visible(false);
+                open_tab_btn = Some(btn.clone());
             } else if action == "win.rename" {
                 rename_btn = Some(btn.clone());
             }
             quick_bar.append(&btn);
         }
-        if let (Some(preview_btn), Some(rename_btn)) = (preview_btn, rename_btn) {
-            let (preview_weak, rename_weak, model_weak) = (
+        if let (Some(preview_btn), Some(open_tab_btn), Some(rename_btn)) =
+            (preview_btn, open_tab_btn, rename_btn)
+        {
+            let (preview_weak, open_tab_weak, rename_weak, model_weak) = (
                 preview_btn.downgrade(),
+                open_tab_btn.downgrade(),
                 rename_btn.downgrade(),
                 model.downgrade(),
             );
             selection.connect_selection_changed(move |sel, _, _| {
-                let (Some(preview_btn), Some(rename_btn), Some(model)) = (
+                let (Some(preview_btn), Some(open_tab_btn), Some(rename_btn), Some(model)) = (
                     preview_weak.upgrade(),
+                    open_tab_weak.upgrade(),
                     rename_weak.upgrade(),
                     model_weak.upgrade(),
                 ) else {
@@ -1906,7 +1921,19 @@ fn open_window_for_tabs(
                         .is_some_and(|item| {
                             item.borrow::<row_model::RowPresentation>().kind == FileKind::Regular
                         });
+                let all_folders = count > 0
+                    && count < crate::saved_session::MAX_TABS as u64
+                    && selection::positions(&selected).all(|pos| {
+                        model
+                            .item(pos)
+                            .and_downcast::<glib::BoxedAnyObject>()
+                            .is_some_and(|item| {
+                                item.borrow::<row_model::RowPresentation>().kind
+                                    == FileKind::Directory
+                            })
+                    });
                 preview_btn.set_visible(single_regular);
+                open_tab_btn.set_visible(all_folders);
                 rename_btn.set_tooltip_text(Some(if count > 1 {
                     "批量重命名（F2）"
                 } else {
@@ -2192,6 +2219,26 @@ fn open_window_for_tabs(
         &copy_status,
     );
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
+    {
+        let toggle_focus = gio::SimpleAction::new("toggle-pane-focus", None);
+        let (window_ref, views_ref, comparison_ref) =
+            (window.downgrade(), views.downgrade(), comparison.clone());
+        toggle_focus.connect_activate(move |_, _| {
+            let Some(window) = window_ref.upgrade() else {
+                return;
+            };
+            if !comparison_ref.is_open() {
+                return;
+            }
+            if comparison::has_focus(&window) {
+                focus_current_view(&views_ref);
+            } else {
+                comparison_ref.focus_list();
+            }
+        });
+        window.add_action(&toggle_focus);
+        app.set_accels_for_action("win.toggle-pane-focus", &["F6"]);
+    }
     device_release::register(
         &window,
         &state,
@@ -2334,6 +2381,7 @@ fn open_window_for_tabs(
     trash_move_ui::install(&window, &state, &selection, &copy_status);
     trash_undo_ui::install(&window, &state, &copy_status);
     if row_drag_enabled {
+        tabs.set_file_drop(&state, &copy_status);
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
         system_transfer::install_drop(&primary_overlay, &state, &copy_status);
         drop_copy_ui::install_view(&list, &model, &state, &copy_status, Some(folder_drop_rows));
@@ -2441,10 +2489,17 @@ fn open_window_for_tabs(
         let remote = remote.clone();
         move |location| remote.open(location)
     };
-    let bookmarks = gtk_bookmarks::install_with_remote(
+    let bookmark_drop = row_drag_enabled.then(|| {
+        let (state, status) = (state.clone(), copy_status.clone());
+        Rc::new(move |button: &gtk::Button, path: PathBuf| {
+            drop_copy_ui::install_path_drop(button, path, &state, &status);
+        }) as Rc<dyn Fn(&gtk::Button, PathBuf)>
+    });
+    let bookmarks = gtk_bookmarks::install_with_remote_and_drop(
         glib::user_config_dir(),
         open_folder.clone(),
         open_remote.clone(),
+        bookmark_drop,
     );
     command_palette::install(
         app,
@@ -2471,7 +2526,8 @@ fn open_window_for_tabs(
         let (tree_state, tree_address, tree_status) =
             (state.clone(), address.clone(), status.clone());
         let tree_window = window.downgrade();
-        match tree::TreeSidebar::new(
+        let tree_drop = row_drag_enabled.then(|| (state.clone(), copy_status.clone()));
+        match tree::TreeSidebar::new_with_drop(
             tree_hidden.clone(),
             move |path| {
                 start_scan(&tree_state, path, &tree_address, &tree_status);
@@ -2486,6 +2542,7 @@ fn open_window_for_tabs(
                     );
                 }
             },
+            tree_drop,
         ) {
             Ok(tree) => {
                 let tree_root = if initial_remote {

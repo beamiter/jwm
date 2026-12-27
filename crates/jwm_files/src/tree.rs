@@ -161,10 +161,20 @@ pub(crate) struct TreeSidebar {
 }
 
 impl TreeSidebar {
+    #[cfg(test)]
     pub(crate) fn new(
         show_hidden: Rc<Cell<bool>>,
         navigate: impl Fn(PathBuf) + 'static,
         open_in_tab: impl Fn(PathBuf) + 'static,
+    ) -> std::io::Result<Self> {
+        Self::new_with_drop(show_hidden, navigate, open_in_tab, None)
+    }
+
+    pub(crate) fn new_with_drop(
+        show_hidden: Rc<Cell<bool>>,
+        navigate: impl Fn(PathBuf) + 'static,
+        open_in_tab: impl Fn(PathBuf) + 'static,
+        file_drop: Option<(crate::Shared, gtk::Label)>,
     ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::sync_channel::<Work>(MAX_PENDING);
         std::thread::Builder::new()
@@ -241,23 +251,73 @@ impl TreeSidebar {
         let selection = gtk::SingleSelection::new(Some(model.clone()));
         selection.set_autoselect(false);
         selection.set_can_unselect(true);
+        let open_in_tab = Rc::new(open_in_tab);
         let factory = gtk::SignalListItemFactory::new();
-        factory.connect_setup(|_, object| {
-            if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
-                let expander = gtk::TreeExpander::new();
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                let icon = gtk::Image::from_icon_name("folder-symbolic");
-                icon.set_pixel_size(16);
-                icon.add_css_class("jwm-file-icon");
-                icon.add_css_class("jwm-kind-folder");
-                let label = gtk::Label::new(None);
-                label.set_xalign(0.0);
-                label.set_hexpand(true);
-                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                row.append(&icon);
-                row.append(&label);
-                expander.set_child(Some(&row));
-                item.set_child(Some(&expander));
+        factory.connect_setup({
+            let (open_in_tab, file_drop) = (open_in_tab.clone(), file_drop.clone());
+            move |_, object| {
+                if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                    let expander = gtk::TreeExpander::new();
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    row.add_css_class("jwm-tree-row");
+                    let icon = gtk::Image::from_icon_name("folder-symbolic");
+                    icon.set_pixel_size(16);
+                    icon.add_css_class("jwm-file-icon");
+                    icon.add_css_class("jwm-kind-folder");
+                    let label = gtk::Label::new(None);
+                    label.set_xalign(0.0);
+                    label.set_hexpand(true);
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    row.append(&icon);
+                    row.append(&label);
+                    expander.set_child(Some(&row));
+
+                    // Middle-clicking a tree folder opens it directly in a new tab.
+                    let middle = gtk::GestureClick::new();
+                    middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+                    middle.set_propagation_phase(gtk::PropagationPhase::Capture);
+                    let expander_mid = expander.downgrade();
+                    let open_tab = open_in_tab.clone();
+                    middle.connect_pressed(move |gesture, _, _, _| {
+                        if let Some(path) = expander_mid
+                            .upgrade()
+                            .and_then(|exp| exp.list_row())
+                            .and_then(|row| row.item())
+                            .and_downcast::<glib::BoxedAnyObject>()
+                            .and_then(|value| match &*value.borrow::<Row>() {
+                                Row::Folder(folder) => Some(folder.path.clone()),
+                                Row::Message(_) => None,
+                            })
+                        {
+                            gesture.set_state(gtk::EventSequenceState::Claimed);
+                            open_tab(path);
+                        }
+                    });
+                    expander.add_controller(middle);
+
+                    if let Some((state, status)) = &file_drop {
+                        let expander_drop = expander.downgrade();
+                        crate::drop_copy_ui::install_dynamic_path_drop(
+                            &expander,
+                            move || {
+                                expander_drop
+                                    .upgrade()?
+                                    .list_row()?
+                                    .item()?
+                                    .downcast::<glib::BoxedAnyObject>()
+                                    .ok()
+                                    .and_then(|value| match &*value.borrow::<Row>() {
+                                        Row::Folder(folder) => Some(folder.path.clone()),
+                                        Row::Message(_) => None,
+                                    })
+                            },
+                            state,
+                            status,
+                        );
+                    }
+
+                    item.set_child(Some(&expander));
+                }
             }
         });
         factory.connect_bind(|_, object| {
@@ -310,6 +370,7 @@ impl TreeSidebar {
             }
         });
         let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
+        list.set_widget_name("jwm-files-tree-list");
         list.set_single_click_activate(false);
         crate::browser_chrome::accessible_text(
             &list,

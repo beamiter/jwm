@@ -315,6 +315,9 @@ impl Drop for Subscription {
     }
 }
 
+pub(super) type DropAttach = std::rc::Rc<dyn Fn(&gtk4::Button, PathBuf)>;
+
+#[cfg(test)]
 pub(super) fn install_with_remote(
     config: PathBuf,
     open_native: impl Fn(PathBuf) + 'static,
@@ -326,6 +329,24 @@ pub(super) fn install_with_remote(
             BookmarkTarget::Native(path) => open_native(path),
             BookmarkTarget::Remote(location) => open_remote(location),
         },
+        None,
+        || {},
+    )
+}
+
+pub(super) fn install_with_remote_and_drop(
+    config: PathBuf,
+    open_native: impl Fn(PathBuf) + 'static,
+    open_remote: impl Fn(RemoteLocation) + 'static,
+    drop_attach: Option<DropAttach>,
+) -> gtk4::Expander {
+    install_targets(
+        config,
+        move |target| match target {
+            BookmarkTarget::Native(path) => open_native(path),
+            BookmarkTarget::Remote(location) => open_remote(location),
+        },
+        drop_attach,
         || {},
     )
 }
@@ -348,6 +369,7 @@ fn install_notifying(
                 open(path);
             }
         },
+        None,
         published,
     )
 }
@@ -355,6 +377,7 @@ fn install_notifying(
 fn install_targets(
     config: PathBuf,
     open: impl Fn(BookmarkTarget) + 'static,
+    drop_attach: Option<DropAttach>,
     published: impl Fn() + Clone + Send + 'static,
 ) -> gtk4::Expander {
     use gtk4 as gtk;
@@ -416,11 +439,12 @@ fn install_targets(
             cancel: cancel.clone(),
             _stop: stop,
         }));
-        let (list, open, pane, config) = (
+        let (list, open, pane, config, drop_attach) = (
             list.clone(),
             open.clone(),
             expander.downgrade(),
             config.clone(),
+            drop_attach.clone(),
         );
         glib::MainContext::default().spawn_local(async move {
             let mut rendered = None;
@@ -440,7 +464,15 @@ fn install_targets(
                     let Some(pane) = pane.upgrade() else {
                         break;
                     };
-                    render(&pane, &list, &open, &mut rows, data, &config);
+                    render(
+                        &pane,
+                        &list,
+                        &open,
+                        drop_attach.as_ref(),
+                        &mut rows,
+                        data,
+                        &config,
+                    );
                 }
             }
         });
@@ -492,6 +524,7 @@ fn render(
     pane: &gtk4::Expander,
     list: &gtk4::Box,
     open: &std::rc::Rc<impl Fn(BookmarkTarget) + 'static>,
+    drop_attach: Option<&DropAttach>,
     rows: &mut HashMap<BookmarkTarget, BookmarkRow>,
     result: Snapshot,
     config: &Path,
@@ -563,15 +596,41 @@ fn render(
             update_row(&button, &target, &label, location.as_deref());
             manage::install_row(&button, config.to_path_buf(), target.clone());
             let (open, destination) = (open.clone(), target.clone());
-            let pane = pane.downgrade();
+            let pane_weak = pane.downgrade();
+            let pane_click = pane_weak.clone();
             button.connect_clicked(move |button| {
-                if pane
+                if pane_click
                     .upgrade()
                     .is_some_and(|pane| pane.is_expanded() && button.is_ancestor(&pane))
                 {
                     open(destination.clone());
                 }
             });
+            if let BookmarkTarget::Native(native_path) = &target {
+                let middle = gtk::GestureClick::new();
+                middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+                let path_mid = native_path.clone();
+                let pane_mid = pane_weak;
+                middle.connect_pressed(move |gesture, _, _, _| {
+                    if let Some(button) = gesture.widget()
+                        && pane_mid
+                            .upgrade()
+                            .is_some_and(|pane| pane.is_expanded() && button.is_ancestor(&pane))
+                    {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        let bytes = path_mid.as_os_str().as_encoded_bytes().to_vec();
+                        let _ = WidgetExt::activate_action(
+                            &button,
+                            "win.open-path-in-tab",
+                            Some(&bytes.to_variant()),
+                        );
+                    }
+                });
+                button.add_controller(middle);
+                if let Some(attach) = drop_attach {
+                    attach(&button, native_path.clone());
+                }
+            }
             list.insert_child_after(&button, previous.as_ref());
             BookmarkRow {
                 button,

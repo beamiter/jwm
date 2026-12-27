@@ -1035,14 +1035,29 @@ pub(super) fn install_path_drop(
     state: &Shared,
     status: &gtk::Label,
 ) {
+    install_dynamic_path_drop(widget, move || Some(target_path.clone()), state, status);
+}
+
+/// Allow dropping internal JWM Files copy drags onto a widget whose target
+/// local directory can change dynamically (such as a tab button or recycled
+/// directory tree row).
+pub(super) fn install_dynamic_path_drop(
+    widget: &impl IsA<gtk::Widget>,
+    resolve_path: impl Fn() -> Option<PathBuf> + 'static,
+    state: &Shared,
+    status: &gtk::Label,
+) {
+    let resolve_path = Rc::new(resolve_path);
     let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
     target.set_preload(true);
-    let path_accept = target_path.clone();
-    target.connect_accept(move |_, drop| {
-        drop.actions() == gdk::DragAction::COPY
-            && drop
-                .drag()
-                .is_some_and(|drag| accepts_path_destination(&drag, &path_accept))
+    target.connect_accept({
+        let resolve_path = resolve_path.clone();
+        move |_, drop| {
+            drop.actions() == gdk::DragAction::COPY
+                && drop.drag().is_some_and(|drag| {
+                    resolve_path().is_some_and(|path| accepts_path_destination(&drag, &path))
+                })
+        }
     });
     let state_weak = Rc::downgrade(state);
     let status_weak = status.downgrade();
@@ -1051,6 +1066,9 @@ pub(super) fn install_path_drop(
             return false;
         }
         let Some(drag) = target_drag(target) else {
+            return false;
+        };
+        let Some(target_path) = resolve_path() else {
             return false;
         };
         if !accepts_path_destination(&drag, &target_path) {
@@ -1062,12 +1080,7 @@ pub(super) fn install_path_drop(
         let Some(pending) = take_offer(&drag) else {
             return false;
         };
-        copy_ui::dispatch_drop_into_path(
-            &state,
-            &status,
-            target_path.clone(),
-            pending.into_sources(),
-        )
+        copy_ui::dispatch_drop_into_path(&state, &status, target_path, pending.into_sources())
     });
     widget.add_controller(target);
 }

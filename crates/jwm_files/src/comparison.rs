@@ -759,6 +759,7 @@ fn browse_widgets(
         OpenPane {
             worker,
             state: panel_state,
+            list: listing.downgrade(),
         },
     ))
 }
@@ -766,6 +767,7 @@ fn browse_widgets(
 struct OpenPane {
     worker: glib::JoinHandle<()>,
     state: Rc<RefCell<State>>,
+    list: glib::WeakRef<gtk::ListView>,
 }
 
 #[derive(Clone)]
@@ -777,6 +779,18 @@ pub(super) struct Controller {
 }
 
 impl Controller {
+    pub(super) fn is_open(&self) -> bool {
+        self.pane.borrow().is_some()
+    }
+
+    pub(super) fn focus_list(&self) -> bool {
+        self.pane
+            .borrow()
+            .as_ref()
+            .and_then(|open| open.list.upgrade())
+            .is_some_and(|list| list.grab_focus())
+    }
+
     pub(super) fn paths(&self) -> Vec<PathBuf> {
         let mut paths = self.check.paths();
         let pane = self.pane.borrow();

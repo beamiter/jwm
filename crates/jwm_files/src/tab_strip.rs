@@ -279,6 +279,39 @@ fn install_tab_input(button: &gtk::Button, id: TabId, owner: &Rc<()>) {
     button.add_controller(middle);
 }
 
+fn install_tab_file_drop(
+    button: &gtk::Button,
+    raw_id: u64,
+    state_weak: &Weak<RefCell<crate::Browser>>,
+    status_weak: &glib::WeakRef<gtk::Label>,
+) {
+    let (Some(state), Some(status)) = (state_weak.upgrade(), status_weak.upgrade()) else {
+        return;
+    };
+    let resolve_state = state_weak.clone();
+    crate::drop_copy_ui::install_dynamic_path_drop(
+        button,
+        move || {
+            let state = resolve_state.upgrade()?;
+            let browser = state.try_borrow().ok()?;
+            let (id, path) = browser
+                .tabs
+                .iter()
+                .find(|(id, _)| id.action_parameter() == raw_id)?;
+            if browser
+                .tabs
+                .tab(id)
+                .is_some_and(|tab| tab.remote.is_some() || tab.knowledge.active)
+            {
+                return None;
+            }
+            Some(path.to_path_buf())
+        },
+        &state,
+        &status,
+    );
+}
+
 fn display_path(path: &Path) -> String {
     jwm_file_core::display_native_name(path.as_os_str())
 }
@@ -433,6 +466,8 @@ pub(super) fn assert_selected(button: &gtk::Button, selected: bool) {
     );
 }
 
+type FileDropTarget = (Weak<RefCell<crate::Browser>>, glib::WeakRef<gtk::Label>);
+
 pub(super) struct TabStrip {
     pub(super) container: gtk::Box,
     pub(super) pin_current: gtk::gio::SimpleAction,
@@ -445,6 +480,7 @@ pub(super) struct TabStrip {
     context: Rc<crate::tab_context::Context>,
     reveal: Rc<ActiveReveal>,
     knowledge: RefCell<Option<Rc<crate::knowledge_ui::View>>>,
+    file_drop: RefCell<Option<FileDropTarget>>,
 }
 
 impl TabStrip {
@@ -467,6 +503,37 @@ impl TabStrip {
             .build();
         scroll.set_widget_name("jwm-files-tab-strip-scroll");
         install_wheel_scrolling(&scroll);
+        // Double-clicking empty space in the tab strip opens a new tab.
+        {
+            let dbl = gtk::GestureClick::new();
+            dbl.set_button(gtk::gdk::BUTTON_PRIMARY);
+            let scroll_weak = scroll.downgrade();
+            dbl.connect_pressed(move |gesture, count, x, y| {
+                if count != 2 {
+                    return;
+                }
+                let Some(scroll) = scroll_weak.upgrade() else {
+                    return;
+                };
+                let mut hit = scroll.pick(x, y, gtk::PickFlags::DEFAULT);
+                let mut on_tab = false;
+                while let Some(widget) = hit {
+                    if widget.has_css_class("jwm-tab-item") {
+                        on_tab = true;
+                        break;
+                    }
+                    if widget == *scroll.upcast_ref::<gtk::Widget>() {
+                        break;
+                    }
+                    hit = widget.parent();
+                }
+                if !on_tab {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    let _ = WidgetExt::activate_action(&scroll, "win.new-tab", None);
+                }
+            });
+            scroll.add_controller(dbl);
+        }
         let reveal = Rc::new(ActiveReveal {
             scroll: scroll.downgrade(),
             buttons: buttons.downgrade(),
@@ -528,6 +595,22 @@ impl TabStrip {
             context,
             reveal,
             knowledge: RefCell::new(None),
+            file_drop: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn set_file_drop(&self, state: &crate::Shared, status: &gtk::Label) {
+        let pair = (Rc::downgrade(state), status.downgrade());
+        self.file_drop.replace(Some(pair.clone()));
+        let mut child = self.buttons.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Ok(item) = widget.downcast::<gtk::Box>()
+                && let Some(button) = item_button(&item)
+                && let Some(raw_id) = tab_id(&button)
+            {
+                install_tab_file_drop(&button, raw_id, &pair.0, &pair.1);
+            }
         }
     }
 
@@ -640,6 +723,14 @@ impl TabStrip {
                     button.set_action_target_value(Some(&id.action_parameter().to_variant()));
                     button.set_action_name(Some("win.activate-tab"));
                     install_tab_input(&button, *id, &self.owner);
+                    if let Some((state_weak, status_weak)) = self.file_drop.borrow().as_ref() {
+                        install_tab_file_drop(
+                            &button,
+                            id.action_parameter(),
+                            state_weak,
+                            status_weak,
+                        );
+                    }
                     crate::tab_context::install(&button, *id, &self.context);
                     let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
                     close_btn.add_css_class("flat");

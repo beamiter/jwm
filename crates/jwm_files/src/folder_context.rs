@@ -21,12 +21,21 @@ fn create_menu(
     popup.set_widget_name("jwm-files-folder-menu");
     popup.set_parent(view);
     let create_section = gio::Menu::new();
+    let select_section = gio::Menu::new();
     let tools_section = gio::Menu::new();
     let entries: &[(&str, &str, &gio::Menu)] = &[
         ("paste-file", "粘贴", &create_section),
         ("new-folder", "新建文件夹", &create_section),
         ("new-file", "新建文件…", &create_section),
         ("new-symlink", "新建符号链接…", &create_section),
+        ("select-all", "全选（Ctrl+A）", &select_section),
+        ("invert-selection", "反选（Ctrl+I）", &select_section),
+        (
+            "select-by-pattern",
+            "按通配符选择…（Ctrl+M）",
+            &select_section,
+        ),
+        ("show-hidden", "切换隐藏项（Ctrl+H）", &select_section),
         ("folder-terminal", "在此处打开终端", &tools_section),
         ("knowledge-add-root", "加入知识空间…", &tools_section),
         ("refresh", "刷新", &tools_section),
@@ -64,6 +73,7 @@ fn create_menu(
         actions.add_action(&action);
     }
     menu.append_section(None, &create_section);
+    menu.append_section(None, &select_section);
     menu.append_section(None, &tools_section);
     popup.insert_action_group("folder", Some(&actions));
     popup.set_menu_model(Some(&menu));
