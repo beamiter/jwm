@@ -445,14 +445,15 @@ void main(){
   finite=diagnostic_program(source[:source.index('void main(){')]+r"""
 void main(){
  vec2 pixel=gl_FragCoord.xy*resolution/vec2(96.,54.);
- EDGE_RESULT unused;vec3 linear=shade(pixel,false,unused);
+ EDGE_RESULT unused;vec3 linear=shade(pixel,false,FOCUS_ARG unused);
  vec3 displayed=pow(tone(linear),vec3(1./2.2));
  bool valid=!any(isnan(linear))&&!any(isinf(linear));
  valid=valid&&!any(isnan(displayed))&&!any(isinf(displayed));
  valid=valid&&all(greaterThanEqual(linear,vec3(-.00001)));
  frag_color=valid?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);
 }
-""".replace('EDGE_RESULT','LimbFilter' if filtered_limb else 'bool'))
+""".replace('EDGE_RESULT','LimbFilter' if filtered_limb else 'bool')
+   .replace('FOCUS_ARG','focus_enabled!=0,' if 'uniform float flight_overview;' in source else ''))
   gl('glViewport',None,[I,I,I,I])(0,0,96,54)
   for name,values in exploration_values:
    exploration_uniforms(finite,values)
@@ -626,6 +627,35 @@ void main(){
   assert sum(ImageStat.Stat(ImageChops.difference(occultation[1].crop(patch),occultation[2].crop(patch))).mean[:3])>100.,'foreground globe failed to occult the Sun'
   occultation[1].transpose(Image.Transpose.FLIP_TOP_BOTTOM).save(ROOT/f'{kind}-foreground-occultation.png')
   results[kind]['foreground_solar_occultation']=True
+
+  # In flight the same rays render both the occluded system and the isolated
+  # Sun. Compare the production output against both endpoints, including the
+  # foreground silhouette. Revisiting a weight must not depend on direction.
+  if 'uniform float flight_overview;' in source:
+   weight=loc(prog,b'flight_overview')
+   assert weight>=0
+   flight_hashes={}
+   peak=0
+   for fraction in (1.,.75,.5,.25,.5,1.,0.):
+    unif1f(weight,fraction)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,pixels)
+    actual=bytes(pixels)
+    if fraction in flight_hashes:
+     assert flight_hashes[fraction]==hashlib.sha256(actual).digest(),'reversing a flight changed a repeated view'
+    if fraction in (0.,1.):
+     assert actual==occultation[2-int(fraction)].tobytes(),'solar flight endpoint changed'
+    else:
+     # Sample the centre, sunlit annulus and sky in display-linear light.
+     for y in range(0,H,max(1,H//48)):
+      for x in range(0,W,max(1,W//80)):
+       for channel,(wide,close) in enumerate(zip(occultation[1].getpixel((x,y))[:3],occultation[2].getpixel((x,y))[:3])):
+        expected=(fraction*wide**2.2+(1.-fraction)*close**2.2)**(1/2.2)
+        peak=max(peak,abs(actual[4*(y*W+x)+channel]-expected))
+    flight_hashes[fraction]=hashlib.sha256(actual).digest()
+   assert peak<1.1,('solar flight blend error',peak)
+   assert gl('glGetError',U,[])()==0,'GL error during solar flight'
+   results[kind]['flight_blend_peak_error']=peak
 
   # Move the focused Earth and camera together across the Sun. Override
   # only the packed alpha lookup, preserving actual clouds and mip levels.

@@ -4,13 +4,14 @@
 use super::{
     CelestialRotation, Duration, Instant, SolarEphemeris, SolarNavigation, SolarProjection,
 };
+use crate::backend::compositor_common::wallpaper::wallpaper_fade;
 
 #[derive(Clone, Copy)]
 pub(super) struct Flight {
     overview: SolarNavigation,
     portrait: SolarNavigation,
     pub(super) returning: bool,
-    pub(super) fade: Duration,
+    fade: Duration,
     midpoint: CelestialRotation,
     phase: f64,
     last: Option<Instant>,
@@ -46,6 +47,16 @@ impl Flight {
             phase: if returning { 1. } else { 0. },
             last: None,
         })
+    }
+
+    /// The neighbouring planets and guides recede on the same clock as
+    /// the camera. Reversing never starts a new fade or retains a still.
+    pub(super) fn overview_weight(&self) -> f32 {
+        if self.fade.is_zero() {
+            return 0.;
+        }
+        let progress = self.phase * Self::SECONDS / self.fade.as_secs_f64();
+        wallpaper_fade((1. - progress) as f32)
     }
 
     pub(super) fn reverse(&mut self, now: Instant) {
@@ -216,6 +227,45 @@ mod tests {
             assert!(trace > 2.6, "discontinuous turn at {time}s, trace {trace}");
             prev = basis;
         }
+    }
+
+    #[test]
+    fn overview_and_camera_retrace_the_same_live_blend() {
+        let now = Instant::now();
+        let time = |ms| now + Duration::from_millis(ms);
+        let phases = scene_phases(0.).0;
+        let viewport = [1280, 800];
+        let wide = SolarNavigation::default();
+        let mut close = wide;
+        assert!(close.camera.focus(5, &phases));
+        close.focus = Some(5);
+        let mut f = Flight::new(
+            wide,
+            close,
+            wide.projection(viewport, phases),
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        assert!(!f.advance(now));
+        assert_eq!(f.overview_weight(), 1.);
+        assert!(!f.advance(time(200)));
+        assert_eq!(f.overview_weight(), 0.5);
+        let half = f.projection(viewport, phases, None);
+        assert!(!f.advance(time(500)));
+        assert_eq!(f.overview_weight(), 0.);
+        f.reverse(time(500));
+        assert!(!f.advance(time(800)));
+        assert_eq!(f.overview_weight(), 0.5);
+        assert_eq!(f.projection(viewport, phases, None), half);
+        f.reverse(time(800));
+        assert_eq!(f.overview_weight(), 0.5);
+        assert!(!f.advance(time(900)));
+        assert!(f.overview_weight() < 0.5);
+        f.reverse(time(900));
+        assert!(f.advance(time(1200)));
+        assert_eq!(f.overview_weight(), 1.);
+        f.fade = Duration::ZERO;
+        assert_eq!(f.overview_weight(), 0.);
     }
 
     #[test]

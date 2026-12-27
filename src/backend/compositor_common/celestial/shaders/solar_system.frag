@@ -13,6 +13,7 @@ uniform vec3 ellipse_v[8];
 uniform int scientific_mode;
 uniform int focus_enabled;
 uniform int focused_body;
+uniform float flight_overview;
 uniform vec3 camera_eye;
 uniform mat3 camera_basis;
 uniform int camera_basis_enabled;
@@ -324,16 +325,16 @@ vec3 solar_catalog_direction(vec3 world){
              dot(vec3(.4941094279,-.4448296300,.7469822445),q));
  return vec3(-.3746065934*g.y-.9271838546*g.z,.9271838546*g.y-.3746065934*g.z,g.x);
 }
-vec3 stars(vec3 ray,vec3 ray_dx,vec3 ray_dy){
+vec3 stars(vec3 ray,vec3 ray_dx,vec3 ray_dy,bool isolated){
  vec3 color=ephemeris_enabled!=0
   ?cosmic_sky(solar_catalog_direction(ray),solar_catalog_direction(ray_dx),solar_catalog_direction(ray_dy),sky_enabled!=0)
   :cosmic_sky(ray,ray_dx,ray_dy,sky_enabled!=0);
  // The shared catalogue keeps its independent Galaxy exposure. Sunlit planets
  // here need a darker sky; turning away reveals more of the distant catalogue.
  vec3 forward=camera_basis_enabled!=0?camera_basis[2]:normalize(-camera_eye);
- float sun_in_frame=(focus_enabled==0||focused_body==0)?smoothstep(.50,.90,dot(forward,normalize(-camera_eye))):0.;
+ float sun_in_frame=(!isolated||focused_body==0)?smoothstep(.50,.90,dot(forward,normalize(-camera_eye))):0.;
  float exposure=mix(.46,.18,sun_in_frame);
- if(focus_enabled!=0&&focused_body==0)exposure=.07;
+ if(isolated&&focused_body==0)exposure=.07;
  return color*exposure;
 }
 vec3 solar_ray(vec2 pixel,out float inverse_length,out vec3 right,out vec3 up){
@@ -401,7 +402,7 @@ float orbit_coverage(vec3 ray,vec3 ray_dx,vec3 ray_dy,float angular_pixel,float 
 // rays for small or overlapping silhouettes.
 struct LimbFilter { vec2 normal; float cut; };
 const float limb_width=.6455; // sqrt(5/12), matching a box pixel's variance.
-vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
+vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
  edge=LimbFilter(vec2(0.),-1.);
  vec3 ring_normal=body_axis(6);
  float pixels=max(min(resolution.x,resolution.y),1.);
@@ -412,8 +413,8 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
  vec3 ray_dy=(up-ray*dot(ray,up))*angular_pixel;
  float nearest=1e5;int body=-1;
  int candidates=0;
- int first=focus_enabled!=0?clamp(focused_body,0,8):0;
- int last=focus_enabled!=0?first+1:9;
+ int first=isolated?clamp(focused_body,0,8):0;
+ int last=isolated?first+1:9;
  for(int i=first;i<last;i++){
   if(!body_candidate(i,camera_eye-center(i),ray,angular_pixel))continue;
   if(i>=2)candidates|=1<<i;
@@ -425,7 +426,7 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
   float surface_residual=impact2-radius[i]*radius[i];
   if(along<=0.||abs(surface_residual)>=2.*radius[i]*footprint+footprint*footprint)continue;
   edge=LimbFilter(vec2(0.),0.);
-  if(focus_enabled!=0&&radius[i]>4.*footprint){
+  if(isolated&&radius[i]>4.*footprint){
    // The closest-point derivative along the ray vanishes. Differentiate
    // just the angular change of the ray to find the image-space normal.
    vec3 tangent=(camera_eye-center(i))+ray*along;
@@ -442,7 +443,7 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
  // Include fractional coverage even when the centre falls outside the ice.
  float ring_t=1e5,ring_footprint=0.;vec3 ring_point=vec3(0.);
  vec3 sat=center(6);float ring_denom=dot(ray,ring_normal);
- if((focus_enabled==0||focused_body==6)&&abs(ring_denom)>.0001){
+ if((!isolated||focused_body==6)&&abs(ring_denom)>.0001){
   float t=dot(sat-camera_eye,ring_normal)/ring_denom;
   if(t>0.&&t<nearest){
    vec3 point=camera_eye+ray*t-sat;
@@ -458,8 +459,8 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
  }
  vec4 upper_cloud=vec4(0.);
  float cloud_shadow=0.;
- vec3 color=body<0?stars(ray,ray_dx,ray_dy):vec3(0);
- if(body<0&&focus_enabled==0)
+ vec3 color=body<0?stars(ray,ray_dx,ray_dy,isolated):vec3(0);
+ if(body<0&&!isolated)
   color+=vec3(.026,.050,.081)*orbit_coverage(ray,ray_dx,ray_dy,angular_pixel,pixels);
  if(body>=0){
   vec3 c=center(body),p=camera_eye+ray*nearest,offset=p-c;
@@ -478,7 +479,7 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
   float view_cos=max(dot(n,-ray),0.);
   if(body==0){
    color=solar_photosphere(rotate_y(direction,surface_phase),view_cos,footprint,scientific_mode!=0)
-          *(focus_enabled!=0?.52:1.);
+          *(isolated?.52:1.);
   } else {
    // Sunlight is effectively parallel over each body. Using the enlarged
    // display radius to vary it would create a fictitious nearby point light.
@@ -505,7 +506,7 @@ vec3 shade(vec2 pixel, bool classify, out LimbFilter edge){
    if(body==3)color=earth_layers(color,albedo,p,n,light,ray,ray_dx,ray_dy,direction_dx,direction_dy,upper_cloud,cloud_shadow);
   }
  }
- if(focus_enabled==0||focused_body==0){
+ if(!isolated||focused_body==0){
   color+=solar_corona(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
   color+=solar_imaging_glow(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
  }
@@ -533,8 +534,7 @@ vec2 limb_sample(LimbFilter edge,int index,out float weight){
  float along=3.*limb_width*(1.-t)*(1.-t)/(3.-2.*t);
  return edge.normal*(index==0?-along:along);
 }
-void main(){
- vec2 pixel=gl_FragCoord.xy-canvas_origin;
+vec3 solar_view(vec2 pixel,bool isolated){
  vec3 color=vec3(0);
  LimbFilter edge=LimbFilter(vec2(0.),-1.);
  int rays=1;
@@ -543,9 +543,23 @@ void main(){
   vec2 offset=vec2(0.);
   if(i>0)offset=limb_sample(edge,i-1,weight);
   LimbFilter next;
-  vec3 sample_color=shade(pixel+offset,i==0,next);
+  vec3 sample_color=shade(pixel+offset,i==0,isolated,next);
   if(i==0 && next.cut>=0.){edge=next;rays=dot(edge.normal,edge.normal)<.5?5:3;}
   color+=sample_color*weight;
  }
- frag_color=vec4(pow(tone(color),vec3(1./2.2)),1.);
+ return tone(color);
+}
+void main(){
+ vec2 pixel=gl_FragCoord.xy-canvas_origin;
+ // During a flight both exposures follow the *current* eye, orientation
+ // and ephemeris. Fade in display-linear light after resolving occlusions
+ // and antialiasing each view. One layer for all settled cameras.
+ float overview=focus_enabled==0?1.:clamp(flight_overview,0.,1.);
+ int layers=overview>0.&&overview<1.?2:1;
+ vec3 display=vec3(0.);
+ for(int layer=0;layer<layers;++layer){
+  bool isolated=layer==0&&overview<1.;
+  display+=solar_view(pixel,isolated)*(isolated?1.-overview:overview);
+ }
+ frag_color=vec4(pow(display,vec3(1./2.2)),1.);
 }

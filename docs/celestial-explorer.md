@@ -92,8 +92,11 @@ loader stalls, the transition can proceed after three seconds.
 In the Solar System overview, point at a planet or the Sun and scroll up.
 The camera follows the moving target, centres it and moves in over 1.28 seconds.
 Scroll the other way during the approach to reverse the move from the current
-position. Right-click also takes you back. The overview keeps its orientation
-and field of view while the planets continue along their orbits.
+position. Right-click also takes you back. With crossfade enabled, the other
+planets and orbit lines follow the moving camera as they fade out. Reversing
+the wheel brings them back along the same path. This handoff uses the
+configured fade duration up to 420 ms within the flight. The overview keeps
+its orientation and field of view while the planets continue along their orbits.
 
 With `wallpaper_galaxy_guide = "atlas"`, the tour identifies each new subject
 in English and Chinese on the active display. A body gets its approximate

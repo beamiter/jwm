@@ -146,6 +146,7 @@ struct SolarProgram {
     sky_scientific: Option<glow::UniformLocation>,
     focus_enabled: Option<glow::UniformLocation>,
     focused_body: Option<glow::UniformLocation>,
+    flight_overview: Option<glow::UniformLocation>,
     eye: Option<glow::UniformLocation>,
     basis: Option<glow::UniformLocation>,
     basis_enabled: Option<glow::UniformLocation>,
@@ -1090,7 +1091,8 @@ impl CelestialWallpapers {
         {
             return;
         }
-        let fade = tour.fade_duration().min(Duration::from_millis(240));
+        // Retire the other bodies before the camera enters the inner orbits.
+        let fade = tour.fade_duration().min(Duration::from_millis(420));
         let Some(view) = a.views.get_mut(key) else {
             return;
         };
@@ -1098,9 +1100,6 @@ impl CelestialWallpapers {
         if let Some(flight) = Flight::new(shown.navigation, view.navigation, shown.projection, fade)
         {
             view.flight = Some(flight);
-            if !flight.returning && !fade.is_zero() {
-                self.start_transition(key, true, true, fade);
-            }
             self.needs_render = true;
         }
     }
@@ -1308,22 +1307,13 @@ impl CelestialWallpapers {
             spin_rate,
         );
         changed |= a.update_frame_clock(now);
-        let mut returning = None;
-        for (key, view) in &mut a.views {
+        for view in a.views.values_mut() {
             if std::mem::take(&mut view.camera_dirty) {
                 view.frame_navigation = view.navigation;
                 changed = true;
             }
             if a.powered && !occluded {
-                let active = view.flight;
                 changed |= view.advance_interaction(now);
-                if let Some(flight) = active
-                    && flight.returning
-                    && view.flight.is_none()
-                    && !flight.fade.is_zero()
-                {
-                    returning = Some((key.clone(), flight.fade));
-                }
             }
         }
         let unix = crate::backend::compositor_common::animated_wallpaper::wall_clock_seconds(
@@ -1342,11 +1332,6 @@ impl CelestialWallpapers {
         }
         a.frame_changed = changed;
         a.sample_spin_for_frame();
-        // Restore the neighbouring planets and orbit guides only after the
-        // isolated body has reached its original place in the overview.
-        if let Some((key, fade)) = returning {
-            self.start_transition(&key, true, true, fade);
-        }
         if changed {
             self.solar_system_wallpaper.cache.invalidate();
         }
@@ -1565,6 +1550,7 @@ impl CelestialWallpapers {
                             sky_scientific: gl.get_uniform_location(program, "cosmic_scientific"),
                             focus_enabled: gl.get_uniform_location(program, "focus_enabled"),
                             focused_body: gl.get_uniform_location(program, "focused_body"),
+                            flight_overview: gl.get_uniform_location(program, "flight_overview"),
                             eye: gl.get_uniform_location(program, "camera_eye"),
                             basis: gl.get_uniform_location(program, "camera_basis"),
                             basis_enabled: gl.get_uniform_location(program, "camera_basis_enabled"),
@@ -1728,6 +1714,10 @@ impl CelestialWallpapers {
                     gl.uniform_1_i32(
                         p.focused_body.as_ref(),
                         i32::from(projection.focus.unwrap_or(0)),
+                    );
+                    gl.uniform_1_f32(
+                        p.flight_overview.as_ref(),
+                        view.flight.as_ref().map_or(0., Flight::overview_weight),
                     );
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
