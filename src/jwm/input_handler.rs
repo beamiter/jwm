@@ -7991,35 +7991,51 @@ mod tests {
         assert!(!Jwm::lock_media_func(Jwm::spawn as WMFuncType));
     }
 
-    /// GNOME, KDE, macOS and Windows all answer volume and transport keys on
-    /// their lock screens; jwm's locked arm swallowed them with every other
-    /// key. The pin is textual because driving the modal branch needs a
-    /// grabbing backend: the passthrough must be consulted inside the locked
-    /// arm, before the fall-through that feeds the password field. Needles
-    /// are assembled at runtime so this test's own source cannot match them.
+    /// Check the real modal dispatch in both directions. A dedicated media
+    /// key still needs a media action, and a printable key bound to one must
+    /// continue to feed the field without changing system controls.
     #[test]
     fn the_locked_arm_passes_media_keys_through_before_swallowing() {
-        const SOURCE: &str = include_str!("input_handler.rs");
-        let body = SOURCE
-            .split_once(&format!("fn {}(", "on_key_press_internal"))
-            .expect("the key handler")
-            .1
-            .split_once(&format!("fn {}(", "is_native_screenshot"))
-            .expect("the function after the key handler")
-            .0;
-        let passthrough = body
-            .find(&format!("Self::{}(", "lock_media_keysym"))
-            .expect("the locked arm never consults the media passthrough");
-        let guard = body
-            .find(&format!("Self::{}", "lock_media_func"))
-            .expect("the passthrough lost its action guard");
-        let swallow = body
-            .find("system_ui.push_char")
-            .expect("the password field feed");
-        assert!(
-            passthrough < swallow && guard < swallow,
-            "media keys are swallowed with every other key again"
-        );
+        use crate::backend::common_define::{Mods, keys};
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::features::system_controls::{ControlRequest, TestControlQueueGuard};
+        use crate::jwm::types::{WMArgEnum, WMKey};
+
+        let queue = TestControlQueueGuard::install();
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = SystemUiState::lock();
+        jwm.key_bindings = vec![
+            WMKey::new(
+                Mods::empty(),
+                keys::KEY_XF86AudioMute,
+                Some(Jwm::volume_mute),
+                WMArgEnum::Int(0),
+            ),
+            WMKey::new(
+                Mods::empty(),
+                keys::KEY_XF86AudioRaiseVolume,
+                Some(|_, _, _| panic!("unrelated binding dispatched while locked")),
+                WMArgEnum::Int(0),
+            ),
+            WMKey::new(
+                Mods::empty(),
+                keys::KEY_a,
+                Some(Jwm::volume_mute),
+                WMArgEnum::Int(0),
+            ),
+        ];
+        for (key, idle) in [
+            (keys::KEY_XF86AudioMute, true),
+            (keys::KEY_XF86AudioRaiseVolume, true),
+            (keys::KEY_a, false),
+            (keys::KEY_BackSpace, true),
+        ] {
+            input.select(key);
+            jwm.on_key_press_internal(&mut backend, 1, 0).unwrap();
+            assert!(jwm.features.system_ui.is_locked());
+            assert_eq!(jwm.features.system_ui.lock_is_idle(), idle);
+            assert_eq!(queue.requests(), [ControlRequest::VolumeToggleMute]);
+        }
     }
 
     /// The round-13 freeze shape on the auth path: a wrong password blocks
