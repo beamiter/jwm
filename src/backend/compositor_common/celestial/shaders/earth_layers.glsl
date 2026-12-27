@@ -239,20 +239,78 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     return ground*through.z + fill*opacity + sunlight*scatter;
 }
 
-// This lookup always uses ground coordinates. A second, wider mip footprint
-// gives a faint light spill without a screen-space blur or another render pass.
+// A magnified Black Marble texel previously turned into a square of
+// orange light. Reconstruct the diffuse envelope and the compact peaks
+// from the same historical observations. No additional light locations.
+vec3 night_row(ivec3 x, int y) {
+    return 1.0 - vec3(texelFetch(cloud_map,ivec2(x.x,y),0).a,
+                      texelFetch(cloud_map,ivec2(x.y,y),0).a,
+                      texelFetch(cloud_map,ivec2(x.z,y),0).a);
+}
+
+// Positive radial kernel. Its value and slope vanish at 1.5 texels,
+// where the 3x3 neighbourhood changes. Mix a broad quadratic skirt
+// with a narrower centre and normalize the nine samples together.
+vec3 night_kernel(vec3 x, float y) {
+    vec3 w = max(1.0-(4.0/9.0)*(x*x+y*y),0.0);
+    vec3 w2 = w*w;
+    return w2*(0.6+w2*(0.4+0.46*w));
+}
+
+vec2 night_signal(vec2 uv, vec2 size) {
+    // Match the sampler's longitude wrap and latitude clamp explicitly,
+    // including the single-texel fallback when a map is absent.
+    vec2 grid = vec2(fract(uv.x),clamp(uv.y,0.0,1.0))*size;
+    ivec2 last = ivec2(size)-1;
+    ivec2 i = min(ivec2(grid),last);
+    vec2 f = grid-vec2(i)-0.5;
+    ivec3 columns = ivec3(i.x>0 ? i.x-1 : last.x, i.x, i.x<last.x ? i.x+1 : 0);
+    vec3 top = night_row(columns,max(i.y-1,0));
+    vec3 row = night_row(columns,i.y);
+    vec3 bottom = night_row(columns,min(i.y+1,last.y));
+    if (all(lessThan(max(max(top,row),bottom),vec3(0.015)))) return vec2(0.0);
+    vec3 x = f.x+vec3(1.0,0.0,-1.0);
+    vec3 a = night_kernel(x,f.y+1.0);
+    vec3 b = night_kernel(x,f.y);
+    vec3 c = night_kernel(x,f.y-1.0);
+    float envelope = (dot(top,a)+dot(row,b)+dot(bottom,c))/dot(a+b+c,vec3(1.0));
+
+    // Only the excess over adjacent samples gets a compact core. This
+    // leaves a uniform city free of grid dots. Pull the core slightly
+    // toward brighter neighbours, tapering to zero at the cell boundary.
+    float high = max(max(top.y,bottom.y),max(row.x,row.z));
+    float mean = (top.y+bottom.y+row.x+row.z)*0.25;
+    float peak = max(0.0,row.y-mix(high,mean,0.19)-0.019);
+    float gate = max(0.0,1.0-4.0*dot(f,f));
+    vec2 offset = f + gate*0.17*vec2(row.x-row.z,top.y-bottom.y)/max(row.y,0.001);
+    float shape = max(0.0,1.0-4.0*dot(offset,offset));
+    return vec2(envelope,peak*shape*shape*smoothstep(0.0,0.055,peak));
+}
+
+// Use the existing filtered observations at globe scale and when the
+// view foreshortens the map near the limb. A wider mip supplies the spill.
 vec3 earth_mapped_lights(vec2 uv, vec2 dx, vec2 dy, float mu, float view_cos) {
     float inverse_lights = textureGrad(cloud_map, uv, dx, dy).a;
     vec2 size = vec2(textureSize(cloud_map, 0));
     vec2 x = dx*size, y = dy*size;
-    // Reuse squared lengths for the spill radius without two square roots.
     float footprint2 = max(dot(x,x),dot(y,y));
     float lod = max(2.4, 1.35 + 0.5*log2(max(footprint2,1.0)));
     float spill = max(0.0, 1.0 - textureLod(cloud_map, uv, lod).a - 0.009);
     float fade = (1.0 - smoothstep(-0.208, -0.018, mu)) * smoothstep(0.0, 0.32, view_cos);
-    // Suppress broad, saturated plateaus in dense urban cores. The faint
-    // surrounding spill still follows the coarser observation footprint.
     vec3 core = earth_night_emission(inverse_lights, mu, view_cos);
+    float detail = 1.0-smoothstep(0.033,0.37,footprint2);
+    if (detail > 0.0) {
+        vec2 signal = night_signal(uv,size);
+        float level = max(0.0,signal.x-0.015);
+        // Attenuate unresolved peaks during zoom and roll highlights
+        // off smoothly before compositing through the clouds and air.
+        float profile = 1.0/(1.0+5.0*footprint2);
+        float light = level*(0.44+1.35*level)+2.05*signal.y*profile;
+        light *= inversesqrt(1.0+light*light);
+        vec3 tint = mix(vec3(1.0,0.42,0.115),vec3(1.0,0.89,0.62),smoothstep(0.05,0.94,light));
+        core = mix(core,tint*light*fade,detail);
+        spill *= mix(1.0,0.81*smoothstep(0.0,0.08,spill),detail);
+    }
     return core + vec3(0.52,0.195,0.05)*spill*fade*(1.0-core.r);
 }
 
