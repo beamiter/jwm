@@ -26,13 +26,13 @@ const LABEL_LIMIT: usize = 128;
 const IDENTITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Bookmark {
-    target: BookmarkTarget,
-    label: String,
+pub(super) struct Bookmark {
+    pub(super) target: BookmarkTarget,
+    pub(super) label: String,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum BookmarkTarget {
+pub(super) enum BookmarkTarget {
     Native(PathBuf),
     Remote(RemoteLocation),
 }
@@ -59,7 +59,7 @@ impl BookmarkTarget {
         }
     }
 
-    fn address(&self) -> String {
+    pub(super) fn address(&self) -> String {
         match self {
             Self::Native(path) => crate::native_path::path_text(path)
                 .0
@@ -122,6 +122,18 @@ fn load(parent: &Path, cancel: &Cancellation, metadata: io::Result<fs::Metadata>
         return Err(BookmarkError::Unavailable);
     }
     Ok(parse(&data.text))
+}
+
+/// A short-lived palette needs only the current snapshot, not a monitor.
+/// Use the same native-name parser, bounds, and regular-file checks as the
+/// sidebar. An unavailable bookmark file must not affect other commands.
+pub(super) fn read_snapshot(config: &Path, cancel: &Cancellation) -> Vec<Bookmark> {
+    if cancel.check().is_err() {
+        return Vec::new();
+    }
+    let parent = config.join("gtk-3.0");
+    let metadata = fs::symlink_metadata(parent.join("bookmarks"));
+    load(&parent, cancel, metadata).unwrap_or_default()
 }
 
 fn parse(text: &str) -> Vec<Bookmark> {

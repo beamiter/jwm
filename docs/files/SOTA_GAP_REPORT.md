@@ -22,7 +22,7 @@
 | 索引与搜索 | 内存 SQLite FTS5 文件名索引保留原始名称字节；另有显式启用、可撤销、按文档类型筛选的持久正文索引 | [隔离 X11 的 10K/100K 文件名搜索对比](../../docs/benchmarks/files-search/2026-12-02/ci-46915381526/README.md)；正文索引入口与源码边界见 [验收矩阵](SOTA_ACCEPTANCE_MATRIX.json) | 扩展日期/大小/标签结构化查询、自定义排除与资源策略、正文持续更新、语义检索；正文索引和真实桌面未纳入上述性能排名 |
 | Provider/VFS | `Location::Local(PathBuf)` 与本地 provider，GIO 原生挂载/弹出入口 | 本地 provider 测试、device release 和 ext4 工具 | SFTP/SMB/WebDAV/GVfs/Archive 统一 location，capabilities、认证、断线/取消、跨 provider 操作和缓存一致性 |
 | 桌面集成 | FileManager1、GIO 打开、desktop entry、URI 拖放、默认关联事务及持久关闭/恢复 | [默认管理器设计与回执](../jwm-files-default-manager-design.md)、两份 session defaults JSON、X11/Wayland/portal smoke | GNOME/Plasma/Xfce/JWM 的真实会话矩阵，GTK/Qt/Electron/浏览器及登录/升级/卸载/掉电生命周期 |
-| 交互与可访问性 | GTK 键盘快捷键、选区/焦点控制、网格缩放、可读标签和书签无障碍信息 | 原生 GTK 导航、选区、预览及标签交互测试 | Ctrl+K 命令面板、可定制侧边栏、统一任务中心、屏幕阅读器、高对比度、RTL、多显示器真实验收 |
+| 交互与可访问性 | Ctrl+K 中英文命令面板、按工作区匹配快捷键、异步书签、GTK 选区与焦点控制、网格缩放、可读标签和书签无障碍信息 | [命令面板验收](../../crates/jwm_files/src/command_palette/acceptance.rs)检查慢速书签、关闭取消、原生路径和快捷键覆盖，另有 GTK 导航、预览及标签测试 | 可定制侧边栏、统一任务中心、屏幕阅读器、高对比度、RTL、多显示器真实验收 |
 | AI 文件工作空间 | JWM 另有 Eva/Companion 能力，Files 本地操作具有可复用边界 | Files 源码审计尚未发现统一受控 AI 文件操作入口及对应端到端回执 | 只读自然语言检索、证据计划、逐文件审批、受控执行/取消、审计与恢复、本地敏感内容保护 |
 
 源码均位于 `crates/jwm_file_core/src`、`crates/jwm_file_index/src` 和 `crates/jwm_files/src`。具体命令、原生测试名称和历史行为边界见 [File Workspace](../file-workspace.md) 与 [File Workspace CI](../../.github/workflows/file-workspace.yml)。

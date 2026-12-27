@@ -2101,17 +2101,6 @@ fn open_window_for_tabs(
         }
     });
     let task_center = task_center_ui::TaskCenter::install(&task_center_button, &state);
-    command_palette::install(
-        app,
-        &window,
-        &state,
-        locations.clone(),
-        knowledge.clone(),
-        {
-            let (state, address, status) = (state.clone(), address.clone(), status.clone());
-            move |path| start_scan(&state, path, &address, &status)
-        },
-    );
     {
         let nav_action = gio::SimpleAction::new(
             "navigate-local-path",
@@ -2348,15 +2337,29 @@ fn open_window_for_tabs(
         },
     );
     sidebar.insert_child_after(&remote.connection_button(), sidebar.first_child().as_ref());
+    let open_folder = {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    };
+    let open_remote = {
+        let remote = remote.clone();
+        move |location| remote.open(location)
+    };
     let bookmarks = gtk_bookmarks::install_with_remote(
         glib::user_config_dir(),
-        {
-            let (state, address, status) = (state.clone(), address.clone(), status.clone());
-            move |path| start_scan(&state, path, &address, &status)
-        },
-        {
-            let remote = remote.clone();
-            move |location| remote.open(location)
+        open_folder.clone(),
+        open_remote.clone(),
+    );
+    command_palette::install(
+        app,
+        &window,
+        &state,
+        locations.clone(),
+        knowledge.clone(),
+        language,
+        move |target| match target {
+            gtk_bookmarks::BookmarkTarget::Native(path) => open_folder(path),
+            gtk_bookmarks::BookmarkTarget::Remote(location) => open_remote(location),
         },
     );
     // Keep devices, bookmarks, tags, and the folder tree in sidebar order.

@@ -819,6 +819,10 @@ mkdir -m700 "$root/dnd"
     timeout 45s cargo test --locked --bin jwm-files \
       inspector_ui::acceptance::native_inspector_keeps_only_the_last_request_under_load \
       -- --exact --ignored --nocapture
+    JWM_FILE_PALETTE_PRIVATE_DISPLAY="$DISPLAY" \
+    timeout 45s cargo test --locked --bin jwm-files \
+      command_palette::acceptance::native_palette_late_bookmarks_preserve_selection_context_and_shortcuts \
+      -- --exact --ignored --nocapture
   '
 )
 
