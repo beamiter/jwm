@@ -194,7 +194,7 @@ impl Link {
                     Some((ClipboardAction::Host, self.host.clone())),
                     None,
                 ],
-                shortcuts: [true; 3],
+                shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
             })),
         }
     }

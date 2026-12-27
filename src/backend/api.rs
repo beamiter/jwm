@@ -1568,23 +1568,27 @@ impl ColorFormat {
     }
 }
 
-/// Left-to-right order is also the order of the F1–F3 shortcuts.
+/// Left-to-right order is also the order of the F1–F5 shortcuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipboardSeparator {
     #[default]
     Lines,
     Space,
     Comma,
+    Tab,
+    Csv,
 }
 
 impl ClipboardSeparator {
-    pub(crate) const ALL: [Self; 3] = [Self::Lines, Self::Space, Self::Comma];
+    pub(crate) const ALL: [Self; 5] = [Self::Lines, Self::Space, Self::Comma, Self::Tab, Self::Csv];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Lines => "Lines",
             Self::Space => "Space",
             Self::Comma => "Comma",
+            Self::Tab => "Tab",
+            Self::Csv => "CSV",
         }
     }
 
@@ -1593,6 +1597,8 @@ impl ClipboardSeparator {
             Self::Lines => "\n",
             Self::Space => " ",
             Self::Comma => ", ",
+            Self::Tab => "\t",
+            Self::Csv => ",",
         }
     }
 }
@@ -1695,12 +1701,14 @@ pub struct ClipboardPreview {
     /// Bounded preview of the result. Never used as clipboard data.
     pub cleaned_link: Option<String>,
     /// Single-copy variants use one slot per F-key. A marked selection uses
-    /// the first slot for Enter and all three F-keys for the separator strip.
+    /// the first slot for Enter and all five F-keys for the separator strip.
     pub actions: [Option<(ClipboardAction, String)>; 3],
-    pub shortcuts: [bool; 3],
+    pub shortcuts: [bool; 5],
 }
 
 impl ClipboardPreview {
+    pub(crate) const SINGLE_SHORTCUTS: [bool; 5] = [true, true, true, false, false];
+
     #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn separator(&self) -> Option<ClipboardSeparator> {
         match self.actions[0] {
@@ -1718,7 +1726,7 @@ impl ClipboardPreview {
             cleaned_link: None,
             actions: ColorFormat::ALL
                 .map(|f| names.next().map(|text| (ClipboardAction::Color(f), text))),
-            shortcuts: [true; 3],
+            shortcuts: Self::SINGLE_SHORTCUTS,
         }
     }
 }

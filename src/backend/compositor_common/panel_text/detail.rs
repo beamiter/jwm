@@ -98,8 +98,8 @@ pub(super) fn answer(
 }
 
 /// Share the same gaps and label centres between the texture and hit map.
-fn action_strip([left, top, width, height]: Rect) -> [Rect; 3] {
-    let step = (width + 6.) / 3.;
+fn action_strip<const N: usize>([left, top, width, height]: Rect) -> [Rect; N] {
+    let step = (width + 6.) / N as f32;
     std::array::from_fn(|i| {
         let x = (step * i as f32).round();
         let end = (step * (i + 1) as f32).round();
@@ -173,8 +173,9 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             if let Some(order) = preview.order {
                 // Reuse the final action row. The preview keeps its full
                 // height and Copy stays at the same edge after each move.
-                for (j, [x, _, w, _]) in
-                    action_strip([0., 0., width, row_h]).into_iter().enumerate()
+                for (j, [x, _, w, _]) in action_strip::<3>([0., 0., width, row_h])
+                    .into_iter()
+                    .enumerate()
                 {
                     let (label, ink) = if let Some(&direction) = MoveDirection::ALL.get(j) {
                         if order.action(direction).is_some() {
@@ -241,7 +242,9 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                     return Default::default();
                 };
                 for (i, [x, _, w, _]) in
-                    action_strip([0., 0., width, row_h]).into_iter().enumerate()
+                    action_strip::<{ ClipboardSeparator::ALL.len() }>([0., 0., width, row_h])
+                        .into_iter()
+                        .enumerate()
                 {
                     let name = ClipboardSeparator::ALL[i].label();
                     let with_key = format!("F{}  {name}", i + 1);
@@ -407,7 +410,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
 #[derive(Default)]
 pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
-    pub(crate) controls: [Option<Control>; 10],
+    pub(crate) controls: [Option<Control>; 4 + panel::CLIPBOARD_TARGETS],
     pub(crate) clipboard_buttons: Option<panel::ClipboardButtons>,
     pub(crate) image: Option<Rect>,
     pub(crate) window: Option<Rect>,
@@ -512,7 +515,7 @@ impl Detail {
                 }
             }
             let mut next = first;
-            let mut targets = [None; 6];
+            let mut targets = [None; panel::CLIPBOARD_TARGETS];
             let mut add = |i: usize, rect, action, selected| {
                 let key = SystemUiButton::CopyClipboard(preview.id, action);
                 out.controls[4 + i] =
@@ -522,7 +525,10 @@ impl Detail {
             if let Some(current) = separator {
                 let strip = [left, first, title.0.floor(), row_h];
                 out.positions[2] = Some((left, first));
-                for (i, rect) in action_strip(strip).into_iter().enumerate() {
+                for (i, rect) in action_strip::<{ ClipboardSeparator::ALL.len() }>(strip)
+                    .into_iter()
+                    .enumerate()
+                {
                     let option = ClipboardSeparator::ALL[i];
                     add(
                         i + 1,
@@ -538,10 +544,15 @@ impl Detail {
                 let rect = [left, next, width, row_h];
                 next += stride;
                 if let Some(order) = preview.order {
-                    let strip = action_strip([left, rect[1], caption.0.floor(), row_h]);
+                    let strip = action_strip::<3>([left, rect[1], caption.0.floor(), row_h]);
                     for (j, direction) in MoveDirection::ALL.into_iter().enumerate() {
                         if let Some(movement) = order.action(direction) {
-                            add(4 + j, strip[j], movement, false);
+                            add(
+                                1 + ClipboardSeparator::ALL.len() + j,
+                                strip[j],
+                                movement,
+                                false,
+                            );
                         }
                     }
                     add(i, strip[2], *action, true);
@@ -727,7 +738,7 @@ mod tests {
                 let hit = panel::HitGeometry::new(card, &layout, 3)
                     .with_clipboard_buttons(view.clipboard_buttons);
                 let (x, y) = view.positions[1].unwrap();
-                let rects = action_strip([x, y, sizes[1].0.floor(), sizes[1].1]);
+                let rects = action_strip::<3>([x, y, sizes[1].0.floor(), sizes[1].1]);
                 let expected = [
                     order.action(MoveDirection::Up),
                     order.action(MoveDirection::Down),
@@ -857,7 +868,7 @@ mod tests {
                     None,
                     None,
                 ];
-                preview.shortcuts = [true, false, true];
+                preview.shortcuts = [true, false, true, false, true];
                 let mut sizes = rasterize(&marks, viewport, scale)
                     .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
                 let view = Detail::layout(
@@ -925,7 +936,7 @@ mod tests {
                             Some((ClipboardAction::Host, "example.org".into())),
                             None,
                         ],
-                        shortcuts: [true; 3],
+                        shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
                     })),
                 });
                 let sizes = rasterize(&link, viewport, scale)
@@ -983,7 +994,7 @@ mod tests {
                             indented.then(|| (Dedent, "2 spaces".into())),
                             repeated.then(|| (UniqueLines, "3 → 2".into())),
                         ],
-                        shortcuts: [true; 3],
+                        shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
                     })),
                 });
                 let sizes = rasterize(&text, viewport, scale)

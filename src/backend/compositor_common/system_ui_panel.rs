@@ -1122,11 +1122,15 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
     [vx + (vw - pw).max(0.0) * 0.5, vy + (vh - ph).max(0.0) * 0.5]
 }
 
+// Copy, the separator strip and the two adjacent moves.
+pub(crate) const CLIPBOARD_TARGETS: usize =
+    1 + crate::backend::api::ClipboardSeparator::ALL.len() + 2;
+
 /// Hit targets from the last painted clipboard preview, keyed to its copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipboardButtons {
     pub(crate) id: u64,
-    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 6],
+    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; CLIPBOARD_TARGETS],
 }
 
 /// The input geometry paired with one painted card frame.

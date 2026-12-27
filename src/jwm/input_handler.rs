@@ -1574,10 +1574,10 @@ impl Jwm {
                     preview.shortcuts = shortcuts;
                 }
                 let label = selection.separator().label();
-                let keys = if shortcuts == [true; 3] {
+                let keys = if shortcuts[..3] == [true; 3] {
                     "F1–3".to_string()
                 } else {
-                    shortcuts.iter().enumerate().filter(|(_, enabled)| **enabled)
+                    shortcuts[..3].iter().enumerate().filter(|(_, enabled)| **enabled)
                         .map(|(i, _)| format!("F{}", i + 1)).collect::<Vec<_>>().join("/")
                 };
                 let move_hint = if clipboard_detail.as_ref().and_then(|d| d.clipboard.as_ref())
@@ -1593,17 +1593,17 @@ impl Jwm {
                 // together, ahead of optional shortcut reminders.
                 let mode = if keys.is_empty() {
                     format!("{label}   {move_hint}")
-                } else if move_hint.is_empty() {
-                    format!("{label} ({keys})   ")
                 } else {
                     format!("{label}   {move_hint}{keys} separator   ")
                 };
+                let tab = if shortcuts[3] { "F4 Tab   " } else { "" };
+                let csv = if shortcuts[4] { "F5 CSV   " } else { "" };
                 let reverse = if selection.len() > 1 && !bound(keys::KEY_r, Mods::CONTROL) {
                     "Ctrl+R reverse   "
                 } else {
                     ""
                 };
-                parts.hint = format!("Enter copy {}   {mode}{reverse}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
+                parts.hint = format!("Enter copy {}   {mode}{tab}{csv}{reverse}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -4834,7 +4834,9 @@ impl Jwm {
             // Picker function keys are nonprinting. Both pickers hide
             // actions reserved for a configured panel toggle.
             let clipboard_action_key = self.features.system_ui.is_clipboard_picker()
-                && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
+                && (matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3)
+                    || (matches!(keysym, keys::KEY_F4 | keys::KEY_F5)
+                        && self.features.system_ui.clipboard_marks().is_some()));
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
             let calendar_action_key = matches!(
@@ -5498,7 +5500,7 @@ impl Jwm {
                         .system_ui
                         .clipboard_detail(&self.features.clipboard)
                         .and_then(|detail| detail.clipboard)
-                        && let Some((action, _)) = &preview.actions[slot]
+                        && let Some(Some((action, _))) = preview.actions.get(slot)
                     {
                         self.apply_clipboard_action(backend, preview.id, *action);
                     }
@@ -10102,6 +10104,15 @@ mod tests {
             (keys::KEY_F3, Mods::empty(), false, "other text, cd drafts"),
             (keys::KEY_F2, Mods::empty(), true, "other text, cd drafts"),
             (keys::KEY_F1, Mods::SHIFT, false, "other text, cd drafts"),
+            (keys::KEY_F4, Mods::CAPS, false, "other text\tcd drafts"),
+            (keys::KEY_F5, Mods::empty(), true, "other text\tcd drafts"),
+            (keys::KEY_F5, Mods::SHIFT, false, "other text\tcd drafts"),
+            (
+                keys::KEY_F5,
+                Mods::empty(),
+                false,
+                "\"other text\",\"cd drafts\"",
+            ),
             (keys::KEY_F2, Mods::empty(), false, "other text cd drafts"),
             (keys::KEY_F1, Mods::empty(), false, "other text\ncd drafts"),
         ] {
@@ -10127,6 +10138,36 @@ mod tests {
         press(&mut jwm, &mut backend, keys::KEY_F2, Mods::empty(), false);
         assert!(!jwm.features.system_ui.is_active());
         assert_eq!(before, jwm.clipboard_json());
+    }
+
+    #[test]
+    fn clipboard_table_formats_require_marks_and_respect_reserved_function_keys() {
+        use crate::jwm::types::WMKey;
+        for key in [keys::KEY_F4, keys::KEY_F5] {
+            let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+            let before = jwm.clipboard_json();
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            assert!(jwm.features.system_ui.is_clipboard_picker());
+            assert!(jwm.features.system_ui.clipboard_marks().is_none());
+            jwm.key_bindings.push(WMKey::new(
+                Mods::empty(),
+                key,
+                Some(Jwm::clipboard_picker),
+                WMArgEnum::Int(0),
+            ));
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_a,
+                Mods::CONTROL,
+                false,
+            );
+            assert!(jwm.features.system_ui.clipboard_marks().is_some());
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            assert!(!jwm.features.system_ui.is_active());
+            assert_eq!(before, jwm.clipboard_json());
+        }
     }
 
     #[test]

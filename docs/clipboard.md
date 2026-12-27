@@ -34,6 +34,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+R` with two or more marks | reverse the entire copy order, including hidden marks |
 | `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
+| `F4` / `F5` with marks | [separate entries with tabs or format one CSV row](#copy-a-table-row) |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` / `F3` | [join lines, remove shared indentation or remove duplicate lines](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
@@ -77,11 +78,12 @@ a comma-separated palette. If the combined result including separators would
 exceed 256 KiB, the selection stays unchanged. A custom panel binding for
 **Ctrl+A** takes priority.
 
-With marks active, choose what goes between entries. Press **F1** for
-**Lines** (one line feed, the default), **F2** for **Space** or **F3**
-for **Comma** (a comma and a space). On wider displays you can click the
-same choices and check the preview. A custom panel shortcut keeps its key.
-Changing the separator leaves the clipboard untouched until you copy.
+With marks active, press **F1** for **Lines** (one line feed, the default),
+**F2** for **Space**, **F3** for **Comma** (a comma and a space),
+**F4** for **Tab** or **F5** for **CSV**. On wider displays you can
+click the same choices and check the preview. A custom panel shortcut
+keeps its key. Changing the format leaves the clipboard untouched until
+you copy.
 
 For example, mark `Paris`, `Tokyo` and `Lima`, then press **F3** followed
 by **Enter** to copy `Paris, Tokyo, Lima`. All spaces and line endings
@@ -96,6 +98,28 @@ mark too. Once the last mark is gone, the next selection starts with
 single-entry actions such as **F1** for cleaning a link. Closing the
 picker discards all marks. If a custom panel binding uses **Ctrl+Space**,
 use **Shift** and click instead.
+
+### Copy a table row
+
+Mark the cells in the order you want to paste them. The current format
+appears beside the count. Choose a format, then press **Enter**.
+
+- **F4 Tab** puts a single tab between copies. The preview shows each
+  separator as an arrow. Tabs and line breaks already in the originals
+  pass through unchanged and can create extra cells or rows when pasted.
+- **F5 CSV** makes one comma-separated record. It wraps every field in
+  double quotes and doubles any quotes inside. It keeps spaces, tabs and
+  embedded line breaks, with no extra line break after the last field.
+  The 256 KiB limit includes all added quotes and commas.
+
+For example, marking `Paris, France`, `He said "hi"` and `東京` in that order
+and choosing **CSV** produces `"Paris, France","He said ""hi""","東京"`.
+The preview shortens long copies and shows only the host for recognized
+web links. Copying uses the original fields.
+
+**Both formats preserve formulas.** A spreadsheet may evaluate a field
+such as `=2+2` when you paste or import it. For untrusted data, import the
+columns as plain text. JWM copies the text without evaluating it.
 
 ### Review marked copies
 

@@ -95,7 +95,7 @@ impl<'a> Multiline<'a> {
                     )
                 }),
             ],
-            shortcuts: [true; 3],
+            shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
         }
     }
 

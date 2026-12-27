@@ -21,6 +21,33 @@ fn text(history: &ClipboardHistory, id: u64) -> Result<&str, &'static str> {
     }
 }
 
+impl ClipboardSeparator {
+    // Quote all CSV fields, including leading and trailing whitespace.
+    // The encoded byte count must fit before changing any marks or format.
+    fn field_bytes(self, value: &str) -> usize {
+        if self == Self::Csv {
+            value.len() + 2 + memchr::memchr_iter(b'"', value.as_bytes()).count()
+        } else {
+            value.len()
+        }
+    }
+
+    fn append_field(self, out: &mut String, value: &str) {
+        if self != Self::Csv {
+            out.push_str(value);
+            return;
+        }
+        out.push('"');
+        for part in value.split_inclusive('"') {
+            out.push_str(part);
+            if part.ends_with('"') {
+                out.push('"');
+            }
+        }
+        out.push('"');
+    }
+}
+
 impl ClipboardSelection {
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
@@ -115,7 +142,9 @@ impl ClipboardSelection {
         } else {
             let next = text(history, id)?;
             let extra = usize::from(!self.ids.is_empty()) * self.separator.text().len();
-            if self.bytes(history, self.separator)? + extra + next.len() > MAX_TEXT_BYTES {
+            if self.bytes(history, self.separator)? + extra + self.separator.field_bytes(next)
+                > MAX_TEXT_BYTES
+            {
                 return Err(LIMIT);
             }
             self.ids.push(id);
@@ -161,7 +190,7 @@ impl ClipboardSelection {
     ) -> Result<usize, &'static str> {
         let separators = self.len().saturating_sub(1) * separator.text().len();
         self.ids.iter().try_fold(separators, |total, &id| {
-            let bytes = total + text(history, id)?.len();
+            let bytes = total + separator.field_bytes(text(history, id)?);
             if bytes > MAX_TEXT_BYTES {
                 Err(LIMIT)
             } else {
@@ -179,7 +208,7 @@ impl ClipboardSelection {
             if i > 0 {
                 joined.push_str(self.separator.text());
             }
-            joined.push_str(text(history, id)?);
+            self.separator.append_field(&mut joined, text(history, id)?);
         }
         Ok(joined)
     }
@@ -192,28 +221,34 @@ impl ClipboardSelection {
         let bytes = self.bytes(history, self.separator).ok()?;
         // Keep the detail bounded even for a full history. Never repeat
         // query strings or credentials from links hidden by a later filter.
-        let mut lines = Vec::new();
-        for &id in self.ids.iter().take(12) {
+        let mut body = String::new();
+        let boundary = match self.separator {
+            ClipboardSeparator::Tab => "  →  ",
+            other => other.text(),
+        };
+        for (i, &id) in self.ids.iter().take(12).enumerate() {
+            if i > 0 {
+                body.push_str(boundary);
+            }
             let raw = text(history, id).ok()?;
             let excerpt = if super::web_link(raw) {
                 super::variant(raw, ClipboardAction::Host).unwrap_or_else(|| "Web link".into())
             } else {
                 super::preview_chars(raw.chars().filter(|&c| !super::directional_control(c)))
             };
-            lines.push(if excerpt.is_empty() {
-                "…".into()
-            } else {
-                excerpt
-            });
+            self.separator
+                .append_field(&mut body, if excerpt.is_empty() { "…" } else { &excerpt });
         }
-        if self.len() > lines.len() {
-            lines.push("…".into());
+        if self.len() > 12 {
+            body.push_str(boundary);
+            body.push('…');
         }
         Some(PickerDetail {
-            category: if self.separator == ClipboardSeparator::Lines {
-                "Copy order"
-            } else {
-                "Preview"
+            category: match self.separator {
+                ClipboardSeparator::Lines => "Copy order",
+                ClipboardSeparator::Tab => "Tab preview",
+                ClipboardSeparator::Csv => "CSV preview",
+                _ => "Preview",
             },
             caption: format!(
                 "{} selected · {}",
@@ -221,7 +256,7 @@ impl ClipboardSelection {
                 super::format_byte_size(bytes)
             ),
             title: String::new(),
-            body: lines.join(self.separator.text()),
+            body,
             clipboard: Some(Box::new(ClipboardPreview {
                 id: self.revision,
                 order: selected.and_then(|id| self.order(id)),
@@ -234,13 +269,15 @@ impl ClipboardSelection {
                             ClipboardSeparator::Lines => "New lines",
                             ClipboardSeparator::Space => "Spaces",
                             ClipboardSeparator::Comma => "Commas and spaces",
+                            ClipboardSeparator::Tab => "Tabs",
+                            ClipboardSeparator::Csv => "Quoted CSV row",
                         }
                         .into(),
                     )),
                     None,
                     None,
                 ],
-                shortcuts: [false; 3],
+                shortcuts: [false; 5],
             })),
         })
     }
@@ -321,6 +358,103 @@ mod tests {
             selection.toggle(id, &history).unwrap();
         }
         assert_eq!(selection.separator(), ClipboardSeparator::Lines);
+    }
+
+    #[test]
+    fn tab_and_csv_keep_original_fields_but_preview_only_safe_excerpts() {
+        let mut history = ClipboardHistory::new();
+        let mut marks = ClipboardSelection::default();
+        let fields = [
+            " Paris, 東京 ",
+            "a\"b\"",
+            "x\ry\nz\r\nw\t!",
+            "=2+2",
+            "https://example.org/?token=private",
+        ];
+        for field in fields {
+            assert!(history.record(field, 1));
+            marks.toggle(history.entries[0].id, &history).unwrap();
+        }
+        marks
+            .set_separator(ClipboardSeparator::Tab, &history)
+            .unwrap();
+        assert_eq!(marks.joined(&history).unwrap(), fields.join("\t"));
+        let tab = marks.detail(&history, None).unwrap();
+        assert!(tab.body.contains("  →  "));
+        assert!(!tab.body.contains("private"));
+
+        let before = marks.revision();
+        marks
+            .set_separator(ClipboardSeparator::Csv, &history)
+            .unwrap();
+        assert_ne!(marks.revision(), before);
+        let csv = marks.joined(&history).unwrap();
+        assert_eq!(
+            csv,
+            "\" Paris, 東京 \",\"a\"\"b\"\"\",\"x\ry\nz\r\nw\t!\",\"=2+2\",\"https://example.org/?token=private\""
+        );
+        assert_eq!(
+            marks.bytes(&history, ClipboardSeparator::Csv),
+            Ok(csv.len())
+        );
+        let detail = marks.detail(&history, None).unwrap();
+        assert!(detail.body.contains("\"a\"\"b\"\"\""));
+        assert!(detail.body.ends_with("\"example.org\""));
+        assert!(!detail.body.contains("private"));
+        assert_eq!(
+            detail.caption,
+            format!("5 selected · {}", super::super::format_byte_size(csv.len()))
+        );
+        marks.reverse();
+        assert!(
+            marks
+                .joined(&history)
+                .unwrap()
+                .ends_with("\" Paris, 東京 \"")
+        );
+        marks
+            .set_separator(ClipboardSeparator::Lines, &history)
+            .unwrap();
+        assert_eq!(
+            marks.joined(&history).unwrap(),
+            fields.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn csv_escaping_counts_toward_the_limit_for_format_single_and_bulk_changes() {
+        let mut history = ClipboardHistory::new();
+        let quotes = "\"".repeat(MAX_TEXT_BYTES / 2 - 1);
+        assert!(history.record(&quotes, 1));
+        let quoted = history.entries[0].id;
+        assert!(history.record("界", 2));
+        let extra = history.entries[0].id;
+        let mut marks = ClipboardSelection::default();
+        marks.toggle(quoted, &history).unwrap();
+        marks
+            .set_separator(ClipboardSeparator::Csv, &history)
+            .unwrap();
+        let before = marks.revision();
+        assert_eq!(marks.joined(&history).unwrap(), "\"".repeat(MAX_TEXT_BYTES));
+        assert_eq!(marks.toggle(extra, &history), Err(LIMIT));
+        assert_eq!(
+            marks.mark_all_text([Some(extra)].into_iter(), &history),
+            Err(LIMIT)
+        );
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks.revision(), before);
+
+        marks
+            .set_separator(ClipboardSeparator::Tab, &history)
+            .unwrap();
+        marks.toggle(extra, &history).unwrap();
+        let before = marks.revision();
+        assert_eq!(
+            marks.set_separator(ClipboardSeparator::Csv, &history),
+            Err(LIMIT)
+        );
+        assert_eq!(marks.revision(), before);
+        assert_eq!(marks.joined(&history).unwrap(), format!("{quotes}\t界"));
     }
 
     #[test]
