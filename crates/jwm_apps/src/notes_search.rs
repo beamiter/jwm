@@ -111,6 +111,8 @@ CREATE TRIGGER IF NOT EXISTS document_update AFTER UPDATE ON documents BEGIN
 #[derive(Default)]
 pub(super) struct Metrics {
     pub observed: usize,
+    // Reconciled source sizes choose the sort plan, never match eligibility.
+    large_documents: usize,
     pub read_files: usize,
     pub reused: usize,
     pub fts_used: bool,
@@ -552,6 +554,9 @@ fn indexed(
                     ])
                     .map_err(|e| e.to_string())?;
             }
+            if metadata.len() >= 4096 {
+                snapshot.metrics.large_documents += 1;
+            }
             observed.execute([path_bytes]).map_err(|e| e.to_string())?;
             Ok(())
         },
@@ -619,7 +624,7 @@ fn query_snapshot_impl(
     cancelled: &AtomicBool,
     bound: Option<(usize, Instant)>,
     snapshot: &mut Snapshot,
-    legacy_empty_body: bool,
+    legacy_wide_sort: bool,
 ) -> Result<(), String> {
     let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
@@ -629,6 +634,27 @@ fn query_snapshot_impl(
         .map(|(maximum, _)| i64::try_from(maximum))
         .transpose()
         .map_err(|error| error.to_string())?;
+    // FTS candidates are ordered by metadata, not by their row IDs. A
+    // wide sort would copy every body through SQLite's temporary sorter.
+    // For non-FTS queries, retain the existing ordered scan whenever the
+    // exact index is installed, and leave small unordered lists alone.
+    if bound.is_none()
+        && !legacy_wide_sort
+        && !query.is_empty()
+        && snapshot.metrics.large_documents >= 1024
+    {
+        let narrow = snapshot.metrics.fts_used || !preview_order_available(connection)?;
+        if narrow {
+            return query_snapshot_narrow(
+                connection,
+                root,
+                query,
+                &expression,
+                cancelled,
+                snapshot,
+            );
+        }
+    }
     let ordered = if sql_limit.is_some() && preview_order_available(connection)? {
         let count: i64 = connection
             .query_row(
@@ -650,7 +676,7 @@ fn query_snapshot_impl(
         ) SELECT d.path,d.title,d.body,d.stamp FROM picked JOIN documents AS d ON d.id=picked.id ORDER BY d.modified DESC,d.nanos DESC,d.path"
     } else if snapshot.metrics.fts_used {
         "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
-    } else if query.is_empty() && !legacy_empty_body {
+    } else if query.is_empty() && !legacy_wide_sort {
         // The unfiltered title list doesn't inspect note bodies. Do not put
         // arbitrarily large bodies in SQLite's sorter or copy them into Rust.
         // All rows still undergo the same opened-file and stamp validation.
@@ -675,27 +701,72 @@ fn query_snapshot_impl(
         if cancelled.load(Ordering::Relaxed) {
             return Err("搜索已取消。".into());
         }
-        if !matches_row_body(row, query)? {
-            continue;
-        }
-        use std::os::unix::ffi::OsStringExt;
-        let path = PathBuf::from(std::ffi::OsString::from_vec(
-            row.get::<_, Vec<u8>>(0).map_err(|e| e.to_string())?,
-        ));
-        let Ok(file) = open_member(root, snapshot.root_identity, &path) else {
-            continue;
-        };
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if stamp(&metadata) != row.get::<_, String>(3).map_err(|e| e.to_string())? {
-            continue;
-        }
-        snapshot
-            .versions
-            .insert(path.clone(), FileVersion::from(&metadata));
-        snapshot
-            .rows
-            .push((path, row.get(1).map_err(|e| e.to_string())?));
+        accept_snapshot_row(row, root, query, snapshot)?;
     }
+    Ok(())
+}
+
+fn query_snapshot_narrow(
+    connection: &Connection,
+    root: &Path,
+    query: &str,
+    expression: &str,
+    cancelled: &AtomicBool,
+    snapshot: &mut Snapshot,
+) -> Result<(), String> {
+    let sql = if snapshot.metrics.fts_used {
+        "SELECT id FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
+    } else {
+        "SELECT id FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
+    };
+    let mut ordered = connection.prepare(sql).map_err(|e| e.to_string())?;
+    let mut ids = ordered.query([expression]).map_err(|e| e.to_string())?;
+    let mut detail = connection
+        .prepare("SELECT path,title,body,stamp FROM documents WHERE id=?1")
+        .map_err(|e| e.to_string())?;
+    while let Some(id) = ids.next().map_err(|e| e.to_string())? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("搜索已取消。".into());
+        }
+        let id: i64 = id.get(0).map_err(|e| e.to_string())?;
+        // The ordered statement remains live, so the lookup uses the same
+        // read snapshot (and the production scan's explicit transaction).
+        let mut details = detail.query([id]).map_err(|e| e.to_string())?;
+        let row = details
+            .next()
+            .map_err(|e| e.to_string())?
+            .ok_or("搜索索引不完整。")?;
+        accept_snapshot_row(row, root, query, snapshot)?;
+    }
+    Ok(())
+}
+
+fn accept_snapshot_row(
+    row: &rusqlite::Row<'_>,
+    root: &Path,
+    query: &str,
+    snapshot: &mut Snapshot,
+) -> Result<(), String> {
+    if !matches_row_body(row, query)? {
+        return Ok(());
+    }
+    use std::os::unix::ffi::OsStringExt;
+    let path = PathBuf::from(std::ffi::OsString::from_vec(
+        row.get::<_, Vec<u8>>(0).map_err(|e| e.to_string())?,
+    ));
+    let Ok(file) = open_member(root, snapshot.root_identity, &path) else {
+        return Ok(());
+    };
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if stamp(&metadata) != row.get::<_, String>(3).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    snapshot
+        .versions
+        .insert(path.clone(), FileVersion::from(&metadata));
+    snapshot
+        .rows
+        .push((path, row.get(1).map_err(|e| e.to_string())?));
     Ok(())
 }
 
@@ -1584,6 +1655,163 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn narrow_sort_preserves_broad_order_versions_and_stale_rejection() {
+        let fixture = Fixture::new("narrow-sort-exact");
+        let root = fixture.root();
+        let cache = fixture.cache();
+        for index in 0..1030 {
+            let text = if index == 0 {
+                "unique needle"
+            } else {
+                "ordinary"
+            };
+            fs::write(
+                root.join(format!("{index:04}.md")),
+                format!(
+                    "Notebook {index} 中文 {text}\n{}\n<!-- jwm-tags: work -->\n",
+                    "public note text ".repeat(256)
+                ),
+            )
+            .unwrap();
+        }
+        let initial = fixture.scan("");
+        assert_eq!(initial.rows.len(), 1030);
+        assert_eq!(initial.metrics.large_documents, 1030);
+        let db = Connection::open(cache_path(&root, &cache)).unwrap();
+        for ordered in [false, true] {
+            if ordered {
+                db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+            }
+            for query in [
+                "notebook",
+                "中文",
+                "tag:work",
+                "unique needle",
+                "absentword",
+            ] {
+                let mut old = Snapshot::empty(initial.root_identity);
+                let mut new = Snapshot::empty(initial.root_identity);
+                new.metrics.large_documents = initial.metrics.large_documents;
+                let cancel = AtomicBool::new(false);
+                query_snapshot_impl(&db, &root, query, &cancel, None, &mut old, true).unwrap();
+                query_snapshot(&db, &root, query, &cancel, None, &mut new).unwrap();
+                assert_eq!(old.rows, new.rows, "{query}");
+                assert_eq!(old.versions, new.versions, "{query}");
+                assert_eq!(old.metrics.fts_used, new.metrics.fts_used);
+                if query == "notebook" {
+                    assert_eq!(new.rows.len(), 1030);
+                }
+            }
+        }
+        let replaced = root.join("0000.md");
+        fs::rename(&replaced, fixture.0.join("old.md")).unwrap();
+        fs::copy(fixture.0.join("old.md"), &replaced).unwrap();
+        let mut old = Snapshot::empty(initial.root_identity);
+        let mut new = Snapshot::empty(initial.root_identity);
+        new.metrics.large_documents = initial.metrics.large_documents;
+        let cancel = AtomicBool::new(false);
+        query_snapshot_impl(&db, &root, "notebook", &cancel, None, &mut old, true).unwrap();
+        query_snapshot(&db, &root, "notebook", &cancel, None, &mut new).unwrap();
+        assert_eq!(old.rows, new.rows);
+        assert_eq!(old.versions, new.versions);
+        assert_eq!(new.rows.len(), 1029);
+        assert!(!new.versions.contains_key(&replaced));
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            query_snapshot(
+                &db,
+                &root,
+                "notebook",
+                &cancelled,
+                None,
+                &mut Snapshot::empty(initial.root_identity)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "paired real SQLite Notes query-stage benchmark"]
+    fn benchmark_narrow_sort_broad_notes() {
+        for (count, repeats) in [(2048, 1024), (8192, 4)] {
+            let fixture = Fixture::new("narrow-sort");
+            let root = fixture.root();
+            let cache = fixture.cache();
+            let body =
+                "Long notebook paragraph, punctuation, 中文 and repeated words.\n".repeat(repeats);
+            for index in 0..count {
+                fs::write(
+                    root.join(format!("{index:04}.md")),
+                    format!("Notebook {index}\n{body}\n<!-- jwm-tags: work -->\n"),
+                )
+                .unwrap();
+            }
+            let initial = fixture.scan("");
+            assert!(initial.index_error.is_none());
+            assert_eq!(initial.rows.len(), count);
+            assert_eq!(
+                initial.metrics.large_documents,
+                if repeats == 1024 { count } else { 0 }
+            );
+            let db = Connection::open(cache_path(&root, &cache)).unwrap();
+            db.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;")
+                .unwrap();
+            let run = |query, legacy| {
+                let mut snapshot = Snapshot::empty(initial.root_identity);
+                snapshot.metrics.large_documents = initial.metrics.large_documents;
+                let started = Instant::now();
+                query_snapshot_impl(
+                    &db,
+                    &root,
+                    query,
+                    &AtomicBool::new(false),
+                    None,
+                    &mut snapshot,
+                    legacy,
+                )
+                .unwrap();
+                (started.elapsed().as_secs_f64() * 1000., snapshot)
+            };
+            for ordered in [false, true] {
+                if ordered {
+                    db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+                }
+                assert_eq!(preview_order_available(&db).unwrap(), ordered);
+                for query in [
+                    "notebook",
+                    "notebook 17",
+                    "中文",
+                    "a",
+                    "tag:work",
+                    "absentword",
+                ] {
+                    let reference = run(query, true).1;
+                    for control in [false, true] {
+                        for pair in 0..if control { 6 } else { 14 } {
+                            let (old, new) = if pair % 2 == 0 {
+                                (run(query, true), run(query, control))
+                            } else {
+                                let new = run(query, control);
+                                (run(query, true), new)
+                            };
+                            for snapshot in [&old.1, &new.1] {
+                                assert_eq!(snapshot.rows, reference.rows);
+                                assert_eq!(snapshot.versions, reference.versions);
+                            }
+                            println!(
+                                "NARROW_SORT,{count},{repeats},{ordered},{query},{control},{pair},{},{},{}",
+                                old.0,
+                                new.0,
+                                reference.rows.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
