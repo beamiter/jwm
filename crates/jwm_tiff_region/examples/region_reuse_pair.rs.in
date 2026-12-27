@@ -1,0 +1,106 @@
+#![allow(dead_code)]
+mod before;
+use jwm_tiff_region as after;
+use std::{
+    fs::File,
+    io::{Seek, SeekFrom},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+type Output = (u32, u32, Vec<u8>, u64, u32);
+fn stats(mut v: Vec<f64>) -> (f64, f64) {
+    v.sort_by(f64::total_cmp);
+    (
+        (v[v.len() / 2 - 1] + v[v.len() / 2]) * 0.5,
+        v[(v.len() * 95).div_ceil(100) - 1],
+    )
+}
+fn main() {
+    let no = AtomicBool::new(false);
+    for path in std::env::args().skip(1) {
+        let mut f = File::open(&path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let info = after::probe(&f, len, &no).unwrap();
+        let (w, h) = (info.width, info.height);
+        f.seek(SeekFrom::Start(17)).unwrap();
+        for (label, rw, rh, step) in [
+            ("roi", 513, 511, 1),
+            ("large", 1024, 1024, 1),
+            ("sampled", 3072, 3072, 4),
+            ("edge", 83, 77, 1),
+            ("sparse", 4000, 3000, 32),
+        ] {
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..26u32 {
+                let x = if label == "edge" {
+                    w - rw
+                } else {
+                    (i * 971 + 127) % (w - rw + 1)
+                };
+                let y = if label == "edge" {
+                    h - rh
+                } else {
+                    (i * 613 + 91) % (h - rh + 1)
+                };
+                let plan = after::Region {
+                    x,
+                    y,
+                    width: rw,
+                    height: rh,
+                    step,
+                };
+                // All variants must preserve admission. Skip only entire class
+                // if conservative native block budgets reject, before timing.
+                if after::assess_region(&f, len, plan, &no).is_err() {
+                    println!("{path} {label} admission refused at case {i}");
+                    times.iter_mut().for_each(Vec::clear);
+                    break;
+                }
+                let order = if i % 2 == 0 { [0, 1] } else { [1, 0] };
+                let mut reference: Option<Output> = None;
+                for variant in order {
+                    let start = Instant::now();
+                    let got: Output = match variant {
+                        0 => {
+                            let p = before::read_region(
+                                &f,
+                                len,
+                                before::Region {
+                                    x,
+                                    y,
+                                    width: rw,
+                                    height: rh,
+                                    step,
+                                },
+                                &no,
+                            )
+                            .unwrap();
+                            (p.width, p.height, p.rgba, p.bytes_read, p.blocks_decoded)
+                        }
+                        _ => {
+                            let p = after::read_region(&f, len, plan, &no).unwrap();
+                            (p.width, p.height, p.rgba, p.bytes_read, p.blocks_decoded)
+                        }
+                    };
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    if let Some(ref other) = reference {
+                        assert_eq!(&got, other);
+                    } else {
+                        reference = Some(got);
+                    }
+                    if i >= 2 {
+                        times[variant].push(ms);
+                    }
+                    assert_eq!(f.stream_position().unwrap(), 17);
+                }
+            }
+            if times[0].len() == 24 {
+                println!(
+                    "{path} {label} 24 paired output+read receipts exact; before {:?}, after {:?}",
+                    stats(times[0].clone()),
+                    stats(times[1].clone())
+                );
+            }
+        }
+    }
+}
