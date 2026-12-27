@@ -39,17 +39,47 @@ impl ScreenshotCancellation {
     }
 }
 
+type ResultSlot<T> = std::sync::mpsc::SyncSender<Result<T, String>>;
+
+#[derive(Clone, Debug)]
+enum MemorySink {
+    Png(ResultSlot<Vec<u8>>),
+    Rgba(ResultSlot<image::RgbaImage>),
+}
+
 /// Cloneable so a synchronous backend fallback can reuse the same result sink.
 /// Dropping the last sender disconnects a waiter, including capture/spawn errors.
 #[derive(Clone, Debug)]
 pub struct ScreenshotMemorySender {
-    sender: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
+    sink: MemorySink,
     cancellation: ScreenshotCancellation,
     completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScreenshotMemorySender {
-    fn try_send(self, result: Result<Vec<u8>, String>) -> std::io::Result<()> {
+    fn finish<T>(
+        &self,
+        slot: &ResultSlot<T>,
+        result: Result<T, image::ImageError>,
+    ) -> Result<(), image::ImageError> {
+        match result {
+            Ok(value) => self
+                .send_result(slot, Ok(value))
+                .map_err(image::ImageError::IoError),
+            Err(error) => {
+                // Wake the waiter even if a backend still holds a fallback
+                // clone. Keep the original error for the backend's logger.
+                let _ = self.send_result(slot, Err(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    fn send_result<T>(
+        &self,
+        slot: &ResultSlot<T>,
+        result: Result<T, String>,
+    ) -> std::io::Result<()> {
         self.cancellation
             .with_active(|| {
                 // Capacity one alone is insufficient: a fallback clone could
@@ -62,7 +92,7 @@ impl ScreenshotMemorySender {
                 {
                     return Err(screenshot_already_completed_error());
                 }
-                self.sender.try_send(result).map_err(|error| match error {
+                slot.try_send(result).map_err(|error| match error {
                     std::sync::mpsc::TrySendError::Full(_) => std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         "screenshot result slot is already occupied",
@@ -78,16 +108,16 @@ impl ScreenshotMemorySender {
 }
 
 #[derive(Debug)]
-pub struct ScreenshotMemoryReceiver {
-    receiver: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+struct ResultWaiter<T> {
+    receiver: std::sync::mpsc::Receiver<Result<T, String>>,
     cancellation: ScreenshotCancellation,
     delivered: std::cell::Cell<bool>,
 }
 
-impl ScreenshotMemoryReceiver {
+impl<T> ResultWaiter<T> {
     /// Wait in short slices so cancellation also interrupts a stalled capture.
     /// A successful result transfers final-offer cancellation to the main owner.
-    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    fn recv_timeout(&self, timeout: std::time::Duration, disconnected: &str) -> Result<T, String> {
         if self.delivered.get() {
             return Err("screenshot result was already received".to_owned());
         }
@@ -99,7 +129,7 @@ impl ScreenshotMemoryReceiver {
             match self.receiver.try_recv() {
                 Ok(result) => return self.receive(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return self.fail("screenshot capture disconnected before producing a PNG");
+                    return self.fail(disconnected);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -113,25 +143,25 @@ impl ScreenshotMemoryReceiver {
             {
                 Ok(result) => return self.receive(result),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return self.fail("screenshot capture disconnected before producing a PNG");
+                    return self.fail(disconnected);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
-    fn receive(&self, result: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    fn receive(&self, result: Result<T, String>) -> Result<T, String> {
         match self.cancellation.with_active(|| result) {
-            Some(Ok(bytes)) => {
+            Some(Ok(output)) => {
                 self.delivered.set(true);
-                Ok(bytes)
+                Ok(output)
             }
             Some(Err(error)) => self.fail(&error),
             None => self.fail("screenshot cancelled"),
         }
     }
 
-    fn fail(&self, message: &str) -> Result<Vec<u8>, String> {
+    fn fail(&self, message: &str) -> Result<T, String> {
         self.cancellation.cancel();
         // Discard an already queued payload too; a timed-out receiver must not
         // retain private image bytes until its eventual owner cleanup.
@@ -140,11 +170,47 @@ impl ScreenshotMemoryReceiver {
     }
 }
 
-impl Drop for ScreenshotMemoryReceiver {
+impl<T> Drop for ResultWaiter<T> {
     fn drop(&mut self) {
         if !self.delivered.get() {
             self.cancellation.cancel();
         }
+    }
+}
+
+fn memory_channel<T>(
+    sink: impl FnOnce(ResultSlot<T>) -> MemorySink,
+) -> (
+    ScreenshotMemorySender,
+    ResultWaiter<T>,
+    ScreenshotCancellation,
+) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let cancellation = ScreenshotCancellation::default();
+    (
+        ScreenshotMemorySender {
+            sink: sink(sender),
+            cancellation: cancellation.clone(),
+            completed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        },
+        ResultWaiter {
+            receiver,
+            cancellation: cancellation.clone(),
+            delivered: std::cell::Cell::new(false),
+        },
+        cancellation,
+    )
+}
+
+#[derive(Debug)]
+pub struct ScreenshotMemoryReceiver(ResultWaiter<Vec<u8>>);
+
+impl ScreenshotMemoryReceiver {
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+        self.0.recv_timeout(
+            timeout,
+            "screenshot capture disconnected before producing a PNG",
+        )
     }
 }
 
@@ -154,27 +220,38 @@ pub fn screenshot_memory_channel() -> (
     ScreenshotMemoryReceiver,
     ScreenshotCancellation,
 ) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let cancellation = ScreenshotCancellation {
-        gate: std::sync::Arc::new(std::sync::Mutex::new(false)),
-    };
-    (
-        ScreenshotMemorySender {
-            sender,
-            cancellation: cancellation.clone(),
-            completed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        },
-        ScreenshotMemoryReceiver {
-            receiver,
-            cancellation: cancellation.clone(),
-            delivered: std::cell::Cell::new(false),
-        },
-        cancellation,
-    )
+    let (sender, waiter, cancellation) = memory_channel(MemorySink::Png);
+    (sender, ScreenshotMemoryReceiver(waiter), cancellation)
 }
 
-/// File captures keep atomic no-clobber publication. Clipboard captures never
-/// acquire a filesystem path and deliver the encoded PNG directly to memory.
+#[derive(Debug)]
+pub(crate) struct ScreenshotRgbaReceiver(ResultWaiter<image::RgbaImage>);
+
+impl ScreenshotRgbaReceiver {
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<image::RgbaImage, String> {
+        self.0.recv_timeout(
+            timeout,
+            "screenshot capture disconnected before producing RGBA pixels",
+        )
+    }
+}
+
+/// Transfer the readback buffer to the annotation worker so only the finished
+/// screenshot needs to be encoded and published.
+pub(crate) fn screenshot_rgba_channel() -> (
+    ScreenshotMemorySender,
+    ScreenshotRgbaReceiver,
+    ScreenshotCancellation,
+) {
+    let (sender, waiter, cancellation) = memory_channel(MemorySink::Rgba);
+    (sender, ScreenshotRgbaReceiver(waiter), cancellation)
+}
+
+/// File captures keep atomic no-clobber publication. In-memory destinations
+/// carry an encoded clipboard PNG or the original pixels for further editing.
 #[derive(Clone, Debug)]
 pub enum ScreenshotDestination {
     File(std::path::PathBuf),
@@ -198,7 +275,10 @@ impl std::fmt::Display for ScreenshotDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::File(path) => write!(f, "{}", path.display()),
-            Self::Memory(_) => f.write_str("clipboard memory"),
+            Self::Memory(sender) => f.write_str(match &sender.sink {
+                MemorySink::Png(_) => "clipboard memory",
+                MemorySink::Rgba(_) => "annotation memory",
+            }),
         }
     }
 }
@@ -284,15 +364,9 @@ impl std::io::Write for BoundedPngWriter {
     }
 }
 
-/// Validate the shared 512 MiB RGBA bound before encoding, and bound every
-/// output allocation rather than checking only after a PNG has been built.
-pub(crate) fn encode_png_bounded(
-    pixels: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, image::ImageError> {
-    use image::ImageEncoder as _;
-
+/// ImageBuffer::from_raw also accepts trailing bytes. Require the exact
+/// readback length on every path, including the unencoded handoff.
+fn validate_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(), image::ImageError> {
     let expected_len = crate::backend::compositor_common::capture::rgba_capture_len(width, height)
         .map_err(image::ImageError::IoError)?;
     if pixels.len() != expected_len {
@@ -304,6 +378,19 @@ pub(crate) fn encode_png_bounded(
             ),
         )));
     }
+    Ok(())
+}
+
+/// Validate the shared 512 MiB RGBA bound before encoding, and bound every
+/// output allocation rather than checking only after a PNG has been built.
+pub(crate) fn encode_png_bounded(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, image::ImageError> {
+    use image::ImageEncoder as _;
+
+    validate_rgba(pixels, width, height)?;
     let mut writer = BoundedPngWriter::new(MAX_SCREENSHOT_PNG_BYTES);
     image::codecs::png::PngEncoder::new(&mut writer).write_image(
         pixels,
@@ -315,7 +402,7 @@ pub(crate) fn encode_png_bounded(
 }
 
 /// Small borrowed-buffer adapter for deterministic synchronous tests. Production
-/// writers use the owned adapter to release raw pixels before result delivery.
+/// writers use the owned adapter to transfer or release the raw pixels.
 #[cfg(test)]
 pub(crate) fn save_screenshot(
     destination: ScreenshotDestination,
@@ -326,9 +413,9 @@ pub(crate) fn save_screenshot(
     save_screenshot_buffer(destination, pixels, width, height)
 }
 
-/// Release the original RGBA allocation before publishing an in-memory PNG, so
-/// a clipboard annotation/decode worker cannot overlap its next RGBA allocation
-/// with this readback buffer. File output keeps the existing atomic helper.
+/// Transfer the original RGBA allocation to an editor, or release it before
+/// publishing an in-memory PNG so a clipboard decoder cannot overlap its next
+/// RGBA allocation with this readback buffer.
 pub(crate) fn save_screenshot_owned(
     destination: ScreenshotDestination,
     pixels: Vec<u8>,
@@ -340,7 +427,7 @@ pub(crate) fn save_screenshot_owned(
 
 fn save_screenshot_buffer(
     destination: ScreenshotDestination,
-    pixels: impl AsRef<[u8]>,
+    pixels: impl AsRef<[u8]> + Into<Vec<u8>>,
     width: u32,
     height: u32,
 ) -> Result<(), image::ImageError> {
@@ -357,18 +444,22 @@ fn save_screenshot_buffer(
                     screenshot_already_completed_error(),
                 ));
             }
-            let result = encode_png_bounded(pixels.as_ref(), width, height);
-            drop(pixels);
-            match result {
-                Ok(bytes) => sender
-                    .try_send(Ok(bytes))
-                    .map_err(image::ImageError::IoError),
-                Err(error) => {
-                    // Report encoder failures promptly even if a backend still
-                    // holds a fallback clone. The original error remains useful
-                    // to the writer's backend-context logger.
-                    let _ = sender.try_send(Err(error.to_string()));
-                    Err(error)
+            match &sender.sink {
+                MemorySink::Png(slot) => {
+                    let result = encode_png_bounded(pixels.as_ref(), width, height);
+                    drop(pixels);
+                    sender.finish(slot, result)
+                }
+                MemorySink::Rgba(slot) => {
+                    let result = validate_rgba(pixels.as_ref(), width, height).and_then(|()| {
+                        image::RgbaImage::from_raw(width, height, pixels.into()).ok_or_else(|| {
+                            image::ImageError::IoError(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "invalid screenshot RGBA image dimensions",
+                            ))
+                        })
+                    });
+                    sender.finish(slot, result)
                 }
             }
         }
@@ -408,17 +499,7 @@ pub(crate) fn save_png_atomically(
     width: u32,
     height: u32,
 ) -> Result<(), image::ImageError> {
-    let expected_len = crate::backend::compositor_common::capture::rgba_capture_len(width, height)
-        .map_err(image::ImageError::IoError)?;
-    if pixels.len() != expected_len {
-        return Err(image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "invalid screenshot RGBA buffer length: expected {expected_len}, got {}",
-                pixels.len()
-            ),
-        )));
-    }
+    validate_rgba(pixels, width, height)?;
 
     if let Some(parent) = path
         .parent()
@@ -676,6 +757,16 @@ pub fn save_png_async(
 mod tests {
     use super::*;
 
+    impl ScreenshotMemorySender {
+        /// Inject a synthetic PNG result to exercise the channel in isolation.
+        fn try_send(self, result: Result<Vec<u8>, String>) -> std::io::Result<()> {
+            let MemorySink::Png(slot) = &self.sink else {
+                panic!("expected an encoded PNG slot");
+            };
+            self.send_result(slot, result)
+        }
+    }
+
     fn scratch_dir(label: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -701,10 +792,16 @@ mod tests {
             }
         }
 
+        impl From<DropProbe<'_>> for Vec<u8> {
+            fn from(_: DropProbe<'_>) -> Self {
+                panic!("PNG encoding should only borrow the readback")
+            }
+        }
+
         impl Drop for DropProbe<'_> {
             fn drop(&mut self) {
                 assert!(matches!(
-                    self.receiver.receiver.try_recv(),
+                    self.receiver.0.receiver.try_recv(),
                     Err(std::sync::mpsc::TryRecvError::Empty)
                 ));
                 self.released.set(true);
@@ -732,6 +829,100 @@ mod tests {
                 valid
             );
         }
+    }
+
+    #[test]
+    fn rgba_capture_moves_the_original_allocation_once_across_fallbacks() {
+        let (sender, receiver, cancellation) = screenshot_rgba_channel();
+        let fallback = sender.clone();
+        let late = sender.clone();
+        drop(sender);
+        let pixels = vec![1, 2, 3, 255, 4, 5, 6, 90];
+        let allocation = pixels.as_ptr();
+        save_screenshot_owned(ScreenshotDestination::Memory(fallback), pixels, 2, 1).unwrap();
+        let output = receiver.recv_timeout(std::time::Duration::ZERO).unwrap();
+        assert_eq!(output.dimensions(), (2, 1));
+        assert_eq!(output.as_raw().as_ptr(), allocation);
+        assert_eq!(output.get_pixel(1, 0).0, [4, 5, 6, 90]);
+        let error = save_screenshot_owned(ScreenshotDestination::Memory(late), vec![0; 8], 2, 1)
+            .unwrap_err();
+        assert!(error.to_string().contains("already produced"));
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::ZERO)
+                .unwrap_err()
+                .contains("already received")
+        );
+        drop(receiver);
+        assert!(!cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn rgba_capture_rejects_bad_readbacks_and_wakes_waiter_with_live_fallback() {
+        for (width, height, len) in [
+            (1, 1, 3),
+            (1, 1, 5),
+            (0, 1, 0),
+            (1, 0, 0),
+            (16385, 8192, 0),
+            (u32::MAX, u32::MAX, 0),
+        ] {
+            let (sender, receiver, cancellation) = screenshot_rgba_channel();
+            let fallback = ScreenshotDestination::Memory(sender.clone());
+            let error = save_screenshot_owned(
+                ScreenshotDestination::Memory(sender),
+                vec![0; len],
+                width,
+                height,
+            )
+            .unwrap_err();
+            let received = receiver
+                .recv_timeout(std::time::Duration::ZERO)
+                .unwrap_err();
+            assert_eq!(received, error.to_string());
+            assert!(received.contains(if width == 1 && height == 1 {
+                "RGBA buffer length"
+            } else {
+                "capture dimensions"
+            }));
+            assert!(cancellation.is_cancelled() && fallback.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn rgba_capture_discards_cancelled_data_and_rejects_late_writes() {
+        let (sender, receiver, cancellation) = screenshot_rgba_channel();
+        let destination = ScreenshotDestination::Memory(sender);
+        save_screenshot_owned(destination.clone(), vec![0; 4], 1, 1).unwrap();
+        cancellation.cancel();
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::ZERO)
+                .unwrap_err(),
+            "screenshot cancelled"
+        );
+        assert!(matches!(
+            receiver.0.receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(save_screenshot_owned(destination, vec![0; 4], 1, 1).is_err());
+
+        let (sender, receiver, cancellation) = screenshot_rgba_channel();
+        drop(receiver);
+        assert!(cancellation.is_cancelled());
+        assert!(
+            save_screenshot_owned(ScreenshotDestination::Memory(sender), vec![0; 4], 1, 1).is_err()
+        );
+
+        let (sender, receiver, cancellation) = screenshot_rgba_channel();
+        drop(sender);
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::ZERO)
+                .unwrap_err()
+                .contains("disconnected")
+        );
+        assert!(cancellation.is_cancelled());
     }
 
     #[test]
@@ -813,7 +1004,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("already produced"));
         assert!(matches!(
-            receiver.receiver.try_recv(),
+            receiver.0.receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
     }
@@ -846,7 +1037,7 @@ mod tests {
             "screenshot cancelled"
         );
         assert!(matches!(
-            receiver.receiver.try_recv(),
+            receiver.0.receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         let destination = ScreenshotDestination::Memory(sender);
