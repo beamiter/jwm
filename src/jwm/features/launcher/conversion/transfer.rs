@@ -121,6 +121,9 @@ impl<'a> Transfer<'a> {
                 left.scale / (right.scale * to.scale)
             };
             let value = amount * (scale / shift);
+            if value >= f64::MAX {
+                return upper_limit(a, b, &left, &right, to);
+            }
             if !value.is_finite() || (value == 0.0 && a != 0.0 && b != 0.0) {
                 return Err("Result out of range");
             }
@@ -151,6 +154,37 @@ impl<'a> Transfer<'a> {
             },
             details,
         ))
+    }
+}
+
+// Rounding the quantity and the unit ratio separately can put a result
+// on the wrong side of the last finite float. Only at that boundary,
+// compare to the overflow midpoint (1 - 2^-54) * 2^1024. Scale both
+// sides down by 2^128 and keep the residual of the product or quotient.
+fn upper_limit(a: f64, b: f64, left: &Unit, right: &Unit, to: &Unit) -> Result<f64, &'static str> {
+    let x = a * 2.0_f64.powi(-128);
+    // Express time in milliseconds so the ratio has binary-exact terms.
+    let (amount, residual, numerator, denominator) = if to.dimension == Dimension::Storage {
+        let product = x * b;
+        let rate_time = left.scale * (right.scale * 1000.0);
+        (
+            product,
+            x.mul_add(b, -product),
+            rate_time,
+            to.scale * 1000.0,
+        )
+    } else {
+        let quotient = x / b;
+        let remainder = (-quotient).mul_add(b, x);
+        let rate_time = (right.scale * 1000.0) * to.scale;
+        (quotient, remainder / b, left.scale * 1000.0, rate_time)
+    };
+    let bound = denominator * 2.0_f64.powi(1024 - 128);
+    let difference = amount.mul_add(numerator, -bound) + residual * numerator;
+    if difference < -bound * 2.0_f64.powi(-54) {
+        Ok(f64::MAX)
+    } else {
+        Err("Result out of range")
     }
 }
 
@@ -214,6 +248,20 @@ mod tests {
             };
             assert_eq!(format_conversion(value), expected, "{query}");
         }
+        // Cancel the unit factor exactly, then use a rounded duration
+        // just above the overflow midpoint. Both start at f64::MAX.
+        let max = "1.7976931348623157e308 bps";
+        assert_eq!(
+            parse_query(&format!("{max} for 8e15 ms to TB")),
+            QueryMode::Conversion {
+                value: f64::MAX,
+                unit: "TB"
+            }
+        );
+        assert!(matches!(
+            parse_query(&format!("={max} for 133333.33333333334 min to MB")),
+            QueryMode::CalculatorHint(_)
+        ));
     }
 
     #[test]
