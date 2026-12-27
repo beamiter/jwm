@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Private, same-observer Music ABBA. Both revisions already reuse identical rows."""
+"""Private Music ABBA for product changes or same-binary AT-SPI observer comparisons."""
 import argparse
 from collections import Counter
 import hashlib
@@ -113,11 +113,32 @@ def instrument(root, arm, revision):
         path.write_text(text)
 
 
+def verify_bound(listing, expected, atspi):
+    """Read every current row exactly once, retaining no per-row proxies."""
+    if (not expected or not listing.getState().contains(atspi.STATE_SENSITIVE)
+            or listing.childCount != len(expected)):
+        return False
+    for index, title in enumerate(expected):
+        row = listing[index]
+        if row.childCount != 1:
+            return False
+        label = row[0]
+        if index == 0 and (not row.getState().contains(atspi.STATE_SELECTED)
+                           or not label.getState().contains(atspi.STATE_SHOWING)):
+            return False
+        if label.name.split("\n", 1)[0] != title:
+            return False
+    return True
+
+
 # The process-owned ListBox is stable across result generations, its rows are
 # not. Re-read the row, label and state on every attempt. The independent
 # original full-tree observer still has to check **all** ordered titles.
 PROBE = '''
+            from music_latency_pair import verify_bound
             observations = {}
+            experiment = os.environ["MUSIC_EXPERIMENT"]
+            use_bound = experiment == "observer" and variant == "candidate"
             now = GLib.get_monotonic_time
 
             def observe(label, start, expected):
@@ -142,14 +163,31 @@ PROBE = '''
 
                 wait(ready, sleep=.001)
                 first = now()
-                wait(lambda: actionable(expected))
+                def inspect_bound():
+                    # Bound once via PID-scoped discovery for this process. Never
+                    # reuse children. A changed list identity fails the audit.
+                    if bound.getRoleName() != "list" or bound.name != "Library":
+                        return False
+                    complete_tree[0] = now()
+                    return verify_bound(bound, expected, pyatspi)
+
+                if use_bound:
+                    wait(inspect_bound)
+                else:
+                    wait(lambda: actionable(expected))
                 full = now()
+                tree = complete_tree[0]
+                assert tree >= first and latest_requested() == generation
+                if experiment == "observer":
+                    # Independent oracle for both arms. No retry can hide an
+                    # early success, a different list, or a wrong last title.
+                    assert actionable(expected) and audit_list[0] == bound
+                audit = now()
                 assert latest_requested() == generation
-                assert complete_tree[0] >= first
                 # Serialize only between inputs, outside both measured endpoints.
                 wait(lambda: f"MUSIC_STAGE {generation} after " in logpath.read_text(errors="replace"), sleep=.001)
                 observations[label] = dict(generation=generation, input=start, observed=observed,
-                                           first=first, tree=complete_tree[0], full=full,
+                                           first=first, tree=tree, full=full, audit=audit,
                                            attempts=attempts)
                 return (full - start) / 1000
 '''
@@ -178,9 +216,11 @@ def driver_source():
         root_id = root_snapshot()
         logpath = receipt.with_suffix(".log")''')
     source = replace_once(source, "            def actionable(expected):\n                listing = library()",
-                          """            complete_tree = [0]
+                          """            audit_list = [None]
+            complete_tree = [0]
             def actionable(expected):
                 listing = library()
+                audit_list[0] = listing
                 complete_tree[0] = GLib.get_monotonic_time()""")
     source = replace_once(source, "            def queue():", PROBE + "\n            def queue():")
     source = replace_once(source, "                start = time.monotonic_ns()", "                start = now()")
@@ -201,6 +241,7 @@ def driver_source():
                               revision=os.environ["MUSIC_REVISION"], session_id=session_id,
                               slot=int(os.environ["MUSIC_SLOT"]), renderer=os.environ["MUSIC_RENDERER"],
                               binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                              experiment=experiment, verifier="bound" if use_bound else "tree",
                               root_sha256=root_id, observations=observations,''')
     compile(source, "music-stage-driver", "exec")
     return source
@@ -233,6 +274,9 @@ def validate_trial(receipt, lines):
     markers = stamps(lines)
     if set(receipt["observations"]) != LABELS.keys():
         raise ValueError("wrong probe labels")
+    observer = receipt.get("experiment") == "observer"
+    if observer and receipt.get("verifier") != ("bound" if receipt["variant"] == "candidate" else "tree"):
+        raise ValueError("wrong observer for ABBA slot")
     previous = 0
     result = {}
     for label, (key, wall) in LABELS.items():
@@ -252,7 +296,10 @@ def validate_trial(receipt, lines):
                 or not m["publish"] <= m["before"] <= m["after"]
                 or receipt[wall] != (obs["full"] - obs["input"]) / 1000):
             raise ValueError("inconsistent clocks or observation interval")
-        previous = max(obs["full"], m["after"])
+        audit = obs.get("audit") if observer else obs["full"]
+        if type(audit) is not int or audit < obs["full"]:
+            raise ValueError("missing or inverted independent audit")
+        previous = max(audit, m["after"])
         if (legacy[label]["worker_ms"] * 1000 > m["finish"] - m["start"] + 1
                 or legacy[label]["publish_ms"] * 1000 > m["publish"] - received + 1):
             raise ValueError("stage cannot contain the existing observer duration")
@@ -271,6 +318,9 @@ def validate_trial(receipt, lines):
             worker_ms=legacy[label]["worker_ms"], publish_ms=legacy[label]["publish_ms"],
             send_to_notify_ms=(m["notify"] - m["send"]) / 1000,
         )
+        if observer:
+            values["audit_ms"] = (audit - obs["full"]) / 1000
+            values["input_to_audit_ms"] = (audit - obs["input"]) / 1000
         # A FIFO may already be draining by the time the sender calls wake().
         # That is not a negative wake latency or a new wake for this generation.
         if source == "wake" and received >= m["notify"]:
@@ -284,8 +334,10 @@ def distribution(samples):
                 p95_nearest_rank_ms=sorted(samples)[math.ceil(.95 * len(samples)) - 1])
 
 
-def summarize(root, candidate):
-    order = MATRIX if candidate is not None else PROFILE
+def summarize(root, candidate, observer=False):
+    if candidate is not None and observer:
+        raise ValueError("observer ABBA requires identical application builds")
+    order = MATRIX if candidate is not None or observer else PROFILE
     if candidate is not None and (not re.fullmatch("[0-9a-f]{40}", candidate) or candidate == BASE):
         raise ValueError("invalid candidate")
     expected = {root / f"{mode}-{i}.json" for mode in ("default", "cairo")
@@ -304,7 +356,8 @@ def summarize(root, candidate):
             digest = hashlib.sha256(log).hexdigest()
             ident = row["session_id"]
             if (row["variant"] != variant or row["renderer"] != mode or row["slot"] != slot
-                    or row["revision"] != (BASE if variant == "baseline" else candidate)
+                    or (row.get("experiment") == "observer") != observer
+                    or row["revision"] != (BASE if observer or variant == "baseline" else candidate)
                     or not re.fullmatch("[0-9a-f]{32}", ident) or ident in sessions or digest in raw):
                 raise ValueError("wrong slot, variant, revision or repeated native session")
             sessions.add(ident)
@@ -332,7 +385,7 @@ def summarize(root, candidate):
                 keys = sorted({k for _, values in cells for k in values})
                 arms[arm] = {"drains": dict(Counter(route for route, _ in cells)),
                              "timing": {k: distribution([v[k] for _, v in cells if k in v]) for k in keys}}
-            if candidate is None:
+            if candidate is None and not observer:
                 report[mode][label] = arms
                 continue
             deltas = {}
@@ -343,12 +396,12 @@ def summarize(root, candidate):
                 deltas[field] = {"blocks": len(blocks), "improved": sum(x < 0 for x in blocks),
                                  "median_candidate_minus_baseline_ms": statistics.median(blocks)}
             report[mode][label] = {**arms, "abba": deltas}
-    if len(fixtures) != 1 or len(set(binaries.values())) != len(set(order)):
+    if len(fixtures) != 1 or len(set(binaries.values())) != (1 if observer else len(set(order))):
         raise ValueError("wrong fixture or identical builds")
     if report["default"]["actual_renderer"] == report["cairo"]["actual_renderer"]:
         raise ValueError("default fell back to Cairo; two distinct renderers not verified")
     catalog, root_id = fixtures.pop()
-    return dict(mode="profile" if candidate is None else "ABBA", baseline=BASE,
+    return dict(mode="observer-ABBA" if observer else ("profile" if candidate is None else "ABBA"), baseline=BASE,
                 candidate=candidate, sessions=len(sessions), binary_sha256=binaries,
                 catalog_sha256=catalog, root_sha256=root_id, renderers=report)
 
@@ -365,6 +418,7 @@ if __name__ == "__main__":
     summary = sub.add_parser("summary")
     summary.add_argument("receipts", type=Path)
     summary.add_argument("candidate", nargs="?")
+    summary.add_argument("--observer", action="store_true")
     sub.add_parser("order").add_argument("--profile", action="store_true")
     args = parser.parse_args()
     if args.action == "instrument":
@@ -375,4 +429,4 @@ if __name__ == "__main__":
     elif args.action == "order":
         print(*(PROFILE if args.profile else MATRIX), sep="\n")
     else:
-        print(json.dumps(summarize(args.receipts, args.candidate), indent=2))
+        print(json.dumps(summarize(args.receipts, args.candidate, args.observer), indent=2))

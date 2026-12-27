@@ -12,15 +12,17 @@ py=/usr/bin/python3
 export PYTHONPATH="$tests"
 tool="$tests/music_latency_pair.py"
 base=$("$py" -c 'from music_latency_pair import BASE; print(BASE)')
-lib=crates/jwm_music/src/lib.rs
+sources=(crates/jwm_music/src/{lib,app}.rs)
 out=$(realpath -m "${1:?provide a new output directory}")
 arms=(baseline candidate)
+experiment=observer
 order_args=()
 summary_args=()
 case "${2:-}" in
-    --profile) arms=(baseline); order_args=(--profile) ;;
-    "") ;;
-    *) echo "Expected --profile or no second argument" >&2; exit 2 ;;
+    --observer|"") experiment=observer; arms=(baseline); summary_args=(--observer) ;;
+    --profile) experiment=profile; arms=(baseline); order_args=(--profile) ;;
+    --product) experiment=product ;;
+    *) echo "Expected --observer, --profile or --product" >&2; exit 2 ;;
 esac
 mkdir "$out"
 mkdir "$out/receipts"
@@ -40,7 +42,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 cd "$repo"
 
 # No checkout, commit, worktree registration or branch update in the input repo.
-# Only the proposed lib.rs is overlaid on the pin. Build the two real binaries.
+# Only product mode overlays local source files on the pin.
 for arm in "${arms[@]}"; do
     git clone --quiet --shared --no-checkout "$repo" "$root/$arm"
     git -C "$root/$arm" checkout --quiet --detach "$base"
@@ -49,19 +51,21 @@ measured=baseline
 printf 'baseline %s\n' "$base" > "$out/revisions.txt"
 if (( ${#arms[@]} == 2 )); then
     measured=candidate
-    cp "$repo/$lib" "$root/candidate/$lib"
+    for file in "${sources[@]}"; do cp "$repo/$file" "$root/candidate/$file"; done
     git -C "$root/candidate" diff --check
-    git -C "$root/candidate" diff -- "$lib" > "$out/product.patch"
+    git -C "$root/candidate" diff -- "${sources[@]}" > "$out/product.patch"
     test -s "$out/product.patch"
     git -C "$root/candidate" -c user.name='Music local benchmark' -c user.email=benchmark@localhost \
-        -c commit.gpgsign=false commit -qm 'Private measured Music query variant' -- "$lib"
+        -c commit.gpgsign=false commit -qm 'Private measured Music query variant' -- "${sources[@]}"
     candidate=$(git -C "$root/candidate" rev-parse HEAD)
     printf 'baseline %s\ncandidate_private %s\n' "$base" "$candidate" > "$out/revisions.txt"
     git -C "$root/candidate" show --no-patch --format=raw HEAD > "$out/candidate-commit.txt"
     summary_args=("$candidate")
 fi
 sha256sum "$tool" "$tests/run_music_latency_pair.sh" > "$out/sources.txt"
-for arm in "${arms[@]}"; do sha256sum "$root/$arm/$lib" >> "$out/sources.txt"; done
+for arm in "${arms[@]}"; do
+    for file in "${sources[@]}"; do sha256sum "$root/$arm/$file" >> "$out/sources.txt"; done
+done
 { rustc -Vv; cargo -V; "$py" -V; pkg-config --modversion gtk4 gstreamer-1.0; } > "$out/toolchain.txt"
 "$py" -m unittest discover -s "$tests" -p "test_music_*pair.py" -v
 "$py" -m unittest discover -s "$tests" -p test_music_render_probe.py -v
@@ -80,9 +84,6 @@ private_x11() {
 manifest="$root/$measured/crates/jwm_music/Cargo.toml"
 flags=(--locked --manifest-path "$manifest" --target-dir "$root/test-target" --features gtk-app)
 cargo test "${flags[@]}" --lib --bin jwm-music -- --test-threads=1 2>&1 | tee "$out/rust-tests.log"
-if [[ "$measured" == candidate ]]; then
-    grep -F 'ranked_search_matches_original_payload_and_order_across_cutoff_ties ... ok' "$out/rust-tests.log"
-fi
 cargo test "${flags[@]}" --bin jwm-music --no-run --message-format=json > "$root/build.jsonl"
 bin=$("$py" - "$root/build.jsonl" <<'PY'
 import json, sys
@@ -136,11 +137,24 @@ for renderer in default cairo; do
     slot=0
     while read -r arm; do
         slot=$((slot+1))
-        sha=$(git -C "$root/$arm" rev-parse HEAD)
+        build=$arm
+        if [[ "$experiment" == observer ]]; then build=baseline; fi
+        sha=$(git -C "$root/$build" rev-parse HEAD)
         receipt="$out/receipts/$renderer-$slot.json"
         printf '%s %s %s\n' "$renderer" "$slot" "$arm" >> "$out/attempts.txt"
-        private_x11 env MUSIC_RENDERER="$renderer" MUSIC_SLOT="$slot" MUSIC_REVISION="$sha" \
-            "$py" "$out/driver.py" trial "$root/$arm-target/release/jwm-music" "$root/fixture" "$arm" "$receipt"
+        private_x11 env MUSIC_EXPERIMENT="$experiment" MUSIC_RENDERER="$renderer" MUSIC_SLOT="$slot" MUSIC_REVISION="$sha" \
+            "$py" "$out/driver.py" trial "$root/$build-target/release/jwm-music" "$root/fixture" "$arm" "$receipt"
+        "$py" - "$receipt" "$renderer" <<'PYTHON'
+from pathlib import Path
+import json, sys
+from music_latency_pair import validate_trial
+p = Path(sys.argv[1])
+lines = p.with_suffix(".log").read_text(errors="replace").splitlines()
+validate_trial(json.loads(p.read_text()), lines)
+renderers = [line.split(" ", 1)[1] for line in lines if line.startswith("MUSIC_RENDERER ")]
+if len(renderers) != 1 or (renderers[0] == "GskCairoRenderer") != (sys.argv[2] == "cairo"):
+    raise ValueError(f"unexpected GTK renderer: {renderers}")
+PYTHON
     done < "$out/order.txt"
 done
 sha256sum --check "$out/binary-sha256.txt"

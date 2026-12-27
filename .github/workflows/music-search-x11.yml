@@ -30,11 +30,11 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x \
-            xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi gdb ffmpeg
+            xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi gdb ffmpeg libgl1-mesa-dri
       - name: Verify native gates and run private sessions
         run: |
           set -euo pipefail
-          bash crates/jwm_music/tests/run_music_latency_pair.sh "$RUNNER_TEMP/music-search-stages"
+          bash crates/jwm_music/tests/run_music_latency_pair.sh "$RUNNER_TEMP/music-search-stages" --observer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

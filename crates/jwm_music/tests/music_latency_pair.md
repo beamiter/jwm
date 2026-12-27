@@ -14,16 +14,27 @@ from `.github/workflows/music-render-pair-x11.yml`. Each output path must be new
 
 ```bash
 bash crates/jwm_music/tests/run_music_latency_pair.sh /tmp/music-profile --profile
-bash crates/jwm_music/tests/run_music_latency_pair.sh /tmp/music-pair
+bash crates/jwm_music/tests/run_music_latency_pair.sh /tmp/music-pair --observer
 ```
 
 Profile mode needs only the observer patch. It collects 30 independent
 sessions per renderer from the pinned base and produces no comparison.
-Pair mode overlays **only** the current `crates/jwm_music/src/lib.rs`
-containing the ranked query experiment and its test onto a second private
-copy of the pin. It records the local detached commit, actual product diff,
-observer diffs and binary digests. No updates to the source checkout or
-remote refs are needed. Each renderer runs 15 ABBA blocks, 30 sessions per
+Observer mode (default) compares two verification paths against **one**
+pinned binary. Both check the same generation, count, sensitivity, first
+selection and visibility and every ordered title. A traverses the complete
+accessibility tree. B reuses only the process-scoped list handle and reads
+each current row once. After either timed interval a mandatory independent
+tree traversal checks all titles and that the list is still the same.
+Its cost is reported separately in `audit_ms`. This experiment estimates the
+cost of the verifier. It cannot establish a product speedup.
+
+For an independent application experiment use `--product` with proposed changes
+to `crates/jwm_music/src/{lib,app}.rs` only. The runner copies those files onto
+a second private checkout, checks for a real diff, builds both variants with
+the same observer, requires distinct binaries and saves the exact patch and
+source hashes. No update to the user's checkout or refs is needed.
+
+Each ABBA experiment runs 15 blocks per renderer with 30 sessions per
 arm. Each session contains normal, identical and superseded queries in that
 order. These three observations are correlated within a session.
 
@@ -52,8 +63,8 @@ forced. Independently, the process-bound library handle is checked **after**
 the generation publishes. Re-read current row count, sensitivity, first-row
 selection, showing label and title. `input_to_first_ms` is this observed upper
 bound. `observer_lag_ms` includes log polling and any remaining input call.
-The original whole-tree lookup and ordered title check run next and are
-required for every accepted trial. `full_tree_retry_ms` includes prior failed
+The assigned verifier checks the full ordered title list next. Both arms
+require the original whole-tree audit in observer mode. `full_tree_retry_ms` includes prior failed
 attempts. `full_titles_ms` includes the last state checks. `input_to_verified_ms`
 includes the new first-row probe, so compare the two new arms directly.
 Frame and AT-SPI intervals overlap. Subtract timestamps per generation before

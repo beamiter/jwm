@@ -146,3 +146,75 @@ class StageTests(unittest.TestCase):
             p.unlink()
             with self.assertRaises(ValueError):
                 pair.summarize(root,"1"*40)
+
+class BoundTests(unittest.TestCase):
+    def test_no_row_cache_or_shortened_title_check(self):
+        class Node(list):
+            name = ""
+            def __init__(self, children=(), states=()):
+                super().__init__(children)
+                self.states = states
+                self.reads = 0
+
+            childCount = property(len)
+
+            def getState(self):
+                return self
+
+            def contains(self, state):
+                return state in self.states
+
+            def __getitem__(self, key):
+                self.reads += 1
+                return super().__getitem__(key)
+
+        class States:
+            STATE_SENSITIVE, STATE_SELECTED, STATE_SHOWING = range(3)
+
+        titles = [f"Title {i}" for i in range(50)]
+        listing = Node(states=[0])
+        for title in titles:
+            label = Node(states=[2])
+            label.name = title + chr(10) + "Artist"
+            listing.append(Node([label], [1]))
+        check = lambda: pair.verify_bound(listing, titles, States)
+        self.assertTrue(check())
+        self.assertEqual(listing.reads, 50)
+        self.assertTrue(all(row.reads == 1 for row in listing))
+        for node in (listing, listing[0], listing[0][0]):
+            saved = node.states
+            node.states = []
+            self.assertFalse(check())
+            node.states = saved
+        listing[-1][0].name = titles[0]
+        self.assertFalse(check())
+        listing[-1][0].name = titles[-1]
+        listing[-1].append(Node())
+        self.assertFalse(check())
+        listing.pop()
+        self.assertFalse(check())
+
+    def test_same_binary_observer_pair_demands_independent_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in ("default","cairo"):
+                for slot, arm in enumerate(pair.MATRIX, 1):
+                    row, logs = fixture(slot, mode)
+                    row.update(experiment="observer", revision=pair.BASE, binary_sha256="a"*64,
+                               verifier="bound" if arm == "candidate" else "tree")
+                    for obs in row["observations"].values():
+                        obs["audit"] = obs["full"] + 1234
+                    p = root / f"{mode}-{slot}.json"
+                    p.write_text(json.dumps(row))
+                    p.with_suffix(".log").write_text(chr(10).join(logs))
+            summary = pair.summarize(root,None,observer=True)
+            self.assertEqual(summary["mode"], "observer-ABBA")
+            self.assertEqual(summary["sessions"],120)
+            for k, v in (("revision","9"*40), ("verifier","bound"),
+                         ("binary_sha256","b"*64), ("experiment","product")):
+                p.write_text(json.dumps({**row, k:v}))
+                with self.assertRaises(ValueError):
+                    pair.summarize(root,None,observer=True)
+            del row["observations"]["normal"]["audit"]
+            with self.assertRaises(ValueError):
+                pair.validate_trial(row,logs)
