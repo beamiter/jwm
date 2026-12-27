@@ -1,6 +1,8 @@
 //! Local, bounded unit conversions for the launcher. Reuse the arithmetic
 //! parser for the quantity and require a complete, compatible pair of units.
 
+mod transfer;
+
 use super::{CALCULATOR_EXAMPLE, CalculationDetails, QueryMode, Tokens, evaluate_tokens};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,6 +14,7 @@ enum Dimension {
     Mass,
     Time,
     Storage,
+    DataRate,
     Temperature,
 }
 
@@ -122,19 +125,13 @@ fn unit(name: &str) -> Option<Unit> {
         "h" | "hr" | "hour" | "hours" | "小时" => (Time, "h", 3600.0),
         "d" | "day" | "days" | "天" => (Time, "d", 86400.0),
         "wk" | "week" | "weeks" | "周" | "星期" => (Time, "wk", 604800.0),
-        "B" | "byte" | "bytes" | "字节" => (Storage, "B", 1.0),
-        "kB" | "KB" => (Storage, "kB", 1e3),
-        "MB" => (Storage, "MB", 1e6),
-        "GB" => (Storage, "GB", 1e9),
-        "TB" => (Storage, "TB", 1e12),
-        "KiB" => (Storage, "KiB", 1024.0),
-        "MiB" => (Storage, "MiB", 1_048_576.0),
-        "GiB" => (Storage, "GiB", 1_073_741_824.0),
-        "TiB" => (Storage, "TiB", 1_099_511_627_776.0),
         "C" | "c" | "°C" | "°c" | "℃" | "摄氏度" => (Temperature, "°C", 1.0),
         "F" | "f" | "°F" | "°f" | "℉" | "华氏度" => (Temperature, "°F", 1.8),
         "K" | "开尔文" => (Temperature, "K", 1.0),
-        _ => spatial_unit(name)?,
+        _ => match spatial_unit(name) {
+            Some(unit) => unit,
+            None => return transfer::data_unit(name),
+        },
     };
     Some(Unit {
         dimension,
@@ -161,28 +158,41 @@ pub(super) fn convert(
     tokens: Tokens,
     explain: bool,
 ) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
-    let (quantity, destination) = [" to ", "→", "->", "转", " in "]
+    let (source, destination) = [" to ", "→", "->", "转", " in "]
         .iter()
         .find_map(|separator| normalized.rsplit_once(*separator))
         .ok_or(CALCULATOR_EXAMPLE)?;
-    let name = quantity.get(unit_start..).ok_or(CALCULATOR_EXAMPLE)?;
     let to = unit(destination.trim()).ok_or(UNITS)?;
-    // A complete unit always wins, including m2, ft3 and US fl oz. Only
-    // try multiple components when the entire suffix isn't a single unit.
-    let (input, from) = if let Some(from) = unit(name.trim()) {
-        (
-            evaluate_tokens(tokens, false, None).ok_or(CALCULATOR_EXAMPLE)?,
-            from,
-        )
-    } else {
-        mixed_quantity(quantity.trim(), to.dimension).ok_or(UNITS)?
-    };
+    if let Some(transfer) = transfer::Transfer::parse(source, to.dimension) {
+        return transfer.solve(unit_start, tokens, to, explain);
+    }
+    let (input, from) = quantity(source, unit_start, tokens, to.dimension)?;
     let value = convert_value(input, &from, &to)?;
     let mode = QueryMode::Conversion {
         value,
         unit: to.symbol,
     };
     Ok((mode, explain.then(|| equivalents(input, &from, &to))))
+}
+
+// A complete unit always wins, including m2, ft3 and US fl oz. Only
+// try multiple components when the entire suffix isn't a single unit.
+fn quantity(
+    text: &str,
+    unit_start: usize,
+    tokens: Tokens,
+    dimension: Dimension,
+) -> Result<(f64, Unit), &'static str> {
+    let name = text.get(unit_start..).ok_or(CALCULATOR_EXAMPLE)?;
+    if let Some(from) = unit(name.trim()) {
+        if from.dimension != dimension {
+            return Err(UNITS);
+        }
+        let value = evaluate_tokens(tokens, false, None).ok_or(CALCULATOR_EXAMPLE)?;
+        Ok((value, from))
+    } else {
+        mixed_quantity(text.trim(), dimension).ok_or(UNITS)
+    }
 }
 
 // Accept a descending series of decimal quantities such as 1h30min or
@@ -260,6 +270,27 @@ fn convert_value(input: f64, from: &Unit, to: &Unit) -> Result<f64, &'static str
 }
 
 fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
+    let mut lines = vec![format!(
+        "{} {}",
+        super::format_conversion(input),
+        from.symbol
+    )];
+    let heading = append_equivalents(&mut lines, from.symbol, to, |other| {
+        convert_value(input, from, other)
+    });
+    CalculationDetails {
+        heading,
+        caption: "Equivalent values".into(),
+        lines,
+    }
+}
+
+fn append_equivalents(
+    lines: &mut Vec<String>,
+    skip: &str,
+    to: &Unit,
+    value_for: impl Fn(&Unit) -> Result<f64, &'static str>,
+) -> &'static str {
     let (heading, alternatives): (_, &[&str]) = match to.dimension {
         Dimension::Length => ("Length", &["m", "km", "ft", "mi"]),
         Dimension::Area => ("Area", &["m²", "km²", "ft²"]),
@@ -268,19 +299,15 @@ fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
         Dimension::Mass => ("Mass", &["kg", "g", "lb"]),
         Dimension::Time => ("Time", &["s", "min", "h"]),
         Dimension::Storage => ("Storage", &["B", "MB", "MiB", "GiB"]),
+        Dimension::DataRate => ("Data rate", &["Mbps", "MB/s", "MiB/s", "Gbps"]),
         Dimension::Temperature => ("Temperature", &["C", "F", "K"]),
     };
-    let mut lines = vec![format!(
-        "{} {}",
-        super::format_conversion(input),
-        from.symbol
-    )];
     for name in alternatives {
         let Some(other) = unit(name) else { continue };
-        if other.symbol == to.symbol || other.symbol == from.symbol {
+        if other.symbol == to.symbol || other.symbol == skip {
             continue;
         }
-        if let Ok(value) = convert_value(input, from, &other) {
+        if let Ok(value) = value_for(&other) {
             let rendered = super::format_conversion(value);
             let relation = if rendered.parse::<f64>().ok() == Some(value) {
                 "="
@@ -293,11 +320,7 @@ fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
             break;
         }
     }
-    CalculationDetails {
-        heading,
-        caption: "Equivalent values".into(),
-        lines,
-    }
+    heading
 }
 
 #[cfg(test)]
