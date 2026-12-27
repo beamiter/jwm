@@ -7,6 +7,13 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Calculate a sum, average, minimum or maximum in **Alt+R**. Try
+  `avg(10,20,30) min to s` or `最大值（１２，５）`.
+- Convert bits, bytes and transfer rates, or estimate transfer time with
+  `1 GB at 100 Mbps to s`. **Enter** copies just the number.
+- In the meeting planner, **Page Up/Down** moves by a day at the first
+  city's local time. Add **Shift** to move by a week. A skipped or repeated
+  local time leaves the previous plan in place.
 - In **Alt+R**, enter an ISO week date, a weekday or several shifts.
   Try `date: 2020-W53-5`, `date: 2024-01-31 +1mo +1wd` or
   `日期：本周一到下周五`. Meetings accept the same weekday and week dates,
@@ -82,6 +89,8 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- Find copied links by exact host or domain with `host:` and `domain:`.
+  Add `is:cleanable` to see links where **F1** can remove tracking fields.
 - Find repeated lines with `is:duplicates` or `状态：重复行`. Combine this
   with inclusive ranges for position, lines, characters, size and image
   dimensions. Try `pos:1-5 lines:3..20` or `大小：１－２ＭｉＢ`.

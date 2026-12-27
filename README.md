@@ -76,8 +76,8 @@ not a new tiling paradigm and not a feature-count race.
 | [Control JWM Video](crates/jwm_video/README.md) | **Ctrl+O** opens a file, **Ctrl+L** opens a URL and **Ctrl+P** plays or pauses. In **Ctrl+K**, try `key:Ctrl+L` or `打开网址`. |
 | [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. In Video, try `"open video" -network`. |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and try `key:ctrl+alt+v`, `alt record -audio` or `操作：剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
-| [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
-| [Calculate a result](docs/launcher.md#arithmetic) | In **Alt+R**, try `sqrt(3^2 + 4^2)`, `ceil(120/7)` or `平方根（８１）米转厘米`. **Enter** copies the number. |
+| [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left/Right** for 15-minute steps, **Page Up/Down** for local days or **Shift+Page Up/Down** for weeks. **Home** resets the plan. |
+| [Calculate a result](docs/launcher.md#arithmetic) | In **Alt+R**, try `sqrt(3^2 + 4^2)`, `avg(10,20,30) min to s` or `平方根（８１）米转厘米`. **Enter** copies the number. |
 | [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 5:30pm Los Angeles to Tokyo` or `时间：明天 上午9点 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
@@ -116,6 +116,8 @@ not a new tiling paradigm and not a feature-count race.
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
+| [Estimate a file transfer](docs/launcher.md#estimate-a-file-transfer) | In **Alt+R**, try `1 GB at 100 Mbps to s` or `８兆比特每秒持续１分３０秒转兆字节`. |
+| [Find links by site](docs/clipboard.md#find-links-by-site) | In **Ctrl+Alt+V**, try `domain:example.org is:cleanable` to find links you can clean with **F1**. |
 | [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `5 ft 10 in to cm`, `1小时30分转秒` or `90 km/h to m/s`. Press **Enter** to copy the number. |
 | [Find a copied link](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V**, type `guide` and choose **Links** or press **Ctrl+Tab** twice. Press **Enter** to copy the selected link. |
 | [Quiet one notification sender](docs/notifications.md#notification-center) | Press **Alt+F11**, select a message and press **m** for one hour of quiet. Press it again to resume. |

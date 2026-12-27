@@ -371,8 +371,10 @@ cargo bench --locked --bench wm_benchmark -- 'Launcher (parsing|ranking)'
 
 **Launcher parsing** times `parse_query` for English and Chinese application
 names, ASCII and full-width arithmetic, a speed conversion, a mixed
-length, nested functions, a Chinese conversion with a square root and
-a scheduled world clock query. Date cases cover an ISO week date, two
+length, nested functions and aggregates, a Chinese conversion with a square
+root and a scheduled world clock query. Data cases cover bit and byte
+rates, transfer time at an average speed and a full-width Chinese query
+for the amount transferred. Date cases cover an ISO week date, two
 consecutive shifts and a Chinese range with a weekday adjustment.
 **Launcher ranking** parses the query
 before timing and measures matching and ordering in a catalog of 4,096

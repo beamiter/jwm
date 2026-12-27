@@ -332,8 +332,17 @@ Press `Alt+R` and type an expression such as `1920*0.6` to see the answer
 | `floor(-1.2)` | −2 |
 | `2 * pi * 5` | 31.4159265359 |
 | `平方根（８１）米转厘米` | 900 cm |
+| `max(2^3, min(10, 6), -2)` | 8 |
+| `sum(2, 3*4, 5)` | 19 |
+| `平均（１０，２０，３０）分钟转秒` | 1200 s |
 
-Enclose one argument in parentheses. English names ignore case. Both
+Use `min` (最小值), `max` (最大值), `sum` (求和) or `avg` (平均值) with
+two or more expressions. Separate arguments with a comma or a full-width
+comma. Use a decimal point for fractions. Put a shared unit after the
+closing parenthesis, as in `avg(10,20,30) min to s`. Here `min` means
+minutes. To find the shortest duration, use `min(10,20,30) min to s`.
+
+The following functions take one argument. English names ignore case. Both
 `sqrt` (平方根, √) and `cbrt` (立方根, ∛) accept expressions. Only the
 cube root accepts negative arguments. `abs` (绝对值) returns the absolute
 value. `ceil` (向上取整) rounds toward positive infinity and `floor`
@@ -465,6 +474,19 @@ Press **Left** or **Right** to try a time 15 minutes earlier or later.
 Hold **Shift** with either arrow to move by one hour. **Home** restores
 the original plan, including the original instant for a current-time query.
 The buttons below the cities also step by 15 minutes or reset the plan.
+
+To reschedule at the same local time in the first city, press **Page Up**
+or **Page Down** to go back or forward one day. Add **Shift** to move by
+one week. For example, start at `time: 2026-03-07 09:00 New York to London, Tokyo`
+and press **Page Down**. New York stays at 09:00 on March 8. London moves
+from 14:00 to 13:00 and Tokyo from 23:00 to 22:00. The heading shows
+`+23 h` because New York has entered daylight saving time.
+
+If the new local time is skipped or occurs twice, the planner keeps the
+previous meeting and shows **Plan unchanged**. This also happens if
+any city would leave the supported date range. **Enter** copies the
+unchanged plan. Use the arrow keys to choose a different time or **Home**
+to reset.
 
 The heading shows how far you moved. Each city follows its own daylight
 saving rules. For example, starting at `time: 2026-03-08 01:45 New York to London, Mumbai`,
@@ -608,7 +630,8 @@ original quantity for each unit and marks rounded equivalents with `≈`.
 | Mass | mg, g, kg, oz, lb |
 | Temperature | C, F, °C, °F, K |
 | Duration | ms, s, min, h, d, wk (7 days) |
-| Bytes | B, kB, MB, GB, TB, KiB, MiB, GiB, TiB |
+| Data size | B, kB, MB, GB, TB, KiB, MiB, GiB, TiB, bit, kbit, Mbit, Gbit, Tbit |
+| Data rate | Any data size followed by `/s`, or bit rates such as kbps, Mbps and Gbps |
 
 Type `m2`, `m^2` or `m²` for square metres, and `ft3`, `ft^3` or `ft³`
 for cubic feet. Words such as `sq ft`, `cubic yards`, `平方米` and `立方米`
@@ -623,6 +646,34 @@ Use a capital `B` for bytes. `1 MB` is 1,000,000 bytes and `1 MiB` is
 1,048,576 bytes. Conversions require compatible quantities and absolute
 temperatures at or above zero kelvin. Prefix with `=` for a hint if a
 conversion is invalid, or use `apps:` for literal application searches.
+
+### Estimate a file transfer
+
+Enter a file size and a rate with `at` to estimate the time. To solve for
+the amount transferred, use a rate `for` a duration. To find the average
+rate, use a size `over` a duration. Include the desired unit after `to`.
+
+| Query | Result |
+| --- | --- |
+| `100 Mbps to MB/s` | 12.5 MB/s |
+| `1 MiB/s to Mbps` | 8.388608 Mbps |
+| `1 GB at 100 Mbps to s` | 80 s |
+| `1 GiB at avg(80,120) Mbps to s` | 85.89934592 s |
+| `２ＧｉＢ按１６ＭｉＢ／ｓ转秒` | 128 s |
+| `8 Mbps for 1min30s to MB` | 90 MB |
+| `８兆比特每秒持续１分３０秒转兆字节` | 90 MB |
+| `1 GB over 80s to Mbps` | 100 Mbps |
+| `１吉字节用时８０秒转兆比特每秒` | 100 Mbps |
+
+A byte contains eight bits. `Mbps`, `Mb/s` and `Mbit/s` are megabits per
+second. `MB/s` and `MBps` are megabytes per second. For a size in bits,
+spell out `bit` as in `8 Mbit to MB`. A bare `Mb` is ambiguous and gives
+no conversion. `GB` uses powers of 1,000 and `GiB` uses powers of 1,024.
+
+Estimates assume a constant rate with no protocol overhead. They do not
+measure your connection or contact a server. Both inputs must be
+nonnegative. A divisor must be greater than zero. As with other
+conversions, **Enter** copies the number alone.
 
 ## Command mode
 
