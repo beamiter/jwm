@@ -2449,6 +2449,64 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GLib idle and timeout sources target the process-default context.
+    // Keep the lock through teardown so unrelated tests can still run in parallel.
+    static MAIN_CONTEXT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_command_palette_matches_music_shortcuts_and_chinese_keywords() {
+        use MusicCommand::*;
+
+        fn find_search(widget: &gtk::Widget) -> Option<gtk::SearchEntry> {
+            if let Some(search) = widget.downcast_ref::<gtk::SearchEntry>() {
+                return Some(search.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                if let Some(search) = find_search(&next) {
+                    return Some(search);
+                }
+                child = next.next_sibling();
+            }
+            None
+        }
+
+        gtk::init().expect("GTK display");
+        let owner = gtk::Window::new();
+        owner.present();
+        for (query, expected) in [
+            ("快捷键：Ｃｔｒｌ＋回车", Enqueue),
+            ("key:Ctrl 暂停", PlayPause),
+            ("均衡器", Effects),
+            ("重置音效", ResetEffects),
+        ] {
+            let commands = [ClearQueue, ResetEffects, Effects, PlayPause, Enqueue]
+                .map(MusicCommand::descriptor)
+                .to_vec();
+            let result = Rc::new(Cell::new(None));
+            let selected = result.clone();
+            jwm_content_ui::present_with_icons(&owner, commands, MusicCommand::icon, move |id| {
+                selected.set(Some(id));
+            });
+            let search = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter(|window| {
+                    window.widget_name() == "jwm-command-palette" && window.is_visible()
+                })
+                .find_map(|window| find_search(&window))
+                .expect("music command search");
+            search.set_text("key:Ctrl+");
+            search.emit_activate();
+            assert!(result.get().is_none());
+            search.set_text(query);
+            search.emit_activate();
+            assert!(result.get() == Some(expected), "{query}");
+        }
+        owner.close();
+    }
+
     fn queue_fixture(count: usize, current: usize, changed: Option<usize>) -> Vec<QueueEntry> {
         (0..count)
             .map(|index| QueueEntry {
@@ -2894,6 +2952,7 @@ mod tests {
 
     #[test]
     fn query_dispatch_idle_coalesces_and_does_not_duplicate_periodic_flush() {
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own default main context");
         let (jobs, requests) = mpsc::sync_channel(1);
@@ -2927,6 +2986,7 @@ mod tests {
     #[test]
     #[ignore = "paired GLib main-loop dispatch timing; not a display latency gate"]
     fn query_dispatch_idle_timing() {
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own default main context");
         let mut samples = [Vec::new(), Vec::new()];
@@ -2991,6 +3051,7 @@ mod tests {
     #[test]
     fn reply_pump_orders_replies_and_keeps_periodic_fallback_and_shutdown() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let (mut notify, receiver) = futures_channel::mpsc::channel(0);
@@ -3049,6 +3110,7 @@ mod tests {
     #[test]
     fn reply_pump_nested_context_does_not_reenter_or_lose_pending_work() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let (mut notify, receiver) = futures_channel::mpsc::channel(0);
@@ -3090,6 +3152,7 @@ mod tests {
     #[ignore = "local main-context delivery timing; no GUI or SQL timing claim"]
     fn reply_pump_delivery_timing() {
         use gtk::glib::ControlFlow::{Break, Continue};
+        let _serial = MAIN_CONTEXT_TEST.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().unwrap();
         let mut samples = [Vec::new(), Vec::new()];
