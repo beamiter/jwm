@@ -1,0 +1,91 @@
+#![allow(dead_code)]
+mod before;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    fs::File,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+};
+struct Counter;
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        COUNT.fetch_add(1, Relaxed);
+        BYTES.fetch_add(l.size() as u64, Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        COUNT.fetch_add(1, Relaxed);
+        BYTES.fetch_add(l.size() as u64, Relaxed);
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        COUNT.fetch_add(1, Relaxed);
+        BYTES.fetch_add(n as u64, Relaxed);
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+#[global_allocator]
+static ALLOC: Counter = Counter;
+fn reset() {
+    COUNT.store(0, Relaxed);
+    BYTES.store(0, Relaxed);
+}
+fn snapshot() -> (u64, u64) {
+    (COUNT.load(Relaxed), BYTES.load(Relaxed))
+}
+fn main() {
+    let no = AtomicBool::new(false);
+    for path in std::env::args().skip(1) {
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        for (name, w, h, step) in [
+            ("large", 1024, 1024, 1),
+            ("sampled", 3072, 3072, 4),
+            ("sparse", 4000, 3000, 32),
+        ] {
+            let (x, y) = (127, 91);
+            reset();
+            let a = before::read_region(
+                &file,
+                len,
+                before::Region {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    step,
+                },
+                &no,
+            )
+            .unwrap();
+            let old = snapshot();
+            reset();
+            let b = jwm_tiff_region::read_region(
+                &file,
+                len,
+                jwm_tiff_region::Region {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    step,
+                },
+                &no,
+            )
+            .unwrap();
+            let new = snapshot();
+            assert_eq!(
+                (a.width, a.height, a.rgba, a.bytes_read, a.blocks_decoded),
+                (b.width, b.height, b.rgba, b.bytes_read, b.blocks_decoded)
+            );
+            println!(
+                "{path} {name} blocks={} allocation requests/bytes {:?}->{:?}",
+                b.blocks_decoded, old, new
+            );
+        }
+    }
+}

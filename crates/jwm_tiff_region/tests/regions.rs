@@ -599,3 +599,87 @@ fn overview_geometry_covers_all_samples_once_and_refuses_excess_work() {
         Err(Error::Bounds)
     );
 }
+
+#[test]
+fn horizontal_predictor_odd_strips_and_late_corruption_preserve_exact_samples() {
+    use std::io::Cursor;
+    use tiff::{
+        decoder::Decoder,
+        encoder::{Compression, DeflateLevel, Predictor, TiffEncoder, colortype::RGB8},
+        tags::Tag,
+    };
+    let (w, h) = (259, 197);
+    let data: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).flat_map(move |x| pixel(x, y)))
+        .collect();
+    let no = AtomicBool::new(false);
+    for compression in [Compression::Lzw, Compression::Deflate(DeflateLevel::Fast)] {
+        let mut encoded = Cursor::new(Vec::new());
+        let mut writer = TiffEncoder::new(&mut encoded)
+            .unwrap()
+            .with_compression(compression)
+            .with_predictor(Predictor::Horizontal);
+        let mut image = writer.new_image::<RGB8>(w, h).unwrap();
+        image.rows_per_strip(19).unwrap();
+        image.write_data(&data).unwrap();
+        let mut bytes = encoded.into_inner();
+        let fx = Fixture::new(&bytes);
+        let mut file = File::open(&fx.0).unwrap();
+        file.seek(SeekFrom::Start(11)).unwrap();
+        for step in [1, 2, 8, 32, 128] {
+            for (x, y, width, height) in [(0, 0, w, h), (3, 17, 255, 180), (251, 188, 8, 9)] {
+                let region = Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                    step,
+                };
+                let got = read_region(&file, bytes.len() as u64, region, &no).unwrap();
+                assert_eq!(
+                    (got.width, got.height),
+                    (width.div_ceil(step), height.div_ceil(step))
+                );
+                for oy in 0..got.height {
+                    for ox in 0..got.width {
+                        let [r, g, b] = pixel(x + ox * step, y + oy * step);
+                        let offset = ((oy * got.width + ox) * 4) as usize;
+                        assert_eq!(&got.rgba[offset..offset + 4], &[r, g, b, 255]);
+                    }
+                }
+            }
+        }
+        assert_eq!(file.stream_position().unwrap(), 11);
+        if matches!(compression, Compression::Deflate(_)) {
+            let mut decoder = Decoder::new(Cursor::new(&bytes)).unwrap();
+            let offsets = decoder.get_tag_u64_vec(Tag::StripOffsets).unwrap();
+            drop(decoder);
+            // The previous decoded strip must not mask a failed next strip.
+            bytes[offsets[1] as usize..offsets[1] as usize + 2].fill(0);
+            let bad = Fixture::new(&bytes);
+            let f = File::open(&bad.0).unwrap();
+            let first = Region {
+                x: 0,
+                y: 0,
+                width: w,
+                height: 19,
+                step: 1,
+            };
+            assert!(read_region(&f, bytes.len() as u64, first, &no).is_ok());
+            let spanning = Region {
+                height: 38,
+                ..first
+            };
+            assert_eq!(
+                assess_region(&f, bytes.len() as u64, spanning, &no)
+                    .unwrap()
+                    .blocks,
+                2
+            );
+            assert_eq!(
+                read_region(&f, bytes.len() as u64, spanning, &no),
+                Err(Error::Decode)
+            );
+        }
+    }
+}

@@ -104,3 +104,66 @@ same partition plan and isolated region workers, without delaying the initial
 1:1 navigation. See the Viewer region rendering documentation for its
 absolute deadline, source checks and shared credit. The backend benchmark
 remains distinct from actual GUI acceptance.
+
+## Reused chunk buffer and packed-row projection (2026-12-27)
+
+The worker retains only one admitted RGB8 chunk buffer per region, validates
+the decoder's sample type, stride, plane count and extent before reuse, and
+uses the same complete chunk expansion as `read_chunk`. It converts the
+selected RGB samples to RGBA by bounded row slices. Cancellation checks remain
+at every block and output row. Directory validation, compressed-byte and
+native-byte admission, decoder limits, receipt counts, original lattice,
+isolated worker credit and source-version checks are unchanged.
+
+On Dot-owned Linux with Rust 1.92, exact source baseline
+`3753ba09b42c5627d5a3ff8e662264f085049649` and this implementation were compiled
+in the same release executable against the same locked tiff 0.11.3. An exploratory three-arm group and two groups with the final implementation,
+each with 24 measured regions per combination (two warmups each,
+permuted or alternating order; final two groups pinned to CPU 4), compared 8,003 × 4,001
+opaque RGB8 Deflate and uncompressed tiles, and LZW strips. All 1,080
+measured before/after pairs across the two candidate iterations (720 with
+the final allocation-growth guard) matched dimensions, every RGBA byte, source
+bytes read and decoded block counts. Representative final-group times
+(warm filesystem, File open excluded, not a Viewer frame measurement):
+
+| Native decode + projection | P50 before → after | P95 before → after |
+|---|---:|---:|
+| Deflate tiles, 1,024 × 1,024 | 3.00 → 2.35 ms | 3.71 → 2.83 ms |
+| Uncompressed tiles, 1,024 × 1,024 | 2.39 → 1.67 ms | 4.17 → 2.72 ms |
+| Uncompressed tiles, 3,072 × 3,072 at step 4 | 3.71 → 3.14 ms | 3.98 → 3.55 ms |
+
+Small-region tails varied; LZW is predominantly decompression-bound, with no
+stable latency gain. A separate instrumented allocator run for uncompressed
+tiles (x=127, y=91, 4,000 × 3,000 at step 32, 192 chunks) recorded 621→430
+allocation/reallocation calls and 37,887,558→335,430 **cumulative requested
+bytes** (about 113× less). This is not peak RSS, filesystem bytes, or a
+113× latency improvement. The equivalent sample pixels and read receipts
+were identical. An independent local differential also covered 4,680
+single-byte IFD/header/data mutations and three bounded requests, including
+2,343 successful decodes; all accepted pixels/read receipts or rejected
+error categories matched.
+
+To repeat the final pair and allocator measurements in a disposable checkout,
+copy the templates to separate example directories and supply the exact
+historical source (do not replace a working checkout's product files):
+
+```sh
+git fetch origin 3753ba09b42c5627d5a3ff8e662264f085049649
+cd crates/jwm_tiff_region
+mkdir -p examples/paired_local examples/alloc_local
+cp examples/region_reuse_pair.rs.in examples/paired_local/main.rs
+cp examples/region_reuse_alloc.rs.in examples/alloc_local/main.rs
+git show 3753ba09b42c5627d5a3ff8e662264f085049649:crates/jwm_tiff_region/src/lib.rs > examples/paired_local/before.rs
+cp examples/paired_local/before.rs examples/alloc_local/before.rs
+python3 examples/make_fixture.py /tmp/jwm-tiff-deflate-owned.tiff
+sed 's/tiles.append(zlib.compress(rgb.tobytes(), 1))/tiles.append(rgb.tobytes())/;s/(259, 3, 1, 8)/(259, 3, 1, 1)/' examples/make_fixture.py > /tmp/jwm-tiff-raw-fixture.py
+python3 /tmp/jwm-tiff-raw-fixture.py /tmp/jwm-tiff-raw-owned.tiff
+cargo build --locked --release --example paired_local
+taskset -c 4 target/release/examples/paired_local /tmp/jwm-tiff-deflate-owned.tiff /tmp/jwm-tiff-raw-owned.tiff
+cargo run --locked --release --example alloc_local -- /tmp/jwm-tiff-raw-owned.tiff
+```
+
+The templates also accept an independently generated 8,003 × 4,001 RGB8 LZW
+strip TIFF. Each workload refuses over-budget regions rather than changing
+the sample lattice. The allocator template deliberately measures requested
+bytes separately from latency.

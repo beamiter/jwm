@@ -13,7 +13,7 @@ use std::{
 };
 use tiff::{
     ColorType,
-    decoder::{ChunkType, Decoder, DecodingResult, Limits},
+    decoder::{ChunkType, Decoder, DecodingSampleType, Limits},
     tags::Tag,
 };
 
@@ -600,6 +600,7 @@ fn execute(
     }
     limit.set(MAX_READ);
     let mut rgba = vec![0; (w * h * 4) as usize];
+    let mut pixels = Vec::new();
     for &(by, iy, ey) in &ys {
         for &(bx, ix, ex) in &xs {
             check()?;
@@ -609,21 +610,45 @@ fn execute(
             if (cw, ch) != expected {
                 return Err(Error::Decode);
             }
-            let DecodingResult::U8(pixels) = decoder.read_chunk(index).map_err(err)? else {
+            // Reuse the tightly packed RGB8 block buffer only after the
+            // decoder confirms its exact sample type, extent and row layout.
+            // Both APIs use the same complete chunk expansion internally.
+            let layout = decoder.image_chunk_buffer_layout(index).map_err(err)?;
+            if layout.sample_type != Some(DecodingSampleType::U8) {
                 return Err(Error::Unsupported);
-            };
-            if pixels.len() != (cw * ch * 3) as usize {
+            }
+            let bytes = (cw * ch * 3) as usize;
+            if layout.len != bytes
+                || layout.row_stride.map(|stride| stride.get()) != Some((cw * 3) as usize)
+                || layout.planes != 1
+                || bytes as u64 > MAX_BLOCK_BYTES
+            {
                 return Err(Error::Decode);
             }
+            if pixels.capacity() < bytes {
+                // Avoid geometric growth beyond the admitted block size.
+                pixels = Vec::new();
+            }
+            pixels.resize(bytes, 0);
+            decoder.read_chunk_bytes(index, &mut pixels).map_err(err)?;
             for oy in iy..ey {
                 check()?;
                 let sy = y + oy * step - by * bh;
-                for ox in ix..ex {
-                    let sx = x + ox * step - bx * bw;
-                    let a = ((sy * cw + sx) * 3) as usize;
-                    let b = ((oy * w + ox) * 4) as usize;
-                    rgba[b..b + 3].copy_from_slice(&pixels[a..a + 3]);
-                    rgba[b + 3] = 255;
+                let sx = x + ix * step - bx * bw;
+                let a = ((sy * cw + sx) * 3) as usize;
+                let span = (((ex - ix - 1) * step + 1) * 3) as usize;
+                let b = ((oy * w + ix) * 4) as usize;
+                let count = (ex - ix) as usize;
+                let source = pixels[a..a + span].as_chunks::<3>().0;
+                let output = rgba[b..b + count * 4].as_chunks_mut::<4>().0;
+                if step == 1 {
+                    for (&[r, g, b], dest) in source.iter().zip(output) {
+                        *dest = [r, g, b, 255];
+                    }
+                } else {
+                    for (&[r, g, b], dest) in source.iter().step_by(step as usize).zip(output) {
+                        *dest = [r, g, b, 255];
+                    }
                 }
             }
         }
