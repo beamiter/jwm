@@ -4169,11 +4169,11 @@ impl WaylandCompositor {
             && !self.transition_active
             && !self.overview_active
             && !self.expose_active;
-        let (reflowed_scene, reflow_animating) = if reflow_enabled {
+        let (scene_for_draw, reflow_animating) = if reflow_enabled {
             let windows = &self.windows;
             let unmanaged = &self.unmanaged_windows;
             self.window_reflow
-                .resolve_scene(scene, std::time::Instant::now(), true, |win_id| {
+                .scene_for_draw(scene, std::time::Instant::now(), true, |win_id| {
                     is_auxiliary_window_id(win_id)
                         || unmanaged.contains(&win_id)
                         || windows.get(&win_id).is_none_or(|wt| {
@@ -4187,17 +4187,12 @@ impl WaylandCompositor {
                 })
         } else {
             self.window_reflow.clear();
-            (Vec::new(), false)
+            (std::borrow::Cow::Borrowed(scene), false)
         };
         if reflow_animating {
             self.needs_render = true;
             self.force_full_damage_next = true;
         }
-        let scene_for_draw: &[(u64, i32, i32, u32, u32)] = if reflow_enabled {
-            reflowed_scene.as_slice()
-        } else {
-            scene
-        };
         let visible_scene = &scene_for_draw[first_visible..];
         let terminal_clip = self.terminal_slide_clip.map(|(id, rect)| {
             let (x, y, w, h) = crate::backend::compositor_common::math::gl_scissor(

@@ -7622,11 +7622,11 @@ impl<C: CompositorConnection> Compositor<C> {
             && !self.transition_active()
             && !self.overview_active
             && !self.expose_active;
-        let (reflowed_scene, reflow_animating) = if reflow_enabled {
+        let (scene_for_draw, reflow_animating) = if reflow_enabled {
             let windows = &self.windows;
             let genie_active = &self.genie_active;
             self.window_reflow
-                .resolve_scene(scene, std::time::Instant::now(), true, |win| {
+                .scene_for_draw(scene, std::time::Instant::now(), true, |win| {
                     genie_active.iter().any(|g| g.x11_win == win)
                         || windows.get(&win).is_none_or(|wt| {
                             wt.is_fullscreen
@@ -7639,16 +7639,11 @@ impl<C: CompositorConnection> Compositor<C> {
                 })
         } else {
             self.window_reflow.clear();
-            (Vec::new(), false)
+            (std::borrow::Cow::Borrowed(scene), false)
         };
         if reflow_animating {
             self.needs_render = true;
         }
-        let scene_for_draw: &[(u32, i32, i32, u32, u32)] = if reflow_enabled {
-            reflowed_scene.as_slice()
-        } else {
-            scene
-        };
         let restoring_scene;
         let has_restoring = self
             .genie_active

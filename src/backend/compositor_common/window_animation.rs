@@ -295,6 +295,8 @@ impl<Id: Copy + Eq + std::hash::Hash> Default for WindowReflowTracker<Id> {
     }
 }
 
+type SceneWindow<Id> = (Id, i32, i32, u32, u32);
+
 impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
     /// Resolve animated window rectangles for `scene` at `now`.
     /// Returns `(animated_scene, any_animating)`.
@@ -303,8 +305,22 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
         scene: &[(Id, i32, i32, u32, u32)],
         now: std::time::Instant,
         motion_enabled: bool,
+        should_snap: impl FnMut(Id) -> bool,
+    ) -> (Vec<SceneWindow<Id>>, bool) {
+        let (resolved, active) = self.scene_for_draw(scene, now, motion_enabled, should_snap);
+        (resolved.into_owned(), active)
+    }
+
+    /// The compositor already owns a scene in stacking order. Borrow it
+    /// through idle wallpaper repaints and direct manipulation. Only the
+    /// first interpolated rectangle requires a private copy for this draw.
+    pub(crate) fn scene_for_draw<'a>(
+        &mut self,
+        scene: &'a [SceneWindow<Id>],
+        now: std::time::Instant,
+        motion_enabled: bool,
         mut should_snap: impl FnMut(Id) -> bool,
-    ) -> (Vec<(Id, i32, i32, u32, u32)>, bool) {
+    ) -> (std::borrow::Cow<'a, [SceneWindow<Id>]>, bool) {
         let running = self.is_animating();
         let dt = self.last_tick.replace(now).map_or(0.0, |last| {
             let elapsed = now.saturating_duration_since(last).as_secs_f32();
@@ -321,14 +337,13 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
         self.present.extend(scene.iter().map(|entry| entry.0));
         self.springs.retain(|id, _| self.present.contains(id));
 
-        let mut out = Vec::with_capacity(scene.len());
+        let mut out = std::borrow::Cow::Borrowed(scene);
         let mut any_animating = false;
 
-        for &(id, x, y, w, h) in scene {
+        for (i, &(id, x, y, w, h)) in scene.iter().enumerate() {
             let target = [x as f32, y as f32, w.max(1) as f32, h.max(1) as f32];
             if !motion_enabled || should_snap(id) {
                 self.springs.insert(id, (RectSpring::at(target), target));
-                out.push((id, x, y, w, h));
                 continue;
             }
             match self.springs.get_mut(&id) {
@@ -338,20 +353,17 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
                     let active = spring.is_animating(target);
                     any_animating |= active;
                     if active {
-                        out.push((
+                        out.to_mut()[i] = (
                             id,
                             cur[0].round() as i32,
                             cur[1].round() as i32,
                             cur[2].round().max(1.0) as u32,
                             cur[3].round().max(1.0) as u32,
-                        ));
-                    } else {
-                        out.push((id, x, y, w, h));
+                        );
                     }
                 }
                 None => {
                     self.springs.insert(id, (RectSpring::at(target), target));
-                    out.push((id, x, y, w, h));
                 }
             }
         }
@@ -630,6 +642,40 @@ mod tests {
         let mut guarded = RectSpring::at([f32::NAN, 0.0, -10.0, f32::INFINITY]);
         let next = guarded.advance([100.0, 50.0, 800.0, 600.0], f32::NAN, true);
         assert!(next.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn reflow_borrows_settled_frames_and_only_writes_the_interpolated_window() {
+        use std::{
+            borrow::Cow,
+            time::{Duration, Instant},
+        };
+        let mut tracker = WindowReflowTracker::<u64>::default();
+        let now = Instant::now();
+        let step = Duration::from_millis(16);
+        let mut scene = [
+            (1, 0, 0, 0, 28),
+            (2, 0, 28, 640, 480),
+            (3, 640, 28, 640, 480),
+        ];
+        for tick in 0..3 {
+            let (out, active) =
+                tracker.scene_for_draw(&scene, now + step * tick, true, |id| id == 1);
+            assert!(!active);
+            assert!(matches!(out, Cow::Borrowed(_)));
+            assert_eq!(&*out, &scene);
+        }
+        scene[1].3 = 320;
+        let (out, active) = tracker.scene_for_draw(&scene, now + step * 3, true, |id| id == 1);
+        assert!(active);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(out[0], scene[0]);
+        assert!(out[1].3 > scene[1].3 && out[1].3 < 640);
+        assert_eq!(out[2], scene[2]);
+        let (out, active) = tracker.scene_for_draw(&scene, now + step * 4, false, |_| false);
+        assert!(!active);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(&*out, &scene);
     }
 
     #[test]
