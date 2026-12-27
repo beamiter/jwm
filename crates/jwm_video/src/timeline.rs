@@ -2,6 +2,7 @@ use gtk::{glib, prelude::*};
 use jwm_video::{Engine, thumbnail::Thumbnailer};
 use std::{
     cell::{Cell, RefCell},
+    os::unix::net::UnixDatagram,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -40,6 +41,7 @@ pub struct Timeline {
     retry_on_motion: Cell<bool>,
     range_source: Rc<Cell<Option<u64>>>,
     validated: Cell<Instant>,
+    result_wake: RefCell<Option<glib::Source>>,
 }
 impl Timeline {
     pub fn install(
@@ -65,8 +67,17 @@ impl Timeline {
             .build();
         popover.set_can_target(false);
         popover.set_parent(scale);
+        // Socket creation is optional: retain the original timer if no
+        // private notification channel is available.
+        let (worker, receiver) = match wake_pair() {
+            Ok((sender, receiver)) => (
+                Thumbnailer::with_executable_and_wake("/proc/self/exe".into(), Some(sender))?,
+                Some(receiver),
+            ),
+            Err(_) => (Thumbnailer::new()?, None),
+        };
         let state = Rc::new(Self {
-            worker: RefCell::new(Thumbnailer::new()?),
+            worker: RefCell::new(worker),
             engine: engine.clone(),
             popover,
             picture,
@@ -78,7 +89,26 @@ impl Timeline {
             retry_on_motion: Cell::new(false),
             range_source,
             validated: Cell::new(Instant::now()),
+            result_wake: RefCell::new(None),
         });
+        if let Some(receiver) = receiver {
+            let weak = Rc::downgrade(&state);
+            let wake_scale = scale.downgrade();
+            if let Ok(source) =
+                watch_result(receiver, &glib::MainContext::default(), move |healthy| {
+                    let Some(state) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if healthy && let Some(scale) = wake_scale.upgrade() {
+                        state.result_ready(&scale);
+                        return glib::ControlFlow::Continue;
+                    }
+                    glib::ControlFlow::Break
+                })
+            {
+                state.result_wake.replace(Some(source));
+            }
+        }
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(&state);
         let motion_scale = scale.downgrade();
@@ -202,6 +232,24 @@ impl Timeline {
                 }
             }
         }
+        self.consume_result(target);
+    }
+
+    fn result_ready(self: &Rc<Self>, scale: &gtk::Scale) {
+        if !self.engine.is_local_source() {
+            self.hide();
+            return;
+        }
+        let Some(x) = self.hover.get() else { return };
+        // A notification is never authority to show a frame. Re-check range
+        // ownership and geometry just as the periodic path does, without
+        // changing the debounce or validation timers.
+        let target = self.target_at(scale, x);
+        self.sync_target(target);
+        self.consume_result(target);
+    }
+
+    fn consume_result(self: &Rc<Self>, target: Option<PreviewTarget>) {
         if let Some(result) = self.worker.borrow().poll(&self.engine) {
             match result {
                 Ok(frame) => {
@@ -254,6 +302,9 @@ impl Timeline {
     }
 
     pub fn shutdown(&self) {
+        if let Some(source) = self.result_wake.take() {
+            source.destroy();
+        }
         self.hide();
         self.worker.borrow_mut().shutdown();
         if self.popover.parent().is_some() {
@@ -262,9 +313,179 @@ impl Timeline {
     }
 }
 
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        if let Some(source) = self.result_wake.take() {
+            source.destroy();
+        }
+    }
+}
+
+fn wake_pair() -> std::io::Result<(UnixDatagram, UnixDatagram)> {
+    let (sender, receiver) = UnixDatagram::pair()?;
+    sender.set_nonblocking(true)?;
+    receiver.set_nonblocking(true)?;
+    Ok((sender, receiver))
+}
+
+fn watch_result(
+    receiver: UnixDatagram,
+    context: &glib::MainContext,
+    ready: impl Fn(bool) -> glib::ControlFlow + 'static,
+) -> Result<glib::Source, glib::Error> {
+    use glib::IOCondition as IO;
+    use gtk::gio;
+    let socket = gio::Socket::from_fd(receiver.into())?;
+    socket.set_blocking(false);
+    let source = gio::prelude::SocketExtManual::create_source(
+        &socket,
+        IO::IN | IO::HUP | IO::ERR | IO::NVAL,
+        gio::Cancellable::NONE,
+        Some("video-thumbnail-result"),
+        glib::Priority::DEFAULT,
+        move |socket, condition| {
+            if condition.intersects(IO::HUP | IO::ERR | IO::NVAL) {
+                return ready(false);
+            }
+            // Limit work per dispatch even if a producer is unexpectedly fast.
+            // Drain before polling: a concurrent publication is either visible
+            // in the mailbox or leaves its own hint for the next iteration.
+            let mut byte = [0; 1];
+            for _ in 0..64 {
+                match socket.receive(&mut byte, gio::Cancellable::NONE) {
+                    Ok(_) => {}
+                    Err(error) if error.matches(gio::IOErrorEnum::WouldBlock) => break,
+                    Err(_) => return ready(false),
+                }
+            }
+            ready(true)
+        },
+    );
+    source.attach(Some(context));
+    Ok(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_hint_is_bounded_coalesced_and_removable() {
+        let context = glib::MainContext::new();
+        let _guard = context.acquire().expect("own test GLib context");
+        let (sender, receiver) = wake_pair().unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let sink = calls.clone();
+        let source = watch_result(receiver, &context, move |healthy| {
+            assert!(healthy);
+            sink.set(sink.get() + 1);
+            glib::ControlFlow::Continue
+        })
+        .unwrap();
+        for _ in 0..64 {
+            assert_eq!(sender.send(&[1]).unwrap(), 1);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.get() == 0 {
+            assert!(Instant::now() < deadline);
+            context.iteration(false);
+        }
+        assert_eq!(calls.get(), 1);
+        for _ in 0..4 {
+            context.iteration(false);
+        }
+        assert_eq!(calls.get(), 1);
+        sender.send(&[1]).unwrap();
+        while calls.get() == 1 {
+            assert!(Instant::now() < deadline);
+            context.iteration(false);
+        }
+        assert_eq!(calls.get(), 2);
+        source.destroy();
+        drop(source);
+        assert!(sender.send(&[1]).is_err());
+        for _ in 0..4 {
+            context.iteration(false);
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    #[ignore = "wall-clock paired GLib result-delivery diagnostic, not full preview latency"]
+    fn compare_result_delivery_latency() {
+        use std::sync::{Arc, Mutex};
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().expect("own test GLib context");
+        let measure = |phase: u64, active: bool| {
+            let (sender, receiver) = wake_pair().unwrap();
+            let mailbox = Arc::new(Mutex::new(None::<Instant>));
+            let observed = Rc::new(Cell::new(None::<Duration>));
+            let consume = {
+                let mailbox = mailbox.clone();
+                let observed = observed.clone();
+                Rc::new(move || {
+                    if let Some(published) = mailbox.lock().unwrap().take() {
+                        assert!(observed.get().is_none());
+                        observed.set(Some(published.elapsed()));
+                    }
+                })
+            };
+            let periodic = {
+                let consume = consume.clone();
+                glib::timeout_add_local(Duration::from_millis(40), move || {
+                    consume();
+                    glib::ControlFlow::Continue
+                })
+            };
+            let mut receiver = Some(receiver);
+            let source = active.then(|| {
+                let consume = consume.clone();
+                watch_result(receiver.take().unwrap(), &context, move |healthy| {
+                    assert!(healthy);
+                    consume();
+                    glib::ControlFlow::Continue
+                })
+                .unwrap()
+            });
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(phase));
+                *mailbox.lock().unwrap() = Some(Instant::now());
+                assert_eq!(sender.send(&[1]).unwrap(), 1);
+                sender
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while observed.get().is_none() {
+                assert!(Instant::now() < deadline);
+                // The existing 40-ms periodic source also bounds the wait.
+                context.iteration(true);
+            }
+            drop(worker.join().unwrap());
+            drop(receiver);
+            periodic.remove();
+            if let Some(source) = source {
+                source.destroy();
+            }
+            observed.get().unwrap().as_secs_f64() * 1000.
+        };
+        for rep in 0..12 {
+            for phase in [1, 8, 16, 24, 32, 39] {
+                let (before, after) = if rep % 2 == 0 {
+                    (measure(phase, false), measure(phase, true))
+                } else {
+                    let after = measure(phase, true);
+                    (measure(phase, false), after)
+                };
+                println!(
+                    "VIDEO_RESULT_WAKE rep={rep} phase={phase} baseline={before:.6} candidate={after:.6}"
+                );
+                if rep < 4 {
+                    let a = measure(phase, false);
+                    let b = measure(phase, false);
+                    println!("VIDEO_RESULT_WAKE_AA rep={rep} phase={phase} a={a:.6} b={b:.6}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn preview_key_tracks_quantized_time_source_and_range() {

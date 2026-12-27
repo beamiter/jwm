@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     io::{Read, Write},
-    os::unix::process::CommandExt,
+    os::unix::{net::UnixDatagram, process::CommandExt},
     process::{Command, Stdio},
     sync::Condvar,
     thread::{self, JoinHandle},
@@ -53,6 +53,7 @@ struct Shared {
     wake: Condvar,
     epoch: AtomicU64,
     closed: AtomicBool,
+    result_wake: Option<UnixDatagram>,
 }
 pub struct Thumbnailer {
     shared: Arc<Shared>,
@@ -95,13 +96,21 @@ fn publish(shared: &Shared, request: &Request, frame: Result<Thumbnail, String>)
         return;
     }
     let mut mailbox = shared.mailbox.lock().unwrap();
-    if !mailbox.closed {
+    if !mailbox.closed && shared.epoch.load(Ordering::Acquire) == request.epoch {
+        let notify = mailbox.result.is_none();
         mailbox.result = Some(ResultFrame {
             epoch: request.epoch,
             id: request.selection.id,
             version: request.selection.version,
             frame,
         });
+        drop(mailbox);
+        // The mailbox remains authoritative; a datagram is only a wake hint.
+        // A full socket already has a pending hint, and the old timer is the
+        // fallback for any other notification failure.
+        if notify && let Some(wake) = &shared.result_wake {
+            let _ = wake.send(&[1]);
+        }
     }
 }
 impl Thumbnailer {
@@ -109,11 +118,24 @@ impl Thumbnailer {
         Self::with_executable(PathBuf::from("/proc/self/exe"))
     }
     pub fn with_executable(executable: PathBuf) -> Result<Self, String> {
+        Self::with_executable_and_wake(executable, None)
+    }
+
+    /// Optional nonblocking result notification. The receiver still has to
+    /// poll with the current engine; it carries no frame or source identity.
+    pub fn with_executable_and_wake(
+        executable: PathBuf,
+        result_wake: Option<UnixDatagram>,
+    ) -> Result<Self, String> {
+        if let Some(wake) = &result_wake {
+            wake.set_nonblocking(true).map_err(|e| e.to_string())?;
+        }
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox::default()),
             wake: Condvar::new(),
             epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            result_wake,
         });
         let worker = shared.clone();
         let thread = thread::Builder::new()
@@ -574,4 +596,87 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
     })();
     let _ = pipeline.set_state(gst::State::Null);
     result
+}
+
+#[cfg(test)]
+mod result_wake_tests {
+    use super::*;
+
+    #[test]
+    fn notification_tracks_mailbox_not_stale_epochs_or_closed_receiver() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let shared = Shared {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake: Condvar::new(),
+            epoch: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            result_wake: Some(sender),
+        };
+        let file = File::open("/dev/null").unwrap();
+        let mut request = Request {
+            epoch: 1,
+            selection: Selection {
+                id: 17,
+                path: PathBuf::from("/dev/null"),
+                version: FileVersion::from(&file.metadata().unwrap()),
+                stamp: Vec::new(),
+                file,
+            },
+            seconds: 1.,
+            validation: false,
+        };
+        let mut byte = [0; 1];
+        let empty = |receiver: &UnixDatagram| {
+            assert_eq!(
+                receiver.recv(&mut [0; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
+        publish(&shared, &request, Err("first".into()));
+        assert_eq!(receiver.recv(&mut byte).unwrap(), 1);
+        publish(&shared, &request, Err("latest".into()));
+        empty(&receiver);
+        assert_eq!(
+            shared
+                .mailbox
+                .lock()
+                .unwrap()
+                .result
+                .take()
+                .unwrap()
+                .frame
+                .unwrap_err(),
+            "latest"
+        );
+        shared.epoch.store(2, Ordering::Release);
+        publish(&shared, &request, Err("stale".into()));
+        empty(&receiver);
+        assert!(shared.mailbox.lock().unwrap().result.is_none());
+        request.epoch = 2;
+        publish(&shared, &request, Err("current".into()));
+        assert_eq!(receiver.recv(&mut byte).unwrap(), 1);
+        let frame = shared.mailbox.lock().unwrap().result.take().unwrap();
+        assert_eq!((frame.epoch, frame.id), (2, 17));
+        assert_eq!(frame.frame.unwrap_err(), "current");
+        // A reader disappearing must not prevent fallback polling.
+        drop(receiver);
+        publish(&shared, &request, Err("fallback".into()));
+        assert_eq!(
+            shared
+                .mailbox
+                .lock()
+                .unwrap()
+                .result
+                .take()
+                .unwrap()
+                .frame
+                .unwrap_err(),
+            "fallback"
+        );
+        shared.mailbox.lock().unwrap().closed = true;
+        publish(&shared, &request, Err("closed".into()));
+        assert!(shared.mailbox.lock().unwrap().result.is_none());
+    }
 }

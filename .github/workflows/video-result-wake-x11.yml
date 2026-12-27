@@ -1,0 +1,140 @@
+name: Video thumbnail result-wake paired X11 latency
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/video-result-wake-x11.yml'
+      - 'crates/jwm_video/src/thumbnail.rs'
+      - 'crates/jwm_video/src/timeline.rs'
+      - 'crates/jwm_video/tests/gtk-thumbnails.py'
+      - 'crates/jwm_video/tests/thumbnails.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  calibrated-x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.92.0"
+      GIO_USE_VFS: local
+      GSK_RENDERER: cairo
+      BASELINE_SHA: bf7c4485c12942995306a864d34f5e76ad6927c1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: hover-baseline
+          persist-credentials: false
+      - name: Install GTK, GStreamer and isolated desktop dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg xvfb xauth xdotool xclip dbus-x11 \
+            desktop-file-utils python3-pyatspi python3-pil at-spi2-core gir1.2-gdkpixbuf-2.0 imagemagick x11-utils openssl
+      - name: Select fixed app compiler
+        run: rustup toolchain install 1.92.0 --profile minimal
+      - name: Verify revisions and build both players
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C hover-baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          mkdir -p artifacts/video-result-wake
+          cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video \
+            --target-dir "$RUNNER_TEMP/video-candidate" timeline::tests::preview_key_tracks_quantized_time_source_and_range -- --exact \
+            2>&1 | tee artifacts/video-result-wake/key-test.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' artifacts/video-result-wake/key-test.log
+          cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video \
+            --target-dir "$RUNNER_TEMP/video-candidate" timeline::tests::result_hint_is_bounded_coalesced_and_removable -- --exact \
+            2>&1 | tee artifacts/video-result-wake/wake-test.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' artifacts/video-result-wake/wake-test.log
+          cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --lib \
+            --target-dir "$RUNNER_TEMP/video-candidate" thumbnail::result_wake_tests::notification_tracks_mailbox_not_stale_epochs_or_closed_receiver -- --exact \
+            2>&1 | tee artifacts/video-result-wake/mailbox-test.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' artifacts/video-result-wake/mailbox-test.log
+          cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video \
+            --target-dir "$RUNNER_TEMP/video-candidate" timeline::tests::compare_result_delivery_latency -- --exact --ignored --nocapture \
+            2>&1 | tee artifacts/video-result-wake/wake-stage.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' artifacts/video-result-wake/wake-stage.log
+          dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --test thumbnails \
+            --target-dir "$RUNNER_TEMP/video-candidate" -- --ignored --nocapture \
+            2>&1 | tee artifacts/video-result-wake/worker.log
+          grep -F 'THUMBNAIL_RESULT_WAKE real red frame published before notification' artifacts/video-result-wake/worker.log
+          cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video --target-dir "$RUNNER_TEMP/video-candidate"
+          cargo build --locked --manifest-path hover-baseline/crates/jwm_video/Cargo.toml --bin jwm-video --target-dir "$RUNNER_TEMP/video-baseline"
+          sha256sum "$RUNNER_TEMP/video-candidate/debug/jwm-video" "$RUNNER_TEMP/video-baseline/debug/jwm-video" \
+            | tee artifacts/video-result-wake/binaries.sha256
+          if cmp -s "$RUNNER_TEMP/video-candidate/debug/jwm-video" "$RUNNER_TEMP/video-baseline/debug/jwm-video"; then
+            echo "Expected distinct before/after binaries" >&2
+            exit 1
+          fi
+      - name: Observe five matched calibrated pairs with alternating order
+        run: |
+          set -euo pipefail
+          for trial in 1 2 3 4 5; do
+            if (( trial % 2 )); then arms=(baseline candidate); else arms=(candidate baseline); fi
+            for arm in "${arms[@]}"; do
+              out="$GITHUB_WORKSPACE/artifacts/video-result-wake/$trial-$arm"
+              mkdir -p "$out"
+              JWM_VIDEO_THUMB_GUI_EVIDENCE="$out" /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py \
+                --binary "$RUNNER_TEMP/video-$arm/debug/jwm-video" 2>&1 | tee "$out/driver.log"
+            done
+          done
+          python3 - <<'PY'
+          import ast, pathlib, re, statistics
+          root = pathlib.Path("artifacts/video-result-wake")
+          source_hashes, output = set(), {"baseline": [], "candidate": []}
+          for trial in range(1, 6):
+              calibrated_pairs = {}
+              for arm in output:
+                  log = (root / f"{trial}-{arm}" / "driver.log").read_text()
+                  source = re.findall(r"^TIMELINE_SOURCE_SHA256 ([0-9a-f]{64})$", log, re.M)
+                  result = re.findall(r"^TIMELINE_COMPARISON during_motion=([01]) (.+)$", log, re.M)
+                  cadence = re.findall(r"^TIMELINE_COMPARISON_INPUT count=120 max_gap_ms=([0-9.]+) span_ms=([0-9.]+)$", log, re.M)
+                  assert len(source) == len(result) == len(cadence) == 1, (trial, arm)
+                  gap, span = map(float, cadence[0])
+                  assert 0 < gap < 120 and 0 < span <= 119 * gap + .12, (trial, arm)
+                  calibration = re.findall(r"^TIMELINE_JITTER_CALIBRATION (.+)$", log, re.M)
+                  assert len(calibration) == 1, (trial, arm)
+                  points = ast.literal_eval(calibration[0])[-2:]
+                  assert len(points) == 2 and points[0][2] == points[1][2], (trial, arm)
+                  calibrated_pairs[arm] = points
+                  source_hashes.add(source[0])
+                  active = result[0][0] == "1"
+                  assert active, (trial, arm)
+                  numbers = dict(re.findall(r"([a-z_]+)=([0-9.]+)", result[0][1]))
+                  times = {key: float(value) for key, value in numbers.items()}
+                  stationary = re.findall(r"^TIMELINE_STATIONARY caption_ms=([0-9.]+) pixels_observed_ms=([0-9.]+)$", log, re.M)
+                  assert len(stationary) == 1, (trial, arm)
+                  times["stationary_caption_ms"], times["stationary_pixels_observed_ms"] = map(float, stationary[0])
+                  assert 0 < times["stationary_caption_ms"] <= times["stationary_pixels_observed_ms"]
+                  assert 0 < times["caption_ms"] <= times["pixels_observed_ms"], (trial, arm)
+                  if not active:
+                      assert 0 <= times["idle_caption_ms"] <= times["idle_pixels_observed_ms"], (trial, arm)
+                      for key in ("caption_ms", "pixels_observed_ms"):
+                          assert abs(times[key] - times["idle_" + key] - span) < .004, (trial, arm, key)
+                  output[arm].append((active, times))
+              assert calibrated_pairs["baseline"] == calibrated_pairs["candidate"], (trial, calibrated_pairs)
+          assert len(source_hashes) == 1, "fixture content differs"
+          for arm, results in output.items():
+              visible = sum(active for active, _ in results)
+              caption = statistics.median(x["caption_ms"] for _, x in results)
+              pixels = statistics.median(x["pixels_observed_ms"] for _, x in results)
+              print(f"{arm}: in-motion observation {visible}/5; first-input caption median_ms={caption}; first-input pixel observation median_ms={pixels}; samples={results}")
+          for key in ("caption_ms", "pixels_observed_ms", "stationary_caption_ms", "stationary_pixels_observed_ms"):
+              print(f"{key}: baseline_p50={statistics.median(x[1][key] for x in output['baseline']):.3f} baseline_p95={max(x[1][key] for x in output['baseline']):.3f} candidate_p50={statistics.median(x[1][key] for x in output['candidate']):.3f} candidate_p95={max(x[1][key] for x in output['candidate']):.3f}")
+              ratios = [old[1][key] / new[1][key] for old, new in zip(output["baseline"], output["candidate"])]
+              print(f"first-input {key}: median paired ratio={statistics.median(ratios):.3f}; ratios={ratios}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
+        if: always()
+        with:
+          name: video-result-wake-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/video-result-wake
+          if-no-files-found: ignore

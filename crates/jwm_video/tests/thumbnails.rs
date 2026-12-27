@@ -182,9 +182,22 @@ fn pinned_worker_real_tiles_latest_request_and_source_guard() {
     assert!(selected.is_some());
     assert_eq!(audio, 0);
     let before = engine.position();
-    let mut worker = Thumbnailer::with_executable(env!("CARGO_BIN_EXE_jwm-video").into()).unwrap();
+    let (wake, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut worker =
+        Thumbnailer::with_executable_and_wake(env!("CARGO_BIN_EXE_jwm-video").into(), Some(wake))
+            .unwrap();
     worker.request(&engine, 1.).unwrap();
-    let red = preview(&worker, &engine);
+    // The worker must publish a real frame before waking the consumer.
+    let mut hint = [0];
+    assert_eq!(receiver.recv(&mut hint).unwrap(), 1);
+    let red = worker
+        .poll(&engine)
+        .expect("published before notification")
+        .unwrap();
+    println!("THUMBNAIL_RESULT_WAKE real red frame published before notification");
     assert_eq!((red.width, red.height), (160, 90));
     assert_eq!(red.rgba.len(), 57600);
     assert!((red.actual_seconds - 1.).abs() < 0.04);

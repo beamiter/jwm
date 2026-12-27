@@ -179,10 +179,13 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
         subprocess.run(["xdotool","mousemove","0","0"],check=True);baseline=desktop_blue("before")
         assert_unchanged("before hover")
         replacement=root/"replacement-launcher";replacement.write_text("#!/bin/sh\ntouch '"+str(root/"wrong-image")+"'\nexit 1\n");replacement.chmod(0o700);os.replace(replacement,launcher)
+        stationary_started = time.monotonic_ns()
         move(.75)
         wait(lambda:any(n.name.startswith("Preview 00:03.") for n in nodes()))
         preview_named_at = time.monotonic_ns()
         shown = desktop_blue("hover-blue")
+        print(f"TIMELINE_STATIONARY caption_ms={(preview_named_at-stationary_started)/1e6:.3f} "
+              f"pixels_observed_ms={(time.monotonic_ns()-stationary_started)/1e6:.3f}", flush=True)
         print(f"TIMELINE_PREVIEW_NAME_TO_SCREENSHOT_MS {(time.monotonic_ns()-preview_named_at)/1e6:.3f}", flush=True)
         try:
             assert shown[0]-baseline[0]>10_000 and shown[1]>50_000,(baseline,shown)
