@@ -588,8 +588,15 @@ impl Library {
         let sql = if terms.is_empty() {
             format!("SELECT {columns} FROM tracks t ORDER BY t.path LIMIT ?2")
         } else {
+            // Keep the bounded sorter narrow. Resolve the complete payload only
+            // for winners, in this same SQLite statement and read snapshot.
+            // Path breaks rank ties *before* LIMIT. Repeat the order outside:
+            // a join is not required to preserve the subquery's order.
             format!(
-                "SELECT {columns} FROM search JOIN tracks t ON t.id=search.rowid WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2"
+                "SELECT {columns} FROM
+                 (SELECT t.id,rank AS score,t.path FROM search JOIN tracks t ON t.id=search.rowid
+                  WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2) AS hits
+                 JOIN tracks t ON t.id=hits.id ORDER BY hits.score,hits.path"
             )
         };
         let mut statement = self.connection.prepare(&sql)?;
@@ -1112,6 +1119,59 @@ mod tests {
                 .success()
         );
     }
+    #[test]
+    fn ranked_search_matches_original_payload_and_order_across_cutoff_ties() {
+        let mut library = Library::open(Path::new(":memory:")).unwrap();
+        let db = &library.connection;
+        // Larger rowids have earlier paths. Some titles repeat the term to
+        // produce a different score. The same ranks straddle every small cap.
+        db.execute_batch(
+            "INSERT INTO roots VALUES(1,'/music');
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<320)
+             INSERT INTO tracks
+             SELECT i,1,printf('/music/%04d.wav',321-i),'v1',
+                    CASE WHEN i%7=0 THEN 'Song Song' ELSE 'Song' END,
+                    '歌手',printf('Album %04d',i),CASE WHEN i%3=0 THEN NULL ELSE i*0.25 END
+             FROM ids;",
+        )
+        .unwrap();
+        let mut original = db
+            .prepare(
+                "SELECT t.path,t.title,t.artist,t.album,t.duration
+                 FROM search JOIN tracks t ON t.id=search.rowid
+                 WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2",
+            )
+            .unwrap();
+        for terms in [r#""Song""#, r#""歌手" AND "Song""#, r#""missing""#] {
+            for limit in [1, 7, 50, 200] {
+                let expected = original
+                    .query_map(params![terms, limit], |row| {
+                        Ok(Track {
+                            path: row.get(0)?,
+                            title: row.get(1)?,
+                            artist: row.get(2)?,
+                            album: row.get(3)?,
+                            duration_seconds: row.get(4)?,
+                        })
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(library.search_sql(terms, limit).unwrap(), expected);
+            }
+        }
+        drop(original);
+        assert_eq!(library.search("", 0).unwrap()[0].path, "/music/0001.wav");
+        assert_eq!(library.search("Song", 500).unwrap().len(), 200);
+        assert!(
+            library
+                .search_while_current("Song", 50, || false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(library.search("Song", 50).unwrap().len(), 50);
+    }
+
     #[test]
     fn search_snapshot_rejects_same_visible_rows_after_identity_commit() {
         let root =
