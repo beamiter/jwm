@@ -1501,10 +1501,76 @@ mod tests {
         assert_eq!(jwm.state.clients[key].state.tags, 1);
     }
 
+    fn launcher_window_ids(
+        windows: &[crate::jwm::features::launcher::WindowEntry],
+        query: &str,
+    ) -> Vec<u64> {
+        use crate::jwm::features::launcher::{LauncherRow, parse_query, rank_rows};
+        let mut ids: Vec<_> = rank_rows(&parse_query(query), &[], windows)
+            .into_iter()
+            .map(|row| match row {
+                LauncherRow::Window(index) => windows[index].id,
+                _ => panic!("unexpected non-window result"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn focused_window_search_follows_input_focus_across_monitors() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        let first = attach_window(&mut jwm, left, 41);
+        let peer = attach_window(&mut jwm, left, 42);
+        let second = attach_window(&mut jwm, right, 43);
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[left].sel = Some(first);
+        jwm.state.monitors[right].sel = Some(second);
+        jwm.state.clients[peer].state.is_urgent = true;
+        let results =
+            |jwm: &Jwm, query: &str| launcher_window_ids(&jwm.launcher_window_snapshot(), query);
+        assert_eq!(results(&jwm, "/IS:FOCUSED"), [41]);
+        assert_eq!(results(&jwm, "窗口：状态：聚焦、紧急"), [41, 42]);
+        assert_eq!(results(&jwm, "/-is:focused tag:current"), [42, 43]);
+        assert_eq!(results(&jwm, "/-is:focussed,urgent"), [43]);
+        assert!(results(&jwm, "/is:focused screen:other").is_empty());
+
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "is:focused".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let selected = |jwm: &Jwm| {
+            let grid = jwm.features.system_ui.tags_overview().unwrap();
+            assert_eq!(grid.workspace_heading(), "1 workspace");
+            grid.targets[grid.selected].0
+        };
+        assert_eq!(selected(&jwm), left);
+        jwm.state.sel_mon = Some(right);
+        jwm.refresh_tags_overview();
+        assert_eq!(selected(&jwm), right);
+        assert_eq!(results(&jwm, "窗口：状态：焦点"), [43]);
+        jwm.state.monitors[right].sel = None;
+        jwm.refresh_tags_overview();
+        assert!(
+            !jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .has_workspace_match()
+        );
+        assert!(results(&jwm, "/is:focused").is_empty());
+        assert_eq!(results(&jwm, "/-is:focused"), [41, 42, 43]);
+    }
+
     #[test]
     fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
         use crate::backend::common_define::Mods;
-        use crate::jwm::features::launcher::{LauncherRow, WindowEntry, parse_query, rank_rows};
 
         let mut backend = LockSpyBackend::new();
         let mut jwm = jwm_on_two_monitors(&mut backend);
@@ -1520,22 +1586,20 @@ mod tests {
             state.is_sticky = id == 43;
         }
         let snapshot = jwm.launcher_window_snapshot();
-        let results = |windows: &[WindowEntry], query: &str| {
-            let mut ids: Vec<_> = rank_rows(&parse_query(query), &[], windows)
-                .into_iter()
-                .map(|row| match row {
-                    LauncherRow::Window(index) => windows[index].id,
-                    _ => panic!("unexpected non-window result"),
-                })
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
-        assert_eq!(results(&snapshot, "/tag:other"), [41]);
-        assert_eq!(results(&snapshot, "/tag:current is:minimized"), [42, 43]);
-        assert_eq!(results(&snapshot, "窗口：工作区：当前 屏幕：其他"), [42]);
-        assert_eq!(results(&snapshot, "/-tag:other is:sticky"), [43]);
-        assert!(results(&snapshot, "/tag:current is:visible").is_empty());
+        assert_eq!(launcher_window_ids(&snapshot, "/tag:other"), [41]);
+        assert_eq!(
+            launcher_window_ids(&snapshot, "/tag:current is:minimized"),
+            [42, 43]
+        );
+        assert_eq!(
+            launcher_window_ids(&snapshot, "窗口：工作区：当前 屏幕：其他"),
+            [42]
+        );
+        assert_eq!(
+            launcher_window_ids(&snapshot, "/-tag:other is:sticky"),
+            [43]
+        );
+        assert!(launcher_window_ids(&snapshot, "/tag:current is:visible").is_empty());
 
         jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
             .unwrap();
@@ -1549,9 +1613,9 @@ mod tests {
         // Neither minimized window becomes visible when the views change.
         // A fresh snapshot must still pick up the new membership.
         jwm.state.monitors[right].tag_set = [1; 2];
-        assert_eq!(results(&snapshot, "/tag:current"), [42, 43]);
+        assert_eq!(launcher_window_ids(&snapshot, "/tag:current"), [42, 43]);
         assert_eq!(
-            results(&jwm.launcher_window_snapshot(), "/tag:current"),
+            launcher_window_ids(&jwm.launcher_window_snapshot(), "/tag:current"),
             [43]
         );
         jwm.refresh_tags_overview();

@@ -15,6 +15,7 @@ bitflags::bitflags! {
         const URGENT = 1 << 4;
         // A minimized window can belong to the current view without being visible.
         const ON_ACTIVE_TAG = 1 << 5;
+        const FOCUSED = 1 << 6;
     }
 }
 
@@ -64,7 +65,13 @@ impl Jwm {
             None
         };
         let (target, number) = destination.unwrap_or((owner, monitor.num));
-        let flags = WindowFlags::for_view(state, monitor.get_active_tags());
+        let mut flags = WindowFlags::for_view(state, monitor.get_active_tags());
+        // Every monitor remembers a selection. Only the selected monitor
+        // owns input focus, regardless of a scratchpad's reveal destination.
+        flags.set(
+            WindowFlags::FOCUSED,
+            self.state.sel_mon == Some(owner) && monitor.sel == Some(key),
+        );
         Some(Location {
             tag_mask: if state.is_sticky {
                 all_tags
@@ -132,6 +139,7 @@ const STATES: &[(&str, &str, Choice)] = {
         ("minimized", "最小化", Minimized),
         ("maximized", "最大化", Flag(WindowFlags::MAXIMIZED, true)),
         ("fullscreen", "全屏", Flag(WindowFlags::FULLSCREEN, true)),
+        ("focused", "聚焦", Flag(WindowFlags::FOCUSED, true)),
         ("pip", "画中画", Flag(WindowFlags::PIP, true)),
         ("sticky", "粘滞", Sticky),
     ]
@@ -271,6 +279,7 @@ impl Choice {
                 let value = match value {
                     "minimised" => "minimized",
                     "maximised" => "maximized",
+                    "focussed" | "焦点" => "focused",
                     "黏滞" => "粘滞",
                     other => other,
                 };

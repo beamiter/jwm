@@ -226,7 +226,13 @@ mod tests {
         }
         for (input, alternatives) in [
             ("is:m", "Try is:minimized   or is:maximized"),
-            ("title:notes -is:f", "Try -is:floating   or -is:fullscreen"),
+            (
+                "title:notes -is:f",
+                "Try -is:floating   or -is:fullscreen   or -is:focused",
+            ),
+            ("-is:urgent,fo", "Try -is:urgent,focused"),
+            ("状态：紧急、聚", "Try 状态：紧急、聚焦"),
+            ("is:焦点,f", "Try is:焦点,floating   or is:焦点,fullscreen"),
             ("状态：最", "Try 状态：最小化   or 状态：最大化"),
             ("-状态：画", "Try -状态：画中画"),
             ("-屏幕：当", "Try -屏幕：当前"),
@@ -267,6 +273,7 @@ mod tests {
             "class:editor -is:minimized",
             "tag:1,2 -is:urgent,sticky screen:current,2",
             "tag:current,1-2 -标签：其他",
+            "is:focused -状态：聚焦",
             r#""is:urgent,""#,
             "tag:3",
             "screen:0",
@@ -356,6 +363,10 @@ mod tests {
             ("-tag:current", false),
             ("tag:other", false),
             ("tag:current tag:other", false),
+            ("is:focused", false),
+            ("is:urgent,focused", true),
+            ("－状态：聚焦", true),
+            ("-is:focused,urgent", false),
             ("工作区：１、３ 屏幕：当前，１２ 状态：平铺、最大化", true),
             ("tag:2,4 tag:3 is:tiled,hidden", false),
             ("tag:1,2 tag:1", false),
@@ -415,6 +426,9 @@ mod tests {
         for term in [
             "is:urgent,",
             "is:urgent,unknown",
+            "is:focused,",
+            "is:urgent,focuse",
+            "状态：紧急、聚",
             "is:hidden,,visible",
             "状态：紧急， 最小化",
             "tag:,2",

@@ -163,6 +163,18 @@ Full-width digits work too. Group counts and cycling within an application
 follow the same conditions. If a highlighted window changes state and
 stops matching, releasing the modifier keeps the original focus.
 
+Type `-is:focused` or `－状态：聚焦` to skip the window you are working in.
+For example, `class:editor -is:focused` finds your other editor windows.
+`is:focused` matches only the window with input focus on the selected
+screen. Moving the switcher highlight leaves this focus in place until
+you confirm. Other screens may remember a selection but it will not
+match. With no focused window, `is:focused` returns no results.
+
+Use `is:focused,urgent` or `状态：聚焦、紧急` for the focused window and
+any windows that need attention. The same filters work within the
+existing lists in Exposé, the workspace overview and the launcher
+(for example, `/-is:focused tag:current`).
+
 Use `tag:current is:minimized` or `工作区：当前 状态：最小化` to find
 minimized windows on active workspaces. Each window uses the active
 workspaces of **its own screen**. Add `screen:other` to find those windows
