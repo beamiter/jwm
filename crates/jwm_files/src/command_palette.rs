@@ -32,61 +32,6 @@ struct CommandEntry {
     target: CommandTarget,
 }
 
-/// Fuzzy multi-token matcher: every whitespace-separated token must match.
-/// Prefers exact prefix > contiguous substring > ordered subsequence.
-#[cfg(test)]
-fn score_match(query: &str, title: &str, keywords: &str) -> Option<u32> {
-    let lower = query.to_lowercase();
-    let terms = lower.split_whitespace().collect::<Vec<_>>();
-    score_terms(&terms, title, keywords)
-}
-
-fn score_terms(terms: &[&str], title: &str, keywords: &str) -> Option<u32> {
-    if terms.is_empty() {
-        return Some(100);
-    }
-    let title_lower = title.to_lowercase();
-    let haystack = format!("{title_lower} {}", keywords.to_lowercase());
-    let mut total = 0u32;
-    for &token in terms {
-        let token_score = if title_lower.starts_with(token) {
-            400
-        } else if title_lower.contains(token) {
-            280
-        } else if haystack.contains(token) {
-            180
-        } else if let Some(gap_penalty) = subsequence_penalty(token, &title_lower) {
-            120u32.saturating_sub(gap_penalty)
-        } else {
-            let gap_penalty = subsequence_penalty(token, &haystack)?;
-            70u32.saturating_sub(gap_penalty)
-        };
-        total = total.saturating_add(token_score);
-    }
-    Some(total)
-}
-
-fn subsequence_penalty(needle: &str, haystack: &str) -> Option<u32> {
-    let mut chars = needle.chars();
-    let mut wanted = chars.next()?;
-    let mut matched_span = 0u32;
-    let mut started = false;
-    for ch in haystack.chars() {
-        if started {
-            matched_span = matched_span.saturating_add(1);
-        }
-        if ch == wanted {
-            started = true;
-            if let Some(next) = chars.next() {
-                wanted = next;
-            } else {
-                return Some(matched_span.min(60));
-            }
-        }
-    }
-    None
-}
-
 fn build_catalog(
     state: &Shared,
     places: &[(&'static str, PathBuf)],
@@ -352,35 +297,9 @@ fn category_css_class(category: &str) -> &'static str {
 }
 
 fn matching_entries(catalog: &[CommandEntry], query: &str) -> Vec<usize> {
-    let query: String = query
-        .trim()
-        .chars()
-        .take(256)
-        .flat_map(char::to_lowercase)
-        .collect();
-    if query.is_empty() {
-        return (0..catalog.len()).collect();
-    }
-    let shortcut_query = context::chord(&query);
-    let terms: Vec<_> = query.split_whitespace().collect();
-    let mut scored: Vec<_> = catalog
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let score = if entry
-                .shortcut
-                .as_deref()
-                .is_some_and(|shortcut| shortcut.eq_ignore_ascii_case(&shortcut_query))
-            {
-                u32::MAX
-            } else {
-                score_terms(&terms, &entry.title, &entry.keywords)?
-            };
-            Some((std::cmp::Reverse(score), index))
-        })
-        .collect();
-    scored.sort_unstable();
-    scored.into_iter().map(|(_, index)| index).collect()
+    jwm_content_core::commands::matching_fuzzy(catalog, query, |entry| {
+        (&entry.title, &entry.keywords, entry.shortcut.as_deref())
+    })
 }
 
 fn show(
@@ -487,18 +406,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fuzzy_matcher_ranks_prefix_above_substring_and_subsequence() {
-        let prefix = score_match("批量", "批量重命名", "batch rename").unwrap();
-        let substring = score_match("重命名", "批量重命名", "batch rename").unwrap();
-        let keyword = score_match("regex", "批量重命名", "batch rename regex").unwrap();
-        let subseq = score_match("批名", "批量重命名", "batch rename").unwrap();
-        assert!(prefix > substring);
-        assert!(substring > keyword);
-        assert!(keyword > subseq);
-        assert!(score_match("不存在命令", "批量重命名", "batch rename").is_none());
-    }
-
-    #[test]
     fn exact_shortcut_finds_the_same_target_as_the_localized_title() {
         let entries = [("Alt+P shortcuts", None), ("预览与详情侧栏", Some("Alt+P"))].map(
             |(title, shortcut)| CommandEntry {
@@ -512,14 +419,10 @@ mod tests {
             },
         );
         assert_eq!(matching_entries(&entries, "  alt+p "), [1, 0]);
+        assert_eq!(matching_entries(&entries, "快捷键：Ａｌｔ＋Ｐ"), [1]);
+        assert_eq!(matching_entries(&entries, "key:Alt 侧栏"), [1]);
+        assert!(matching_entries(&entries, "key:Alt shortcuts").is_empty());
         assert_eq!(matching_entries(&entries, "侧栏"), [1]);
         assert_eq!(matching_entries(&entries, ""), [0, 1]);
-    }
-
-    #[test]
-    fn multi_token_query_requires_all_terms() {
-        assert!(score_match("batch regex", "批量重命名", "batch rename regex").is_some());
-        assert!(score_match("batch missing", "批量重命名", "batch rename regex").is_none());
-        assert_eq!(score_match("   ", "任何标题", ""), Some(100));
     }
 }

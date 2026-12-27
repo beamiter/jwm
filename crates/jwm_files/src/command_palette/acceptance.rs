@@ -181,6 +181,10 @@ fn native_palette_late_bookmarks_preserve_selection_context_and_shortcuts() {
         "Ctrl+Shift+I",
         lang.text("预览与详情侧栏", "Show or hide preview"),
     );
+    current.first_match(
+        "key:Ctrl inspector",
+        lang.text("预览与详情侧栏", "Show or hide preview"),
+    );
     current.dismiss(true);
     let inspector: gtk::Box = find(&owner, "jwm-files-inspector");
     until(|| inspector.is_mapped());
@@ -220,6 +224,10 @@ fn native_palette_late_bookmarks_preserve_selection_context_and_shortcuts() {
     let knowledge = Panel::open(&owner, &app);
     knowledge.first_match("Alt+D", lang.text("今日笔记", "daily note"));
     knowledge.first_match("Ctrl+F", lang.text("聚焦搜索", "Focus Knowledge search"));
+    knowledge.first_match(
+        "快捷键：Ｃｔｒｌ＋Ｆ",
+        lang.text("聚焦搜索", "Focus Knowledge search"),
+    );
     knowledge.first_match("F9", lang.text("左侧导航栏", "Knowledge navigation"));
     knowledge.first_match("Alt+K", lang.text("返回文件浏览", "Return to Files"));
     knowledge.dismiss(true);

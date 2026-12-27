@@ -40,7 +40,7 @@ crates/jwm_music/target/debug/jwm-music /absolute/path/to/song.flac
 
 Use Add folder, select a folder, and Scan folder to populate the persistent library. Search runs on a bounded background worker and discards older query results. Double-click a result or press Enter on its row to play it. Playback revalidates the indexed file version, then retains its opened descriptor through the GStreamer audio pipeline. Play/pause, stop, seek and volume controls use the actual engine. Cancel scan rolls back the current catalog update. Removing a folder preserves its audio files.
 
-Press Ctrl+K to search available commands by title or keyword. Enter runs the selected playback, queue, library or audio-effects action through the same guarded controls. Escape dismisses the palette without running an action. Queue and folder commands follow the current selection and available transport state.
+Press Ctrl+K to search available commands by title or keyword. Try `加入队列`, `均衡器` or `扫描音乐文件夹`. Start with `key:Ctrl` to filter by modifier or type `快捷键：Ctrl+回车` to find **Ctrl+Enter** when a track is selected. Enter runs the selected playback, queue, library or audio-effects action through the same guarded controls. Escape dismisses the palette without running an action. Queue and folder commands follow the current selection and available transport state.
 
 Explicit local file opens through the CLI or GIO play independently of catalog registration. The desktop entry in `dist/org.jwm.Music.desktop` supports the normal local file activation route. Each explicit source must be a regular file and its final symlink is refused. URI activation reuses the existing native window.
 

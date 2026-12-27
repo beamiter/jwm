@@ -953,3 +953,33 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_filters_select_only_the_bound_command_in_each_app() {
+        for (notes, query, expected) in [
+            (true, "key:Ctrl+S", Action::Save),
+            (true, "快捷键：Shift＋Ctrl＋Ｓ", Action::SaveAs(false)),
+            (false, "key:F11", Action::Fullscreen),
+        ] {
+            let app = App::new(notes, Vec::new()).unwrap();
+            let mut palette = Palette::new(&app, 1, Catalog::Commands(catalog(&app)));
+            palette.query.insert(query);
+            palette.refresh();
+            let Catalog::Commands(commands) = &palette.catalog else {
+                unreachable!()
+            };
+            assert_eq!(palette.matches.len(), 1);
+            assert!(commands[palette.matches[0]].id == expected);
+            palette.query.insert("+");
+            palette.refresh();
+            assert!(palette.action().is_none());
+        }
+
+        let mut outline = Catalog::outline(&Editor::new("# Key:Ctrl+S\n".into())).unwrap();
+        assert_eq!(outline.matches("key:Ctrl+S"), [0]);
+    }
+}
