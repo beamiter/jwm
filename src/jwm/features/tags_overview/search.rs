@@ -242,8 +242,9 @@ impl Jwm {
         }
         let config = CONFIG.load();
         let mask = config.tagmask();
-        let query = query.to_lowercase();
-        let filter = window_query::TextFilter::parse(&query);
+        let query = crate::jwm::features::search_terms::lowercase_key(query);
+        let filter = window_query::LiveFilter::parse(&query);
+        let workspace_mask = filter.workspace_mask();
         grid.window_matches = vec![Vec::new(); grid.cells.len()];
         for (((monitor, _), cells), matches) in grid
             .output_geometry
@@ -263,19 +264,20 @@ impl Jwm {
                 };
                 let tags = client.state.tags & mask;
                 if tags == 0
+                    || tags & workspace_mask == 0
                     || tags == mask
                     || client.state.is_sticky
                     || client.state.is_swallowed
                     || client.mon != Some(*monitor)
                     || grid.client_keys.get(&client.win.raw()) != Some(&key)
-                    || !filter.matches(&client.name, &client.class, &client.instance)
+                    || !filter.matches_client(self, key, client)
                 {
                     continue;
                 }
                 for (cell, keys) in cells
                     .iter_mut()
                     .zip(matches.iter_mut())
-                    .filter(|(cell, _)| tags & (1 << cell.tag_index) != 0)
+                    .filter(|(cell, _)| tags & workspace_mask & (1 << cell.tag_index) != 0)
                 {
                     let summary = &mut cell.summary;
                     if keys.is_empty() {

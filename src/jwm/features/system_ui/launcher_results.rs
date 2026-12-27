@@ -12,6 +12,7 @@ use crate::backend::api::{
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails, window_heading};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use crate::jwm::features::search_terms::{directional_control, pop_grapheme};
+use crate::jwm::features::window_query::WindowFlags;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -557,30 +558,37 @@ impl SystemUiState {
             LauncherRow::Window(index) => {
                 let entry = windows.get(*index)?;
                 window_title = window_heading(&entry.title, TITLE_LIMIT);
-                let location = entry.tag.map_or_else(
-                    || "All workspaces".into(),
-                    |tag| format!("Workspace {}", tag + 1),
-                );
-                (
-                    "Window",
-                    window_title.as_ref(),
-                    {
-                        let state = if entry.minimized {
-                            "Minimized"
-                        } else if entry.visible {
-                            "Visible"
-                        } else {
-                            "On another workspace"
-                        };
-                        let class = detail_line(&entry.class, 36);
-                        let separator = if class.is_empty() { "" } else { " · " };
-                        format!(
-                            "{location} · Display {}\n{state}{separator}{class}",
-                            entry.monitor
-                        )
-                    },
-                    "Enter to focus",
-                )
+                let location = entry.workspace_label();
+                let state = if entry.minimized {
+                    "Minimized"
+                } else if entry.visible {
+                    "Visible"
+                } else {
+                    "On another workspace"
+                };
+                let mode = if entry.flags.contains(WindowFlags::FULLSCREEN) {
+                    "Fullscreen"
+                } else if entry.flags.contains(WindowFlags::PIP) {
+                    "Picture in picture"
+                } else if entry.flags.contains(WindowFlags::MAXIMIZED) {
+                    "Maximized"
+                } else if entry.flags.contains(WindowFlags::FLOATING) {
+                    "Floating"
+                } else {
+                    "Tiled"
+                };
+                let mut body = format!("{location} · Display {}\n{state}", entry.monitor);
+                if entry.flags.contains(WindowFlags::URGENT) {
+                    body.push_str(" · Urgent");
+                }
+                body.push_str(" · ");
+                body.push_str(mode);
+                let class = detail_line(&entry.class, 36);
+                if !class.is_empty() {
+                    body.push_str(" · ");
+                    body.push_str(&class);
+                }
+                ("Window", window_title.as_ref(), body, "Enter to focus")
             }
             LauncherRow::Control(kind) => {
                 let control = controls.iter().find(|c| c.kind == *kind)?;
@@ -1057,6 +1065,7 @@ mod tests {
                 instance: String::new(),
                 tag: Some(0),
                 tag_mask: 1,
+                flags: Default::default(),
                 monitor: 0,
                 visible: true,
                 on_selected_monitor: true,
@@ -1113,7 +1122,18 @@ mod tests {
         }
         let window = state.launcher_detail().unwrap();
         assert_eq!(window.title, "Document");
-        assert!(window.body.contains("Workspace 1"));
+        assert_eq!(
+            window.body,
+            "Workspace 1 · Display 0\nVisible · Tiled · Editor"
+        );
+        if let SystemUiState::Launcher { windows, .. } = &mut state {
+            windows[0].tag_mask = 0b101;
+            windows[0].flags = WindowFlags::URGENT | WindowFlags::FLOATING;
+        }
+        assert_eq!(
+            state.launcher_detail().unwrap().body,
+            "Workspaces 1, 3 · Display 0\nVisible · Urgent · Floating · Editor"
+        );
         if let SystemUiState::Launcher { windows, .. } = &mut state {
             windows[0].tag = None;
         }

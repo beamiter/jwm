@@ -159,6 +159,30 @@ a fraction of that period. It excludes idle gaps and the X11 swap call.
 This estimate guides adaptive blur and cannot measure GPU utilization.
 The native backend also publishes [per-output KMS completion timings](wayland/frame-pacing.md).
 
+### Idle search fields
+
+The caret changes phase every 530 ms. Once the opening animation settles,
+the next change should wake the compositor once. Typing or moving the caret
+shows it immediately and starts a fresh interval. Selecting text, leaving
+the field or closing the panel cancels that timer.
+
+On an isolated display, use a static wallpaper and two stationary windows.
+Open `Alt+R`, type `windows: title:alpha` and leave the pointer still.
+Wait two seconds, sample `frame_count` with `jwm-tool msg get_metrics`,
+then sample again 5.3 seconds later. Repeat after `Ctrl+A` and after
+`Esc`, allowing each transition to settle. With no other damage, expect
+about ten frames during blinking and no recurring frames for the selection
+or the closed panel. A clock, animated client or active capture can add
+unrelated frames. This check measures redraws only.
+
+The deterministic timer test and a fractional-scale Wayland render check
+can also run without an interactive desktop on a Mesa software renderer.
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 JWM_REQUIRE_HEADLESS_GL=1 \
+  scripts/test.sh --lib -- idle_caret_ wayland_query_caret
+```
+
 ### Input-latency limits
 
 Both X11 transports label fresh samples `x11_pointer_to_swap_return`. A

@@ -1721,6 +1721,8 @@ pub(crate) struct WaylandCompositor {
     sysui_textures: [Option<(u32, u32, u32)>; crate::backend::compositor_common::panel_text::SLOTS],
     /// Text/font/theme or screen-width changes require a new raster. Geometry
     /// changes such as selection motion deliberately do not.
+    sysui_query: crate::backend::compositor_common::panel_text::QueryLayout,
+    sysui_caret: crate::backend::compositor_common::panel_text::CaretClock,
     sysui_text_dirty: bool,
     sysui_detail_dirty: bool,
     /// Rasterized tag-number labels for the tags-grid overlay, in draw order:
@@ -3248,6 +3250,8 @@ impl WaylandCompositor {
                 debug_hud_extended: false,
                 hud_textures: [None; 4],
                 sysui_textures: [None; crate::backend::compositor_common::panel_text::SLOTS],
+                sysui_query: Default::default(),
+                sysui_caret: Default::default(),
                 sysui_text_dirty: true,
                 sysui_detail_dirty: false,
                 tags_grid_labels: Vec::new(),
@@ -4493,6 +4497,7 @@ impl WaylandCompositor {
     /// Returns true if the compositor has pending work that requires a new frame.
     pub(crate) fn needs_render(&self) -> bool {
         self.needs_render
+            || self.sysui_caret.due(Instant::now())
             || self.celestial.due()
             || (self.waterlily.pending() && !self.waterlily_suppressed())
             || self.desktop_visual.as_ref().is_some_and(|layer| layer.pending())
@@ -4570,6 +4575,7 @@ impl WaylandCompositor {
         [
             recording,
             preview_lease,
+            self.sysui_caret.next_wakeup(Instant::now()),
             toast_boundary,
             osd_boundary,
             self.celestial.deadline(Instant::now()),

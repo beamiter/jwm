@@ -155,8 +155,13 @@ a missing field value is supplied, releasing the modifier cancels the
 switch. If a window stops matching before you release the modifier,
 focus stays put. Edit the query to refresh the results.
 
-The [launcher's Windows scope](launcher.md#narrow-a-window-search) also
-supports workspace, display and state filters.
+Use the [shared location and state filters](launcher.md#find-a-window-by-location-or-state)
+to narrow the opening set. For example, type `screen:current is:floating`
+or `屏幕：当前 状态：浮动` for floating windows on this screen.
+`tag:2 -is:minimized` excludes minimized windows from workspace 2.
+Full-width digits work too. Group counts and cycling within an application
+follow the same conditions. If a highlighted window changes state and
+stops matching, releasing the modifier keeps the original focus.
 
 The header shows your query and the number of matches. On longer lists
 the counter shows the visible range within the matches. The switcher keeps

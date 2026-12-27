@@ -89,6 +89,18 @@ query keeps keyboard focus. GTK can use an entry, while a compositor draws
 the field and derives its pointer target from the same layout. Each feature
 still decides which results to show and what Enter does.
 
+The [shell query editor](../src/jwm/features/system_ui/query.rs) owns
+grapheme boundaries, selection, dragging and undo for non-secret fields.
+[Search layout](../src/backend/compositor_common/panel_text/search.rs)
+derives the visible slice, pointer stops and highlight from the same
+font advances. Cursor motion within that slice reuses the text texture.
+The compositor schedules the next caret transition on a monotonic clock.
+[Caret wakeups](performance.md#idle-search-fields) stop when text is
+selected or the field becomes inactive. Keep
+window predicates in [window search](../src/jwm/features/window_query.rs).
+Each picker checks the live client identity and its own eligibility rules
+before applying those predicates to a target.
+
 The [Appearance page](../src/jwm/features/system_ui/appearance.rs) and
 launcher settings search share one filter. A selection is identified by its
 stable preset key across filtering, scrolling and font changes. Both

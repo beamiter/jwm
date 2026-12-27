@@ -715,6 +715,13 @@ impl WMController for Jwm {
         if self.consume_extra_tab_button(detail) {
             return;
         }
+        if detail == 1 && self.features.system_ui.query_drag_anchor().is_some() {
+            let (x, y) = self.last_mouse_root;
+            let hit = backend.compositor_system_ui_hit_test(x, y);
+            self.update_query_drag(backend, hit);
+            self.features.system_ui.end_query_drag();
+            return;
+        }
         // Retire the left drag before a modal can swallow its release.
         let tab_drag = self.tab_drag.take();
         // A modal can consume this release before the ordinary grab path.
@@ -1322,6 +1329,10 @@ impl WMController for Jwm {
                 }
             } else {
                 let hit = backend.compositor_system_ui_hit_test(root_x, root_y);
+                if self.features.system_ui.query_drag_anchor().is_some() {
+                    self.update_query_drag(backend, hit);
+                    return;
+                }
                 // An armed slider drag owns the pointer until the release:
                 // the bar tracks x, and rows the pointer crosses are not
                 // hovered.
@@ -2035,6 +2046,22 @@ impl WMController for Jwm {
 // _NET_WM_MOVERESIZE 请求处理
 // =================================================================================
 impl Jwm {
+    fn update_query_drag(
+        &mut self,
+        backend: &mut dyn Backend,
+        hit: crate::backend::api::SystemUiHitTarget,
+    ) {
+        if let crate::backend::api::SystemUiHitTarget::QueryAt(byte) = hit
+            && self
+                .features
+                .system_ui
+                .drag_search_cursor(byte, self.system_ui_query_replace)
+        {
+            self.system_ui_query_replace = false;
+            self.sync_system_ui(backend);
+        }
+    }
+
     /// A tab drag belongs to button 1. Wheel and secondary clicks must
     /// neither close a tab nor complete the drag. A modal taking the screen
     /// cancels the old drag and receives the event itself.
@@ -2225,7 +2252,9 @@ impl Jwm {
         }
         if self.features.system_ui.is_active() {
             // Another button or a wheel tick cannot steal a held decision.
-            if self.features.system_ui_button_down.is_some() {
+            if self.features.system_ui_button_down.is_some()
+                || self.features.system_ui.query_drag_anchor().is_some()
+            {
                 return PointerPressDisposition::Consumed;
             }
             // The dispatched press and release both carry ordered coordinates.
@@ -2365,6 +2394,18 @@ impl Jwm {
                             hovered: pressed,
                             pressed,
                         });
+                    }
+                    SystemUiHitTarget::QueryAt(byte) => {
+                        let mods = backend.key_ops().clean_mods(state);
+                        if let Some(selected) = self.features.system_ui.press_search_cursor(
+                            byte,
+                            mods,
+                            self.system_ui_query_replace,
+                        ) {
+                            self.system_ui_query_replace = selected;
+                            self.cancel_pointer_scroll(backend);
+                            self.sync_system_ui(backend);
+                        }
                     }
                     SystemUiHitTarget::Query => {
                         let focused = self.features.system_ui.begin_hub_search();
@@ -6551,6 +6592,58 @@ mod tests {
             system_ui.contains("seek_scroll(t)"),
             "a click on the scroll track must seek the list"
         );
+    }
+
+    #[test]
+    fn query_press_drag_and_release_edit_only_the_submitted_text() {
+        let (mut jwm, mut backend) = painted_clipboard(&["中文", "other"]);
+        for ch in "中👩🏽‍💻文".chars() {
+            jwm.features
+                .system_ui
+                .push_clipboard_query(ch, &jwm.features.clipboard);
+        }
+        let click = |jwm: &mut Jwm, backend: &mut RenderSpyBackend, at, mods: Mods| {
+            backend
+                .key_ops
+                .solar_modifiers
+                .store(mods.bits() as u32, AtomicOrdering::Relaxed);
+            backend.system_ui_hit = SystemUiHitTarget::QueryAt(at);
+            capture_press(jwm, backend, 60., 10.);
+            capture_release(jwm, backend, 60., 10.);
+            assert_eq!(jwm.features.system_ui.query_drag_anchor(), None);
+        };
+        let (start, end) = ("中".len(), "中👩🏽‍💻".len());
+        click(&mut jwm, &mut backend, start, Mods::empty());
+        assert!(jwm.system_ui_query_replace);
+        click(&mut jwm, &mut backend, end, Mods::empty());
+        assert!(!jwm.system_ui_query_replace);
+        assert_eq!(jwm.features.system_ui.search_cursor().unwrap().caret, end);
+        click(&mut jwm, &mut backend, start, Mods::SHIFT);
+        let cursor = jwm.features.system_ui.search_cursor().unwrap();
+        assert_eq!((cursor.anchor, cursor.caret), (end, start));
+        click(&mut jwm, &mut backend, start + 1, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_cursor(), Some(cursor));
+        click(&mut jwm, &mut backend, 0, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_cursor().unwrap().caret, 0);
+        backend
+            .key_ops
+            .solar_modifiers
+            .store(0, AtomicOrdering::Relaxed);
+        backend.system_ui_hit = SystemUiHitTarget::QueryAt(start);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(jwm.features.system_ui.query_drag_anchor(), Some(start));
+        backend.system_ui_hit = SystemUiHitTarget::QueryAt(end);
+        // No intermediate motion is required for a quick drag.
+        capture_release(&mut jwm, &mut backend, 90., 10.);
+        assert!(!jwm.system_ui_query_replace);
+        let cursor = jwm.features.system_ui.search_cursor().unwrap();
+        assert_eq!((cursor.anchor, cursor.caret), (start, end));
+        jwm.features
+            .system_ui
+            .pop_clipboard_query(&jwm.features.clipboard);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("中文"));
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        assert_eq!(jwm.features.system_ui.query_drag_anchor(), None);
     }
 
     #[test]

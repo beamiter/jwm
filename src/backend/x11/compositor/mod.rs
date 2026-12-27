@@ -498,6 +498,8 @@ where
         [Option<(glow::Texture, u32, u32)>; crate::backend::compositor_common::panel_text::SLOTS],
     /// Text/font/theme or screen-width changes require a new raster. Geometry
     /// changes such as selection motion deliberately do not.
+    sysui_query: crate::backend::compositor_common::panel_text::QueryLayout,
+    sysui_caret: crate::backend::compositor_common::panel_text::CaretClock,
     sysui_text_dirty: bool,
     sysui_detail_dirty: bool,
 

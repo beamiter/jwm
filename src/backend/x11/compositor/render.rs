@@ -1523,7 +1523,10 @@ impl<C: CompositorConnection> Compositor<C> {
 
     /// Upload the shared system-panel sections when their contents change.
     fn update_system_ui_textures(&mut self, overlay: &crate::backend::api::SystemUiOverlay) {
-        if !self.sysui_text_dirty && !self.sysui_detail_dirty {
+        if !self.sysui_text_dirty
+            && !self.sysui_detail_dirty
+            && !self.sysui_query.needs_scroll(overlay)
+        {
             return;
         }
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
@@ -1533,7 +1536,8 @@ impl<C: CompositorConnection> Compositor<C> {
             1.0,
             self.system_ui_row_icons.as_deref(),
             |path| self.system_ui_row_icon_cache.get(path).is_some(),
-            self.sysui_text_dirty,
+            (self.sysui_text_dirty, self.sysui_detail_dirty),
+            &mut self.sysui_query,
         );
         for (slot, (pixels, w, h)) in sections {
             unsafe {
@@ -3462,7 +3466,15 @@ impl<C: CompositorConnection> Compositor<C> {
                 accent,
                 opacity: content_a,
             };
-            let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
+            let field = panel_text::SearchField::new(
+                &layout,
+                overlay,
+                &style,
+                query,
+                trailing,
+                &self.sysui_query,
+                &mut self.sysui_caret,
+            );
             let buttons = footer_kind.layout([x, y, panel_w, panel_h], &layout, button_sizes);
             if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
                 for control in month.controls(origin, &style, self.system_ui_buttons) {
@@ -3507,6 +3519,9 @@ impl<C: CompositorConnection> Compositor<C> {
             if let Some(clear) = clear_control {
                 self.paint_panel_control(clear);
             }
+            if let Some(selection) = field.selection {
+                self.paint_panel_control(selection);
+            }
             if let Some(caret) = field.caret {
                 self.paint_panel_control(caret);
             }
@@ -3515,7 +3530,6 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.paint_panel_control(control);
                 }
             }
-            self.needs_render |= field.blink;
             // A spring may cross the viewport edge between two clipped row
             // targets. Clip the actual highlight draw as well as its target.
             let highlight_scissor_enabled = self.gl.is_enabled(glow::SCISSOR_TEST);

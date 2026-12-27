@@ -112,6 +112,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
     pub(crate) fn needs_render(&self) -> bool {
         if self.needs_render
+            || self.sysui_caret.due(std::time::Instant::now())
             || self.companion_pending_presentation.is_some()
             || self.native_loss_guard.as_ref().is_some_and(|guard| guard.needs_frame())
             || self.frame_sync.as_ref().is_some_and(frame_sync::FrameSync::pending)

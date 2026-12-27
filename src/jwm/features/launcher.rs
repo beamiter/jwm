@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::search_terms::{directional_control, grapheme_tail, lowercase_key, pop_grapheme};
-use super::window_query::{WindowField, WindowTerm, window_terms};
+use super::window_query::{Location, WindowFilter, WindowFlags};
 use crate::backend::api::LauncherScope;
 use crate::backend::compositor_common::row_icons::WINDOW_ROW_GLYPH;
 use crate::core::models::{ClientKey, MonitorKey};
@@ -548,6 +548,52 @@ pub struct WindowEntry {
     /// Revealing the window stays on the selected monitor.
     pub on_selected_monitor: bool,
     pub minimized: bool,
+    pub(crate) flags: WindowFlags,
+}
+
+impl WindowEntry {
+    pub(super) fn workspace_label(&self) -> String {
+        self.tag.map_or_else(
+            || "All workspaces".into(),
+            |first| workspace_list("Workspace", first, self.tag_mask),
+        )
+    }
+
+    fn location(&self) -> Location {
+        Location {
+            tag_mask: self.tag_mask,
+            monitor: self.monitor,
+            visible: self.visible,
+            on_selected_monitor: self.on_selected_monitor,
+            minimized: self.minimized,
+            sticky: self.tag.is_none() && self.tag_mask != 0,
+            flags: self.flags,
+        }
+    }
+}
+
+/// Keep every matching workspace visible in the description, including
+/// the one named by a search. Compact consecutive memberships into ranges.
+fn workspace_list(noun: &str, first: usize, mask: u32) -> String {
+    if mask.count_ones() <= 1 {
+        return format!("{noun} {}", first + 1);
+    }
+    let mut list = format!("{noun}s ");
+    let mut remaining = mask;
+    while remaining != 0 {
+        let start = remaining.trailing_zeros();
+        let end = start + (remaining >> start).trailing_ones();
+        list.push_str(&(start + 1).to_string());
+        if end > start + 1 {
+            list.push('–');
+            list.push_str(&end.to_string());
+        }
+        remaining &= u32::MAX.checked_shl(end).unwrap_or(0);
+        if remaining != 0 {
+            list.push_str(", ");
+        }
+    }
+    list
 }
 
 /// What the ranker needs about one application, borrowed rather than copied.
@@ -943,82 +989,6 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     (QueryMode::Search(lowercase_key(trimmed)), None)
 }
 
-/// Text conditions share the overview's language. Only the launcher has
-/// the tag, monitor and visibility snapshot needed for the other filters.
-enum WindowFilter<'a> {
-    Text(WindowTerm<'a>),
-    Tag { bit: u32, required: bool },
-    Screen { number: i32, required: bool },
-    OnSelectedScreen(bool),
-    Visible(bool),
-    Minimized(bool),
-    Sticky(bool),
-}
-
-impl<'a> WindowFilter<'a> {
-    fn parse(term: WindowTerm<'a>) -> Option<Self> {
-        let required = !term.excluded;
-        let number = || {
-            if term.value.bytes().all(|b| b.is_ascii_digit()) {
-                term.value.parse::<u32>().ok()
-            } else {
-                None
-            }
-        };
-        // Validate before applying a negation. A partial "-is:" or a typo
-        // such as "-tag:0" must never turn every window into a target.
-        Some(match term.field {
-            Some(WindowField::Tag) => {
-                let n = number().filter(|n| (1..=31).contains(n))?;
-                Self::Tag {
-                    bit: 1 << (n - 1),
-                    required,
-                }
-            }
-            Some(WindowField::Screen) => match term.value {
-                "current" | "当前" => Self::OnSelectedScreen(required),
-                "other" | "其他" => Self::OnSelectedScreen(!required),
-                _ => Self::Screen {
-                    number: i32::try_from(number()?).ok()?,
-                    required,
-                },
-            },
-            Some(WindowField::State) => match term.value {
-                "visible" | "可见" => Self::Visible(required),
-                "hidden" | "隐藏" => Self::Visible(!required),
-                "minimized" | "minimised" | "最小化" => Self::Minimized(required),
-                "sticky" | "粘滞" | "黏滞" => Self::Sticky(required),
-                _ => return None,
-            },
-            _ => Self::Text(term),
-        })
-    }
-}
-
-/// Keep ordinary words in the ranker. A quoted phrase or exclusion is a
-/// constraint and cannot be satisfied by a fuzzy match.
-fn window_filters(needle: &str) -> Option<(std::borrow::Cow<'_, str>, Vec<WindowFilter<'_>>)> {
-    let terms = window_terms(needle)?;
-    let is_filter = |term: &WindowTerm<'_>| term.field.is_some() || term.excluded || term.quoted;
-    if !terms.iter().any(is_filter) {
-        // Preserve the original spacing for phrase ranking.
-        return Some((needle.into(), Vec::new()));
-    }
-    let mut filters = Vec::new();
-    let mut text = String::new();
-    for term in terms {
-        if is_filter(&term) {
-            filters.push(WindowFilter::parse(term)?);
-        } else {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(term.value);
-        }
-    }
-    Some((text.into(), filters))
-}
-
 /// Preserve the original phrase and subsequence ordering. Matching all
 /// words independently sits between these two cases, so an alias containing
 /// the entire query still outranks scattered words in a name.
@@ -1113,33 +1083,20 @@ impl<'a> SearchQuery<'a> {
         Some(MatchScore::Words(Reverse(position)))
     }
 
-    fn window_score(
-        &self,
-        entry: &WindowEntry,
-        filters: &[WindowFilter<'_>],
-    ) -> Option<MatchScore> {
-        // Location-only searches do not need to allocate or fold window titles.
-        let cached = std::cell::OnceCell::new();
-        let fields = || {
-            cached.get_or_init(|| {
-                [&entry.title, &entry.class, &entry.instance].map(|s| lowercase_key(s))
-            })
-        };
-        if !filters.iter().all(|filter| match *filter {
-            WindowFilter::Text(term) => term.matches_text(fields()),
-            WindowFilter::Tag { bit, required } => (entry.tag_mask & bit != 0) == required,
-            WindowFilter::Screen { number, required } => (entry.monitor == number) == required,
-            WindowFilter::OnSelectedScreen(here) => entry.on_selected_monitor == here,
-            WindowFilter::Visible(visible) => entry.visible == visible,
-            WindowFilter::Minimized(minimized) => entry.minimized == minimized,
-            WindowFilter::Sticky(sticky) => (entry.tag.is_none() && entry.tag_mask != 0) == sticky,
-        }) {
+    fn window_score(&self, entry: &WindowEntry, filter: &WindowFilter<'_>) -> Option<MatchScore> {
+        let fields = [entry.title.as_str(), &entry.class, &entry.instance];
+        let mut folded = [None, None, None];
+        if !filter.matches(fields, &mut folded, || Some(entry.location())) {
             return None;
         }
         if self.phrase.is_empty() {
             return Some(MatchScore::Subsequence(0));
         }
-        self.score(fields().iter().map(String::as_str), &[])
+        // Reuse fields already folded by a strict text condition.
+        for (slot, field) in folded.iter_mut().zip(fields) {
+            slot.get_or_insert_with(|| lowercase_key(field));
+        }
+        self.score(folded.iter().filter_map(Option::as_deref), &[])
     }
 
     fn app_score(&self, search: &str, aliases: &[String]) -> Option<MatchScore> {
@@ -1250,12 +1207,12 @@ pub(super) fn rank_rows_with_controls<'a, T>(
     };
 
     let (text, filters) = if matches!(mode, QueryMode::Windows(_)) {
-        let Some(parsed) = window_filters(needle) else {
+        let Some(parsed) = WindowFilter::ranked(needle) else {
             return Vec::new();
         };
         parsed
     } else {
-        (needle.into(), Vec::new())
+        (needle.into(), WindowFilter::default())
     };
     let query = SearchQuery::new(&text);
     let ranked_windows = if want_windows {
@@ -1416,8 +1373,19 @@ pub(super) fn window_heading(title: &str, budget: usize) -> std::borrow::Cow<'_,
 /// The row answers "will Enter move me somewhere" before it is pressed.
 #[must_use]
 pub fn window_row(entry: &WindowEntry) -> String {
-    let title = one_line(&entry.title);
-    let class = one_line(&entry.class);
+    window_row_text(&entry.title, &entry.class, entry.tag, entry.location())
+}
+
+/// The switcher refreshes a frozen page from live clients. Borrow the
+/// two display fields so a repaint does not copy entire client titles.
+pub(super) fn window_row_text(
+    title: &str,
+    class: &str,
+    tag: Option<usize>,
+    location: Location,
+) -> String {
+    let title = one_line(title);
+    let class = one_line(class);
     let title = window_heading(&title, MAX_TITLE_CHARS);
     let name = ellipsize(
         if title.is_empty() { &class } else { &title },
@@ -1432,18 +1400,18 @@ pub fn window_row(entry: &WindowEntry) -> String {
         format!("  \u{2014}  {}", ellipsize(&class, MAX_CLASS_CHARS))
     };
     let mut where_it_is = Vec::new();
-    if entry.minimized {
+    if location.minimized {
         where_it_is.push("minimised".to_string());
-    } else if !entry.visible {
-        match entry.tag {
-            Some(tag) => where_it_is.push(format!("tag {}", tag + 1)),
+    } else if !location.visible {
+        match tag {
+            Some(tag) => where_it_is.push(workspace_list("tag", tag, location.tag_mask)),
             None => where_it_is.push("hidden".to_string()),
         }
     }
     // The destination screen matters even when its window first needs to be
     // unminimised or its workspace switched.
-    if !entry.on_selected_monitor {
-        where_it_is.push(format!("screen {}", entry.monitor));
+    if !location.on_selected_monitor {
+        where_it_is.push(format!("screen {}", location.monitor));
     }
     let elsewhere = if where_it_is.is_empty() {
         String::new()
@@ -1849,7 +1817,8 @@ pub(super) fn mixed_window_score_changed(
     after: &WindowEntry,
 ) -> bool {
     let query = SearchQuery::new(needle);
-    query.window_score(before, &[]) != query.window_score(after, &[])
+    let filter = WindowFilter::default();
+    query.window_score(before, &filter) != query.window_score(after, &filter)
 }
 
 impl crate::jwm::Jwm {
@@ -1905,37 +1874,12 @@ impl crate::jwm::Jwm {
         {
             return None;
         }
-        let tag_mask = if client.state.is_sticky {
-            all_tags
-        } else {
-            client.state.tags & all_tags
-        };
-        let tag =
-            (!client.state.is_sticky && tag_mask != 0).then(|| tag_mask.trailing_zeros() as usize);
-        // A minimized scratchpad opens on the current monitor rather than
-        // its saved Dock placement. The source still determines ordering.
-        let reveal_destination =
-            if client.state.is_hidden && self.scratchpads.values().any(|&key| key == client_key) {
-                self.scratchpad_reveal_monitor(client.mon)
-                    .and_then(|key| self.state.monitors.get(key).map(|m| (key, m.num)))
-            } else {
-                None
-            };
-        let (reveal_monitor, reveal_monitor_num) =
-            reveal_destination.unwrap_or((monitor_key, monitor.num));
-        let visible = !client.state.is_hidden
-            && (client.state.is_sticky || client.state.tags & monitor.get_active_tags() != 0);
-        let on_selected_monitor = Some(reveal_monitor) == self.state.sel_mon;
-        // A bar update can accompany a title change. Only copy strings for
-        // actual location changes here. Property events handle the title.
-        if previous_location.is_some_and(|old| {
-            old.tag == tag
-                && old.tag_mask == tag_mask
-                && old.monitor == reveal_monitor_num
-                && old.visible == visible
-                && old.on_selected_monitor == on_selected_monitor
-                && old.minimized == client.state.is_hidden
-        }) {
+        let location = self.window_search_location(client_key, client, all_tags)?;
+        let tag = (!location.sticky && location.tag_mask != 0)
+            .then(|| location.tag_mask.trailing_zeros() as usize);
+        // Property events handle title changes. Avoid copying strings for
+        // unchanged rows on a bar update.
+        if previous_location.is_some_and(|old| old.tag == tag && old.location() == location) {
             return None;
         }
         Some(WindowEntry {
@@ -1945,34 +1889,36 @@ impl crate::jwm::Jwm {
             class: client.class.clone(),
             instance: client.instance.clone(),
             tag,
-            tag_mask,
-            monitor: reveal_monitor_num,
-            visible,
-            on_selected_monitor,
-            minimized: client.state.is_hidden,
+            tag_mask: location.tag_mask,
+            monitor: location.monitor,
+            visible: location.visible,
+            on_selected_monitor: location.on_selected_monitor,
+            minimized: location.minimized,
+            flags: location.flags,
         })
     }
 
     /// Re-read a single candidate on retag, move, title or class events.
     /// Only a matching client generation may refresh the original row.
-    pub(crate) fn refresh_launcher_window_location(&mut self, client_key: ClientKey) {
+    /// Returns whether that client is still eligible for this snapshot.
+    pub(crate) fn refresh_launcher_window_location(&mut self, client_key: ClientKey) -> bool {
         use super::system_ui::SystemUiState;
         if self.features.system_ui.is_window_switcher() {
             self.mark_system_ui_dirty();
         }
 
         let SystemUiState::Launcher { windows, .. } = &self.features.system_ui else {
-            return;
+            return false;
         };
         let Some(index) = windows
             .iter()
             .position(|entry| entry.client_key == Some(client_key))
         else {
-            return;
+            return false;
         };
         let tag_mask = crate::config::CONFIG.load().tagmask();
         let Some(updated) = self.launcher_window_entry(client_key, tag_mask, None) else {
-            return;
+            return false;
         };
         if self
             .features
@@ -1981,6 +1927,7 @@ impl crate::jwm::Jwm {
         {
             self.mark_system_ui_dirty();
         }
+        true
     }
 
     /// A view or monitor switch can change several matches at once. Update
@@ -2482,6 +2429,7 @@ mod tests {
             instance: class.to_lowercase(),
             tag: Some(0),
             tag_mask: 1,
+            flags: Default::default(),
             monitor: 0,
             visible: true,
             on_selected_monitor: true,
@@ -2830,20 +2778,20 @@ mod tests {
         let entry = window(1, "GitHub", "firefox");
         assert!(
             SearchQuery::new("firefox")
-                .window_score(&entry, &[])
+                .window_score(&entry, &WindowFilter::default())
                 .is_some(),
             "class"
         );
         assert!(
             SearchQuery::new("github")
-                .window_score(&entry, &[])
+                .window_score(&entry, &WindowFilter::default())
                 .is_some(),
             "title"
         );
         // Concatenating the fields into one haystack would invent this match.
         assert!(
             SearchQuery::new("foxgithub")
-                .window_score(&entry, &[])
+                .window_score(&entry, &WindowFilter::default())
                 .is_none()
         );
     }
@@ -3096,6 +3044,13 @@ mod tests {
             window_row(&elsewhere).contains("tag 4"),
             "tags are 1-based on screen"
         );
+        let multiple = WindowEntry {
+            tag_mask: 0b1110_1000,
+            ..elsewhere
+        };
+        assert!(window_row(&multiple).contains("[tags 4, 6–8]"));
+        assert_eq!(multiple.workspace_label(), "Workspaces 4, 6–8");
+        assert_eq!(workspace_list("tag", 0, u32::MAX), "tags 1–32");
 
         let hidden = WindowEntry {
             visible: false,

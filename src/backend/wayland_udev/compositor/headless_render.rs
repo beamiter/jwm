@@ -11358,6 +11358,117 @@ fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
     }
 }
 
+/// A query owns a scheduled frame only while its caret blinks. Moving it
+/// within the line reuses every texture. Scrolling retires only slot one.
+#[test]
+fn wayland_query_caret_wakes_a_settled_panel_and_preserves_fractional_hits() {
+    use crate::backend::api::{
+        SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiQueryCursor, SystemUiViewport,
+    };
+    use crate::backend::compositor_common::{
+        dynamic_island::IslandDock, panel_text, system_ui_panel as panel,
+    };
+    use std::time::{Duration, Instant};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const SCALE: f32 = 1.5;
+    let query = "Report 中文 ".repeat(20);
+    let mut overlay = SystemUiOverlay {
+        query: Some(query.clone()),
+        query_prompt: Some("Search"),
+        items: vec!["Result one".into(), "Result two".into()],
+        viewport: SystemUiViewport::fullscreen(900, 600),
+        content_scale: Some(SCALE),
+        ..Default::default()
+    };
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, 900, 600, false).unwrap();
+        let draw = |c: &mut super::WaylandCompositor| {
+            assert!(c.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, c.output_fbo, 900, 600)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        draw(&mut compositor);
+        let dims = |i: usize| {
+            let (_, w, h) = compositor.sysui_textures[i].unwrap();
+            (w as f32 / SCALE, h as f32 / SCALE)
+        };
+        let raw = panel::SectionSizes {
+            query: (
+                panel_text::field_width(&overlay, dims(1).0, dims(panel_text::TRAILING).0),
+                dims(1).1,
+            ),
+            items: dims(2),
+            ..Default::default()
+        };
+        let (w, h) = panel::target_size(&raw, 600., 0.);
+        compositor
+            .system_ui_island
+            .advance_with_motion(Instant::now(), w, h, false);
+        compositor.force_full_redraw();
+        compositor.sysui_caret = Default::default();
+        let visible = draw(&mut compositor);
+        let cached = compositor.sysui_textures;
+        let frame = IslandDock::for_bar(None, [0., 0., 600., 400.]).contained_rect(w, h, 0.);
+        let layout = panel::contents(frame, &raw, 2, None, None);
+        let [left, top, width, height] = layout.query_field.unwrap();
+        let hit = |c: &super::WaylandCompositor, x: f32| {
+            c.system_ui_hit_test(
+                f64::from(x * SCALE),
+                f64::from((top + height * 0.5) * SCALE),
+            )
+        };
+        assert!(matches!(hit(&compositor, left + 4.), Hit::QueryAt(i) if i > 0));
+        assert_eq!(
+            hit(&compositor, left + width - panel::QUERY_CLEAR_SLOT * 0.5),
+            Hit::QueryClear
+        );
+        assert!(compositor.sysui_caret.next_wakeup(Instant::now()).is_some());
+        // Inject an expired first phase without sleeping while holding EGL.
+        compositor.clear_needs_render();
+        compositor.sysui_caret = Default::default();
+        compositor.sysui_caret.paint(
+            true,
+            Instant::now() - Duration::from_millis(panel::QUERY_CARET_MS as u64 + 10),
+        );
+        assert!(compositor.needs_render());
+        assert_eq!(compositor.next_wakeup(), Some(Duration::ZERO));
+        let hidden = draw(&mut compositor);
+        assert!(visible != hidden);
+        assert!(!compositor.sysui_caret.due(Instant::now()));
+        assert_eq!(compositor.sysui_textures, cached);
+
+        overlay.query_cursor = Some(SystemUiQueryCursor {
+            anchor: query.len(),
+            caret: query.len() - 1,
+        });
+        compositor.set_system_ui(Some(overlay.clone()));
+        draw(&mut compositor);
+        assert_eq!(compositor.sysui_textures, cached);
+        assert_eq!(compositor.sysui_caret.next_wakeup(Instant::now()), None);
+        overlay.query_cursor = Some(SystemUiQueryCursor {
+            anchor: query.len(),
+            caret: 0,
+        });
+        compositor.set_system_ui(Some(overlay));
+        draw(&mut compositor);
+        assert_eq!(hit(&compositor, left + 4.), Hit::QueryAt(0));
+        assert_eq!(
+            hit(&compositor, left + width - panel::QUERY_CLEAR_SLOT * 0.5),
+            Hit::QueryClear
+        );
+        assert_eq!(compositor.sysui_textures[2..], cached[2..]);
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 /// Fractional list motion reuses the text bitmap, clips the moving rows, and
 /// leaves the query, status row and footer at exactly the same screen pixels.
 #[test]

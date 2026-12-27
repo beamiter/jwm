@@ -1,7 +1,232 @@
-//! Font-independent search and lock icons beside tail-fitted single-line input.
+//! Single-line search and lock fields. Only editable, non-secret queries
+//! publish insertion points. Positions use logical pixels from the icon origin.
 use super::{Bitmap, font};
+use crate::backend::api::SystemUiOverlay;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_WIDTH: u32 = 4096;
+
+/// Only wake a settled panel at the next caret transition. Timing starts
+/// on the first frame after an edit, so the new position is always visible.
+/// An unrelated repaint keeps the original phase. No query text is retained.
+#[derive(Default)]
+pub(crate) struct CaretClock {
+    cycle: Option<(Instant, Instant)>,
+}
+
+impl CaretClock {
+    pub(crate) fn reset_on_edit(
+        &mut self,
+        old: Option<&SystemUiOverlay>,
+        new: Option<&SystemUiOverlay>,
+    ) {
+        if old.zip(new).is_none_or(|(a, b)| {
+            a.query != b.query
+                || a.query_cursor != b.query_cursor
+                || a.query_selected != b.query_selected
+                || a.query_prompt != b.query_prompt
+                || a.password_prompt != b.password_prompt
+                || a.preview_focus != b.preview_focus
+                || a.hub_search_active != b.hub_search_active
+                || a.locked != b.locked
+        }) {
+            self.cycle = None;
+        }
+    }
+
+    pub(crate) fn paint(&mut self, blinking: bool, now: Instant) -> bool {
+        if !blinking {
+            self.cycle = None;
+            return true;
+        }
+        let start = self.cycle.map_or(now, |(start, _)| start);
+        let elapsed = now.saturating_duration_since(start).as_millis();
+        let period = super::panel::QUERY_CARET_MS;
+        let next = (elapsed / period + 1) * period;
+        self.cycle = Some((start, start + Duration::from_millis(next as u64)));
+        super::panel::query_caret_visible(elapsed, false)
+    }
+
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.next_wakeup(now) == Some(Duration::ZERO)
+    }
+
+    pub(crate) fn next_wakeup(&self, now: Instant) -> Option<Duration> {
+        self.cycle
+            .map(|(_, next)| next.saturating_duration_since(now))
+    }
+}
+
+/// Keep only positions for the displayed slice, never a copy of the text.
+/// Cursor and selection motion inside that slice reuse its existing texture.
+#[derive(Clone, Default)]
+pub(crate) struct QueryLayout {
+    stops: Arc<[(usize, f32)]>,
+    size: f32,
+    scale: f32,
+    max_width: u32,
+}
+
+impl QueryLayout {
+    fn caret(overlay: &SystemUiOverlay) -> usize {
+        overlay.query_cursor.map_or_else(
+            || overlay.query.as_ref().map_or(0, String::len),
+            |cursor| cursor.caret,
+        )
+    }
+
+    /// Choose the nearest *displayed* caret, never a byte inside a
+    /// cluster. The icon and continuation marks clamp to the nearest end.
+    pub(crate) fn nearest(&self, x: f32) -> Option<usize> {
+        if !x.is_finite() {
+            return None;
+        }
+        let index = self.stops.partition_point(|&(_, stop)| stop < x);
+        let right = self.stops.get(index).or_else(|| self.stops.last())?;
+        let left = self.stops.get(index.saturating_sub(1))?;
+        Some(if x - left.1 < right.1 - x {
+            left.0
+        } else {
+            right.0
+        })
+    }
+
+    pub(crate) fn needs_scroll(&self, overlay: &SystemUiOverlay) -> bool {
+        let (Some(first), Some(last)) = (self.stops.first(), self.stops.last()) else {
+            return false;
+        };
+        !overlay.query_selected && !(first.0..=last.0).contains(&Self::caret(overlay))
+    }
+
+    /// Clamp a selection extending past the visible text at its first or
+    /// last character, keeping both continuation marks out of the highlight.
+    pub(super) fn x(&self, byte: usize) -> Option<f32> {
+        let slot = self.stops.partition_point(|&(i, _)| i < byte);
+        self.stops
+            .get(slot)
+            .or_else(|| self.stops.last())
+            .map(|&(_, x)| x)
+    }
+
+    pub(super) fn scroll(&mut self, overlay: &SystemUiOverlay) -> Option<Bitmap> {
+        if !self.needs_scroll(overlay) {
+            return None;
+        }
+        let config = crate::config::CONFIG.load();
+        Some(self.rasterize(
+            overlay,
+            config.system_ui_font(),
+            self.size,
+            self.scale,
+            self.max_width,
+            super::ui_theme::palette().query_ink,
+        ))
+    }
+
+    pub(super) fn rasterize(
+        &mut self,
+        overlay: &SystemUiOverlay,
+        description: &str,
+        size: f32,
+        scale: f32,
+        max_width: u32,
+        ink: [u8; 4],
+    ) -> Bitmap {
+        let query = overlay.query.as_deref().unwrap_or_default();
+        let password = overlay.password_prompt.is_some();
+        *self = Self::default();
+        // Keep the original tail fitter for read-only captions, masked input
+        // and out-of-contract data. Shell searches are capped at 256 scalars.
+        if overlay.locked
+            || password
+            || overlay.query_prompt.is_none()
+            || query.is_empty()
+            || query.len() > 1024
+            || query.chars().any(char::is_control)
+            || max_width == 0
+            || !scale.is_finite()
+            || !(1.0..=4.0).contains(&scale)
+        {
+            return field(query, description, size, scale, max_width, ink, password);
+        }
+        self.size = pixel_size(size);
+        self.scale = scale;
+        self.max_width = max_width.min(MAX_WIDTH);
+        let slot = icon_slot(self.size, self.max_width);
+        let available = self.max_width.saturating_sub(slot) as f32;
+        let mut stops = font::ui_caret_stops(query, description, self.size, scale);
+        let mut display = std::borrow::Cow::Borrowed(query);
+        let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+            return field(query, description, size, scale, max_width, ink, false);
+        };
+        let pad = first.1;
+        let width = last.1 + pad;
+        let clipped = width.ceil() > available;
+        if clipped {
+            // Center an off-screen caret, biasing toward the ends when
+            // needed. A single over-wide cluster is never sliced in half.
+            let dot = font::measure_ui_text_width("…", description, self.size) as f32;
+            let caret = Self::caret(overlay).min(query.len());
+            let center = stops
+                .partition_point(|&(i, _)| i < caret)
+                .min(stops.len() - 1);
+            let at_edge = center == 0 || center == stops.len() - 1;
+            let marks = if at_edge { dot } else { 2. * dot };
+            let budget = (available - marks - 2. * pad).max(0.);
+            let left = (stops[center].1 - pad - budget / 2.)
+                .clamp(0., (width - 2. * pad - budget).max(0.));
+            let start = stops.partition_point(|&(_, x)| x < left + pad).min(center);
+            let max_x = stops[start].1 + budget;
+            let end = stops
+                .partition_point(|&(_, x)| x <= max_x)
+                .saturating_sub(1)
+                .max(center);
+            let (start, end) = (stops[start].0, stops[end].0);
+            let prefix = if start > 0 && available >= dot {
+                "…"
+            } else {
+                ""
+            };
+            let suffix = if end < query.len()
+                && available >= dot * if prefix.is_empty() { 1. } else { 2. }
+            {
+                "…"
+            } else {
+                ""
+            };
+            let fitted = format!("{prefix}{}{suffix}", &query[start..end]);
+            // Re-resolve the bounded visible string so the boundary kerning
+            // next to an ellipsis agrees with the actual rendered glyphs.
+            stops = font::ui_caret_stops(&fitted, description, self.size, scale)
+                .into_iter()
+                .filter_map(|(i, x)| {
+                    let byte = i.checked_sub(prefix.len())? + start;
+                    (byte <= end).then_some((byte, x))
+                })
+                .collect();
+            display = std::borrow::Cow::Owned(fitted);
+        }
+        let offset = (slot as f32 * scale).ceil() / scale;
+        for (_, x) in &mut stops {
+            *x = (*x + offset).min(self.max_width as f32);
+        }
+        self.stops = stops.into();
+        draw(
+            &display,
+            description,
+            self.size,
+            self.scale,
+            self.max_width,
+            ink,
+            if clipped {
+                Field::Scrolling
+            } else {
+                Field::Search
+            },
+        )
+    }
+}
 
 /// The workspace grid already reserves one title band. Keep the count
 /// pinned to its far side while the query scrolls to its newest character.
@@ -101,15 +326,51 @@ pub(super) fn field(
         .collect();
     let fitted =
         font::fit_ui_text_tail(&cleaned, description, size, max_width.saturating_sub(slot));
+    draw(
+        &fitted,
+        description,
+        size,
+        scale,
+        max_width,
+        ink,
+        if password {
+            Field::Password
+        } else {
+            Field::Search
+        },
+    )
+}
+
+enum Field {
+    Search,
+    Scrolling,
+    Password,
+}
+
+fn draw(
+    fitted: &str,
+    description: &str,
+    size: f32,
+    scale: f32,
+    max_width: u32,
+    ink: [u8; 4],
+    field: Field,
+) -> Bitmap {
+    let slot = icon_slot(size, max_width);
     let (text, tw, th) = if fitted.is_empty() {
         (Vec::new(), 0, 0)
     } else {
-        font::render_ui_rows(&fitted, description, size, scale, ink, 0.0)
+        font::render_ui_rows(fitted, description, size, scale, ink, 0.0)
     };
     let offset = (slot as f32 * scale).ceil() as u32;
-    let width = offset
-        .saturating_add(tw)
-        .min((max_width as f32 * scale).ceil() as u32);
+    // A clipped line occupies a stable viewport even when the new slice
+    // starts with a wider glyph. Its clear button and row hits stay put.
+    let limit = (max_width as f32 * scale).ceil() as u32;
+    let width = match field {
+        Field::Scrolling => limit,
+        _ => offset.saturating_add(tw).min(limit),
+    };
+    let password = matches!(field, Field::Password);
     let height = th.max((size * 1.35 * scale).ceil() as u32).min(1024);
     let mut pixels = vec![0; width as usize * height as usize * 4];
     let diameter = (size * 0.8).min(slot as f32).max(1.0);
@@ -166,6 +427,109 @@ pub(super) fn field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_caret_owes_one_frame_per_transition_and_restarts_at_an_edit() {
+        let start = Instant::now();
+        let period = Duration::from_millis(super::super::panel::QUERY_CARET_MS as u64);
+        let mut clock = CaretClock::default();
+        assert_eq!(clock.next_wakeup(start), None);
+        assert!(clock.paint(true, start));
+        assert_eq!(clock.next_wakeup(start), Some(period));
+        assert!(!clock.due(start + period - Duration::from_nanos(1)));
+        assert!(clock.due(start + period));
+        assert!(!clock.paint(true, start + period));
+        assert_eq!(clock.next_wakeup(start + period), Some(period));
+        let old = SystemUiOverlay {
+            query: Some("abc".into()),
+            ..Default::default()
+        };
+        let mut new = old.clone();
+        new.items.push("Result".into());
+        clock.reset_on_edit(Some(&old), Some(&new));
+        let now = start + period + Duration::from_millis(6);
+        assert!(!clock.paint(true, now));
+        assert_eq!(
+            clock.next_wakeup(now),
+            Some(period - Duration::from_millis(6))
+        );
+        assert!(clock.paint(true, start + period * 6));
+        assert_eq!(clock.next_wakeup(start + period * 6), Some(period));
+        new.query_cursor = Some(Default::default());
+        clock.reset_on_edit(Some(&old), Some(&new));
+        assert_eq!(clock.next_wakeup(now), None);
+        assert!(clock.paint(true, now));
+        assert!(clock.paint(false, now));
+        assert_eq!(clock.next_wakeup(now), None);
+        assert!(clock.paint(true, now));
+        clock.reset_on_edit(Some(&new), None);
+        assert!(!clock.due(now + period * 10));
+    }
+
+    #[test]
+    fn clipped_selection_keeps_caret_and_hits_on_whole_visible_graphemes() {
+        use crate::backend::api::SystemUiQueryCursor;
+        use unicode_segmentation::UnicodeSegmentation;
+        let query = "中e\u{301}👩🏽‍💻🇨🇳iW ".repeat(12);
+        let mut overlay = SystemUiOverlay {
+            query_prompt: Some("Search"),
+            query: Some(query.clone()),
+            ..Default::default()
+        };
+        let mut line = QueryLayout::default();
+        for scale in [1., 1.25, 1.5, 2., 4.] {
+            for width in [1, 21, 60, 160] {
+                for caret in [0, "中".len(), query.len() / 2, query.len()] {
+                    overlay.query_cursor = Some(SystemUiQueryCursor { anchor: 0, caret });
+                    let (pixels, w, h) =
+                        line.rasterize(&overlay, "Sans", 16., scale, width, [240; 4]);
+                    assert_eq!(w, (width as f32 * scale).ceil() as u32);
+                    assert_eq!(pixels.len(), (w * h * 4) as usize);
+                    assert!(!line.needs_scroll(&overlay));
+                    assert!(line.stops.iter().any(|&(i, _)| i == caret));
+                    for &(i, x) in line.stops.iter() {
+                        assert!(x.is_finite() && (0.0..=width as f32).contains(&x));
+                        assert!(
+                            i == query.len() || query.grapheme_indices(true).any(|(j, _)| j == i)
+                        );
+                    }
+                    assert_eq!(line.nearest(-1.), Some(line.stops.first().unwrap().0));
+                    assert_eq!(
+                        line.nearest(width as f32 + 1.),
+                        Some(line.stops.last().unwrap().0)
+                    );
+                    assert_eq!(line.nearest(f32::NAN), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noneditable_or_secret_fields_publish_no_character_positions() {
+        use crate::backend::api::PasswordPrompt;
+        let mut overlay = SystemUiOverlay {
+            query: Some("masked".into()),
+            query_prompt: Some("Search"),
+            ..Default::default()
+        };
+        let mut line = QueryLayout::default();
+        line.rasterize(&overlay, "Sans", 18., 1., 220, [255; 4]);
+        assert_eq!(line.nearest(0.), Some(0));
+        overlay.password_prompt = Some(PasswordPrompt {
+            placeholder: "Password",
+            submit: "Join",
+        });
+        line.rasterize(&overlay, "Sans", 18., 1., 220, [255; 4]);
+        assert_eq!(line.nearest(0.), None);
+        overlay.password_prompt = None;
+        overlay.locked = true;
+        line.rasterize(&overlay, "Sans", 18., 1., 220, [255; 4]);
+        assert_eq!(line.nearest(0.), None);
+        overlay.locked = false;
+        overlay.query_prompt = None;
+        line.rasterize(&overlay, "Sans", 18., 1., 220, [255; 4]);
+        assert_eq!(line.nearest(0.), None);
+    }
 
     #[test]
     fn empty_field_has_a_stable_advance_and_straight_alpha_icon_at_all_scales() {

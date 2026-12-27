@@ -374,8 +374,15 @@ mod tests {
             ..Default::default()
         };
         for (width, scale) in [(400., 1.), (640., 1.5), (1280., 2.)] {
-            let sections: Vec<_> =
-                rasterize(&overlay, [0., 0., width, 570.], scale, None, |_| false).collect();
+            let sections: Vec<_> = rasterize(
+                &overlay,
+                [0., 0., width, 570.],
+                scale,
+                None,
+                |_| false,
+                &mut Default::default(),
+            )
+            .collect();
             let dims = |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
             let labels = std::array::from_fn(|i| dims(BUTTON_START + i));
             let footer = FooterKind::for_overlay(&overlay);

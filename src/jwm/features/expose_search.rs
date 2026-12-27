@@ -185,11 +185,10 @@ impl Jwm {
             switcher::card_application(&client.class, &client.instance, client.win.raw())
                 != app.identity
         }) || (!search.query.is_empty()
-            && !super::window_query::TextFilter::parse(&search.query.to_lowercase()).matches(
-                &client.name,
-                &client.class,
-                &client.instance,
+            && !super::window_query::LiveFilter::parse(&super::search_terms::lowercase_key(
+                &search.query,
             ))
+            .matches_client(self, key, client))
         {
             self.refresh_expose_search(backend);
             return false;
@@ -234,14 +233,14 @@ impl Jwm {
         } else {
             &search.windows
         };
-        let query = search.query.to_lowercase();
-        let filter = super::window_query::TextFilter::parse(&query);
+        let query = super::search_terms::lowercase_key(&search.query);
+        let filter = super::window_query::LiveFilter::parse(&query);
         let mut candidates: Vec<_> = population
             .iter()
             .filter_map(|&(window, key)| {
                 let client = &self.state.clients[key];
                 filter
-                    .matches(&client.name, &client.class, &client.instance)
+                    .matches_client(self, key, client)
                     .then(|| self.expose_candidate(key))
                     .filter(|candidate| candidate.0 == window)
             })

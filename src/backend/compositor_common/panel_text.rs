@@ -20,6 +20,7 @@ mod wallpapers;
 
 pub(crate) use detail::{Detail, selected_image};
 pub(crate) use picker::PickerLabels;
+pub(crate) use search::{CaretClock, QueryLayout};
 
 use super::{row_icons, system_ui_panel as panel, ui_theme};
 use crate::backend::{api::SystemUiOverlay, compositor_font as font};
@@ -93,8 +94,9 @@ fn trailing_position(
 #[derive(Default)]
 pub(crate) struct SearchField {
     pub(crate) background: Option<panel::Control>,
+    pub(crate) selection: Option<panel::Control>,
     pub(crate) caret: Option<panel::Control>,
-    pub(crate) blink: bool,
+
     pub(crate) clear: bool,
     pub(crate) trailing_pos: Option<(f32, f32)>,
 }
@@ -118,8 +120,11 @@ impl SearchField {
         style: &panel::ControlStyle<'_>,
         query: Size,
         trailing: Size,
+        positions: &QueryLayout,
+        clock: &mut CaretClock,
     ) -> Self {
         let Some(rect) = layout.query_field else {
+            *clock = CaretClock::default();
             return Self::default();
         };
         let clear = has_clear(overlay);
@@ -128,22 +133,48 @@ impl SearchField {
             && field_prompt(overlay).is_some()
             && overlay.preview_focus.is_none()
             && (!overlay.control_center || overlay.hub_search_active);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
+        let cursor = overlay
+            .query_cursor
+            .filter(|_| editable && !overlay.query_selected && overlay.password_prompt.is_none());
+        let selected = overlay.query_selected || cursor.is_some_and(|c| c.anchor != c.caret);
+        let selection = cursor.and_then(|cursor| {
+            let origin = layout.query_text?;
+            let a = positions.x(cursor.anchor)?.min(query.0);
+            let b = positions.x(cursor.caret)?.min(query.0);
+            let mut span = panel::query_caret_rect(rect, origin, a.min(b), query.1);
+            let end = (origin[0] + a.max(b)).min(rect[0] + rect[2]);
+            span[2] = end - span[0];
+            (span[2] > 0. && a != b).then(|| panel::Control {
+                rect: span,
+                radius: 2.,
+                fill: ui_theme::UiPalette::faded(
+                    style.accent,
+                    style.opacity * style.ui.selection_alpha,
+                ),
+                stroke: None,
+            })
+        });
+        let caret_advance = positions
+            .x(cursor.map_or(usize::MAX, |cursor| cursor.caret))
+            .unwrap_or(query.0)
+            .min(query.0);
+        let lit = clock.paint(
+            editable && !selected && layout.query_text.is_some(),
+            std::time::Instant::now(),
+        );
         let caret = layout
             .query_text
-            .filter(|_| editable && panel::query_caret_visible(now_ms, overlay.query_selected))
+            .filter(|_| editable && lit)
             .map(|origin| panel::Control {
-                rect: panel::query_caret_rect(rect, origin, query.0, query.1),
+                rect: panel::query_caret_rect(rect, origin, caret_advance, query.1),
                 radius: 1.0,
                 fill: ui_theme::UiPalette::faded(style.accent, style.opacity),
                 stroke: None,
             });
         Self {
             background: Some(style.field(rect, overlay.query_selected)),
+            selection,
             caret,
-            blink: editable && !overlay.query_selected,
             clear: clear && trailing_pos.is_some(),
             trailing_pos,
         }
@@ -288,8 +319,14 @@ pub(crate) fn updates<F: Fn(&str) -> bool>(
     scale: f32,
     icons: Option<&[Option<String>]>,
     uploaded: F,
-    full: bool,
+    dirty: (bool, bool),
+    positions: &mut QueryLayout,
 ) -> impl Iterator<Item = (usize, Bitmap)> + use<F> {
+    let (full, detail) = dirty;
+    if full {
+        *positions = QueryLayout::default();
+    }
+    let scroll = (!full).then(|| positions.scroll(overlay)).flatten();
     // Card labels share one transparent plane. Selection and hover stay
     // separate so cycling never invalidates a page's glyphs.
     let cards = overlay.switcher_geometry(viewport);
@@ -299,20 +336,25 @@ pub(crate) fn updates<F: Fn(&str) -> bool>(
         slots
     });
     let list = cards.is_none();
-    labels.into_iter().flatten().enumerate().chain(
-        (list && full)
-            .then(|| rasterize(overlay, viewport, scale, icons, uploaded))
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .chain(
-                (DETAIL_START..SLOTS).zip(
-                    list.then(|| detail::rasterize(overlay, viewport, scale))
-                        .into_iter()
-                        .flatten(),
+    scroll
+        .into_iter()
+        .map(|bitmap| (1, bitmap))
+        .chain(labels.into_iter().flatten().enumerate())
+        .chain(
+            (list && full)
+                .then(|| rasterize(overlay, viewport, scale, icons, uploaded, positions))
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .chain(
+                    (DETAIL_START..SLOTS).zip(
+                        (list && (full || detail))
+                            .then(|| detail::rasterize(overlay, viewport, scale))
+                            .into_iter()
+                            .flatten(),
+                    ),
                 ),
-            ),
-    )
+        )
 }
 
 /// Upload one bitmap at a time. Large lists keep the rasterizer's allocation
@@ -323,6 +365,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     scale: f32,
     icons: Option<&[Option<String>]>,
     uploaded: F,
+    positions: &mut QueryLayout,
 ) -> impl Iterator<Item = Bitmap> + use<F> {
     let config = crate::config::CONFIG.load();
     let description = config.system_ui_font().to_owned();
@@ -436,9 +479,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     };
     let query = overlay
         .query
-        .clone()
+        .as_deref()
         .filter(|_| overlay.tags_grid.is_none());
-    let trailing = if query.as_deref() == Some("")
+    let trailing = if query == Some("")
         && !overlay.locked
         && let Some(prompt) = field_prompt(overlay)
     {
@@ -694,11 +737,19 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let mut timeline_bitmap = overlay
         .wallpaper_timeline
         .and_then(|strip| timeline::raster(strip, &description, scale));
-    let has_query = query.is_some();
-    let password = overlay.password_prompt.is_some();
+    let mut query_bitmap = query.map(|_| {
+        positions.rasterize(
+            overlay,
+            &description,
+            query_size,
+            scale,
+            query_width,
+            ui.query_ink,
+        )
+    });
     [
         (title, title_size, ui.panel_title_ink, 0.0),
-        (query.unwrap_or_default(), query_size, ui.query_ink, 0.0),
+        (String::new(), query_size, ui.query_ink, 0.0),
         (items, size, ui.item_ink, pitch),
         (hint, hint_size, ui.hint_ink, 0.0),
         (trailing, size, ui.hint_ink, 0.0),
@@ -719,8 +770,8 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             && let Some(bitmap) = timeline_bitmap.take()
         {
             bitmap
-        } else if slot == 1 && has_query {
-            search::field(&text, &description, px, scale, query_width, ink, password)
+        } else if slot == 1 {
+            query_bitmap.take().unwrap_or_default()
         } else if slot == TRAILING && clear {
             clear_icon(ink, scale)
         } else if text.is_empty() {
@@ -783,6 +834,123 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_an_editable_query_only_replaces_its_own_texture() {
+        use crate::backend::api::SystemUiQueryCursor;
+        let query = "wide 搜索 ".repeat(28);
+        let mut overlay = SystemUiOverlay {
+            query_prompt: Some("Search"),
+            query: Some(query.clone()),
+            items: vec!["Result".into()],
+            ..Default::default()
+        };
+        let mut positions = QueryLayout::default();
+        let viewport = [0., 0., 600., 480.];
+        let first = updates(
+            &overlay,
+            viewport,
+            1.5,
+            None,
+            |_| false,
+            (true, true),
+            &mut positions,
+        )
+        .find(|(slot, _)| *slot == 1)
+        .unwrap()
+        .1;
+        assert!(positions.nearest(0.).unwrap() > 0);
+        for (byte, scroll) in [
+            (query.len() - 1, false),
+            (0, true),
+            (2, false),
+            (query.len(), true),
+        ] {
+            let old = overlay.clone();
+            overlay.query_cursor = Some(SystemUiQueryCursor {
+                anchor: query.len(),
+                caret: byte,
+            });
+            let dirty = invalidations(Some(&old), Some(&overlay), false);
+            assert_eq!(dirty, (false, false));
+            assert_eq!(positions.needs_scroll(&overlay), scroll);
+            let uploaded: Vec<_> = updates(
+                &overlay,
+                viewport,
+                1.5,
+                None,
+                |_| panic!("list lookup while moving the cursor"),
+                dirty,
+                &mut positions,
+            )
+            .collect();
+            assert!(!positions.needs_scroll(&overlay));
+            if scroll {
+                assert_eq!(uploaded.len(), 1);
+                let (slot, (data, w, h)) = &uploaded[0];
+                assert_eq!((*slot, *w, *h), (1, first.1, first.2));
+                assert_eq!(data == &first.0, byte == query.len());
+            } else {
+                assert!(uploaded.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn selected_span_and_query_pointer_share_the_rasterized_text_origin() {
+        use crate::backend::api::{SystemUiHitTarget as Target, SystemUiQueryCursor};
+        let layout = PanelContents {
+            query_field: Some([20., 20., 400., 42.]),
+            query_text: Some([32., 28.]),
+            ..Default::default()
+        };
+        let overlay = SystemUiOverlay {
+            query_prompt: Some("Search"),
+            query: Some(" Wi  e\u{301}文 ".into()),
+            query_cursor: Some(SystemUiQueryCursor {
+                anchor: 5,
+                caret: 1,
+            }),
+            ..Default::default()
+        };
+        let style = panel::ControlStyle {
+            ui: ui_theme::palette(),
+            accent: [0.1, 0.4, 0.9, 1.],
+            opacity: 1.,
+        };
+        for scale in [1., 1.5, 2., 4.] {
+            let mut line = QueryLayout::default();
+            let (_, w, h) = line.rasterize(&overlay, "Sans", 16., scale, 360, [255; 4]);
+            let dims = (w as f32 / scale, h as f32 / scale);
+            let mut clock = CaretClock::default();
+            let field = SearchField::new(
+                &layout,
+                &overlay,
+                &style,
+                dims,
+                (18., 18.),
+                &line,
+                &mut clock,
+            );
+            assert!(field.clear && clock.next_wakeup(std::time::Instant::now()).is_none());
+            let [x, y, width, height] = field.selection.unwrap().rect;
+            assert_eq!(field.caret.unwrap().rect[0], x);
+            assert!(width > 0. && height > 0.);
+            let geometry = panel::HitGeometry::new([0., 0., 450., 100.], &layout, 0)
+                .with_query_clear(field.clear);
+            let hit =
+                |x: f32| geometry.target(x as f64, (y + height / 2.) as f64, Some(&overlay), &line);
+            assert_eq!(hit(x), Target::QueryAt(1));
+            assert_eq!(hit(x + width), Target::QueryAt(5));
+            assert_eq!(hit(21.), Target::QueryAt(0));
+            assert_eq!(
+                hit(350.),
+                Target::QueryAt(overlay.query.as_ref().unwrap().len())
+            );
+            let [cx, _, cw, _] = panel::query_clear_rect(layout.query_field.unwrap()).unwrap();
+            assert_eq!(hit(cx + cw / 2.), Target::QueryClear);
+        }
+    }
+
+    #[test]
     fn field_hit_follows_the_visible_icon_including_during_opening() {
         let ui = ui_theme::palette();
         let style = panel::ControlStyle {
@@ -801,24 +969,40 @@ mod tests {
             query_text: Some([32.0, 28.0]),
             ..Default::default()
         };
-        let field = |overlay: &SystemUiOverlay, width, trailing| {
-            SearchField::new(&layout, overlay, &style, (width, 24.0), trailing)
+        let mut clock = CaretClock::default();
+        let mut field = |overlay: &SystemUiOverlay, width, trailing| {
+            let field = SearchField::new(
+                &layout,
+                overlay,
+                &style,
+                (width, 24.0),
+                trailing,
+                &QueryLayout::default(),
+                &mut clock,
+            );
+            let blinking = clock.next_wakeup(std::time::Instant::now()).is_some();
+            assert_eq!(
+                blinking,
+                overlay.query_prompt.is_some()
+                    && !overlay.query_selected
+                    && overlay.preview_focus.is_none()
+            );
+            field
         };
         let filled = field(&overlay, 140.0, (18.0, 18.0));
         assert!(filled.clear);
-        assert!(!filled.blink);
         assert_eq!(filled.trailing_pos, Some((215.0, 31.0)));
         assert_eq!(filled.caret.unwrap().rect[0], 172.0);
         assert!(!field(&overlay, 140.0, (0.0, 0.0)).clear);
         assert!(!field(&overlay, 180.0, (18.0, 18.0)).clear);
         overlay.preview_focus = Some(crate::backend::api::PreviewAction::Save);
         let focused = field(&overlay, 140.0, (18.0, 18.0));
-        assert!(focused.caret.is_none() && !focused.blink);
+        assert!(focused.caret.is_none());
         assert_eq!(focused.trailing_pos, filled.trailing_pos);
         assert!(focused.clear);
         overlay.preview_focus = None;
         overlay.query_selected = false;
-        assert!(field(&overlay, 140.0, (18.0, 18.0)).blink);
+        assert!(field(&overlay, 140.0, (18.0, 18.0)).caret.is_some());
         overlay.query = Some(String::new());
         let empty = field(&overlay, 16.0, (50.0, 20.0));
         assert!(!empty.clear);
@@ -826,7 +1010,7 @@ mod tests {
         overlay.query = Some("not editable".into());
         overlay.query_prompt = None;
         let readonly = field(&overlay, 80.0, (0.0, 0.0));
-        assert!(!readonly.clear && !readonly.blink && readonly.caret.is_none());
+        assert!(!readonly.clear && readonly.caret.is_none());
     }
 
     #[test]
@@ -874,8 +1058,15 @@ mod tests {
                     hint: "Enter connect    Esc cancel".into(),
                     ..Default::default()
                 };
-                let sections: Vec<_> =
-                    rasterize(&overlay, [0., 0., width, 360.], scale, None, |_| false).collect();
+                let sections: Vec<_> = rasterize(
+                    &overlay,
+                    [0., 0., width, 360.],
+                    scale,
+                    None,
+                    |_| false,
+                    &mut QueryLayout::default(),
+                )
+                .collect();
                 let dims = |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
                 let labels = std::array::from_fn(|i| dims(BUTTON_START + i));
                 let footer = FooterKind::for_overlay(&overlay);
@@ -894,8 +1085,20 @@ mod tests {
                 let (w, h) = panel::target_size(&sizes, width, 0.);
                 let card = [0., 0., w, h];
                 let layout = panel::contents(card, &sizes, 0, None, None);
-                let field = SearchField::new(&layout, &overlay, &style, dims(1), dims(TRAILING));
-                assert!(field.blink && field.trailing_pos.is_some());
+                let mut clock = CaretClock::default();
+                let field = SearchField::new(
+                    &layout,
+                    &overlay,
+                    &style,
+                    dims(1),
+                    dims(TRAILING),
+                    &QueryLayout::default(),
+                    &mut clock,
+                );
+                assert!(
+                    clock.next_wakeup(std::time::Instant::now()).is_some()
+                        && field.trailing_pos.is_some()
+                );
                 assert_eq!(field.clear, !text.is_empty());
                 let buttons = footer.layout(card, &layout, labels).unwrap();
                 assert!(buttons.positions(labels)[2].is_none());
@@ -944,8 +1147,15 @@ mod tests {
             ..Default::default()
         };
         for scale in [1.0, 1.5, 2.0] {
-            let sections: Vec<_> =
-                rasterize(&overlay, [0.0, 0.0, 800.0, 600.0], scale, None, |_| false).collect();
+            let sections: Vec<_> = rasterize(
+                &overlay,
+                [0.0, 0.0, 800.0, 600.0],
+                scale,
+                None,
+                |_| false,
+                &mut QueryLayout::default(),
+            )
+            .collect();
             assert_eq!(sections.len(), DETAIL_START);
             let (rgba, width, height) = &sections[TRAILING];
             assert_eq!(*width, (18.0 * scale) as u32);
@@ -963,10 +1173,17 @@ mod tests {
         assert_eq!(field_width(&overlay, 420.0, 60.0), 486.0);
         overlay.locked = true;
         assert_eq!(
-            rasterize(&overlay, [0.0, 0.0, 800.0, 600.0], 1.0, None, |_| false)
-                .nth(TRAILING)
-                .unwrap()
-                .1,
+            rasterize(
+                &overlay,
+                [0.0, 0.0, 800.0, 600.0],
+                1.0,
+                None,
+                |_| false,
+                &mut QueryLayout::default()
+            )
+            .nth(TRAILING)
+            .unwrap()
+            .1,
             0
         );
     }

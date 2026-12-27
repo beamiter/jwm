@@ -376,6 +376,8 @@ impl WaylandCompositor {
                 overlay.as_ref(),
                 viewport_changed,
             );
+        self.sysui_caret
+            .reset_on_edit(self.system_ui.as_deref(), overlay.as_ref());
         self.sysui_detail_dirty |= detail_changed;
         self.sysui_text_dirty |= text_changed;
         if text_changed
@@ -559,7 +561,6 @@ impl WaylandCompositor {
         y: f64,
     ) -> crate::backend::api::SystemUiHitTarget {
         use crate::backend::api::SystemUiHitTarget;
-        use crate::backend::compositor_common::system_ui_panel::Hit;
 
         let (x, y) = match self
             .system_ui
@@ -573,31 +574,11 @@ impl WaylandCompositor {
             },
             None => (x, y),
         };
-        match self
-            .system_ui_hit_geometry
-            .map(|geometry| geometry.panel_hit(x, y, self.system_ui.as_deref()))
-        {
-            Some(Hit::Panel) => SystemUiHitTarget::Panel,
-            Some(Hit::CopyClipboard(id, format)) => SystemUiHitTarget::CopyClipboard(id, format),
-            Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
-            Some(Hit::Query) => SystemUiHitTarget::Query,
-            Some(Hit::SwitcherApp) => SystemUiHitTarget::SwitcherApp,
-            Some(Hit::SwitcherGroup) => SystemUiHitTarget::SwitcherGroup,
-            Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
-            Some(Hit::Meeting(action)) => SystemUiHitTarget::Meeting(action),
-            Some(Hit::MovePin(action)) => SystemUiHitTarget::MovePin(action),
-            Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
-            Some(Hit::Prompt(action)) => SystemUiHitTarget::Prompt(action),
-            Some(Hit::Calendar(action)) => SystemUiHitTarget::Calendar(action),
-            Some(Hit::Timeline(id, action)) => SystemUiHitTarget::Timeline(id, action),
-            Some(Hit::SearchScope(scope)) => SystemUiHitTarget::SearchScope(scope),
-            Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
-            Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
-            Some(Hit::Preview) => SystemUiHitTarget::Preview,
-            Some(Hit::Item(row, text_x)) => SystemUiHitTarget::Item(row, text_x),
-            Some(Hit::Outside) => SystemUiHitTarget::Outside,
-            None => SystemUiHitTarget::Unavailable,
-        }
+        self.system_ui_hit_geometry
+            .as_ref()
+            .map_or(SystemUiHitTarget::Unavailable, |geometry| {
+                geometry.target(x, y, self.system_ui.as_deref(), &self.sysui_query)
+            })
     }
 
     pub(crate) fn system_ui_scroll_t(&self, y: f64) -> Option<f32> {

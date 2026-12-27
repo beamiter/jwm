@@ -3,7 +3,7 @@
 mod activities;
 mod query;
 pub use query::QueryHistory;
-pub(crate) use query::QueryRevision;
+pub(crate) use query::{QueryMove, QueryRevision};
 mod shortcuts;
 mod wallpapers;
 pub use activities::ActivityAction;
@@ -39,6 +39,10 @@ const MAX_SHELL_QUERY_CHARS: usize = 256;
 pub(super) use super::search_terms::pop_grapheme as pop_shell_query;
 
 pub(super) fn delete_last_query_word(query: &mut String) {
+    query.truncate(previous_word(query));
+}
+
+fn previous_word(query: &str) -> usize {
     // Keep the shell's whitespace rule even for paths and CJK phrases.
     // A space with a combining mark is one separator, never two edits.
     let mut start = 0;
@@ -50,7 +54,7 @@ pub(super) fn delete_last_query_word(query: &mut String) {
         }
         after_space = space;
     }
-    query.truncate(start);
+    start
 }
 
 pub(super) fn push_shell_query(query: &mut String, ch: char) -> bool {
@@ -2801,7 +2805,11 @@ impl SystemUiState {
                     return;
                 }
             }
-            NotificationEdit::DeleteWord => query_history.delete_word(query),
+            NotificationEdit::DeleteWord => {
+                if !query_history.delete_word(query) {
+                    return;
+                }
+            }
             NotificationEdit::Clear => {
                 if !query_history.clear(query) {
                     return;
@@ -3743,7 +3751,9 @@ impl SystemUiState {
         let Some((query, edits)) = self.query_editor() else {
             return;
         };
-        edits.delete_word(query);
+        if !edits.delete_word(query) {
+            return;
+        }
         if self.is_clipboard_picker() {
             self.resume_keyboard_viewport();
             self.rebuild_clipboard_rows(history, false);
@@ -7288,11 +7298,12 @@ impl SystemUiState {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else if !matches.is_empty() && *selected >= matches.len() {
                         "↑/↓ select a result   Ctrl+Tab scope   Esc close".into()
-                    } else if matches!(mode, Some(QueryMode::Windows(_))) {
+                    } else if let Some(QueryMode::Windows(ref needle)) = mode {
                         if self.launcher_shortcuts_enabled() {
-                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance: tag: screen: is:".into()
+                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance:   tag:2 screen:0 is:floating".into()
                         } else {
-                            r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into()
+                            super::window_query::filter_hint(needle)
+                                .unwrap_or_else(|| r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into())
                         }
                     } else if self.selected_launcher_control().is_some() {
                         "Enter or Ctrl+1–9 show in Control Center   Ctrl+Tab scope   Esc close".into()
@@ -15009,6 +15020,7 @@ Keywords=action-only;
             instance: class.to_lowercase(),
             tag: Some(0),
             tag_mask: 1,
+            flags: Default::default(),
             monitor: 0,
             visible: true,
             on_selected_monitor: true,
