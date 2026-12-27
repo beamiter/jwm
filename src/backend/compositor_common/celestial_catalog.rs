@@ -121,8 +121,8 @@ pub(crate) const BODIES: [CelestialBody; 10] = [
         description: "A rocky planet with a thin atmosphere. Its sidereal rotation is about 24.6 hours and its year is nearly twice Earth's.",
         source_url: "https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html",
         physical_source_url: PLANETARY_PHYSICAL_SOURCE,
-        material_label: "NASA Viking surface mosaic",
-        material_note: "The historical USGS-processed Viking colour mosaic supplies real mapped features. Its display colours are processed; it is not current dust, weather or terrain geometry.",
+        material_label: "NASA Viking surface and MOLA relief",
+        material_note: "The USGS-processed Viking mosaic supplies historical colour. Optional MOLA laser elevations shape the lighting on slopes and in valleys. The outline stays spherical.",
         texture_source_url: Some("https://science.nasa.gov/3d-resources/mars/"),
     },
     CelestialBody {

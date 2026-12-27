@@ -4,6 +4,7 @@
 mod astronomy_wallpaper;
 mod camera_motion;
 mod controls;
+mod planet_map;
 mod procedural_wallpaper_cache;
 mod sky_kinetics;
 mod sky_labels;

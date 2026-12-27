@@ -27,6 +27,94 @@ vec2 equirect_gradient(vec3 n, vec3 dn) {
                 -dn.y/(PI*latitude_scale));
 }
 
+// Approximate the local horizon only at low solar elevations. Sample along
+// the great circle to the Sun, including the drop below the tangent plane.
+// The finite taps soften at distance to avoid flickering between ridges.
+float terrain_visibility(sampler2D surface, float height_scale, float solar_radius,
+                         vec3 n, vec3 sun, float mu, float height, float step_angle,
+                         float lod, float pixel_spread) {
+    vec3 tangent = normalize(sun - n * mu);
+    float solar_slope = mu * inversesqrt(1.0 - mu * mu);
+    float distance = step_angle * 1.5;
+    float shadow = 0.0;
+    float max_rise = (254.25 / 255.0 - height) * height_scale + pixel_spread;
+    for (int i = 0; i < 7; ++i) {
+        // A nearby ridge has a larger angular uncertainty from the measured
+        // height quantisation. Keep the finite solar disc for distant
+        // peaks. Flat terrain must never shadow itself at grazing light.
+        float width = solar_radius + (0.5*height_scale/255.0)/distance;
+        if (max_rise <= distance * (solar_slope + 0.5 * distance) || shadow >= 1.0) break;
+        vec3 q = normalize(n + tangent * distance);
+        float h = textureLod(surface, planet_uv(q), lod + 0.42 * float(i)).a;
+        float slope = (h - height) * height_scale / distance - 0.5 * distance;
+        float spread = pixel_spread / distance;
+        shadow = max(shadow,smoothstep(-spread,2.0*width+spread,slope-solar_slope));
+        distance *= 1.60;
+    }
+    return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
+}
+
+vec2 terrain_slopes(sampler2D surface, vec2 uv, vec2 u, vec2 v, float lod) {
+    float east = textureLod(surface, uv+u, lod).a - textureLod(surface, uv-u, lod).a;
+    float south = textureLod(surface, uv+v, lod).a - textureLod(surface, uv-v, lod).a;
+    return vec2(east,south);
+}
+
+// Lambert and Lommel-Seeliger terms for a rough regolith. The two
+// cameras keep their existing blends and grazing-angle clamps.
+float rocky_light(float mu, float emission, vec2 profile) {
+    return mix(mu/max(mu+emission,profile.y),mu,profile.x);
+}
+
+// A separate R8 MOLA map swizzles red to alpha for the terrain taps. Keep
+// the geometric hit (and therefore the atmosphere, limb and picking) fixed.
+// A full alpha unit spans 255 codes of 120 metres on a 3389.5 km sphere.
+float mars_light(sampler2D surface, vec3 n, vec3 sun, vec3 view,
+                 vec2 uv, vec2 dx, vec2 dy, vec2 profile) {
+    const float height_scale = 255.0 * 120.0 / 3389500.0;
+    float mu = dot(n,sun);
+    if (mu <= 0.0) return 0.0;
+    float emission = max(0.0,dot(n,view));
+    float smooth_light = rocky_light(mu,emission,profile);
+    float latitude_cos = length(n.xz);
+    if (emission <= 0.0 || latitude_cos <= 0.01) return smooth_light;
+
+    // Widen the longitudinal baseline towards the poles. Use that same
+    // metric for the pixel footprint so the east-west slope stays bounded.
+    vec2 size = vec2(textureSize(surface,0));
+    float polar = mix(latitude_cos,1.0,smoothstep(0.15,0.40,latitude_cos));
+    vec2 metric = size * vec2(polar,1.0);
+    float footprint = max(length(dx*metric),length(dy*metric));
+    float texels = max(1.0,footprint);
+    float angle = 2.0 * PI * texels / size.x;
+    float resolved = smoothstep(0.01,0.10,latitude_cos) * smoothstep(0.0,0.12,emission)
+                   * (1.0-smoothstep(0.04,0.16,angle));
+    if (resolved <= 0.0) return smooth_light;
+    float lod = log2(texels);
+
+    vec2 u = vec2(texels/metric.x,0.0), v = vec2(0.0,texels/metric.y);
+    vec2 slope = terrain_slopes(surface,uv,u,v,lod);
+    // Suppress one-code stair steps on smooth plains under grazing light.
+    float rise = 2.0 * angle * mu / height_scale;
+    slope *= smoothstep(1.0,16.0,(dot(slope,slope)+rise*rise)*(255.0*255.0));
+    vec3 east = vec3(n.z,0.0,-n.x) / latitude_cos;
+    vec3 tilt = (slope.y*cross(n,east) - slope.x*(polar/latitude_cos)*east)
+              * (0.5 * height_scale / angle) * resolved * smoothstep(0.0,0.018,mu);
+    vec3 local = normalize(n+tilt);
+    float incidence = max(0.0,dot(local,sun));
+    float direct = rocky_light(incidence,max(0.0,dot(local,view)),profile);
+    if (mu < 0.38 && incidence > 0.0) {
+        float height = textureLod(surface,uv,lod).a;
+        float spread = 0.65 * (2.0 * PI * footprint / size.x) * (mu + length(tilt));
+        float transmission = terrain_visibility(surface,height_scale,0.00465/1.524,
+                                                 n,sun,mu,height,angle,lod,spread);
+        direct *= mix(1.0,transmission,resolved);
+    }
+    // A small diffuse sky component opens shadows in sunlit valleys.
+    // Preserve flat-ground exposure and leave the night side untouched.
+    return mix(direct,smooth_light,0.12);
+}
+
 vec3 planet_neutral_albedo(int body) {
     vec3 rgb = vec3(0.50,0.48,0.46);
     if (body == 0) rgb = vec3(1.0,0.98,0.93);
@@ -207,6 +295,10 @@ vec3 planet_cloud_light(int body, vec3 albedo, float mu, float view_cos) {
     return mu*(deck+scatter*0.15*exp(-26.0*view_cos*view_cos));
 }
 
+vec3 planet_expose(vec3 albedo, vec3 direct) {
+    return pow(max(albedo*0.004+1.06*direct,vec3(0.0)),vec3(1.0/2.2));
+}
+
 vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo,
                   float ring_shadow, bool scientific) {
     if (body == 0) {
@@ -220,13 +312,11 @@ vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo
     float mu = max(dot(normal,sun),0.0);
     float diffuse = mu;
     if (body == 1 || body == 4 || body == 9) {
-        float lommel = mu/max(mu+view_cos,0.08);
-        diffuse = 0.44*mu+0.56*lommel;
+        diffuse = rocky_light(mu,view_cos,vec2(0.44,0.08));
     }
     vec3 direct = (body==2 || (body>=5 && body<=8))
         ? planet_cloud_light(body,albedo,mu,view_cos) : albedo*diffuse;
-    vec3 linear = albedo*0.004+1.06*direct*ring_shadow;
-    return pow(max(linear,vec3(0.0)),vec3(1.0/2.2));
+    return planet_expose(albedo,direct*ring_shadow);
 }
 
 // Use the Solar System viewer's nominal lens for the display glow.

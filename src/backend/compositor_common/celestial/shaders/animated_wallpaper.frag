@@ -7,6 +7,8 @@ uniform vec3 sun_direction;
 // Orthonormal camera-to-body basis, computed once on the CPU per material frame.
 // Normals, texture differentials, sunlight and reflections share this basis.
 uniform mat3 view_to_body;
+uniform sampler2D mars_height_map;
+uniform int mars_height_enabled;
 uniform sampler2D earth_map;
 // Globe draws never enter the catalogue or volume transitions. Constant
 // inputs let the same source eliminate those branches before rasterization.
@@ -381,36 +383,14 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n,
     n = normalize(mix(n, hit, section.blend));
 }
 
-// Approximate the local horizon only at low solar elevations. Sample along
-// the great circle to the Sun, including the drop below the tangent plane.
-// The finite taps soften at distance to avoid flickering between ridges.
 float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angle,
                        float lod, float pixel_spread) {
-    vec3 tangent = normalize(sun - n * mu);
-    float solar_slope = mu * inversesqrt(1.0 - mu * mu);
-    float distance = step_angle * 1.5;
-    float shadow = 0.0;
-    float max_rise = (254.25 / 255.0 - height) * MOON_HEIGHT_SCALE + pixel_spread;
-    for (int i = 0; i < 7; ++i) {
-        // A nearby ridge has a larger angular uncertainty from the LOLA
-        // height quantisation. Keep the finite solar disc for distant
-        // peaks. Flat terrain must never shadow itself at grazing light.
-        float width = 0.00465 + (0.5*MOON_HEIGHT_SCALE/255.0)/distance;
-        if (max_rise <= distance * (solar_slope + 0.5 * distance) || shadow >= 1.0) break;
-        vec3 q = normalize(n + tangent * distance);
-        float h = textureLod(earth_map, planet_uv(q), lod + 0.42 * float(i)).a;
-        float slope = (h - height) * MOON_HEIGHT_SCALE / distance - 0.5 * distance;
-        float spread = pixel_spread / distance;
-        shadow = max(shadow,smoothstep(-spread,2.0*width+spread,slope-solar_slope));
-        distance *= 1.60;
-    }
-    return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
+    return terrain_visibility(earth_map,MOON_HEIGHT_SCALE,0.00465,
+                              n,sun,mu,height,step_angle,lod,pixel_spread);
 }
 
 vec2 lunar_slopes(vec2 uv, vec2 u, vec2 v, float lod) {
-    float east = textureLod(earth_map, uv+u, lod).a - textureLod(earth_map, uv-u, lod).a;
-    float south = textureLod(earth_map, uv+v, lod).a - textureLod(earth_map, uv-v, lod).a;
-    return vec2(east,south);
+    return terrain_slopes(earth_map,uv,u,v,lod);
 }
 
 float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
@@ -601,7 +581,14 @@ void main() {
         vec3 albedo = surface_mapped
             ? pow(planet_mapped_color(body,earth_map,uv,uv_dx,uv_dy),vec3(2.2))
             : planet_display_albedo(body,earth_n,max(length(normal_dx),length(normal_dy)),cosmic_scientific!=0);
-        vec3 color = planet_shade(body,surface_n,sun_direction,emission,albedo,ring_shadow,cosmic_scientific!=0);
+        vec3 color;
+        if (body == 4 && surface_mapped && mars_height_enabled != 0) {
+            float diffuse = mars_light(mars_height_map,earth_n,normalize(sun_direction),view,
+                                       uv,uv_dx,uv_dy,vec2(0.44,0.08));
+            color = planet_expose(albedo,albedo*diffuse);
+        } else {
+            color = planet_shade(body,surface_n,sun_direction,emission,albedo,ring_shadow,cosmic_scientific!=0);
+        }
         if (coverage < 1.0) color = mix(background,color,coverage);
         if (body == 6) color = planet_ring_over(color,foreground);
         frag_color = vec4(color,1.0);

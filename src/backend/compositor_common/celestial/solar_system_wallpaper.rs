@@ -2,11 +2,12 @@
 #[path = "solar_flight.rs"]
 mod solar_flight;
 use super::camera_motion::{LensMotion, ZoomMotion};
+use super::planet_map::PlanetMap;
 use super::*;
 use crate::backend::compositor_common::{
     animated_wallpaper::{
         AstronomyDraw, CelestialArcball, CelestialBody, CelestialRotation, POWER_QUERY_INTERVAL,
-        WallpaperClock, resolve_planet_texture,
+        WallpaperClock,
     },
     celestial_layout::{
         CelestialCanvas, CelestialOutput, resolve_celestial_canvases, update_clip_visibility,
@@ -160,6 +161,8 @@ struct SolarProgram {
     cloud_enabled: Option<glow::UniformLocation>,
     sky_map: Option<glow::UniformLocation>,
     sky_enabled: Option<glow::UniformLocation>,
+    mars_height_map: Option<glow::UniformLocation>,
+    mars_height_enabled: Option<glow::UniformLocation>,
     planet_maps: [Option<glow::UniformLocation>; 7],
     planet_enabled: [Option<glow::UniformLocation>; 7],
 }
@@ -228,8 +231,7 @@ pub(super) struct SolarSystemWallpaper {
     sky_path: Option<String>,
     using_shared_sky: bool,
     planet_requested: bool,
-    planet_pending: [Option<wallpaper::DeferredWallpaperLoad>; 7],
-    planet_textures: [Option<glow::Texture>; 7],
+    planets: [PlanetMap; PLANET_MAPS.len()],
     texture_max_edge: u32,
     frame_changed: bool,
 }
@@ -772,7 +774,7 @@ impl SolarSystemWallpaper {
         self.cache.valid()
             && self.rendered
             && self.sky_pending.is_none()
-            && self.planet_pending.iter().all(Option::is_none)
+            && self.planets.iter().all(|map| map.pending.is_none())
     }
 
     pub(super) fn tour_visible(&self) -> bool {
@@ -927,7 +929,9 @@ impl SolarSystemWallpaper {
             self.scientific,
         )
             .hash(&mut h);
-        self.planet_textures.hash(&mut h);
+        for map in &self.planets {
+            (map.texture, map.elevation).hash(&mut h);
+        }
         for (key, view) in &self.views {
             key.hash(&mut h);
             view.frame_navigation.camera.distance.to_bits().hash(&mut h);
@@ -956,15 +960,15 @@ impl SolarSystemWallpaper {
         self.cloud_pending = None;
         self.sky_pending = None;
         self.planet_requested = false;
-        self.planet_pending = Default::default();
+        let planets = std::mem::take(&mut self.planets);
         [
             self.earth_texture.take(),
             self.cloud_texture.take(),
             self.sky_texture.take(),
         ]
         .into_iter()
-        .chain(self.planet_textures.iter_mut().map(Option::take))
         .flatten()
+        .chain(planets.iter().flat_map(PlanetMap::textures))
         .collect()
     }
 
@@ -1244,7 +1248,9 @@ impl CelestialWallpapers {
             a.last_power_query = None;
             a.clock = WallpaperClock::default();
             a.planet_requested = false;
-            a.planet_pending = Default::default();
+            for map in &mut a.planets {
+                map.pending = None;
+            }
             a.cancel_earth_load();
             if enabled && a.earth_texture.is_none() {
                 if let Some(path) =
@@ -1362,47 +1368,15 @@ impl CelestialWallpapers {
         if a.frame_changed {
             if !a.planet_requested {
                 a.planet_requested = true;
-                for (index, (_, body)) in PLANET_MAPS.into_iter().enumerate() {
-                    if a.planet_textures[index].is_none() {
-                        a.planet_pending[index] = resolve_planet_texture(body).map(|path| {
-                            Self::load_celestial_map_async(path, a.texture_max_edge.min(4096))
-                        });
+                for (map, (_, body)) in a.planets.iter_mut().zip(PLANET_MAPS) {
+                    if map.texture.is_none() {
+                        *map = PlanetMap::request(body, a.texture_max_edge);
                     }
                 }
             }
-            for index in 0..PLANET_MAPS.len() {
-                let Some(load) = a.planet_pending[index].as_ref() else {
-                    continue;
-                };
-                match load.try_recv() {
-                    Ok(data) => {
-                        a.planet_pending[index] = None;
-                        if data.width != data.height.saturating_mul(2)
-                            || data.width > a.texture_max_edge
-                        {
-                            continue;
-                        }
-                        unsafe {
-                            gl.active_texture(glow::TEXTURE0);
-                        }
-                        if let Some((texture, _, _)) =
-                            gl_material::upload_wallpaper_texture(gl, &data)
-                        {
-                            unsafe {
-                                procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    gl, texture,
-                                );
-                                if let Some(previous) = a.planet_textures[index].replace(texture) {
-                                    gl.delete_texture(previous);
-                                }
-                            }
-                            a.cache.invalidate();
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        a.planet_pending[index] = None
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            for map in &mut a.planets {
+                if map.poll(gl) {
+                    a.cache.invalidate();
                 }
             }
             if let Some(load) = a.earth_pending.as_ref() {
@@ -1564,6 +1538,9 @@ impl CelestialWallpapers {
                             cloud_enabled: gl.get_uniform_location(program, "cloud_enabled"),
                             sky_map: gl.get_uniform_location(program, "sky_map"),
                             sky_enabled: gl.get_uniform_location(program, "sky_enabled"),
+                            mars_height_map: gl.get_uniform_location(program, "mars_height_map"),
+                            mars_height_enabled: gl
+                                .get_uniform_location(program, "mars_height_enabled"),
                             planet_maps: std::array::from_fn(|i| {
                                 gl.get_uniform_location(
                                     program,
@@ -1666,7 +1643,16 @@ impl CelestialWallpapers {
                 gl.uniform_1_i32(map, unit as i32);
                 gl.uniform_1_i32(enabled, i32::from(texture.is_some()));
             }
-            for (index, texture) in a.planet_textures.iter().copied().enumerate() {
+            let elevation = a.planets.iter().find_map(|map| map.elevation);
+            gl.active_texture(glow::TEXTURE10);
+            gl.bind_texture(glow::TEXTURE_2D, elevation);
+            gl.uniform_1_i32(p.mars_height_map.as_ref(), 10);
+            gl.uniform_1_i32(
+                p.mars_height_enabled.as_ref(),
+                i32::from(elevation.is_some()),
+            );
+            for (index, map) in a.planets.iter().enumerate() {
+                let texture = map.texture;
                 let unit = 3 + index as u32;
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, texture);
@@ -1738,7 +1724,7 @@ impl CelestialWallpapers {
                 gl.disable(glow::SCISSOR_TEST);
             }
             gl.bind_vertex_array(None);
-            for unit in (0..10).rev() {
+            for unit in (0..11).rev() {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }

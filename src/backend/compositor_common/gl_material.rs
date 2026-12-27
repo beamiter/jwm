@@ -123,16 +123,48 @@ pub(crate) fn upload_wallpaper_texture(
     gl: &glow::Context,
     data: &WallpaperImageData,
 ) -> Option<(glow::Texture, u32, u32)> {
-    let expected_len = usize::try_from(data.width)
+    upload_texture(
+        gl,
+        data.width,
+        data.height,
+        &data.rgba,
+        wallpaper_upload_format(),
+    )
+    .map(|texture| (texture, data.width, data.height))
+}
+
+/// A single-channel terrain texture shares the alpha-channel sampling path
+/// of RGBA materials, including all mip levels. No expanded RGBA staging copy.
+pub(super) fn upload_height_texture(
+    gl: &glow::Context,
+    grid: &image::GrayImage,
+) -> Option<glow::Texture> {
+    let format = WallpaperUploadFormat {
+        internal: glow::R8 as i32,
+        external: glow::RED,
+        pixel_type: glow::UNSIGNED_BYTE,
+    };
+    upload_texture(gl, grid.width(), grid.height(), grid.as_raw(), format)
+}
+
+fn upload_texture(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    upload: WallpaperUploadFormat,
+) -> Option<glow::Texture> {
+    let single_channel = upload.external == glow::RED;
+    let expected_len = usize::try_from(width)
         .ok()?
-        .checked_mul(usize::try_from(data.height).ok()?)?
-        .checked_mul(4)?;
-    if data.width == 0 || data.height == 0 || data.rgba.len() != expected_len {
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(if single_channel { 1 } else { 4 })?;
+    if width == 0 || height == 0 || pixels.len() != expected_len {
         log::warn!(
             "compositor: invalid wallpaper image data ({}x{}, {} bytes)",
-            data.width,
-            data.height,
-            data.rgba.len()
+            width,
+            height,
+            pixels.len()
         );
         return None;
     }
@@ -153,7 +185,7 @@ pub(crate) fn upload_wallpaper_texture(
             }
         };
         let max_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
-        if data.width > max_size || data.height > max_size {
+        if width > max_size || height > max_size {
             gl.delete_texture(tex);
             return None;
         }
@@ -171,17 +203,19 @@ pub(crate) fn upload_wallpaper_texture(
             gl.pixel_store_i32(name, if name == glow::UNPACK_ALIGNMENT { 1 } else { 0 });
         }
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        let upload = wallpaper_upload_format();
+        if single_channel {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
+        }
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
             upload.internal,
-            data.width as i32,
-            data.height as i32,
+            width as i32,
+            height as i32,
             0,
             upload.external,
             upload.pixel_type,
-            glow::PixelUnpackData::Slice(Some(&data.rgba)),
+            glow::PixelUnpackData::Slice(Some(pixels)),
         );
         gl.tex_parameter_i32(
             glow::TEXTURE_2D,
@@ -218,10 +252,10 @@ pub(crate) fn upload_wallpaper_texture(
         }
         log::info!(
             "compositor: uploaded wallpaper texture ({}x{})",
-            data.width,
-            data.height
+            width,
+            height
         );
-        Some((tex, data.width, data.height))
+        Some(tex)
     }
 }
 

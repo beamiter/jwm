@@ -1,5 +1,6 @@
 //! Astronomy is a wallpaper material, rendered below every client window.
 use super::camera_motion::{LensMotion, ZoomMotion, lens_tilt};
+use super::planet_map::PlanetMap;
 use super::sky_kinetics::SkyKinetics;
 use super::*;
 use crate::backend::api::AstronomyDragEnd;
@@ -8,9 +9,8 @@ use crate::backend::compositor_common::animated_wallpaper::{
     POWER_QUERY_INTERVAL, WallpaperClock, astronomy_draw_plan, astronomy_frame_interval,
     celestial_assignments, lunar_phase_light, material_load_frame, presentation_offset,
     resolve_cloud_texture, resolve_deep_sky_texture, resolve_earth_night_texture,
-    resolve_earth_texture, resolve_moon_detail_texture, resolve_moon_texture,
-    resolve_planet_texture, resolve_sky_texture, sky_rotation, solar_direction,
-    transform_direction, wall_clock_seconds,
+    resolve_earth_texture, resolve_moon_detail_texture, resolve_moon_texture, resolve_sky_texture,
+    sky_rotation, solar_direction, transform_direction, wall_clock_seconds,
 };
 use crate::backend::compositor_common::celestial_layout::{
     CelestialCanvas, resolve_celestial_canvases, update_clip_visibility,
@@ -584,17 +584,21 @@ fn load_moon_map(path: String, edge: u32, configured: &str) -> wallpaper::Deferr
     })
 }
 
-fn moon_relief(surface: &std::path::Path) -> Option<image::GrayImage> {
+pub(super) fn terrain_grid(
+    surface: &std::path::Path,
+    name: &str,
+    size: (u32, u32),
+) -> Option<image::GrayImage> {
     use crate::backend::compositor_common::image_source;
     // An XDG user map may override just the colour image. Only accept its
     // sibling, never a different installation's topography.
-    let path = surface.with_file_name("moon-nasa-lola.png");
+    let path = surface.with_file_name(name);
     let image::DynamicImage::ImageLuma8(grid) =
-        image_source::open_regular_image_bounded(path, 4096, 2048, 8 * 1024 * 1024).ok()?
+        image_source::open_regular_image_bounded(path, size.0, size.1, 8 * 1024 * 1024).ok()?
     else {
         return None;
     };
-    (grid.dimensions() == (4096, 2048) && !grid.as_raw().contains(&255)).then_some(grid)
+    (grid.dimensions() == size && !grid.as_raw().contains(&255)).then_some(grid)
 }
 
 fn decode_moon_map(
@@ -639,7 +643,7 @@ fn decode_moon_map(
         return None;
     }
     let elevation = if catalogue {
-        moon_relief(surface)
+        terrain_grid(surface, "moon-nasa-lola.png", (4096, 2048))
     } else {
         None
     };
@@ -700,8 +704,20 @@ fn decode_celestial_map(
     source_edge: u32,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Option<WallpaperImageData> {
+    decode_map_with_source_size(path, max_edge, source_edge, cancelled).map(|(map, _)| map)
+}
+
+/// Keep the source dimensions for matching terrain before resizing maps
+/// with a duplicated endpoint or reducing them to the driver's texture limit.
+pub(super) fn decode_map_with_source_size(
+    path: &str,
+    max_edge: u32,
+    source_edge: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<(WallpaperImageData, (u32, u32))> {
     use std::sync::atomic::Ordering;
     let img = open_celestial_map(path, source_edge, 128 * 1024 * 1024, cancelled)?;
+    let source_size = (img.width(), img.height());
     let edge = if max_edge == 0 {
         4096
     } else {
@@ -725,13 +741,16 @@ fn decode_celestial_map(
     if cancelled.load(Ordering::Acquire) {
         return None;
     }
-    let rgba = img.to_rgba8();
-    Some(WallpaperImageData {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw().into(),
-        mode: WallpaperMode::Stretch,
-    })
+    let rgba = img.into_rgba8();
+    Some((
+        WallpaperImageData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw().into(),
+            mode: WallpaperMode::Stretch,
+        },
+        source_size,
+    ))
 }
 
 /// Pack independent Earth masks into the existing cloud sampler. Red is cloud
@@ -848,6 +867,8 @@ struct AstronomyProgram {
     surface_mapped: Option<glow::UniformLocation>,
     cosmic_scientific: Option<glow::UniformLocation>,
     cosmic_focus_target: Option<glow::UniformLocation>,
+    mars_height_map: Option<glow::UniformLocation>,
+    mars_height_enabled: Option<glow::UniformLocation>,
     deep_sky_map: Option<glow::UniformLocation>,
     deep_sky_mapped: Option<glow::UniformLocation>,
     nebula_orbit: Option<glow::UniformLocation>,
@@ -891,6 +912,8 @@ impl AstronomyProgram {
                 surface_mapped: gl.get_uniform_location(program, "surface_mapped"),
                 cosmic_scientific: gl.get_uniform_location(program, "cosmic_scientific"),
                 cosmic_focus_target: gl.get_uniform_location(program, "cosmic_focus_target"),
+                mars_height_map: gl.get_uniform_location(program, "mars_height_map"),
+                mars_height_enabled: gl.get_uniform_location(program, "mars_height_enabled"),
                 deep_sky_map: gl.get_uniform_location(program, "deep_sky_map"),
                 deep_sky_mapped: gl.get_uniform_location(program, "deep_sky_mapped"),
                 nebula_orbit: gl.get_uniform_location(program, "nebula_orbit"),
@@ -1037,7 +1060,7 @@ impl AstronomyNavigation {
 }
 
 #[derive(Default)]
-struct PlanetMap {
+struct AtlasMap {
     pending: Option<wallpaper::DeferredWallpaperLoad>,
     texture: Option<glow::Texture>,
 }
@@ -1235,7 +1258,7 @@ pub(super) struct AstronomyWallpaper {
     output_scenes: std::collections::BTreeMap<String, crate::config::AstronomyOutputConfig>,
     presentation: String,
     planet_maps: std::collections::BTreeMap<CelestialBody, PlanetMap>,
-    deep_sky_atlas: Option<PlanetMap>,
+    deep_sky_atlas: Option<AtlasMap>,
     galaxy_guide: String,
     sky_labels: Option<sky_labels::SkyLabels>,
     destination: Option<(Option<String>, Destination)>,
@@ -3041,7 +3064,11 @@ impl AstronomyWallpaper {
         if !self.any_canvas_visible() {
             return false;
         }
-        self.sky_pending.is_some()
+        // The GL limit is first known during draw, after this prepare.
+        // Keep static canvases awake until the first request can be polled.
+        (self.max_texture_edge == 0
+            && (self.body_visible(CelestialBody::Mars) || self.body_visible(CelestialBody::Galaxy)))
+            || self.sky_pending.is_some()
             || (self.body_visible(CelestialBody::Galaxy) && self.labels_pending())
             || (self.body_visible(CelestialBody::Galaxy)
                 && self
@@ -3142,7 +3169,7 @@ impl AstronomyWallpaper {
         }
         for (body, map) in &self.planet_maps {
             body.hash(&mut hash);
-            map.texture.hash(&mut hash);
+            (map.texture, map.elevation).hash(&mut hash);
         }
         for view in [self.earth_view, self.moon_view] {
             view.rotating.hash(&mut hash);
@@ -3404,7 +3431,7 @@ impl AstronomyWallpaper {
             }
         } else if self.body_visible(CelestialBody::Galaxy) && self.max_texture_edge != 0 {
             let edge = self.max_texture_edge.min(4096);
-            self.deep_sky_atlas.get_or_insert_with(|| PlanetMap {
+            self.deep_sky_atlas.get_or_insert_with(|| AtlasMap {
                 pending: resolve_deep_sky_texture().map(|path| {
                     crate::backend::compositor_common::wallpaper_decode::load_wallpaper(
                         &path,
@@ -3432,7 +3459,7 @@ impl AstronomyWallpaper {
             if wanted.contains(body) {
                 true
             } else {
-                self.retired.extend(map.texture.take());
+                self.retired.extend(map.textures());
                 false
             }
         });
@@ -3441,17 +3468,12 @@ impl AstronomyWallpaper {
             if self.planet_maps.contains_key(&body) || !self.body_visible(body) {
                 continue;
             }
-            self.planet_maps.entry(body).or_insert_with(|| {
-                let pending = resolve_planet_texture(body).map(|path| {
-                    wallpaper::DeferredWallpaperLoad::new(move |cancelled| {
-                        decode_celestial_map(&path, 4096, 8192, cancelled)
-                    })
-                });
-                PlanetMap {
-                    pending,
-                    texture: None,
-                }
-            });
+            // The first draw supplies the GL limit needed by the MOLA worker.
+            if body == CelestialBody::Mars && self.max_texture_edge == 0 {
+                continue;
+            }
+            self.planet_maps
+                .insert(body, PlanetMap::request(body, self.max_texture_edge));
         }
     }
 
@@ -3489,6 +3511,9 @@ impl AstronomyWallpaper {
                 CelestialBody::Moon => {
                     transform_direction(&basis, lunar_phase_light(self.sample_unix))
                 }
+                // Oblique studio lighting reveals the canyon walls without
+                // shifting the terminator as the user zooms.
+                CelestialBody::Mars => transform_direction(&basis, [0.68, 0.68, 0.274_226_2]),
                 // A fixed display light reveals mapped surfaces. These closeups
                 // do not claim an IAU body-fixed ephemeris/observer position.
                 _ => transform_direction(&basis, [0.48, 0.25, 0.841_486_75]),
@@ -3597,9 +3622,8 @@ impl AstronomyWallpaper {
             self.retired.extend(map.texture);
         }
         self.retire_labels();
-        for (_, mut map) in std::mem::take(&mut self.planet_maps) {
-            map.pending = None;
-            self.retired.extend(map.texture.take());
+        for (_, map) in std::mem::take(&mut self.planet_maps) {
+            self.retired.extend(map.textures());
         }
         self.pending = None;
         self.moon_pending = None;
@@ -3646,9 +3670,8 @@ impl AstronomyWallpaper {
             self.retired.extend(map.texture);
         }
         self.retire_labels();
-        for (_, mut map) in std::mem::take(&mut self.planet_maps) {
-            map.pending = None;
-            self.retired.extend(map.texture.take());
+        for (_, map) in std::mem::take(&mut self.planet_maps) {
+            self.retired.extend(map.textures());
         }
         unsafe {
             self.cache.cleanup(gl);
@@ -3983,7 +4006,7 @@ impl CelestialWallpapers {
                     a.retired.extend(map.texture);
                 }
                 for (_, map) in std::mem::take(&mut a.planet_maps) {
-                    a.retired.extend(map.texture);
+                    a.retired.extend(map.textures());
                 }
             }
             a.retain_base_maps(
@@ -4114,6 +4137,13 @@ impl CelestialWallpapers {
             // frame gate and the individual decode polls below may return.
             unsafe { a.motion_buffer.cleanup(gl) };
         }
+        if a.max_texture_edge == 0 {
+            a.max_texture_edge =
+                unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(0) as u32;
+            if a.body_visible(CelestialBody::Mars) || a.body_visible(CelestialBody::Galaxy) {
+                a.request_planet_maps();
+            }
+        }
         let (may_draw, poll_optional) = material_load_frame(
             required_pending,
             a.cloud_pending.is_some()
@@ -4131,12 +4161,7 @@ impl CelestialWallpapers {
             return;
         }
         // Upload helpers bind the active unit; compositor convention is unit zero.
-        unsafe {
-            gl.active_texture(glow::TEXTURE0);
-            if a.max_texture_edge == 0 {
-                a.max_texture_edge = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
-            }
-        }
+        unsafe { gl.active_texture(glow::TEXTURE0) };
         if let Some(load) = a.pending.as_ref().filter(|_| earth_visible) {
             match load.try_recv() {
                 Ok(data) => {
@@ -4331,37 +4356,8 @@ impl CelestialWallpapers {
                 .map(|index| a.canvas_body(index))
                 .collect();
             for (body, map) in &mut a.planet_maps {
-                if !visible_bodies.contains(body) {
-                    continue;
-                }
-                let Some(load) = map.pending.as_ref() else {
-                    continue;
-                };
-                match load.try_recv() {
-                    Ok(data) => {
-                        map.pending = None;
-                        if data.width != data.height.saturating_mul(2)
-                            || (a.max_texture_edge != 0 && data.width > a.max_texture_edge)
-                        {
-                            log::warn!(
-                                "astronomy wallpaper: optional planet map is not a supported 2:1 image"
-                            );
-                            continue;
-                        }
-                        map.texture = gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
-                        if let Some(texture) = map.texture {
-                            unsafe {
-                                procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    gl, texture,
-                                );
-                            }
-                            a.cache.invalidate();
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        map.pending = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                if visible_bodies.contains(body) && map.poll(gl) {
+                    a.cache.invalidate();
                 }
             }
         }
@@ -4417,6 +4413,12 @@ impl CelestialWallpapers {
         };
         unsafe {
             let mut bound = None;
+            let elevation = a
+                .planet_maps
+                .get(&CelestialBody::Mars)
+                .and_then(|map| map.elevation);
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, elevation);
             let deep_sky_texture = a.deep_sky_atlas.as_ref().and_then(|map| map.texture);
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, deep_sky_texture);
@@ -4456,6 +4458,11 @@ impl CelestialWallpapers {
                     gl.uniform_1_i32(
                         program.hide_figures.as_ref(),
                         i32::from(a.galaxy_guide == "off"),
+                    );
+                    gl.uniform_1_i32(program.mars_height_map.as_ref(), 4);
+                    gl.uniform_1_i32(
+                        program.mars_height_enabled.as_ref(),
+                        i32::from(elevation.is_some()),
                     );
                     gl.uniform_1_i32(program.deep_sky_map.as_ref(), 3);
                     gl.uniform_1_i32(
@@ -4594,6 +4601,8 @@ impl CelestialWallpapers {
             } else {
                 gl.disable(glow::SCISSOR_TEST);
             }
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE2);
@@ -7136,8 +7145,26 @@ mod tests {
     }
 
     #[test]
+    fn static_first_frame_polls_maps_that_need_a_gl_limit() {
+        for body in [CelestialBody::Mars, CelestialBody::Galaxy] {
+            let mut a = cadence_scene(body, (1920, 1080));
+            a.earth_view.rotating = false;
+            let now = Instant::now();
+            a.request_planet_maps();
+            assert!(a.update_clock(now, 1000., 0, false, true));
+            assert_eq!(a.clock.deadline(now), Some(Duration::from_secs(1)));
+            // Simulate draw learning the limit, then a completed or missing map.
+            a.max_texture_edge = 8192;
+            assert!(!a.visible_material_pending());
+            a.update_clock(now + Duration::from_secs(1), 1001., 0, false, false);
+            assert_eq!(a.clock.deadline(now + Duration::from_secs(1)), None);
+        }
+    }
+
+    #[test]
     fn settled_static_galaxy_has_no_material_deadline() {
         let mut a = cadence_scene(CelestialBody::Galaxy, (3840, 2160));
+        a.max_texture_edge = 4096;
         let now = Instant::now();
         assert!(a.update_clock(now, 1000.0, 0, false, true));
         assert_eq!(a.clock.deadline(now), None);
@@ -7231,6 +7258,7 @@ mod tests {
                 PlanetMap {
                     pending: None,
                     texture: Some(texture(n)),
+                    elevation: (body == CelestialBody::Mars).then(|| texture(11)),
                 },
             );
         }
@@ -7251,7 +7279,7 @@ mod tests {
         a.bodies[1] = CelestialBody::Earth;
         a.request_planet_maps();
         assert!(a.planet_maps.is_empty());
-        assert_eq!(a.retired, vec![texture(9), texture(4)]);
+        assert_eq!(a.retired, vec![texture(9), texture(4), texture(11)]);
     }
 
     #[test]
@@ -7679,6 +7707,7 @@ mod tests {
     #[test]
     fn cadence_static_galaxy_refreshes_for_reveal_input_config_and_power_only() {
         let mut a = cadence_scene(CelestialBody::Galaxy, (1920, 1080));
+        a.max_texture_edge = 4096;
         let now = Instant::now();
         assert!(!a.observe_power(now, Some(true)));
         assert!(a.update_clock(now, 1000.0, 0, false, true));
@@ -7710,6 +7739,7 @@ mod tests {
     #[test]
     fn cadence_pending_static_material_has_bounded_polling_and_stops_after_adoption() {
         let mut a = cadence_scene(CelestialBody::Galaxy, (1920, 1080));
+        a.max_texture_edge = 4096;
         a.sky_pending = Some(wallpaper::DeferredWallpaperLoad::new(|_| None));
         let now = Instant::now();
         assert!(a.update_clock(now, 1000.0, 0, false, true));
@@ -8030,7 +8060,7 @@ mod tests {
                 moon_texture: m,
                 cloud_texture: c,
                 sky_texture: s,
-                deep_sky_atlas: Some(PlanetMap {
+                deep_sky_atlas: Some(AtlasMap {
                     pending: None,
                     texture: Some(glow::NativeTexture(std::num::NonZeroU32::new(5).unwrap())),
                 }),

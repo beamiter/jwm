@@ -21,6 +21,8 @@ uniform float camera_focal;
 uniform float orbit_phase[8];
 uniform float surface_phase;
 uniform float spin_phase[8];
+uniform sampler2D mars_height_map;
+uniform int mars_height_enabled;
 uniform sampler2D earth_map;
 uniform int earth_enabled;
 uniform sampler2D cloud_map;
@@ -156,8 +158,7 @@ vec3 solar_corona(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
     return solar_corona_light(radial,impact,column,angular_pixel*along/sun_radius,scientific);
 }
 
-// World-to-body rigid transform. Only albedo enters this frame; normals,
-// Sun direction and terminator remain in world coordinates.
+// World-to-body rigid transform for mapped albedo and local terrain light.
 vec3 surface_point(int body,vec3 n){
  vec3 axis=body_axis(body);
  vec3 x=normalize(cross(axis,vec3(0.,0.,1.)));
@@ -549,9 +550,13 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
    // Sunlight is effectively parallel over each body. Using the enlarged
    // display radius to vary it would create a fictitious nearby point light.
    vec3 light=normalize(-c);float cosine=dot(n,light),diffuse=max(0.,cosine);
-   if(body==1||body==4){
-    // Rough regolith has a flatter disc response than a plastic Lambert sphere.
-    diffuse=.40*diffuse+.60*diffuse/max(diffuse+view_cos,.06);
+   if(body==4&&mars_enabled!=0&&mars_height_enabled!=0){
+    vec3 q=surface_point(4,direction),sun=surface_point(4,light);
+    vec2 dx=equirect_gradient(q,surface_point(4,direction_dx));
+    vec2 dy=equirect_gradient(q,surface_point(4,direction_dy));
+    diffuse=mars_light(mars_height_map,q,sun,surface_point(4,-ray),planet_uv(q),dx,dy,vec2(.40,.06));
+   }else if(body==1||body==4){
+    diffuse=rocky_light(diffuse,view_cos,vec2(.40,.06));
    }
    float ring_shadow=1.;
    if(body==6)
