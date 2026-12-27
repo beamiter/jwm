@@ -7,10 +7,12 @@ stubbed, since Xvfb lacks DPMS. JWM manages a cyan X11 test bar in place of
 a separately built frontend. No login display, session bus or config is used.
 """
 import argparse
+from functools import lru_cache
 import json
 import math
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,51 @@ from PIL import Image, ImageChops, ImageGrab, ImageStat
 from private_x11_glx import FIXTURE, ROOT, private_desktop
 
 ASSETS = ROOT / "assets/astronomy"
+
+
+@lru_cache(maxsize=1)
+def field_credits():
+    """Keep only the expected lettering, sharing a single atlas decode across backends."""
+    pack = runpy.run_path(str(ROOT / "scripts/prepare-astronomy-nebulae.py"))
+
+    def encoded(value):
+        # Match cosmic_nebula_credit and the final display transfer.
+        v = value / 255
+        linear = v * (v * (.305306011 * v + .682171111) + .012522878)
+        return round(255 * (.65 * linear) ** (1 / 2.2))
+
+    lut = list(map(encoded, range(256))) * 3
+    fields = {}
+    with Image.open(ASSETS / "deep-sky-atlas.jpg") as atlas:
+        for target in json.loads((ASSETS / "deep-sky-catalog.json").read_text()):
+            name = target["id"]
+            entry = pack["geometry"](target)
+            (title, main, tail, _), _ = pack["credit_layout"](atlas, entry)
+            # At the fixture's native 1280x800 every line fits without reflow.
+            widths = [title, main] + ([tail] if tail else [])
+            if name in fields or max(widths) > 1280 - 32:
+                raise AssertionError(f"duplicate or oversized tour credit: {name}")
+            x, y = [round(a * n) for a, n in zip(entry["credit_rect"], atlas.size)]
+            left = (1280 - max(widths)) // 2
+            top = 800 - 20 - 17 * len(widths)
+            rows = fields[name] = []
+            for i, width in enumerate(widths):
+                a, b = x + 6, y + 8 + 17 * i
+                row = atlas.crop((a, b, a + width, b + 17)).convert("RGB")
+                box = left, top + i * 17, left + width, top + (i + 1) * 17
+                rows.append((box, row.point(lut)))
+    if not fields:
+        raise AssertionError("empty telescope field catalogue")
+    return fields
+
+
+def check_field_credit(frame, name):
+    for i, (box, expected) in enumerate(field_credits()[name], 1):
+        delta = ImageChops.difference(frame.crop(box), expected)
+        peak = max(high for _, high in delta.getextrema())
+        # The JPEG decoders and compositor rounding differ by a few levels.
+        if peak > 7:
+            raise AssertionError(f"{name}: missing or altered credit row {i} at {box}, peak error {peak}")
 
 
 def difference(a, b):
@@ -84,13 +131,18 @@ def run_case(args, backend, work, children):
         subprocess.run(["xdotool", "mousemove", str(x), "400", "click", str(button)],
                        env=env, check=True, timeout=10)
 
-    def has_caption(frame):
+    def has_caption(frame, field):
         # The short gold rule precedes the title, independent of host fonts.
-        region = frame.crop((66, 600, 114, 616))
+        # A field reserves the bottom of the display for its image credits.
+        center = 582 if field else 608
+        region = frame.crop((66, center - 8, 114, center + 8))
         return sum(1 for r, g, b in region.getdata()
                    if r > 210 and r > g + 25 and g > b + 40) > 30
 
-    def sample(label, matches, bar_visible=False, delay=0, caption=None, full=False):
+    def preview(frame):
+        return frame.crop((240, 80, 1040, 720)).resize((160, 128), Image.Resampling.BOX)
+
+    def sample(label, matches, bar_visible=False, delay=0, caption=None, full=False, field=None):
         # Exclude the bar, edges and corners from scene comparisons. Require
         # several settled samples so a fade cannot count as a second scene.
         time.sleep(delay)
@@ -101,10 +153,10 @@ def run_case(args, backend, work, children):
             frame = ImageGrab.grab(xdisplay=env["DISPLAY"]).convert("RGB")
             red, green, blue = ImageStat.Stat(frame.crop((250, 16, 1030, 35))).mean
             cyan = min(green, blue) > red + 90
-            image = frame.crop((240, 80, 1040, 720)).resize((160, 128), Image.Resampling.BOX)
+            image = preview(frame)
             settled = previous is not None and difference(image, previous) < 1.0
             previous = image
-            identified = caption is None or has_caption(frame) == caption
+            identified = caption is None or has_caption(frame, field) == caption
             stable = stable + 1 if cyan == bar_visible and settled and identified and matches(image) else 0
             if stable >= 3 and ipc.is_socket():
                 try:
@@ -114,6 +166,8 @@ def run_case(args, backend, work, children):
                 if state["bar_visible"] == bar_visible and state["show_bar"]:
                     if evidence:
                         frame.save(evidence / f"{label}.png")
+                    if field is not None:
+                        check_field_credit(frame, field)
                     print(f"{backend} {label}  bright={bright_area(image)}  bar={cyan}", flush=True)
                     return frame if full else image
             time.sleep(.16)
@@ -156,17 +210,34 @@ def run_case(args, backend, work, children):
 
     if args.all:
         # Start at Sun, walk the remaining catalogue and verify the wrap.
-        fields = [row["id"] for row in json.loads((ASSETS / "deep-sky-catalog.json").read_text())]
+        fields = field_credits()
         names = ["mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune",
                  "galaxy", *fields, "earth", "solar-system", "moon", "sun"]
         previous = sun
         for index, name in enumerate(names, 1):
             click(1270, 4)
-            current = sample(f"tour-{index:02}-{name}",
-                             lambda image: difference(previous, image) > 2.0,
-                             delay=1.6 if name in fields else .55, caption=True)
+            field = name if name in fields else None
+            shot = sample(f"tour-{index:02}-{name}",
+                          lambda image: difference(previous, image) > 2.0,
+                          delay=1.6 if field else .55, caption=True, full=True, field=field)
+            current = preview(shot)
             if (name == "sun") != (difference(sun, current) < 5):
                 raise AssertionError(f"unexpected wrap at {name}")
+            if name == "orion":
+                # The identification, including its backdrop, must not tint
+                # even a single pixel of the plate credit on a settled view.
+                credit = (0, 705, 1280, 800)
+                shown = shot.crop(credit)
+                click(640, 1)
+                hidden = sample("orion-dismiss", lambda image: difference(current, image) < 5,
+                                caption=False, full=True, field=field).crop(credit)
+                if sum(shown.convert("L").histogram()[96:]) < 200:
+                    raise AssertionError("no readable plate credit on the focused Orion field")
+                if shown.tobytes() != hidden.tobytes():
+                    raise AssertionError("tour title changed the plate credit")
+                click(640, 1)
+                sample("orion-replay", lambda image: difference(current, image) < 5,
+                       caption=True, field=field)
             if name == "solar-system":
                 # The default camera points at the Sun. Approach the body
                 # under that pixel, then back out to the original system.
