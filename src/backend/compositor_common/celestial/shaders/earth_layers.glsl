@@ -61,7 +61,9 @@ float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec3 axis) {
     vec3 tilt = (east*(slope.x/spacing) + south*slope.y)
               * (scale/spacing);
     float incidence = (light-dot(tilt,sun))*inversesqrt(1.0+dot(tilt,tilt));
-    return mix(light,max(incidence,0.0),smoothstep(0.0,0.12,light));
+    // Raised sunward faces still catch direct light as the Sun sets.
+    // The spherical shadow in cloud_lighting limits the exposed fraction.
+    return mix(light,max(incidence,0.0),smoothstep(-0.05,0.03,light));
 }
 
 // Two-stream diffuse transport through three equal optical intervals.
@@ -106,8 +108,16 @@ void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
     float forward = (1.0-g*g)/(q*sqrt(q));
     float face = cloud_incidence(normal,sun,light,slope,axis);
     fill = CLOUD_NIGHT + vec3(0.090,0.100,0.115)*twilight;
-    float horizon = 0.057*lit*(1.0-smoothstep(0.0,0.13,light));
-    sunlight = tint*(0.94*max(face,0.0) + horizon + 0.009*forward*twilight);
+    float horizon = 0.076*lit*(1.0-smoothstep(0.0,0.13,light));
+    sunlight = tint*(0.94*lit*max(face,0.0) + horizon + 0.009*forward*twilight);
+}
+
+// Taking each cell's incident beam at its front face clips dense clouds.
+// Interpolate its endpoint values with a front-weighted visibility kernel
+// (1-z)*exp(-tau*z), 0 <= z <= 1. Its mean depth starts at 1/3 with
+// slope -1/18. A rational fit avoids cancellation in optically thin cells.
+float cloud_cell_light(float beam, float tau) {
+    return 1.0-(1.0-beam)/(3.0+0.5*tau);
 }
 
 // A ray that misses the ground can still graze the upper deck. Intersect
@@ -117,15 +127,28 @@ vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec3 axis,
                 float altitude, float pitch) {
     if (altitude >= CLOUD_TOP) return vec4(0.0);
     float outer = sqrt((CLOUD_TOP-altitude)*(2.0+CLOUD_TOP+altitude));
-    float inner = sqrt(max(0.0,(CLOUD_BASE-altitude)*(2.0+CLOUD_BASE+altitude)));
+    // At the inner tangent the near chord ends with an infinite slope.
+    // Bridge one pixel with a cubic matching both value and slope, so the
+    // sample and its texture footprint cross the tangent together. Never
+    // widen it past the ground, even on a thumbnail.
+    float chord2 = (CLOUD_BASE-altitude)*(2.0+CLOUD_BASE+altitude);
+    float band = clamp(pitch,1e-8,2.0*CLOUD_BASE);
+    float inner, slope;
+    if (chord2 < band) {
+        float t = max(0.0,0.5+0.5*chord2/band);
+        inner = t*t*(2.0-t)*sqrt(band);
+        slope = t*(4.0-3.0*t)*inversesqrt(band);
+    } else {
+        inner = sqrt(chord2);
+        slope = 1.0/inner;
+    }
     float cell = (outer-inner)/3.0;
     vec3 closest = (1.0+altitude)*tangent;
     vec3 p = closest + (outer-0.5*cell)*view;
     // The sample moves with both shell intersections. Differentiate their
     // weighted distances, bounding the tangent singularity by a pixel.
     float limit = sqrt(max(pitch,1e-8));
-    float dz = 5.0/max(outer,limit);
-    if (inner > 0.0) dz += 1.0/max(inner,limit);
+    float dz = 5.0/max(outer,limit)+slope;
     vec3 radial = tangent - ((1.0+altitude)*dz/6.0)*view;
     float inv_radius = inversesqrt(dot(p,p));
     vec3 q = p*inv_radius;
@@ -144,7 +167,8 @@ vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec3 axis,
     vec3 fill, sunlight;
     cloud_lighting(normal,view,sun,light,deck.yz,axis,fill,sunlight);
     float beam = exp(-column/(3.0*max(light,0.12)));
-    return vec4((fill+sunlight*cloud_sources(column,beam).x)*alpha,alpha);
+    float gain = cloud_cell_light(beam,tau);
+    return vec4((fill+sunlight*cloud_sources(column,beam).x*gain)*alpha,alpha);
 }
 
 // Integrate extinction front to back through the spherical layer.
@@ -228,7 +252,10 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     float beam = exp(-overhead*slant);
     // An adjacent bank attenuates the incident beam. The diffuse sky
     // illumination remains even in a deep cast shadow.
-    vec3 sources = cloud_sources(column,beam)*top;
+    // The transport solve assumes three equal cells. Use their mean
+    // optical depth here too, retaining the individual extinction weights.
+    float gain = cloud_cell_light(beam,(tau.x+tau.y+tau.z)/3.0);
+    vec3 sources = cloud_sources(column,beam)*(top*gain);
     vec3 fill, sunlight;
     cloud_lighting(normal,view,sun,light,center.yz,axis,fill,sunlight);
     float scatter = dot(weight,sources);
