@@ -237,6 +237,14 @@ mod tests {
             ("状态：紧急，画", "Try 状态：紧急，画中画"),
             ("-屏幕：０、当", "Try -屏幕：０、当前"),
             ("tag:1,", "Try tag:1,2   or tag:1,3"),
+            ("tag:1-3,", "Try tag:1-3,4   or tag:1-3,5"),
+            ("-tag:1,3-", "Try -tag:1,3-5"),
+            ("tag:30-", "Try tag:30-31"),
+            ("tag:1-31,", "Try tag:1-31"),
+            ("is:minimised,m", "Try is:minimised,maximized"),
+            ("状态：minimized、最", "Try 状态：minimized、最大化"),
+            ("-screen:当前,０,", "Try -screen:当前,０,other"),
+            ("屏幕：当前、其他、０、", "Try 屏幕：当前、其他、０"),
             (r#"title:"状态：浮" is:u"#, "Try is:urgent"),
         ] {
             assert_eq!(
@@ -332,6 +340,12 @@ mod tests {
             ("tag:2,4 tag:3 is:tiled,hidden", false),
             ("tag:1,2 tag:1", false),
             ("tag:1,4", false),
+            ("tag:1-2 tag:3-4", true),
+            ("tag:1-2 tag:4-5", false),
+            ("tag:5-7,3 class:editor", true),
+            ("tag:1-5 -tag:3-4", false),
+            ("-tag:1,4-31", true),
+            ("工作区：１－３、５ －标签：４-８", true),
             ("-tag:1,4 -is:tiled,hidden -screen:current,2", true),
             ("-tag:1,3", false),
             ("－状态：隐藏，紧急", false),
@@ -386,7 +400,21 @@ mod tests {
             "tag:,2",
             "tag:1,0",
             "tag:1,32",
+            "tag:0-2",
+            "tag:3-0",
+            "tag:4-3",
+            "tag:31-32",
+            "tag:32-33",
+            "tag:1-4294967295",
+            "tag:4294967296-31",
+            "tag:1-2,4-",
+            "tag:-2",
+            "tag:3--5",
+            "tag:1-3-5",
+            "工作区：１－",
+            "工作区：３－２、５",
             "工作区：２、",
+            "screen:1-2",
             "screen:,current",
             "screen:0,",
             "screen:other,-1",
@@ -403,12 +431,33 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_tag_ranges_match_the_union_of_each_constituent_bit() {
+        for first in 1..=31 {
+            let mut expected = 0u32;
+            for last in first..=31 {
+                expected |= 1 << (last - 1);
+                let query = format!("tag:{first}-{last}");
+                assert_eq!(
+                    LiveFilter::parse(&query).workspace_mask(),
+                    expected,
+                    "{query}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn workspace_grid_limits_copies_to_positive_tag_choices() {
         for (query, mask) in [
             ("tag:1,3", 0b101),
             ("工作区：３、１，３", 0b101),
             ("tag:1,3 tag:2 -tag:4", 0b111),
             ("tag:1,31", (1 << 30) | 1),
+            ("tag:1-3,5", 0b10111),
+            ("工作区：１－３、５", 0b10111),
+            ("tag:1-3,2-4,2 tag:6-7", 0b1101111),
+            ("tag:2-3 -tag:4-6", 0b110),
+            ("-tag:2-4", u32::MAX),
             ("-tag:1,3 is:hidden,urgent", u32::MAX),
         ] {
             assert_eq!(LiveFilter::parse(query).workspace_mask(), mask, "{query}");
@@ -567,6 +616,8 @@ mod tests {
         ));
         assert!(matches(r#""-name" "class:ab""#, "class:ab -name", "", ""));
         assert!(matches("2026-05", "2026-05-01", "", ""));
+        assert!(matches("title:1-3", "Batch 1-3", "", ""));
+        assert!(matches(r#""tag:1-3""#, "tag:1-3", "", ""));
         assert!(matches("title:one,two", "One,Two", "", ""));
         assert!(!matches("title:one,two", "Two", "", ""));
         assert!(matches("报告、草稿", "报告、草稿", "", ""));

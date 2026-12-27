@@ -1552,9 +1552,13 @@ mod tests {
         assert!(!grid.has_workspace_match());
         assert!(jwm.edit_workspace_search(&mut backend, '3' as u32, Mods::empty()));
         assert_eq!(choice(&jwm), (left, 2));
-        for ch in ",2".chars() {
+        // Extend the list with a range that also includes tag 2.
+        for ch in ",1-".chars() {
             assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
         }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert!(!grid.has_workspace_match());
+        assert!(jwm.edit_workspace_search(&mut backend, '2' as u32, Mods::empty()));
         let grid = jwm.features.system_ui.tags_overview().unwrap();
         assert_eq!(grid.workspace_heading(), "2 workspaces");
     }

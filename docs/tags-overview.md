@@ -73,7 +73,11 @@ copy on workspace 3.
 
 - `tag:1,3` or `工作区：１、３` finds windows on **either** workspace.
   Only copies on those two workspaces count.
+- `tag:1-3,5` or `工作区：１－３、５` covers workspaces 1, 2, 3 and 5.
+  Overlapping ranges count each window once per workspace.
 - `tag:1 tag:3` finds windows belonging to **both** workspaces.
+- `tag:1-3 tag:5` requires membership in workspace 5 and at least one
+  workspace from 1 through 3.
 - `-tag:1,3` excludes windows on either workspace, including any copies
   on other workspaces.
 

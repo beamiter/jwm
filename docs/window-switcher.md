@@ -168,8 +168,9 @@ To switch to either an urgent or a minimized window on this screen, type
 Separate choices within `is:`, `screen:` or `tag:` with a comma and no
 spaces. A minus sign excludes all listed choices. For example,
 `-is:fullscreen,pip` skips both fullscreen and picture-in-picture windows.
-Releasing the modifier after a trailing comma or an invalid choice
-leaves focus where it was.
+Use `tag:1-3,5` to include workspaces 1 through 3 and workspace 5 within
+the opening set. Releasing the modifier after a trailing comma, incomplete
+range or invalid choice leaves focus where it was.
 
 The header shows your query and the number of matches. On longer lists
 the counter shows the visible range within the matches. The switcher keeps

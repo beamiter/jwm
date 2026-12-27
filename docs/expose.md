@@ -36,7 +36,9 @@ when looking for a floating window. Only visible windows qualify, so
 List alternatives within a filter to compare windows across screens or
 states. For example, `screen:0,2 is:urgent,fullscreen` finds visible
 windows on screen 0 or 2 that are urgent or fullscreen. Try
-`状态：紧急、全屏` to search all screens. Commas in titles remain literal.
+`状态：紧急、全屏` to search all screens. Use `tag:1-3` or `工作区：１－３`
+to limit the grid to visible windows on workspaces 1 through 3. Commas
+and hyphens in titles remain literal.
 
 Click the search field, press `/`, or press `Ctrl+F` to begin with an empty
 query. These entry actions also let you search for a name starting with

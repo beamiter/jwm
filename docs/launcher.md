@@ -621,10 +621,11 @@ minus sign. The separate restore picker and **All** treat window fields
 as ordinary text. **Apps** and **Pinned** have their own
 [application filters](#filter-applications).
 
-The Windows scope suggests completions for an unfinished state or screen
+The Windows scope suggests completions for an unfinished state, screen or workspace
 filter. For example, `/is:m` offers `is:minimized` and `is:maximized`.
 `窗口：-状态：最` offers `-状态：最小化` and `-状态：最大化`.
-The suggestions leave the query and the selection unchanged.
+After `/tag:1,3-`, the hint offers `tag:1,3-5`. The suggestions leave
+the query and the selection unchanged.
 
 ### Find a window by location or state
 
@@ -640,6 +641,13 @@ with `,`, `，` or `、` and no spaces. For example, `/tag:1,3 -is:urgent,sticky
 includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
 An empty value, including a trailing comma, leaves no window to activate.
+
+Use a hyphen between workspace numbers to include both ends and every
+workspace in between. Try `/tag:1-3,5` or `窗口：工作区：１－３、５` for
+workspaces 1, 2, 3 and 5. Use `/-tag:2-4` to exclude any window belonging
+to workspace 2, 3 or 4, including windows that also belong to other
+workspaces. Both numbers must be in the range 1–31. An unfinished or
+reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 
 | Filter | Meaning |
 | --- | --- |

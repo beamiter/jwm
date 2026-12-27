@@ -77,6 +77,23 @@ impl Jwm {
 
 // Only metadata accepts lists. Punctuation in a window title stays literal.
 const SEPARATORS: [char; 3] = [',', '，', '、'];
+const RANGE_DASHES: [char; 2] = ['-', '－'];
+const LAST_TAG: u32 = 31;
+
+fn tag_number(value: &str) -> Option<u32> {
+    number(value).filter(|n| (1..=LAST_TAG).contains(n))
+}
+
+/// A single tag or an inclusive range. Validate both shifts before computing
+/// the interval, keeping construction independent of the number of tags.
+fn tag_mask(value: &str) -> Option<u32> {
+    let Some((start, end)) = value.split_once(RANGE_DASHES) else {
+        return Some(1 << (tag_number(value)? - 1));
+    };
+    let first = tag_number(start)?;
+    let last = tag_number(end).filter(|&last| last >= first)?;
+    Some((1u32 << last) - (1u32 << (first - 1)))
+}
 
 #[derive(Debug)]
 pub(super) struct Condition {
@@ -84,7 +101,7 @@ pub(super) struct Condition {
     required: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Tags(u32),
     Screen(i32),
@@ -113,81 +130,95 @@ const STATES: &[(&str, &str, Choice)] = {
     ]
 };
 
-/// Show complete alternatives even if only the first fits. A partial
-/// exclusion should never be explained using a positive example.
-fn examples(
-    term: WindowTerm<'_>,
-    field: &str,
-    names: impl Iterator<Item = &'static str> + Clone,
-) -> String {
-    // Keep complete choices when suggesting the rest of a list. Never
-    // copy an invalid prefix into an example the user might try.
-    let (complete, partial) = match term.value.rsplit_once(SEPARATORS) {
-        Some((head, tail))
-            if Condition::parse(WindowTerm {
-                value: head,
-                ..term
-            })
-            .is_some() =>
-        {
-            (&term.value[..term.value.len() - tail.len()], tail)
-        }
-        _ => ("", term.value),
-    };
-    let used = |name| complete.split(SEPARATORS).any(|v| v == name);
-    let all_used = names.clone().all(used);
-    let names = names.filter(|&name| all_used || !used(name));
-    let prefix = if names.clone().any(|name| name.starts_with(partial)) {
-        partial
-    } else {
-        ""
-    };
-    let mut hint = String::new();
-    for name in names.filter(|name| name.starts_with(prefix)).take(4) {
-        hint.push_str(if hint.is_empty() { "Try " } else { "   or " });
-        if term.excluded {
-            hint.push('-');
-        }
-        hint.push_str(field);
-        hint.push_str(complete);
-        hint.push_str(name);
-    }
-    hint.push_str("   Ctrl+U clear");
-    hint
-}
+const SCREENS: &[(&str, &str, Choice)] = &[
+    ("current", "当前", Choice::OnSelectedScreen(true)),
+    ("other", "其他", Choice::OnSelectedScreen(false)),
+    ("0", "0", Choice::Screen(0)),
+];
 
+/// Keep valid choices and the sign when completing a list. Compare parsed
+/// choices so aliases and full-width digits do not suggest the same value.
 pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
+    let choose = |en, zh| if chinese { zh } else { en };
+    let field = term.field?;
+    let label = match field {
+        WindowField::State => choose("is:", "状态："),
+        WindowField::Screen => choose("screen:", "屏幕："),
+        WindowField::Tag => choose("tag:", "工作区："),
+        _ => return None,
+    };
     if Condition::parse(term).is_some() {
         return None;
     }
-    let choose = |en, zh| if chinese { zh } else { en };
-    match term.field? {
-        WindowField::State => Some(examples(
-            term,
-            choose("is:", "状态："),
-            STATES.iter().map(|&(en, zh, _)| choose(en, zh)),
-        )),
-        WindowField::Screen => Some(examples(
-            term,
-            choose("screen:", "屏幕："),
-            [choose("current", "当前"), choose("other", "其他"), "0"].into_iter(),
-        )),
-        WindowField::Tag => Some(examples(
-            term,
-            choose("tag:", "工作区："),
-            ["1", "2", "3"].into_iter(),
-        )),
-        _ => None,
+    let mut complete = "";
+    let mut partial = term.value;
+    let mut used = smallvec::SmallVec::new();
+    if let Some((head, tail)) = term.value.rsplit_once(SEPARATORS)
+        && let Some(parsed) = Condition::parse(WindowTerm {
+            value: head,
+            ..term
+        })
+    {
+        complete = &term.value[..term.value.len() - tail.len()];
+        partial = tail;
+        used = parsed.choices;
     }
+    let sign = if term.excluded { "-" } else { "" };
+    let mut hint = String::new();
+    let mut suggest = |suffix: &str| {
+        hint.push_str(if hint.is_empty() { "Try " } else { "   or " });
+        hint.push_str(sign);
+        hint.push_str(label);
+        hint.push_str(complete);
+        hint.push_str(suffix);
+    };
+    if field == WindowField::Tag {
+        if let Some(first) = partial.strip_suffix(RANGE_DASHES).and_then(tag_number) {
+            suggest(&format!("{partial}{}", (first + 2).min(LAST_TAG)));
+        } else {
+            let mask = match used.as_slice() {
+                [Choice::Tags(mask)] => *mask,
+                _ => 0,
+            };
+            let limit = if mask == 0 { 3 } else { 2 };
+            for n in (1..=LAST_TAG)
+                .filter(|n| mask & (1 << (n - 1)) == 0)
+                .take(limit)
+            {
+                suggest(&n.to_string());
+            }
+        }
+    } else {
+        let examples = if field == WindowField::State {
+            STATES
+        } else {
+            SCREENS
+        };
+        let names = examples
+            .iter()
+            .filter(|(_, _, value)| !used.contains(value))
+            .map(|&(en, zh, _)| choose(en, zh));
+        let prefix = if names.clone().any(|name| name.starts_with(partial)) {
+            partial
+        } else {
+            ""
+        };
+        for name in names.filter(|name| name.starts_with(prefix)).take(4) {
+            suggest(name);
+        }
+    }
+    if hint.is_empty() {
+        // All available examples already appear in the valid prefix.
+        hint = format!("Try {sign}{label}{}", complete.trim_end_matches(SEPARATORS));
+    }
+    hint.push_str("   Ctrl+U clear");
+    Some(hint)
 }
 
 impl Choice {
     fn parse(field: WindowField, value: &str) -> Option<Self> {
         Some(match field {
-            WindowField::Tag => {
-                let n = number(value).filter(|n| (1..=31).contains(n))?;
-                Self::Tags(1 << (n - 1))
-            }
+            WindowField::Tag => Self::Tags(tag_mask(value)?),
             WindowField::Screen => match value {
                 "current" | "当前" => Self::OnSelectedScreen(true),
                 "other" | "其他" => Self::OnSelectedScreen(false),
@@ -230,8 +261,8 @@ impl Condition {
         // under negation. Fold tag alternatives into one membership test.
         for value in term.value.split(SEPARATORS) {
             let choice = Choice::parse(field, value)?;
-            if let ([Choice::Tags(mask)], Choice::Tags(bit)) = (choices.as_mut_slice(), choice) {
-                *mask |= bit;
+            if let ([Choice::Tags(mask)], Choice::Tags(bits)) = (choices.as_mut_slice(), choice) {
+                *mask |= bits;
             } else {
                 choices.push(choice);
             }
