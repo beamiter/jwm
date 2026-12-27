@@ -75,6 +75,16 @@ fn resample<const OPAQUE: bool>(
     // one equal-weight source rectangle per output pixel instead of computing
     // the same horizontal and vertical weights for every sample.
     if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+        if !OPAQUE && image.width / width == image.height / height {
+            match image.width / width {
+                2 => return resample_square_rgba::<2>(image, width, height, cancel),
+                3 => return resample_square_rgba::<3>(image, width, height, cancel),
+                4 => return resample_square_rgba::<4>(image, width, height, cancel),
+                5 => return resample_square_rgba::<5>(image, width, height, cancel),
+                6 => return resample_square_rgba::<6>(image, width, height, cancel),
+                _ => {}
+            }
+        }
         return resample_integral::<OPAQUE>(image, width, height, cancel);
     }
     resample_weighted::<OPAQUE>(image, width, height, cancel)
@@ -141,6 +151,49 @@ fn resample_weighted<const OPAQUE: bool>(
             } else {
                 ((alpha + area / 2) / area) as u8
             });
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+// Common small square reductions bound each premultiplied 8-bit sum
+// by 36 * 255 * 255, allowing exact u32 accumulation and constant
+// loop bounds. The large-footprint and fractional paths are unchanged.
+fn resample_square_rgba<const SCALE: usize>(
+    image: ImagePreview,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let stride = image.width as usize * 4;
+    let span = SCALE * 4;
+    let area = (SCALE * SCALE) as u32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for rows in image.rgba.chunks_exact(stride * SCALE) {
+        ensure_active(cancel)?;
+        for x in 0..width as usize {
+            let mut rgb = [0_u32; 3];
+            let mut alpha = 0_u32;
+            let start = x * span;
+            for row in rows.chunks_exact(stride) {
+                for pixel in row[start..start + span].as_chunks::<4>().0 {
+                    let a = u32::from(pixel[3]);
+                    alpha += a;
+                    rgb[0] += a * u32::from(pixel[0]);
+                    rgb[1] += a * u32::from(pixel[1]);
+                    rgb[2] += a * u32::from(pixel[2]);
+                }
+            }
+            rgba.extend_from_slice(&[
+                ((rgb[0] + alpha / 2).checked_div(alpha).unwrap_or(0)) as u8,
+                ((rgb[1] + alpha / 2).checked_div(alpha).unwrap_or(0)) as u8,
+                ((rgb[2] + alpha / 2).checked_div(alpha).unwrap_or(0)) as u8,
+                ((alpha + area / 2) / area) as u8,
+            ]);
         }
     }
     Ok(ImagePreview {
@@ -630,6 +683,145 @@ mod tests {
     }
 
     #[test]
+    fn square_rgba_preserves_exact_premultiplication_and_cancel() {
+        use std::cell::Cell;
+        for scale in [2, 3, 4, 5, 6, 7, 8] {
+            for (width, height) in [(1, 1), (7, 5), (13, 9)] {
+                let (w, h) = (width * scale, height * scale);
+                for opaque in [false, true] {
+                    for alpha in [0, 1, 128, 255, 256] {
+                        let make = || ImagePreview {
+                            width: w,
+                            height: h,
+                            rgba: (0..w * h)
+                                .flat_map(|p| {
+                                    [
+                                        (p * 31) as u8,
+                                        (p * 97 + 71) as u8,
+                                        (p * 17 + 11) as u8,
+                                        if opaque {
+                                            255
+                                        } else if alpha == 256 {
+                                            (p * 13) as u8
+                                        } else {
+                                            alpha as u8
+                                        },
+                                    ]
+                                })
+                                .collect(),
+                        };
+                        let expected = if opaque {
+                            resample_integral::<true>(make(), width, height, &|| false)
+                        } else {
+                            resample_integral::<false>(make(), width, height, &|| false)
+                        };
+                        let actual = if opaque {
+                            fit_opaque_image(make(), width, height, &|| false)
+                        } else {
+                            fit_image(make(), width, height, &|| false)
+                        };
+                        assert_eq!(expected, actual);
+                        for stop in 1..=height + 1 {
+                            let a = Cell::new(0);
+                            let b = Cell::new(0);
+                            let check = |calls: &Cell<u32>| {
+                                calls.set(calls.get() + 1);
+                                calls.get() >= stop
+                            };
+                            let old = if opaque {
+                                resample_integral::<true>(make(), width, height, &|| check(&a))
+                            } else {
+                                resample_integral::<false>(make(), width, height, &|| check(&a))
+                            };
+                            let new = if opaque {
+                                fit_opaque_image(make(), width, height, &|| check(&b))
+                            } else {
+                                fit_image(make(), width, height, &|| check(&b))
+                            };
+                            assert_eq!(old, new);
+                            assert_eq!(a.get(), b.get());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired real RGBA PNG Fit timing, not display latency"]
+    fn compare_square_rgba_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        let bytes = std::fs::read(std::env::var("JWM_PNG_RGBA_BENCH").unwrap()).unwrap();
+        let samples = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+        assert_eq!(samples.layout, SampleLayout::Rgba);
+        assert_eq!((samples.width, samples.height), (3840, 2160));
+        let make = || ImageSamples {
+            width: samples.width,
+            height: samples.height,
+            layout: samples.layout,
+            bytes: samples.bytes.clone(),
+        };
+        for (w, h) in [
+            (1920, 1080),
+            (1280, 720),
+            (960, 540),
+            (768, 432),
+            (640, 360),
+            (480, 270),
+            (1000, 562),
+        ] {
+            let size = PreviewSize::Fit {
+                width: w,
+                height: h,
+            };
+            let (width, height) = size.dimensions(samples.width, samples.height).unwrap();
+            let old = |source| {
+                let image = into_rgba(source, &|| false).unwrap();
+                if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+                    resample_integral::<false>(image, width, height, &|| false).unwrap()
+                } else {
+                    resample_weighted::<false>(image, width, height, &|| false).unwrap()
+                }
+            };
+            let expected = old(make());
+            for aa in [false, true] {
+                let trials = if aa { 10 } else { 26 };
+                for i in 0..trials {
+                    let mut times = [[0.; 2]; 2];
+                    for arm in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let input = make();
+                        let before = arm == 0 || aa;
+                        let start = Instant::now();
+                        let result = if before {
+                            old(input)
+                        } else {
+                            fit_samples(input, width, height, &|| false).unwrap()
+                        };
+                        times[arm][0] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                        drop(result);
+                        let start = Instant::now();
+                        let result = if before {
+                            old(decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap())
+                        } else {
+                            decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                                .unwrap()
+                                .image
+                        };
+                        times[arm][1] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                    }
+                    eprintln!(
+                        "rgba,{width},{height},{aa},{i},{:.6},{:.6},{:.6},{:.6}",
+                        times[0][0], times[1][0], times[0][1], times[1][1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn square_rgb_preserves_reference_pixels_and_cancellation() {
         use std::cell::Cell;
         for scale in [2, 3, 4, 5, 6, 7, 8] {
@@ -662,6 +854,85 @@ mod tests {
                     );
                     assert_eq!(new_calls.get(), old_calls.get());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_png_icc_and_alpha_remain_exact_through_both_consumers() {
+        use crate::{
+            Consumer, PreviewFormat, decode_png_samples, decode_preview_image,
+            decode_viewer_thumbnail,
+        };
+        use moxcms::{ColorProfile, ToneReprCurve};
+        let mut profile = ColorProfile::new_srgb();
+        profile.cicp = None;
+        profile.red_trc = Some(ToneReprCurve::Parametric(vec![1.0]));
+        profile.green_trc = profile.red_trc.clone();
+        profile.blue_trc = profile.red_trc.clone();
+        let profile = profile.encode().unwrap();
+        for scale in [2, 3, 4, 5, 6] {
+            let (w, h) = (7 * scale, 5 * scale);
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|p| {
+                    [
+                        (p * 31) as u8,
+                        (p * 97 + 71) as u8,
+                        (p * 17 + 11) as u8,
+                        [0, 1, 128, 255][p as usize % 4],
+                    ]
+                })
+                .collect();
+            for icc in [false, true] {
+                let mut info = png::Info::with_size(w, h);
+                info.color_type = png::ColorType::Rgba;
+                if icc {
+                    info.icc_profile = Some(profile.clone().into());
+                }
+                let mut bytes = Vec::new();
+                png::Encoder::with_info(&mut bytes, info)
+                    .unwrap()
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+                let normalized = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+                assert_eq!(normalized.layout, SampleLayout::Rgba);
+                assert!(
+                    normalized
+                        .bytes
+                        .chunks_exact(4)
+                        .zip(pixels.chunks_exact(4))
+                        .all(|(a, b)| a[3] == b[3])
+                );
+                if icc {
+                    assert_ne!(normalized.bytes, pixels);
+                }
+                let expected = resample_integral::<false>(
+                    into_rgba(normalized, &|| false).unwrap(),
+                    7,
+                    5,
+                    &|| false,
+                )
+                .unwrap();
+                assert_eq!(
+                    decode_preview_image(
+                        &bytes,
+                        PreviewFormat::Png,
+                        PreviewSize::Fit {
+                            width: 7,
+                            height: 5
+                        },
+                        &|| false
+                    )
+                    .unwrap()
+                    .image,
+                    expected
+                );
+                assert_eq!(
+                    decode_viewer_thumbnail(&bytes, PreviewFormat::Png, 7, &|| false).unwrap(),
+                    expected
+                );
             }
         }
     }
@@ -710,7 +981,7 @@ mod tests {
                 if icc && !transparent {
                     assert_ne!(normalized.bytes, pixel);
                 }
-                let expected = fit_image(
+                let expected = resample_integral::<false>(
                     decode_png(&bytes, Consumer::Preview, &|| false).unwrap(),
                     7,
                     5,

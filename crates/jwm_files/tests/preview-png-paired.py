@@ -21,6 +21,8 @@ pilot_spec.loader.exec_module(pilot)
 SIZE = (3840, 2160)
 COLORS = {"gray": (146, 146, 146), "rgb": (30, 68, 229)}
 ALPHA_COLORS = {"gray-alpha": (146, 146, 146)}
+RGBA_COLORS = {"rgba": (30, 68, 229)}
+ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS
 SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
 TRIALS = 3
 
@@ -36,18 +38,18 @@ def fixture(root, layout):
     entries = []
     for index, (name, size, rgb) in enumerate(corpus.SPECS, 1):
         if index == 3:
-            name, size, rgb = ("03-large-alpha.png" if layout == "gray-alpha" else "03-large-opaque.png",
-                               SIZE, (COLORS | ALPHA_COLORS)[layout])
+            name, size, rgb = ("03-large-alpha.png" if layout in ALPHA_COLORS | RGBA_COLORS else "03-large-opaque.png",
+                               SIZE, ALL_COLORS[layout])
         image = corpus.fixture_image(index, size, rgb)
         if index == 3 and layout == "gray":
             image = image.convert("L")
-        if index == 3 and layout == "gray-alpha":
-            image = image.convert("LA")
+        if index == 3 and layout in ALPHA_COLORS | RGBA_COLORS:
+            image = image.convert("RGBA" if layout == "rgba" else "LA")
             draw = ImageDraw.Draw(image)
             for x, luma, alpha in pilot.ALPHA_PATCHES:
                 cx, cy = round(x * size[0]), round(pilot.ALPHA_Y * size[1])
                 dx, dy = size[0] // 40, size[1] // 40
-                draw.rectangle((cx-dx, cy-dy, cx+dx, cy+dy), fill=(luma, alpha))
+                draw.rectangle((cx-dx, cy-dy, cx+dx, cy+dy), fill=(luma, luma, luma, alpha) if layout == "rgba" else (luma, alpha))
         path = images / name
         if path.suffix == ".png":
             image.save(path, compress_level=6)
@@ -58,11 +60,12 @@ def fixture(root, layout):
         with Image.open(path) as read:
             read.load()
             if index == 3:
-                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA"}[layout]
+                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA"}[layout]
                 if read.mode != mode or "transparency" in read.info or read.size != SIZE:
                     raise ValueError("wrong packed PNG layout")
-                if layout == "gray-alpha" and any(
-                        read.getpixel((round(x*size[0]), round(pilot.ALPHA_Y*size[1]))) != (luma, alpha)
+                if layout in ALPHA_COLORS | RGBA_COLORS and any(
+                        read.getpixel((round(x*size[0]), round(pilot.ALPHA_Y*size[1]))) !=
+                        ((luma,luma,luma,alpha) if layout == "rgba" else (luma,alpha))
                         for x, luma, alpha in pilot.ALPHA_PATCHES):
                     raise ValueError("alpha patch changed")
             rgb_sample = read.convert("RGB").getpixel((size[0] // 2, size[1] // 2))
@@ -72,6 +75,8 @@ def fixture(root, layout):
                             sha256=digest(path), center_rgb=list(rgb), bars=index))
         if index == 3 and layout == "gray-alpha":
             entries[-1]["gray_alpha"] = True
+        if index == 3 and layout == "rgba":
+            entries[-1]["rgba_alpha"] = True
     (root / "manifest.json").write_text(json.dumps({
         "schema": "jwm-preview-task-fixture-1", "root": "images", "images": entries,
     }, indent=2) + "\n")
@@ -163,10 +168,11 @@ def receipt(report, manifest, binary_sha, layout):
     }.items()):
         raise ValueError("wrong measurement settings")
     expected = json.loads(manifest.read_text())["images"][2]
-    alpha = layout == "gray-alpha"
+    alpha = layout in ALPHA_COLORS | RGBA_COLORS
     if (expected["name"] != ("03-large-alpha.png" if alpha else "03-large-opaque.png")
-            or expected["center_rgb"] != list((COLORS | ALPHA_COLORS)[layout])
-            or (expected.get("gray_alpha") is True) != alpha):
+            or expected["center_rgb"] != list(ALL_COLORS[layout])
+            or (expected.get("gray_alpha") is True) != (layout == "gray-alpha")
+            or (expected.get("rgba_alpha") is True) != (layout == "rgba")):
         raise ValueError("wrong fixture layout")
     samples = []
     for trial in range(1, TRIALS + 1):
@@ -194,12 +200,12 @@ def receipt(report, manifest, binary_sha, layout):
     return samples
 
 
-def summary(root, alpha=False):
+def summary(root, alpha=False, rgba=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (ALPHA_COLORS if alpha else COLORS):
+    for layout in (RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
@@ -208,11 +214,11 @@ def summary(root, alpha=False):
         outputs = {tuple(row["output"]) for group in groups.values() for row in group}
         if len(outputs) != 1:
             raise ValueError("different fitted output geometry")
-        if layout == "rgb":
+        if layout in ("rgb", "rgba"):
             w, h = next(iter(outputs))
             if (SIZE[0] % w or SIZE[1] % h or SIZE[0] // w != SIZE[1] // h
                     or SIZE[0] // w not in (2, 3, 4, 5, 6)):
-                raise ValueError("RGB fixture did not exercise a fixed square reduction")
+                raise ValueError("RGB/RGBA fixture did not exercise a fixed square reduction")
         result[layout] = {}
         for variant, samples in groups.items():
             times = sorted(row["ms"] for row in samples)
@@ -238,13 +244,15 @@ def summary(root, alpha=False):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    p.add_argument("--fixture", choices=COLORS | ALPHA_COLORS)
-    p.add_argument("--alpha", action="store_true")
+    p.add_argument("--fixture", choices=ALL_COLORS)
+    layouts = p.add_mutually_exclusive_group()
+    layouts.add_argument("--alpha", action="store_true")
+    layouts.add_argument("--rgba", action="store_true")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba), indent=2))
 
 
 if __name__ == "__main__":

@@ -266,7 +266,7 @@ def check_window_bars(exposure, window, item):
             value = lib.XGetPixel(image, x, y)
             return tuple((value >> shift) & 255 for shift in (16, 8, 0))
         bounds = verify_large_marker(pixel, width, height, item["center_rgb"], item["bars"])
-        if item.get("gray_alpha") is True:
+        if item.get("gray_alpha") is True or item.get("rgba_alpha") is True:
             return alpha_pixels(pixel, bounds)
     finally:
         lib.XDestroyImage(image)

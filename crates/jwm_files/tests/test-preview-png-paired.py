@@ -48,14 +48,21 @@ class PngPaired(unittest.TestCase):
                 pilot.verify_large_marker(lambda x, y: surface.getpixel((x, y)), *surface.size, item["center_rgb"], 3)
 
     def test_gray_alpha_layout_and_composition(self):
+        self.check_alpha_layout_and_composition("gray-alpha", "LA", "gray_alpha")
+
+    def test_rgba_layout_and_composition(self):
+        self.check_alpha_layout_and_composition("rgba", "RGBA", "rgba_alpha")
+
+    def check_alpha_layout_and_composition(self, layout, mode, marker):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "gray-alpha"
-            paired.fixture(root, "gray-alpha")
+            root = Path(directory) / layout
+            paired.fixture(root, layout)
             images, entries = pilot.verified_fixture(root)
             item = entries[2]
-            self.assertIs(item["gray_alpha"], True)
+            self.assertIs(item[marker], True)
+            self.assertNotIn("rgba_alpha" if marker == "gray_alpha" else "gray_alpha",item)
             with Image.open(images / item["name"]) as image:
-                self.assertEqual(image.mode, "LA")
+                self.assertEqual(image.mode, mode)
                 self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
                 preview = image.convert("RGBA").resize((640, 360))
             for bg in ((25, 27, 30), (247, 246, 245)):
@@ -74,10 +81,16 @@ class PngPaired(unittest.TestCase):
                             pilot.validate_alpha_pixels(wrong)
 
     def test_alpha_receipt_requires_both_pixel_witnesses(self):
+        self.check_alpha_receipt("gray-alpha", "gray_alpha", [146,146,146])
+
+    def test_rgba_receipt_requires_both_pixel_witnesses(self):
+        self.check_alpha_receipt("rgba", "rgba_alpha", [30,68,229])
+
+    def check_alpha_receipt(self, layout, marker, rgb):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = root / "manifest.json"
-            image = {"name": "03-large-alpha.png", "center_rgb": [146,146,146], "gray_alpha": True}
+            image = {"name": "03-large-alpha.png", "center_rgb": rgb, marker: True}
             manifest.write_text(json.dumps({"images": [{}, {}, image]}))
             report = root / "report"
             report.mkdir()
@@ -102,13 +115,13 @@ class PngPaired(unittest.TestCase):
             def write(records):
                 (report / "events.jsonl").write_text("\n".join(map(json.dumps, records)))
             write(rows)
-            self.assertEqual(len(paired.receipt(report, manifest, "abc", "gray-alpha")), 3)
+            self.assertEqual(len(paired.receipt(report, manifest, "abc", layout)), 3)
             for wrong in ([r for i,r in enumerate(rows) if i!=2],
                           [dict(r,pixels=[[255,255,255]]*6) if i==2 else r for i,r in enumerate(rows)],
                           [dict(r,body="wrong.png") if i==2 else r for i,r in enumerate(rows)]):
                 write(wrong)
                 with self.assertRaises(ValueError):
-                    paired.receipt(report, manifest, "abc", "gray-alpha")
+                    paired.receipt(report, manifest, "abc", layout)
 
     def test_initial_decode_not_cache_or_original(self):
         self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_us": 10, "resize_us": 20,
