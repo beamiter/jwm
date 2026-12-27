@@ -48,9 +48,10 @@ class PngPaired(unittest.TestCase):
                 pilot.verify_large_marker(lambda x, y: surface.getpixel((x, y)), *surface.size, item["center_rgb"], 3)
 
     def test_initial_decode_not_cache_or_original(self):
-        self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_resize_us": 30})
+        self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_us": 10, "resize_us": 20, "decode_resize_us": 30})
         for wrong in [
             trace().replace("backend=png", "backend=jpeg"),
+            trace().replace("resize_us=20", "resize_us=-20"),
             trace().replace("output=640x360", "output=3840x2160"),
             trace().replace("source=3840x2160", "source=640x360"),
             trace().replace("id=1 phase=after_paint", "id=2 phase=after_paint"),
@@ -60,6 +61,31 @@ class PngPaired(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 paired.first_decode(wrong)
+
+    def test_summary_demands_same_supported_rgb_geometry_and_separate_stages(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            def sample(w, h):
+                return {"ms": 50, "output": [w, h], "decode_us": 10,
+                        "resize_us": 20, "decode_resize_us": 30}
+            valid = [sample(768, 432)] * 3
+            with patch.object(paired, "receipt", return_value=valid):
+                summary = paired.summary(root)
+            for variant in paired.SEQUENCE:
+                v = summary["rgb"][variant]
+                self.assertEqual(v["n"], 6)
+                self.assertEqual(v["decode_ms"], {"p50": .01, "p95": .01})
+                self.assertEqual(v["resize_ms"], {"p50": .02, "p95": .02})
+            for wrong in ([sample(480, 270)] * 3, [sample(769, 432)] * 3):
+                with patch.object(paired, "receipt", return_value=wrong):
+                    with self.assertRaises(ValueError):
+                        paired.summary(root)
+            with patch.object(paired, "receipt", return_value=[valid[0], valid[1], sample(960, 540)]):
+                with self.assertRaises(ValueError):
+                    paired.summary(root)
 
     def test_receipt_rejects_missing_image_and_trial(self):
         with tempfile.TemporaryDirectory() as directory:

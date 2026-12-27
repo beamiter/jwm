@@ -7,6 +7,7 @@ on:
       - '.github/workflows/picture-opaque-png-x11.yml'
       - 'crates/jwm_files/tests/preview-png-paired.py'
       - 'crates/jwm_files/tests/test-preview-png-paired.py'
+      - 'crates/jwm_content_image/src/fit.rs'
 
 permissions:
   contents: read
@@ -19,8 +20,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      BASELINE: 4208cb93d76f098e4ce60d5112cd5a31e6be554d
-      CANDIDATE: da5c11a231c89c9443962c989acd29bc533daf82
+      BASELINE: 6f62d33cee2e5cd637cf4865e96b181e76fd930d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -43,11 +43,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/png-paired"
           for variant in baseline candidate; do
-            if [[ "$variant" == baseline ]]; then sha=$BASELINE; else sha=$CANDIDATE; fi
+            if [[ "$variant" == baseline ]]; then sha=$BASELINE; else sha=$GITHUB_SHA; fi
             git fetch --depth 1 origin "$sha"
             checkout="$RUNNER_TEMP/png-paired/$variant-source"
             git worktree add --detach "$checkout" "$sha"
             test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
+            printf "%s %s\n" "$variant" "$sha" >> "$RUNNER_TEMP/png-paired/revisions.txt"
             cargo build --locked --release --manifest-path "$checkout/crates/jwm_files/Cargo.toml" \
               --target-dir "$RUNNER_TEMP/png-paired/target" --bin jwm-files
             cp "$RUNNER_TEMP/png-paired/target/release/jwm-files" "$RUNNER_TEMP/png-paired/$variant"
@@ -93,6 +94,7 @@ jobs:
             ${{ runner.temp }}/png-paired/*/manifest.json
             ${{ runner.temp }}/png-paired/summary.json
             ${{ runner.temp }}/png-paired/binary-sha256.txt
+            ${{ runner.temp }}/png-paired/revisions.txt
             ${{ runner.temp }}/png-paired/toolchain.txt
           if-no-files-found: ignore
           retention-days: 7

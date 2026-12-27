@@ -248,6 +248,16 @@ fn resample_opaque_packed<const CHANNELS: usize>(
     // one equal-weight source rectangle per output pixel instead of computing
     // the same horizontal and vertical weights for every sample.
     if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+        if CHANNELS == 3 && image.width / width == image.height / height {
+            match image.width / width {
+                2 => return resample_square_rgb::<2>(image, width, height, cancel),
+                3 => return resample_square_rgb::<3>(image, width, height, cancel),
+                4 => return resample_square_rgb::<4>(image, width, height, cancel),
+                5 => return resample_square_rgb::<5>(image, width, height, cancel),
+                6 => return resample_square_rgb::<6>(image, width, height, cancel),
+                _ => {}
+            }
+        }
         return resample_integral_opaque_packed::<CHANNELS>(image, width, height, cancel);
     }
     resample_weighted_opaque_packed::<CHANNELS>(image, width, height, cancel)
@@ -314,6 +324,47 @@ fn resample_weighted_opaque_packed<const CHANNELS: usize>(
     })
 }
 
+// Fixed square reductions common to Fit previews make the loop bounds and
+// rounding divisor constant, while preserving the exact packed RGB filter.
+// At most 6*6*255 fits comfortably in each u32 sum. These small footprints
+// have the same per-output-row cancellation boundary as the generic path.
+fn resample_square_rgb<const SCALE: usize>(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let stride = image.width as usize * 3;
+    let span = SCALE * 3;
+    let area = (SCALE * SCALE) as u32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for rows in image.bytes.chunks_exact(stride * SCALE) {
+        ensure_active(cancel)?;
+        for x in 0..width as usize {
+            let mut rgb = [0_u32; 3];
+            let start = x * span;
+            for row in rows.chunks_exact(stride) {
+                for pixel in row[start..start + span].as_chunks::<3>().0 {
+                    rgb[0] += u32::from(pixel[0]);
+                    rgb[1] += u32::from(pixel[1]);
+                    rgb[2] += u32::from(pixel[2]);
+                }
+            }
+            rgba.extend_from_slice(&[
+                ((rgb[0] + area / 2) / area) as u8,
+                ((rgb[1] + area / 2) / area) as u8,
+                ((rgb[2] + area / 2) / area) as u8,
+                255,
+            ]);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
 fn resample_integral_opaque_packed<const CHANNELS: usize>(
     image: Raster<'_>,
     width: u32,
@@ -362,6 +413,195 @@ fn resample_integral_opaque_packed<const CHANNELS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "paired packed RGB decode and Fit; not display latency"]
+    fn compare_square_rgb_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        let path = std::env::var("JWM_PNG_RGB_BENCH").unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let samples = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+        assert_eq!(samples.layout, SampleLayout::Rgb);
+        assert_eq!((samples.width, samples.height), (3840, 2160));
+        let raster = Raster {
+            width: samples.width,
+            height: samples.height,
+            bytes: &samples.bytes,
+        };
+        for (scale, w, h) in [
+            (2, 1920, 1080),
+            (3, 1280, 720),
+            (4, 960, 540),
+            (5, 768, 432),
+            (6, 640, 360),
+            (8, 480, 270),
+        ] {
+            let old = resample_integral_opaque_packed::<3>(raster, w, h, &|| false).unwrap();
+            let mut fit = [Vec::new(), Vec::new()];
+            let mut total = [Vec::new(), Vec::new()];
+            let mut decode = [Vec::new(), Vec::new()];
+            for i in 0..26 {
+                for a in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = Instant::now();
+                    let result = if a == 0 {
+                        resample_integral_opaque_packed::<3>(raster, w, h, &|| false)
+                    } else {
+                        resample_opaque_packed::<3>(raster, w, h, &|| false)
+                    }
+                    .unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(result, old);
+                    if i >= 2 {
+                        fit[a].push(elapsed);
+                    }
+                    let start = Instant::now();
+                    let (got, dec) = if a == 0 {
+                        let input =
+                            decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+                        let dec = start.elapsed().as_secs_f64() * 1000.;
+                        let input = Raster {
+                            width: input.width,
+                            height: input.height,
+                            bytes: &input.bytes,
+                        };
+                        (
+                            resample_integral_opaque_packed::<3>(input, w, h, &|| false).unwrap(),
+                            dec,
+                        )
+                    } else {
+                        let x = decode_preview_image(
+                            &bytes,
+                            PreviewFormat::Png,
+                            PreviewSize::Fit {
+                                width: w,
+                                height: h,
+                            },
+                            &|| false,
+                        )
+                        .unwrap();
+                        (x.image, x.timings.decode.as_secs_f64() * 1000.)
+                    };
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(got, old);
+                    if i >= 2 {
+                        total[a].push(ms);
+                        decode[a].push(dec);
+                    }
+                }
+            }
+            eprintln!("scale={scale} fit={fit:?} total={total:?} decode={decode:?}");
+        }
+    }
+
+    #[test]
+    fn square_rgb_preserves_reference_pixels_and_cancellation() {
+        use std::cell::Cell;
+        for scale in [2, 3, 4, 5, 6, 7, 8] {
+            for (width, height) in [(1, 1), (7, 5), (13, 9)] {
+                let (w, h) = (width * scale, height * scale);
+                let bytes: Vec<u8> = (0..w as usize * h as usize * 3)
+                    .map(|p| (p.wrapping_mul(97) ^ (p >> 3)) as u8)
+                    .collect();
+                let raster = Raster {
+                    width: w,
+                    height: h,
+                    bytes: &bytes,
+                };
+                let expected =
+                    resample_integral_opaque_packed::<3>(raster, width, height, &|| false).unwrap();
+                assert_eq!(
+                    resample_opaque_packed::<3>(raster, width, height, &|| false).unwrap(),
+                    expected
+                );
+                for stop in 1..=height + 1 {
+                    let old_calls = Cell::new(0);
+                    let new_calls = Cell::new(0);
+                    let check = |calls: &Cell<u32>| {
+                        calls.set(calls.get() + 1);
+                        calls.get() >= stop
+                    };
+                    assert_eq!(
+                        resample_opaque_packed::<3>(raster, width, height, &|| check(&new_calls)),
+                        resample_integral_opaque_packed::<3>(raster, width, height, &|| check(
+                            &old_calls
+                        ))
+                    );
+                    assert_eq!(new_calls.get(), old_calls.get());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_fit_matches_expanded_reference_after_png_color_and_alpha_normalization() {
+        use crate::{
+            Consumer, PreviewFormat, decode_png, decode_png_samples, decode_preview_image,
+            decode_viewer_thumbnail,
+        };
+        use moxcms::{ColorProfile, ToneReprCurve};
+        let mut profile = ColorProfile::new_srgb();
+        profile.cicp = None;
+        profile.red_trc = Some(ToneReprCurve::Parametric(vec![1.0]));
+        profile.green_trc = profile.red_trc.clone();
+        profile.blue_trc = profile.red_trc.clone();
+        let profile = profile.encode().unwrap();
+        for scale in [2, 3, 4, 5, 6] {
+            let (w, h) = (7 * scale, 5 * scale);
+            let pixel: Vec<u8> = (0..w * h * 3).map(|p| (p * 43 + 17) as u8).collect();
+            for (icc, transparent) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut info = png::Info::with_size(w, h);
+                info.color_type = png::ColorType::Rgb;
+                if icc {
+                    info.icc_profile = Some(profile.clone().into());
+                }
+                if transparent {
+                    info.trns = Some(vec![0, pixel[0], 0, pixel[1], 0, pixel[2]].into());
+                }
+                let mut bytes = Vec::new();
+                png::Encoder::with_info(&mut bytes, info)
+                    .unwrap()
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixel)
+                    .unwrap();
+                let normalized = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+                assert_eq!(
+                    normalized.layout,
+                    if transparent {
+                        SampleLayout::Rgba
+                    } else {
+                        SampleLayout::Rgb
+                    }
+                );
+                if icc && !transparent {
+                    assert_ne!(normalized.bytes, pixel);
+                }
+                let expected = fit_image(
+                    decode_png(&bytes, Consumer::Preview, &|| false).unwrap(),
+                    7,
+                    5,
+                    &|| false,
+                )
+                .unwrap();
+                let preview = decode_preview_image(
+                    &bytes,
+                    PreviewFormat::Png,
+                    PreviewSize::Fit {
+                        width: 7,
+                        height: 5,
+                    },
+                    &|| false,
+                )
+                .unwrap();
+                assert_eq!(preview.image, expected);
+                assert_eq!(
+                    decode_viewer_thumbnail(&bytes, PreviewFormat::Png, 7, &|| false).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn packed_samples_match_expanded_rgba_for_integer_and_fractional_sizes() {

@@ -82,7 +82,11 @@ def first_decode(trace):
     w, h = map(int, fields["output"].split("x"))
     if not (0 < w < SIZE[0] and 0 < h < SIZE[1]):
         raise ValueError("not a downsampled PNG")
-    return {"output": [w, h], "decode_resize_us": int(fields["decode_us"]) + int(fields["resize_us"])}
+    decode, resize = int(fields["decode_us"]), int(fields["resize_us"])
+    if decode < 0 or resize < 0:
+        raise ValueError("negative stage latency")
+    return {"output": [w, h], "decode_us": decode, "resize_us": resize,
+            "decode_resize_us": decode + resize}
 
 
 def receipt(report, manifest, binary_sha, layout):
@@ -130,8 +134,14 @@ def summary(root):
         for index, variant in enumerate(SEQUENCE, 1):
             groups[variant].extend(receipt(root / f"{layout}-{index}", manifest, hashes[variant], layout))
         # Different geometry is not a same-work comparison.
-        if len({tuple(row["output"]) for group in groups.values() for row in group}) != 1:
+        outputs = {tuple(row["output"]) for group in groups.values() for row in group}
+        if len(outputs) != 1:
             raise ValueError("different fitted output geometry")
+        if layout == "rgb":
+            w, h = next(iter(outputs))
+            if (SIZE[0] % w or SIZE[1] % h or SIZE[0] // w != SIZE[1] // h
+                    or SIZE[0] // w not in (2, 3, 4, 5, 6)):
+                raise ValueError("RGB fixture did not exercise a fixed square reduction")
         result[layout] = {}
         for variant, samples in groups.items():
             times = sorted(row["ms"] for row in samples)
@@ -139,6 +149,12 @@ def summary(root):
                 "n": len(times), "p50_ms": statistics.median(times),
                 "p95_ms": times[math.ceil(.95 * len(times)) - 1], "samples": samples,
             }
+            for stage in ("decode", "resize"):
+                values = sorted(row[f"{stage}_us"] / 1000 for row in samples)
+                result[layout][variant][f"{stage}_ms"] = {
+                    "p50": statistics.median(values),
+                    "p95": values[math.ceil(.95 * len(values)) - 1],
+                }
     return result
 
 
