@@ -549,6 +549,28 @@ def run_case(binary, backend, work, children):
     require(query("get_clipboard")["entries"][0]["preview"] == end, "week copied before Enter")
     xdo("key", "Return")
     wait(lambda: query("get_clipboard")["entries"][0]["preview"] == week, "whole ISO week")
+
+    # A week can cross a month boundary. Reset to the opening day,
+    # eight days before the first copied date, even if midnight has passed.
+    xdo("key", "t", "m", "ctrl+Right", "ctrl+Left")
+    require(query("get_clipboard")["entries"][0]["preview"] == week, "month copied before Enter")
+    today = day - datetime.timedelta(days=8)
+    month_start = today.replace(day=1)
+    quarter_start = today.replace(month=((today.month - 1) // 3) * 3 + 1, day=1)
+
+    def period(first, length):
+        year, month = divmod(first.month - 1 + length, 12)
+        following = first.replace(year=first.year + year, month=month + 1)
+        return f"{first}/{following - datetime.timedelta(days=1)}"
+
+    month = period(month_start, 1)
+    quarter = period(quarter_start, 3)
+    xdo("key", "Return")
+    wait(lambda: query("get_clipboard")["entries"][0]["preview"] == month, "whole month")
+    xdo("key", "q", "ctrl+Page_Up", "ctrl+Page_Down")
+    require(query("get_clipboard")["entries"][0]["preview"] == month, "quarter copied early")
+    xdo("key", "ctrl+c")
+    wait(lambda: query("get_clipboard")["entries"][0]["preview"] == quarter, "whole quarter")
     xdo("key", "Escape")
     wait(lambda: not panel(), "close calendar")
 
@@ -558,7 +580,10 @@ def run_case(binary, backend, work, children):
     xdo("key", "End", "Page_Up", "Home")
     xdo("type", "--clearmodifiers", "--delay", 40, "ctrl+alt+v")
     xdo("key", "ctrl+Tab", "Return", "ctrl+shift+Tab", "Return")
-    require(query("get_clipboard")["entries"][0]["preview"] == week, "shortcut changed clipboard")
+    xdo("key", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 30, "key:ctrl+alt+v action:clipboard -record")
+    xdo("key", "Return")
+    require(query("get_clipboard")["entries"][0]["preview"] == quarter, "shortcut changed clipboard")
     require(panel() == "keybindings", "shortcut lookup dismissed the guide")
     xdo("key", "ctrl+u", "Escape")
     wait(lambda: not panel(), "close shortcut guide")
@@ -584,9 +609,11 @@ def run_case(binary, backend, work, children):
 
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "date calculator")
-    xdo("type", "--clearmodifiers", "--delay", 40, "date: 2023-02-29")
-    xdo("key", "Return")
-    require(panel() == "launcher" and newest() == week, "invalid date replaced clipboard")
+    for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-"):
+        xdo("key", "ctrl+u")
+        xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
+        xdo("key", "Return")
+        require(panel() == "launcher" and newest() == quarter, invalid)
     xdo("key", "ctrl+u")
     xdo("type", "--clearmodifiers", "--delay", 40, "date: 2024-03-01 - 1d")
     xdo("key", "Return")
@@ -596,6 +623,11 @@ def run_case(binary, backend, work, children):
         ("2024-02-29 + 1y", "2025-02-28"),
         ("2024-01-31 + 1 month", "2024-02-29"),
         ("2024-03-01 + 1 weekday", "2024-03-04"),
+        ("2020-W53-5", "2021-01-01"),
+        ("2024-01-31+1mo+1wd", "2024-03-01"),
+        ("2024-01-31+1q", "2024-04-30"),
+        ("this mon to next fri", "11"),
+        ("2020-W53-5+1wd to 2021-W01-7-1d", "5"),
         ("2024-03-01 - 1wd", "2024-02-29"),
     ]:
         xdo("key", "alt+r")
@@ -618,6 +650,12 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-07-14 17:30 Los Angeles to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2026-07-15 09:30 +09:00", "world clock across midnight")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "ISO week time")
+    xdo("type", "--clearmodifiers", "--delay", 30, "time: 2026-W29-2 5pm Beijing to Tokyo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2026-07-14 18:00 +09:00", "ISO week across cities")
 
     for hour, expected in [
         ("5:30 PM", "2026-01-04 02:30 +09:00"),
@@ -757,7 +795,7 @@ def main():
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose comparison, "
                       "app isolation and grouping, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
-                      "date ranges and weeks, world clock, meeting shifts, color contrast, clipboard ordering and separators, shortcut categories, "
+                      "date ranges, weeks, months and quarters, world clock, meeting shifts, color contrast, clipboard ordering and separators, shortcut categories, "
                       "appearance, date arithmetic, clipboard colors and links, ordered app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"

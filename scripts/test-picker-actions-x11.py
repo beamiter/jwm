@@ -418,9 +418,17 @@ mv "$HOME/args.tmp" "$HOME/args"
                 wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
                      f"redo deletion of {cluster!r}")
             key("ctrl+u")
-            type_text("app:build title:update body:cd 1")
+            type_text("app:build title:update body:cd 1 age:0-15m")
             wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
-                 "match explicit notification fields")
+                 "match recent notification by sender, title and body")
+            type_text(" -age:1h-")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                 "unfinished age exclusion")
+            key("Delete")
+            key("Return")
+            type_text("2d")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                 "age range completed without invoking a button")
             # Both rows contain the phrase. An unfinished exclusion must not
             # leave a live action or dismiss a row. Completing it skips Chat.
             key("ctrl+u")
