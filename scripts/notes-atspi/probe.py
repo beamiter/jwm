@@ -424,15 +424,17 @@ BROAD_FILTER_TERM = "jwmbroadliteralz"
 BROAD_DECOY = "JWM Broad prefix decoy"
 
 
-def write_long_notes_fixture(notebook, broad=False, casefold=False):
-    if casefold and not broad:
-        raise ValueError("casefold fixture requires broad-filter mode")
+def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False):
+    if (casefold or tagged) and not broad:
+        raise ValueError("special fixture requires broad-filter mode")
+    if casefold and tagged:
+        raise ValueError("tagged and casefold fixtures are distinct")
     # Keep the same 2,048 long notes and visible order as the clear-filter
     # experiment. The broad variant replaces the last bulk note with a
     # high-ranked prefix-only decoy, visible in the unfiltered/partial query.
     body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
     marker = BROAD_FILTER_TERM.upper() if casefold else BROAD_FILTER_TERM
-    positive = marker + "\n" if broad else ""
+    positive = marker + "\n" if broad and not tagged else ""
     (notebook / "a.txt").write_text(INITIAL+"\n"+EMPTY_FILTER_TERM+"\n"+positive+body, encoding="utf8")
     (notebook / "z.txt").write_text(TARGET+"\nunique open target\n"+positive+body, encoding="utf8")
     os.utime(notebook / "a.txt", (1700010000, 1700010000))
@@ -446,9 +448,29 @@ def write_long_notes_fixture(notebook, broad=False, casefold=False):
         path = notebook / "decoy.txt"
         path.write_text(BROAD_DECOY+"\n"+marker[:-1]+("Y" if casefold else "y")+"\n"+body, encoding="utf8")
         os.utime(path, (1700009500, 1700009500))
+    if tagged:
+        # Keep every original title, byte pattern, rank and warm-index witness.
+        # Two accepted metadata spellings alternate at the end of long notes.
+        # The decoy has a real different tag and the exact tag only in code;
+        # accepting raw text or a tag prefix would make the count incorrect.
+        for path in sorted(notebook.glob("*.txt")):
+            times = path.stat()
+            if path.name == "decoy.txt":
+                suffix = (f"<!-- jwm-tags: {marker[:-1]}y -->\n"
+                          f"```markdown\n<!-- jwm-tags: {marker} -->\n"
+                          f"#{marker}\n```\n"
+                          f"`#{marker}`\n")
+            elif path.name == "a.txt" or (path.name.startswith("bulk-")
+                                           and int(path.stem[5:]) % 2 == 0):
+                suffix = f"<!-- jwm-tags: {marker.upper()} -->\n"
+            else:
+                suffix = f"正文 #{marker}\n"
+            with path.open("a", encoding="utf8") as stream:
+                stream.write(suffix)
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def broad_search_witness(trace, offset):
+def broad_search_witness(trace, offset, tagged=False):
     """Only completed warm full-index snapshots with the expected count qualify."""
     with trace.open("rb") as stream:
         stream.seek(offset)
@@ -459,13 +481,13 @@ def broad_search_witness(trace, offset):
         record = json.loads(line.removeprefix(b"JWM_NOTES_SEARCH "))
         if (record.get("matches") == 2047 and record.get("observed") == 2048
                 and record.get("reused") == 2048 and record.get("read_files") == 0
-                and record.get("fts_used") is True and "fallback" in record
+                and record.get("fts_used") is (not tagged) and "fallback" in record
                 and record["fallback"] is None):
             return True
     return False
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -585,7 +607,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         started = time.monotonic_ns()
         if broad:
             send("key", "ctrl+a")
-            send("type", "--delay", "0", "--", BROAD_FILTER_TERM)
+            send("type", "--delay", "0", "--",
+                 "tag:" + BROAD_FILTER_TERM if tagged else BROAD_FILTER_TERM)
         else:
             send("key", "ctrl+a", "BackSpace")
         first = None
@@ -603,7 +626,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             time.sleep(.005)
         if settled is None or first is None:
             raise ProbeError("empty-list-final-actionable-ordered-rows-not-observed")
-        if broad and not broad_search_witness(trace, trace_offset):
+        if broad and not broad_search_witness(trace, trace_offset, tagged=tagged):
             raise ProbeError("broad-list-warm-full-index-count-not-witnessed")
         open_started = time.monotonic_ns()
         if not activate(settled[1]):
@@ -735,7 +758,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -763,7 +786,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
         if empty_error is not None:
-            write_long_notes_fixture(n, broad=broad, casefold=casefold)
+            write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         if casefold:
             # Evidence that the new path is exercised, not a lowercase
@@ -866,7 +889,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     result = subprocess.run(["xclip","-selection","clipboard","-o"],
                                             capture_output=True,timeout=3,env=env)
                     return result.stdout if result.returncode == 0 else None
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace)
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -915,7 +938,9 @@ def main():
     args.add_argument("--notes", type=Path)
     args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap", "empty-filter", "broad-filter"))
     args.add_argument("--benchmark-label", choices=("baseline","candidate"))
-    args.add_argument("--casefold-broad", action="store_true")
+    special = args.add_mutually_exclusive_group()
+    special.add_argument("--casefold-broad", action="store_true")
+    special.add_argument("--tagged-broad", action="store_true")
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
@@ -927,8 +952,8 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if opt.casefold_broad and opt.expect != "broad-filter":
-        args.error("--casefold-broad requires broad-filter")
+    if (opt.casefold_broad or opt.tagged_broad) and opt.expect != "broad-filter":
+        args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, Gio, GLib
@@ -957,7 +982,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -970,6 +995,8 @@ def main():
     if opt.expect == "broad-filter":
         result.update(expected_matches=2047, prefix_decoy_excluded=True,
                       casefold_fixture=opt.casefold_broad)
+        if opt.tagged_broad:
+            result.update(tagged_fixture=True, code_decoy_excluded=True)
     print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",
