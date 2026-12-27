@@ -5272,6 +5272,33 @@ mod tests {
         assert!(jwm.features.system_ui.is_notification_center());
     }
 
+    // The spy supplies compositor hits by row index. Publish the picker on
+    // a real-sized output first so those indices refer to painted copies.
+    fn painted_clipboard(copies: &[&str]) -> (Jwm, RenderSpyBackend) {
+        let mut jwm = jwm_with_monitor();
+        let monitor = jwm
+            .state
+            .monitors
+            .get_mut(jwm.state.sel_mon.unwrap())
+            .unwrap();
+        monitor.geometry.m_w = jwm.s_w;
+        monitor.geometry.m_h = jwm.s_h;
+        let mut backend = RenderSpyBackend::new();
+        for (i, text) in copies.iter().enumerate() {
+            assert!(jwm.features.clipboard.record(text, i as u64 + 1));
+        }
+        jwm.features.system_ui =
+            crate::jwm::features::SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.items.len(), copies.len());
+        for (row, text) in copies.iter().rev().enumerate() {
+            assert!(overlay.items[row].contains(*text));
+            assert_eq!(jwm.features.system_ui.visible_row_target(row), Some(row));
+        }
+        (jwm, backend)
+    }
+
     #[test]
     fn clipboard_shift_click_marks_in_order_and_requires_a_live_copy_button() {
         use crate::backend::api::{
@@ -5279,11 +5306,7 @@ mod tests {
             ClipboardSeparator::{Comma, Lines},
         };
         use crate::jwm::features::SystemUiState;
-        let mut jwm = empty_jwm();
-        let mut backend = RenderSpyBackend::new();
-        jwm.features.clipboard.record("second", 1);
-        jwm.features.clipboard.record("first", 2);
-        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let (mut jwm, mut backend) = painted_clipboard(&["second", "first"]);
         for (row, mods) in [(1, Mods::SHIFT), (0, Mods::empty())] {
             backend
                 .key_ops
@@ -5332,13 +5355,7 @@ mod tests {
     #[test]
     fn clipboard_reorder_requires_matching_press_revision_and_highlight() {
         use crate::backend::api::{ClipboardAction::MoveMarked, MoveDirection};
-        use crate::jwm::features::SystemUiState;
-        let mut jwm = empty_jwm();
-        let mut backend = RenderSpyBackend::new();
-        for entry in ["green", "blue", "red"] {
-            jwm.features.clipboard.record(entry, 1);
-        }
-        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let (mut jwm, mut backend) = painted_clipboard(&["green", "blue", "red"]);
         for row in 0..3 {
             jwm.features.system_ui.select_visible_row(row).unwrap();
             jwm.toggle_clipboard_mark(&mut backend);
@@ -5672,11 +5689,7 @@ mod tests {
 
     #[test]
     fn clipboard_arrivals_and_clear_repaint_the_open_picker_on_the_next_frame() {
-        use crate::jwm::features::system_ui::SystemUiState;
-        let mut jwm = empty_jwm();
-        let mut backend = RenderSpyBackend::new();
-        jwm.features.clipboard.record("first", 1);
-        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let (mut jwm, mut backend) = painted_clipboard(&["first"]);
         jwm.features.clipboard.record("second", 2);
         jwm.on_clipboard_history_changed();
         assert!(jwm.system_ui_dirty);
@@ -5701,14 +5714,8 @@ mod tests {
 
     #[test]
     fn arriving_copies_do_not_redirect_clicks_to_unpainted_rows() {
-        use crate::jwm::features::SystemUiState;
-
         for button in 1..=3 {
-            let mut jwm = empty_jwm();
-            let mut backend = RenderSpyBackend::new();
-            jwm.features.clipboard.record("first", 1);
-            jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
-            jwm.sync_system_ui(&mut backend);
+            let (mut jwm, mut backend) = painted_clipboard(&["first"]);
             jwm.features.clipboard.record("second", 2);
             jwm.on_clipboard_history_changed();
             let before = jwm.clipboard_json();
@@ -5726,7 +5733,41 @@ mod tests {
             assert_eq!(jwm.clipboard_json(), before);
             let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
             assert!(overlay.items[0].contains("second"));
+            assert_eq!(overlay.selected, Some(1));
         }
+    }
+
+    #[test]
+    fn clipboard_one_row_pages_keep_focus_and_marks_across_arrivals() {
+        let (mut jwm, mut backend) = painted_clipboard(&["older", "current"]);
+        let monitor = jwm
+            .state
+            .monitors
+            .get_mut(jwm.state.sel_mon.unwrap())
+            .unwrap();
+        monitor.geometry.m_w = 320;
+        monitor.geometry.m_h = 180;
+        jwm.sync_system_ui(&mut backend);
+        assert_eq!(jwm.features.system_ui.visible_row_target(0), Some(0));
+        assert_eq!(jwm.features.system_ui.visible_row_target(1), None);
+        jwm.toggle_clipboard_mark(&mut backend);
+        jwm.features.system_ui.move_selection(1);
+        jwm.sync_system_ui(&mut backend);
+        assert_eq!(jwm.features.system_ui.visible_row_target(0), Some(1));
+
+        assert!(jwm.features.clipboard.record("new arrival", 3));
+        jwm.on_clipboard_history_changed();
+        jwm.flush_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.items.len(), 1);
+        assert!(overlay.items[0].contains("older"));
+        assert_eq!(overlay.selected, Some(0));
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(2));
+        assert_eq!(jwm.features.system_ui.visible_row_target(0), Some(2));
+        assert_eq!(jwm.features.system_ui.visible_row_target(1), None);
+        jwm.toggle_clipboard_mark(&mut backend);
+        jwm.copy_selected_clipboard(&mut backend);
+        assert_eq!(backend.clipboard_offers, ["current\nolder"]);
     }
 
     #[test]
