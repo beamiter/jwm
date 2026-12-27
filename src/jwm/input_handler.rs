@@ -1081,9 +1081,11 @@ impl Jwm {
         } else {
             None
         };
-        self.features
-            .system_ui
-            .fit_search_lists(viewport.height as f32 / content_scale.unwrap_or(1.));
+        let scale = content_scale.unwrap_or(1.);
+        self.features.system_ui.fit_search_lists([
+            viewport.width as f32 / scale,
+            viewport.height as f32 / scale,
+        ]);
         let mut wallpaper_timeline = None;
         let show_time = self.wallpaper_timeline_available();
         if self.features.system_ui.is_wallpaper_picker() {

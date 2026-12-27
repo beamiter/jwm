@@ -504,6 +504,19 @@ pub enum PromptKind {
     },
 }
 
+fn clipboard_clear_question(scope: ClipboardClearScope, count: usize, pinned: usize) -> String {
+    match scope {
+        ClipboardClearScope::Unpinned => format!(
+            "\u{f071}  Clear all {} unpinned across history? Keep {pinned} pinned.",
+            count - pinned
+        ),
+        ClipboardClearScope::All if pinned > 0 => {
+            format!("\u{f071}  Clear all {count} history entries, including {pinned} pinned?")
+        }
+        ClipboardClearScope::All => format!("\u{f071}  Clear all {count} history entries?"),
+    }
+}
+
 impl PromptKind {
     /// Whether this prompt is part of a Bluetooth pairing session (as opposed
     /// to a Wi-Fi passphrase or a clipboard confirmation).
@@ -3282,11 +3295,23 @@ impl SystemUiState {
 
     /// Return to the same query and selection without losing any history.
     pub fn cancel_clipboard_clear(&mut self) -> bool {
-        if !self.clipboard_clear_pending() {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            prompt,
+            row_limit,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if !matches!(prompt, Some(PromptKind::ClearClipboard { .. })) {
             return false;
         }
-        if let Self::ListPanel { prompt, .. } = self {
-            *prompt = None;
+        *prompt = None;
+        // A zero-row viewport is exclusive to a compact confirmation.
+        // The next layout pass will restore the regular page capacity.
+        if *row_limit == Some(0) {
+            *row_limit = None;
         }
         true
     }
@@ -5844,11 +5869,22 @@ impl SystemUiState {
     /// Fit result lists in logical pixels, before publishing text, icons
     /// and hit targets. Reserve the separator and status or confirmation
     /// line separately so that they never become selectable rows.
-    pub(crate) fn fit_search_lists(&mut self, height: f32) {
-        use crate::backend::compositor_common::system_ui_panel::ListBands;
+    pub(crate) fn fit_search_lists(&mut self, [width, height]: [f32; 2]) {
+        use crate::backend::compositor_common::system_ui_panel as panel;
         use crate::backend::compositor_font as font;
 
-        let confirming_clear = self.clipboard_clear_pending();
+        let question = match self {
+            Self::ListPanel {
+                prompt:
+                    Some(PromptKind::ClearClipboard {
+                        scope,
+                        count,
+                        pinned,
+                    }),
+                ..
+            } => Some(clipboard_clear_question(*scope, *count, *pinned)),
+            _ => None,
+        };
         let (limit, scroll, total, maximum, status) = match self {
             Self::Launcher {
                 row_limit,
@@ -5876,15 +5912,24 @@ impl SystemUiState {
         let config = crate::config::CONFIG.load();
         let description = config.system_ui_font();
         let size = font::ui_font_pixel_size(description);
-        let capacity =
-            ListBands::search_capacity(height, size, font::ui_line_height(description, size));
-        // On very short outputs the confirmation must replace the list.
-        // Leave the underlying query, pointer position and target intact.
-        let next = capacity
-            .saturating_sub(if status { 2 } else { 0 })
-            .clamp(usize::from(!confirming_clear), maximum);
+        let capacity = panel::ListBands::search_capacity(
+            height,
+            size,
+            font::ui_line_height(description, size),
+        );
+        let available = capacity.saturating_sub(if status { 2 } else { 0 });
+        if let Some(question) = question {
+            // Reserve half the row for copy metadata and avoid shortening
+            // the scope of a destructive action. A zero-row viewport shows
+            // the full question on a separate card without moving the list.
+            let column =
+                panel::max_content_width(width).saturating_sub(panel::ROW_ICON_SLOT as u32);
+            let fits = font::measure_ui_text_width(&question, description, size) <= column / 2;
+            *limit = Some(if fits { available.min(maximum) } else { 0 });
+            return;
+        }
+        let next = available.clamp(1, maximum);
         if limit.replace(next) != Some(next)
-            && !confirming_clear
             && let Some(anchor) = scroll
         {
             // Keep the first scrolled item when possible. Clamping the
@@ -7535,18 +7580,7 @@ impl SystemUiState {
                             });
                         }
                         PromptKind::ClearClipboard { count, pinned, scope } => {
-                            items.push(match scope {
-                                ClipboardClearScope::Unpinned => format!(
-                                    "\u{f071}  Clear all {} unpinned across history? Keep {pinned} pinned.",
-                                    count - pinned
-                                ),
-                                ClipboardClearScope::All if *pinned > 0 => format!(
-                                    "\u{f071}  Clear all {count} history entries, including {pinned} pinned?"
-                                ),
-                                ClipboardClearScope::All => format!(
-                                    "\u{f071}  Clear all {count} history entries?"
-                                ),
-                            });
+                            items.push(clipboard_clear_question(*scope, *count, *pinned));
                         }
                     }
                     if let Some(icons) = &mut icons {
@@ -8973,7 +9007,7 @@ mod tests {
     #[test]
     fn search_pages_resize_with_the_output_and_keep_the_keyboard_selection_in_view() {
         let mut launcher = long_launcher();
-        launcher.fit_search_lists(360.);
+        launcher.fit_search_lists([1280., 360.]);
         let page = launcher.overlay_parts().scroll.unwrap().visible;
         assert!((1..12).contains(&page));
         launcher.jump_selection(true);
@@ -8993,12 +9027,12 @@ mod tests {
         // A wheel tick against an edge must not detach the viewport.
         launcher.jump_selection(true);
         assert_eq!(launcher.scroll_list(1.), Some(false));
-        launcher.fit_search_lists(2_000.);
+        launcher.fit_search_lists([1280., 2_000.]);
         assert_eq!(launcher.overlay_parts().selected, Some(11));
-        launcher.fit_search_lists(1.);
+        launcher.fit_search_lists([1280., 1.]);
         assert_eq!(launcher.overlay_parts().selected, Some(0));
         assert_eq!(launcher.overlay_parts().items, ["App 29"]);
-        launcher.fit_search_lists(2_000.);
+        launcher.fit_search_lists([1280., 2_000.]);
         launcher.page_selection(-1);
         assert_eq!(launcher.selected_launch().unwrap().id, "App 17");
     }
@@ -9006,7 +9040,7 @@ mod tests {
     #[test]
     fn short_launcher_pages_number_only_complete_results_across_fractional_scroll_and_resize() {
         let mut launcher = long_launcher();
-        launcher.fit_search_lists(360.);
+        launcher.fit_search_lists([1280., 360.]);
         let page = launcher.overlay_parts().scroll.unwrap().visible;
         assert!((1..=9).contains(&page));
         assert_eq!(launcher.scroll_list(4.25), Some(true));
@@ -9021,14 +9055,14 @@ mod tests {
             assert_eq!(launcher.select_launcher_shortcut(0), Some(true));
             assert_eq!(launcher.selected_launch().unwrap().id, "App 05");
         }
-        launcher.fit_search_lists(2_000.);
+        launcher.fit_search_lists([1280., 2_000.]);
         assert_eq!(launcher.pointer_scroll_fraction(), 0.25);
         assert_eq!(launcher.visible_row_target(0), Some(4));
-        launcher.fit_search_lists(360.);
+        launcher.fit_search_lists([1280., 360.]);
         launcher.scroll_list(1_000.);
-        launcher.fit_search_lists(2_000.);
+        launcher.fit_search_lists([1280., 2_000.]);
         assert_eq!(launcher.visible_row_target(0), Some(18));
-        launcher.fit_search_lists(360.);
+        launcher.fit_search_lists([1280., 360.]);
         assert_eq!(launcher.visible_row_target(0), Some(18));
         launcher.move_selection(1);
         assert!(launcher.overlay_parts().selected.is_some());
@@ -9039,7 +9073,7 @@ mod tests {
         let names: Vec<_> = (0..30).map(|i| format!("Entry {i:02}")).collect();
         let history = clipboard_history(&names.iter().map(String::as_str).collect::<Vec<_>>());
         let mut panel = SystemUiState::clipboard_picker(&history);
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         let page = panel.overlay_parts().scroll.unwrap().visible;
         assert!((1..14).contains(&page));
         panel.jump_selection(true);
@@ -9050,7 +9084,7 @@ mod tests {
         assert_eq!(panel.selected_clipboard(), Some(29 - page));
         let before = panel.overlay_parts();
         assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         let prompt = panel.overlay_parts();
         let copies = page.saturating_sub(2).max(1);
         assert_eq!(panel.clipboard_details().len(), copies);
@@ -9058,14 +9092,14 @@ mod tests {
         assert!(prompt.items.last().unwrap().contains("Clear all 30"));
         assert_eq!(panel.visible_row_target(0), None);
         assert!(panel.cancel_clipboard_clear());
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         assert_eq!(panel.overlay_parts().items, before.items);
         panel.set_clipboard_message("Status");
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         assert_eq!(panel.overlay_parts().items.len(), copies + 2);
         assert_eq!(panel.visible_row_target(copies), None);
         panel.set_clipboard_message("");
-        panel.fit_search_lists(2_000.);
+        panel.fit_search_lists([1280., 2_000.]);
         assert_eq!(panel.overlay_parts().scroll.unwrap().visible, 14);
     }
 
@@ -9077,7 +9111,7 @@ mod tests {
         for ch in "private".chars() {
             panel.push_clipboard_query(ch, &history);
         }
-        panel.fit_search_lists(220.);
+        panel.fit_search_lists([1280., 220.]);
         panel.scroll_list(1.25);
         let before = panel.overlay_parts();
         for (scope, question) in [
@@ -9085,14 +9119,14 @@ mod tests {
             (ClipboardClearScope::All, ["Clear all 3?", "Delete 1 pin"]),
         ] {
             assert!(panel.request_clipboard_clear(&history, scope));
-            panel.fit_search_lists(220.);
+            panel.fit_search_lists([1280., 220.]);
             let dialog = panel.overlay_parts();
             assert_eq!(dialog.items, question);
             assert!(dialog.query.is_none() && dialog.icons.is_none() && dialog.scroll.is_none());
             assert!(dialog.selected.is_none() && panel.clipboard_details().is_empty());
             assert_eq!(panel.visible_row_target(0), None);
             assert!(panel.cancel_clipboard_clear());
-            panel.fit_search_lists(220.);
+            panel.fit_search_lists([1280., 220.]);
             let after = panel.overlay_parts();
             assert_eq!(after.items, before.items);
             assert_eq!(after.query, before.query);
@@ -9102,19 +9136,46 @@ mod tests {
     }
 
     #[test]
+    fn tall_narrow_clipboard_keeps_the_pin_scope_legible_after_resizing() {
+        let mut history = clipboard_history(&["private A", "private B", "private C"]);
+        history.toggle_pin(0).unwrap();
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        panel.fit_search_lists([320., 800.]);
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::Unpinned));
+        panel.fit_search_lists([320., 800.]);
+        assert_eq!(panel.overlay_parts().items, ["Clear 2?", "Keep 1 pin"]);
+        panel.fit_search_lists([4_000., 800.]);
+        let parts = panel.overlay_parts();
+        assert!(
+            parts
+                .items
+                .last()
+                .unwrap()
+                .contains("2 unpinned across history? Keep 1 pinned")
+        );
+        assert!(parts.selected.is_none());
+        panel.fit_search_lists([320., 800.]);
+        assert_eq!(panel.overlay_parts().items, ["Clear 2?", "Keep 1 pin"]);
+        assert!(panel.cancel_clipboard_clear());
+        assert_eq!(panel.overlay_parts().items.len(), 3);
+        panel.fit_search_lists([320., 800.]);
+        assert_eq!(panel.overlay_parts().items.len(), 3);
+    }
+
+    #[test]
     fn media_refresh_preserves_the_scrolled_compact_page_and_full_queue() {
         use crate::jwm::features::media_library::MediaKind;
         let names: Vec<_> = (0..30).map(|i| format!("Song {i:02}")).collect();
         let catalog = media_catalog(&names.iter().map(String::as_str).collect::<Vec<_>>());
         let open = || SystemUiState::media_library(MediaKind::Music, Some(&catalog), false);
         let mut panel = open();
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         let page = panel.overlay_parts().scroll.unwrap().visible;
         assert!((1..12).contains(&page));
         panel.scroll_list(1_000.);
         assert_eq!(panel.visible_row_target(0), Some(30 - page));
         panel.refresh_media_library(open());
-        panel.fit_search_lists(480.);
+        panel.fit_search_lists([1280., 480.]);
         assert_eq!(panel.visible_row_target(0), Some(30 - page));
         assert_eq!(panel.media_library_paths(true).len(), 30);
         assert_eq!(panel.visible_row_target(page), None);
