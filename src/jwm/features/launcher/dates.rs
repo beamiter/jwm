@@ -4,7 +4,7 @@
 use super::{CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, math_char};
 use chrono::{Datelike, Days, Local, Months, NaiveDate, Weekday};
 
-const DATE_HINT: &str = "Try today, next Friday, YYYY-MM-DD or YYYY-Www-D";
+pub(super) const DATE_HINT: &str = "Try today, next Friday, YYYY-MM-DD or YYYY-Www-D";
 const OFFSET_HINT: &str = "Try +3d, -2w, +1mo, -1y, +5 weekdays or to tomorrow";
 const RANGE_HINT: &str = "Use a year from 0001 to 9999";
 
@@ -74,14 +74,19 @@ fn evaluate(
 }
 
 // A meeting resolves relative dates only after its source time zone is known.
-pub(super) enum DateSpec {
+pub(super) struct DateSpec {
+    anchor: Anchor,
+    steps: smallvec::SmallVec<[Offset; 2]>,
+}
+
+enum Anchor {
     Exact(NaiveDate),
     Relative(i64),
     Weekday { week: i64, day: Weekday },
 }
 
-impl DateSpec {
-    pub(super) fn resolve(self, today: NaiveDate) -> Result<NaiveDate, &'static str> {
+impl Anchor {
+    fn resolve(self, today: NaiveDate) -> Result<NaiveDate, &'static str> {
         match self {
             Self::Exact(date) => Ok(date),
             Self::Relative(days) => shift(today, days),
@@ -94,7 +99,7 @@ impl DateSpec {
     }
 }
 
-fn read_weekday(text: &str) -> Option<(DateSpec, &str)> {
+fn read_weekday(text: &str) -> Option<(Anchor, &str)> {
     if let Some((which, rest)) = text.split_once(char::is_whitespace)
         && let Some(week) = match which {
             "this" => Some(0),
@@ -106,7 +111,7 @@ fn read_weekday(text: &str) -> Option<(DateSpec, &str)> {
         let rest = rest.trim_start();
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
         let day = rest[..rest.len() - tail.len()].parse().ok()?;
-        return Some((DateSpec::Weekday { week, day }, tail));
+        return Some((Anchor::Weekday { week, day }, tail));
     }
     let mut chars = text.chars();
     let (week, rest) = match chars.next()? {
@@ -129,10 +134,10 @@ fn read_weekday(text: &str) -> Option<(DateSpec, &str)> {
         '日' | '天' => Weekday::Sun,
         _ => return None,
     };
-    Some((DateSpec::Weekday { week, day }, chars.as_str()))
+    Some((Anchor::Weekday { week, day }, chars.as_str()))
 }
 
-pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
+fn read_anchor(text: &str) -> Result<(Anchor, &str), &'static str> {
     if !text.starts_with(|c: char| c.is_ascii_digit()) {
         for (english, chinese, delta) in [
             ("today", "今天", 0),
@@ -143,7 +148,7 @@ pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
                 .strip_prefix(english)
                 .or_else(|| text.strip_prefix(chinese))
             {
-                return Ok((DateSpec::Relative(delta), tail));
+                return Ok((Anchor::Relative(delta), tail));
             }
         }
         return read_weekday(text).ok_or(DATE_HINT);
@@ -169,7 +174,146 @@ pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
     } else {
         raw.parse().map_err(|_| "Check the month and day")?
     };
-    Ok((DateSpec::Exact(date), tail))
+    Ok((Anchor::Exact(date), tail))
+}
+
+#[derive(Clone, Copy)]
+enum Period {
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+#[derive(Clone, Copy)]
+struct Boundary {
+    period: Period,
+    end: bool,
+}
+
+impl Boundary {
+    fn read(text: &str) -> Option<(Self, &str)> {
+        use Period::*;
+        if let Some((which @ ("start" | "end"), rest)) = text.split_once(char::is_whitespace) {
+            let rest = rest
+                .trim_start()
+                .strip_prefix("of")?
+                .strip_prefix(char::is_whitespace)?
+                .trim_start();
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let period = match &rest[..rest.len() - tail.len()] {
+                "week" => Week,
+                "month" => Month,
+                "quarter" => Quarter,
+                "year" => Year,
+                _ => return None,
+            };
+            if !tail.is_empty()
+                && !tail.starts_with(char::is_whitespace)
+                && !tail.starts_with(['+', '-'])
+            {
+                return None;
+            }
+            return Some((
+                Self {
+                    period,
+                    end: which == "end",
+                },
+                tail,
+            ));
+        }
+        let mut chars = text.strip_prefix(['本', '这']).unwrap_or(text).chars();
+        let period = match chars.next()? {
+            '周' => Week,
+            '月' => Month,
+            '季' => {
+                if chars.as_str().starts_with('度') {
+                    chars.next();
+                }
+                Quarter
+            }
+            '年' => Year,
+            _ => return None,
+        };
+        let end = match chars.next()? {
+            '初' => false,
+            '末' => true,
+            '底' if matches!(period, Month | Year) => true,
+            _ => return None,
+        };
+        Some((Self { period, end }, chars.as_str()))
+    }
+
+    fn apply(self, date: NaiveDate) -> Result<NaiveDate, &'static str> {
+        let (month, months) = match self.period {
+            Period::Week => {
+                let target = if self.end { 6 } else { 0 };
+                return shift(
+                    date,
+                    target - i64::from(date.weekday().num_days_from_monday()),
+                );
+            }
+            Period::Month => (date.month(), 1),
+            Period::Quarter => ((date.quarter() - 1) * 3 + 1, 3),
+            Period::Year => (1, 12),
+        };
+        let start = NaiveDate::from_ymd_opt(date.year(), month, 1).ok_or(RANGE_HINT)?;
+        if !self.end {
+            return Ok(start);
+        }
+        // Only the result must be in range. January 1 of year 10000
+        // is a valid intermediate for December 31 of year 9999.
+        checked_date(
+            start
+                .checked_add_months(Months::new(months))
+                .and_then(|next| next.pred_opt()),
+        )
+    }
+
+    fn label(self) -> String {
+        let edge = if self.end { "End" } else { "Start" };
+        let period = match self.period {
+            Period::Week => "week",
+            Period::Month => "month",
+            Period::Quarter => "quarter",
+            Period::Year => "year",
+        };
+        format!("{edge} of {period}")
+    }
+}
+
+// Leave the clock and city untouched. Resolve an implicit "today" only
+// after the caller knows the source zone, including at a date boundary.
+pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
+    let mut steps = smallvec::SmallVec::new();
+    let (anchor, mut tail) = if let Some((boundary, rest)) = Boundary::read(text) {
+        steps.push(Offset::Boundary(boundary));
+        match read_anchor(rest.trim_start()) {
+            Err(DATE_HINT) => (Anchor::Relative(0), rest),
+            result => result?,
+        }
+    } else {
+        read_anchor(text)?
+    };
+    let mut has_boundary = !steps.is_empty();
+    loop {
+        let rest = tail.trim_start();
+        if rest.starts_with(['+', '-', '加', '减']) {
+            let (offset, remaining) = read_offset(rest)?;
+            steps.push(offset);
+            tail = remaining;
+        } else if !has_boundary
+            && (rest.len() < tail.len() || !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+            && let Some((boundary, remaining)) = Boundary::read(rest)
+        {
+            steps.push(Offset::Boundary(boundary));
+            has_boundary = true;
+            tail = remaining;
+        } else {
+            break;
+        }
+    }
+    Ok((DateSpec { anchor, steps }, tail))
 }
 
 struct Endpoint {
@@ -182,31 +326,39 @@ struct Endpoint {
 
 fn endpoint(text: &str, today: NaiveDate) -> Result<Endpoint, &'static str> {
     let (spec, tail) = read_date(text)?;
-    let start = spec.resolve(today)?;
-    let mut result = Endpoint {
-        start,
-        date: start,
-        previous: start,
-        last: Offset::Days(0),
-        steps: 0,
-    };
-    let mut rest = tail.trim_start();
-    // Each signed step is applied to the preceding result. In particular,
-    // two consecutive month steps may clamp twice. Keep only the last step
-    // for the preview, independent of the number of offsets.
-    while !rest.is_empty() {
-        let (offset, tail) = read_offset(rest)?;
-        result.last = offset;
-        result.previous = result.date;
-        result.date = result.last.apply(result.previous)?;
-        result.steps += 1;
-        rest = tail;
+    if !tail.trim().is_empty() {
+        return Err(OFFSET_HINT);
     }
-    Ok(result)
+    spec.apply(today)
+}
+
+impl DateSpec {
+    pub(super) fn resolve(self, today: NaiveDate) -> Result<NaiveDate, &'static str> {
+        Ok(self.apply(today)?.date)
+    }
+
+    fn apply(self, today: NaiveDate) -> Result<Endpoint, &'static str> {
+        let start = self.anchor.resolve(today)?;
+        let mut result = Endpoint {
+            start,
+            date: start,
+            previous: start,
+            last: Offset::Days(0),
+            steps: self.steps.len(),
+        };
+        // Apply each step to the preceding result, preserving month clamps.
+        for step in self.steps {
+            result.previous = result.date;
+            result.date = step.apply(result.previous)?;
+            result.last = step;
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Offset {
+    Boundary(Boundary),
     Days(i64),
     Months(i64),
     Quarters(i64),
@@ -229,8 +381,12 @@ fn read_offset(text: &str) -> Result<(Offset, &str), &'static str> {
         .map_err(|_| OFFSET_HINT)?;
     // Widen before multiplying weeks or years, even for u32::MAX.
     let n = sign * i64::from(count);
-    let (unit, tail) = unit.split_at(unit.find(['+', '-', '加', '减']).unwrap_or(unit.len()));
-    let offset = match unit.trim() {
+    // Spaces can introduce a meeting clock. Keep "business days" together.
+    let unit = unit.trim_start();
+    let last_word = unit.strip_prefix("business ").unwrap_or(unit);
+    let tail = last_word
+        .trim_start_matches(|c: char| !c.is_whitespace() && !matches!(c, '+' | '-' | '加' | '减'));
+    let offset = match &unit[..unit.len() - tail.len()] {
         "day" | "days" | "d" | "天" | "日" => Offset::Days(n),
         "week" | "weeks" | "w" | "周" | "星期" | "个星期" => Offset::Days(n * 7),
         "month" | "months" | "mo" | "月" | "个月" => Offset::Months(n),
@@ -246,6 +402,7 @@ fn read_offset(text: &str) -> Result<(Offset, &str), &'static str> {
 impl Offset {
     fn apply(self, start: NaiveDate) -> Result<NaiveDate, &'static str> {
         let delta = match self {
+            Self::Boundary(boundary) => return boundary.apply(start),
             Self::Days(0) => return Ok(start),
             Self::Days(n) => return shift(start, n),
             Self::Weekdays(n) => return shift(start, weekday_delta(start.weekday(), n)),
@@ -331,7 +488,7 @@ fn date_details(result: Endpoint, today: NaiveDate) -> CalculationDetails {
         "  ·  Last day of month"
     };
     let detail = match last {
-        Offset::Days(_) => None,
+        Offset::Boundary(_) | Offset::Days(_) => None,
         Offset::Months(n) => Some((n, "month", ending)),
         Offset::Quarters(n) => Some((n, "quarter", ending)),
         Offset::Years(n) => Some((n, "year", ending)),
@@ -339,6 +496,8 @@ fn date_details(result: Endpoint, today: NaiveDate) -> CalculationDetails {
     };
     if steps > 1 {
         lines.push(format!("{steps} steps  ·  Last from {previous}"));
+    } else if let Offset::Boundary(boundary) = last {
+        lines.push(boundary.label());
     } else if let Some((n, unit, note)) = detail {
         let plural = if n.abs() == 1 { "" } else { "s" };
         lines.push(format!("{n:+} {unit}{plural}{note}"));
@@ -578,6 +737,46 @@ mod tests {
     }
 
     #[test]
+    fn calendar_boundaries_use_iso_weeks_and_calendar_months_quarters_and_years() {
+        for (query, expected) in [
+            ("date: start of week 2021-01-01", "2020-12-28"),
+            ("日期：２０２０－Ｗ５３－５周末", "2021-01-03"),
+            ("date: end of month 2024-02-14", "2024-02-29"),
+            ("日期：１９００－０２－１４月底", "1900-02-28"),
+            ("date: 2024-06-30 start of quarter", "2024-04-01"),
+            ("日期：２０２４－０７－０１季度末", "2024-09-30"),
+            ("date: start of year 2020-W53-5", "2021-01-01"),
+            ("日期：９９９９－１２－０１年底", "9999-12-31"),
+            ("date: 0001-01-01 start of week", "0001-01-01"),
+            ("date: END OF MONTH 2024-02-14 +1wd", "2024-03-01"),
+            ("date: 2024-01-15 +1mo end of month -1d", "2024-02-28"),
+            ("日期：２０２４－０２－１４月末加１个工作日", "2024-03-01"),
+        ] {
+            assert_eq!(parse_query(query), date(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, date(expected), "{query}");
+        }
+        let (_, details) = parse_for_panel("日期：2024-02-14月末");
+        assert_eq!(details.unwrap().lines[3], "End of month");
+    }
+
+    #[test]
+    fn implicit_boundaries_and_ranges_share_today() {
+        let today = NaiveDate::from_ymd_opt(2024, 2, 28).unwrap();
+        for (text, expected) in [
+            ("本月末", date("2024-02-29")),
+            ("这周初", date("2024-02-26")),
+            ("季末", date("2024-03-31")),
+            ("start of year", date("2024-01-01")),
+            ("end of month tomorrow +1d", date("2024-03-01")),
+            ("start of week to end of week", QueryMode::DateSpan(6)),
+            ("季末至季初", QueryMode::DateSpan(-90)),
+            ("本月初到月末加1天", QueryMode::DateSpan(29)),
+        ] {
+            assert_eq!(evaluate(text, today, false), Ok((expected, None)), "{text}");
+        }
+    }
+
+    #[test]
     fn incomplete_invalid_and_out_of_range_queries_only_offer_a_hint() {
         assert_eq!(
             parse_query("date: 2025-02-29"),
@@ -587,6 +786,17 @@ mod tests {
             "",
             "tom",
             "today +",
+            "start of",
+            "end of month 2024-02-30",
+            "end of months",
+            "start of year end of year",
+            "todayend of week",
+            "今天月末月初",
+            "9999-12-31周末",
+            "end of week 9999-12-31 -1w",
+            "end of month to",
+            "start of quarter +1",
+            "月末减",
             "today+2",
             "today - 1.5 weeks",
             "today+1 mont",

@@ -322,7 +322,8 @@ fn evaluate(
             // A malformed numeric date still needs a date hint. A time
             // without a date and offsets such as UTC-05 remain valid.
             Err(reason)
-                if first.starts_with(|c: char| c.is_ascii_digit()) && first.contains('-') =>
+                if reason != dates::DATE_HINT
+                    || first.starts_with(|c: char| c.is_ascii_digit()) && first.contains('-') =>
             {
                 return Err(reason);
             }
@@ -799,6 +800,46 @@ mod tests {
             parse_for_panel("时间：２０２６－Ｗ２９－２ 下午５：３０ 北京到东京、伦敦"),
             parse_for_panel("time: 2026-07-14 17:30 Beijing to Tokyo, London")
         );
+    }
+
+    #[test]
+    fn meetings_apply_boundaries_and_offsets_in_the_source_city() {
+        let now = Utc.with_ymd_and_hms(2024, 12, 31, 16, 30, 0).unwrap();
+        for (query, result) in [
+            ("start of year noon tokyo to utc", "2025-01-01 03:00"),
+            ("start of year noon london to utc", "2024-01-01 12:00"),
+            ("本月末 下午5点 东京到伦敦", "2025-01-31 08:00"),
+            (
+                "end of month 2024-02-14 +1 business day 5pm london to tokyo",
+                "2024-03-02 02:00",
+            ),
+        ] {
+            let (QueryMode::WorldTime(answer), _) = evaluate(query, now, false).unwrap() else {
+                panic!("{query}")
+            };
+            assert_eq!(
+                answer.time.format("%F %H:%M").to_string(),
+                result,
+                "{query}"
+            );
+        }
+        assert_eq!(
+            parse_for_panel("时间：２０２４－０２－１４月末 下午５点 北京到东京、伦敦"),
+            parse_for_panel("time: 2024-02-29 17:00 Beijing to Tokyo, London")
+        );
+        for query in [
+            "time: end of week 2025-03-06 02:30 New York to UTC",
+            "time: end of week 2025-10-29 01:30 New York to UTC, Tokyo",
+            "time: end of month 2024-02-31 09:00 UTC to Tokyo",
+            "time: year end 2024-02-14 UTC to Tokyo",
+            "time: end of month UTC to Tokyo",
+            "time: end of year 2099-05-01 +1d noon UTC to Tokyo",
+        ] {
+            assert!(
+                matches!(parse_for_panel(query), (QueryMode::CalculatorHint(_), None)),
+                "{query}"
+            );
+        }
     }
 
     #[test]
