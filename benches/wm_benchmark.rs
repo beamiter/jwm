@@ -722,6 +722,16 @@ fn benchmark_scrolling_state_steady_sync(c: &mut Criterion) {
 
     for column_count in [16, 256] {
         let mut state = setup_scrolling_state(column_count);
+        let keys: Vec<_> = state.columns.iter().flatten().copied().collect();
+        group.bench_function(BenchmarkId::new("sync_visible", column_count), |b| {
+            b.iter(|| {
+                state.sync_visible_clients(std::hint::black_box(&keys).iter().copied(), |_| None);
+                std::hint::black_box(&state);
+            });
+        });
+        group.bench_function(BenchmarkId::new("overview_strip", column_count), |b| {
+            b.iter(|| state.overview_strip_geometry(std::hint::black_box(&keys)));
+        });
         group.bench_function(BenchmarkId::new("retain_no_empty", column_count), |b| {
             b.iter(|| {
                 state.retain_non_empty_columns();

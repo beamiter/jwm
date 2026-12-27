@@ -139,40 +139,63 @@ impl ScrollingState {
         }
         self.ensure_column_metadata();
 
-        if self.attach_new_windows_to_focused_column {
-            if let Some(col_idx) = self.focused_column_index() {
-                self.columns[col_idx].push(client_key);
-                self.focused_clients[col_idx] = Some(client_key);
-                self.focused_column = Some(col_idx);
-                return;
+        self.append_client(client_key);
+    }
+
+    /// Synchronize the visible strip in input order. Removing retained keys
+    /// from one membership set leaves exactly the clients to admit. Evaluate
+    /// configurable widths only on admission, never on a focus-only reflow.
+    pub fn sync_visible_clients(
+        &mut self,
+        visible: impl Iterator<Item = ClientKey> + Clone,
+        mut initial_width: impl FnMut(ClientKey) -> Option<f32>,
+    ) {
+        let mut pending: HashSet<_> = visible.clone().collect();
+        for column in &mut self.columns {
+            column.retain(|key| pending.remove(key));
+        }
+        self.retain_non_empty_columns();
+        if pending.is_empty() {
+            return;
+        }
+        for key in visible {
+            if pending.remove(&key) {
+                let index = self.append_client(key);
+                if let Some(width) = initial_width(key) {
+                    self.column_width_factors[index] = width;
+                }
             }
         }
+    }
 
+    // Both callers have aligned the metadata and verified non-membership.
+    fn append_client(&mut self, client_key: ClientKey) -> usize {
+        if self.attach_new_windows_to_focused_column
+            && let Some(col_idx) = self.focused_column_index()
+        {
+            self.columns[col_idx].push(client_key);
+            self.focused_clients[col_idx] = Some(client_key);
+            return col_idx;
+        }
+
+        let index = self.columns.len();
         self.columns.push(vec![client_key]);
         self.column_width_factors.push(1.0);
         self.focused_clients.push(Some(client_key));
-        self.focused_column = Some(self.columns.len() - 1);
+        self.focused_column = Some(index);
+        index
     }
 
     /// Return visible clients in stable scrolling-strip order: left-to-right
     /// columns first, then any visible clients not yet synced into the strip.
     pub fn ordered_visible_clients(&self, visible_clients: &[ClientKey]) -> Vec<ClientKey> {
-        let visible: HashSet<ClientKey> = visible_clients.iter().copied().collect();
-        let mut seen = HashSet::new();
-        let mut ordered = Vec::with_capacity(visible_clients.len());
-
-        for key in self.columns.iter().flatten().copied() {
-            if visible.contains(&key) && seen.insert(key) {
-                ordered.push(key);
+        let mut pending: HashSet<_> = visible_clients.iter().copied().collect();
+        let mut ordered = Vec::with_capacity(pending.len());
+        for key in self.columns.iter().flatten().chain(visible_clients) {
+            if pending.remove(key) {
+                ordered.push(*key);
             }
         }
-
-        for key in visible_clients.iter().copied() {
-            if seen.insert(key) {
-                ordered.push(key);
-            }
-        }
-
         ordered
     }
 
@@ -183,86 +206,80 @@ impl ScrollingState {
         &self,
         visible_clients: &[ClientKey],
     ) -> Vec<ScrollingOverviewGeometry> {
-        let visible: HashSet<ClientKey> = visible_clients.iter().copied().collect();
-        let mut seen = HashSet::new();
-        let column_clients: HashSet<ClientKey> = self.columns.iter().flatten().copied().collect();
-        let orphan_count = visible_clients
-            .iter()
-            .filter(|key| !column_clients.contains(key))
-            .count();
-        let column_weights = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| {
-                self.column_width_factors
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(1.0)
-                    .max(0.1)
-            })
-            .collect::<Vec<_>>();
-        let total_weight = column_weights.iter().sum::<f32>() + orphan_count as f32;
-        if total_weight <= 0.0 {
-            return Vec::new();
-        }
-
+        // Store weights directly in the result until we know the denominator.
+        // This avoids a separate set of all column members, a parallel width
+        // vector and a temporary client list for every column.
+        let mut pending: HashSet<_> = visible_clients.iter().copied().collect();
+        let mut geometry = Vec::with_capacity(pending.len());
         let focused_column = self.focused_column_index();
-        let mut cursor = 0.0f32;
-        let mut geometry = Vec::with_capacity(visible_clients.len());
-
+        let mut cursor = 0.0;
         for (column_index, column) in self.columns.iter().enumerate() {
-            let weight = column_weights.get(column_index).copied().unwrap_or(1.0);
-            let column_x = cursor / total_weight;
-            let column_width = weight / total_weight;
-            cursor += weight;
-
-            let column_visible = column
-                .iter()
+            let weight = self
+                .column_width_factors
+                .get(column_index)
                 .copied()
-                .filter(|key| visible.contains(key))
-                .collect::<Vec<_>>();
-            let row_height = if column_visible.is_empty() {
-                1.0
-            } else {
-                1.0 / column_visible.len() as f32
-            };
-
-            for (row_idx, client) in column_visible.into_iter().enumerate() {
-                seen.insert(client);
-                geometry.push(ScrollingOverviewGeometry {
-                    client,
-                    column_index,
-                    x_ratio: column_x,
-                    width_ratio: column_width,
-                    y_ratio: row_idx as f32 * row_height,
-                    height_ratio: row_height,
-                    focused_column: focused_column == Some(column_index),
-                });
+                .unwrap_or(1.0)
+                .max(0.1);
+            let start = geometry.len();
+            for &client in column {
+                if pending.remove(&client) {
+                    geometry.push(ScrollingOverviewGeometry {
+                        client,
+                        column_index,
+                        x_ratio: cursor,
+                        width_ratio: weight,
+                        y_ratio: 0.0,
+                        height_ratio: 1.0,
+                        focused_column: focused_column == Some(column_index),
+                    });
+                }
             }
+            let rows = &mut geometry[start..];
+            if rows.len() > 1 {
+                let height = 1.0 / rows.len() as f32;
+                for (index, row) in rows.iter_mut().enumerate() {
+                    row.y_ratio = index as f32 * height;
+                    row.height_ratio = height;
+                }
+            }
+            // Columns hidden by a tag filter still reserve strip space.
+            cursor += weight;
         }
 
-        let mut synthetic_column_index = self.columns.len();
-        for client in visible_clients.iter().copied() {
-            if !seen.insert(client) {
-                continue;
-            }
-
-            let column_x = cursor / total_weight;
-            let column_width = 1.0 / total_weight;
-            cursor += 1.0;
+        // Keep duplicate input weights for unsynced clients but emit each
+        // synthetic column just once, in the caller's order.
+        let orphan_count = if pending.is_empty() {
+            0
+        } else {
+            visible_clients
+                .iter()
+                .filter(|key| pending.contains(key))
+                .count()
+        };
+        let total_weight = cursor + orphan_count as f32;
+        for row in &mut geometry {
+            row.x_ratio /= total_weight;
+            row.width_ratio /= total_weight;
+        }
+        if orphan_count == 0 {
+            return geometry;
+        }
+        for (index, &client) in visible_clients
+            .iter()
+            .filter(|key| pending.remove(key))
+            .enumerate()
+        {
             geometry.push(ScrollingOverviewGeometry {
                 client,
-                column_index: synthetic_column_index,
-                x_ratio: column_x,
-                width_ratio: column_width,
+                column_index: self.columns.len() + index,
+                x_ratio: cursor / total_weight,
+                width_ratio: 1.0 / total_weight,
                 y_ratio: 0.0,
                 height_ratio: 1.0,
                 focused_column: false,
             });
-            synthetic_column_index += 1;
+            cursor += 1.0;
         }
-
         geometry
     }
 }
@@ -1472,6 +1489,69 @@ mod tests {
     // -----------------------------------------------------------------------
     // ScrollingState
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn scrolling_sync_applies_width_rules_once_and_preserves_resized_columns() {
+        let mut keys = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let [a, b, c, d] = std::array::from_fn(|_| keys.insert(()));
+        let mut state = ScrollingState::new();
+        let mut admitted = Vec::new();
+        state.sync_visible_clients([a, b, a, c].into_iter(), |key| {
+            admitted.push(key);
+            (key == c).then_some(1.5)
+        });
+        assert_eq!(admitted, [a, b, c]);
+        assert_eq!(state.columns, [vec![a], vec![b], vec![c]]);
+        assert_eq!(state.column_width_factors, [1.0, 1.0, 1.5]);
+        state.column_width_factors[1] = 0.6;
+        state.remember_focus(b);
+        state.sync_visible_clients([c, b, b].into_iter(), |_| unreachable!());
+        assert_eq!(state.columns, [vec![b], vec![c]]);
+        assert_eq!(state.focused_column, Some(0));
+        assert_eq!(state.column_width_factors, [0.6, 1.5]);
+        state.attach_new_windows_to_focused_column = true;
+        state.sync_visible_clients([d, c, b, d, a].into_iter(), |key| {
+            admitted.push(key);
+            (key == d).then_some(0.9)
+        });
+        assert_eq!(admitted, [a, b, c, d, a]);
+        assert_eq!(state.columns, [vec![b, d, a], vec![c]]);
+        assert_eq!(state.focused_clients, [Some(a), Some(c)]);
+        assert_eq!(state.column_width_factors, [0.9, 1.5]);
+        state.sync_visible_clients(std::iter::empty(), |_| unreachable!());
+        assert!(state.columns.is_empty());
+        assert!(state.focused_clients.is_empty());
+        assert!(state.column_width_factors.is_empty());
+        assert_eq!(state.focused_column, None);
+    }
+
+    #[test]
+    fn scrolling_strip_deduplicates_stale_column_membership_and_slot_reuse() {
+        let mut keys = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let [a, b, c] = std::array::from_fn(|_| keys.insert(()));
+        let mut state = ScrollingState::new();
+        state.columns = vec![vec![a, b], vec![b, c]];
+        state.column_width_factors = vec![0.75, 1.25];
+        state.focused_column = Some(1);
+        state.focused_clients = vec![Some(a), Some(b)];
+        keys.remove(a);
+        let d = keys.insert(());
+        let visible = [d, c, b, d];
+        assert_eq!(state.ordered_visible_clients(&visible), [b, c, d]);
+        let geometry = state.overview_strip_geometry(&visible);
+        assert_eq!(
+            geometry.iter().map(|g| g.client).collect::<Vec<_>>(),
+            [b, c, d]
+        );
+        assert!(geometry.iter().all(|g| g.height_ratio == 1.0));
+        state.sync_visible_clients(visible.into_iter(), |key| {
+            assert_eq!(key, d);
+            None
+        });
+        assert_eq!(state.columns, [vec![b], vec![c], vec![d]]);
+        assert_eq!(state.column_width_factors, [0.75, 1.25, 1.0]);
+        assert_eq!(state.focused_clients, [Some(b), Some(c), Some(d)]);
+    }
 
     #[test]
     fn repeated_scrolling_admission_preserves_columns_and_focus() {
