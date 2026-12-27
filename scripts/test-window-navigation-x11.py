@@ -190,13 +190,16 @@ def run_case(binary, backend, work, children):
         ('/"Sales Report" -workbox', "personal"),
         ("/tag:9,1 is:minimized,visible instance:workbox", "workbox"),
         ("/screen:other,current -is:minimized,urgent instance:personal", "personal"),
+        ("/tag:1-3,5 -tag:6-9 instance:workbox", "workbox"),
+        # Both reports inherited the combined view of tags 1 and 2.
+        ("/tag:1-1 tag:2-2 -tag:3-5 instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
         wait(lambda: panel() == "launcher", "window search")
         xdo("type", "--clearmodifiers", "--delay", 30, text)
         xdo("key", "Return")
-        wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
+        wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target} with {text!r}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
 
     # Two X11 instances share both title and class. Browse the older match
@@ -638,6 +641,16 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 35, "pos:<=3 lines:1 chars:5")
     xdo("key", "ctrl+a", "F3", "Return")
     wait(lambda: not panel() and newest() == "brown, green", "combine recent single-line copies")
+
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "review marked copies")
+    xdo("type", "--clearmodifiers", "--delay", 35, "pos:<=5 is:unmarked chars:5")
+    xdo("key", "ctrl+a", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 35, "is:marked lines:1")
+    # Removing brown must not arm green. A repeated toggle is inert, and
+    # the multiline copy remains part of the marked batch while hidden.
+    xdo("key", "Home", "ctrl+space", "ctrl+space", "F3", "Return")
+    wait(lambda: not panel() and newest() == "a bcd, green, stale", "review filtered marks")
 
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
