@@ -14,7 +14,9 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False):
+    if casefold and not broad:
+        raise ValueError("casefold requires broad filter")
     keys = BROAD_KEYS if broad else KEYS
     success = BROAD_SUCCESS if broad else SUCCESS
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline_sha,candidate_sha)):
@@ -27,6 +29,8 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False):
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 2048
                 or receipt.get("warm_index") is not True or len(receipt.get("samples",[])) != 3):
             raise ValueError("incomplete or mislabelled fixture session")
+        if broad and receipt.get("casefold_fixture", False) is not casefold:
+            raise ValueError("mislabelled casefold fixture")
         if broad and (receipt.get("expected_matches") != 2047 or receipt.get("prefix_decoy_excluded") is not True):
             raise ValueError("broad fixture lacks exact prefix-decoy witness")
         for sample in receipt["samples"]:
@@ -48,7 +52,7 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False):
     scope = ("warm private X11 keyboard replacement to actionable semantic row and ordered visible viewport; verified full index count and exact opened editor clipboard; not physical scanout" if broad else "warm private X11 keyboard clear to actionable semantic row and ordered visible viewport; exact editor clipboard verified after activation; not physical scanout")
     return {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
-            "scope":scope}
+            "scope":scope,"casefold_fixture":casefold}
 
 
 def main():
@@ -58,6 +62,7 @@ def main():
     p.add_argument("--candidate-sha",required=True)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--broad",action="store_true")
+    p.add_argument("--casefold",action="store_true")
     args = p.parse_args()
     receipts=[]
     for path in args.receipts:
@@ -65,7 +70,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

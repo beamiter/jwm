@@ -44,6 +44,25 @@ class BroadFixtureTests(unittest.TestCase):
             self.assertEqual(full, [f.name for f in entries if f.name != "decoy.txt"])
             self.assertGreater(entries[0].stat().st_size, 64 * 1024)
 
+    def test_casefold_fixture_has_no_lowercase_literal_and_keeps_exact_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True, casefold=True)
+            files = list(root.glob("*.txt"))
+            self.assertEqual(len(files), 2048)
+            term = probe.BROAD_FILTER_TERM
+            for path in files:
+                raw = path.read_bytes()
+                self.assertNotIn(term.encode("ascii"), raw)
+                self.assertEqual(term in raw.decode("utf8").lower(), path.name != "decoy.txt")
+                self.assertIn(term[:-1], raw.decode("utf8").lower())
+                if path.name != "decoy.txt":
+                    self.assertIn(term.upper().encode("ascii"), raw[:256])
+                    self.assertFalse(raw[:256].isascii())
+                    self.assertGreaterEqual(len(raw), 1024)
+            with self.assertRaises(ValueError):
+                probe.write_long_notes_fixture(root, casefold=True)
+
     def test_witness_requires_fresh_full_warm_index(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace"
@@ -68,6 +87,19 @@ class BroadSummaryTests(unittest.TestCase):
                      warm_index=True, expected_matches=2047, prefix_decoy_excluded=True,
                      samples=[dict(zip(BROAD_KEYS, (1.+i, 2.+i, 3.+i)), verified_matches=2047)
                               for i in range(3)]) for v in ORDER]
+
+    def test_casefold_receipts_cannot_mix_with_lowercase_controls(self):
+        receipts = self.fixture()
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, casefold=True)
+        for receipt in receipts:
+            receipt["casefold_fixture"] = True
+        self.assertTrue(summarize(receipts, "a"*40, "b"*40, broad=True, casefold=True)["casefold_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True)
+        receipts[-1]["casefold_fixture"] = False
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, casefold=True)
 
     def test_strict_abba(self):
         result = summarize(self.fixture(), "a"*40, "b"*40, broad=True)
