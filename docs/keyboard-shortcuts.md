@@ -55,7 +55,7 @@ matches. For example, `操作：录屏 －按键：Print` leaves the default
 Quotes, exclusions and field filters use literal text or a key combination.
 A single ordinary word still supports fuzzy search alongside these filters.
 A missing field value, lone minus or unclosed quote gives no results until
-you finish typing. Use `key:minus` to look for the minus key itself.
+you finish typing. Use `key:comma` to look for the comma key.
 
 The guide uses the active configuration, including custom bindings,
 fallbacks for older configurations, generated workspace keys, leader

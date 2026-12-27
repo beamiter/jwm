@@ -370,19 +370,27 @@ fn field(name: &str) -> Option<Field> {
     }
 }
 
+// Each step can use either its configured name or its displayed keycap.
+// A bare key in a quoted sequence must still match a whole unmodified step.
+fn sequence(keys: [&str; 2], first: &str, second: &str) -> bool {
+    let steps = keys.map(|keys| keys.split_once(" then "));
+    steps
+        .iter()
+        .flatten()
+        .any(|(leader, _)| combination(leader, first, &[]))
+        && steps
+            .iter()
+            .flatten()
+            .any(|(_, next)| combination(next, second, &[]))
+}
+
 // Use the same exact chord rules for ranked words and mandatory filters.
 // A failed combination must never fall back to a substring of a longer one.
 fn binding(keys: [&str; 2], word: &str, following: &[&str]) -> Option<bool> {
     if word.contains('+') && !word.starts_with('+') {
         return Some(keys.iter().any(|keys| {
-            if let Some((first, second)) = word.split_once(" then ") {
-                keys.split_once(" then ").is_some_and(|(leader, next)| {
-                    combination(leader, first, &[]) && combination(next, second, &[])
-                })
-            } else {
-                keys.split(" then ")
-                    .any(|step| combination(step, word, following))
-            }
+            keys.split(" then ")
+                .any(|step| combination(step, word, following))
         }));
     }
     if matches!(canonical(word), "alt" | "ctrl" | "shift" | "super") {
@@ -432,6 +440,8 @@ pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
                 let action = || actions.iter().any(|s| s.contains(word));
                 let found = if term.field == Some(Field::Action) {
                     action()
+                } else if let Some((first, second)) = word.split_once(" then ") {
+                    sequence(keys, first, second) || (term.field.is_none() && action())
                 } else {
                     binding(keys, word, &[]).unwrap_or_else(|| {
                         keys.iter().any(|s| s.contains(word)) || (term.field.is_none() && action())
@@ -591,6 +601,40 @@ mod tests {
         assert_eq!(search(&rows, "key:\"swipe left\" action:工作区"), vec![6]);
         assert!(search(&rows, "action:swipe").is_empty());
         assert!(search(&rows, "key:editor").is_empty());
+    }
+
+    #[test]
+    fn quoted_sequences_match_whole_steps_in_order_with_independent_key_names() {
+        let rows = [
+            row("Mod4+x then Control+s", "spawn editor"),
+            row("x then c", "spawn editor"),
+            row("Mod4+x then c", "spawn editor"),
+            row("Control+comma then Mod1+minus", "spawn editor"),
+            row("Control+Shift+comma then Mod1+minus", "spawn editor"),
+            row("Control+comma then Mod1+Shift+minus", "spawn editor"),
+            row("Mod1+t", "spawn check then run"),
+        ];
+        assert_eq!(search(&rows, r#"key:"x then c""#), vec![1]);
+        assert_eq!(search(&rows, r#""x then c""#), vec![1]);
+        assert_eq!(search(&rows, r#"key:"win+x then c""#), vec![2]);
+        assert_eq!(search(&rows, r#"key:"win+x then ctrl+s""#), vec![0]);
+        assert!(search(&rows, r#"key:"x then ctrl+s""#).is_empty());
+        assert!(search(&rows, r#"key:"win+x then s""#).is_empty());
+        assert!(search(&rows, r#"key:"c then x""#).is_empty());
+        assert_eq!(search(&rows, r#"key:"Ctrl+, then Alt+minus""#), vec![3]);
+        assert_eq!(search(&rows, "按键：“Ctrl＋comma then Alt＋-”"), vec![3]);
+        assert_eq!(
+            search(&rows, r#"key:"shift+ctrl+, then mod1+minus""#),
+            vec![4]
+        );
+        assert_eq!(search(&rows, r#"key:win -key:"x then c""#), vec![0, 2]);
+        assert_eq!(search(&rows, r#"key:win -"super+x then c""#), vec![0]);
+        assert_eq!(
+            search(&rows, r#"key:comma -key:"ctrl+comma then alt+-""#),
+            vec![4, 5]
+        );
+        assert_eq!(search(&rows, r#""check then run""#), vec![6]);
+        assert!(search(&rows, r#"key:"check then run""#).is_empty());
     }
 
     #[test]
