@@ -196,9 +196,7 @@ impl ClipboardSelection {
         for &id in self.ids.iter().take(12) {
             let raw = text(history, id).ok()?;
             let excerpt = if super::web_link(raw) {
-                super::link::Link::parse(raw)
-                    .and_then(|link| link.copy(ClipboardAction::Host))
-                    .unwrap_or_else(|| "Web link".into())
+                super::variant(raw, ClipboardAction::Host).unwrap_or_else(|| "Web link".into())
             } else {
                 super::preview_chars(raw.chars().filter(|&c| !super::directional_control(c)))
             };

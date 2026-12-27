@@ -288,6 +288,9 @@ Combine any of these fields with a phrase. Every field must match.
 | `type:image` | `类型：图片` | PNG images |
 | `type:text` | `类型：文本` | Text, including text that mentions an image |
 | `type:link` | `类型：链接` | A single HTTP or HTTPS address |
+| `host:docs.example.org` | `主机：docs.example.org` | Links on this exact host, on any port |
+| `domain:example.org` | `域名：example.org` | Links on this domain or any of its subdomains |
+| `is:cleanable` | `状态：可清理` | Links eligible for [Clean link](#copy-a-clean-link-or-host) |
 | `type:color` | `类型：颜色` | A standalone HEX, RGB(A) or HSL(A) value with a [color preview](#copy-a-color-in-another-format) |
 | `is:multiline` | `状态：多行` | Copies with two or more lines, as counted in the row label |
 | `is:duplicates` | `状态：重复行` | Text eligible for [Unique lines](#join-lines-or-remove-shared-indentation) |
@@ -312,6 +315,26 @@ words `is:pinned` themselves, use `literal:is:pinned` or `原文：is:pinned`.
 If a pin change or removal takes the highlighted copy out of the results,
 choose another row with the arrows or edit the query. Until then, Enter,
 Delete and Ctrl+P leave the remaining copies alone.
+
+### Find links by site
+
+Try `domain:example.org -host:example.org is:cleanable` to find links
+on subdomains such as `docs.example.org` that have removable trackers.
+Select one and press **F1** to copy the cleaned link. Searching leaves
+every original intact. A signed link may match the host and still have
+only **F2** available.
+
+Both site filters check the host parsed for **F2**. A match in the path,
+query or fragment does not count. `domain:example.org` skips
+`notexample.org` and `example.org.invalid`. Use `type:link` for a broader
+search that also includes long or credentialed links.
+
+Enter a bare host without a scheme, port, path or wildcard. Names ignore
+case and a final DNS dot. International names and Punycode both work,
+for example `域名：例子。测试` or `host:xn--bcher-kva.example` for
+`bücher.example`. Use dotted decimal IPv4 or bracketed IPv6 such as
+`host:[::1]`. Both filters match IP addresses exactly. An empty or
+malformed host such as `-host:example.org:80` leaves no selectable rows.
 
 ### Filter by position, length or size
 

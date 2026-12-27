@@ -125,6 +125,16 @@ impl StoredCopy {
         )
     }
 
+    fn link_info(&self) -> Option<&link::Link> {
+        let ClipboardEntry::Text { text, .. } = &self.payload else {
+            return None;
+        };
+        self.search
+            .link
+            .get_or_init(|| link::Link::parse(text))
+            .as_ref()
+    }
+
     fn is_multiline(&self) -> bool {
         *self.multiline.get_or_init(|| {
             if let Some(&lines) = self.search.lines.get() {
@@ -348,7 +358,7 @@ impl ClipboardHistory {
                         ))),
                         ..Default::default()
                     }
-                } else if let Some(link) = link::Link::parse(text) {
+                } else if let Some(link) = copy.link_info() {
                     link.detail(id, text, start, caption)
                 } else if let Some(actions) = copy.text_actions() {
                     PickerDetail {
@@ -744,7 +754,7 @@ pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
         | ClipboardAction::SetSeparator(_)
         | ClipboardAction::MoveMarked(..) => None,
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
-        ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
+        ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::copy(text, action),
         ClipboardAction::JoinLines | ClipboardAction::Dedent | ClipboardAction::UniqueLines => {
             multiline::Multiline::parse(text)?.copy(action)
         }
@@ -770,6 +780,8 @@ enum ClipboardField {
     Measure(Metric, Comparison),
     Color,
     Link,
+    Host(link::HostFilter),
+    Cleanable,
     Multiline,
     Duplicates,
 }
@@ -792,6 +804,7 @@ impl ClipboardCondition {
             ("is" | "状态", "marked" | "已标记") => ClipboardField::Marked(true),
             ("is" | "状态", "unmarked" | "未标记") => ClipboardField::Marked(false),
             ("is" | "状态", "duplicates" | "重复行") => ClipboardField::Duplicates,
+            ("is" | "状态", "cleanable" | "可清理") => ClipboardField::Cleanable,
             // A partial state filter must not arm an unrelated row, even
             // when excluded. Unknown fields still belong to the phrase.
             ("is" | "状态", state)
@@ -802,6 +815,8 @@ impl ClipboardCondition {
                     "未标记",
                     "duplicates",
                     "重复行",
+                    "cleanable",
+                    "可清理",
                 ]
                 .iter()
                 .any(|label| label.starts_with(state)) =>
@@ -812,6 +827,10 @@ impl ClipboardCondition {
             ("type" | "类型", "text" | "文本") => Image(false),
             ("type" | "类型", "color" | "颜色") => Color,
             ("type" | "类型", "link" | "链接") => Link,
+            (name @ ("host" | "主机" | "domain" | "域名"), value) => {
+                link::HostFilter::parse(value, matches!(name, "domain" | "域名"))
+                    .map_or(ClipboardField::Invalid, ClipboardField::Host)
+            }
             ("is" | "状态", "multiline" | "多行") => Multiline,
             (name, value) => {
                 let metric = Metric::parse(name)?;
@@ -845,6 +864,10 @@ impl ClipboardCondition {
                 matches!(&copy.payload, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
             }
             ClipboardField::Link => copy.is_link(),
+            ClipboardField::Host(ref filter) => {
+                copy.link_info().is_some_and(|link| filter.matches(link))
+            }
+            ClipboardField::Cleanable => copy.link_info().is_some_and(link::Link::cleanable),
             ClipboardField::Multiline => copy.is_multiline(),
             ClipboardField::Duplicates => copy.text_actions().is_some_and(|preview| {
                 matches!(preview.actions[2], Some((ClipboardAction::UniqueLines, _)))
@@ -902,6 +925,8 @@ impl ClipboardQuery {
                 ClipboardField::Marked(_)
                 | ClipboardField::Measure(..)
                 | ClipboardField::Duplicates
+                | ClipboardField::Host(_)
+                | ClipboardField::Cleanable
                 | ClipboardField::Invalid,
             ) => return None,
         };
@@ -1171,6 +1196,7 @@ fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
 /// 12.5 MiB of text. Never retain a folded copy or a previous query.
 #[derive(Debug, Default)]
 struct SearchFacts {
+    link: OnceLock<Option<link::Link>>,
     lines: OnceLock<usize>,
     chars: OnceLock<usize>,
     ascii: OnceLock<bool>,
@@ -2613,6 +2639,147 @@ mod tests {
             ClipboardQuery::scope("类型：颜色　色"),
             Some((ClipboardScope::Colors, "色"))
         );
+    }
+
+    #[test]
+    fn clipboard_link_search_checks_the_actual_host_and_dns_label_boundaries() {
+        let mut history = ClipboardHistory::new();
+        for raw in [
+            "  HTTPS://Example.ORG:8443/notes?utm_id=1  ",
+            "http://docs.EXAMPLE.org./notes?x=1",
+            "https://a.docs.example.org/notes?FBCLID=2",
+            "https://notexample.org/",
+            "https://example.org.invalid/",
+            "https://invalid.test/example.org?q=example.org#example.org",
+            "https://user@example.org/",
+            "https://bad..example.org/",
+            "Read https://example.org/",
+            "host:example.org",
+        ] {
+            assert!(history.record(raw, 1));
+        }
+        assert!(history.toggle_pin(9).unwrap());
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("HOST:example.org."), [9]);
+        assert_eq!(indices("主机：docs.example.org"), [8]);
+        assert_eq!(indices("domain:example.org"), [9, 7, 8]);
+        assert_eq!(
+            indices("域名：ＥＸＡＭＰＬＥ。ｏｒｇ －主机：example.org 状态：可清理"),
+            [7]
+        );
+        assert_eq!(indices("domain:docs.example.org -is:cleanable notes"), [8]);
+        assert_eq!(indices("is:pinned domain:example.org"), [9]);
+        assert_eq!(indices("literal:host:example.org"), [0]);
+        for query in [
+            "host:example.org",
+            "is:cleanable",
+            "type:link 域名：example.org",
+        ] {
+            assert_eq!(ClipboardQuery::scope(query), None);
+            assert!(ClipboardQuery::with_scope(query, |_| ClipboardScope::All).is_err());
+        }
+    }
+
+    #[test]
+    fn clipboard_host_search_uses_idna_and_normalized_addresses() {
+        for (raw, query) in [
+            ("https://Bücher.example/", "主机：xn--bcher-kva.example"),
+            ("http://xn--bcher-kva.example/", "host:bücher.example"),
+            ("https://子.例子.测试/", "域名：例子。测试"),
+            ("http://localhost:3000/", "host:localhost"),
+            ("http://127.0.0.1:8080/", "domain:127.0.0.1"),
+            ("http://[::1]:8080/", "host:[0:0:0:0:0:0:0:1]"),
+        ] {
+            let entry = text_entry(raw);
+            assert!(
+                ClipboardQuery::parse(query).matches(&entry, false),
+                "{query}"
+            );
+            assert!(!ClipboardQuery::parse(&format!("-{query}")).matches(&entry, false));
+        }
+        assert_eq!(
+            ClipboardQuery::parse("host:bücher.example 主机：xn--bcher-kva.example.")
+                .fields
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn clipboard_invalid_host_and_partial_cleanable_exclusions_leave_no_actionable_row() {
+        let mut history = ClipboardHistory::new();
+        history.record("https://example.org/?utm_medium=1", 1);
+        history.record("host: -host: -domain: -is:cle", 2);
+        history.record_png(&sample_png(80, 40, 0), 3);
+        for query in [
+            "host:",
+            "-host:",
+            "－域名：",
+            "-host:https://example.org",
+            "-host:example.org:80",
+            "-domain:example.org/path",
+            "－主机：user@example.org",
+            "-host:a%2eb",
+            "-host:[::1",
+            "-host:127.1",
+            "-domain:0x7f000001",
+            "-domain:*.example.org",
+            "-host:.org",
+            "-domain:bad..org",
+            "-domain:bad-.org",
+            "-domain:-bad.org",
+            "-is:cle",
+            "－状态：可清",
+            &format!("-host:{}.org", "x".repeat(64)),
+        ] {
+            assert_eq!(ClipboardQuery::scope(query), None, "{query}");
+            assert_eq!(history.picker_rows(query).count(), 0, "{query}");
+        }
+        assert_eq!(history.picker_rows("原文：-host:").count(), 1);
+        assert_eq!(history.picker_rows("-host:example.org").count(), 2);
+    }
+
+    #[test]
+    fn clipboard_cleanable_matches_the_action_and_reuses_only_link_facts() {
+        for raw in [
+            "https://example.org/?a=1&utm_source=x&&gclid#tag",
+            "https://example.org/?utm%5Fsource=x",
+            "https://example.org/?x=utm_source",
+            "https://example.org/?utm_source=x&%74oken=private",
+            "https://example.org/?utm_source=x#/reset?code=private",
+            "https://example.org/?utm_source=x;next",
+            "https://user:pass@example.org/?utm_source=x",
+            "https://example.org/\u{202e}?utm_id=1",
+            &format!("https://example.org/{}?utm_id=1", "a".repeat(8192)),
+        ] {
+            let mut history = ClipboardHistory::new();
+            assert!(history.record(raw, 1));
+            let copy = &history.entries[0];
+            assert_eq!(history.picker_rows("type:image is:cleanable").count(), 0);
+            assert!(copy.search.link.get().is_none());
+            let clean = variant(raw, ClipboardAction::CleanLink);
+            assert_eq!(
+                history.picker_rows("is:cleanable").count(),
+                usize::from(clean.is_some())
+            );
+            assert!(copy.search.link.get().is_some());
+            let host = variant(raw, ClipboardAction::Host);
+            assert_eq!(
+                history.picker_rows("host:example.org").count(),
+                usize::from(host.is_some())
+            );
+            let detail = history.detail(copy.id, 0).unwrap();
+            if raw.contains("private") {
+                assert!(!detail.body.contains("private"));
+                assert!(!format!("{:?}", copy.search.link).contains("private"));
+            }
+            assert_eq!(detail.clipboard.and_then(|p| p.cleaned_link), clean);
+        }
     }
 
     #[test]

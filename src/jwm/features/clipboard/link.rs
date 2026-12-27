@@ -4,12 +4,69 @@
 use super::{ClipboardPreview, detail_text, web_link};
 use crate::backend::api::{ClipboardAction, PickerDetail};
 
+/// Only bounded facts are cached. Query values and fragments stay in the
+/// original copy until a preview or the explicit copy action needs them.
+#[derive(Debug)]
 pub(super) struct Link {
     host: String,
     https: bool,
-    cleaned: Option<String>,
     removed: usize,
     protected: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct HostFilter {
+    host: String,
+    subdomains: bool,
+}
+
+fn dns_name(host: &str) -> Option<&str> {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.split('.')
+        .all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .then_some(name)
+}
+
+impl HostFilter {
+    pub(super) fn parse(value: &str, subdomains: bool) -> Option<Self> {
+        // Use the same IDNA and address spelling as F2, but take only
+        // bare hosts. In particular, don't turn an unfinished IPv4
+        // exclusion such as -host:127.1 into a different address.
+        if value.contains('%') || value.contains(super::preview_separator) {
+            return None;
+        }
+        match url::Host::parse(value).ok()? {
+            url::Host::Domain(mut host) => {
+                if host.len() > 253 {
+                    return None;
+                }
+                host.truncate(dns_name(&host)?.len());
+                Some(Self { host, subdomains })
+            }
+            url::Host::Ipv4(ip) if ip.to_string() != value => None,
+            address => Some(Self {
+                host: address.to_string(),
+                subdomains: false,
+            }),
+        }
+    }
+
+    pub(super) fn matches(&self, link: &Link) -> bool {
+        let name = link.host.strip_suffix('.').unwrap_or(&link.host);
+        name == self.host
+            || (self.subdomains
+                && name
+                    .strip_suffix(&self.host)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+                && dns_name(&link.host).is_some())
+    }
 }
 
 pub(super) fn authority(text: &str) -> Option<&str> {
@@ -22,7 +79,7 @@ pub(super) fn authority(text: &str) -> Option<&str> {
 
 impl Link {
     pub(super) fn parse(text: &str) -> Option<Self> {
-        // Bound per-selection work and avoid URL parser repairs of ambiguous
+        // Bound per-copy work and avoid URL parser repairs of ambiguous
         // backslashes and credentials. Long links remain ordinary copies.
         if text.len() > 8192 || !web_link(text) || text.contains(super::directional_control) {
             return None;
@@ -40,11 +97,10 @@ impl Link {
         let mut result = Self {
             host: host.into(),
             https: url.scheme() == "https",
-            cleaned: None,
             removed: 0,
             protected: false,
         };
-        let (before, fragment) = raw.split_at(raw.find('#').unwrap_or(raw.len()));
+        let (before, fragment) = split_fragment(raw);
         // Check decoded names in the query and in OAuth-style fragments.
         // A recognized credential suppresses both cleaning and the extra
         // preview. Retained fields themselves always come from the raw text.
@@ -62,40 +118,51 @@ impl Link {
             result.protected = true;
             return Some(result);
         }
-        let Some((base, query)) = before.split_once('?') else {
-            return Some(result);
-        };
-        let mut retained = Vec::new();
-        for field in query.split('&') {
-            let name = field.split_once('=').map_or(field, |(key, _)| key);
-            if tracking(name) {
-                result.removed += 1;
-            } else {
-                retained.push(field);
-            }
-        }
-        if result.removed > 0 {
-            let mut clean = base.to_owned();
-            if !retained.is_empty() {
-                clean.push('?');
-                clean.push_str(&retained.join("&"));
-            }
-            clean.push_str(fragment);
-            result.cleaned = Some(clean);
+        if let Some((_, query)) = before.split_once('?') {
+            result.removed = query.split('&').filter(|field| tracking(field)).count();
         }
         Some(result)
     }
 
-    pub(super) fn copy(self, action: ClipboardAction) -> Option<String> {
+    pub(super) fn cleanable(&self) -> bool {
+        self.removed > 0
+    }
+
+    fn clean(&self, text: &str) -> Option<String> {
+        if !self.cleanable() {
+            return None;
+        }
+        let (before, fragment) = split_fragment(text.trim());
+        let (base, query) = before.split_once('?')?;
+        let mut clean = String::with_capacity(text.len());
+        clean.push_str(base);
+        let mut separator = '?';
+        for field in query.split('&').filter(|field| !tracking(field)) {
+            clean.push(separator);
+            clean.push_str(field);
+            separator = '&';
+        }
+        clean.push_str(fragment);
+        Some(clean)
+    }
+
+    pub(super) fn copy(text: &str, action: ClipboardAction) -> Option<String> {
+        let link = Self::parse(text)?;
         match action {
-            ClipboardAction::CleanLink => self.cleaned,
-            ClipboardAction::Host => Some(self.host),
+            ClipboardAction::CleanLink => link.clean(text),
+            ClipboardAction::Host => Some(link.host),
             _ => None,
         }
     }
 
-    pub(super) fn detail(self, id: u64, text: &str, start: usize, caption: String) -> PickerDetail {
-        let clean = self.cleaned.is_some().then(|| {
+    pub(super) fn detail(
+        &self,
+        id: u64,
+        text: &str,
+        start: usize,
+        caption: String,
+    ) -> PickerDetail {
+        let clean = self.cleanable().then(|| {
             let label = if self.removed == 1 {
                 "Remove 1 tracker".to_owned()
             } else {
@@ -121,12 +188,20 @@ impl Link {
                 id,
                 swatch: None,
                 order: None,
-                cleaned_link: self.cleaned.as_deref().map(|text| detail_text(text, false)),
-                actions: [clean, Some((ClipboardAction::Host, self.host)), None],
+                cleaned_link: self.clean(text).map(|text| detail_text(&text, false)),
+                actions: [
+                    clean,
+                    Some((ClipboardAction::Host, self.host.clone())),
+                    None,
+                ],
                 shortcuts: [true; 3],
             })),
         }
     }
+}
+
+fn split_fragment(raw: &str) -> (&str, &str) {
+    raw.split_at(raw.find('#').unwrap_or(raw.len()))
 }
 
 fn protected(name: &str) -> bool {
@@ -157,7 +232,8 @@ fn protected(name: &str) -> bool {
         )
 }
 
-fn tracking(name: &str) -> bool {
+fn tracking(field: &str) -> bool {
+    let name = field.split_once('=').map_or(field, |(key, _)| key);
     matches!(
         name.to_ascii_lowercase().as_str(),
         "utm_source"
