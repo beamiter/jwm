@@ -8,6 +8,7 @@ confined to the temporary session. No login display is needed.
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -129,15 +130,17 @@ def run_case(args, backend, work, children):
         send("key", "Return")
 
         def exported():
+            # Inspect the first complete PNG. A folder watcher must never
+            # see an unmarked capture while a second encode is in flight.
             for path in pictures.glob("screenshot-*.png"):
                 try:
-                    with Image.open(path) as image:
-                        return image.convert("RGB")
+                    with path.open("rb") as stream, Image.open(stream) as image:
+                        return path, os.fstat(stream.fileno()), image.convert("RGB")
                 except OSError:
                     pass
             return None
 
-        image = wait_for("completed screenshot", exported)
+        path, first, image = wait_for("completed screenshot", exported)
         if evidence:
             image.save(evidence / "07-export.png")
         # Crop (489,221)–(1020,613). Mark (390,302)–(600,392).
@@ -152,6 +155,9 @@ def run_case(args, backend, work, children):
         FIXTURE.command(ipc, "quit", {})
         if wm.wait(timeout=10) != 0 or config.read_text() != text:
             raise AssertionError("WM did not quit cleanly or rewrote the configuration")
+        final = path.stat()
+        if not os.path.samestat(first, final) or first.st_mtime_ns != final.st_mtime_ns:
+            raise AssertionError("the published screenshot was rewritten")
     except Exception:
         if evidence and wm.poll() is None:
             frame().save(evidence / "failed.png")

@@ -4724,7 +4724,8 @@ pub trait CompositorMedia: Send {
         Ok(false)
     }
 
-    /// Queue an in-memory PNG screenshot without creating a file.
+    /// Queue an in-memory screenshot without creating a file. The result
+    /// sink selects encoded clipboard data or pixels for annotated export.
     fn take_screenshot_to_memory(
         &mut self,
         _target: crate::backend::compositor_common::screenshot::ScreenshotMemorySender,
@@ -4732,7 +4733,7 @@ pub trait CompositorMedia: Send {
         Ok(false)
     }
 
-    /// Queue an in-memory PNG region using the same coordinates as file capture.
+    /// Queue an in-memory region using the same coordinates as file capture.
     fn take_screenshot_region_to_memory(
         &mut self,
         _target: crate::backend::compositor_common::screenshot::ScreenshotMemorySender,

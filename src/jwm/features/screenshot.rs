@@ -1679,15 +1679,37 @@ impl Jwm {
             return;
         }
         let (x, y, width, height) = plan.region;
-        let memory = plan
-            .to_clipboard
-            .then(crate::backend::compositor_common::screenshot::screenshot_memory_channel);
-        let (execution, private_completion) = match memory {
-            Some((sender, receiver, cancellation)) => (
+        use crate::backend::compositor_common::screenshot::{
+            ScreenshotCancellation, ScreenshotMemoryReceiver, ScreenshotRgbaReceiver,
+            screenshot_memory_channel, screenshot_rgba_channel,
+        };
+        enum Delivery {
+            Clipboard(ScreenshotMemoryReceiver, ScreenshotCancellation),
+            Annotated(ScreenshotRgbaReceiver),
+            File,
+        }
+
+        let (execution, delivery) = if plan.to_clipboard {
+            let (sender, receiver, cancellation) = screenshot_memory_channel();
+            (
                 execute_capture_plan_to_memory(backend, &plan, sender),
-                Some((receiver, cancellation)),
-            ),
-            None => (execute_capture_plan(backend, &plan), None),
+                Delivery::Clipboard(receiver, cancellation),
+            )
+        } else if plan.bake_annotations {
+            // File watchers may immediately import the first decodable PNG.
+            // Keep the unmarked readback in memory, even for large images
+            // that would exceed the encoded clipboard budget.
+            let (sender, receiver, _) = screenshot_rgba_channel();
+            let execution = execute_capture_plan_to_memory(backend, &plan, sender);
+            if matches!(execution, CaptureExecution::Unavailable) {
+                // Preserve compatibility with file-only media implementations.
+                // All bundled compositors support in-memory readback.
+                (execute_capture_plan(backend, &plan), Delivery::File)
+            } else {
+                (execution, Delivery::Annotated(receiver))
+            }
+        } else {
+            (execute_capture_plan(backend, &plan), Delivery::File)
         };
         let region_origin = execution.annotation_origin((x, y));
         match execution {
@@ -1713,24 +1735,43 @@ impl Jwm {
         }
 
         if let Some(region_origin) = region_origin {
-            if let Some((receiver, cancellation)) = private_completion {
-                self.track_memory_screenshot_completion(
+            match delivery {
+                Delivery::Clipboard(receiver, cancellation) => self
+                    .track_memory_screenshot_completion(
+                        backend,
+                        receiver,
+                        cancellation,
+                        annotations,
+                        region_origin,
+                    ),
+                Delivery::Annotated(receiver) => {
+                    let path = plan.save_path.clone();
+                    let job = connectivity::BackgroundJob::spawn(move || {
+                        Self::complete_annotated_file(receiver, path, region_origin, &annotations)
+                    });
+                    if job.started() {
+                        self.features
+                            .screenshot_completions
+                            .push(self.track_background_job(job).into());
+                    } else {
+                        // Dropping the receiver cancels the queued readback.
+                        self.push_system_toast(
+                            backend,
+                            screenshot_completion_toast(&ScreenshotCompletion::Failed(
+                                plan.save_path,
+                            )),
+                        );
+                    }
+                }
+                Delivery::File => self.track_screenshot_completion(
                     backend,
-                    receiver,
-                    cancellation,
+                    plan.save_path,
                     annotations,
                     region_origin,
-                );
-                return;
+                    false,
+                    plan.bake_annotations,
+                ),
             }
-            self.track_screenshot_completion(
-                backend,
-                plan.save_path,
-                annotations,
-                region_origin,
-                plan.to_clipboard,
-                plan.bake_annotations,
-            );
         } else {
             // The capture was never even queued: report the failure now
             // rather than after the watcher's timeout.
@@ -1797,6 +1838,42 @@ impl Jwm {
                 self.track_background_job(job),
                 cancellation,
             ));
+    }
+
+    /// One owner from readback to publication. The backend delivers its RGBA
+    /// allocation, and the first file visible to a reader already has the ink.
+    fn complete_annotated_file(
+        receiver: crate::backend::compositor_common::screenshot::ScreenshotRgbaReceiver,
+        path: String,
+        region_origin: (i32, i32),
+        annotations: &[ScreenshotAnnotation],
+    ) -> ScreenshotCompletion {
+        let mut image = match receiver.recv_timeout(SCREENSHOT_FILE_TIMEOUT) {
+            Ok(image) => image,
+            Err(error) => {
+                error!("[take_screenshot] annotated readback failed: {error}");
+                return ScreenshotCompletion::Failed(path);
+            }
+        };
+        for annotation in annotations {
+            Self::draw_annotation(&mut image, region_origin, annotation);
+        }
+        let (width, height) = image.dimensions();
+        match crate::backend::compositor_common::screenshot::save_png_atomically(
+            Path::new(&path),
+            image.as_raw(),
+            width,
+            height,
+        ) {
+            Ok(()) => {
+                info!("[take_screenshot] saved annotated screenshot to {path}");
+                ScreenshotCompletion::Saved(path)
+            }
+            Err(error) => {
+                error!("[take_screenshot] could not save annotated screenshot: {error}");
+                ScreenshotCompletion::Failed(path)
+            }
+        }
     }
 
     fn complete_memory_capture(
@@ -2908,6 +2985,72 @@ mod tests {
         assert!(
             save_screenshot(ScreenshotDestination::Memory(sender), &[0, 0, 0, 255], 1, 1).is_err()
         );
+    }
+
+    #[test]
+    fn annotated_file_publishes_only_the_final_pixels_and_never_clobbers_a_later_file() {
+        use crate::backend::compositor_common::screenshot::{
+            ScreenshotDestination, save_screenshot_owned, screenshot_rgba_channel,
+        };
+        let scratch = ScratchDir::new("annotated-rgba");
+        let path = scratch.path().join("shot.png");
+        let name = path.to_str().unwrap().to_owned();
+        let mark = ScreenshotAnnotation::FilledRectangle {
+            from: (95., 51.),
+            to: (104., 54.),
+            color: [255, 0, 0, 255],
+        };
+        let readback = || {
+            let (sender, receiver, _) = screenshot_rgba_channel();
+            let pixels = RgbaImage::from_pixel(8, 6, Rgba([10, 20, 30, 255]));
+            save_screenshot_owned(
+                ScreenshotDestination::Memory(sender),
+                pixels.into_raw(),
+                8,
+                6,
+            )
+            .unwrap();
+            receiver
+        };
+        let first = readback();
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        let save = |receiver| {
+            Jwm::complete_annotated_file(
+                receiver,
+                name.clone(),
+                (100, 50),
+                std::slice::from_ref(&mark),
+            )
+        };
+        assert_eq!(save(first), ScreenshotCompletion::Saved(name.clone()));
+        let baked = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(baked.dimensions(), (8, 6));
+        assert_eq!(*baked.get_pixel(0, 1), Rgba([255, 0, 0, 255]));
+        assert_eq!(*baked.get_pixel(4, 1), Rgba([10, 20, 30, 255]));
+        assert_eq!(*baked.get_pixel(0, 0), Rgba([10, 20, 30, 255]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(&path, b"later capture").unwrap();
+        assert_eq!(save(readback()), ScreenshotCompletion::Failed(name.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"later capture");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_disconnected_annotated_readback_leaves_no_capture_or_staging_file() {
+        let scratch = ScratchDir::new("annotated-disconnect");
+        let path = scratch.path().join("shot.png").to_str().unwrap().to_owned();
+        let (sender, receiver, _) =
+            crate::backend::compositor_common::screenshot::screenshot_rgba_channel();
+        drop(sender);
+        assert_eq!(
+            Jwm::complete_annotated_file(receiver, path.clone(), (0, 0), &[]),
+            ScreenshotCompletion::Failed(path)
+        );
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 
     #[test]

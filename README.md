@@ -847,6 +847,11 @@ ink swatch, and the four ways out:
 | Copy to clipboard | `Ctrl+C` |
 | Cancel | `Escape` |
 
+For an annotated selection, the built-in compositors pass pixels directly
+to the editor's background worker. It draws the marks before publishing the
+PNG, so a folder watcher can import the first file it sees. An existing file
+at the destination is never overwritten.
+
 For a browser long screenshot, press `Alt+S`, drag a region around the page's
 scrolling content, then press `S` or click the long-screenshot button. Wait for
 the pixel-size hint, move the pointer into the page and scroll down slowly.
