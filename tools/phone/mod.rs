@@ -8,6 +8,7 @@ mod files;
 mod http;
 pub(crate) mod join;
 pub(crate) mod lock;
+mod lock_keyboard;
 mod media;
 mod permissions;
 mod services;
@@ -249,7 +250,7 @@ enum Start {
     Manual,
     Reopen,
     AddBrowser,
-    Automatic(access::Access),
+    Automatic(access::Access, lock::LockGuard, bool),
 }
 
 fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
@@ -269,12 +270,13 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     {
         return Err("phone sharing requires an X11 session, not Xwayland".into());
     }
-    let automatic = matches!(start, Start::Automatic(_));
-    let mut guard = if automatic {
-        lock::LockGuard::require_jwm()?
-    } else {
-        lock::LockGuard::detect()?
+    let manual = matches!(start, Start::Manual);
+    let adding = matches!(start, Start::AddBrowser);
+    let (access, mut guard, locked) = match start {
+        Start::Automatic(grant, guard, locked) => (Some(grant), guard, locked),
+        _ => (None, lock::LockGuard::detect()?, false),
     };
+    let automatic = access.is_some();
     let mut desktop = session::Desktop::new(args.monitor.clone(), args.allow_input);
     if !automatic {
         desktop.acquire()?;
@@ -313,12 +315,12 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
                 args.monitor.clone(),
                 args.allow_input,
             )?;
-            if !matches!(start, Start::Manual) && !paired.trusted() {
+            if !manual && !paired.trusted() {
                 return Err("The saved pairing or relay address changed. Select Internet relay to scan a new QR.".into());
             }
-            paired.start_adding = matches!(start, Start::AddBrowser);
-            if let Start::Automatic(access) = start {
-                paired.use_access(access)?;
+            paired.start_adding = adding;
+            if let Some(access) = access {
+                paired.use_access(access, locked)?;
             } else if args.cert.is_none() && key_file == relay_key_path(&current_remote_dir()?) {
                 paired.remember_route(&target, &host, relay.port());
             }
@@ -345,6 +347,17 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             addr.ip().is_loopback(),
         )
     };
+    if locked {
+        let keyboard =
+            lock_keyboard::Keyboard::new(device.ok_or("Missing paired lock keyboard")?, guard)?;
+        access::status("Locked · Waiting for paired phone keyboard");
+        return transport::serve(
+            incoming,
+            config,
+            &authority,
+            transport::Handler::Locked(Box::new(keyboard)),
+        );
+    }
     // Capture setup or relay registration may have taken several round trips.
     // Verify again before revealing the invitation or changing keyboard focus.
     guard.check()?;
@@ -358,7 +371,12 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         let session =
             session::Session::new(String::new(), desktop, guard, None, true, Some(device));
         access::status("Waiting for phone");
-        return transport::serve(incoming, config, &authority, session);
+        return transport::serve(
+            incoming,
+            config,
+            &authority,
+            transport::Handler::Desktop(Box::new(session)),
+        );
     }
     let url = if args.remember {
         format!("https://{authority}/connect")
@@ -391,7 +409,12 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     drop(qr);
     let session = session::Session::new(pin, desktop, guard, window, relayed, device)
         .temporary_permissions(args.permissions);
-    transport::serve(incoming, config, &authority, session)
+    transport::serve(
+        incoming,
+        config,
+        &authority,
+        transport::Handler::Desktop(Box::new(session)),
+    )
 }
 
 fn announce(

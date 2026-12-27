@@ -737,6 +737,15 @@ async function checkMobileTools(page, host, control) {
   assert.equal(host.inputs.length, initial);
   if (!control) return;
 
+  // Headless Chromium can leave its native window fullscreen after the page
+  // has exited element fullscreen. Assert the page exit before resizing it.
+  await page.waitForFunction(() => !document.fullscreenElement);
+  const windowClient = await page.context().newCDPSession(page);
+  const { windowId, bounds } = await windowClient.send('Browser.getWindowForTarget');
+  if (bounds.windowState === 'fullscreen') {
+    await windowClient.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  }
+  await windowClient.detach();
   await page.setViewportSize({ width: 320, height: 568 });
   await page.tap('#pointer-mode');
   assert.equal(await page.isChecked('#trackpad'), true);

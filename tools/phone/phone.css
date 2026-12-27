@@ -121,7 +121,7 @@ button:enabled:active { transform: scale(.97); }
 #pair-form { width: 100%; min-width: 0; overflow-wrap: anywhere; text-align: center; }
 h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #pair-form label { display: block; margin: .65rem 0 1.5rem; font-size: .95rem; color: var(--dim); }
-#pin {
+#pin, #lock-input {
   display: block;
   width: 100%;
   padding: .65rem 0 .65rem .4em;
@@ -132,7 +132,9 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
   caret-color: var(--accent);
 }
 #pin::placeholder { color: var(--line); opacity: 1; }
-#pin:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+#lock-input { letter-spacing: .15em; padding-inline: .65rem; }
+#cancel-lock { width: 100%; margin-top: .6rem; }
+#pin:focus, #lock-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 #pair-error, noscript { color: var(--danger); font-size: .9rem; overflow-wrap: anywhere; }
 #pair-error:not(:empty) { margin-top: .75rem; }
 [aria-busy="true"] #pair-error, [data-state="ended"] #pair-error { color: var(--dim); }
@@ -166,7 +168,7 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
   #pair-form label { margin: .25rem 0 .75rem; font-size: .875rem; }
   h1 { font-size: 1.45rem; }
   .privacy, #connect { margin-top: .65rem; }
-  #pin { padding-block: .4rem; font-size: 1.35rem; }
+  #pin, #lock-input { padding-block: .4rem; font-size: 1.35rem; }
   #connect { min-height: 44px; }
   .devices { max-height: 52vh; }
 }

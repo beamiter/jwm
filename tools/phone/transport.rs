@@ -120,11 +120,25 @@ impl Incoming {
     }
 }
 
+pub(super) enum Handler {
+    Desktop(Box<Session>),
+    Locked(Box<super::lock_keyboard::Keyboard>),
+}
+
+impl Handler {
+    fn active(&mut self) -> RemoteResult<bool> {
+        match self {
+            Self::Desktop(session) => session.active(),
+            Self::Locked(keyboard) => keyboard.active(),
+        }
+    }
+}
+
 pub(super) fn serve(
     incoming: Incoming,
     config: Arc<ServerConfig>,
     authority: &str,
-    mut session: Session,
+    mut session: Handler,
 ) -> RemoteResult<()> {
     let relayed = matches!(incoming, Incoming::Relay(_));
     if let Incoming::Local(listener) = &incoming {
@@ -187,7 +201,7 @@ pub(super) fn serve(
 
 fn dispatch(
     receive: &mpsc::Receiver<Exchange>,
-    session: &mut Session,
+    session: &mut Handler,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
     while !stop.load(Ordering::Relaxed) && !exit_requested() && session.active()? {
@@ -196,11 +210,19 @@ fn dispatch(
                 if stop.load(Ordering::Relaxed) || exit_requested() || !session.active()? {
                     break;
                 }
-                let response = match request {
-                    Action::Api(request) => session.handle(request)?,
-                    Action::Capture(subscription, since) => session.video(&subscription, since)?,
+                let response = match (&mut *session, request) {
+                    (Handler::Locked(keyboard), Action::Api(request)) => {
+                        keyboard.handle(request)?
+                    }
+                    (Handler::Locked(_), _) => Reply::Status(403),
+                    (Handler::Desktop(session), Action::Api(request)) => session.handle(request)?,
+                    (Handler::Desktop(session), Action::Capture(subscription, since)) => {
+                        session.video(&subscription, since)?
+                    }
                     #[cfg(feature = "remote-direct")]
-                    Action::Channel(sub, op) => session.channel(&sub, op)?,
+                    (Handler::Desktop(session), Action::Channel(sub, op)) => {
+                        session.channel(&sub, op)?
+                    }
                 };
                 let _ = reply.send(response);
             }

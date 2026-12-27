@@ -121,7 +121,7 @@ jwm-remote phone-access status
 jwm-remote phone-access disable
 ```
 
-The systemd user unit `jwm-remote-phone.service` waits for one unlocked
+By default the systemd user unit `jwm-remote-phone.service` waits for one unlocked
 JWM X11 desktop with a live lock monitor before registering the relay.
 It retries after relay loss and returns to standby after unlock or login.
 There is no enrollment PIN or window while idle. The desktop shows a stop
@@ -134,6 +134,30 @@ Click **Turn off** in the strip or **Ctrl+P → Turn off phone access…** in
 the Hub to disable automatic access and retain the pairing. Forgetting the
 phone also revokes automatic access. Disable it before using an external
 screen locker that JWM cannot monitor.
+
+#### Optional lock keyboard
+
+To authorize one existing control browser, run `jwm-remote phone-access browsers home`
+on the unlocked computer. Disable any existing automatic grant, then run
+`jwm-remote phone-access enable home --allow-input --lock-keyboard BROWSER`
+with the ID from the list. This permission follows the selected public key only.
+To remove it, disable automatic access and enable again without the flag.
+
+After a full JWM X11 session lock, wait a few seconds and reopen the same
+bookmark. Verify the HTTPS address and certificate before entering the computer
+password. The locked worker accepts a single keyboard submission after a fresh
+browser proof. It cannot open desktop services or enroll browsers. The keyboard
+supports 1–128 printable ASCII characters available on the desktop layout.
+JWM handles verification through its existing PAM prompt. Success also unlocks
+the physical desktop. The browser proves its identity again before receiving
+desktop access. Monitor unlock prompts, external lockers, logout and suspend
+are outside this feature.
+
+Run `python3 -B scripts/test-remote-phone-lock.py target/release/jwm-remote --jwm target/release/jwm`
+on an isolated host. This uses a private Xvfb, Chromium, the pairing test
+dependencies and python-xlib. A test window manager verifies key delivery and
+state transitions. The optional XCB check opens JWM’s real lock without
+submitting any credentials.
 
 ### Phone on a trusted LAN
 

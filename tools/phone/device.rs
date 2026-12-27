@@ -185,8 +185,12 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    pub fn fingerprint(&self) -> String {
+        digest(&self.public_key)
+    }
+
     pub fn id(&self) -> String {
-        digest(&self.public_key)[..10].to_owned()
+        self.fingerprint()[..10].to_owned()
     }
 
     fn valid_label(label: &str) -> bool {
@@ -591,11 +595,13 @@ impl Device {
         !self.scope.public_key.is_empty()
     }
 
-    pub fn use_access(&mut self, access: super::access::Access) -> RemoteResult<()> {
+    pub fn use_access(&mut self, access: super::access::Access, locked: bool) -> RemoteResult<()> {
         if !self.trusted() || self.scope.binding()? != access.binding || !access.current()? {
             return Err("Phone pairing changed. Enable phone access again.".into());
         }
-        self.join = Some(super::join::Gate::bind(&access.binding)?);
+        if !locked {
+            self.join = Some(super::join::Gate::bind(&access.binding)?);
+        }
         self.access = Some(access);
         Ok(())
     }

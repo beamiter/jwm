@@ -104,8 +104,10 @@ fn parse_request(
         "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
         | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
         | "/transfer.js" => "GET",
-        "/challenge" | "/pair" | "/frame" | "/stream" | "/feedback" | "/input" | "/disconnect"
-        | "/clipboard" | "/files" | "/audio" | "/wake" | "/join" | "/direct" => "POST",
+        "/challenge" | "/pair" | "/lock-keys" | "/frame" | "/stream" | "/feedback" | "/input"
+        | "/disconnect" | "/clipboard" | "/files" | "/audio" | "/wake" | "/join" | "/direct" => {
+            "POST"
+        }
         _ => return Err(404),
     };
     if method != expected {
@@ -240,7 +242,14 @@ fn parse_request(
     if (length > 0)
         != matches!(
             path,
-            "/pair" | "/input" | "/feedback" | "/clipboard" | "/files" | "/wake" | "/direct"
+            "/pair"
+                | "/lock-keys"
+                | "/input"
+                | "/feedback"
+                | "/clipboard"
+                | "/files"
+                | "/wake"
+                | "/direct"
         )
     {
         return Err(400);
@@ -262,7 +271,7 @@ fn parse_request(
         keep_alive: method == "POST"
             && !matches!(
                 path,
-                "/disconnect" | "/stream" | "/audio" | "/join" | "/direct"
+                "/disconnect" | "/lock-keys" | "/stream" | "/audio" | "/join" | "/direct"
             )
             && header("Connection").is_none_or(|value| value.eq_ignore_ascii_case(b"keep-alive")),
     })

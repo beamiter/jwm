@@ -329,7 +329,7 @@ fn always_allow(phone: &SavedPhone) -> RemoteResult<()> {
         ),
         "Enable",
     )? {
-        access::enable(phone, control)?;
+        access::enable(phone, control, None)?;
         picker_ui::notice(
             "Automatic phone access enabled",
             &format!(

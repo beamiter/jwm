@@ -85,12 +85,17 @@
                  autocorrect="off" spellcheck="false" enterkeyhint="go"
                  pattern="[0-9]{8}" maxlength="8" placeholder="••••••••"
                  required aria-describedby="pair-error">
+          <label for="lock-input" hidden>输入这台电脑的登录密码</label>
+          <input id="lock-input" type="password" hidden disabled maxlength="128"
+                 autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+                 enterkeyhint="go" aria-describedby="pair-error">
           <p id="pair-error" role="alert"></p>
           <noscript>请在浏览器中启用 JavaScript 后重新打开页面。</noscript>
           <button id="connect" type="submit">
             连接桌面
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
           </button>
+          <button type="button" id="cancel-lock" hidden>取消</button>
           <button type="button" id="check-browser" hidden>重新检查配对</button>
           <p class="privacy">核对电脑证书后再输入配对码，请勿与他人分享。</p>
           <div id="saved-device-list"></div>

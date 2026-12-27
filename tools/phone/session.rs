@@ -533,6 +533,10 @@ impl Session {
 
     pub(super) fn handle(&mut self, request: Request) -> RemoteResult<Reply> {
         let now = Instant::now();
+        if request.path == "/lock-keys" {
+            drop(Zeroizing::new(request.body));
+            return Ok(Reply::Status(403));
+        }
         if request.path == "/join" {
             let Some(claim) = self
                 .device
@@ -635,6 +639,9 @@ impl Session {
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
                 "automatic": self.automatic().is_some(),
+                "can_unlock": control && self.automatic().and_then(|a| a.lock_keyboard.as_ref())
+                    .is_some_and(|key| browser.as_deref().and_then(|id| self.device.as_ref()?.member(id))
+                        .is_some_and(|b| b.fingerprint() == *key)),
                 "jwm_shortcuts": (control && self.jwm_shortcuts).then_some(shortcuts::GROUPS),
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,

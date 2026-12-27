@@ -52,6 +52,49 @@ impl LockGuard {
         Ok(guard)
     }
 
+    // A locked service gets a separate handler and never a desktop session.
+    pub(super) fn for_service(allow_locked: bool) -> RemoteResult<(Self, bool)> {
+        if !allow_locked {
+            return Ok((Self::require_jwm()?, false));
+        }
+        let stream = connect(&validated_socket_path()?, STANDBY_TIMEOUT)?;
+        verify_same_user(&stream)?;
+        let mut guard = Self {
+            reader: Some(BufReader::new(stream)),
+        };
+        let locked = guard.session_locked(STANDBY_TIMEOUT)?;
+        Ok((guard, locked))
+    }
+
+    fn session_locked(&mut self, timeout: Duration) -> RemoteResult<bool> {
+        let reader = self.reader.as_mut().ok_or("Missing JWM lock monitor")?;
+        let reply = exchange(reader, QUERY, Instant::now() + timeout)?;
+        if reply["success"] == true
+            && reply["data"]["active"] == true
+            && reply["data"]["kind"] == "lock_screen"
+        {
+            return Ok(true);
+        }
+        check_reply(&reply)?;
+        Ok(false)
+    }
+
+    pub(super) fn require_session_lock(&mut self, standby: bool) -> RemoteResult<()> {
+        if !self.session_locked(if standby { STANDBY_TIMEOUT } else { TIMEOUT })? {
+            // systemd starts a new worker. No lock token or pending input crosses this boundary.
+            return Err("JWM unlocked. Restarting in desktop mode.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn peer_pid(&self) -> RemoteResult<u32> {
+        use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+        let reader = self.reader.as_ref().ok_or("Missing JWM lock monitor")?;
+        Ok(u32::try_from(
+            getsockopt(reader.get_ref(), PeerCredentials)?.pid(),
+        )?)
+    }
+
     pub(crate) fn detect() -> RemoteResult<Self> {
         let mut guard = Self { reader: None };
         guard.check()?;

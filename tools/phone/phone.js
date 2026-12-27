@@ -153,7 +153,7 @@
     if (owner.remembered) {
       savedPage(message, owner.remembered);
       if (owner.automatic) {
-        document.querySelector(".privacy").textContent = "自动连接需要电脑已登录 JWM 且未锁屏。请使用原来配对的浏览器。";
+        document.querySelector(".privacy").textContent = "请使用原来配对的浏览器重新连接。锁屏时需开启锁屏键盘权限。";
       }
       recovery.hidden = true;
     }
@@ -528,10 +528,70 @@
     }
   }
 
+  const lockField = byId("lock-input");
+  const cancelLock = byId("cancel-lock");
+  let lockTicket = null;
+  function clearLock() {
+    lockTicket = null;
+    lockField.value = "";
+    lockField.disabled = lockField.hidden = cancelLock.hidden = true;
+    document.querySelector('label[for="lock-input"]').hidden = true;
+  }
+
+  function lockPage(data, message) {
+    pinVisible(false);
+    lockTicket = data.lock_keyboard;
+    lockField.disabled = lockField.hidden = cancelLock.hidden = false;
+    document.querySelector('label[for="lock-input"]').hidden = false;
+    byId("pair-title").textContent = data.remembered + " 已锁屏";
+    byId("pair-error").textContent = message;
+    byId("connect").textContent = "解锁并连接";
+    document.querySelector(".privacy").textContent =
+      "仅向 JWM 锁屏发送按键。电脑验证通过后才会显示桌面。请先核对连接地址和证书。";
+  }
+
+  cancelLock.addEventListener("click", () => savedPage("已取消解锁。"));
+
+  async function sendLockKeys() {
+    if (!/^[ -~]{1,128}$/.test(lockField.value)) {
+      byId("pair-error").textContent = "请输入 1 至 128 个英文字符、数字、空格或半角符号。";
+      return;
+    }
+    const version = pageVersion;
+    const form = byId("pair-form");
+    const button = byId("connect");
+    const ticket = lockTicket;
+    const keys = Array.from(lockField.value, ch => ch.charCodeAt(0));
+    clearLock();
+    button.disabled = true;
+    form.setAttribute("aria-busy", "true");
+    byId("pair-title").textContent = "正在等待电脑解锁";
+    button.textContent = "正在验证…";
+    byId("pair-error").textContent = "";
+    // Never queue or retry lock input, even if the response is lost.
+    const sent = post("/lock-keys", { token: ticket }, keys);
+    keys.fill(0);
+    const result = await sent.catch(() => null);
+    if (version !== pageVersion) return;
+    if (result && result.code !== 200) {
+      form.removeAttribute("aria-busy");
+      return savedPage(result.code === 429 ? "请稍候再连接。"
+        : result.code === 422 ? "电脑键盘布局不支持此输入。"
+        : "锁屏状态已变化或验证已过期，请重新连接。");
+    }
+    await new Promise(resolve => setTimeout(resolve, 5200));
+    if (version !== pageVersion) return;
+    form.removeAttribute("aria-busy");
+    button.disabled = false;
+    if (document.hidden) return savedPage("请重新连接以查看解锁结果。");
+    await connectDevice(null, true);
+  }
+
   let enrollMachine = null;
   const checkBrowser = byId("check-browser");
   const steps = byId("enroll-steps");
   function pinVisible(show, machine = null) {
+    clearLock();
     enrollMachine = machine;
     byId("pair-form").toggleAttribute("data-enroll", !!machine);
     checkBrowser.hidden = steps.hidden = !machine;
@@ -582,7 +642,7 @@
     document.querySelector(".privacy").textContent = "扫描电脑上的二维码可记住此设备。输入配对码仅连接一次。";
   }
 
-  async function connectDevice(browserCode = null) {
+  async function connectDevice(browserCode = null, afterUnlock = false) {
     const form = byId("pair-form");
     const button = byId("connect");
     const error = byId("pair-error");
@@ -599,11 +659,15 @@
     try {
       // Reloading or switching phones can briefly occupy every HTTPS
       // slot. Retry only the unauthenticated challenge, never a proof.
-      const { code, data } = await post("/challenge").catch(async () => {
-        await new Promise(resolve => setTimeout(resolve, 600));
+      let challenge;
+      for (let remaining = afterUnlock ? 8 : 1; remaining >= 0; remaining--) {
+        challenge = await post("/challenge").catch(() => null);
+        if (challenge && challenge.code < 500) break;
+        if (!remaining || version !== pageVersion) throw new Error();
+        await new Promise(resolve => setTimeout(resolve, afterUnlock ? 1100 : 600));
         if (version !== pageVersion) throw new Error();
-        return post("/challenge");
-      });
+      }
+      const { code, data } = challenge;
       if (version !== pageVersion) return;
       if (code >= 500) throw new Error();
       if (code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
@@ -662,6 +726,10 @@
       if (result.code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
       if (result.code >= 500) throw new Error();
       forgetInvitation();
+      if (result.code === 200 && enrolled && !adding && !browserCode &&
+          result.data?.remembered && /^[a-f0-9]{64}$/.test(result.data.lock_keyboard)) {
+        return lockPage(result.data, afterUnlock ? "电脑仍处于锁屏状态，请核对密码后重试。" : "");
+      }
       if (result.code !== 200 || !result.data?.token || !result.data.remembered) {
         if (browserCode) {
           return newBrowser(data.machine, result.code === 429
@@ -704,7 +772,7 @@
       byId("device-hint").hidden = false;
       const browser = data.browser_id ? " · 浏览器 " + data.browser_id : "";
       byId("device-hint").textContent = "已配对 " + data.remembered + browser + (data.automatic
-        ? "。已开启自动连接，电脑锁屏时暂停。"
+        ? (data.can_unlock ? "。已开启自动连接，锁屏后可重新连接解锁。" : "。已开启自动连接，电脑锁屏时暂停。")
         : "。收藏此页，下次直接打开即可连接。");
     }
     session = {
@@ -763,6 +831,7 @@
     const pin = byId("pin");
     const error = byId("pair-error");
     if (session || button.disabled) return;
+    if (lockTicket) return sendLockKeys();
     if (pin.hidden) return connectDevice();
     if (!/^[0-9]{8}$/.test(pin.value)) {
       error.textContent = "请输入完整的 8 位配对码";
@@ -1303,7 +1372,13 @@
     setFocusMode(enter);
     // Hide the controls even on phones without the element fullscreen API.
     if (enter && document.fullscreenEnabled && !standalone()) {
-      remote.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+      // Locking or disconnecting may have closed focus mode before the
+      // browser finished entering fullscreen. Keep the reconnect form visible.
+      remote.requestFullscreen({ navigationUI: "hide" }).then(() => {
+        if (!remote.hasAttribute("data-focus") && document.fullscreenElement === remote) {
+          return document.exitFullscreen();
+        }
+      }).catch(() => {});
     }
   });
   document.addEventListener("fullscreenchange", () => {
@@ -2237,6 +2312,7 @@
     refitZoom();
   }).observe(stage);
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) lockField.value = "";
     if (!session) return;
     clearTimeout(session.timer);
     if (document.hidden) {
@@ -2251,6 +2327,7 @@
   byId("disconnect").addEventListener("click", disconnect);
   window.addEventListener("pagehide", () => {
     pageVersion++;
+    if (lockTicket) savedPage("请重新连接以解锁电脑。");
     forgetInvitation();
     byId("pin").value = "";
     if (!session && byId("pair-form").hasAttribute("aria-busy")) {

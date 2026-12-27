@@ -28,6 +28,9 @@ pub(crate) enum Action {
         /// Allow keyboard and pointer input if this pairing already allows it.
         #[arg(long)]
         allow_input: bool,
+        /// Let this paired control browser type at JWM's session lock. PAM still verifies the password.
+        #[arg(long, requires = "allow_input", value_name = "BROWSER")]
+        lock_keyboard: Option<String>,
     },
     /// Display a single-use QR on the unlocked desktop of a running share.
     AddBrowser { id: String },
@@ -57,6 +60,9 @@ pub(super) struct Access {
     pub target: String,
     pub binding: String,
     pub control: bool,
+    // Bind this extra grant to a full public-key fingerprint, never a label or route alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_keyboard: Option<String>,
 }
 
 impl Access {
@@ -68,6 +74,7 @@ impl Access {
             target: phone.target.as_str().to_owned(),
             binding: phone.binding.clone(),
             control,
+            lock_keyboard: None,
         })
     }
 
@@ -92,13 +99,31 @@ impl Access {
             return Ok("Saved phone changed. Turn off automatic access and review pairing.".into());
         };
         Ok(format!(
-            "{} · {}\n{} · {}\n{}",
+            "{} · {}\n{} · {}{}\n{}",
             phone.target.id(),
             state(),
             self.permission(),
             phone.monitor.as_deref().unwrap_or("All screens"),
+            if self.allows_lock_keyboard(&phone)? {
+                " · Lock keyboard enabled"
+            } else {
+                ""
+            },
             phone.bookmark()
         ))
+    }
+
+    fn allows_lock_keyboard(&self, phone: &SavedPhone) -> RemoteResult<bool> {
+        let Some(key) = &self.lock_keyboard else {
+            return Ok(false);
+        };
+        Ok(self.control
+            && phone.control
+            && self.matches(phone)
+            && phone
+                .browsers()?
+                .iter()
+                .any(|b| b.control && b.fingerprint() == *key))
     }
 
     pub fn permission(&self) -> &'static str {
@@ -160,8 +185,23 @@ fn lock_settings(dir: &Path) -> RemoteResult<fs::File> {
     Ok(lock)
 }
 
-pub(super) fn enable(phone: &SavedPhone, control: bool) -> RemoteResult<()> {
-    let grant = Access::new(phone, control)?;
+pub(super) fn enable(
+    phone: &SavedPhone,
+    control: bool,
+    lock_keyboard: Option<&str>,
+) -> RemoteResult<()> {
+    let mut grant = Access::new(phone, control)?;
+    if let Some(id) = lock_keyboard {
+        let browsers = phone.browsers()?;
+        let mut matches = browsers.iter().filter(|b| b.id() == id);
+        let browser = matches.next().ok_or("No matching paired browser.")?;
+        if !control || !browser.control || matches.next().is_some() {
+            return Err(
+                "The lock keyboard requires one paired control browser and --allow-input.".into(),
+            );
+        }
+        grant.lock_keyboard = Some(browser.fingerprint());
+    }
     let dir = current_remote_dir()?;
     let _lock = lock_settings(&dir)?;
     if read()?.is_some() {
@@ -281,11 +321,16 @@ fn serve() -> RemoteResult<()> {
         eprintln!("Saved phone changed. Turn off automatic access and review pairing.");
         return Ok(());
     };
-    status("Waiting for unlocked JWM desktop");
+    let lock_keyboard = grant.allows_lock_keyboard(&phone)?;
+    status(if lock_keyboard {
+        "Waiting for JWM desktop"
+    } else {
+        "Waiting for unlocked JWM desktop"
+    });
     // Login may precede the WM, and the same user manager may survive logout.
     // Wait without opening a listener or registering any public route.
     while grant.current()? {
-        if LockGuard::require_jwm().is_ok()
+        if let Ok((guard, locked)) = LockGuard::for_service(lock_keyboard)
             && let Some(display) = crate::resolve_host_display(Some("auto-single".to_owned()))?
         {
             // SAFETY: this service entry point is still single threaded. Both
@@ -294,7 +339,7 @@ fn serve() -> RemoteResult<()> {
             let mut args = saved_args(&phone)?;
             args.allow_input = grant.control;
             status("Connecting to relay");
-            return run_share(args, Start::Automatic(grant));
+            return run_share(args, Start::Automatic(grant, guard, locked));
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
     }
@@ -359,9 +404,13 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
             println!("Browser revoked.");
             Ok(())
         }
-        Action::Enable { id, allow_input } => {
+        Action::Enable {
+            id,
+            allow_input,
+            lock_keyboard,
+        } => {
             let phone = saved(&id)?;
-            enable(&phone, allow_input)?;
+            enable(&phone, allow_input, lock_keyboard.as_deref())?;
             println!(
                 "Automatic phone access enabled for {}. Close any previous foreground share.\n{}",
                 phone.target.id(),

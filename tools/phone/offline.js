@@ -9,7 +9,7 @@ self.addEventListener("fetch", event => {
      <meta name="viewport" content="width=device-width, initial-scale=1">
      <meta name="color-scheme" content="light dark"><title>JWM Remote</title>
      <main><p>JWM Remote</p><h1>电脑暂时离线</h1>
-     <p>请检查手机网络和电脑端共享。电脑锁屏时会暂停连接。</p>
+     <p>请检查手机网络和电脑端共享。如电脑刚刚锁屏或解锁，请稍后重试。</p>
      <p><a href="/connect">重新连接</a></p></main></html>`, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
