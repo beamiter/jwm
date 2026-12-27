@@ -70,13 +70,15 @@ not a new tiling paradigm and not a feature-count race.
 | --- | --- |
 | [Find unpinned desktop apps](docs/launcher.md#filter-applications) | In **Alt+R**, type `apps: is:desktop -is:pinned name:studio`. Press **Ctrl+P** to pin a result. |
 | [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized` or `窗口：工作区：１－３、５ 状态：紧急，最小化`. |
-| [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:<=5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
+| [Find duplicate lines](docs/clipboard.md#find-a-copy) | In **Ctrl+Alt+V**, try `is:duplicates lines:3-20` or `状态：重复行 行数：３－２０`. With no marks, **F3** copies the first occurrence of each line. |
+| [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:1-5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
 | [Control JWM Video](crates/jwm_video/README.md) | **Ctrl+O** opens a file, **Ctrl+L** opens a URL and **Ctrl+P** plays or pauses. In **Ctrl+K**, try `key:Ctrl+L` or `打开网址`. |
-| [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. |
+| [Find an app command by shortcut](docs/file-workspace.md#command-palette) | In Files, press **Ctrl+K** and try `key:Alt inspector` or `快捷键：Ｃｔｒｌ＋Ｆ`. In Video, try `"open video" -network`. |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
 | [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left** or **Right** for 15-minute steps, **Home** to reset and **Enter** to copy the plan. |
-| [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 17:30 Los Angeles to Tokyo` or `时间：明天 09:00 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
+| [Calculate a result](docs/launcher.md#arithmetic) | In **Alt+R**, try `sqrt(3^2 + 4^2)`, `ceil(120/7)` or `平方根（８１）米转厘米`. **Enter** copies the number. |
+| [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 5:30pm Los Angeles to Tokyo` or `时间：明天 上午9点 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
 | [Compare two windows](docs/expose.md#compare-two-live-windows) | In **Alt+E**, press **F2** or **Shift+click** a window to hold it in view. Use the arrows to compare it with other matches. **Esc** restores the grid. |

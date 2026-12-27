@@ -7,6 +7,12 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Combine functions and unit conversions in **Alt+R**. Try `sqrt(81) m to cm`,
+  `绝对值（−１２）英寸转厘米` or `round(2*pi)`.
+- Plan a meeting using `5pm`, `5:30 PM`, `noon`, `midnight` or `下午5点`.
+  For example, `时间：明天 下午5:30 北京到东京` shows the date and time in Tokyo.
+- In native applications, use quotes in **Ctrl+K** to find a phrase and
+  a minus sign to exclude a word. Try `"open video" -network` in Video.
 - Convert mixed quantities in **Alt+R** with `5 ft 10 in to cm` or
   `1小时30分转秒`. **Enter** copies just the number.
 - Shift a date by months, years or weekdays. `date: 2024-01-31 + 1mo`
@@ -37,6 +43,9 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- Unit conversions and arithmetic share one pass over the input for
+  normalization and tokenization. The world clock collapses spaces and
+  normalizes full-width characters in a single buffer.
 - The launcher skips arithmetic for ordinary app names and parses short
   ASCII calculations directly from the input. Clipboard previews reuse
   line counts and actions when revisiting a multiline copy.
@@ -61,6 +70,9 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- Find repeated lines with `is:duplicates` or `状态：重复行`. Combine this
+  with inclusive ranges for position, lines, characters, size and image
+  dimensions. Try `pos:1-5 lines:3..20` or `大小：１－２ＭｉＢ`.
 - In **Ctrl+Alt+V**, select multiline text and press **F3** to keep
   the first occurrence of each line in order. The original stays in
   history. When entries are marked, **F3** still selects commas.
