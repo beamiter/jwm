@@ -177,3 +177,193 @@ fn compare_ranked_search_paths() {
         );
     }
 }
+
+#[test]
+fn superseded_vm_query_stops_and_next_generation_reuses_the_connection() {
+    let fixture = Fixture::new();
+    let mut library = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    seed(&mut library.connection, 5_000);
+    let expected = library.search_sql("\"special\"", 50).unwrap();
+    assert_eq!(expected.len(), 1);
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    // Entry is call 1. The next checks occur in SQLite while the broad
+    // statement is executing, not on a second thread with a sleep race.
+    let result = library
+        .search_while_current("catalog", 50, move || {
+            observed.fetch_add(1, Ordering::Relaxed) < 2
+        })
+        .unwrap();
+    assert!(result.is_none());
+    assert!(calls.load(Ordering::Relaxed) >= 3);
+    assert!(library.search_cache.borrow().rows.is_empty());
+    assert_eq!(library.search("special", 50).unwrap(), expected);
+    assert_eq!(
+        library
+            .search_while_current("special", 50, || true)
+            .unwrap(),
+        Some(expected)
+    );
+    assert!(
+        library
+            .search_while_current("catalog", 50, || false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        library
+            .search_while_current(&"a".repeat(MAX_QUERY + 1), 50, || true)
+            .is_err()
+    );
+    // Both an interrupt and a real error must leave the hook cleared.
+    assert_eq!(library.search("catalog", 50).unwrap().len(), 50);
+}
+
+#[test]
+#[ignore = "paired supersession latency on a disposable 100,000-track SQLite fixture"]
+fn compare_superseded_query_latency() {
+    let fixture = Fixture::new();
+    let mut library = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    seed(&mut library.connection, 100_000);
+    let old = library.search_sql("\"catalog\"", 50).unwrap();
+    let expected = library.search_sql("\"special\"", 50).unwrap();
+    assert_eq!(old.len(), 50);
+    assert_eq!(expected.len(), 1);
+    let mut baseline = Vec::new();
+    let mut candidate = Vec::new();
+    let mut sample = |cancel: bool| {
+        library.search_cache.borrow_mut().rows.clear();
+        let witness = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let started = Arc::clone(&witness);
+        let calls = AtomicU64::new(if cancel { 0 } else { 1 });
+        let current = move || {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n == 2 {
+                *started.lock().unwrap() = Some(Instant::now());
+            }
+            n < 2
+        };
+        if cancel {
+            assert!(
+                library
+                    .search_while_current("catalog", 50, current)
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            // Same supersession checkpoint, but let the obsolete statement
+            // finish as the previous query worker did.
+            library
+                .connection
+                .progress_handler(
+                    1000,
+                    Some(move || {
+                        current();
+                        false
+                    }),
+                )
+                .unwrap();
+            let obsolete = library.search("catalog", 50);
+            library
+                .connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert_eq!(obsolete.unwrap(), old);
+        }
+        let start = witness.lock().unwrap().expect("supersession during SQL");
+        let rows = if cancel {
+            library
+                .search_while_current("special", 50, || true)
+                .unwrap()
+                .unwrap()
+        } else {
+            library.search("special", 50).unwrap()
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(rows, expected);
+        elapsed.as_secs_f64() * 1000.
+    };
+    for i in 0..44 {
+        let (a, b) = if i % 2 == 0 {
+            (sample(false), sample(true))
+        } else {
+            let b = sample(true);
+            (sample(false), b)
+        };
+        if i >= 4 {
+            baseline.push(a);
+            candidate.push(b);
+        }
+    }
+    let mut unchanged_baseline = Vec::new();
+    let mut unchanged_candidate = Vec::new();
+    let mut baseline_control_a = Vec::new();
+    let mut baseline_control_b = Vec::new();
+    let mut control = |with_hook: bool| {
+        library.search_cache.borrow_mut().rows.clear();
+        let start = Instant::now();
+        let rows = if with_hook {
+            library
+                .search_while_current("catalog", 50, || true)
+                .unwrap()
+                .unwrap()
+        } else {
+            library.search("catalog", 50).unwrap()
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(rows, old);
+        elapsed.as_secs_f64() * 1000.
+    };
+    for i in 0..44 {
+        // Interleave identical A/A controls to show local tail noise rather
+        // than attributing every scheduler outlier to the progress hook.
+        let (a, b, c, d) = if i % 2 == 0 {
+            (
+                control(false),
+                control(true),
+                control(false),
+                control(false),
+            )
+        } else {
+            let d = control(false);
+            let c = control(false);
+            let b = control(true);
+            (control(false), b, c, d)
+        };
+        if i >= 4 {
+            unchanged_baseline.push(a);
+            unchanged_candidate.push(b);
+            baseline_control_a.push(c);
+            baseline_control_b.push(d);
+        }
+    }
+    let paired_ratio = |before: &[f64], after: &[f64]| {
+        let mut ratios = before
+            .iter()
+            .zip(after)
+            .map(|(a, b)| b / a)
+            .collect::<Vec<_>>();
+        ratios.sort_by(f64::total_cmp);
+        ratios[19]
+    };
+    eprintln!(
+        "current paired median ratio {:.6}; A/A paired median ratio {:.6}",
+        paired_ratio(&unchanged_baseline, &unchanged_candidate),
+        paired_ratio(&baseline_control_a, &baseline_control_b)
+    );
+
+    for (name, mut samples) in [
+        ("obsolete-finishes", baseline),
+        ("obsolete-cancelled", candidate),
+        ("current-unhooked", unchanged_baseline),
+        ("current-hooked", unchanged_candidate),
+        ("A/A-first", baseline_control_a),
+        ("A/A-second", baseline_control_b),
+    ] {
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name} P50 {:.6}ms / P95 {:.6}ms, raw {samples:?}",
+            samples[19], samples[37]
+        );
+    }
+}

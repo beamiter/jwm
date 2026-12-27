@@ -662,18 +662,29 @@ fn refresh_queue_rows(
 fn query_worker(
     jobs: mpsc::Receiver<QueryJob>,
     events: mpsc::SyncSender<Event>,
-    library: jwm_music::Result<Library>,
-    latest: &AtomicU64,
+    mut library: jwm_music::Result<Library>,
+    latest: &Arc<AtomicU64>,
     mut wake: impl FnMut(),
 ) {
     dispatch_latest_queries(jobs, latest, |id, query| {
+        let generation = Arc::clone(latest);
         let result = library
-            .as_ref()
+            .as_mut()
             .map_err(|error| error.to_string())
-            .and_then(|library| library.search(query, 50).map_err(|error| error.to_string()));
+            .and_then(|library| {
+                library
+                    .search_while_current(query, 50, move || {
+                        generation.load(Ordering::Acquire) == id
+                    })
+                    .map_err(|error| error.to_string())
+            });
+        if latest.load(Ordering::Acquire) != id {
+            return true;
+        }
         let sent = events
             .send(match result {
-                Ok(tracks) => Event::Results(id, tracks),
+                Ok(Some(tracks)) => Event::Results(id, tracks),
+                Ok(None) => return true,
                 Err(error) => Event::QueryError(id, error),
             })
             .is_ok();
