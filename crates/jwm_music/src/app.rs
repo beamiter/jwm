@@ -472,6 +472,59 @@ enum Job {
     Scan(PathBuf),
     Remove(PathBuf),
 }
+// A StreamStart is visible to the player before the worker returns the new
+// queue epoch. A close in that interval can only use that exact handover.
+#[derive(Clone, Copy)]
+enum CheckpointSession {
+    Committed(QueueToken),
+    Handover { generation: u64, target: i64 },
+}
+impl CheckpointSession {
+    fn resolve(self, handover: Option<(u64, QueueToken)>) -> Option<QueueToken> {
+        match self {
+            Self::Committed(token) => Some(token),
+            Self::Handover { generation, target } => handover
+                .filter(|(id, token)| *id == generation && token.id == target)
+                .map(|(_, token)| token),
+        }
+    }
+}
+
+struct Checkpoint {
+    session: CheckpointSession,
+    position_us: i64,
+    state: &'static str,
+}
+impl Checkpoint {
+    fn capture(session: CheckpointSession, engine: &Engine) -> Self {
+        Self {
+            session,
+            position_us: (engine.position() * 1_000_000.) as i64,
+            state: engine.status(),
+        }
+    }
+
+    fn save(
+        self,
+        library: &mut Library,
+        handover: Option<(u64, QueueToken)>,
+    ) -> Result<bool, String> {
+        let Some(token) = self.session.resolve(handover) else {
+            // Removed or superseded during handover. Discard the checkpoint
+            // just as the library does for a stale cursor or epoch.
+            return Ok(false);
+        };
+        library
+            .save_queue_playback(&QueuePlayback {
+                queue_id: token.id,
+                session_epoch: token.epoch,
+                position_us: self.position_us,
+                state: self.state.into(),
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
 enum PlaybackJob {
     Play(u64, PathBuf),
     Open(u64, PathBuf),
@@ -483,7 +536,7 @@ enum PlaybackJob {
     QueuePrevious(u64, i64),
     QueueRead,
     NavigationProbe(i64),
-    Checkpoint(QueuePlayback, bool),
+    Checkpoint(Checkpoint, bool),
     GaplessCommit(u64, QueueToken, i64),
     QueueAutoNext(u64, QueueToken),
 }
@@ -827,6 +880,9 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
             }
         }
     }
+    // The commit and a later close share this FIFO. Never infer an epoch
+    // from the current database cursor, which another session can replace.
+    let mut committed_handover = None;
     while let Ok(job) = jobs.recv() {
         let intent = match &job {
             PlaybackJob::Play(id, _) => Some(("worker-play", *id, false)),
@@ -843,9 +899,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
         }
         if let PlaybackJob::Checkpoint(saved, closing) = job {
             let result = match library.as_mut() {
-                Ok(library) => library
-                    .save_queue_playback(&saved)
-                    .map_err(|error| error.to_string()),
+                Ok(library) => saved.save(library, committed_handover),
                 Err(error) => Err(error.to_string()),
             };
             if events.send(Event::CheckpointDone(closing, result)).is_err() {
@@ -854,13 +908,13 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
             continue;
         }
         if let PlaybackJob::GaplessCommit(generation, from, target) = job {
+            committed_handover = None;
             let event = match library.as_mut() {
                 Ok(library) => match library.commit_gapless(from, target) {
                     Ok(epoch) => {
-                        let prepared = library
-                            .prepare_gapless(QueueToken { id: target, epoch })
-                            .ok()
-                            .flatten();
+                        let token = QueueToken { id: target, epoch };
+                        committed_handover = Some((generation, token));
+                        let prepared = library.prepare_gapless(token).ok().flatten();
                         Event::GaplessCommitted(generation, target, epoch, prepared)
                     }
                     Err(error) => Event::GaplessFailed(generation, error.to_string()),
@@ -1749,6 +1803,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let cancelled = Arc::clone(&cancelled);
         let engine = Rc::clone(&engine);
         let active = Rc::clone(&queue_active);
+        let current = Rc::clone(&current);
         let queue_epoch = Rc::clone(&queue_epoch);
         let closing = Rc::clone(&closing);
         let ready = Rc::clone(&close_ready);
@@ -1757,21 +1812,27 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let status = status.clone();
         let layout = layout.clone();
         window.connect_close_request(move |_| {
-            if ready.get() || active.get().is_none() || restore.get().is_some() || !engine.settled()
-            {
-                cancelled.store(true, Ordering::Relaxed);
-                engine.stop();
-                return gtk::glib::Propagation::Proceed;
-            }
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
             }
-            let checkpoint = QueuePlayback {
-                queue_id: active.get().unwrap(),
-                session_epoch: queue_epoch.get().unwrap_or(-1),
-                position_us: (engine.position() * 1_000_000.) as i64,
-                state: engine.status().into(),
+            let source = current.borrow().as_ref().map(|source| source.id);
+            let Some((id, generation)) = active
+                .get()
+                .zip(source)
+                .filter(|_| !ready.get() && restore.get().is_none() && engine.settled())
+            else {
+                cancelled.store(true, Ordering::Relaxed);
+                engine.stop();
+                return gtk::glib::Propagation::Proceed;
             };
+            let session = match queue_epoch.get() {
+                Some(epoch) => CheckpointSession::Committed(QueueToken { id, epoch }),
+                None => CheckpointSession::Handover {
+                    generation,
+                    target: id,
+                },
+            };
+            let checkpoint = Checkpoint::capture(session, &engine);
             if jobs
                 .try_send(PlaybackJob::Checkpoint(checkpoint, true))
                 .is_err()
@@ -2181,13 +2242,11 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             && restore_seek.get().is_none()
             && engine.settled()
         {
-            if let Some(id) = queue_active.get() {
-                let saved = QueuePlayback {
-                    queue_id: id,
-                    session_epoch: queue_epoch.get().unwrap_or(-1),
-                    position_us: (engine.position() * 1_000_000.) as i64,
-                    state: engine.status().into(),
-                };
+            if let Some((id, epoch)) = queue_active.get().zip(queue_epoch.get()) {
+                let saved = Checkpoint::capture(
+                    CheckpointSession::Committed(QueueToken { id, epoch }),
+                    &engine,
+                );
                 let _ = play_jobs.try_send(PlaybackJob::Checkpoint(saved, false));
             }
             last_checkpoint = Instant::now();
@@ -2449,6 +2508,44 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_during_handover_requires_the_exact_committed_source() {
+        let token = QueueToken { id: 9, epoch: 42 };
+        let pending = CheckpointSession::Handover {
+            generation: 12,
+            target: 9,
+        };
+        assert_eq!(pending.resolve(Some((12, token))), Some(token));
+        assert_eq!(pending.resolve(None), None);
+        assert_eq!(pending.resolve(Some((11, token))), None);
+        assert_eq!(
+            pending.resolve(Some((12, QueueToken { id: 8, ..token }))),
+            None
+        );
+        // An acknowledged older session never adopts a newer epoch for the
+        // same queue row. SQLite still checks the original lease at save.
+        let older = QueueToken { epoch: 40, ..token };
+        assert_eq!(
+            CheckpointSession::Committed(older).resolve(Some((12, token))),
+            Some(older)
+        );
+    }
+
+    #[test]
+    fn cancelled_handover_discards_the_final_save_without_blocking_close() {
+        let mut library = Library::open(std::path::Path::new(":memory:")).unwrap();
+        let checkpoint = Checkpoint {
+            session: CheckpointSession::Handover {
+                generation: 12,
+                target: 9,
+            },
+            state: "Paused",
+            position_us: 1_500_000,
+        };
+        assert_eq!(checkpoint.save(&mut library, None), Ok(false));
+        assert!(library.restore_queue_playback().unwrap().is_none());
+    }
 
     // GLib idle and timeout sources target the process-default context.
     // Keep the lock through teardown so unrelated tests can still run in parallel.

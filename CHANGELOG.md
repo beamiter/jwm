@@ -563,6 +563,8 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Music and video playback
 
+- Closing Music just after a gapless track change now saves the new track’s
+  playback position even if the queue update is still in progress.
 - Shell Hub has searchable Music (`U`) and Video (`V`) libraries, including
   JWM's saved recordings. Enter plays one file, Shift+Enter appends it, and
   Ctrl+Enter plays the filtered list from the selected file. F5 refreshes.

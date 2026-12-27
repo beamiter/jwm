@@ -247,8 +247,10 @@ os.execv(real, [real, *sys.argv[1:]])
         call(player_interface,"Stop")
         def queue_state():
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
-                return database.execute("SELECT count(*) FROM queue_items").fetchone()[0],database.execute("SELECT cursor FROM queue_state").fetchone()[0]
-        def parked_queue_snapshot():
+                return database.execute(
+                    "SELECT (SELECT count(*) FROM queue_items),cursor FROM queue_state WHERE singleton=1"
+                ).fetchone()
+        def queue_snapshot():
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3", timeout=.05) as db:
                 db.execute("BEGIN")
                 rows = db.execute("SELECT q.id,t.path,q.identity=t.identity FROM queue_items q "
@@ -303,7 +305,7 @@ os.execv(real, [real, *sys.argv[1:]])
                 during_scan("fresh queue target", lambda: library_only(nodes(),"Queue First"))
                 subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+Return"],check=True,timeout=2)
                 def exact_first():
-                    rows, _, published = parked_queue_snapshot()
+                    rows, _, published = queue_snapshot()
                     assert published == 0, "scan published before queue commit"
                     if len(rows) == 1 and rows[0][1:] == (str(queue_first),1):
                         return rows[0][0]
@@ -313,7 +315,7 @@ os.execv(real, [real, *sys.argv[1:]])
                     (node for node in nodes() if node.name == "Play queue"),None))
                 assert queue_button.queryAction().doAction(0)
                 def correct_playing():
-                    rows, cursor, published = parked_queue_snapshot()
+                    rows, cursor, published = queue_snapshot()
                     assert published == 0, "scan published before playback"
                     return (rows == [(first_id,str(queue_first),1)] and cursor == first_id
                             and property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri()
@@ -325,15 +327,16 @@ os.execv(real, [real, *sys.argv[1:]])
                 release_probe.touch()
             search.queryEditableText().setTextContents("Parked Scan Fixture")
             wait(lambda all_nodes: library_only(all_nodes,"Parked Scan Fixture"))
-            rows, cursor, published = parked_queue_snapshot()
+            rows, cursor, published = queue_snapshot()
             assert rows == [(first_id,str(queue_first),1)] and cursor == first_id and published == 1
             call(player_interface,"Stop")
             media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
             print("PASS parked scan published new source and retained exact queue cursor",flush=True)
+        rows, _, published = queue_snapshot()
+        assert [row[1:] for row in rows] == [(str(queue_first), 1), (str(queue_second), 1)]
+        second_id = rows[1][0]
         if args.parked_scan:
-            rows, _, published = parked_queue_snapshot()
-            assert rows[0] == (first_id,str(queue_first),1)
-            assert len(rows) == 2 and rows[1][1:] == (str(queue_second),1) and published == 1
+            assert rows[0][0] == first_id and published == 1
         queue_button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Play queue"),None))
         previous_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert queue_button.queryAction().doAction(0)
@@ -458,11 +461,13 @@ os.execv(real, [real, *sys.argv[1:]])
         resume_track=property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         call(player_interface,"SetPosition",GLib.Variant("(ox)",(resume_track,1_500_000)))
         media_wait(lambda: 1_400_000 <= property_value("Position").unpack() <=1_700_000)
+        # MPRIS can publish the second track before the gapless cursor
+        # commits. Keep the early sample for diagnostics and quit immediately
+        # so a pending handover must still save the paused position.
         saved_cursor = queue_state()[1]
         call("org.mpris.MediaPlayer2","Quit")
         assert process.wait(timeout=5) == 0
-        # Capture one closed-process snapshot; retain the original pre-Quit
-        # cursor, exact restart, source, position and equality gates.
+        # Read the closed database before a new process can change it.
         restart_database = root / "state/jwm/music/library.sqlite3"
         closed = snapshot(restart_database, queue_second)
         observed_queue = None
@@ -471,7 +476,11 @@ os.execv(real, [real, *sys.argv[1:]])
             wait(lambda all_nodes: any("▶ Queue Second" in node.name for node in all_nodes))
             media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused" and 1_400_000<=property_value("Position").unpack()<=1_800_000)
             observed_queue = queue_state()
-            assert observed_queue == (2,saved_cursor)
+            assert observed_queue == (2, second_id)
+            assert closed["available"] and closed["count"] == 2
+            assert closed["cursor"] == closed["checkpoint_id"] == second_id
+            assert closed["epoch"] == closed["checkpoint_epoch"]
+            assert closed["state"] == "Paused" and 1_400_000 <= closed["position_us"] <= 1_800_000
         finally:
             print("MUSIC_RESTART_RECEIPT", json.dumps({
                 "pre_quit_cursor": saved_cursor, "closed": closed,
@@ -481,7 +490,7 @@ os.execv(real, [real, *sys.argv[1:]])
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
                 return database.execute("SELECT queue_id,position_us,state FROM queue_playback").fetchone()
         paused_checkpoint=checkpoint()
-        assert paused_checkpoint[0]==saved_cursor and paused_checkpoint[2]=="Paused"
+        assert paused_checkpoint[0] == second_id and paused_checkpoint[2] == "Paused"
         # Playing checkpoints restore paused until explicit transport approval.
         call(player_interface,"Play")
         media_wait(lambda: property_value("PlaybackStatus").unpack()=="Playing" and property_value("Position").unpack()>1_650_000)
