@@ -1,0 +1,87 @@
+name: Music result publication stage diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/music-render-probe-x11.yml'
+      - 'crates/jwm_music/tests/music_render_probe.py'
+      - 'crates/jwm_music/tests/test_music_render_probe.py'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.repository == 'beamiter/jwm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      BASELINE: 8f66608876021fa7f69d801789770d4d99ff2d97
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Verify diagnostic contracts
+        run: |
+          /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_music_render_probe.py -v
+          /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_query_pair_receipt.py -v
+      - name: Install native desktop dependencies
+        timeout-minutes: 8
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x \
+            xvfb xauth xdotool dbus-x11 at-spi2-core python3-pyatspi
+      - name: Build pinned source with passive publication observer
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/music-render-probe"
+          mkdir -p "$root"
+          git fetch --depth 1 origin "$BASELINE"
+          git worktree add --detach "$root/source" "$BASELINE"
+          /usr/bin/python3 crates/jwm_music/tests/music_render_probe.py instrument "$root/source" "$root/driver.py"
+          git -C "$root/source" diff --check
+          git -C "$root/source" diff > "$root/observer.patch"
+          test "$(git -C "$root/source" rev-parse HEAD)" = "$BASELINE"
+          cargo build --locked --release --manifest-path "$root/source/crates/jwm_music/Cargo.toml" \
+            --target-dir "$root/target" --features gtk-app --bin jwm-music --bin jwm-music-library
+          sha256sum "$root/target/release/jwm-music" "$root/target/release/jwm-music-library" | tee "$root/binary-sha256.txt"
+          rustc --version | tee "$root/toolchain.txt"
+      - name: Observe real result publication in six private X11 sessions
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          unset DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+          root="$RUNNER_TEMP/music-render-probe"
+          export PYTHONPATH="$GITHUB_WORKSPACE/crates/jwm_music/tests"
+          library="$root/target/release/jwm-music-library"
+          binary="$root/target/release/jwm-music"
+          /usr/bin/python3 "$root/driver.py" seed "$library" "$library" "$root/fixture"
+          for index in {1..6}; do
+            runtime=$(mktemp -d)
+            chmod 700 "$runtime"
+            XDG_RUNTIME_DIR="$runtime" GSETTINGS_BACKEND=memory G_DEBUG=fatal-criticals \
+              timeout --kill-after=5s 55s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              /usr/bin/python3 "$root/driver.py" trial "$binary" "$root/fixture" candidate "$root/receipt-$index.json"
+            rmdir "$runtime" 2>/dev/null || true
+          done
+          /usr/bin/python3 crates/jwm_music/tests/music_render_probe.py summary "$root"/receipt-{1,2,3,4,5,6}.json | tee "$root/summary.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: music-render-probe-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/music-render-probe/receipt-*.json
+            ${{ runner.temp }}/music-render-probe/receipt-*.log
+            ${{ runner.temp }}/music-render-probe/summary.json
+            ${{ runner.temp }}/music-render-probe/observer.patch
+            ${{ runner.temp }}/music-render-probe/driver.py
+            ${{ runner.temp }}/music-render-probe/binary-sha256.txt
+            ${{ runner.temp }}/music-render-probe/toolchain.txt
+          if-no-files-found: ignore
+          retention-days: 7
