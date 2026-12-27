@@ -108,6 +108,14 @@ impl LauncherInline {
                 days.to_string(),
                 Some(if days.abs() == 1 { "day" } else { "days" }),
             )),
+            QueryMode::WeekdaySpan(days) => Some(calculation(
+                days.to_string(),
+                Some(if days.abs() == 1 {
+                    "weekday"
+                } else {
+                    "weekdays"
+                }),
+            )),
             QueryMode::Conversion { value, unit } => {
                 Some(calculation(format_conversion(*value), Some(*unit)))
             }

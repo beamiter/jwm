@@ -914,6 +914,8 @@ pub enum QueryMode {
     /// An ISO calendar date or the signed number of days between two dates.
     Date(chrono::NaiveDate),
     DateSpan(i64),
+    /// Monday through Friday only, excluding the start of the range.
+    WeekdaySpan(i64),
     /// An explicit snapshot or time-zone conversion.
     WorldTime(crate::backend::api::ClockAnswer),
     /// Multiple clocks resolved from the same instant, source first.
@@ -1212,6 +1214,7 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         QueryMode::Answer(_)
         | QueryMode::Date(_)
         | QueryMode::DateSpan(_)
+        | QueryMode::WeekdaySpan(_)
         | QueryMode::WorldTime(_)
         | QueryMode::Meeting(_)
         | QueryMode::Contrast(_)

@@ -49,6 +49,13 @@ fn evaluate(
     today: NaiveDate,
     explain: bool,
 ) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
+    let weekdays = text.strip_prefix("工作日").or_else(|| {
+        text.strip_prefix("weekdays")
+            .or_else(|| text.strip_prefix("workdays"))
+            .or_else(|| text.strip_prefix("business days"))
+            .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    });
+    let text = weekdays.map_or(text, str::trim_start);
     // A standalone "to" separates endpoints. Never split "today" or "tomorrow".
     let range = text.split_once(['到', '至']).or_else(|| {
         text.match_indices("to").find_map(|(i, _)| {
@@ -60,17 +67,36 @@ fn evaluate(
     if let Some((left, right)) = range {
         let start = endpoint(left.trim_end(), today)?.date;
         let end = endpoint(right.trim_start(), today)?.date;
-        let days = (end - start).num_days();
+        let mode = if weekdays.is_some() {
+            QueryMode::WeekdaySpan(weekday_count(start, end))
+        } else {
+            QueryMode::DateSpan((end - start).num_days())
+        };
         return Ok((
-            QueryMode::DateSpan(days),
-            explain.then(|| span_details(start, end, days)),
+            mode,
+            explain.then(|| span_details(start, end, weekdays.is_some())),
         ));
+    }
+    if weekdays.is_some() {
+        return Err("Try weekdays today to next Friday");
     }
     let result = endpoint(text, today)?;
     Ok((
         QueryMode::Date(result.date),
         explain.then(|| date_details(result, today)),
     ))
+}
+
+/// Day 1 is Monday, 0001-01-01. Count through each date for a forward
+/// range (start, end]. Going backward, count *before* both dates instead
+/// so that [end, start) still skips the starting day.
+fn weekday_count(start: NaiveDate, end: NaiveDate) -> i64 {
+    let before = i32::from(end < start);
+    let count = |date: NaiveDate| {
+        let days = date.num_days_from_ce() - before;
+        days / 7 * 5 + (days % 7).min(5)
+    };
+    i64::from(count(end) - count(start))
 }
 
 // A meeting resolves relative dates only after its source time zone is known.
@@ -509,7 +535,23 @@ fn date_details(result: Endpoint, today: NaiveDate) -> CalculationDetails {
     }
 }
 
-fn span_details(start: NaiveDate, end: NaiveDate, days: i64) -> CalculationDetails {
+fn span_details(start: NaiveDate, end: NaiveDate, weekdays: bool) -> CalculationDetails {
+    let days = (end - start).num_days();
+    let first = start.format("%a  %F  ·  %G-W%V").to_string();
+    let last = end.format("%a  %F  ·  %G-W%V").to_string();
+    if weekdays {
+        let unit = if days.abs() == 1 { "day" } else { "days" };
+        return CalculationDetails {
+            heading: "Weekdays",
+            caption: "Mon–Fri only".into(),
+            lines: vec![
+                first,
+                last,
+                "Skip start · count through end".into(),
+                format!("{} calendar {unit} apart", days.abs()),
+            ],
+        };
+    }
     let weeks = days.abs() / 7;
     let extra = days.abs() % 7;
     let week_unit = if weeks == 1 { "week" } else { "weeks" };
@@ -524,8 +566,8 @@ fn span_details(start: NaiveDate, end: NaiveDate, days: i64) -> CalculationDetai
         heading: "Date range",
         caption: "ISO weeks".into(),
         lines: vec![
-            start.format("%a  %F  ·  %G-W%V").to_string(),
-            end.format("%a  %F  ·  %G-W%V").to_string(),
+            first,
+            last,
             match days.signum() {
                 -1 => format!("{summary} earlier"),
                 1 => format!("{summary} later"),
@@ -583,6 +625,69 @@ mod tests {
         assert_eq!(details.lines[0], "Friday, January 1");
         let details = parse_for_panel("date:2024-02-29").1.unwrap();
         assert!(details.lines[1].contains("Day 60 of 366"));
+    }
+
+    #[test]
+    fn weekday_ranges_skip_the_start_and_count_through_the_end_in_either_direction() {
+        for (query, expected) in [
+            ("date: weekdays 2024-03-01 to 2024-03-04", 1),
+            (
+                "日期：工作日 ２０２４－０３－０４ 到 ２０２４－０３－０１",
+                -1,
+            ),
+            ("日期：工作日２０２４－０３－０１至２０２４－０３－０３", 0),
+            ("date: workdays 2024-03-03 to 2024-03-01", -1),
+            ("date: business days 2024-03-04 to 2024-03-03", 0),
+            ("date: weekdays 2024-02-29 to 2024-02-29", 0),
+            (
+                "ＤＡＴＥ：ＷＥＥＫＤＡＹＳ　２０２０－Ｗ５３－５　ＴＯ　２０２１－０１－０４",
+                1,
+            ),
+            (
+                "date: weekdays 2024-02-01 -1d to end of month 2024-02-14",
+                21,
+            ),
+            (
+                "日期：工作日２０２４－０３－０１月末加１个工作日到２０２４－０４－０５",
+                4,
+            ),
+            ("date: weekdays 0001-01-01 to 9999-12-31", 2_608_614),
+            ("date: weekdays 9999-12-31 to 0001-01-01", -2_608_614),
+        ] {
+            let mode = QueryMode::WeekdaySpan(expected);
+            assert_eq!(parse_query(query), mode, "{query}");
+            assert_eq!(parse_for_panel(query).0, mode, "{query}");
+        }
+        let today = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let (mode, details) =
+            evaluate("weekdays start of week to end of week", today, true).unwrap();
+        assert_eq!(mode, QueryMode::WeekdaySpan(4));
+        let details = details.unwrap();
+        assert_eq!(details.heading, "Weekdays");
+        assert_eq!(details.caption, "Mon–Fri only");
+        assert!(details.lines[2].contains("Skip start"));
+        assert_eq!(details.lines[3], "6 calendar days apart");
+        let (mode, details) = evaluate("start of week to end of week", today, true).unwrap();
+        assert_eq!(mode, QueryMode::DateSpan(6));
+        assert_eq!(details.unwrap().lines[2], "6 days later");
+    }
+
+    #[test]
+    fn weekday_counts_match_day_by_day_walks_starting_on_every_day() {
+        for day in 1..=7 {
+            let start = NaiveDate::from_ymd_opt(2024, 3, day).unwrap();
+            for step in [-1, 1] {
+                let mut end = start;
+                let mut expected = 0;
+                for _ in 0..35 {
+                    assert_eq!(weekday_count(start, end), expected, "{start} to {end}");
+                    end = shift(end, step).unwrap();
+                    if end.weekday().num_days_from_monday() < 5 {
+                        expected += step;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -850,6 +955,17 @@ mod tests {
             "today to tomorrow +2",
             "todaytoday",
             "today to today to today",
+            "weekdays",
+            "weekdays today",
+            "weekdays today to",
+            "weekdays2024-03-01 to 2024-03-04",
+            "weekdays today to tomorrow to next mon",
+            "workdays today to 2025-02-29",
+            "business days today +1 to tomorrow",
+            "工作日到明天",
+            "工作日今天至",
+            "工作日月末到年初加",
+            "工作日0001-01-01减1天至今天",
             "今天到明",
             "今天; echo",
             "2026-09-文",
