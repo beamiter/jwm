@@ -23,11 +23,11 @@ pilot = load("preview-x11-pixel-pilot")
 
 
 def trace():
-    return "\n".join(f"JWM preview trace id=1 phase={phase} elapsed_us=10 {details}"
-                     for phase, details in [
-                         ("read_end", "bytes=100"),
-                         ("decode_end", "backend=png source=3840x2160 output=640x360 decode_us=10 resize_us=20"),
-                         ("bound", ""), ("after_paint", "frame=1")])
+    details = {"read_end": "bytes=100",
+               "decode_end": "backend=png source=3840x2160 output=640x360 decode_us=10 resize_us=20",
+               "before_paint": "frame=1", "after_paint": "frame=1"}
+    return "\n".join(f"JWM preview trace id=1 phase={phase} elapsed_us={i*100} {details.get(phase, '')}"
+                     for i, phase in enumerate(paired.TIMELINE))
 
 
 class PngPaired(unittest.TestCase):
@@ -48,8 +48,16 @@ class PngPaired(unittest.TestCase):
                 pilot.verify_large_marker(lambda x, y: surface.getpixel((x, y)), *surface.size, item["center_rgb"], 3)
 
     def test_initial_decode_not_cache_or_original(self):
-        self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_us": 10, "resize_us": 20, "decode_resize_us": 30})
+        self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_us": 10, "resize_us": 20,
+                          "decode_resize_us": 30, "queue_to_worker_us": 100,
+                          "worker_us": 300, "worker_to_main_us": 100, "main_to_bound_us": 100,
+                          "bound_to_before_paint_us": 100, "paint_us": 100,
+                          "queued_to_after_paint_us": 800})
         for wrong in [
+            trace().replace("worker_start elapsed_us=100", "worker_start elapsed_us=900"),
+            trace().replace("before_paint elapsed_us=700", "before_paint elapsed_us=500"),
+            trace().replace("id=1 phase=worker_end", "id=2 phase=worker_end"),
+            trace() + "\nJWM preview trace id=1 phase=before_paint elapsed_us=700 frame=1",
             trace().replace("backend=png", "backend=jpeg"),
             trace().replace("resize_us=20", "resize_us=-20"),
             trace().replace("output=640x360", "output=3840x2160"),
@@ -70,7 +78,8 @@ class PngPaired(unittest.TestCase):
                 (root / variant).write_bytes(variant.encode())
             def sample(w, h):
                 return {"ms": 50, "output": [w, h], "decode_us": 10,
-                        "resize_us": 20, "decode_resize_us": 30}
+                        "resize_us": 20, "decode_resize_us": 30,
+                        **{name + "_us": 100 for name in paired.INTERVALS}}
             valid = [sample(768, 432)] * 3
             with patch.object(paired, "receipt", return_value=valid):
                 summary = paired.summary(root)
@@ -79,6 +88,8 @@ class PngPaired(unittest.TestCase):
                 self.assertEqual(v["n"], 6)
                 self.assertEqual(v["decode_ms"], {"p50": .01, "p95": .01})
                 self.assertEqual(v["resize_ms"], {"p50": .02, "p95": .02})
+                for stage in paired.INTERVALS:
+                    self.assertEqual(v[stage + "_ms"], {"p50": .1, "p95": .1})
             for wrong in ([sample(480, 270)] * 3, [sample(769, 432)] * 3):
                 with patch.object(paired, "receipt", return_value=wrong):
                     with self.assertRaises(ValueError):

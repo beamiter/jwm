@@ -58,25 +58,40 @@ def fixture(root, layout):
     }, indent=2) + "\n")
 
 
-TRACE = re.compile(r"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=\d+\s*(.*)")
+TRACE = re.compile(r"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=(\d+)\s*(.*)")
 
+
+# All timestamps below belong to the same request and monotonic origin.
+# Do not subtract the external pixel observer's clock from this trace to
+# attribute a GPU, GTK or scheduling duration.
+TIMELINE = ("queued", "worker_start", "read_end", "decode_end", "worker_end",
+            "main_received", "bound", "before_paint", "after_paint")
+INTERVALS = {
+    "queue_to_worker": ("queued", "worker_start"),
+    "worker": ("worker_start", "worker_end"),
+    "worker_to_main": ("worker_end", "main_received"),
+    "main_to_bound": ("main_received", "bound"),
+    "bound_to_before_paint": ("bound", "before_paint"),
+    "paint": ("before_paint", "after_paint"),
+    "queued_to_after_paint": ("queued", "after_paint"),
+}
 
 def first_decode(trace):
     events = [m.groups() for line in trace.splitlines() if (m := TRACE.fullmatch(line))]
     # The first bound raster is the initial large image. Reject a cached or
     # full-size decode, rather than counting a different path as the optimization.
-    request = next((rid for rid, phase, _ in events if phase == "bound"), None)
-    scoped = [(phase, detail) for rid, phase, detail in events if rid == request]
-    phases = [phase for phase, _ in scoped]
-    for phase in ("read_end", "decode_end", "bound", "after_paint"):
+    request = next((rid for rid, phase, _, _ in events if phase == "bound"), None)
+    scoped = [(phase, int(us), detail) for rid, phase, us, detail in events if rid == request]
+    phases = [phase for phase, _, _ in scoped]
+    for phase in TIMELINE:
         if phases.count(phase) != 1:
             raise ValueError(f"missing or ambiguous initial {phase}")
     if any(phase in phases for phase in ("cache_hit", "disk_cache_hit", "prefetch_hit")):
         raise ValueError("initial raster was cached or prefetched")
-    if [phases.index(p) for p in ("read_end", "decode_end", "bound", "after_paint")] != sorted(
-            phases.index(p) for p in ("read_end", "decode_end", "bound", "after_paint")):
+    positions = [phases.index(p) for p in TIMELINE]
+    if positions != sorted(positions):
         raise ValueError("initial raster phases out of order")
-    fields = dict(re.findall(r"(\w+)=([^\s]+)", next(d for p, d in scoped if p == "decode_end")))
+    fields = dict(re.findall(r"(\w+)=([^\s]+)", next(d for p, _, d in scoped if p == "decode_end")))
     if fields.get("backend") != "png" or fields.get("source") != "3840x2160":
         raise ValueError("wrong PNG source or backend")
     w, h = map(int, fields["output"].split("x"))
@@ -85,8 +100,14 @@ def first_decode(trace):
     decode, resize = int(fields["decode_us"]), int(fields["resize_us"])
     if decode < 0 or resize < 0:
         raise ValueError("negative stage latency")
+    timestamps = {phase: us for phase, us, _ in scoped if phase in TIMELINE}
+    values = [timestamps[p] for p in TIMELINE]
+    if values != sorted(values):
+        raise ValueError("initial raster timestamps out of order")
+    intervals = {name + "_us": timestamps[end] - timestamps[start]
+                 for name, (start, end) in INTERVALS.items()}
     return {"output": [w, h], "decode_us": decode, "resize_us": resize,
-            "decode_resize_us": decode + resize}
+            "decode_resize_us": decode + resize, **intervals}
 
 
 def receipt(report, manifest, binary_sha, layout):
@@ -149,7 +170,7 @@ def summary(root):
                 "n": len(times), "p50_ms": statistics.median(times),
                 "p95_ms": times[math.ceil(.95 * len(times)) - 1], "samples": samples,
             }
-            for stage in ("decode", "resize"):
+            for stage in ("decode", "resize", *INTERVALS):
                 values = sorted(row[f"{stage}_us"] / 1000 for row in samples)
                 result[layout][variant][f"{stage}_ms"] = {
                     "p50": statistics.median(values),
