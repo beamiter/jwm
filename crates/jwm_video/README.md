@@ -318,13 +318,20 @@ file identity, decoder timeline and screenshot guards remain in force. Existing
 modal dialogs keep their keyboard context. Up/Down selects a result, Return
 activates it, and Escape closes the palette without acting.
 
+Use **Ctrl+O** to open a local video, **Ctrl+L** to enter a network URL or
+**Ctrl+P** to play or pause. The URL dialog waits for **Open** before connecting.
+These shortcuts follow the same availability rules as the buttons and leave
+text fields, menus and modal dialogs in control of the keyboard. In the palette,
+try `key:any` to list available shortcuts, `快捷键：有 暂停视频` to find play/pause
+or `key:none next frame` while paused to find the frame-step command.
+
 ```sh
 python3 crates/jwm_video/tests/gtk-palette.py --binary /path/to/jwm-video
 ```
 
-The owned-display gate uses real Ctrl+K, typed queries, Return and Escape. It
-checks pause and native frame-step results, unavailable frame commands during
-playback, chooser/modal behavior, history and clean Quit.
+The owned-display gate uses real keyboard shortcuts, typed queries, Return and
+Escape. It checks pause and native frame-step results, unavailable frame commands
+during playback, text editing, both open dialogs, history and clean Quit.
 
 Native subtitle timing uses **Subtitle delay (s)**, with a validated −60 to +60
 second range and millisecond display precision. Positive values show cues later.

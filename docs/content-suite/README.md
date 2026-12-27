@@ -16,9 +16,13 @@ Files、Knowledge、Music 和 Video 使用同一套 [GTK 命令面板](../../cra
 
 输入 `key:any` 或 `快捷键：有` 查看标有快捷键的结果，输入 `key:none` 或 `快捷键：无` 查找其余结果。
 空格后可以继续加关键词，例如 Files 的 `key:none bookmark` 或 Music 的 `快捷键：无 均衡器`。
-每次只用一个快捷键筛选条件。Video 当前没有标注快捷键，`key:none` 会保留全部可用操作。
+每次只用一个快捷键筛选条件。
 
-在 Files、Knowledge 和 Music 中，输入 `key:Ctrl` 查看使用 Ctrl 的操作。
+Video 中按 **Ctrl+O** 打开本地视频，按 **Ctrl+L** 输入网络地址，按 **Ctrl+P** 播放或暂停。
+编辑输入框、使用菜单或打开模态对话框时，这三个快捷键不会触发播放器操作。
+在命令面板输入 `快捷键：有 暂停视频` 可找到播放和暂停操作，暂停后输入 `快捷键：无 下一帧` 可找到逐帧播放。
+
+在 Files、Knowledge、Music 和 Video 中，输入 `key:Ctrl` 查看使用 Ctrl 的操作。
 例如 `key:Ctrl+Shift folder` 查找带有这两个修饰键的文件夹命令。`快捷键：Ｃｔｒｌ＋回车` 精确匹配 **Ctrl+Enter**，不会包含 **Ctrl+Shift+Enter**。
 修饰键可交换顺序，也可使用 `Control` 或 `Return`。请将筛选条件放在开头，组合键内部不加空格。输入到 `key:` 或 `key:Ctrl+` 时没有可执行项。
 重复条件或未输入完整的组合键时，按 **Enter** 会保持面板打开。

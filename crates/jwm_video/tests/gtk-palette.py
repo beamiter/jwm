@@ -50,7 +50,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-palette-") as temporary:
     def wait(predicate):
         until=time.monotonic()+12
         while time.monotonic()<until:
-            assert process.poll() is None,"Video exited early"
+            if process.poll() is not None:
+                log.flush();log.seek(0)
+                raise AssertionError(f"Video exited early ({process.returncode})\n{log.read()}")
             for _ in range(100):
                 if not GLib.MainContext.default().pending():break
                 GLib.MainContext.default().iteration(False)
@@ -68,24 +70,45 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-palette-") as temporary:
             except Exception:pass
         return [node for node in found if node.get_process_id()==process.pid]
     def key(*keys):subprocess.run(["xdotool","key","--clearmodifiers",*keys],check=True)
+    def focused(role):
+        return any(n.getRole()==role and n.getState().contains(pyatspi.STATE_FOCUSED) for n in nodes())
+    def focus(title):
+        window=wait(lambda:windows(title))[0]
+        subprocess.run(["xdotool","windowfocus","--sync",window],check=True)
+        return window
     def palette():
-        main=wait(lambda:windows("^JWM Video$"))[0]
-        subprocess.run(["xdotool","windowfocus","--sync",main],check=True);key("ctrl+k")
-        dialog=wait(lambda:windows("Command palette|Commands|命令"))[0]
-        subprocess.run(["xdotool","windowfocus","--sync",dialog],check=True)
-        return dialog
+        focus("^JWM Video$");key("ctrl+k")
+        return focus("Command palette|Commands|命令")
     def choose(query):
         palette();subprocess.run(["xdotool","type","--clearmodifiers",query],check=True);key("Return")
     try:
         wait(lambda:value("PlaybackStatus")=="Playing")
         palette();subprocess.run(["xdotool","type","--clearmodifiers","next frame"],check=True)
         wait(lambda:any(node.name=="No matching commands" for node in nodes()));key("Escape");wait(lambda:not windows("Command palette|Commands|命令"))
-        choose("play / pause video");wait(lambda:value("PlaybackStatus")=="Paused")
-        wait(lambda:any(node.name=="Next frame" and node.getRoleName()=="push button" and node.getState().contains(pyatspi.STATE_SENSITIVE) for node in nodes()))
-        before=value("Position");choose("next frame");wait(lambda:value("Position")>before+15_000);assert value("PlaybackStatus")=="Paused"
+        choose("key:ctrl+p");wait(lambda:value("PlaybackStatus")=="Paused")
+        wait(lambda:any(node.name=="Next frame" and node.getRole()==pyatspi.ROLE_PUSH_BUTTON and node.getState().contains(pyatspi.STATE_SENSITIVE) for node in nodes()))
+        before=value("Position");choose("key:none next frame");wait(lambda:value("Position")>before+15_000);assert value("PlaybackStatus")=="Paused"
         held=value("Position");palette();subprocess.run(["xdotool","type","--clearmodifiers","playback history"],check=True);key("Escape")
         wait(lambda:not windows("Command palette|Commands|命令"));assert not windows("^Playback history$") and value("Position")==held
-        choose("open video");dialog=wait(lambda:windows("^Open video$"))[0];subprocess.run(["xdotool","windowfocus","--sync",dialog],check=True);key("ctrl+k");time.sleep(.15)
+        focus("^JWM Video$");key("alt+s")
+        wait(lambda:focused(pyatspi.ROLE_SPIN_BUTTON))
+        key("ctrl+p","ctrl+o","ctrl+l","Tab")
+        wait(lambda:focused(pyatspi.ROLE_PUSH_BUTTON))
+        assert not windows("^Open (network )?video$") and value("PlaybackStatus")=="Paused"
+        key("ctrl+p");wait(lambda:value("PlaybackStatus")=="Playing")
+        key("ctrl+p");wait(lambda:value("PlaybackStatus")=="Paused")
+        # Move from subtitle delay through Load subtitles to the track selector.
+        key("alt+d","shift+Tab","shift+Tab")
+        wait(lambda:focused(pyatspi.ROLE_TOGGLE_BUTTON))
+        key("alt+Down");wait(lambda:not focused(pyatspi.ROLE_TOGGLE_BUTTON))
+        key("ctrl+p","ctrl+o","ctrl+l","Escape")
+        wait(lambda:focused(pyatspi.ROLE_TOGGLE_BUTTON))
+        assert not windows("^Open (network )?video$") and value("PlaybackStatus")=="Paused"
+        key("ctrl+l");focus("^Open network video$");key("ctrl+p","Escape")
+        wait(lambda:not windows("^Open network video$"));assert value("PlaybackStatus")=="Paused"
+        focus("^JWM Video$");key("ctrl+o");focus("^Open video$");key("Escape")
+        wait(lambda:not windows("^Open video$"))
+        choose("open video");focus("^Open video$");key("ctrl+k");time.sleep(.15)
         assert not windows("Command palette|Commands|命令"),"palette must not steal a native modal context"
         key("Escape");wait(lambda:not windows("^Open video$"))
         palette();subprocess.run(["xdotool","type","--clearmodifiers","playback"],check=True);key("Down","Return")
@@ -93,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-palette-") as temporary:
         palette();subprocess.run(["xdotool","type","--clearmodifiers","playback"],check=True);key("Down","Up","Return")
         wait(lambda:windows("^Playback history$"))
         call("org.mpris.MediaPlayer2","Quit");code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f"Video exit {code}\n"+log.read()
-        print("PASS Video Ctrl+K/type/Return pauses and steps real playback; Escape cancels; Open routes native chooser; modal Ctrl+K stays native; shared-query Down/Up selects information/history; clean Quit")
+        print("PASS Video Ctrl+K key filters pause and step real playback, Ctrl+P toggles playback, Ctrl+O/L open the local and network dialogs, editors, menus and dialogs retain keyboard focus, history and clean Quit")
     finally:
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         log.close()
