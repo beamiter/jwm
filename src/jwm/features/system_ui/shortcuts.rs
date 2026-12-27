@@ -1,4 +1,5 @@
 //! The guide describes configured bindings without ever dispatching them.
+use super::super::search_terms::{self, lowercase_key};
 use super::SystemUiState;
 use crate::backend::api::{ShortcutRow, ShortcutScope};
 use crate::backend::compositor_common::system_ui_panel::ShortcutLayout;
@@ -312,8 +313,10 @@ fn canonical(key: &str) -> &str {
 
 // A complete combination is an exact lookup. In particular Alt+R must not
 // suggest Ctrl+Alt+R. Each half of a leader sequence is independently searchable.
-fn combination(step: &str, words: &[&str]) -> bool {
-    let query = words[0];
+fn combination(step: &str, query: &str, following: &[&str]) -> bool {
+    if !query.contains('+') {
+        return canonical(step) == canonical(query);
+    }
     let Some((modifiers, key)) = step.rsplit_once('+') else {
         return false;
     };
@@ -340,19 +343,74 @@ fn combination(step: &str, words: &[&str]) -> bool {
     if let Some(last) = key.strip_prefix("[1-").and_then(|s| s.strip_suffix(']')) {
         return suffix == key || (suffix.len() == 1 && ("1"..=last).contains(&suffix));
     }
-    // Multiword keycaps such as "Volume up" must match as a unit.
+    // Quoted keycaps include the entire name. In a plain search the rest
+    // of a multiword keycap such as "Volume up" comes from following words.
+    if canonical(key) == canonical(suffix) {
+        return true;
+    }
     let mut name = key.split_whitespace();
     name.next()
         .is_some_and(|first| canonical(first) == canonical(suffix))
         && name
             .enumerate()
-            .all(|(index, part)| words.get(index + 1) == Some(&part))
+            .all(|(index, part)| following.get(index) == Some(&part))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Key,
+    Action,
+}
+
+fn field(name: &str) -> Option<Field> {
+    match name {
+        "key" | "按键" | "快捷键" => Some(Field::Key),
+        "action" | "动作" | "操作" => Some(Field::Action),
+        _ => None,
+    }
+}
+
+// Use the same exact chord rules for ranked words and mandatory filters.
+// A failed combination must never fall back to a substring of a longer one.
+fn binding(keys: [&str; 2], word: &str, following: &[&str]) -> Option<bool> {
+    if word.contains('+') && !word.starts_with('+') {
+        return Some(keys.iter().any(|keys| {
+            if let Some((first, second)) = word.split_once(" then ") {
+                keys.split_once(" then ").is_some_and(|(leader, next)| {
+                    combination(leader, first, &[]) && combination(next, second, &[])
+                })
+            } else {
+                keys.split(" then ")
+                    .any(|step| combination(step, word, following))
+            }
+        }));
+    }
+    if matches!(canonical(word), "alt" | "ctrl" | "shift" | "super") {
+        return Some(keys.iter().any(|keys| {
+            keys.split(" then ")
+                .flat_map(|step| step.split('+'))
+                .any(|k| canonical(k) == canonical(word))
+        }));
+    }
+    None
 }
 
 pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
-    let query = query.to_lowercase().replace(" + ", "+");
-    let words: Vec<_> = query.split_whitespace().collect();
-    if words.is_empty() {
+    let query = lowercase_key(query).replace('＋', "+").replace(" + ", "+");
+    let mut filters = Vec::new();
+    let Some(ranked) = search_terms::ranked(&query, field, |term| {
+        if term.field != Some(Field::Action)
+            && (term.value.starts_with('+') || term.value.contains("++"))
+        {
+            return None;
+        }
+        filters.push(term);
+        Some(())
+    }) else {
+        return Vec::new();
+    };
+    let words: Vec<_> = ranked.split_whitespace().collect();
+    if words.is_empty() && filters.is_empty() {
         return (0..lines.len()).collect();
     }
     let mut scored: Vec<_> = lines
@@ -360,39 +418,41 @@ pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, line)| {
             let display = line.display();
-            let keys = display.keys.to_lowercase();
-            // Do not match across fields. For example "record" used to
-            // match pieces of "Control" and "clipboard" across both labels.
-            let fields = [
-                line.keys.to_lowercase(),
-                line.action.to_lowercase(),
-                display.action.to_lowercase(),
+            let keys = [lowercase_key(&line.keys), lowercase_key(&display.keys)];
+            let keys = keys.each_ref().map(String::as_str);
+            let actions = [lowercase_key(&line.action), lowercase_key(&display.action)];
+            let actions = [
+                actions[0].as_str(),
+                actions[1].as_str(),
+                aliases(&line.action),
             ];
+
+            for term in &filters {
+                let word = term.value;
+                let action = || actions.iter().any(|s| s.contains(word));
+                let found = if term.field == Some(Field::Action) {
+                    action()
+                } else {
+                    binding(keys, word, &[]).unwrap_or_else(|| {
+                        keys.iter().any(|s| s.contains(word)) || (term.field.is_none() && action())
+                    })
+                };
+                if found == term.excluded {
+                    return None;
+                }
+            }
             // Compare the weakest term, avoiding overflow from the launcher's
             // very high scores for literal substrings.
             let mut score = usize::MAX;
             for (index, &word) in words.iter().enumerate() {
-                if word.contains('+') && !word.starts_with('+') {
-                    if !keys
-                        .split(" then ")
-                        .chain(fields[0].split(" then "))
-                        .any(|step| combination(step, &words[index..]))
-                    {
-                        return None;
-                    }
-                } else if matches!(canonical(word), "alt" | "ctrl" | "shift" | "super") {
-                    if !keys
-                        .split(" then ")
-                        .flat_map(|step| step.split('+'))
-                        .any(|k| k == canonical(word))
-                    {
+                if let Some(found) = binding(keys, word, &words[index + 1..]) {
+                    if !found {
                         return None;
                     }
                 } else {
-                    let best = fields
-                        .iter()
-                        .map(String::as_str)
-                        .chain([keys.as_str(), aliases(&line.action)])
+                    let best = keys
+                        .into_iter()
+                        .chain(actions)
                         // Keep fuzzy single-term search. Each term of a compound
                         // query has to appear in at least one field.
                         .filter(|field| words.len() == 1 || field.contains(word))
@@ -488,6 +548,71 @@ mod tests {
     }
 
     #[test]
+    fn phrases_and_exclusions_use_one_field_and_keep_plain_word_ranking() {
+        let rows = [
+            row("Mod1+Control+r", "toggle_recording"),
+            row("Control+r", "toggle_audio_recording"),
+            row("3f left", "custom_swipe"),
+            row("Control+e", "spawn cafe\u{301}"),
+        ];
+        assert_eq!(search(&rows, r#""stop screen" -audio"#), vec![0]);
+        assert!(search(&rows, r#""stop recording""#).is_empty());
+        assert!(search(&rows, r#""left custom""#).is_empty());
+        assert_eq!(search(&rows, "录屏 －操作：录音"), vec![0]);
+        assert_eq!(search(&rows, "操作：“stop audio” －按键：Alt"), vec![1]);
+        assert_eq!(search(&rows, "key:ctrl -\"screen recording\""), vec![1, 3]);
+        assert_eq!(search(&rows, "action:café"), vec![3]);
+        assert_eq!(search(&rows, "scrrec key:ctrl"), vec![0]);
+        assert!(search(&rows, "action:scrrec").is_empty());
+        assert_eq!(search(&rows, "-scrrec"), vec![0, 1, 2, 3]);
+        assert_eq!(search(&rows, "record -missing"), search(&rows, "record"));
+    }
+
+    #[test]
+    fn field_filters_share_exact_chords_aliases_and_leader_order() {
+        let rows = [
+            row("Control+s", "spawn editor"),
+            row("Control+Shift+s", "spawn editor"),
+            row("Mod4+x then Control+s", "spawn editor"),
+            row("Control+XF86AudioRaiseVolume", "volume_adjust"),
+            row("Mod1+[1-5]", "view tag 1-5"),
+            row("Mod1+minus", "spawn editor"),
+            row("3f left", "loopview previous"),
+        ];
+        assert_eq!(search(&rows, "快捷键：Ctrl＋S 动作：editor"), vec![0, 2]);
+        assert_eq!(search(&rows, "key:ctrl+ -\"Control+S\""), vec![1, 3]);
+        assert_eq!(search(&rows, r#"key:"win+x then ctrl+s""#), vec![2]);
+        assert!(search(&rows, r#""ctrl+s then super+x""#).is_empty());
+        assert_eq!(search(&rows, "key:ctrl+s -key:super+x"), vec![0]);
+        assert_eq!(search(&rows, "key:“Ctrl + Volume up”"), vec![3]);
+        assert!(search(&rows, "key:“Ctrl+Volume up extra”").is_empty());
+        assert_eq!(search(&rows, "key:Alt+5"), vec![4]);
+        assert_eq!(search(&rows, "key:alt+-"), vec![5]);
+        assert_eq!(search(&rows, "key:\"swipe left\" action:工作区"), vec![6]);
+        assert!(search(&rows, "action:swipe").is_empty());
+        assert!(search(&rows, "key:editor").is_empty());
+    }
+
+    #[test]
+    fn unfinished_shortcut_filters_show_no_rows() {
+        let rows = [row("Control+v", "clipboard_picker")];
+        for query in [
+            "clipboard -",
+            "－",
+            "key:",
+            "-操作：",
+            "action:\"\"",
+            "key:\"ctrl+v",
+            "剪贴板 －“历史",
+            "-key:ctrl++x",
+            "-key:+",
+            "key:ctrl -key:control",
+        ] {
+            assert!(search(&rows, query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
     fn workspace_search_is_discoverable_in_both_languages() {
         let rows = [row("Mod1+o", "toggle_tags_overview")];
         for query in ["find window", "工作区 聚焦窗口", "查找窗口"] {
@@ -515,6 +640,8 @@ mod tests {
             ("cycle workspaces", 2),
             ("loopview", 2),
             ("下一个工作区", 1),
+            ("key:swipe -action:下一个", 1),
+            ("按键：“swipe left” －操作：下一个", 1),
         ] {
             guide.clear_search_query();
             for c in query.chars() {
@@ -539,13 +666,14 @@ mod tests {
         assert!(guide.page_selection(1));
         assert!(!guide.set_shortcut_scope(Windows));
         assert_eq!(guide.overlay_parts().scroll.unwrap().first, page.visible);
-        for c in "剪贴板".chars() {
+        let query = r#"action:"clipboard history" -key:shift"#;
+        for c in query.chars() {
             guide.push_char(c);
         }
         assert!(guide.overlay_parts().scroll.is_none());
         assert_eq!(guide.shortcut_rows()[0].action, "No matches in Windows");
         assert!(guide.set_shortcut_scope(Apps));
-        assert_eq!(guide.search_query(), Some("剪贴板"));
+        assert_eq!(guide.search_query(), Some(query));
         assert_eq!(guide.shortcut_rows()[0].keys, "Alt+Ctrl+V");
         assert_eq!(guide.overlay_parts().title, "Apps  ·  1 of 1");
         assert_eq!(guide.clone().shortcut_scope(), Some(Apps));

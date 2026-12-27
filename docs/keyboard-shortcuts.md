@@ -12,6 +12,9 @@ the guide open. To use a shortcut, close the guide with **Esc** first.
 | `alt+1` | A binding for the first workspace if Alt is your workspace modifier |
 | `super+` | Combinations that include Super |
 | `swipe left` | Configured leftward swipes |
+| `"screen recording" -key:print` | Screen recording shortcuts without the Print key |
+| `action:recording -"screen recording"` | Recording actions other than starting or stopping a screen recording |
+| `快捷键：Ctrl＋Alt＋V 操作：剪贴板` | The clipboard action bound to Ctrl+Alt+V |
 | `show_keybindings` | The guide's own configured shortcut |
 
 ## Browse shortcut groups
@@ -42,11 +45,25 @@ several words, each must appear in the action, keys or search aliases.
 For example, `audio recording` narrows the list to actions containing both
 words.
 
+Use `key:` (`按键：` or `快捷键：`) to search the keys or swipe label.
+Use `action:` (`操作：` or `动作：`) to search the action label, configured
+name or aliases. Put quotes around words that must appear together in one
+field, as in `key:"swipe left"`. Prefix a term with `-` to leave out its
+matches. For example, `操作：录屏 －按键：Print` leaves the default
+**Alt+Ctrl+R** binding.
+
+Quotes, exclusions and field filters use literal text or a key combination.
+A single ordinary word still supports fuzzy search alongside these filters.
+A missing field value, lone minus or unclosed quote gives no results until
+you finish typing. Use `key:minus` to look for the minus key itself.
+
 The guide uses the active configuration, including custom bindings,
 fallbacks for older configurations, generated workspace keys, leader
 sequences and swipe gestures. `Mod1` and `Alt` refer to the
 same modifier. So do `Mod4`, `Super` and `Win`. For a two-step sequence,
-search either combination and read the steps in order across **then**.
+search either combination or quote the whole sequence in order, for example
+`key:"Win+X then Ctrl+S"`. Quote multiword key names inside a filter, as
+in `key:“Ctrl+Volume up”`.
 
 Use **Up** and **Down** to scroll a row, **Page Up** and **Page Down** for
 a page, and **Home** and **End** for the first and last pages. The page
