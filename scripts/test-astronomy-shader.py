@@ -1079,7 +1079,7 @@ for es in (False,True):
  # A density gradient in an otherwise identical deck should change the
  # incidence on its sunward face. Keep the solar offset below one texel
  # to isolate it from the separate low-angle shadow probe above.
- def face_probe(axis,longitude):
+ def face_probe(axis,longitude,height=1):
   patch=Image.new('L',clouds.size,160)
   if axis=='south':
    patch.paste(32,(0,510,2048,511))
@@ -1102,16 +1102,39 @@ for es in (False,True):
  south_face=face_probe('south',0)
  assert all(a+6<b for a,b in [east_face,seam_face,south_face]),('cloud normal',east_face,seam_face,south_face)
  assert max(abs(a-b) for a,b in zip(east_face,seam_face))<=1,('cloud slope seam',east_face,seam_face)
+ # A raised face can still catch sunlight at sunset, but not after the
+ # entire deck has entered the Earth's shadow.
+ sunset=face_probe('east',0,0)
+ shadow=face_probe('east',0,-.09)
+ assert sunset[0]+6<sunset[1] and abs(shadow[0]-shadow[1])<=1,('cloud sunset relief',sunset,shadow)
+ # At noon the densest banks must retain distinguishable highlights.
+ def noon_cloud(cover):
+  change_layers(Image.new('RGBA',(1,1),(cover,128,128,255)))
+  frame,_=layout_image(161,161,[(0,0,161,161)],repair=(77,77,8,8),earth_latitude=0,
+                       earth_longitude=0,body_zoom=8,frozen_sun=(0,0,1),sky_enabled=False)
+  return frame.getpixel((80,80))[0]
+ highlights=[noon_cloud(c) for c in (200,220,255)]
+ assert 210<highlights[0]<highlights[1]<highlights[2]<255,('cloud highlight clipping',highlights)
  # The cloud shell extends ~3.88 pixels above the surface at radius 1764.
  # Compare a ray one pixel above the ground with one above the cloud top.
- def sky_cloud(cover):
-  change_layers(Image.new('RGBA',(1,1),(cover,128,128,255)))
+ def sky_cloud(zoom=8):
   frame,_=layout_image(3601,525,[(0,0,3601,525)],repair=(3560,260,12,6),earth_latitude=0,
-                       earth_longitude=0,body_zoom=8,frozen_sun=(1,0,.2),sky_enabled=False)
-  return [frame.getpixel((3564+x,262))[0] for x in (1,2,5)]
- clear_sky,overcast=sky_cloud(0),sky_cloud(255)
+                       earth_longitude=0,body_zoom=zoom,frozen_sun=(1,0,.2),sky_enabled=False)
+  return [frame.getpixel((3564+x,262))[0] for x in (0,1,2,5)]
+ change_layers(Image.new('RGBA',(1,1),(0,128,128,255)))
+ clear_sky=sky_cloud()[1:]
+ change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
+ overcast=sky_cloud()[1:]
  assert min(overcast[:2])>max(clear_sky[:2])+50 and clear_sky[2]==overcast[2],('cloud shell altitude',clear_sky,overcast)
- results[kind]['cloud_faces']={'east':east_face,'seam':seam_face,'south':south_face,'sky':clear_sky,'deck':overcast}
+ # Move a narrow bank across the inner shell tangent by 0.006 pixels.
+ # A discontinuous texture footprint jumps mip levels at this boundary.
+ bank=Image.new('RGBA',clouds.size,(0,128,128,255))
+ bank.paste((255,128,128,255),(1514,0,1518,1024))
+ change_layers(bank)
+ tangent=[sky_cloud((1764+d)/(220.5*1.00032))[0] for d in (-.003,.003)]
+ assert min(tangent)>clear_sky[0]+25 and abs(tangent[0]-tangent[1])<8,('cloud base shimmer',tangent)
+ results[kind]['cloud_faces']={'east':east_face,'seam':seam_face,'south':south_face,'sky':clear_sky,'deck':overcast,
+   'sunset':sunset,'shadow':shadow,'noon':highlights,'tangent':tangent}
 
  textures['earth']=earth_texture
  change_layers(clouds)
