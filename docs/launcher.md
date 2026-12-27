@@ -428,6 +428,12 @@ unfinished minutes such as `5:3pm` leave the clipboard unchanged.
 
 Omit the date for today in the starting city, or use `today`, `tomorrow`
 or `yesterday` (`今天`, `明天`, `昨天`). Try `时间：明天 09:00 北京到纽约`.
+You can also use a [weekday or ISO week date](#calendar-dates).
+For example, `time: next Fri 5pm London to Tokyo` uses Friday of the
+next Monday–Sunday week in London. Try `时间：下周五 下午５点 伦敦到东京`
+or `time: 2026-W29-2 5:30pm Beijing to Tokyo`. A scheduled meeting
+takes one date before the time. Use the date calculator to shift it first.
+
 Use `to`, `->`, `→`, `到` or `至` between places. Without a time,
 `time: London to Sydney` compares the two cities at the current instant.
 
@@ -490,6 +496,11 @@ date or count the days between two dates. Use `today`, `tomorrow` or
 
 | Query | Text copied with Enter |
 | --- | --- |
+| `date: 2020-W53-5` | `2021-01-01` |
+| `日期：本周一到下周五` | `11` |
+| `date: this Mon to next Fri -1wd` | `10` |
+| `date: 2024-01-31 +1mo +1wd` | `2024-03-01` |
+| `日期：２０２４－０１－３１加１个季度` | `2024-04-30` |
 | `date: 2026-09-01 + 2 weeks` | `2026-09-15` |
 | `日期：２０２４－０３－０７减１个星期` | `2024-02-29` |
 | `日期：２０２４－０３－０１减１天` | `2024-02-29` |
@@ -500,15 +511,30 @@ date or count the days between two dates. Use `today`, `tomorrow` or
 | `date: 2026-09-01 to 2026-10-01` | `30` |
 | `日期：明天到今天` | `-1` |
 
-Use `+` or `-` (`加`, `减`) with a whole number and one unit. Full-width
-digits, operators and letters work too.
+Use `last`, `this` or `next` with a full weekday name or a three-letter
+abbreviation, as in `last Saturday` or `this Wed`. Weeks start on Monday.
+On Tuesday, `this Fri` is three days away and `next Fri` is ten days away.
+In Chinese, try `上周六`, `本周三`, `下星期五` or `周日`. Without a prefix,
+`周日` means Sunday of this week.
+
+For an ISO week date, use `YYYY-Www-D` with a two-digit week number and
+a weekday from 1 (Monday) through 7 (Sunday). The week year can differ
+from the calendar year, as in the [calendar's week view](calendar.md#select-a-whole-week).
+An invalid week number shows a hint and disables copying.
+
+For each shift, enter `+` or `-` (`加`, `减`), a whole number and a unit.
+Full-width digits, operators and letters work too. Shifts apply from
+left to right. For example, `2024-01-31 +1mo +1mo` goes through February 29
+and lands on March 29. A single `+2mo` reaches March 31 directly.
 
 - **Days and weeks** accept `d`, `day`, `days`, `天`, `日` and
   `w`, `week`, `weeks`, `周`, `星期`, `个星期`.
 - **Months and years** accept `mo`, `month`, `months`, `月`, `个月` and
   `y`, `yr`, `year`, `years`, `年`. The result keeps the day of the month
-  when possible. January 31 plus one month lands on the last day of
-  February. Adding two months to January 31 lands on March 31.
+  when possible and otherwise uses the last day of the destination month.
+- **Quarters** accept `q`, `quarter`, `quarters`, `季度` and `个季度`.
+  One quarter shifts a date by three months. To select the entire quarter,
+  use [Q in the calendar](calendar.md#select-a-whole-month-or-quarter).
 - **Weekdays** accept `wd`, `工作日`, `个工作日` and the singular or plural forms
   of `weekday`, `workday` and `business day`. Counting starts after or before
   the given date. From Saturday or Sunday, adding one weekday gives Monday and
@@ -516,8 +542,9 @@ digits, operators and letters work too.
   Monday through Friday count, including public holidays. Weekend
   make-up workdays are skipped.
 
-For a range, put `to` between spaces, or use `到` or `至`. The result counts
-calendar days from the first date to the second, so identical dates give zero and an
+For a range, put `to` between spaces, or use `到` or `至`. You can shift
+either or both dates before counting. The result counts calendar days
+from the first date to the second, so identical dates give zero and an
 earlier end date gives a negative number. A 23-hour or 25-hour day
 still counts as one day.
 

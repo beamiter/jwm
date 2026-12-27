@@ -869,6 +869,9 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("functions", "round(sqrt(3^2 + 4^2))"),
         ("function_units", "平方根（８１）米转厘米"),
         ("clock", "time: 2026-07-14 5:30pm Beijing to Tokyo"),
+        ("iso_week", "date: 2020-w53-5"),
+        ("date_steps", "date: 2024-01-31 +1mo +1wd"),
+        ("date_range", "日期：本周一到下周五减１个工作日"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

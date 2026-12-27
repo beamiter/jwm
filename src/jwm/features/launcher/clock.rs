@@ -182,18 +182,14 @@ impl Zone {
 
     fn resolve(
         &self,
-        date: Option<&str>,
+        date: Option<dates::DateSpec>,
         time: NaiveTime,
         now: DateTime<Utc>,
     ) -> Result<DateTime<FixedOffset>, &'static str> {
         let today = self.at(now).date_naive();
-        let date = if let Some(text) = date {
-            let (date, "") = dates::read_date(text, today)? else {
-                return Err(CLOCK);
-            };
-            date
-        } else {
-            today
+        let date = match date {
+            Some(spec) => spec.resolve(today)?,
+            None => today,
         };
         if !(1970..=2099).contains(&date.year()) {
             return Err(YEARS);
@@ -304,16 +300,17 @@ fn evaluate(
     let separators = [',', '、'];
     let (source, start, destinations) = if let Some((from, to)) = pair {
         let from = from.trim();
-        let (first, rest) = word(from);
-        let (date, clock) = if (first.starts_with(|c: char| c.is_ascii_digit())
-            && first.contains('-'))
-            || matches!(
-                first,
-                "today" | "tomorrow" | "yesterday" | "今天" | "明天" | "昨天"
-            ) {
-            (Some(first), rest)
-        } else {
-            (None, from)
+        let first = word(from).0;
+        let (date, clock) = match dates::read_date(from) {
+            Ok((date, tail)) => (Some(date), tail.strip_prefix(' ').ok_or(CLOCK)?),
+            // A malformed numeric date still needs a date hint. A time
+            // without a date and offsets such as UTC-05 remain valid.
+            Err(reason)
+                if first.starts_with(|c: char| c.is_ascii_digit()) && first.contains('-') =>
+            {
+                return Err(reason);
+            }
+            Err(_) => (None, from),
         };
         let (time, place) = read_clock(clock)?;
         let source = Zone::parse(place)?;
@@ -703,6 +700,52 @@ mod tests {
     }
 
     #[test]
+    fn week_queries_use_the_starting_city_even_across_a_monday_boundary() {
+        // It is Monday in Tokyo and still Sunday in London.
+        let now = Utc.with_ymd_and_hms(2024, 12, 29, 16, 30, 0).unwrap();
+        for (input, result) in [
+            ("this fri noon tokyo to utc", "2025-01-03 03:00"),
+            ("this fri noon london to utc", "2024-12-27 12:00"),
+            ("next monday 5pm london to utc", "2024-12-30 17:00"),
+            ("下周一 下午5点 东京到伦敦", "2025-01-06 08:00"),
+        ] {
+            let (QueryMode::WorldTime(answer), _) = evaluate(input, now, false).unwrap() else {
+                panic!("{input}")
+            };
+            assert_eq!(
+                answer.time.format("%F %H:%M").to_string(),
+                result,
+                "{input}"
+            );
+        }
+        assert_eq!(
+            value("time: 2026-W29-2 5:30pm Beijing to Tokyo"),
+            value("time: 2026-07-14 17:30 Beijing to Tokyo")
+        );
+        assert_eq!(
+            parse_for_panel("时间：２０２６－Ｗ２９－２ 下午５：３０ 北京到东京、伦敦"),
+            parse_for_panel("time: 2026-07-14 17:30 Beijing to Tokyo, London")
+        );
+    }
+
+    #[test]
+    fn invalid_dates_keep_the_same_hint_when_scheduling_a_meeting() {
+        for (text, hint) in [
+            ("2024-11-31", "Check the month and day"),
+            ("2021-W53-1", "Check the ISO week and weekday (1–7)"),
+        ] {
+            let expected = (QueryMode::CalculatorHint(hint), None);
+            assert_eq!(parse_for_panel(&format!("date: {text}")), expected);
+            for target in ["Tokyo", "Tokyo, Paris"] {
+                assert_eq!(
+                    parse_for_panel(&format!("time: {text} 5pm London to {target}")),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn marked_dst_gaps_and_repeated_hours_require_an_explicit_choice() {
         for (text, reason) in [
             (
@@ -769,6 +812,11 @@ mod tests {
             "上午5:30点 北京到东京",
             "5:30 am UTC+1pm to tokyo",
             "2024-11-31 11:23 utc to tokyo",
+            "2021-w53-1 5pm london to tokyo",
+            "2025-w10-7 2:30am new york to london",
+            "2025-w44-7 1:30am new york to london",
+            "this fr noon utc to london",
+            "上周一 东京到伦敦",
             "2025-03-09 02:30 new york to london",
             "2025-11-02 01:30 new york to london",
             "1969-06-01 00:00 utc to london",
