@@ -678,6 +678,26 @@ def run_case(binary, backend, work, children):
         "UTC 2026-01-03 09:15 +00:00 Tokyo 2026-01-03 18:15 +09:00 Paris"
     ), "meeting cities in query order")
 
+    # Civil day and week steps keep the source clock at 09:00 even
+    # across the 23-hour New York day. Reset and page back from a week.
+    for start, keys, expected in [
+        ("09:00", ("shift+Page_Down", "Home", "Page_Down"),
+         "New York 2026-03-08 09:00 -04:00 London 2026-03-08 13:00 +00:00 Tokyo"),
+        ("09:00", ("shift+Page_Down", "Page_Up"),
+         "New York 2026-03-13 09:00 -04:00 London 2026-03-13 13:00 +00:00 Tokyo"),
+        ("02:30", ("Page_Down",),
+         "New York 2026-03-07 02:30 -05:00 London 2026-03-07 07:30 +00:00 Tokyo"),
+    ]:
+        before = newest()
+        xdo("key", "alt+r")
+        wait(lambda: panel() == "launcher", "civil meeting")
+        xdo("type", "--clearmodifiers", "--delay", 30,
+            f"time: 2026-03-07 {start} New York to London, Tokyo")
+        xdo("key", *keys)
+        require(newest() == before, "meeting date adjustment copied before Enter")
+        xdo("key", "Return")
+        wait(lambda: not panel() and newest().startswith(expected), "meeting local date and DST")
+
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "color contrast")
     xdo("type", "--clearmodifiers", "--delay", 40, "contrast: #777 on #fff")

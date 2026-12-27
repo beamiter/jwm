@@ -222,6 +222,13 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("sqrt(3^2 + 4^2)", "5"),
         ("abs(-5)+round(2.5)", "8"),
         ("sqrt(81) m to cm", "900"),
+        ("max(2^3,min(10,6),-2)", "8"),
+        ("avg(10,20,30) min to s", "1200"),
+        ("sum(1e16,1,-1e16)", "1"),
+        ("100 Mbps to MB/s", "12.5"),
+        ("1 GiB at avg(80,120) Mbps to s", "85.89934592"),
+        ("8 Mbps for 1min30s to MB", "90"),
+        ("1 GB over 80s to Mbps", "100"),
         ("2*pi m to cm", "628.31853071796"),
         ("90 km/h to m/s", "25"),
         ("2^3 ft^3 to L", "226.534772736"),
@@ -242,13 +249,36 @@ mv "$HOME/args.tmp" "$HOME/args"
 
     key("alt+r")
     wait(lambda: panel() == "launcher", "invalid calculations")
-    for query in ("=1h30cm to s", "=sqrt(-1)^0", "=abs(42"):
+    for query in ("=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)", "=1 GB at 0 Mbps to s"):
         key("ctrl+u")
         type_text(query)
         key("Return")
         assert panel() == "launcher" and selection_owned(previous), query
     key("Escape")
     wait(lambda: not panel(), "dismiss invalid conversion")
+
+    # Match the parsed host even when a newer link mentions it in its path.
+    # An unfinished exclusion must not enable destructive or copy actions.
+    for url in [
+        "https://docs.example.test/help?topic=copy&utm_source=receipt#keys",
+        "https://example.test/help?utm_source=receipt",
+        "https://notexample.test/docs.example.test?utm_source=receipt",
+        "https://cdn.example.test/manual",
+    ]:
+        FIXTURE.command(ipc, "clipboard_record", {"text": url})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "site filter")
+    type_text("domain:example.test is:cleanable -host:")
+    before = copies()
+    key("Delete")
+    key("F1")
+    key("Return")
+    assert panel() == "clipboard_picker" and selection_owned(previous)
+    assert copies() == before
+    type_text("example.test")
+    key("F1")
+    previous = "https://docs.example.test/help?topic=copy#keys"
+    wait(lambda: not panel() and selection_owned(previous), "clean matching subdomain only")
 
     # Read the selection byte for byte, including CRLF and the absence
     # of a trailing newline when the last duplicate is removed.
