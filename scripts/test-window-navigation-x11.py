@@ -609,16 +609,32 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2025-03-09 02:30 New York to Tokyo")
     xdo("key", "Return")
     require(panel() == "launcher" and newest() == "2024-02-29", "DST gap changed clipboard")
+    for query_text in ("2025-11-02 1:30 AM New York", "2026-07-14 13pm UTC"):
+        xdo("key", "ctrl+u")
+        xdo("type", "--clearmodifiers", "--delay", 30, f"time: {query_text} to Tokyo")
+        xdo("key", "Return")
+        require(panel() == "launcher" and newest() == "2024-02-29", query_text)
     xdo("key", "ctrl+u")
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-07-14 17:30 Los Angeles to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2026-07-15 09:30 +09:00", "world clock across midnight")
 
+    for hour, expected in [
+        ("5:30 PM", "2026-01-04 02:30 +09:00"),
+        ("midnight", "2026-01-03 09:00 +09:00"),
+        ("12pm", "2026-01-03 21:00 +09:00"),
+    ]:
+        xdo("key", "alt+r")
+        wait(lambda: panel() == "launcher", "12-hour clock")
+        xdo("type", "--clearmodifiers", "--delay", 30, f"time: 2026-01-03 {hour} UTC to Tokyo")
+        xdo("key", "Return")
+        wait(lambda: not panel() and newest() == expected, hour)
+
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "meeting planner")
-    xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-01-03 9:00 UTC to Tokyo, Paris")
+    xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-01-03 9am UTC to Tokyo, Paris")
     xdo("key", "shift+Left", "Home", "Right")
-    require(newest() == "2026-07-15 09:30 +09:00", "time adjustment copied before Enter")
+    require(newest() == "2026-01-03 21:00 +09:00", "time adjustment copied before Enter")
     xdo("key", "Return")
     wait(lambda: not panel() and newest().startswith(
         "UTC 2026-01-03 09:15 +00:00 Tokyo 2026-01-03 18:15 +09:00 Paris"

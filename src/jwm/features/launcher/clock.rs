@@ -5,9 +5,9 @@ use crate::backend::api::ClockAnswer;
 use chrono::{DateTime, Datelike, FixedOffset, LocalResult, NaiveTime, TimeZone, Utc};
 use chrono_tz::{TZ_VARIANTS, Tz};
 
-const EXAMPLE: &str = "Try 09:00 London to Tokyo, Paris";
+const EXAMPLE: &str = "Try 5:30pm London to Tokyo, Paris";
 const ZONE: &str = "Use a city, IANA zone or UTC+05:30";
-const CLOCK: &str = "Use 24-hour time, e.g. 09:30";
+const CLOCK: &str = "Try 17:30, 5:30 pm, noon or midnight";
 const YEARS: &str = "Use a date from 1970 to 2099";
 
 pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<CalculationDetails>)> {
@@ -15,14 +15,15 @@ pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<Cal
     if query.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return Some((QueryMode::CalculatorHint("Time query too long"), None));
     }
-    let normalized: String = text
-        .chars()
-        .map(math_char)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let text = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut normalized = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.extend(word.chars().map(|c| math_char(c).to_ascii_lowercase()));
+    }
     Some(
-        evaluate(&text, Utc::now(), explain)
+        evaluate(&normalized, Utc::now(), explain)
             .unwrap_or_else(|reason| (QueryMode::CalculatorHint(reason), None)),
     )
 }
@@ -181,25 +182,22 @@ impl Zone {
 
     fn resolve(
         &self,
-        text: &str,
+        date: Option<&str>,
+        time: NaiveTime,
         now: DateTime<Utc>,
     ) -> Result<DateTime<FixedOffset>, &'static str> {
-        let snapshot = self.at(now);
-        if matches!(text, "" | "now" | "现在") {
-            return Ok(snapshot);
-        }
-        let today = snapshot.date_naive();
-        let (date, clock) = if text.contains(' ') {
-            let (date, tail) = dates::read_date(text, today)?;
-            (date, tail.strip_prefix(' ').ok_or(CLOCK)?)
+        let today = self.at(now).date_naive();
+        let date = if let Some(text) = date {
+            let (date, "") = dates::read_date(text, today)? else {
+                return Err(CLOCK);
+            };
+            date
         } else {
-            (today, text)
+            today
         };
         if !(1970..=2099).contains(&date.year()) {
             return Err(YEARS);
         }
-        let (hour, minute) = clock.split_once(':').and_then(read_pair).ok_or(CLOCK)?;
-        let time = NaiveTime::from_hms_opt(hour, minute, 0).ok_or(CLOCK)?;
         let local = date.and_time(time);
         let result = match self {
             Self::Named(zone, _) => zone.from_local_datetime(&local).map(|dt| dt.fixed_offset()),
@@ -211,6 +209,55 @@ impl Zone {
             LocalResult::Ambiguous(_, _) => Err("Repeated hour · specify UTC offset"),
         }
     }
+}
+
+fn word(text: &str) -> (&str, &str) {
+    text.split_once(' ').unwrap_or((text, ""))
+}
+
+/// Leave the source zone intact, including multiword names. A separate
+/// AM/PM must be a whole word so "9:30 America/New_York" stays 24-hour.
+fn read_clock(text: &str) -> Result<(Option<NaiveTime>, &str), &'static str> {
+    let (first, rest) = word(text);
+    let (raw, pm, place) = if let Some(tail) = text
+        .strip_prefix("上午")
+        .or_else(|| text.strip_prefix("下午"))
+    {
+        let (raw, place) = word(tail.trim_start());
+        let raw = match raw.strip_suffix(['点', '时']) {
+            Some(hour) if !hour.contains(':') => hour,
+            _ => raw,
+        };
+        (raw, Some(text.starts_with("下午")), place)
+    } else if matches!(first, "noon" | "中午" | "正午") {
+        ("12:00", None, rest)
+    } else if matches!(first, "midnight" | "午夜") {
+        ("00:00", None, rest)
+    } else if matches!(first, "now" | "现在") {
+        return Ok((None, rest));
+    } else if !first.starts_with(|c: char| c.is_ascii_digit()) {
+        return Ok((None, text));
+    } else if let Some(raw) = first
+        .strip_suffix("am")
+        .or_else(|| first.strip_suffix("pm"))
+    {
+        (raw, Some(first.ends_with("pm")), rest)
+    } else if let (marker @ ("am" | "pm"), place) = word(rest) {
+        (first, Some(marker == "pm"), place)
+    } else {
+        (first, None, rest)
+    };
+    // Only a 12-hour marker makes a missing minute field unambiguous.
+    let pair = raw.split_once(':').or_else(|| pm.map(|_| (raw, "00")));
+    let (mut hour, minute) = pair.and_then(read_pair).ok_or(CLOCK)?;
+    if let Some(pm) = pm {
+        if !(1..=12).contains(&hour) {
+            return Err(CLOCK);
+        }
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    let time = NaiveTime::from_hms_opt(hour, minute, 0).ok_or(CLOCK)?;
+    Ok((Some(time), place))
 }
 
 // Strict minute precision avoids a plausible answer while typing 09:3.
@@ -256,25 +303,25 @@ fn evaluate(
     // lets the first city specify the wall clock for a scheduled meeting.
     let separators = [',', '、'];
     let (source, start, destinations) = if let Some((from, to)) = pair {
-        // Consume at most a date and a time. Preserve multiword city names.
         let from = from.trim();
-        let (first, rest) = from.split_once(' ').unwrap_or((from, ""));
-        let place = if first.contains(':') && first.starts_with(|c: char| c.is_ascii_digit())
-            || matches!(first, "now" | "现在")
-        {
-            rest
-        } else if first.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        let (first, rest) = word(from);
+        let (date, clock) = if (first.starts_with(|c: char| c.is_ascii_digit())
+            && first.contains('-'))
             || matches!(
                 first,
                 "today" | "tomorrow" | "yesterday" | "今天" | "明天" | "昨天"
-            )
-        {
-            rest.split_once(' ').ok_or(EXAMPLE)?.1
+            ) {
+            (Some(first), rest)
         } else {
-            from
+            (None, from)
         };
+        let (time, place) = read_clock(clock)?;
         let source = Zone::parse(place)?;
-        let start = source.resolve(from[..from.len() - place.len()].trim(), now)?;
+        let start = match time {
+            Some(time) => source.resolve(date, time, now)?,
+            None if date.is_none() => source.at(now),
+            None => return Err(CLOCK),
+        };
         (source, start, to)
     } else {
         let places = text
@@ -431,11 +478,72 @@ mod tests {
     }
 
     #[test]
+    fn marked_hours_and_named_times_match_the_same_24_hour_clock_and_preview() {
+        for (input, clock) in [
+            ("12am", "00:00"),
+            ("12:05 AM", "00:05"),
+            ("midnight", "00:00"),
+            ("午夜", "00:00"),
+            ("12 pm", "12:00"),
+            ("12:45pm", "12:45"),
+            ("noon", "12:00"),
+            ("中午", "12:00"),
+            ("正午", "12:00"),
+            ("5pm", "17:00"),
+            ("05:30 Pm", "17:30"),
+            ("０５：３０　ＰＭ", "17:30"),
+            ("上午 １２：０５", "00:05"),
+            ("下午１２点", "12:00"),
+            ("上午9时", "09:00"),
+            ("下午 5", "17:00"),
+        ] {
+            let query = |time| format!("time: 2026-07-14 {time} San Francisco to Tokyo");
+            assert_eq!(value(&query(input)), value(&query(clock)), "{input}");
+        }
+        let (answer, details) = value("时间：２０２６－０７－１４ 下午５：３０ 北京到东京");
+        assert_eq!(
+            answer.time.format("%F %H:%M").to_string(),
+            "2026-07-14 18:30"
+        );
+        assert!(details.lines[1].ends_with("17:30"));
+        let (answer, _) = value("time: 2026-07-14 9:30 America/New_York to UTC");
+        assert_eq!(answer.time.format("%H:%M").to_string(), "13:30");
+        let (answer, _) = value("time: 2026-07-14 9:30 Amsterdam to UTC");
+        assert_eq!(answer.time.format("%H:%M").to_string(), "07:30");
+    }
+
+    #[test]
+    fn every_marked_hour_maps_to_one_hour_in_the_source_day() {
+        for hour in 0..24 {
+            let marker = if hour < 12 { "am" } else { "pm" };
+            let prefix = if hour < 12 { "上午" } else { "下午" };
+            let h = (hour + 11) % 12 + 1;
+            for text in [
+                format!("{h}:59{marker} new york"),
+                format!("{h}:59 {marker} new york"),
+                format!("{prefix}{h}:59 new york"),
+            ] {
+                assert_eq!(
+                    read_clock(&text),
+                    Ok((NaiveTime::from_hms_opt(hour, 59, 0), "new york")),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn meeting_uses_one_source_instant_and_retains_query_order() {
         let q = "time: 2026-07-14 17:30 San Francisco to Tokyo, London, Beijing";
         let mode = parse_query(q);
         let cjk = "时间：２０２６－０７－１４ １７：３０ 旧金山到东京、伦敦，北京";
         assert_eq!(mode, parse_query(cjk));
+        for query in [
+            "time: 2026-07-14 5:30 PM San Francisco to Tokyo, London, Beijing",
+            "时间：２０２６－０７－１４ 下午５：３０ 旧金山到东京、伦敦，北京",
+        ] {
+            assert_eq!(parse_for_panel(query), (mode.clone(), None), "{query}");
+        }
         let QueryMode::Meeting(rows) = mode else {
             panic!("{q}")
         };
@@ -579,6 +687,11 @@ mod tests {
             ("tokyo", "2025-01-01 01:30"),
             ("now london to hong kong", "2025-01-01 00:30"),
             ("00:30 tokyo to london", "2024-12-31 15:30"),
+            ("12:30 am tokyo to london", "2024-12-31 15:30"),
+            ("5pm tokyo to london", "2025-01-01 08:00"),
+            ("midnight tokyo to london", "2024-12-31 15:00"),
+            ("tomorrow noon tokyo to london", "2025-01-02 03:00"),
+            ("昨天 下午5点 东京到伦敦", "2024-12-31 08:00"),
             ("明天 00:30 东京到伦敦", "2025-01-01 15:30"),
             ("yesterday 00:30 tokyo to london", "2024-12-30 15:30"),
         ] {
@@ -586,6 +699,33 @@ mod tests {
                 panic!("{text}")
             };
             assert_eq!(answer.time.format("%F %H:%M").to_string(), stamp);
+        }
+    }
+
+    #[test]
+    fn marked_dst_gaps_and_repeated_hours_require_an_explicit_choice() {
+        for (text, reason) in [
+            (
+                "2025-03-09 2:30 am New York to UTC",
+                "Skipped hour · choose another time",
+            ),
+            (
+                "2025-11-02 1:30am New York to UTC, Tokyo",
+                "Repeated hour · specify UTC offset",
+            ),
+            (
+                "2025-11-02 上午１：３０ 纽约到东京",
+                "Repeated hour · specify UTC offset",
+            ),
+        ] {
+            assert_eq!(
+                parse_for_panel(&format!("time:{text}")),
+                (QueryMode::CalculatorHint(reason), None)
+            );
+        }
+        for (offset, expected) in [("UTC-04", "05:30"), ("UTC-05", "06:30")] {
+            let (answer, _) = value(&format!("time: 2025-11-02 1:30 am {offset} to UTC"));
+            assert_eq!(answer.time.format("%H:%M").to_string(), expected);
         }
     }
 
@@ -603,6 +743,31 @@ mod tests {
             "00:0 utc to london",
             "12:00:00 utc to tokyo",
             "24:00 utc to tokyo",
+            "5 utc to tokyo",
+            "5 p utc to tokyo",
+            "5:3pm utc to tokyo",
+            "5: pm utc to tokyo",
+            "5:60 am utc to tokyo",
+            "12:00:30 pm utc to tokyo",
+            "13pm utc to tokyo",
+            "0am utc to tokyo",
+            "00:00 am utc to tokyo",
+            "12pm am utc to tokyo",
+            "5pmutc to tokyo",
+            "pm utc to tokyo",
+            "midnight pm utc to tokyo",
+            "2026-07-14 utc to tokyo",
+            "2026-07-14 now utc to tokyo",
+            "2026-07-14 5pm to tokyo",
+            "2026-07-14 5pm utc to tokyo,",
+            "2099-12-31 11pm utc to tokyo",
+            "下午 北京到东京",
+            "下午５：３ 北京到东京",
+            "上午０点 北京到东京",
+            "下午１７：３０ 北京到东京",
+            "下午5:30pm 北京到东京",
+            "上午5:30点 北京到东京",
+            "5:30 am UTC+1pm to tokyo",
             "2024-11-31 11:23 utc to tokyo",
             "2025-03-09 02:30 new york to london",
             "2025-11-02 01:30 new york to london",
