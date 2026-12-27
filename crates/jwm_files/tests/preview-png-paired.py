@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Opaque PNG Fit fixture and strict paired native preview receipt summary."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import re
+import statistics
+from pathlib import Path
+
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("corpus", HERE / "make-preview-benchmark-corpus.py")
+corpus = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(corpus)
+SIZE = (3840, 2160)
+COLORS = {"gray": (146, 146, 146), "rgb": (30, 68, 229)}
+SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
+TRIALS = 3
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fixture(root, layout):
+    root.mkdir(mode=0o700)
+    images = root / "images"
+    images.mkdir()
+    entries = []
+    for index, (name, size, rgb) in enumerate(corpus.SPECS, 1):
+        if index == 3:
+            name, size, rgb = "03-large-opaque.png", SIZE, COLORS[layout]
+        image = corpus.fixture_image(index, size, rgb)
+        if index == 3 and layout == "gray":
+            image = image.convert("L")
+        path = images / name
+        if path.suffix == ".png":
+            image.save(path, compress_level=6)
+        else:
+            image.save(path, quality=83, subsampling=2, progressive=False)
+        if not 0 < path.stat().st_size <= corpus.BYTE_LIMIT or size[0] * size[1] > corpus.PIXEL_LIMIT:
+            raise ValueError("fixture exceeds the production preview envelope")
+        with Image.open(path) as read:
+            read.load()
+            if index == 3 and (read.mode != ("L" if layout == "gray" else "RGB")
+                               or "transparency" in read.info or read.size != SIZE):
+                raise ValueError("not an opaque packed PNG")
+            rgb_sample = read.convert("RGB").getpixel((size[0] // 2, size[1] // 2))
+            if max(abs(a - b) for a, b in zip(rgb, rgb_sample)) > 8:
+                raise ValueError("fixture marker changed")
+        entries.append(dict(name=name, size=list(size), bytes=path.stat().st_size,
+                            sha256=digest(path), center_rgb=list(rgb), bars=index))
+    (root / "manifest.json").write_text(json.dumps({
+        "schema": "jwm-preview-task-fixture-1", "root": "images", "images": entries,
+    }, indent=2) + "\n")
+
+
+TRACE = re.compile(r"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=\d+\s*(.*)")
+
+
+def first_decode(trace):
+    events = [m.groups() for line in trace.splitlines() if (m := TRACE.fullmatch(line))]
+    # The first bound raster is the initial large image. Reject a cached or
+    # full-size decode, rather than counting a different path as the optimization.
+    request = next((rid for rid, phase, _ in events if phase == "bound"), None)
+    scoped = [(phase, detail) for rid, phase, detail in events if rid == request]
+    phases = [phase for phase, _ in scoped]
+    for phase in ("read_end", "decode_end", "bound", "after_paint"):
+        if phases.count(phase) != 1:
+            raise ValueError(f"missing or ambiguous initial {phase}")
+    if any(phase in phases for phase in ("cache_hit", "disk_cache_hit", "prefetch_hit")):
+        raise ValueError("initial raster was cached or prefetched")
+    if [phases.index(p) for p in ("read_end", "decode_end", "bound", "after_paint")] != sorted(
+            phases.index(p) for p in ("read_end", "decode_end", "bound", "after_paint")):
+        raise ValueError("initial raster phases out of order")
+    fields = dict(re.findall(r"(\w+)=([^\s]+)", next(d for p, d in scoped if p == "decode_end")))
+    if fields.get("backend") != "png" or fields.get("source") != "3840x2160":
+        raise ValueError("wrong PNG source or backend")
+    w, h = map(int, fields["output"].split("x"))
+    if not (0 < w < SIZE[0] and 0 < h < SIZE[1]):
+        raise ValueError("not a downsampled PNG")
+    return {"output": [w, h], "decode_resize_us": int(fields["decode_us"]) + int(fields["resize_us"])}
+
+
+def receipt(report, manifest, binary_sha, layout):
+    rows = [json.loads(line) for line in (report / "events.jsonl").read_text().splitlines()]
+    if not rows or rows[-1] != {"event": "status", "status": "passed"}:
+        raise ValueError("incomplete native trial")
+    if (report / "manifest.json").read_bytes() != manifest.read_bytes():
+        raise ValueError("fixture mismatch")
+    run = rows[0]
+    if any(run.get(k) != v for k, v in {
+        "event": "run", "schema": 1, "scenario": "large", "trials": TRIALS,
+        "binary_sha256": binary_sha, "backend": "x11", "renderer": "cairo",
+        "geometry": "1280 800", "prefetch": "0", "trace": "1",
+    }.items()):
+        raise ValueError("wrong measurement settings")
+    expected = json.loads(manifest.read_text())["images"][2]
+    if expected["name"] != "03-large-opaque.png" or expected["center_rgb"] != list(COLORS[layout]):
+        raise ValueError("wrong fixture layout")
+    samples = []
+    for trial in range(1, TRIALS + 1):
+        portion = [r for r in rows if r.get("trial") == trial]
+        measured = [r for r in portion if r["event"] == "sample"]
+        if [r.get("mode") for r in measured] != ["fresh-large", "away", "revisit-large"]:
+            raise ValueError("missing or duplicated native sample")
+        if [r.get("body") for r in measured] != [expected["name"], "04-yellow.png", expected["name"]]:
+            raise ValueError("incorrect displayed image sequence")
+        if len([r for r in portion if r["event"] == "verified_cache_hit"
+                and r.get("body") == expected["name"]]) != 1:
+            raise ValueError("missing revisit cache receipt")
+        cold = measured[0]["elapsed_ms"]
+        if not isinstance(cold, (float, int)) or not math.isfinite(cold) or cold <= 0:
+            raise ValueError("invalid cold sample")
+        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text())})
+    return samples
+
+
+def summary(root):
+    hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
+    if len(set(hashes.values())) != 2:
+        raise ValueError("identical before/after binaries")
+    result = {}
+    for layout in COLORS:
+        groups = {variant: [] for variant in hashes}
+        manifest = root / layout / "manifest.json"
+        for index, variant in enumerate(SEQUENCE, 1):
+            groups[variant].extend(receipt(root / f"{layout}-{index}", manifest, hashes[variant], layout))
+        # Different geometry is not a same-work comparison.
+        if len({tuple(row["output"]) for group in groups.values() for row in group}) != 1:
+            raise ValueError("different fitted output geometry")
+        result[layout] = {}
+        for variant, samples in groups.items():
+            times = sorted(row["ms"] for row in samples)
+            result[layout][variant] = {
+                "n": len(times), "p50_ms": statistics.median(times),
+                "p95_ms": times[math.ceil(.95 * len(times)) - 1], "samples": samples,
+            }
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("--fixture", choices=COLORS)
+    args = p.parse_args()
+    if args.fixture:
+        fixture(args.root, args.fixture)
+    else:
+        print(json.dumps(summary(args.root), indent=2))
+
+
+if __name__ == "__main__":
+    main()

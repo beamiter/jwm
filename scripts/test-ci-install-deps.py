@@ -11,8 +11,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "scripts/ci-install-deps.sh"
-WORKFLOWS = ("ci.yml", "remote-wayland-safety.yml", "remote-window-safety.yml",
-             "remote-popup-qt.yml")
+# The legacy video-demo job was retired in f2ed4ea. Keep exact counts
+# per workflow so an unexpected removal cannot be offset by another job.
+WORKFLOWS = {"ci.yml": 9, "remote-wayland-safety.yml": 2,
+             "remote-window-safety.yml": 1, "remote-popup-qt.yml": 1}
 
 
 class DependencyInstallTests(unittest.TestCase):
@@ -161,15 +163,14 @@ class DependencyInstallTests(unittest.TestCase):
         self.assertIn("cannot be combined", result.stderr)
 
     def test_all_workflow_installs_have_step_deadlines_and_no_bypass(self):
-        count = 0
         bridge_count = 0
         native_count = 0
-        for name in WORKFLOWS:
+        for name, expected_count in WORKFLOWS.items():
             text = (ROOT / ".github/workflows" / name).read_text()
             self.assertNotIn("apt-get", text, name)
             steps = re.split(r"(?m)^[ \t]*-[ \t]+(?=name:|uses:)", text)
             installs = [step for step in steps if "scripts/ci-install-deps.sh" in step]
-            self.assertTrue(installs, name)
+            self.assertEqual(len(installs), expected_count, name)
             for step in installs:
                 native = name == "ci.yml" and step.startswith(
                     "name: Install Cairo/Pango and isolated UI test dependencies\n"
@@ -184,8 +185,6 @@ class DependencyInstallTests(unittest.TestCase):
                     self.assertIn("Install D-Bus and playback test tools", step)
                     self.assertIn("ci-install-deps.sh dbus mpv ffmpeg", step)
                     bridge_count += 1
-                count += 1
-        self.assertEqual(count, 14)
         self.assertEqual(bridge_count, 1)
         self.assertEqual(native_count, 1)
 

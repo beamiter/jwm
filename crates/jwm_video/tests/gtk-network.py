@@ -133,7 +133,19 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    sample['tree_ms']=round((time.monotonic()-started)*1000,3)
    for index,node in enumerate(observed):
     sample['node_index']=index;sample['phase']='role'
-    if node.getRoleName()!='push button':continue
+    try:
+     role = node.getRoleName()
+    except GLib.Error:
+     # A failed role lookup on an unrelated node cannot decide the
+     # conjunction. Only a known, nonempty different name proves it
+     # cannot be the first exact target; otherwise keep the error and
+     # the original polling/deadline behavior.
+     other = node.name
+     if not isinstance(other, str) or not other or other == name:
+      raise
+     sample['nonmatching_role_errors'] = sample.get('nonmatching_role_errors', 0) + 1
+     continue
+    if role!='push button':continue
     sample['phase']='name'
     if node.name==name:
      sample['matched']=True;sample['phase']='matched'

@@ -55,6 +55,35 @@ fn wait_for_subtitle_frame(picture: &gtk::Picture, pending: Rc<Cell<bool>>) {
     });
 }
 
+// GtkExpander::set_label creates a new GtkLabel even for identical text.
+// Keep the caption widget attached across refreshes and source transitions;
+// otherwise a 33-ms refresh can retire an accessibility proxy mid-traversal.
+fn video_queue_expander(queue_list: &gtk::ListBox) -> (gtk::Expander, gtk::Label) {
+    let caption = gtk::Label::new(Some("Upcoming videos"));
+    let expander = gtk::Expander::builder()
+        .label_widget(&caption)
+        .child(
+            &gtk::ScrolledWindow::builder()
+                .max_content_height(160)
+                .propagate_natural_height(true)
+                .child(queue_list)
+                .build(),
+        )
+        .build();
+    (expander, caption)
+}
+
+fn refresh_video_queue_caption(caption: &gtk::Label, remote: bool) {
+    let text = if remote {
+        "Local queue (inactive for network video)"
+    } else {
+        "Upcoming videos"
+    };
+    if caption.label() != text {
+        caption.set_label(text);
+    }
+}
+
 enum OpenTarget {
     Local(std::path::PathBuf),
     Url(String),
@@ -265,16 +294,7 @@ fn open_window(
     let history = gtk::Button::with_label("Playback history");
     let queue_list = gtk::ListBox::new();
     queue_list.set_selection_mode(gtk::SelectionMode::None);
-    let queue_expander = gtk::Expander::builder()
-        .label("Upcoming videos")
-        .child(
-            &gtk::ScrolledWindow::builder()
-                .max_content_height(160)
-                .propagate_natural_height(true)
-                .child(&queue_list)
-                .build(),
-        )
-        .build();
+    let (queue_expander, queue_caption) = video_queue_expander(&queue_list);
     let queue_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     for button in [&enqueue, &next, &restore_queue, &history] {
         queue_actions.append(button);
@@ -1087,11 +1107,7 @@ fn open_window(
         restore_queue.set_sensitive(!remote);
         queue_expander.set_sensitive(!remote);
         cancel_network.set_sensitive(remote);
-        queue_expander.set_label(Some(if remote {
-            "Local queue (inactive for network video)"
-        } else {
-            "Upcoming videos"
-        }));
+        refresh_video_queue_caption(&queue_caption, remote);
         if remote {
             let duration = engine
                 .stream_duration()
@@ -1260,4 +1276,57 @@ fn open_window(
         gtk::glib::ControlFlow::Continue
     });
     window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_queue_caption_keeps_widget_identity_across_source_changes() {
+        gtk::init().expect("GTK display");
+        let queue = gtk::ListBox::new();
+        let (expander, caption) = video_queue_expander(&queue);
+        let window = gtk::Window::new();
+        window.set_child(Some(&expander));
+        window.present();
+        let replacement_count = Rc::new(Cell::new(0));
+        expander.connect_notify_local(Some("label-widget"), {
+            let count = replacement_count.clone();
+            move |_, _| count.set(count.get() + 1)
+        });
+        let label_count = Rc::new(Cell::new(0));
+        caption.connect_notify_local(Some("label"), {
+            let count = label_count.clone();
+            move |_, _| count.set(count.get() + 1)
+        });
+        let parent = caption.parent().expect("caption is attached");
+        let initial_child = expander.child().expect("queue content is attached");
+        for (index, remote) in [false, true, false, true, false].into_iter().enumerate() {
+            for _ in 0..128 {
+                expander.set_sensitive(!remote);
+                refresh_video_queue_caption(&caption, remote);
+                assert_eq!(
+                    expander.label_widget().as_ref(),
+                    Some(caption.upcast_ref::<gtk::Widget>())
+                );
+                assert_eq!(caption.parent().as_ref(), Some(&parent));
+                assert_eq!(expander.child().as_ref(), Some(&initial_child));
+                assert_eq!(expander.is_sensitive(), !remote);
+                assert_eq!(
+                    expander.label().as_deref(),
+                    Some(if remote {
+                        "Local queue (inactive for network video)"
+                    } else {
+                        "Upcoming videos"
+                    })
+                );
+                assert_eq!(replacement_count.get(), 0);
+                assert_eq!(label_count.get(), index);
+            }
+        }
+        println!("VIDEO_QUEUE_CAPTION 640 refreshes, 4 text changes, 0 widget replacements");
+        window.close();
+    }
 }

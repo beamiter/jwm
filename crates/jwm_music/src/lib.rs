@@ -13,6 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{cell::RefCell, collections::VecDeque};
@@ -87,6 +88,7 @@ pub struct ScanSummary {
 type SearchRevision = (i64, u64);
 const SEARCH_CACHE_SLOTS: usize = 4;
 const SEARCH_CACHE_ENTRY_BYTES: usize = 128 * 1024;
+const SEARCH_PROGRESS_OPS: std::ffi::c_int = 10_000;
 
 #[derive(Default)]
 struct SearchCache {
@@ -509,6 +511,33 @@ impl Library {
             self.search_cache.borrow_mut().remember(terms, limit, &rows);
         }
         Ok(rows)
+    }
+
+    /// Cancel obsolete read-only queries on their owning connection. The
+    /// predicate must stay false after supersession; no partial result or
+    /// error from a retired generation should become actionable.
+    pub fn search_while_current(
+        &mut self,
+        query: &str,
+        limit: usize,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<Vec<Track>>> {
+        if !current() {
+            return Ok(None);
+        }
+        let current = Arc::new(current);
+        let active = Arc::clone(&current);
+        self.connection
+            .progress_handler(SEARCH_PROGRESS_OPS, Some(move || !active()))?;
+        let result = self.search(query, limit);
+        // Remove the hook even on SQL errors/interrupts before this connection
+        // is reused by the next generation.
+        self.connection.progress_handler(0, None::<fn() -> bool>)?;
+        if current() {
+            result.map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     fn search_revision(&self) -> Result<SearchRevision> {

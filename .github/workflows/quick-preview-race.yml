@@ -41,7 +41,11 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Install build and corpus dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev python3-pil
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-pil
+          for module in gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0; do
+            pkg-config --atleast-version=1.20 "$module"
+          done
       - name: Check offline recorder and pixel receipts
         working-directory: crates/jwm_files
         run: |
@@ -88,7 +92,7 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
       - name: Install runtime dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-1 libjpeg-turbo8 xvfb xauth xdotool x11-utils x11-apps dbus-daemon python3-pil python3-xlib
+        run: bash scripts/ci-install-deps.sh libgtk-4-1 libjpeg-turbo8 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 xvfb xauth xdotool x11-utils x11-apps dbus-daemon python3-pil python3-xlib
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.bundle }}
@@ -105,6 +109,12 @@ jobs:
           test "$(cat "$payload/source.commit")" = "$SOURCE_SHA"
           sha256sum --check "$payload/source.sha256"
           (cd "$payload" && sha256sum --check payload.sha256)
+          ldd "$payload/jwm-files" > "$report/linked-libraries.txt"
+          cat "$report/linked-libraries.txt"
+          if grep -q 'not found' "$report/linked-libraries.txt"; then
+            echo "Missing runtime library for the exact diagnostic binary" >&2
+            exit 1
+          fi
           cp "$payload"/{source.commit,source.sha256,payload.sha256,rustc.txt} "$report/"
           bash crates/jwm_files/tests/preview-race-pairs.sh "$payload/jwm-files" "$payload/corpus" "$report" "$REPLICA"
       - name: Save outcomes, traces, and failures for this runner

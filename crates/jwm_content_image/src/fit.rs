@@ -1,4 +1,7 @@
-use super::{ImageDecodeError, ImagePreview, PreviewSize, ensure_active};
+use super::{
+    ImageDecodeError, ImagePreview, ImageSamples, PreviewSize, SampleLayout, ensure_active,
+    into_rgba,
+};
 
 impl PreviewSize {
     /// Compute the pixel raster for an already oriented source, preserving
@@ -199,9 +202,226 @@ fn resample_integral<const OPAQUE: bool>(
     })
 }
 
+/// Preserve the normalized sample layout through downsampling. A full-sized
+/// gray/RGB-to-RGBA expansion is unnecessary for a smaller opaque raster.
+pub(super) fn fit_samples(
+    samples: ImageSamples,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    if (width, height) == (samples.width, samples.height) {
+        return into_rgba(samples, cancel);
+    }
+    let raster = Raster {
+        width: samples.width,
+        height: samples.height,
+        bytes: &samples.bytes,
+    };
+    match samples.layout {
+        SampleLayout::Gray => resample_opaque_packed::<1>(raster, width, height, cancel),
+        SampleLayout::Rgb => resample_opaque_packed::<3>(raster, width, height, cancel),
+        // Alpha-bearing samples retain the existing premultiplied-alpha path.
+        _ => fit_image(into_rgba(samples, cancel)?, width, height, cancel),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Raster<'a> {
+    width: u32,
+    height: u32,
+    bytes: &'a [u8],
+}
+
+fn resample_opaque_packed<const CHANNELS: usize>(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    // Exact packed-channel length is assured by the decoder and disk-cache
+    // validation. Guard here as well before indexing a channel raster.
+    if image.bytes.len() != image.width as usize * image.height as usize * CHANNELS {
+        return Err(ImageDecodeError::ImageLimit);
+    }
+    // Exact integer reductions have no fractional edge weights. Accumulate
+    // one equal-weight source rectangle per output pixel instead of computing
+    // the same horizontal and vertical weights for every sample.
+    if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+        return resample_integral_opaque_packed::<CHANNELS>(image, width, height, cancel);
+    }
+    resample_weighted_opaque_packed::<CHANNELS>(image, width, height, cancel)
+}
+
+fn resample_weighted_opaque_packed<const CHANNELS: usize>(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    // Every row uses the same source intervals. Keep this scratch bounded to
+    // four u32s per destination column, not one table per destination pixel.
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let left = x * image.width;
+            let right = left + image.width;
+            (left, right, left / width, right.div_ceil(width))
+        })
+        .collect();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let area = u64::from(image.width) * u64::from(image.height);
+    let tall_footprint = image.height / height >= 32;
+    for y in 0..height {
+        ensure_active(cancel)?;
+        let top = y * image.height;
+        let bottom = top + image.height;
+        for &(left, right, first, end) in &columns {
+            let mut rgb = [0_u64; 3];
+            for sy in top / height..bottom.div_ceil(height) {
+                // A very small viewport may reduce thousands of source rows
+                // into one output row. Keep cancellation responsive there too.
+                if tall_footprint && sy % 32 == 0 {
+                    ensure_active(cancel)?;
+                }
+                let wy = bottom.min((sy + 1) * height) - top.max(sy * height);
+                for sx in first..end {
+                    let wx = right.min((sx + 1) * width) - left.max(sx * width);
+                    let offset = (sy * image.width + sx) as usize * CHANNELS;
+                    let pixel = &image.bytes[offset..offset + CHANNELS];
+                    let weight = u64::from(wx) * u64::from(wy);
+                    if CHANNELS == 1 {
+                        rgb[0] += weight * u64::from(pixel[0]);
+                    } else {
+                        for (sum, sample) in rgb.iter_mut().zip(pixel) {
+                            *sum += weight * u64::from(*sample);
+                        }
+                    }
+                }
+            }
+            if CHANNELS == 1 {
+                rgb = [rgb[0]; 3];
+            }
+            for sum in rgb {
+                rgba.push(((sum + area / 2) / area) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn resample_integral_opaque_packed<const CHANNELS: usize>(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let x_scale = image.width / width;
+    let y_scale = image.height / height;
+    let area = u64::from(x_scale) * u64::from(y_scale);
+    let stride = image.width as usize * CHANNELS;
+    let span = x_scale as usize * CHANNELS;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        ensure_active(cancel)?;
+        for x in 0..width {
+            let mut rgb = [0_u64; 3];
+            for sy in y * y_scale..(y + 1) * y_scale {
+                if y_scale >= 32 && sy % 32 == 0 {
+                    ensure_active(cancel)?;
+                }
+                let start = sy as usize * stride + x as usize * span;
+                for pixel in image.bytes[start..start + span].as_chunks::<CHANNELS>().0 {
+                    rgb[0] += u64::from(pixel[0]);
+                    if CHANNELS != 1 {
+                        rgb[1] += u64::from(pixel[1]);
+                        rgb[2] += u64::from(pixel[2]);
+                    }
+                }
+            }
+            if CHANNELS == 1 {
+                rgb = [rgb[0]; 3];
+            }
+            for sum in rgb {
+                rgba.push(((sum + area / 2) / area) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_samples_match_expanded_rgba_for_integer_and_fractional_sizes() {
+        let cancel = || false;
+        for layout in [
+            SampleLayout::Gray,
+            SampleLayout::Rgb,
+            SampleLayout::GrayAlpha,
+            SampleLayout::Rgba,
+        ] {
+            for w in 1..=13 {
+                for h in 1..=11 {
+                    let make = || ImageSamples {
+                        width: w,
+                        height: h,
+                        layout,
+                        bytes: (0..w as usize * h as usize * layout.channels())
+                            .map(|p| (p.wrapping_mul(97) ^ (p >> 3)) as u8)
+                            .collect(),
+                    };
+                    for width in 1..=w {
+                        for height in 1..=h {
+                            let expected = fit_image(
+                                into_rgba(make(), &cancel).unwrap(),
+                                width,
+                                height,
+                                &cancel,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                fit_samples(make(), width, height, &cancel).unwrap(),
+                                expected,
+                                "{layout:?} {w}x{h} -> {width}x{height}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for layout in [SampleLayout::Gray, SampleLayout::Rgb] {
+            let make = || ImageSamples {
+                width: 127,
+                height: 257,
+                layout,
+                bytes: vec![17; 127 * 257 * layout.channels()],
+            };
+            for (width, height) in [(1, 1), (7, 3), (127, 257)] {
+                let calls = std::cell::Cell::new(0);
+                let cancel = || {
+                    let n = calls.get() + 1;
+                    calls.set(n);
+                    n >= 3
+                };
+                assert_eq!(
+                    fit_samples(make(), width, height, &cancel),
+                    Err(ImageDecodeError::Cancelled)
+                );
+            }
+        }
+    }
 
     #[test]
     fn opaque_filter_matches_alpha_reference_for_odd_edges_and_thin_images() {

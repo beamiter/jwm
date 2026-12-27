@@ -8,38 +8,47 @@ import statistics
 
 KEYS = ("clear_to_first_actionable_ms", "clear_to_final_visible_ms",
         "activate_to_focused_editor_ms")
+BROAD_KEYS = ("broad_to_first_actionable_ms", "broad_to_final_visible_ms", KEYS[2])
+BROAD_SUCCESS = "notes-broad-filter-actionable-order-and-replacement-observed"
 ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False):
+    keys = BROAD_KEYS if broad else KEYS
+    success = BROAD_SUCCESS if broad else SUCCESS
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline_sha,candidate_sha)):
         raise ValueError("require exact source commits")
     if baseline_sha == candidate_sha or len(receipts) != len(ORDER):
         raise ValueError("require four distinct matched ABBA sessions")
     groups = {variant: [] for variant in ("baseline","candidate")}
     for expected, receipt in zip(ORDER,receipts):
-        if (receipt.get("variant") != expected or receipt.get("outcome") != SUCCESS
+        if (receipt.get("variant") != expected or receipt.get("outcome") != success
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 2048
                 or receipt.get("warm_index") is not True or len(receipt.get("samples",[])) != 3):
             raise ValueError("incomplete or mislabelled fixture session")
+        if broad and (receipt.get("expected_matches") != 2047 or receipt.get("prefix_decoy_excluded") is not True):
+            raise ValueError("broad fixture lacks exact prefix-decoy witness")
         for sample in receipt["samples"]:
-            if set(sample) != set(KEYS) or any(type(sample[k]) not in (int,float)
-                    or not math.isfinite(sample[k]) or sample[k] <= 0 for k in KEYS):
+            fields = set(keys) | ({"verified_matches"} if broad else set())
+            if (set(sample) != fields or (broad and sample["verified_matches"] != 2047)
+                    or any(type(sample[k]) not in (int,float)
+                    or not math.isfinite(sample[k]) or sample[k] <= 0 for k in keys)):
                 raise ValueError("invalid sample")
-            if sample[KEYS[0]] > sample[KEYS[1]]:
+            if sample[keys[0]] > sample[keys[1]]:
                 raise ValueError("final viewport was observed before first actionable row")
             groups[expected].append(sample)
     summary = {}
-    for k in KEYS:
+    for k in keys:
         summary[k] = {}
         for variant, samples in groups.items():
             ordered = sorted(s[k] for s in samples)
             summary[k][variant] = {"count":len(ordered),"p50":statistics.median(ordered),
                                    "p95_nearest_rank":ordered[math.ceil(.95*len(ordered))-1]}
+    scope = ("warm private X11 keyboard replacement to actionable semantic row and ordered visible viewport; verified full index count and exact opened editor clipboard; not physical scanout" if broad else "warm private X11 keyboard clear to actionable semantic row and ordered visible viewport; exact editor clipboard verified after activation; not physical scanout")
     return {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
-            "scope":"warm private X11 keyboard clear to actionable semantic row and ordered visible viewport; exact editor clipboard verified after activation; not physical scanout"}
+            "scope":scope}
 
 
 def main():
@@ -48,6 +57,7 @@ def main():
     p.add_argument("--baseline-sha",required=True)
     p.add_argument("--candidate-sha",required=True)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--broad",action="store_true")
     args = p.parse_args()
     receipts=[]
     for path in args.receipts:
@@ -55,7 +65,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

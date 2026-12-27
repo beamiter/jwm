@@ -420,13 +420,54 @@ def provisional_search(atspi, current, window, send, transport_error):
 EMPTY_FILTER_TERM = "jwmemptylistbodyonlymarker"
 EMPTY_BULK_FIRST = "JWM Empty list 0000"
 EMPTY_BULK_SECOND = "JWM Empty list 0001"
+BROAD_FILTER_TERM = "jwmbroadliteralz"
+BROAD_DECOY = "JWM Broad prefix decoy"
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard):
+def write_long_notes_fixture(notebook, broad=False):
+    # Keep the same 2,048 long notes and visible order as the clear-filter
+    # experiment. The broad variant replaces the last bulk note with a
+    # high-ranked prefix-only decoy, visible in the unfiltered/partial query.
+    body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
+    positive = BROAD_FILTER_TERM + "\n" if broad else ""
+    (notebook / "a.txt").write_text(INITIAL+"\n"+EMPTY_FILTER_TERM+"\n"+positive+body, encoding="utf8")
+    (notebook / "z.txt").write_text(TARGET+"\nunique open target\n"+positive+body, encoding="utf8")
+    os.utime(notebook / "a.txt", (1700010000, 1700010000))
+    os.utime(notebook / "z.txt", (1700009000, 1700009000))
+    for index in range(2045 if broad else 2046):
+        path = notebook / f"bulk-{index:04}.txt"
+        path.write_text(f"JWM Empty list {index:04}\n{positive}{body}", encoding="utf8")
+        timestamp = 1699000000-index
+        os.utime(path, (timestamp, timestamp))
+    if broad:
+        path = notebook / "decoy.txt"
+        path.write_text(BROAD_DECOY+"\n"+BROAD_FILTER_TERM[:-1]+"y\n"+body, encoding="utf8")
+        os.utime(path, (1700009500, 1700009500))
+
+
+def broad_search_witness(trace, offset):
+    """Only completed warm full-index snapshots with the expected count qualify."""
+    with trace.open("rb") as stream:
+        stream.seek(offset)
+        lines = stream.read().splitlines()
+    for line in lines:
+        if not line.startswith(b"JWM_NOTES_SEARCH "):
+            continue
+        record = json.loads(line.removeprefix(b"JWM_NOTES_SEARCH "))
+        if (record.get("matches") == 2047 and record.get("observed") == 2048
+                and record.get("reused") == 2048 and record.get("read_files") == 0
+                and record.get("fts_used") is True and "fallback" in record
+                and record["fallback"] is None):
+            return True
+    return False
+
+
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
-    group and exact opened note. The separate stale-row negative is not timed.
+    group and exact opened note. Broad mode additionally excludes a visible
+    prefix-only decoy. The separate stale-row negative is not timed.
     """
     roles = atspi.Role
     fields = {roles.ENTRY, roles.TEXT, roles.DOCUMENT_TEXT}
@@ -437,6 +478,11 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         EMPTY_BULK_FIRST: buttons, EMPTY_BULK_SECOND: buttons,
         phase: {roles.LABEL, roles.STATIC},
     }
+
+    if broad:
+        if trace is None:
+            raise ProbeError("broad-list-missing-search-trace")
+        requested[BROAD_DECOY] = buttons
 
     def tree(check):
         return conflict_tree_snapshot(current, check, transport_error)
@@ -479,14 +525,18 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
 
     def filtered(root):
         hits = named_many(root, requested, fresh=True)
+        excluded = (TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND)
+        if broad:
+            excluded += (BROAD_DECOY,)
         if (phase not in hits and actionable(hits.get(INITIAL))
-                and all(label not in hits for label in (TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND))):
+                and all(label not in hits for label in excluded)):
             return hits[INITIAL]
         return None
 
     def unfiltered(root):
         hits = named_many(root, requested, fresh=True)
-        if phase in hits or not actionable(hits.get(TARGET)):
+        if (phase in hits or not actionable(hits.get(TARGET))
+                or (broad and (BROAD_DECOY in hits or not actionable(hits.get(INITIAL))))):
             return None
         labels = (INITIAL, TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND)
         if not all(actionable(hits.get(label)) for label in labels):
@@ -504,6 +554,15 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             raise ProbeError("empty-list-visible-order-mismatch")
         return ("final", hits[TARGET])
 
+    if broad:
+        # Prove the decoy really is visible/actionable in the same viewport
+        # before relying on its absence as the result-generation witness.
+        def decoy_control(root):
+            hits = named_many(root, requested, fresh=True)
+            return (phase not in hits and all(actionable(hits.get(label))
+                    for label in (INITIAL, BROAD_DECOY, TARGET)))
+        require(lambda: tree(decoy_control), "broad-list-prefix-decoy-not-visible", 25)
+
     # One untimed warm-up plus three measured cycles in this fresh binary/session.
     for index in range(4):
         send("key", "ctrl+f")
@@ -519,8 +578,13 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             send("key", "ctrl+f")
             require(lambda: tree(focused_search), "empty-list-filter-refocus-failed")
         require(lambda: tree(filtered), "empty-list-filter-changed-before-clear")
+        trace_offset = trace.stat().st_size if broad else None
         started = time.monotonic_ns()
-        send("key", "ctrl+a", "BackSpace")
+        if broad:
+            send("key", "ctrl+a")
+            send("type", "--delay", "0", "--", BROAD_FILTER_TERM)
+        else:
+            send("key", "ctrl+a", "BackSpace")
         first = None
         deadline = time.monotonic() + 15
         settled = None
@@ -536,6 +600,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             time.sleep(.005)
         if settled is None or first is None:
             raise ProbeError("empty-list-final-actionable-ordered-rows-not-observed")
+        if broad and not broad_search_witness(trace, trace_offset):
+            raise ProbeError("broad-list-warm-full-index-count-not-witnessed")
         open_started = time.monotonic_ns()
         if not activate(settled[1]):
             raise ProbeError("empty-list-target-action-rejected")
@@ -543,9 +609,12 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         opened = time.monotonic_ns()
         verify_editor_bytes(notebook/"z.txt")
         if index:
-            samples.append({"clear_to_first_actionable_ms":(first-started)/1e6,
-                            "clear_to_final_visible_ms":(settled[0]-started)/1e6,
+            prefix = "broad" if broad else "clear"
+            samples.append({f"{prefix}_to_first_actionable_ms":(first-started)/1e6,
+                            f"{prefix}_to_final_visible_ms":(settled[0]-started)/1e6,
                             "activate_to_focused_editor_ms":(opened-open_started)/1e6})
+            if broad:
+                samples[-1]["verified_matches"] = 2047
     # A same-byte, same-name replacement must not be opened through the old
     # row. Capture the actionable node first, then replace its original inode.
     stale = require(lambda: tree(lambda root: (
@@ -573,7 +642,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                 "empty-list-stale-action-not-explicitly-rejected",5)
     if not window(TARGET) or source.read_bytes() != original or old.read_bytes() != original:
         raise ProbeError("empty-list-stale-activation-changed-editor-or-source")
-    return "notes-empty-filter-actionable-order-and-replacement-observed"
+    return ("notes-broad-filter-actionable-order-and-replacement-observed" if broad
+            else "notes-empty-filter-actionable-order-and-replacement-observed")
 
 
 def wait_for_preview_sample(get):
@@ -662,7 +732,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -690,18 +760,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
         if empty_error is not None:
-            # 2,048 private notes with the same long bodies used in the
-            # query-stage benchmark, deterministic title order and timestamps.
-            body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
-            (n / "a.txt").write_text(INITIAL+"\n"+EMPTY_FILTER_TERM+"\n"+body,encoding="utf8")
-            (n / "z.txt").write_text(TARGET+"\nunique open target\n"+body,encoding="utf8")
-            os.utime(n / "a.txt",(1700010000,1700010000))
-            os.utime(n / "z.txt",(1700009000,1700009000))
-            for index in range(2046):
-                path = n / f"bulk-{index:04}.txt"
-                path.write_text(f"JWM Empty list {index:04}\n{body}",encoding="utf8")
-                timestamp = 1699000000-index
-                os.utime(path,(timestamp,timestamp))
+            write_long_notes_fixture(n, broad=broad)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         for name in ("home", "config", "cache", "state", "run"):
             (temp / name).mkdir(mode=0o700)
@@ -725,7 +784,16 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
             control = subprocess.Popen([sys.executable, __file__, "--gtk", str(receipt)], env=env)
             launched.append(control)
             files = ["--", str(source)] if conflict else []
-            notes = subprocess.Popen([str(notes_path), *files], env=env)
+            trace = None
+            if broad:
+                trace = temp / "notes-search.log"
+                # Only generated fixture metadata is emitted. No note bodies
+                # or paths are in successful JWM_NOTES_SEARCH metrics.
+                env["JWM_NOTES_SEARCH_TRACE"] = "1"
+                with trace.open("wb") as output:
+                    notes = subprocess.Popen([str(notes_path), *files], env=env, stderr=output)
+            else:
+                notes = subprocess.Popen([str(notes_path), *files], env=env)
             launched.append(notes)
 
             def ready():
@@ -781,7 +849,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     result = subprocess.run(["xclip","-selection","clipboard","-o"],
                                             capture_output=True,timeout=3,env=env)
                     return result.stdout if result.returncode == 0 else None
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard)
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -828,7 +896,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--gtk", type=Path, help=argparse.SUPPRESS)
     args.add_argument("--notes", type=Path)
-    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap", "empty-filter"))
+    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap", "empty-filter", "broad-filter"))
     args.add_argument("--benchmark-label", choices=("baseline","candidate"))
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
@@ -839,8 +907,8 @@ def main():
         return 0
     if not opt.notes or not opt.expect:
         args.error("--notes and --expect are required")
-    if (opt.expect == "empty-filter") != (opt.benchmark_label is not None):
-        args.error("empty-filter requires an explicit baseline/candidate label")
+    if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
+        args.error("filter benchmark requires an explicit baseline/candidate label")
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, Gio, GLib
@@ -867,8 +935,8 @@ def main():
                                keyboard=opt.expect == "keyboard", conflict=opt.expect == "conflict",
                                provisional_error=GLib.Error if opt.expect == "provisional" else None,
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
-                               empty_error=GLib.Error if opt.expect == "empty-filter" else None,
-                               samples=samples)
+                               empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
+                               samples=samples, broad=opt.expect == "broad-filter")
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -876,8 +944,10 @@ def main():
     result = {"backend": "x11", "outcome": outcome,
               "gtk_positive_control": "action-observed", "screen_reader_enabled": True,
               "speech": "not-tested"}
-    if opt.expect == "empty-filter":
+    if opt.expect in ("empty-filter", "broad-filter"):
         result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
+    if opt.expect == "broad-filter":
+        result.update(expected_matches=2047, prefix_decoy_excluded=True)
     print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",
@@ -887,6 +957,7 @@ def main():
         "provisional": "notes-provisional-nonactionable-then-verified-open",
         "clipped-gap": "notes-clipped-gap-preserves-editor-and-visible-rows-open",
         "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
+        "broad-filter": "notes-broad-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
     return 0 if outcome == expected else 1
 

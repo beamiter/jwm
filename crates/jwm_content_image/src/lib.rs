@@ -7,7 +7,7 @@ mod icc;
 mod native_jpeg;
 pub mod region_credit;
 
-use fit::{fit_image, fit_opaque_image};
+use fit::{fit_image, fit_opaque_image, fit_samples};
 pub use icc::{normalize_srgb, srgb_icc_profile};
 #[cfg(jwm_scaled_jpeg)]
 use native_jpeg::reduced_jpeg;
@@ -149,6 +149,7 @@ enum Consumer {
     Viewer,
 }
 
+#[cfg(test)]
 fn decode_png(
     bytes: &[u8],
     consumer: Consumer,
@@ -272,17 +273,30 @@ pub fn decode_preview_image(
         PreviewFormat::Jpeg => decode_sized_jpeg(bytes, size, Consumer::Preview, cancel),
         PreviewFormat::Png => {
             let start = Instant::now();
-            let image = decode_png(bytes, Consumer::Preview, cancel)?;
+            let samples = decode_png_samples(bytes, Consumer::Preview, cancel)?;
+            let (source_width, source_height) = (samples.width, samples.height);
             let mut timings = PreviewDecodeTimings {
                 backend: "png",
-                decode: start.elapsed(),
                 ..Default::default()
             };
-            let (source_width, source_height) = (image.width, image.height);
-            let (width, height) = size.dimensions(source_width, source_height)?;
-            let start = Instant::now();
-            let image = fit_image(image, width, height, cancel)?;
-            timings.resize = start.elapsed();
+            let image = if matches!(samples.layout, SampleLayout::Gray | SampleLayout::Rgb) {
+                timings.decode = start.elapsed();
+                let (width, height) = size.dimensions(source_width, source_height)?;
+                let resize = Instant::now();
+                let image = fit_samples(samples, width, height, cancel)?;
+                timings.resize = resize.elapsed();
+                image
+            } else {
+                // Preserve the original conversion, cancellation and timing
+                // boundary for every alpha-bearing PNG, including tRNS.
+                let image = into_rgba(samples, cancel)?;
+                timings.decode = start.elapsed();
+                let (width, height) = size.dimensions(source_width, source_height)?;
+                let resize = Instant::now();
+                let image = fit_image(image, width, height, cancel)?;
+                timings.resize = resize.elapsed();
+                image
+            };
             Ok(SizedImagePreview {
                 source_width,
                 source_height,
@@ -325,7 +339,7 @@ fn fit_viewer_samples(
     ensure_active(cancel)?;
     let (source_width, source_height) = (samples.width, samples.height);
     let (width, height) = size.dimensions(source_width, source_height)?;
-    let image = fit_image(into_rgba(samples, cancel)?, width, height, cancel)?;
+    let image = fit_samples(samples, width, height, cancel)?;
     Ok(SizedImagePreview {
         source_width,
         source_height,
@@ -801,6 +815,81 @@ mod tests {
             decode_png(&rgba, Consumer::Preview, &cancel).unwrap().rgba,
             [2, 4, 6, 8]
         );
+    }
+
+    #[test]
+    fn packed_png_fit_preserves_palette_and_transparency_expansion() {
+        use png::ColorType::*;
+        type PngFixture = (png::ColorType, &'static [u8], &'static [u8], &'static [u8]);
+        let cases: &[PngFixture] = &[
+            (Grayscale, &[10, 20, 50, 255], &[], &[]),
+            (Grayscale, &[10, 20, 50, 255], &[], &[0, 10]),
+            (
+                Rgb,
+                &[1, 2, 3, 40, 50, 60, 80, 90, 100, 200, 201, 202],
+                &[],
+                &[],
+            ),
+            (
+                Rgb,
+                &[1, 2, 3, 40, 50, 60, 80, 90, 100, 200, 201, 202],
+                &[],
+                &[0, 1, 0, 2, 0, 3],
+            ),
+            (
+                Indexed,
+                &[0, 1, 2, 1],
+                &[255, 0, 0, 0, 255, 0, 0, 0, 255],
+                &[],
+            ),
+            (
+                Indexed,
+                &[0, 1, 2, 1],
+                &[255, 0, 0, 0, 255, 0, 0, 0, 255],
+                &[0, 127, 255],
+            ),
+        ];
+        for &(color, pixels, palette, trns) in cases {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+                encoder.set_color(color);
+                if !palette.is_empty() {
+                    encoder.set_palette(palette);
+                }
+                if !trns.is_empty() {
+                    encoder.set_trns(trns);
+                }
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(pixels)
+                    .unwrap();
+            }
+            let cancel = || false;
+            let expected = fit_image(
+                decode_png(&bytes, Consumer::Preview, &cancel).unwrap(),
+                1,
+                1,
+                &cancel,
+            )
+            .unwrap();
+            let preview = decode_preview_image(
+                &bytes,
+                PreviewFormat::Png,
+                PreviewSize::Fit {
+                    width: 1,
+                    height: 1,
+                },
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(preview.image, expected, "{color:?}, tRNS={trns:?}");
+            assert_eq!(
+                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, 1, &cancel).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

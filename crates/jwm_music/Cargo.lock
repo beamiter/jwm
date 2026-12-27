@@ -527,6 +527,7 @@ dependencies = [
 name = "jwm_music"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "gstreamer",
  "gtk4",
  "jwm_content_recent",
