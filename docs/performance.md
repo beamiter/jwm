@@ -375,7 +375,9 @@ length, nested functions and aggregates, a Chinese conversion with a square
 root and a scheduled world clock query. Data cases cover bit and byte
 rates, transfer time at an average speed and a full-width Chinese query
 for the amount transferred. Date cases cover an ISO week date, two
-consecutive shifts and a Chinese range with a weekday adjustment.
+consecutive shifts, a month boundary and a Chinese range with a weekday
+adjustment. Contrast cases measure both a ratio and a search for a text
+color that meets the requested WCAG target.
 **Launcher ranking** parses the query
 before timing and measures matching and ordering in a catalog of 4,096
 applications. Both groups exclude drawing and icon loading.

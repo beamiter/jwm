@@ -872,10 +872,13 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("data_rate", "100 Mbps to MiB/s"),
         ("transfer", "1 GiB at avg(80,120) Mbps to s"),
         ("transfer_ime", "８兆比特每秒持续１分３０秒转兆字节"),
+        ("contrast", "contrast: #777 on #fff"),
+        ("contrast_target", "contrast: #777 on #fff to AA"),
         ("clock", "time: 2026-07-14 5:30pm Beijing to Tokyo"),
         ("iso_week", "date: 2020-w53-5"),
         ("date_steps", "date: 2024-01-31 +1mo +1wd"),
         ("date_range", "日期：本周一到下周五减１个工作日"),
+        ("month_end", "date: end of month 2024-02-14 +1wd"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

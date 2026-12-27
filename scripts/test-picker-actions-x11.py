@@ -285,6 +285,24 @@ mv "$HOME/args.tmp" "$HOME/args"
     previous = "https://docs.example.test/help?topic=copy#keys"
     wait(lambda: not panel() and selection_owned(previous), "clean matching subdomain only")
 
+    # The preview collapses whitespace. Check the actual X selection
+    # to distinguish literal tabs from the quoted fields of a CSV row.
+    for chord, left, right, expected in [
+        ("F4", "Sheet4 North", "Sheet4 South", "Sheet4 North\tSheet4 South"),
+        ("F5", 'Sheet5 "A",B', "Sheet5\nC", '"Sheet5 ""A"",B","Sheet5\nC"'),
+    ]:
+        for entry in (right, left):
+            FIXTURE.command(ipc, "clipboard_record", {"text": entry})
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "spreadsheet copies")
+        type_text(left.split()[0])
+        key("ctrl+a")
+        key(chord)
+        assert panel() == "clipboard_picker" and selection_owned(previous)
+        key("Return")
+        wait(lambda: not panel() and selection_owned(expected), f"spreadsheet format {chord}")
+        previous = expected
+
     # Read the selection byte for byte, including CRLF and the absence
     # of a trailing newline when the last duplicate is removed.
     for raw, expected in [

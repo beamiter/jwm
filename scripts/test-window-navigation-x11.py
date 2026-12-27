@@ -193,6 +193,8 @@ def run_case(binary, backend, work, children):
         ("/tag:1-3,5 -tag:6-9 instance:workbox", "workbox"),
         # Both reports inherited the combined view of tags 1 and 2.
         ("/tag:1-1 tag:2-2 -tag:3-5 instance:personal", "personal"),
+        ("/tag:current -tag:other instance:workbox", "workbox"),
+        ("/tag:current,9 instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -268,7 +270,7 @@ def run_case(binary, backend, work, children):
     wait(lambda: workbox in tabs(), "visible workbox before view change")
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "live visibility search")
-    xdo("type", "--clearmodifiers", "--delay", 30, "/is:hidden instance:workbox")
+    xdo("type", "--clearmodifiers", "--delay", 30, "/tag:other is:hidden instance:workbox")
     FIXTURE.command(ipc, "view", {"tag": 2})
     wait(lambda: workbox not in tabs() and panel() == "launcher", "workbox hidden on tag 2")
     xdo("key", "Return")
@@ -609,7 +611,7 @@ def run_case(binary, backend, work, children):
 
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "date calculator")
-    for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-"):
+    for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
         xdo("key", "Return")
@@ -628,6 +630,9 @@ def run_case(binary, backend, work, children):
         ("2024-01-31+1q", "2024-04-30"),
         ("this mon to next fri", "11"),
         ("2020-W53-5+1wd to 2021-W01-7-1d", "5"),
+        ("end of month 2024-02-14 +1wd", "2024-03-01"),
+        ("2024-04-22 start of quarter", "2024-04-01"),
+        ("start of week to end of week", "6"),
         ("2024-03-01 - 1wd", "2024-02-29"),
     ]:
         xdo("key", "alt+r")
@@ -656,6 +661,12 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 30, "time: 2026-W29-2 5pm Beijing to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2026-07-14 18:00 +09:00", "ISO week across cities")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "month end across cities")
+    xdo("type", "--clearmodifiers", "--delay", 30, "time: end of month 2024-02-14 5pm London to Tokyo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2024-03-01 02:00 +09:00", "leap day in London")
 
     for hour, expected in [
         ("5:30 PM", "2026-01-04 02:30 +09:00"),
@@ -703,6 +714,16 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 40, "contrast: #777 on #fff")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "4.48:1", "copy contrast ratio near AA threshold")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "contrast target")
+    xdo("type", "--clearmodifiers", "--delay", 30, "contrast: #777 on #777 to AAA")
+    xdo("key", "ctrl+1", "Return")
+    require(panel() == "launcher" and newest() == "4.48:1", "unreachable AAA target copied")
+    xdo("key", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 30, "contrast: #777 on #fff to AA")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "#767676", "copy adjusted color instead of ratio")
 
     for line in ("Third", "Second", "First"):
         FIXTURE.command(ipc, "clipboard_record", {"text": line})
