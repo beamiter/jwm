@@ -161,7 +161,8 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
  unif1i(loc(prog,b'earth_map'),0);unif1i(loc(prog,b'earth_enabled'),int(bool(earth_enabled)))
 
  sky_filename='galaxy-nasa-4k.png' if (ASSET_DIR/'galaxy-nasa-4k.png').is_file() else 'milkyway-nasa-gaia.jpg'
- planet_files={'mercury':'mercury-nasa-messenger.jpg','venus':'venus-nasa-clouds.jpg','mars':'mars-nasa-viking.jpg','jupiter':'jupiter-nasa-cassini.jpg','saturn':'saturn-nasa-cassini.jpg','uranus':'uranus-nasa-voyager.jpg','neptune':'neptune-nasa-voyager.jpg'}
+ planet_files={'mercury':'mercury-nasa-messenger.jpg','venus':'venus-nasa-clouds.jpg','mars':'mars-nasa-viking.jpg','jupiter':'jupiter-nasa-cassini.jpg','saturn':'saturn-nasa-cassini.jpg','uranus':'uranus-nasa-voyager.jpg','neptune':'neptune-nasa-voyager.jpg',
+               'moon':'moon-nasa-lroc.jpg'}
  material_files={'earth':'earth-nasa-october.jpg','cloud':'earth-nasa-clouds.jpg','sky':sky_filename,**planet_files,
                  'mars_height':'mars-nasa-mola.png'}
  material_units={key:i for i,key in enumerate(material_files)}
@@ -178,7 +179,7 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
    texture=earth_layers(path if enabled else None,night_path if night_enabled else None)
    enabled=enabled or night_enabled
   elif key in ('mars','mars_height'):
-   # Unit 10 holds the native MOLA grid independently of the Viking map.
+   # The final unit holds the native MOLA grid independently of the Viking map.
    # The shared terrain taps read alpha, so match the R8 upload's swizzle.
    relief=key=='mars_height'
    if relief:
@@ -498,6 +499,56 @@ void main(){
    assert bytes(pixels)==bytes([0,255,0,255])*(96*54),(name,'nonfinite or negative HDR shading')
    assert gl('glGetError',U,[])()==0,(name,'GL error during HDR probes')
   results[kind]['finite_hdr_probes']=96*54*len(exploration_values)
+
+  # One row per moon. At constant incidence and emission only resolved
+  # illustrative material may vary. Sample the auroral oval in blue.
+  # Older SOLAR_SHADER comparisons lack the filtered shading signatures.
+  if 'SOLAR_SHADER' not in os.environ or 'vec3 moon_material(' in source:
+   moon_probe=diagnostic_program(source[:source.index('void main(){')]+r"""
+void main(){
+ int m=int(gl_FragCoord.y);
+ float a=2.*PI*gl_FragCoord.x/96.;
+ vec3 n=vec3(.6*cos(a),.6*sin(a),.8),p=moon_centers[m],ray=vec3(0,0,-1);
+ vec3 fine=shade_moon(m,p,n,ray,.0007);
+ vec3 far_color=shade_moon(m,p,n,ray,.25);
+ vec3 pole=normalize(vec3(-.1544,.9868,.048)),east=normalize(cross(pole,vec3(0,0,1)));
+ float r=.20+.05*gl_FragCoord.y;
+ vec3 oval=pole*sqrt(1.-r*r)+r*(cos(a)*east+sin(a)*cross(east,pole));
+ vec3 glow=earth_aurora(oval,-pole,.78,scientific_mode!=0,.0007);
+ bool valid=earth_aurora(oval,pole,.78,false,.0007)==vec3(0)
+         && earth_aurora(east,-east,.78,false,.0007)==vec3(0)
+         && all(greaterThanEqual(min(fine,far_color),vec3(0)))
+         && all(greaterThanEqual(glow,vec3(0)))
+         && !any(isnan(fine+far_color+glow)) && !any(isinf(fine+far_color+glow));
+ frag_color=vec4(.5*length(fine),.5*length(far_color),glow.g,valid?1.:0.);
+}
+""")
+   for m in range(6):unif3(loc(moon_probe,f'moon_centers[{m}]'.encode()),0.,0.,-6.)
+   unif1i(loc(moon_probe,b'moon_map'),material_units['moon'])
+   gl('glViewport',None,[I,I,I,I])(0,0,96,6)
+   probe_pixels=(C.c_ubyte*(96*6*4))()
+   modes=[(0,0),(0,1),(1,1)] if material_enabled['moon'] else [(0,0),(1,0)]
+   for scientific,mapped in modes:
+    unif1i(loc(moon_probe,b'scientific_mode'),scientific)
+    unif1i(loc(moon_probe,b'moon_enabled'),mapped)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,96,6,0x1908,0x1401,probe_pixels)
+    assert gl('glGetError',U,[])()==0 and min(probe_pixels[3::4])==255,'invalid moon or aurora shading'
+    for m in range(6):
+     row=probe_pixels[m*384:(m+1)*384]
+     assert max(row[1::4])-min(row[1::4])<=1,('unfiltered distant satellite',m)
+     if scientific:assert row[::4]==row[1::4],('invented scientific moon detail',m)
+     else:assert max(row[::4])-min(row[::4])>3,('missing close satellite detail',m)
+    if not scientific:
+     peak=max(probe_pixels[2::4])
+     if not mapped:fallback=probe_pixels[:384:4]
+     else:
+      delta=max(abs(a-b) for a,b in zip(fallback,probe_pixels[:384:4]))
+      assert delta>3,('LROC map had no effect on a resolved Moon',delta)
+      results[kind]['lunar_map_peak_delta']=delta
+    else:assert 0<max(probe_pixels[2::4])<peak,('missing or unattenuated aurora',peak)
+   results[kind]['moon_aurora_probes']=96*6*len(modes)
+   gl('glViewport',None,[I,I,I,I])(0,0,96,54)
 
   if filtered_limb:
    # Test the actual tone-mapped silhouette while the globe moves and

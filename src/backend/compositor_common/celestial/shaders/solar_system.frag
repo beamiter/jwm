@@ -45,6 +45,8 @@ uniform int saturn_enabled;
 uniform sampler2D uranus_map;
 uniform int uranus_enabled;
 uniform sampler2D neptune_map;
+uniform sampler2D moon_map;
+uniform int moon_enabled;
 uniform int neptune_enabled;
 const float PI=3.14159265359;
 const float orbit[8]=float[8](2.5,3.6,4.8,6.0,7.5,9.3,11.0,12.7);
@@ -250,12 +252,16 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   color+=earth_mapped_lights(uv,dx,dy,dot(normal,light),dot(normal,-ray));
  }
- if(earth_enabled!=0){
-  color+=earth_aurora(surface_point(3,direction),surface_point(3,light),max(dot(normal,-ray),0.),scientific_mode!=0);
- }
- if(cloud_enabled==0 && scientific_mode!=0)return color;
- return earth_cloud_volume(color,direction,-ray,light,direction_dx,direction_dy,-ray_dx,-ray_dy,
+ if(cloud_enabled!=0 || scientific_mode==0){
+  color=earth_cloud_volume(color,direction,-ray,light,direction_dx,direction_dy,-ray_dx,-ray_dy,
                            body_axis(3),upper_cloud);
+ }
+ // The aurora emits above the cloud deck, as in the standalone globe.
+ if(earth_enabled!=0){
+  color+=earth_aurora(surface_point(3,direction),surface_point(3,light),
+                      max(dot(normal,-ray),0.),scientific_mode!=0,footprint);
+ }
+ return color;
 }
 
 void atmosphere_parameters(int body,out float extent,out float scale_height,
@@ -515,10 +521,101 @@ vec3 planet_shadow_on_moon(int m,vec3 p,vec3 light){
  return mix(umbra,vec3(1.0),vis);
 }
 
-vec3 shade_moon(int m,vec3 p,vec3 n,vec3 ray){
+// Illustrative relief. Project a nearby cell centre onto the tangent plane,
+// so the sunward walls of craters brighten as the terminator crosses them.
+// The support fits inside one cell, even with the random centre offset.
+float moon_impacts(vec3 q,vec3 sun,float footprint,vec3 seed){
+ float relief=0.,frequency=6.5;
+ vec3 tangent_sun=sun-q*dot(q,sun);
+ for(int i=0;i<3;i++){
+  float weight=detail_weight(footprint,frequency*4.);
+  if(weight<=0.)break;
+  vec3 p=q*frequency+seed,cell=floor(p);
+  vec3 offset=vec3(hash(cell),hash(cell+21.),hash(cell+87.))*.16-.08;
+  vec3 delta=fract(p)-.5-offset;
+  float height=dot(delta,q);
+  float size=hash(cell+47.);
+  float crater_radius=.095+.175*size*size;
+  float r=length(delta-q*height)/crater_radius;
+  float depth=1.-smoothstep(.10,.24,abs(height));
+  float bowl=1.-smoothstep(.52,.98,r);
+  float rim=1.-smoothstep(.0,.24,abs(r-1.));
+  float slope=dot(delta,tangent_sun)/crater_radius;
+  relief+=weight*depth*(.39*rim-.20*bowl-.86*slope*(bowl-.5*rim));
+  frequency*=2.83;
+ }
+ return max(.28,1.+relief);
+}
+
+// Lock the LROC map and illustrative materials with one meridian facing the
+// parent rather than the camera. The Moon's inclined orbit uses its own pole.
+vec3 moon_material(int m,vec3 n,vec3 light,float footprint,vec3 base){
+ float resolved=detail_weight(footprint,4.);
+ if(resolved<=0.)return base;
+ int parent=moon_parent[m];
+ vec3 pole=m==0?vec3(.089676,.995971,0.):body_axis(parent);
+ vec3 z=normalize(center(parent)-moon_centers[m]);
+ vec3 x=normalize(cross(pole,z));
+ mat3 local=transpose(mat3(x,cross(z,x),z));
+ vec3 q=local*n;
+ if(m==0&&moon_enabled!=0){
+  // LROC is centred on the near side (+Z towards Earth). Explicit LOD
+  // avoids sampling across the longitude seam in a divergent hit branch.
+  float texels=float(textureSize(moon_map,0).y)/PI;
+  float lod=log2(max(1.,footprint*texels/max(.20,length(q.xz))));
+  vec3 observed=solar_linear(textureLod(moon_map,planet_uv(q),lod).rgb);
+  // Match the display mosaic's mean to the reference lunar albedo.
+  return mix(base,.28*observed,resolved);
+ }
+ // Titan's optically thick haze hides surface relief.
+ if(m==5){
+  float band=q.y+.035*noise(4.*q);
+  vec3 haze=mix(vec3(.53,.29,.085),vec3(.38,.25,.13),smoothstep(.20,.80,abs(band)));
+  haze+=vec3(.016,.022,.024)*sin(21.*band)*detail_weight(footprint,9.);
+  return mix(base,haze,resolved);
+ }
+ float terrain=0.,frequency=m==1?5.:3.5,amplitude=.57;
+ vec3 seed=vec3(9.7,2.4,6.1)+float(m)*vec3(7.5,3.8,1.3);
+ for(int i=0;i<5;i++){
+  float weight=detail_weight(footprint,frequency);
+  if(weight<=0.)break;
+  terrain+=amplitude*weight*(noise(q*frequency+seed)-.5);
+  amplitude*=.71;
+  frequency*=2.34;
+ }
+ vec3 albedo;
+ if(m==1){
+  // Io: sulphur deposits, rust-coloured plains and dark vents.
+  float ash=noise(q*21.)-.5;
+  float vent=smoothstep(.24,.43,ash-.33*terrain)*detail_weight(footprint,39.);
+  albedo=mix(vec3(.42,.18,.045),vec3(.78,.68,.39),smoothstep(-.24,.23,terrain));
+  albedo*=1.-.92*vent;
+ }else if(m==2){
+  // Europa: intersecting fracture traces in pale ice.
+  vec3 bend=sin(q.yzx*4.+q.zxy*2.);
+  vec3 arcs=abs(sin(vec3(dot(q,vec3(9.,3.,5.)),dot(q,vec3(-7.,12.,6.)),
+                         dot(q,vec3(6.,12.,-17.)))+1.9*bend+1.25*terrain));
+  float line=1.-smoothstep(.0,.17,min(arcs.x,min(arcs.y,arcs.z)));
+  albedo=mix(vec3(.57,.53,.48),vec3(.25,.135,.066),line*detail_weight(footprint,39.));
+ }else{
+  // Basaltic plains on the Moon, patchy ice on Ganymede and Callisto.
+  float bright=smoothstep(-.15,.06,terrain);
+  albedo=base*mix(.55,1.20,bright);
+  if(m==3){
+   float grooves=sin(dot(q,vec3(57.,-84.,31.))+terrain*10.);
+   albedo+=vec3(.11,.14,.17)*smoothstep(.68,.95,abs(q.y));
+   albedo*=1.+.09*grooves*bright*detail_weight(footprint,26.);
+  }
+  float impact=moon_impacts(q,local*light,footprint,seed);
+  albedo*=m==4?impact*impact:impact;
+ }
+ return mix(base,albedo*(1.+.84*terrain),resolved);
+}
+
+vec3 shade_moon(int m,vec3 p,vec3 n,vec3 ray,float pixel_span){
  vec3 light=normalize(-p);
  float mu=max(0.0,dot(n,light));
- float view_cos=max(0.0,dot(n,-ray));
+ float view_cos=clamp(dot(n,-ray),0.0,1.0);
  // Distinct reference linear albedos: Moon, Io, Europa, Ganymede, Callisto, Titan.
  vec3 albedo=vec3(0.14,0.138,0.134);
  if(m==1)albedo=vec3(0.56,0.44,0.14);
@@ -526,6 +623,12 @@ vec3 shade_moon(int m,vec3 p,vec3 n,vec3 ray){
  else if(m==3)albedo=vec3(0.24,0.21,0.18);
  else if(m==4)albedo=vec3(0.12,0.11,0.10);
  else if(m==5)albedo=vec3(0.46,0.30,0.12);
+ if(scientific_mode==0){
+  // Analytic projected footprint, bounded at grazing angles. Screen-space
+  // derivatives would be undefined across divergent satellite hit branches.
+  float footprint=pixel_span/max(view_cos,sqrt(pixel_span));
+  albedo=moon_material(m,n,light,footprint,albedo);
+ }
  float diffuse=m==5?mu:rocky_light(mu,view_cos,vec2(0.42,0.07));
  vec3 eclipse=planet_shadow_on_moon(m,p,light);
  float ambient=scientific_mode!=0?0.002:0.015;
@@ -640,7 +743,7 @@ vec3 shade(vec2 pixel,bool classify,bool isolated,out LimbFilter edge){
  if(hit_moon>=0){
   vec3 mp=camera_eye+ray*nearest;
   vec3 mn=normalize(mp-moon_centers[clamp(hit_moon,0,5)]);
-  color=shade_moon(hit_moon,mp,mn,ray);
+  color=shade_moon(hit_moon,mp,mn,ray,nearest*angular_pixel/moon_radius[clamp(hit_moon,0,5)]);
  }
  if(body>=0){
   vec3 c=center(body),p=camera_eye+ray*nearest,offset=p-c;

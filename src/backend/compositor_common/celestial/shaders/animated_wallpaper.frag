@@ -670,7 +670,7 @@ void main() {
                                           vec3(0.0,1.0,0.0),upper_cloud);
     }
 
-    color_linear += earth_aurora(earth_n, sun, view_cos, cosmic_scientific != 0);
+    color_linear += earth_aurora(earth_n, sun, view_cos, cosmic_scientific != 0, footprint);
     color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),
                               0.0,true,upper_cloud,shadow);
     if (output_linear != 0) {

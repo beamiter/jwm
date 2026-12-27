@@ -467,27 +467,67 @@ vec3 earth_nightglow(float view_cos, float mu, float along, float altitude) {
     return vec3(0.000060,0.000175,0.000138)*(dark*extent*slant);
 }
 
-// Subtle night-side geomagnetic aurora oval (~66..74 deg magnetic latitude).
-// Strictly confined to polar night so equatorial nightglow and daytime pixels
-// remain unchanged. Uses smooth longitude ribbons with zero time-boiling noise.
+// Static, body-fixed approximation of the two night-side auroral ovals.
+vec3 earth_aurora(vec3 normal, vec3 sun, float view_cos, bool scientific,
+                  float footprint) {
+    // Approximate dipole north at 80.7 N, 72.7 W in map coordinates.
+    const vec3 pole = vec3(-0.1544, 0.9868, 0.0480);
+    float sin_latitude = abs(dot(normal,pole));
+    float mu = dot(normal,sun);
+    if (mu >= -0.07 || sin_latitude < 0.85 || sin_latitude > 0.984) return vec3(0.0);
+
+    // Project into the magnetic equatorial plane. The axis falls inside
+    // the dark cap. Integer harmonics agree on both sides of the seam.
+    vec3 east = normalize(cross(pole,vec3(0.0,0.0,1.0)));
+    vec2 p = vec2(dot(normal,east),dot(normal,cross(east,pole)));
+    float r = length(p);
+    float a = p.x == 0.0 ? sign(p.y)*0.5*PI : atan(p.y,p.x);
+    float night = 1.0-smoothstep(-0.32,-0.07,mu);
+    float oval = smoothstep(0.19,0.25,r)*(1.0-smoothstep(0.45,0.51,r));
+
+    // Bound the azimuth change over a pixel without taking derivatives
+    // inside the hit branch. Filter fine structure before it aliases.
+    float pitch = footprint/r;
+    float folds = 1.0-smoothstep(0.018,0.055,pitch);
+    float fine = 1.0-smoothstep(0.004,0.014,pitch);
+
+    // Two meandering sheets with narrow lower edges and diffuse poleward
+    // tails. Shear the folds across the oval so the sheets part and rejoin.
+    float fold = a+0.086*sin(4.0*a+0.9)+0.029*sin(11.0*a-1.6);
+    float base = r-0.347+0.028*sin(3.0*a)+0.015*sin(7.0*fold+0.5);
+    float ripple = folds*sin(17.0*fold+16.0*base+1.6*sin(8.0*a));
+    float d = base+0.009*ripple+0.003*folds*sin(43.0*fold+18.0*base);
+    float e = base+0.047+0.027*sin(6.0*a+1.3)-0.011*ripple;
+    float spread = 1.0-smoothstep(0.14,0.92,view_cos);
+    float width = 0.0065+0.004*spread;
+    float inv_width = inversesqrt(width*width+0.65*footprint*footprint);
+    vec2 edge = vec2(d,e)*inv_width;
+    vec2 core = exp(-edge*edge);
+    vec2 curtain = exp(-0.052*edge*edge)*(1.0-smoothstep(vec2(-0.4),vec2(1.0),edge));
+
+    // Filaments run across the curtains and stay attached as the globe turns.
+    float phase = a+0.017*ripple+0.75*base;
+    float rays = 0.64+0.19*folds*sin(61.0*phase)+fine*
+                 (0.13*sin(147.0*phase+0.6)+0.11*sin(211.0*phase+0.3));
+    float activity = 0.55+0.30*sin(4.0*fold+1.1)+0.15*sin(13.0*fold);
+    vec2 weight = vec2(activity,0.66*(1.0-activity));
+    vec2 emission = (core+0.55*curtain)*weight*rays;
+    vec3 tint = vec3(0.055,1.0,0.31)*emission.x+vec3(0.032,0.85,0.63)*emission.y;
+    // Violet-red fringes and faint diffuse emission around bright sheets.
+    vec2 red = (edge+4.9)*0.33;
+    tint += vec3(0.16,0.012,0.14)*(rays*dot(weight,exp(-red*red)));
+    tint += vec3(0.003,0.033,0.019)*dot(weight,exp(-0.016*edge*edge));
+    // A grazing ray sees a longer, brighter column of the curtain. Keep
+    // the straight-down view dim enough to preserve polar night.
+    float column = 0.075+1.375*(1.0-smoothstep(0.50,1.0,view_cos));
+    // Preserve the integrated emission as an unresolved sheet widens.
+    float gain = (scientific ? 0.041 : 0.68)*width*inv_width;
+    return tint*(gain*night*oval*column);
+}
+
+// Older SOLAR_SHADER comparison fixtures do not supply a ray footprint.
 vec3 earth_aurora(vec3 normal, vec3 sun, float view_cos, bool scientific) {
-    float mu = dot(normal, sun);
-    float night = 1.0 - smoothstep(-0.24, -0.07, mu);
-    if (night <= 0.0) return vec3(0.0);
-    // Approximate geomagnetic dipole north axis (~80.7N, 72.7W in body coords).
-    const vec3 mag_pole = vec3(-0.1544, 0.9868, 0.0480);
-    float mag_sin = abs(dot(normal, mag_pole));
-    // Peak around 70 deg magnetic latitude (sin ~ 0.940), band width ~0.036.
-    float band = exp(-pow((mag_sin - 0.940) / 0.034, 2.0));
-    if (band <= 0.002) return vec3(0.0);
-    float lon = atan(normal.x, normal.z);
-    float curtain = 0.55 + 0.45 * sin(7.0 * lon + 1.3 * sin(3.0 * lon - 0.6));
-    float filaments = 0.72 + 0.28 * sin(19.0 * lon + 2.1 * normal.y);
-    float slant = inversesqrt(max(view_cos * view_cos, 0.0) + 0.10);
-    // 557.7 nm emerald green core with upper 630 nm crimson-violet edge at grazing angles.
-    vec3 tint = mix(vec3(0.07, 0.76, 0.38), vec3(0.38, 0.14, 0.56), smoothstep(0.15, 0.85, 1.0 - view_cos));
-    float intensity = (scientific ? 0.022 : 0.062) * night * band * curtain * filaments * slant;
-    return tint * intensity;
+    return earth_aurora(normal,sun,view_cos,scientific,0.0);
 }
 
 // Integrate the two constant sources in ray order. The upper mass starts

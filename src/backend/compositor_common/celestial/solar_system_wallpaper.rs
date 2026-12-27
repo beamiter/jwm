@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 const VERTEX: &str = "#version 330 core\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
 const INTERACTION_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-const PLANET_MAPS: [(&str, CelestialBody); 7] = [
+const PLANET_MAPS: [(&str, CelestialBody); 8] = [
     ("mercury", CelestialBody::Mercury),
     ("venus", CelestialBody::Venus),
     ("mars", CelestialBody::Mars),
@@ -33,7 +33,11 @@ const PLANET_MAPS: [(&str, CelestialBody); 7] = [
     ("saturn", CelestialBody::Saturn),
     ("uranus", CelestialBody::Uranus),
     ("neptune", CelestialBody::Neptune),
+    ("moon", CelestialBody::Moon),
 ];
+// Earth, clouds and sky occupy units 0..3, followed by surface maps and MOLA.
+const FIRST_SURFACE_UNIT: u32 = 3;
+const MARS_HEIGHT_UNIT: u32 = FIRST_SURFACE_UNIT + PLANET_MAPS.len() as u32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SolarNavigation {
@@ -166,8 +170,8 @@ struct SolarProgram {
     sky_enabled: Option<glow::UniformLocation>,
     mars_height_map: Option<glow::UniformLocation>,
     mars_height_enabled: Option<glow::UniformLocation>,
-    planet_maps: [Option<glow::UniformLocation>; 7],
-    planet_enabled: [Option<glow::UniformLocation>; 7],
+    planet_maps: [Option<glow::UniformLocation>; PLANET_MAPS.len()],
+    planet_enabled: [Option<glow::UniformLocation>; PLANET_MAPS.len()],
 }
 
 /// Only these settings can change the solar part of a resolved canvas plan.
@@ -255,7 +259,7 @@ pub(super) struct SolarSystemWallpaper {
     sky_texture: Option<glow::Texture>,
     sky_path: Option<String>,
     using_shared_sky: bool,
-    planet_requested: bool,
+    planet_requested: [bool; PLANET_MAPS.len()],
     planets: [PlanetMap; PLANET_MAPS.len()],
     texture_max_edge: u32,
     frame_changed: bool,
@@ -1030,6 +1034,20 @@ impl SolarSystemWallpaper {
         }
         (h.finish(), self.enabled && self.powered && !self.failed)
     }
+    fn request_planet_maps(&mut self) {
+        for (i, &(_, body)) in PLANET_MAPS.iter().enumerate() {
+            // Scientific satellites use uniform albedos. Defer LROC without
+            // restarting independent loads when the presentation changes.
+            if self.planet_requested[i] || (self.scientific && body == CelestialBody::Moon) {
+                continue;
+            }
+            self.planet_requested[i] = true;
+            if self.planets[i].texture.is_none() {
+                self.planets[i] = PlanetMap::request(body, self.texture_max_edge);
+            }
+        }
+    }
+
     fn take_materials(&mut self) -> Vec<glow::Texture> {
         self.earth_pending = None;
         if let Some(staged) = self.earth_staged.take() {
@@ -1038,7 +1056,7 @@ impl SolarSystemWallpaper {
         self.earth_detail_requested = false;
         self.cloud_pending = None;
         self.sky_pending = None;
-        self.planet_requested = false;
+        self.planet_requested.fill(false);
         let planets = std::mem::take(&mut self.planets);
         [
             self.earth_texture.take(),
@@ -1341,7 +1359,7 @@ impl CelestialWallpapers {
             a.suspend_interaction();
             a.last_power_query = None;
             a.clock = WallpaperClock::default();
-            a.planet_requested = false;
+            a.planet_requested.fill(false);
             for map in &mut a.planets {
                 map.pending = None;
             }
@@ -1484,14 +1502,7 @@ impl CelestialWallpapers {
         }
         // Adopt only on a full material frame, never on unrelated partial client damage.
         if a.frame_changed {
-            if !a.planet_requested {
-                a.planet_requested = true;
-                for (map, (_, body)) in a.planets.iter_mut().zip(PLANET_MAPS) {
-                    if map.texture.is_none() {
-                        *map = PlanetMap::request(body, a.texture_max_edge);
-                    }
-                }
-            }
+            a.request_planet_maps();
             for map in &mut a.planets {
                 if map.poll(gl) {
                     a.cache.invalidate();
@@ -1872,16 +1883,16 @@ impl CelestialWallpapers {
                             gl.uniform_1_i32(enabled, i32::from(texture.is_some()));
                         }
                         let elevation = a.planets.iter().find_map(|map| map.elevation);
-                        gl.active_texture(glow::TEXTURE10);
+                        gl.active_texture(glow::TEXTURE0 + MARS_HEIGHT_UNIT);
                         gl.bind_texture(glow::TEXTURE_2D, elevation);
-                        gl.uniform_1_i32(p.mars_height_map.as_ref(), 10);
+                        gl.uniform_1_i32(p.mars_height_map.as_ref(), MARS_HEIGHT_UNIT as i32);
                         gl.uniform_1_i32(
                             p.mars_height_enabled.as_ref(),
                             i32::from(elevation.is_some()),
                         );
                         for (idx, map) in a.planets.iter().enumerate() {
                             let texture = map.texture;
-                            let unit = 3 + idx as u32;
+                            let unit = FIRST_SURFACE_UNIT + idx as u32;
                             gl.active_texture(glow::TEXTURE0 + unit);
                             gl.bind_texture(glow::TEXTURE_2D, texture);
                             gl.uniform_1_i32(p.planet_maps[idx].as_ref(), unit as i32);
@@ -1936,7 +1947,7 @@ impl CelestialWallpapers {
                     gl.disable(glow::SCISSOR_TEST);
                 }
                 gl.bind_vertex_array(None);
-                for unit in (0..11).rev() {
+                for unit in (0..=MARS_HEIGHT_UNIT).rev() {
                     gl.active_texture(glow::TEXTURE0 + unit);
                     gl.bind_texture(glow::TEXTURE_2D, None);
                 }
@@ -3052,6 +3063,32 @@ mod tests {
         a.cancel_earth_load();
         assert!(!a.earth_detail_requested);
         assert!(a.needs_earth_detail());
+    }
+
+    #[test]
+    fn scientific_start_defers_lroc_until_the_first_illustrative_frame() {
+        let mut a = SolarSystemWallpaper::default();
+        let moon = PLANET_MAPS
+            .iter()
+            .position(|&(_, body)| body == CelestialBody::Moon)
+            .unwrap();
+        // Simulate retained maps from an earlier activation, except for LROC.
+        for (i, map) in a.planets.iter_mut().enumerate() {
+            if i != moon {
+                map.texture = std::num::NonZeroU32::new(i as u32 + 1).map(glow::NativeTexture);
+            }
+        }
+        a.scientific = true;
+        a.request_planet_maps();
+        assert_eq!(a.planet_requested, std::array::from_fn(|i| i != moon));
+        assert!(a.planets[moon].pending.is_none());
+        a.scientific = false;
+        a.texture_max_edge = 2048;
+        a.request_planet_maps();
+        assert!(a.planet_requested[moon]);
+        assert_eq!(a.take_materials().len(), PLANET_MAPS.len() - 1);
+        assert!(!a.planet_requested.contains(&true));
+        assert!(a.planets[moon].pending.is_none());
     }
 
     #[test]

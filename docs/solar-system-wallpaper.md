@@ -149,6 +149,18 @@ grain and crater-like patterns turn with each body. Details fade as they
 shrink below one pixel, reducing shimmer when zooming or orbiting.
 These illustrative patterns carry no measured terrain heights or weather.
 
+In Illustrative presentation, the Moon turns its near side towards Earth
+and uses the bundled 2048×1024 NASA LROC colour map. If it cannot load,
+a procedural surface takes its place. The other five satellites use
+body-fixed display materials, including ice fractures on Europa and haze
+on Titan. Detail fades with projected size. Scientific presentation keeps
+the six uniform reference albedos. The separate [Moon wallpaper](astronomy-wallpaper.md#crater-shadows-on-the-moon)
+retains its own texture settings and terrain lighting.
+
+On both Earth views, try dragging the dark polar region towards the limb.
+The simulated auroral curtains brighten at grazing angles and fade into
+daylight. Their shape is fixed to the globe and does not track space weather.
+
 Image materials use mipmaps and trilinear minification, with analytic texture
 gradients that remain stable at longitude seams and near the poles. This reduces
 moiré and flickering when detailed maps shrink onto a distant planet. Mipmaps

@@ -28,6 +28,7 @@ pub(crate) fn resolve_moon_texture(configured: &str) -> Option<String> {
 /// material in scientific mode; they must never silently borrow Earth's map.
 pub(crate) fn resolve_planet_texture(body: CelestialBody) -> Option<String> {
     let asset = match body {
+        CelestialBody::Moon => return resolve_moon_texture(""),
         CelestialBody::Mercury => "mercury-nasa-messenger.jpg",
         CelestialBody::Venus => "venus-nasa-clouds.jpg",
         CelestialBody::Mars => "mars-nasa-viking.jpg",
