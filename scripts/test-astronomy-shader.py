@@ -2057,6 +2057,23 @@ void main() {
     previous=moved
    assert 0<peak<=48,('lunar ridge shadow jumps during a subpixel drag',peak)
    results[kind]['moon_relief']['tycho_drag_peak']=peak
+   # A thin crescent exposes foreground ridges crossing the same pixel.
+   # Hold the UTC phase fixed and drag the real 8K surface one pixel.
+   radius=2*layout_plan(960,540,[(0,0,960,540)])[0]['radius']
+   crescent_peak=0
+   for step in range(9):
+    frame=celestial_drag_frame(BASE-95*3600,body='moon',latitude=12,longitude=123,roll=-19,end=(step/(8*radius),0))
+    crescent=layout_image(960,540,[(0,0,960,540)],materials={(0,0):'moon'},
+      body_frames={'moon':frame},body_zoom=2,sky_enabled=False)[0].convert('L')
+    if step:crescent_peak=max(crescent_peak,ImageChops.difference(crescent,previous).getextrema()[1])
+    previous=crescent
+   assert 0<crescent_peak<=40,('subpixel crescent ridge jump',crescent_peak)
+   results[kind]['moon_relief']['crescent_drag_peak']=crescent_peak
+   # The section normal must fade in together with tiny-globe relief.
+   base_radius=layout_plan(320,180,[(0,0,320,180)])[0]['radius']
+   tiny=[layout_image(320,180,[(0,0,320,180)],materials={(0,0):'moon'},
+     body_frames={'moon':frame},body_zoom=r/base_radius,sky_enabled=False)[0].convert('L') for r in (63.999,64.001)]
+   assert ImageChops.difference(*tiny).getextrema()[1]<=8,'lunar relief popped at 64px radius'
    actual.putalpha(255)
    flat_texture=upload_filter_fixture(actual)
    textures[body]=flat_texture

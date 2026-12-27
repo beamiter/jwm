@@ -262,15 +262,27 @@ vec3 lunar_shell(vec2 p, float r2, float radius) {
     return vec3(p, sqrt(max(0.0, radius * radius - r2))) / radius;
 }
 
-void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float coverage) {
+struct LunarSection {
+    float blend;
+    float slope;
+    float depth_span;
+};
+
+void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n,
+                        inout float coverage, inout LunarSection section) {
     // Fade subpixel geometry on small globes.
     float pixel_radius = sphere_radius / raster_pitch();
     if (pixel_radius <= 64.0 || r2 > MOON_MAX_R2 + 0.5 * edge) return;
-    float scale = MOON_HEIGHT_SCALE * smoothstep(64.0, 128.0, pixel_radius);
+    float relief = smoothstep(64.0, 128.0, pixel_radius);
+    float scale = MOON_HEIGHT_SCALE * relief;
     float pitch = float(textureSize(earth_map, 0).x) / (2.0 * PI * pixel_radius);
     // Away from the horizon the camera ray is nearly radial. Reproject
     // onto the sampled shell and refine only where parallax is resolved.
-    if (r2 < 0.985) {
+    // At 3–5x radial foreshortening steep crater walls can hide one
+    // another. Transition to the section sweep before the first folds.
+    const float sweep_start = 0.90;
+    const float sweep_full = 0.952;
+    if (r2 < sweep_full) {
         // A radial pixel spans 1/cos(view) times as much ground near
         // the limb. Filter both projections over this footprint so a
         // subpixel camera motion cannot jump between unresolved slopes.
@@ -288,7 +300,7 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
             radius = mix(radius, lunar_radius(height, scale), smoothstep(0.25, 1.0, shift));
             n = lunar_shell(p, r2, radius);
         }
-        if (r2 <= 0.96) return;
+        if (r2 <= sweep_start) return;
     } else if (texelFetch(earth_map, ivec2(0), 0).a == 1.0) {
         // At the limb we have no surface sample before the ridge search.
         return;
@@ -307,51 +319,66 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     float outer = r2 + 0.5 * edge;
     // Filtering preserves the code range 0..254. Apply the same fade as
     // the displaced surface, with a quarter code of rounding margin.
-    float valley = 1.0 - (128.25 / 255.0) * scale;
     float highest = 1.0 + (126.25 / 255.0) * scale;
     float bound = highest * highest;
     if (inner >= bound) {
         coverage = 0.0;
         return;
     }
-    // A fully opaque footprint still needs its first ridge crossing,
-    // but samples below the centre radius cannot affect coverage.
-    bool opaque = outer <= valley * valley;
-    float stop_at = opaque ? r2 : outer;
-    // Coarsen the section as the disc shrinks. The z = 0 tangent
-    // remains a sample at every scale, including reduced motion grids.
+    // Keep z = 0 on the grid at every scale. One extra knot on each
+    // side supplies the adjacent slopes for the visible intervals.
     float density = mix(32.0, 160.0, smoothstep(144.0, 800.0, pixel_radius));
-    float start = ceil(density * sqrt(max(0.0, 1.0 - (opaque ? r2 : inner) / bound)));
+    float start = 1.0 + ceil(density * sqrt(max(0.0, 1.0 - inner / bound)));
     float peak = 0.0, previous = 0.0, previous_radius = 1.0;
-    float hit_z = 0.0, hit_radius = 1.0;
+    float first = 0.0, second = 0.0, tilt = 0.0;
+    float previous_slope = 0.0, carry = 0.0;
     for (int i = 0; i < 72; ++i) {
         float z = (start - float(i)) / density;
         float xy2 = 1.0 - z * z;
-        if (z < 0.0 && xy2 * bound <= max(peak, inner)) break;
+        if (carry == 0.0 && z < 0.0 && xy2 * bound <= max(peak, inner)) break;
         float height = lunar_height(radial * sqrt(xy2) + view_to_body[2] * z, lod);
         float radius = lunar_radius(height, scale);
         float projected = xy2 * radius * radius;
-        if (projected > peak && peak < r2) {
-            hit_z = z;
-            if (projected >= r2) {
-                float t = (projected - r2) / (projected - previous);
-                hit_radius = mix(radius, previous_radius, t);
-                hit_z += t / density;
-            }
+        float slope = radius - previous_radius;
+        tilt += carry * slope;
+        carry = 0.0;
+        if (peak >= outer) break;
+
+        // Only the part extending past all nearer ridges is visible.
+        // Integrate depth in local grid units to retain subpixel precision.
+        float lo = max(peak, inner);
+        float hi = min(projected, outer);
+        if (hi > lo) {
+            float weight = hi - lo;
+            float t = (projected - 0.5*(lo + hi)) / (projected - previous);
+            float width = weight / (projected - previous);
+            float variance = width*width / 12.0;
+            float center = float(i) - t;
+            first += weight * center;
+            second += weight * (center*center + variance);
+            // Integrate the quadratic B-spline of the three slope
+            // samples. Defer the last term until its knot is available.
+            float a = 0.5 * (t*t + variance);
+            float b = a + 0.5 - t;
+            tilt += weight * ((1.0-a-b)*slope + a*previous_slope);
+            carry = weight * b;
         }
         peak = max(peak, projected);
-        if (peak >= stop_at) break;
+        previous_slope = slope;
         previous = projected;
         previous_radius = radius;
     }
-    coverage = opaque ? 1.0 : 1.0 - smoothstep(peak - 0.5 * edge, peak + 0.5 * edge, r2);
-    // Reconstruct a single point after the search. A partially covered
-    // pixel with no centre hit sees the outermost projected sample.
-    vec3 hit = (peak < r2)
-        ? vec3(axis * sqrt(1.0 - hit_z * hit_z), hit_z)
-        : lunar_shell(p, r2, hit_radius);
-    if (peak >= r2 && hit_z < 0.0) hit.z = -hit.z;
-    n = normalize(mix(n, hit, smoothstep(0.96, 0.985, r2)));
+    coverage = 1.0 - smoothstep(peak - 0.5 * edge, peak + 0.5 * edge, r2);
+    if (peak <= inner) return;
+    float weight = min(peak, outer) - inner;
+    float mean = first / weight;
+    float hit_z = (start - mean) / density;
+    section.blend = relief * smoothstep(sweep_start, sweep_full, r2);
+    section.slope = density * tilt / weight;
+    // Width of a uniform interval with the same depth variance.
+    section.depth_span = sqrt(max(0.0, 12.0*(second/weight - mean*mean))) / density;
+    vec3 hit = vec3(axis * sqrt(1.0 - hit_z * hit_z), hit_z);
+    n = normalize(mix(n, hit, section.blend));
 }
 
 // Approximate the local horizon only at low solar elevations. Sample along
@@ -387,7 +414,7 @@ vec2 lunar_slopes(vec2 uv, vec2 u, vec2 v, float lod) {
 }
 
 float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
-                    vec2 uv, vec2 dx, vec2 dy) {
+                    vec2 uv, vec2 dx, vec2 dy, LunarSection section) {
     float visibility = 1.0;
     float incidence = mu;
     float emission = view_cos;
@@ -425,6 +452,13 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         // disappear as the footprint grows. Keep silhouette coverage fixed.
         float resolved = smoothstep(0.01,0.10,latitude_cos) * smoothstep(0.0,0.12,view_cos)
                        * (1.0-smoothstep(0.04,0.16,angle));
+        if (section.blend > 0.0) {
+            // Replace only the component along the swept section. The
+            // map still supplies the slope running around the limb.
+            vec3 along = view_to_body[2] - n*view_cos;
+            float radial_slope = dot(tilt,along) / (1.0 - view_cos*view_cos);
+            tilt += along * (section.slope - radial_slope) * section.blend;
+        }
         tilt *= resolved;
         float norm = inversesqrt(1.0 + dot(tilt,tilt));
         float local_mu = clamp((mu + dot(tilt,sun)) * norm,0.0,1.0);
@@ -442,7 +476,10 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
             // a pixel diagonal. Convert to an angular width at each
             // blocker, keeping distant shadows sharper than nearby ones.
             float pitch = 2.0 * PI * footprint / size.x;
-            float spread = 0.65 * pitch * (mu + length(tilt));
+            // Two ridges in one pixel can span much more terrain than
+            // the spherical footprint. Keep the flat-ground term exact.
+            float span = max(pitch, section.depth_span * section.blend);
+            float spread = 0.65 * (pitch * mu + span * length(tilt));
             visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod,spread),resolved);
         }
     }
@@ -492,7 +529,8 @@ void main() {
     float coverage = 1.0 - smoothstep(1.0-edge*0.5, 1.0+edge*0.5, radius2);
     vec3 n = vec3(p, sqrt(max(0.0, 1.0 - radius2)));
     if (radius2 > 1.0) n.xy *= inversesqrt(radius2);
-    if (moon_material) lunar_intersection(p, radius2, edge, n, coverage);
+    LunarSection lunar_section = LunarSection(0.0,0.0,0.0);
+    if (moon_material) lunar_intersection(p, radius2, edge, n, coverage, lunar_section);
     // One sky evaluation site keeps the inlined nebula integrator out of
     // each material branch. Fully covered planet pixels still skip it.
     vec3 background = vec3(0.0);
@@ -581,7 +619,7 @@ void main() {
     if (moon_material) {
         // Fine grain modulates albedo only. The topography in A is
         // independent of the phase and uses the same map coordinates.
-        float diffuse = lunar_diffuse(earth_n,sun,mu,view_cos,material.a,uv,uv_dx,uv_dy);
+        float diffuse = lunar_diffuse(earth_n,sun,mu,view_cos,material.a,uv,uv_dx,uv_dy,lunar_section);
         // The illuminated fraction of Earth seen from the Moon is the
         // complement of lunar phase. Use it for a softly limb-darkened
         // earthshine exposure, independent of decorative map rotation.

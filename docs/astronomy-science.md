@@ -302,10 +302,11 @@ The orthographic camera ray intersects a radially displaced surface.
 Away from the limb, the renderer projects onto the local height shell
 and refines that intersection if the predicted shift is visible. Within
 roughly 2% of the outer radius it searches a vertical section through the
-ray for the frontmost crossing and the outermost silhouette. Where the
-entire pixel lies inside the deepest possible valley, the search stops
-at the first crossing. It still resolves overlapping ridges. This lets
-a high ridge on the far side rise beyond the reference sphere. The bounded
+ray for the visible ridges and outermost silhouette. Each ridge contributes
+only the portion of the pixel that nearer terrain has left uncovered.
+Integrating depth and the radial slope across these portions makes the
+lighting continuous as one ridge passes another. The map still supplies
+the transverse slope. A high far-side ridge can rise above the reference sphere. The bounded
 search can miss narrow peaks. The displaced direction drives the albedo
 and lighting lookup. UTC phase and pointer picking use the reference sphere.
 
