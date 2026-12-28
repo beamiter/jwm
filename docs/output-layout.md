@@ -132,8 +132,9 @@ object, current mode, scale, transform and color state.
 
 During one DRM session JWM remembers the eight most recent non-overlapping
 multi-display layouts. A returning set restores positions and the reconnected
-display's scale when the connector identities, physical dimensions and mode
-sizes match. With `behavior.wlr_output_mgmt_allow_modeset` enabled,
+display's scale and rotation when connector identities, physical dimensions
+and mode sizes match and the surviving displays still fit. With
+`behavior.wlr_output_mgmt_allow_modeset` enabled,
 JWM tries the saved resolution and exact refresh on returning heads if the
 panel still advertises them. Otherwise, or if the driver rejects the saved
 mode, it uses the preferred mode. Power and color requests stay out of
@@ -208,9 +209,12 @@ for the rejection reason.
 The default still refuses a live `wlr-output-management` Test/Apply that grows
 or shrinks the framebuffer envelope. Set
 `behavior.wlr_output_mgmt_allow_modeset=true` only in an independent test session
-to exercise the candidate path; the setting now also permits envelope changes
-for the existing supported nonnegative, normal-transform topology. Unsupported
-rotation/negative-coordinate plans remain rejected by output planning.
+to exercise this path. The compositor uses the desktop dimensions after each
+output's transform, keeping the original DRM mode for timing and scanout. For
+example, a 1024×768 display rotated 90° occupies 768×1024 desktop pixels.
+This requires the opt-in if it changes the overall desktop extent. Origins
+must still be nonnegative. The separate output planning tool retains its own
+restrictions on rotation.
 
 Apply preflights the output extent and allocates replacement GLES targets before
 changing KMS. DRM TEST_ONLY and the existing modeset transaction then run; only a

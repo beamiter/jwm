@@ -905,9 +905,14 @@ fn send_session_constraints(
     source: Option<&CaptureSource>,
 ) {
     let size = match source {
-        Some(source @ CaptureSource::Output(output, _)) if !source_is_gone(state, source) => output
-            .current_mode()
-            .map(|mode| (mode.size.w as u32, mode.size.h as u32)),
+        Some(source @ CaptureSource::Output(output, _)) if !source_is_gone(state, source) => {
+            output.current_mode().map(|mode| {
+                // Output captures are rendered in desktop orientation and
+                // report Normal, including for a rotated physical mode.
+                let size = output.current_transform().transform_size(mode.size);
+                (size.w as u32, size.h as u32)
+            })
+        }
         Some(CaptureSource::Output(..)) => None,
         Some(CaptureSource::Toplevel(authority)) => {
             authority_is_current(state, authority).then_some((authority.width, authority.height))

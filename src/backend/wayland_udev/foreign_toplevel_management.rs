@@ -387,7 +387,7 @@ impl ForeignToplevelMgmtState {
         inner.sync_pass = inner.sync_pass.wrapping_add(1);
         let pass = inner.sync_pass;
         // Global layout rectangles in the same physical space as
-        // `window_geometry`: the output origin and its unscaled mode size.
+        // `window_geometry`: the output origin and its upright pixel size.
         // An output without a mode is not laid out, so nothing is on it.
         inner.output_rects.clear();
         inner.output_rects.extend(outputs.iter().map(|output| {
@@ -395,9 +395,10 @@ impl ForeignToplevelMgmtState {
                 return None;
             }
             let mode = output.current_mode()?;
+            let desktop = output.current_transform().transform_size(mode.size);
             Some(Rectangle::new(
                 output.current_location(),
-                (mode.size.w, mode.size.h).into(),
+                (desktop.w, desktop.h).into(),
             ))
         }));
         let output_rects = &inner.output_rects;

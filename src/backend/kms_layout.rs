@@ -1,7 +1,10 @@
 //! Layout planning across DRM cards. No modesets, protocol publication or
 //! driver calls here. Only a successfully initialized head gets a position.
 use crate::backend::api::OutputIdentity;
-use crate::backend::wayland_udev::output_management::output_extent_is_supported;
+use crate::backend::wayland_udev::output_management::{
+    desktop_pixel_size, output_extent_is_supported,
+};
+use smithay::utils::Transform;
 use std::collections::VecDeque;
 
 /// Keep working CRTCs fixed. When a connector has a single choice, an
@@ -82,6 +85,7 @@ pub(super) struct Head {
     refresh_mhz: i32,
     pub origin: (i32, i32),
     pub scale: f64,
+    pub transform: Transform,
 }
 
 impl Head {
@@ -94,6 +98,7 @@ impl Head {
             refresh_mhz: out.output.current_mode().map_or(0, |m| m.refresh),
             origin: out.origin,
             scale: out.output.current_scale().fractional_scale(),
+            transform: out.output.current_transform(),
         }
     }
 
@@ -103,13 +108,20 @@ impl Head {
             && self.panel_mm == other.panel_mm
     }
 
+    // Preserve the exact connector dimensions in size for timing lookup.
+    fn desktop_size(&self) -> (i32, i32) {
+        desktop_pixel_size(self.size, self.transform)
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
+        let (w, h) = self.desktop_size();
+        let (ow, oh) = other.desktop_size();
         let (x, y) = self.origin;
         let (u, v) = other.origin;
-        x < u.saturating_add(other.size.0)
-            && u < x.saturating_add(self.size.0)
-            && y < v.saturating_add(other.size.1)
-            && v < y.saturating_add(self.size.1)
+        x < u.saturating_add(ow)
+            && u < x.saturating_add(w)
+            && y < v.saturating_add(oh)
+            && v < y.saturating_add(h)
     }
 }
 
@@ -134,7 +146,7 @@ pub(super) struct Layouts(VecDeque<Vec<Head>>);
 
 fn valid(heads: &[Head]) -> bool {
     heads.iter().enumerate().all(|(i, h)| {
-        output_extent_is_supported(h.origin, h.size)
+        output_extent_is_supported(h.origin, h.desktop_size())
             && heads[..i]
                 .iter()
                 .all(|other| h.identity.connector != other.identity.connector && !h.overlaps(other))
@@ -189,6 +201,11 @@ impl Layouts {
                 if !live {
                     return true;
                 }
+                // A surviving head may have been rotated while its peer
+                // was absent. Do not restore a layout that no longer fits.
+                if h.desktop_size() != old.desktop_size() {
+                    return false;
+                }
                 let delta = (
                     i64::from(h.origin.0) - i64::from(old.origin.0),
                     i64::from(h.origin.1) - i64::from(old.origin.1),
@@ -201,6 +218,7 @@ impl Layouts {
                     h.origin = old.origin;
                     if !live {
                         h.scale = old.scale;
+                        h.transform = old.transform;
                     }
                 }
                 return true;
@@ -220,13 +238,13 @@ impl Layouts {
             if live {
                 head.origin.0 = head.origin.0.saturating_sub(min.0);
                 head.origin.1 = head.origin.1.saturating_sub(min.1);
-                right = right.max(head.origin.0.saturating_add(head.size.0));
+                right = right.max(head.origin.0.saturating_add(head.desktop_size().0));
             }
         }
         for (head, &live) in heads.iter_mut().zip(retained) {
             if !live {
                 head.origin = (right, 0);
-                right = right.saturating_add(head.size.0);
+                right = right.saturating_add(head.desktop_size().0);
             }
         }
         if !valid(heads) {
@@ -236,7 +254,7 @@ impl Layouts {
             for head in heads {
                 // A retained non-preferred mode can be larger than the
                 // freshly probed one. Never publish a partial repack.
-                let Some(origin) = packing.push(head.size) else {
+                let Some(origin) = packing.push(head.desktop_size()) else {
                     return false;
                 };
                 head.origin = origin;
@@ -258,6 +276,7 @@ mod tests {
             refresh_mhz: 60_000,
             origin: (x, y),
             scale: 1.0,
+            transform: Transform::Normal,
         }
     }
 
@@ -304,6 +323,33 @@ mod tests {
         saved.place(&mut live, &[true, false]);
         assert_eq!((live[0].origin, live[0].scale), ((100, 600), 1.25));
         assert_eq!((live[1].origin, live[1].scale), ((0, 0), 1.5));
+    }
+
+    #[test]
+    fn returning_portrait_head_preserves_the_connector_mode_and_live_rotation() {
+        let mut saved = Layouts::default();
+        let mut portrait = head("DP-1", 0, 0);
+        portrait.transform = Transform::_90;
+        let right = head("DP-2", 600, 0);
+        saved.remember(vec![portrait.clone(), right.clone()]);
+        let panels = [
+            (&portrait.identity, portrait.panel_mm),
+            (&right.identity, right.panel_mm),
+        ];
+        assert_eq!(
+            saved.returning_modes(&panels).unwrap()[0],
+            (800, 600, 60_000)
+        );
+        let mut heads = [head("DP-1", 800, 0), head("DP-2", 0, 0)];
+        assert!(saved.place(&mut heads, &[false, true]));
+        assert_eq!(heads[0].transform, Transform::_90);
+        assert_eq!(heads[1].origin, (600, 0));
+        assert!(valid(&heads));
+
+        heads[0].transform = Transform::Normal;
+        assert!(saved.place(&mut heads, &[true, false]));
+        assert_eq!(heads[1].origin, (800, 0));
+        assert!(valid(&heads));
     }
 
     #[test]

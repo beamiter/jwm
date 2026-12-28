@@ -1,4 +1,7 @@
 use super::fbo_presentation::OutputRoute;
+use crate::backend::wayland_udev::output_management::{
+    desktop_pixel_size, wl_transform_to_smithay,
+};
 use crate::backend::wayland_udev::remote_desktop::cursor as desktop_cursor;
 use crate::backend::wayland_udev::{capture_popup_snapshot, xwayland_feedback::XWaylandFeedback};
 
@@ -520,6 +523,12 @@ fn classify_vrr_probe(
 }
 
 impl KmsOutputState {
+    /// Extent of this head in the upright, physical desktop. Keep mode_size
+    /// in the connector's native orientation for DRM and buffer validation.
+    fn desktop_size(&self) -> (i32, i32) {
+        desktop_pixel_size(self.mode_size, self.output.current_transform())
+    }
+
     fn defer_output_retry(&mut self, lock_epoch: Option<u64>, storage_refused: bool) {
         // An import, draw, fence or local queue failure says nothing about
         // sibling CRTCs. Invalidate only the affected head's buffer history.
@@ -4587,7 +4596,11 @@ impl KmsState {
             .filter(|out| Self::output_participates(out, state))
             .map(|out| {
                 let (x, y) = out.origin;
-                let (w, h) = out.mode_size;
+                // Smithay applies this transform to the entire upright
+                // desktop slice at scanout. Routing and occlusion checks
+                // use that same pre-transform space, including quarter turns.
+                let transform = out.output.current_transform();
+                let (w, h) = desktop_pixel_size(out.mode_size, transform);
                 let scale = out.output.current_scale().fractional_scale();
                 if out.drm_mode_uncertain
                     || x < 0
@@ -4596,12 +4609,12 @@ impl KmsState {
                     || h <= 0
                     || !scale.is_finite()
                     || scale <= 0.0
-                    || out.output.current_transform() != Transform::Normal
                 {
                     return None;
                 }
                 Some(OutputRoute {
                     generation: out.presentation_output_generation,
+                    transform,
                     desktop_rect: (x, y, w as u32, h as u32),
                 })
             })
@@ -4892,7 +4905,7 @@ impl KmsState {
         let geometry = state.window_geometry.get(&window)?;
         let mut target = None;
         for head in &self.outputs {
-            let coverage = output_coverage(*geometry, head.origin, head.mode_size);
+            let coverage = output_coverage(*geometry, head.origin, head.desktop_size());
             if head.prime_wait.is_some()
                 || !pacing.permits_primary_repaint(
                     &head.redraw,
@@ -4992,7 +5005,7 @@ impl KmsState {
                         && state.idle_callback_allowed(
                             &request.surface,
                             &out.output_name,
-                            Rectangle::new(out.origin.into(), out.mode_size.into()),
+                            Rectangle::new(out.origin.into(), out.desktop_size().into()),
                         ))
                     .then_some((index, out.refresh_interval))
                 });
@@ -5085,11 +5098,12 @@ impl KmsState {
         self.outputs
             .iter()
             .filter_map(|output| {
+                let (width, height) = output.desktop_size();
                 let rect = [
                     output.origin.0 as f32,
                     output.origin.1 as f32,
-                    output.mode_size.0 as f32,
-                    output.mode_size.1 as f32,
+                    width as f32,
+                    height as f32,
                 ];
                 crate::backend::compositor_common::eva_overlay::eva_output_presentable(
                     !state.soft_disabled_outputs.contains(&output.output_name),
@@ -5248,7 +5262,7 @@ impl KmsState {
             let participating = Self::output_participates(out, state);
             presenting |= participating;
             let (x, y) = out.origin;
-            let (w, h) = out.mode_size;
+            let (w, h) = out.desktop_size();
             let overlaps = w > 0
                 && h > 0
                 && presentation_rect((x, y, w as u32, h as u32))
@@ -5467,7 +5481,8 @@ impl KmsState {
     pub(super) fn primary_output_size(&self) -> (u32, u32) {
         self.outputs
             .first()
-            .map(|o| (o.mode_size.0 as u32, o.mode_size.1 as u32))
+            .map(KmsOutputState::desktop_size)
+            .map(|(w, h)| (w as u32, h as u32))
             .unwrap_or((1920, 1080))
     }
 
@@ -5476,21 +5491,15 @@ impl KmsState {
         let bounded_extent = |origin: i32, size: i32| {
             (i64::from(origin) + i64::from(size)).clamp(0, i64::from(i32::MAX)) as u32
         };
-        let w = self
-            .outputs
+        self.outputs
             .iter()
-            .map(|o| bounded_extent(o.origin.0, o.mode_size.0))
-            .max()
-            .unwrap_or(1920)
-            .max(1);
-        let h = self
-            .outputs
-            .iter()
-            .map(|o| bounded_extent(o.origin.1, o.mode_size.1))
-            .max()
-            .unwrap_or(1080)
-            .max(1);
-        (w, h)
+            .map(|o| {
+                let (w, h) = o.desktop_size();
+                (bounded_extent(o.origin.0, w), bounded_extent(o.origin.1, h))
+            })
+            .reduce(|(w, h), (x, y)| (w.max(x), h.max(y)))
+            .map(|(w, h)| (w.max(1), h.max(1)))
+            .unwrap_or((1920, 1080))
     }
 
     /// Run a closure with access to the raw GL context
@@ -5634,15 +5643,19 @@ impl KmsState {
         Some(
             self.outputs
                 .iter()
-                .map(|output| screenshot_route::OutputSnapshot {
-                    identity: output.output.clone(),
-                    x: output.origin.0,
-                    y: output.origin.1,
-                    width: output.mode_size.0,
-                    height: output.mode_size.1,
-                    unscaled_normal: !output.drm_mode_uncertain
-                        && output.output.current_scale().fractional_scale() == 1.0
-                        && output.output.current_transform() == Transform::Normal,
+                .map(|output| {
+                    let transform = output.output.current_transform();
+                    let (width, height) = desktop_pixel_size(output.mode_size, transform);
+                    screenshot_route::OutputSnapshot {
+                        identity: output.output.clone(),
+                        x: output.origin.0,
+                        y: output.origin.1,
+                        width,
+                        height,
+                        unscaled_normal: !output.drm_mode_uncertain
+                            && output.output.current_scale().fractional_scale() == 1.0
+                            && transform == Transform::Normal,
+                    }
                 })
                 .collect(),
         )
@@ -5823,7 +5836,7 @@ impl KmsState {
         // A hidden pointer still has a host output: a drag icon may need
         // its position and scale even when no cursor pixels should be drawn.
         output_plan.cursor_position = cursor_position
-            .filter(|&point| point_in_output(point, output.origin, output.mode_size));
+            .filter(|&point| point_in_output(point, output.origin, output.desktop_size()));
         let (disposition, basis) = match (cursor, cursor_position, output_plan.cursor_position) {
             (FrameCursor::Hidden, _, _) => {
                 (ExternalElementDisposition::Hidden, "client_cursor_hidden")
@@ -5948,7 +5961,7 @@ impl KmsState {
                     ),
                     (geometry.size.w, geometry.size.h),
                     output.origin,
-                    output.mode_size,
+                    output.desktop_size(),
                 );
                 if !overlaps {
                     basis = "layer_outside_output";
@@ -6353,7 +6366,7 @@ impl KmsState {
             }
             let output = &self.outputs[idx];
             let (ox, oy) = output.origin;
-            let (out_w, out_h) = output.mode_size;
+            let (out_w, out_h) = output.desktop_size();
             let scale = output.output.current_scale().fractional_scale();
             // Collect first: the layer map borrows the output while the
             // composite below needs the renderer.
@@ -7870,7 +7883,7 @@ impl KmsState {
         {
             let mut heads = self.outputs.iter().enumerate().filter(|(index, head)| {
                 participating[*index]
-                    && output_coverage(*geometry, head.origin, head.mode_size)
+                    && output_coverage(*geometry, head.origin, head.desktop_size())
                         != OutputCoverage::Disjoint
             });
             if let Some((index, head)) = heads.next()
@@ -8029,15 +8042,11 @@ impl KmsState {
             .map(|regions| {
                 (0..n)
                     .map(|i| {
+                        let output = &self.outputs[i];
+                        let (w, h) = output.desktop_size();
                         participating[i]
                             && regions.iter().any(|region| {
-                                region.rect
-                                    == [
-                                        self.outputs[i].origin.0,
-                                        self.outputs[i].origin.1,
-                                        self.outputs[i].mode_size.0,
-                                        self.outputs[i].mode_size.1,
-                                    ]
+                                region.rect == [output.origin.0, output.origin.1, w, h]
                             })
                     })
                     .collect()
@@ -9007,6 +9016,7 @@ impl KmsState {
         dmabuf: &Dmabuf,
         width: i32,
         height: i32,
+        transform: Transform,
         elements: &[KmsRenderElement],
         clear: smithay::backend::renderer::Color32F,
     ) -> bool {
@@ -9022,7 +9032,7 @@ impl KmsState {
             }
         };
         let phys: Size<i32, Physical> = (width, height).into();
-        let mut dt = OutputDamageTracker::new(phys, Scale::from(1.0f64), Transform::Normal);
+        let mut dt = OutputDamageTracker::new(phys, Scale::from(1.0f64), transform);
         match dt.render_output(renderer, &mut target, 0, elements, clear) {
             Ok(res) => res.sync.wait().is_ok(),
             Err(e) => {
@@ -9170,7 +9180,13 @@ impl KmsState {
                     }
                     let clear = smithay::backend::renderer::Color32F::new(0.1, 0.15, 0.25, 1.0);
                     if Self::render_into_client_dmabuf(
-                        renderer, &dmabuf, width, height, elements, clear,
+                        renderer,
+                        &dmabuf,
+                        width,
+                        height,
+                        output.current_transform(),
+                        elements,
+                        clear,
                     ) {
                         f.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
                         if f.with_damage {
@@ -9227,7 +9243,7 @@ impl KmsState {
 
         let phys_size: smithay::utils::Size<i32, Physical> = (width, height).into();
         let mut damage_tracker =
-            OutputDamageTracker::new(phys_size, Scale::from(1.0f64), Transform::Normal);
+            OutputDamageTracker::new(phys_size, Scale::from(1.0f64), output.current_transform());
         let clear_color = smithay::backend::renderer::Color32F::new(0.1, 0.15, 0.25, 1.0);
         if let Err(e) =
             damage_tracker.render_output(renderer, &mut target, 0, elements, clear_color)
@@ -9445,7 +9461,13 @@ impl KmsState {
                 Some(dmabuf) => {
                     let clear = smithay::backend::renderer::Color32F::new(0.0, 0.0, 0.0, 1.0);
                     if Self::render_into_client_dmabuf(
-                        renderer, &dmabuf, width, height, elements, clear,
+                        renderer,
+                        &dmabuf,
+                        width,
+                        height,
+                        Transform::Normal,
+                        elements,
+                        clear,
                     ) {
                         f.frame.transform(wl_output::Transform::Normal);
                         f.frame.damage(0, 0, width, height);
@@ -9765,7 +9787,13 @@ impl KmsState {
                 }
                 let clear = smithay::backend::renderer::Color32F::new(0.0, 0.0, 0.0, 0.0);
                 if Self::render_into_client_dmabuf(
-                    renderer, &dmabuf, width, height, &elements, clear,
+                    renderer,
+                    &dmabuf,
+                    width,
+                    height,
+                    Transform::Normal,
+                    &elements,
+                    clear,
                 ) {
                     if !frame_info.authorized(state) {
                         Self::note_image_capture_frame_failed(counters, FailureReason::Stopped);
@@ -11288,9 +11316,12 @@ impl KmsState {
             let location = (out.origin != head.origin).then_some(head.origin.into());
             let scale = (out.output.current_scale().fractional_scale() != head.scale)
                 .then_some(smithay::output::Scale::Fractional(head.scale));
-            if location.is_some() || scale.is_some() {
+            let transform =
+                (out.output.current_transform() != head.transform).then_some(head.transform);
+            if location.is_some() || scale.is_some() || transform.is_some() {
                 out.origin = head.origin;
-                out.output.change_current_state(None, None, scale, location);
+                out.output
+                    .change_current_state(None, transform, scale, location);
             }
         }
         Ok(true)
@@ -11566,15 +11597,15 @@ impl KmsState {
                 .current_scale()
                 .fractional_scale()
                 .into();
-            let (out_w, out_h) = self.outputs[out_idx].mode_size;
+            let (out_w, out_h) = self.outputs[out_idx].desktop_size();
             let (ox, oy) = self.outputs[out_idx].origin;
             let output_rect_global = Rectangle::<i32, smithay::utils::Logical>::new(
                 (ox, oy).into(),
                 (out_w, out_h).into(),
             );
             // `origin` comes from the physical-pixel OutputInfo layout and
-            // `mode_size` is the DRM mode's physical size. These are also the
-            // coordinates used to slice the compositor's global output FBO,
+            // the desktop extent has its axes swapped for quarter turns.
+            // These coordinates slice the compositor's global output FBO,
             // matching the Dock-facing CompositorRect contract. Do not apply
             // wl_output scale here: that scale belongs to client logical space.
             let output_rect_global_physical =
@@ -12626,12 +12657,16 @@ impl KmsState {
             // ── wlr-screencopy fulfillment ──────────────────────────────────
             if !capture_unavailable && let Some(ref pending_queue) = self.screencopy_pending {
                 let output_ref = &self.outputs[out_idx].output;
+                // wlr-screencopy delivers the native scanout buffer; the
+                // consumer applies wl_output.transform. Image-copy below
+                // delivers the upright desktop and reports Normal.
+                let (mode_w, mode_h) = self.outputs[out_idx].mode_size;
                 Self::fulfill_screencopy_frames(
                     &mut self.renderer,
                     &mut self.screencopy_offscreen,
                     output_ref,
-                    out_w,
-                    out_h,
+                    mode_w,
+                    mode_h,
                     &elements,
                     pending_queue,
                     self.capture_counters.as_ref(),
@@ -13159,7 +13194,7 @@ impl KmsState {
                                 builtin_session_lock_shield,
                             ),
                             vrr: out.vrr,
-                            rect: (out.origin, out.mode_size),
+                            rect: (out.origin, out.desktop_size()),
                         }));
                         continue;
                     }
@@ -13240,7 +13275,7 @@ impl KmsState {
                 || self.color_pipeline_delivery_blocked
                 || !Self::output_participates(out, state)
                 || out.drm_mode_uncertain
-                || (out.origin, out.mode_size) != wait.rect
+                || (out.origin, out.desktop_size()) != wait.rect
                 || out.vrr != wait.vrr
                 || wait.lock != (state.session_locked, state.session_lock_epoch, shield)
                 || data.presentation_generation.is_none()
@@ -13836,20 +13871,6 @@ fn release_sole_device(device: DeviceFd, close: impl FnOnce(std::os::fd::OwnedFd
             true
         }
         Err(_) => false,
-    }
-}
-
-/// Convert a wl_output transform numeric value (0..=7) into a smithay `Transform`.
-fn wl_transform_to_smithay(value: i32) -> Transform {
-    match value {
-        1 => Transform::_90,
-        2 => Transform::_180,
-        3 => Transform::_270,
-        4 => Transform::Flipped,
-        5 => Transform::Flipped90,
-        6 => Transform::Flipped180,
-        7 => Transform::Flipped270,
-        _ => Transform::Normal,
     }
 }
 
@@ -18492,7 +18513,9 @@ pub(crate) fn fulfill_test_desktop_capture(
         Color32F,
         element::{Id, Kind},
     };
-    let size = output.current_mode().unwrap().size;
+    let size = output
+        .current_transform()
+        .transform_size(output.current_mode().unwrap().size);
     let color = if blue {
         Color32F::new(0., 0., 1., 1.)
     } else {
@@ -19022,10 +19045,12 @@ mod presentation_output_tests {
 
     const LEFT: OutputRoute = OutputRoute {
         generation: 7,
+        transform: smithay::utils::Transform::Normal,
         desktop_rect: (0, 0, 800, 600),
     };
     const RIGHT: OutputRoute = OutputRoute {
         generation: 8,
+        transform: smithay::utils::Transform::Normal,
         desktop_rect: (800, 100, 800, 600),
     };
 
@@ -19064,6 +19089,7 @@ mod presentation_output_tests {
         );
         let overlapping = OutputRoute {
             generation: 8,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: (50, 40, 100, 50),
         };
         assert_eq!(
@@ -19088,6 +19114,7 @@ mod presentation_output_tests {
         );
         let overflow = OutputRoute {
             generation: 8,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: (i32::MAX, 0, 800, 600),
         };
         assert_eq!(

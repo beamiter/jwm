@@ -349,6 +349,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                                   "remote_region_events", "remote_return_events", "pair_events", "drop_events",
                                   "remote_local_125_events", "remote_local_200_events",
                                   "remote_scaled_125_events", "remote_scaled_200_events",
+                                  "remote_portrait_events",
                                   "send_events", "received_events", "x_drop_events", "ssh_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
@@ -656,8 +657,13 @@ def validate_vt_inputs(read):
     return len(devices)
 
 
-def validate_scaled_desktop(read, dest, ratio, logical):
-    key = f"remote_scaled_{ratio}"
+def last_motion(rows, key):
+    point = next(((float(e[1]), float(e[2])) for e in reversed(rows) if e[0] == "motion"), None)
+    require(point is not None, f"{key} missing pointer motion")
+    return point
+
+
+def desktop_click(read, key, logical):
     stats = read(key + "_frame")
     require(stats.get("source_dimensions") == logical and stats.get("drawn_acks", 0) > 0,
             f"{key} missing an acknowledged frame of {logical}")
@@ -666,15 +672,31 @@ def validate_scaled_desktop(read, dest, ratio, logical):
     clicks = [(i, e[4]) for i, e in enumerate(events) if e[0] == "button" and e[3] == "272"]
     require([edge for _, edge in clicks] == ["Value(Pressed)", "Value(Released)"], f"{key} missing click")
 
-    def last_motion(rows):
-        point = next(((float(e[1]), float(e[2])) for e in reversed(rows) if e[0] == "motion"), None)
-        require(point is not None, f"{key} missing pointer motion")
-        return point
+    return last_motion(events[:clicks[0][0]], key)
 
+
+def validate_portrait_desktop(read, dest):
+    key = "remote_portrait"
+    windows = read(key + "_windows")["data"]
+    require(len(windows) == 1 and [windows[0][k] for k in ("x", "y", "w", "h")] == [0, 0, 768, 1024],
+            "fullscreen application did not rotate with the shared desktop")
+    point = desktop_click(read, key, [768, 1024])
+    require(abs(point[0] - 640) <= 1 and abs(point[1] - 896) <= 1, f"misplaced portrait click {point}")
+    # Undo the hardware orientation. Check the entire desktop, including
+    # pixels near the bottom that an unrotated FBO would leave black.
+    with Image.open(dest / (key + "_unplugged.png")) as frame:
+        require(frame.size == PRIMARY, f"wrong physical scanout size {frame.size}")
+        upright = frame.convert("RGB").transpose(getattr(Image, "Transpose", Image).ROTATE_270)
+        validate_cursor(upright, key, (640, 896), background=BLUE)
+    return dict(source=[768, 1024], remote=point, cursor=True)
+
+
+def validate_scaled_desktop(read, dest, ratio, logical):
+    key = f"remote_scaled_{ratio}"
+    remote = desktop_click(read, key, logical)
     # In a 960x640 viewer, (640,480) on the fitted 4:3 image is the
     # physical point (704,576). Allow a logical pixel of rounding.
-    local = last_motion(read(f"remote_local_{ratio}_events"))
-    remote = last_motion(events[:clicks[0][0]])
+    local = last_motion(read(f"remote_local_{ratio}_events"), key)
     require(abs(local[0] - 704) < 1 and abs(local[1] - 576) < 1, f"{key} local reference {local}")
     require(max(abs(a - b) for a, b in zip(local, remote)) <= 2.5,
             f"{key} local {local} and remote {remote} point to different pixels")
@@ -704,6 +726,62 @@ def validate_remote_dual(read, inactive):
     return dict(rgb=colors, sources=3, region=True, revoked_on_display_change=True)
 
 
+def validate_portrait_viewer(frame, backend, encoded):
+    require(frame.size == PRIMARY, f"wrong {backend} scanout size {frame.size}")
+    upright = frame.convert("RGB").transpose(getattr(Image, "Transpose", Image).ROTATE_270)
+    # The X11 test window is white. Check both ends of the image and
+    # the letterbox, independently of the viewer's presentation stats.
+    width, height = encoded
+    left = (upright.width - width) // 2
+    top = (upright.height - height) // 2
+    for x in (left + width // 4, left + width * 3 // 4):
+        for y in (top + 32, top + height - 32):
+            require(min(upright.getpixel((x, y))) > 220,
+                    f"{backend} portrait image missing at {(x, y)}")
+        for y in (top - 32, top + height + 32):
+            require(max(upright.getpixel((x, y))) < 32,
+                    f"{backend} portrait letterbox missing at {(x, y)}")
+
+
+def validate_live_viewer_control(read, backend):
+    # Absolute tablet points from Console.step, expressed as fractions of
+    # the 1024x768 physical scanout. The tablet covers the upright desktop.
+    stages = [("flat", 1, 180, 276), ("fractional", 1.25, 900, 620),
+              ("double", 2, 230, 320), ("upright", 1.25, 600, 280), ("restored", 1, 180, 276)]
+    events = read(backend + "_clicks")
+    require(len(events) == 2 * len(stages), f"{backend} missing or extra click, including black bar: {events}")
+    identity = None
+    points = []
+    for i, (stage, scale, x, y) in enumerate(stages):
+        key = f"{backend}_{stage}"
+        outputs = read(key + "_output")["wayland_status"]["outputs"]
+        width, height = PRIMARY[::-1] if stage == "upright" else PRIMARY
+        require(len(outputs) == 1 and outputs[0]["scale"] == scale and
+                [outputs[0]["geometry"][k] for k in ("width", "height")] == [width, height],
+                f"{key} output geometry or scale did not change")
+        windows = read(key + "_control")["data"]
+        require(len(windows) == 1 and "Grabbed" in windows[0]["name"], f"{key} lost control")
+        w = windows[0]
+        if identity is None:
+            identity = w["id"]
+        require(identity == w["id"] and (w["w"], w["h"]) == (width - 16, height - 16),
+                f"{key} replaced or incorrectly resized the native viewer")
+        # Fit the 1280x960 root inside the observed tile. The console and
+        # viewer each round to whole pixels at different resolutions.
+        zoom = min(w["w"] / 1280, w["h"] / 960)
+        left = w["x"] + (w["w"] - 1280 * zoom) / 2
+        top = w["y"] + (w["h"] - 960 * zoom) / 2
+        expected = ((x * width / PRIMARY[0] - left) / zoom,
+                    (y * height / PRIMARY[1] - top) / zoom)
+        press, release = events[2 * i:2 * i + 2]
+        require(len(press) == 3 and press[0] == 1 and release == [0, *press[1:]]
+                and max(abs(a - b) for a, b in zip(expected, press[1:])) <= 2 / zoom,
+                f"{key} expected {expected}, received {press} and {release}")
+        points.append(press[1:])
+    require(points[0] == points[-1], f"{backend} returning to landscape moved the pointer")
+    return points
+
+
 def validate_remote_resize(read):
     result = {}
     for backend in ("x11rb", "xcb"):
@@ -716,20 +794,23 @@ def validate_remote_resize(read):
                     f"{backend} did not have one read-only native viewer")
             return [windows[0]["w"], windows[0]["h"]]
 
-        stats = values("auto")
-        first = stats.get("first_frame") or {}
-        last = stats.get("last_frame") or {}
-        width, height = viewer_size("auto")
-        # The test Xvfb root is 1280x960. Fit, preserving aspect ratio.
-        expected = [min(width, height * 4 // 3), min(height, width * 3 // 4)]
-        require(stats.get("acked", 0) > 0 and first.get("sequence") == 0
-                and first.get("source_dimensions") == [1280, 960]
-                and first.get("encoded_dimensions") == last.get("encoded_dimensions") == expected
-                and first.get("geometry_epoch") == last.get("geometry_epoch"),
-                f"{backend} did not fit the first frame to {width}x{height}: {first}, {last}")
+        observed = {}
+        for step in ("auto", "portrait"):
+            stats = values(step)
+            first = stats.get("first_frame") or {}
+            last = stats.get("last_frame") or {}
+            width, height = viewer_size(step)
+            # The test Xvfb root is 1280x960. Fit, preserving aspect ratio.
+            expected = [min(width, height * 4 // 3), min(height, width * 3 // 4)]
+            require(stats.get("acked", 0) > 0 and first.get("sequence") == 0
+                    and first.get("source_dimensions") == [1280, 960]
+                    and first.get("encoded_dimensions") == last.get("encoded_dimensions") == expected
+                    and first.get("geometry_epoch") == last.get("geometry_epoch"),
+                    f"{backend} {step} did not fit the first frame to {width}x{height}: {first}, {last}")
+            require((height > width) == (step == "portrait"), f"wrong {step} orientation on {backend}")
+            observed["first_frame" if step == "auto" else "portrait_frame"] = expected
         require(values("explicit") == [612, 422], f"{backend} one-shot request missed")
         require(values("denied") == values("explicit"), f"{backend} resized without permission")
-        observed = dict(first_frame=expected)
         for step in ("initial", "resized"):
             viewport = viewer_size(step)
             require(values(step) == viewport, f"{backend} failed to follow {step} viewport {viewport}")
@@ -1860,9 +1941,16 @@ def main():
                     summary[topology]["scaled"] = [
                         validate_scaled_desktop(read_dual, dest, 125, [819, 614]),
                         validate_scaled_desktop(read_dual, dest, 200, [512, 384])]
+                    summary[topology]["portrait"] = validate_portrait_desktop(read_dual, dest)
                 elif topology == "remote-resize":
-                    summary[topology] = validate_remote_resize(
-                        lambda key: json.loads((dest / (key + ".json")).read_text()))
+                    def read_resize(key):
+                        return json.loads((dest / (key + ".json")).read_text())
+                    summary[topology] = validate_remote_resize(read_resize)
+                    for backend, sizes in summary[topology].items():
+                        sizes["control_clicks"] = validate_live_viewer_control(read_resize, backend)
+                        for stage in ("portrait", "controlled"):
+                            with Image.open(dest / f"viewer_{backend}_{stage}.png") as frame:
+                                validate_portrait_viewer(frame, backend, sizes["portrait_frame"])
                 elif topology == "remote":
                     for launch in ("viewer", "profile", "ssh_viewer"):
                         with Image.open(dest / f"remote_{launch}.png") as frame:

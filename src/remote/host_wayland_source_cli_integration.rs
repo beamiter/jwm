@@ -584,7 +584,23 @@ fn native_cli_wayland_gpu_viewer_presents_and_recovers_from_import_rejection() {
     let before_resize_viewer = first_metrics["last_decoded_frame"]["sequence"]
         .as_u64()
         .unwrap();
+    // Deliberately send the resize with an old commit still awaiting
+    // feedback. Its pixels must be checked at its original dimensions.
+    session.fixture.hold_feedback = true;
+    session
+        .fixture
+        .wait(&mut gl, "last commit before resize", |_| {
+            with_states(first_role.as_ref().unwrap(), |states| {
+                !states
+                    .cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .current()
+                    .callbacks
+                    .is_empty()
+            })
+        });
     session.fixture.configure_viewer((481, 320));
+    session.fixture.hold_feedback = false;
     let (resized_host, resized_metrics) = wait_transport_phase(
         &mut session,
         &mut gl,

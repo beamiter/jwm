@@ -25,7 +25,7 @@ use smithay::{
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, backend::ClientId,
     },
-    utils::{Logical, Rectangle, Transform},
+    utils::{Logical, Physical, Rectangle, Size, Transform},
 };
 use std::{
     collections::VecDeque,
@@ -70,6 +70,10 @@ impl Screen {
             && Self::snapshot(&self.output).as_ref() == Some(self)
     }
 
+    fn seat_size(&self) -> Size<i32, Physical> {
+        self.transform.transform_size(self.mode.size)
+    }
+
     /// The protocol advertises logical extents, but the udev seat, hit
     /// testing and scanout cursor use the physical OutputInfo layout.
     /// Preserve the output's signed origin and invert the cursor's floor
@@ -84,17 +88,19 @@ impl Screen {
             origin.checked_add((offset as i32).min(pixels - 1))
         };
         let r = self.rect;
+        let size = self.seat_size();
         Some((
-            project(x, r.loc.x, r.size.w, self.mode.size.w)?,
-            project(y, r.loc.y, r.size.h, self.mode.size.h)?,
+            project(x, r.loc.x, r.size.w, size.w)?,
+            project(y, r.loc.y, r.size.h, size.h)?,
         ))
     }
 
     fn contains_seat(&self, x: i32, y: i32) -> bool {
+        let size = self.seat_size();
         x.checked_sub(self.rect.loc.x)
-            .is_some_and(|v| (0..self.mode.size.w).contains(&v))
+            .is_some_and(|v| (0..size.w).contains(&v))
             && y.checked_sub(self.rect.loc.y)
-                .is_some_and(|v| (0..self.mode.size.h).contains(&v))
+                .is_some_and(|v| (0..size.h).contains(&v))
     }
 }
 

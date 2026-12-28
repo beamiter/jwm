@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 /// wlr-output-management-unstable-v1 protocol implementation for JWM.
 ///
 /// Allows clients like wlr-randr and kanshi to enumerate outputs (modes, position,
@@ -909,27 +909,75 @@ pub(super) fn position_changes(
     Ok(changes)
 }
 
+/// Convert a wl_output transform numeric value (0..=7) into a smithay `Transform`.
+pub(super) fn wl_transform_to_smithay(value: i32) -> Transform {
+    match value {
+        1 => Transform::_90,
+        2 => Transform::_180,
+        3 => Transform::_270,
+        4 => Transform::Flipped,
+        5 => Transform::Flipped90,
+        6 => Transform::Flipped180,
+        7 => Transform::Flipped270,
+        _ => Transform::Normal,
+    }
+}
+
+/// Physical pixels in the desktop axes, before scanout rotates them into
+/// the connector's native mode. The Wayland client scale does not apply.
+pub(super) fn desktop_pixel_size(mode: (i32, i32), transform: Transform) -> (i32, i32) {
+    let size: smithay::utils::Size<i32, smithay::utils::Physical> = mode.into();
+    let desktop = transform.transform_size(size);
+    (desktop.w, desktop.h)
+}
+
+#[derive(Clone)]
+pub(super) struct FramebufferHead {
+    name: String,
+    origin: (i32, i32),
+    mode: (i32, i32),
+    transform: Transform,
+}
+
+impl FramebufferHead {
+    pub(super) fn of(output: &Output) -> Option<Self> {
+        let location = output.current_location();
+        let mode = output.current_mode()?;
+        Some(Self {
+            name: output.name(),
+            origin: (location.x, location.y),
+            mode: (mode.size.w, mode.size.h),
+            transform: output.current_transform(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn normal(name: &str, origin: (i32, i32), mode: (i32, i32)) -> Self {
+        Self {
+            name: name.into(),
+            origin,
+            mode,
+            transform: Transform::Normal,
+        }
+    }
+}
+
 /// Project the physical framebuffer envelope after a configuration without
 /// mutating KMS. Soft-disable retains geometry, matching `KmsState`.
-pub(crate) fn proposed_output_framebuffer_size(
-    current_outputs: &[(String, (i32, i32), (i32, i32))],
+pub(super) fn proposed_output_framebuffer_size(
+    current_outputs: &[FramebufferHead],
     changes: &[OutputConfigChange],
 ) -> Result<(u32, u32), String> {
-    let mut layout = current_outputs
-        .iter()
-        .cloned()
-        .map(|(name, origin, mode)| (name, (origin, mode)))
-        .collect::<HashMap<_, _>>();
-
+    let mut layout = current_outputs.to_vec();
     for change in changes {
-        let Some((origin, mode)) = layout.get_mut(&change.name) else {
+        let Some(head) = layout.iter_mut().find(|head| head.name == change.name) else {
             return Err(format!("unknown output '{}'", change.name));
         };
         if !change.enabled {
             continue;
         }
         if let Some(position) = change.position {
-            *origin = position;
+            head.origin = position;
         }
         if let Some((width, height, _)) = change.mode {
             if width <= 0 || height <= 0 {
@@ -938,26 +986,25 @@ pub(crate) fn proposed_output_framebuffer_size(
                     change.name
                 ));
             }
-            *mode = (width, height);
+            head.mode = (width, height);
+        }
+        if let Some(transform) = change.transform {
+            head.transform = wl_transform_to_smithay(transform);
         }
     }
-
+    if layout.is_empty() {
+        return Ok((1920, 1080));
+    }
     let bounded_extent = |origin: i32, size: i32| {
         (i64::from(origin) + i64::from(size)).clamp(0, i64::from(i32::MAX)) as u32
     };
-    let width = layout
-        .values()
-        .map(|(origin, mode)| bounded_extent(origin.0, mode.0))
-        .max()
-        .unwrap_or(1920)
-        .max(1);
-    let height = layout
-        .values()
-        .map(|(origin, mode)| bounded_extent(origin.1, mode.1))
-        .max()
-        .unwrap_or(1080)
-        .max(1);
-    Ok((width, height))
+    Ok(layout.iter().fold((1, 1), |(w, h), head| {
+        let size = desktop_pixel_size(head.mode, head.transform);
+        (
+            w.max(bounded_extent(head.origin.0, size.0)),
+            h.max(bounded_extent(head.origin.1, size.1)),
+        )
+    }))
 }
 
 /// A fixed-rate head can echo disabled without an explicit override.
@@ -1112,7 +1159,7 @@ fn build_changes(
             ));
         }
 
-        if pending.position.is_some() || requested_mode.is_some() {
+        if pending.position.is_some() || requested_mode.is_some() || pending.transform.is_some() {
             let position = pending.position.unwrap_or_else(|| {
                 let current = output.current_location();
                 (current.x, current.y)
@@ -1129,15 +1176,20 @@ fn build_changes(
                         format!("cannot validate position for '{name}' without an active mode"),
                     )
                 })?;
-            if !output_extent_is_supported(position, mode_size) {
+            let transform = pending
+                .transform
+                .map(wl_transform_to_smithay)
+                .unwrap_or_else(|| output.current_transform());
+            let size = desktop_pixel_size(mode_size, transform);
+            if !output_extent_is_supported(position, size) {
                 return Err(OutputConfigValidationError::field(
                     &name,
                     "layout_extent",
                     None,
                     format!("{},{}", position.0, position.1),
                     format!(
-                        "position ({},{}) with mode {}x{} for '{name}' is outside the compositor framebuffer domain",
-                        position.0, position.1, mode_size.0, mode_size.1
+                        "position ({},{}) with extent {}x{} for '{name}' is outside the compositor framebuffer domain",
+                        position.0, position.1, size.0, size.1
                     ),
                 ));
             }
@@ -1205,7 +1257,7 @@ fn build_changes(
         .outputs
         .iter()
         .map(|output| {
-            let mode = output.current_mode().ok_or_else(|| {
+            FramebufferHead::of(output).ok_or_else(|| {
                 OutputConfigValidationError::field(
                     output.name(),
                     "layout_extent",
@@ -1216,13 +1268,7 @@ fn build_changes(
                         output.name()
                     ),
                 )
-            })?;
-            let location = output.current_location();
-            Ok((
-                output.name(),
-                (location.x, location.y),
-                (mode.size.w, mode.size.h),
-            ))
+            })
         })
         .collect::<Result<Vec<_>, OutputConfigValidationError>>()?;
     let current_size = proposed_output_framebuffer_size(&current_layout, &[])
@@ -1640,10 +1686,10 @@ pub(crate) mod wire_test_support {
 mod tests {
     use super::wire_test_support::{WireClient, WireEvent, test_output};
     use super::{
-        HeadRefreshPlan, HeadSnapshot, OutputConfigValidationError, OutputManagementState,
-        adaptive_sync_request_supported, admit_configuration_request, init_output_management,
-        mode_is_change, output_config_leaves_enabled_output, output_extent_is_supported,
-        plan_head_refresh, proposed_output_framebuffer_size,
+        FramebufferHead, HeadRefreshPlan, HeadSnapshot, OutputConfigValidationError,
+        OutputManagementState, adaptive_sync_request_supported, admit_configuration_request,
+        init_output_management, mode_is_change, output_config_leaves_enabled_output,
+        output_extent_is_supported, plan_head_refresh, proposed_output_framebuffer_size,
     };
     use crate::backend::api::{BackendEvent, OutputConfigChange};
     use crate::backend::wayland::state::JwmWaylandState;
@@ -2199,8 +2245,8 @@ mod tests {
                 && change.adaptive_sync.is_none()
         );
         let topology = [
-            ("DP-1".into(), (0, 0), (1920, 1080)),
-            ("DP-2".into(), (1920, 0), (2560, 1440)),
+            FramebufferHead::normal("DP-1", (0, 0), (1920, 1080)),
+            FramebufferHead::normal("DP-2", (1920, 0), (2560, 1440)),
         ];
         assert_eq!(
             proposed_output_framebuffer_size(&topology, &changes).unwrap(),
@@ -2443,10 +2489,48 @@ mod tests {
     }
 
     #[test]
+    fn framebuffer_envelope_uses_the_proposed_mode_and_orientation_once() {
+        let output = test_output("DP-1");
+        output.change_current_state(
+            None,
+            Some(Transform::_90),
+            Some(smithay::output::Scale::Integer(2)),
+            Some((40, 12).into()),
+        );
+        let current = [FramebufferHead::of(&output).unwrap()];
+        assert_eq!(
+            proposed_output_framebuffer_size(&current, &[]).unwrap(),
+            (1120, 1932)
+        );
+        for rotation in 0..=7 {
+            let mut request = change("DP-1", true);
+            request.transform = Some(rotation);
+            request.mode = Some((1024, 768, 60_000));
+            request.scale = Some(1.25);
+            request.position = Some((8, 16));
+            let expected = if rotation % 2 == 0 {
+                (1032, 784)
+            } else {
+                (776, 1040)
+            };
+            assert_eq!(
+                proposed_output_framebuffer_size(&current, &[request]).unwrap(),
+                expected
+            );
+        }
+        let mut disabled = change("DP-1", false);
+        disabled.transform = Some(0);
+        assert_eq!(
+            proposed_output_framebuffer_size(&current, &[disabled]).unwrap(),
+            (1120, 1932)
+        );
+    }
+
+    #[test]
     fn framebuffer_envelope_projection_distinguishes_testable_layouts() {
         let current = vec![
-            ("eDP-1".to_string(), (0, 0), (1920, 1080)),
-            ("DP-1".to_string(), (1920, 0), (1920, 1080)),
+            FramebufferHead::normal("eDP-1", (0, 0), (1920, 1080)),
+            FramebufferHead::normal("DP-1", (1920, 0), (1920, 1080)),
         ];
         assert_eq!(
             proposed_output_framebuffer_size(&current, &[]).unwrap(),

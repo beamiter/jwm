@@ -28,6 +28,9 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OutputRoute {
     pub(crate) generation: u64,
+    /// Rotating or reflecting a panel changes its route even when both
+    /// orientations have the same desktop extent.
+    pub(crate) transform: Transform,
     pub(crate) desktop_rect: (i32, i32, u32, u32),
 }
 
@@ -452,6 +455,7 @@ mod tests {
     fn fbo_provenance_output_route_contains_only_nonempty_checked_rectangles() {
         let output = OutputRoute {
             generation: 1,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: (40, 20, 30, 25),
         };
         assert_eq!(output.local_rect((40, 20, 30, 25)), Some((0, 0, 30, 25)));

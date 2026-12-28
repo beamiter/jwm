@@ -106,6 +106,28 @@ for ratio in 125 200; do
     wait_log /remote-events ' motion ' "$probe"
     report "remote_local_${ratio}_events" cat /remote-events
 done
+# A quarter turn swaps the desktop axes, while QEMU still scans out
+# 1024x768. Click below the last row of the former landscape desktop.
+: > /remote-events
+wlr-randr --output Virtual-1 --scale 1 --transform 90
+wait_log /remote-events ' commit 768 1024' "$probe"
+report remote_portrait_windows jwm-tool msg get_windows
+start_share --stats-json
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+open_viewer
+sample_view remote_portrait 5
+: > /remote-events
+xctl mousemove --window "$window" $((w * 2 / 3)) $((h * 7 / 8))
+xctl click 1
+wait_log /remote-events ' 272 Value(Released)' "$probe"
+report remote_portrait_events cat /remote-events
+wait_log /host.log '"drawn_acks":[1-9]' "$host"
+report remote_portrait_frame grep -m1 '"drawn_acks":[1-9]' /host.log
+step remote_portrait_unplugged
+step remote_revoke
+wait_exit "$host"
+wait_exit "$viewer"
 kill "$probe" "$xvfb"
 jwm-tool msg quit
 wait "$wm"

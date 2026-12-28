@@ -726,6 +726,7 @@ mod native {
         let candidate = prepared.candidate();
         let route = OutputRoute {
             generation: 41,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: candidate.rect,
         };
         let mut deferred = prepared.defer(&server.state, Some(route)).unwrap();
@@ -799,6 +800,7 @@ mod native {
         let prepared = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
         let route = OutputRoute {
             generation: 41,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: prepared.candidate().rect,
         };
         let mut deferred = prepared.defer(&server.state, Some(route)).unwrap();
@@ -830,6 +832,7 @@ mod native {
             "parked",
             "parked-moved",
             "parked-replaced",
+            "parked-rotated",
             "parked-dark",
             "expired-at-start",
             "new-generation",
@@ -849,6 +852,7 @@ mod native {
             // The first import owns the feedback, but no FBO draw has issued a receipt.
             let route = OutputRoute {
                 generation: 41,
+                transform: smithay::utils::Transform::Normal,
                 desktop_rect: if mode == "partial" {
                     (16, 0, 32, 12)
                 } else {
@@ -870,6 +874,10 @@ mod native {
                 let output = match mode {
                     "parked-replaced" => Some(OutputRoute {
                         generation: 42,
+                        ..route
+                    }),
+                    "parked-rotated" => Some(OutputRoute {
+                        transform: smithay::utils::Transform::_180,
                         ..route
                     }),
                     "parked-dark" => None,
@@ -1263,6 +1271,7 @@ mod native {
                 let callbacks = if mode.starts_with("primary") {
                     let route = fbo_presentation::OutputRoute {
                         generation: 41,
+                        transform: smithay::utils::Transform::Normal,
                         desktop_rect: if mode == "primary-partial" {
                             (8, 6, 32, 24)
                         } else {
@@ -1347,6 +1356,7 @@ mod native {
         let output_scale = 1.5;
         let output = fbo_presentation::OutputRoute {
             generation: 11,
+            transform: smithay::utils::Transform::Normal,
             desktop_rect: (output_origin.0, output_origin.1, 64, 48),
         };
         for case in [

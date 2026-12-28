@@ -58,6 +58,39 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 KMS.validate_remote_recovery(data.__getitem__, root)
 
+    def test_portrait_viewer_checks_actual_image_and_letterbox(self):
+        frame = KMS.Image.new("RGB", KMS.PRIMARY, "black")
+        frame.paste("white", (230, 8, 794, 760))
+        KMS.validate_portrait_viewer(frame, "xcb", [752, 564])
+        for bounds, color in [((748, 8, 794, 760), "black"), ((160, 8, 230, 760), "white")]:
+            bad = frame.copy()
+            bad.paste(color, bounds)
+            with self.assertRaisesRegex(RuntimeError, "portrait"):
+                KMS.validate_portrait_viewer(bad, "x11rb", [752, 564])
+
+    def test_live_viewer_needs_one_window_and_exact_press_release_pairs_across_transforms(self):
+        data = {}
+        points = [[219, 345], [1138, 783], [283, 400], [755, 248], [219, 345]]
+        events = [[edge, *p] for p in points for edge in (1, 0)]
+        data["xcb_clicks"] = events
+        for stage, scale in [("flat", 1), ("fractional", 1.25), ("double", 2),
+                             ("upright", 1.25), ("restored", 1)]:
+            w, h = KMS.PRIMARY[::-1] if stage == "upright" else KMS.PRIMARY
+            output = dict(scale=scale, geometry=dict(width=w, height=h))
+            viewer = dict(name="Control · Grabbed", id=3, x=5, y=5, w=w-16, h=h-16)
+            data[f"xcb_{stage}_output"] = dict(wayland_status=dict(outputs=[output]))
+            data[f"xcb_{stage}_control"] = dict(data=[viewer])
+        self.assertEqual(KMS.validate_live_viewer_control(data.__getitem__, "xcb"), points)
+        for clicks in (events[:-1], events + events[-2:], events[:6] + events[:2] + events[8:],
+                       events[:-1] + [[1, *points[-1]]]):
+            with self.assertRaises(RuntimeError):
+                KMS.validate_live_viewer_control((data | dict(xcb_clicks=clicks)).__getitem__, "xcb")
+        for key, value in [("xcb_double_output", data["xcb_flat_output"]),
+                           ("xcb_restored_control", dict(data=[viewer | dict(id=4)])),
+                           ("xcb_upright_control", data["xcb_flat_control"])]:
+            with self.assertRaises(RuntimeError):
+                KMS.validate_live_viewer_control((data | {key: value}).__getitem__, "xcb")
+
     def test_native_follow_checks_each_backend_and_native_window_size(self):
         data = {}
         for name in ("x11rb", "xcb"):
@@ -67,6 +100,9 @@ class DesktopTests(unittest.TestCase):
                          source_dimensions=[1280, 960])
             data[name + "_auto"] = dict(acked=1, first_frame=frame, last_frame=frame)
             data[name + "_auto_viewer"] = dict(data=[dict(w=1008, h=752, name="View only")])
+            portrait = frame | dict(encoded_dimensions=[752, 564])
+            data[name + "_portrait"] = dict(acked=1, first_frame=portrait, last_frame=portrait)
+            data[name + "_portrait_viewer"] = dict(data=[dict(w=752, h=1008, name="View only")])
             for step, w, h in (("initial", 1008, 752), ("resized", 870, 668)):
                 data[f"{name}_{step}"] = [w, h]
                 data[f"{name}_{step}_viewer"] = {"data": [{"w": w, "h": h, "name": "View only"}]}
@@ -79,6 +115,11 @@ class DesktopTests(unittest.TestCase):
                         dict(last_frame=first | dict(geometry_epoch=3)), dict(acked=0)]:
                 with self.subTest(name=name, bad=bad), self.assertRaisesRegex(RuntimeError, "first frame"):
                     KMS.validate_remote_resize((data | {name + "_auto": auto | bad}).__getitem__)
+            landscape = {name + "_portrait": auto, name + "_portrait_viewer": data[name + "_auto_viewer"]}
+            with self.assertRaisesRegex(RuntimeError, "orientation"):
+                KMS.validate_remote_resize((data | landscape).__getitem__)
+            with self.assertRaisesRegex(RuntimeError, "first frame"):
+                KMS.validate_remote_resize((data | {name + "_portrait": auto}).__getitem__)
             for key in ("initial", "denied", "resized"):
                 with self.assertRaises(RuntimeError):
                     KMS.validate_remote_resize((data | {f"{name}_{key}": [301, 200]}).__getitem__)
@@ -252,6 +293,28 @@ class DesktopTests(unittest.TestCase):
             KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE).save(path)
             with self.assertRaisesRegex(RuntimeError, "missing cursor"):
                 check()
+
+    def test_portrait_share_requires_upright_fullscreen_pixels_and_bottom_row_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            image = path / "remote_portrait_unplugged.png"
+            frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+            frame.paste("magenta", (896, 116, 917, 128))
+            frame.save(image)
+            buttons = self.remote_edges("button", 272)
+            data = dict(remote_portrait_windows=dict(data=[dict(x=0, y=0, w=768, h=1024)]),
+                        remote_portrait_frame=dict(source_dimensions=[768, 1024], drawn_acks=1),
+                        remote_portrait=KMS.BLUE,
+                        remote_portrait_events=[["motion", "640", "896"]] + buttons)
+            self.assertTrue(KMS.validate_portrait_desktop(data.__getitem__, path)["cursor"])
+            for bad in [dict(remote_portrait_events=[["motion", "854", "672"]] + buttons),
+                        dict(remote_portrait_windows=dict(data=[dict(x=0, y=0, w=1024, h=768)]))]:
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_portrait_desktop((data | bad).__getitem__, path)
+            frame.paste("black", (768, 0, 1024, 768))
+            frame.save(image)
+            with self.assertRaisesRegex(RuntimeError, "missing cursor"):
+                KMS.validate_portrait_desktop(data.__getitem__, path)
 
     def test_pair_menu_capture_waits_for_the_popup_commit(self):
         with tempfile.TemporaryDirectory() as tmp:

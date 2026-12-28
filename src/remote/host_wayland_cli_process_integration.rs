@@ -173,6 +173,7 @@ struct CliFixture {
     readback: Option<Readback>,
     readback_scale: i32,
     lossy_aspect: Option<(usize, usize)>,
+    dmabuf_aspect: Option<(usize, usize)>,
     last_dmabuf: Option<bool>,
     #[cfg(feature = "remote-h264")]
     dmabuf_presentations: u64,
@@ -355,6 +356,7 @@ impl CliFixture {
             readback: None,
             readback_scale: 1,
             lossy_aspect: None,
+            dmabuf_aspect: None,
             last_dmabuf: None,
             #[cfg(feature = "remote-h264")]
             dmabuf_presentations: 0,
@@ -417,13 +419,9 @@ impl CliFixture {
         self.viewer = Some(Process::spawn(&mut command));
     }
     fn configure_viewer(&mut self, size: (u32, u32)) {
-        let (&window, top) = self.local.state.toplevels.iter().next().unwrap();
-        let geometry = self.local.state.window_geometry.get_mut(&window).unwrap();
-        (geometry.w, geometry.h) = size;
+        let top = self.local.state.toplevels.values().next().unwrap();
         top.with_pending_state(|state| state.size = Some((size.0 as i32, size.1 as i32).into()));
         top.send_configure();
-        self.viewport = size;
-        self.readback = None;
     }
     fn tick(&mut self, gl: &mut HeadlessSmithayGles) {
         accept(&self.native_listener, &mut self.native);
@@ -486,8 +484,22 @@ impl CliFixture {
         {
             let feedback = take_feedback(surface);
             if !feedback.is_empty() {
-                let (scale, dmabuf) = with_renderer_surface_state(surface, |state| {
+                // A previous commit can still be waiting for presentation
+                // after send_configure. Check it at its own acknowledged
+                // size and switch readback only on the resized commit.
+                let (&window, top) = self
+                    .local
+                    .state
+                    .toplevels
+                    .iter()
+                    .find(|(_, top)| top.wl_surface() == surface)
+                    .expect("viewer toplevel");
+                let configured = top
+                    .with_committed_state(|state| state.and_then(|s| s.size))
+                    .expect("viewer committed an acknowledged configure");
+                let (size, scale, dmabuf) = with_renderer_surface_state(surface, |state| {
                     (
+                        state.surface_size(),
                         state.buffer_scale(),
                         state.buffer().is_some_and(|buffer| {
                             smithay::wayland::dmabuf::get_dmabuf(buffer).is_ok()
@@ -495,7 +507,16 @@ impl CliFixture {
                     )
                 })
                 .expect("committed viewer buffer");
-                if scale != self.readback_scale {
+                assert_eq!(
+                    size,
+                    Some(configured),
+                    "viewer must fit the committed configure"
+                );
+                let viewport = (configured.w as u32, configured.h as u32);
+                if viewport != self.viewport || scale != self.readback_scale {
+                    let geometry = self.local.state.window_geometry.get_mut(&window).unwrap();
+                    (geometry.w, geometry.h) = viewport;
+                    self.viewport = viewport;
                     self.readback_scale = scale;
                     self.readback = None;
                 }
@@ -524,8 +545,13 @@ impl CliFixture {
                         .try_into()
                         .unwrap(),
                 ];
+                let aspect = if dmabuf {
+                    self.dmabuf_aspect.or(self.lossy_aspect)
+                } else {
+                    self.lossy_aspect
+                };
                 let is_color = |channel: usize| {
-                    if let Some((aspect_w, aspect_h)) = self.lossy_aspect {
+                    if let Some((aspect_w, aspect_h)) = aspect {
                         let content_w = width.min(height * aspect_w / aspect_h);
                         let content_h = height.min(width * aspect_h / aspect_w);
                         let left = (width - content_w) / 2;

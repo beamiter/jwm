@@ -186,7 +186,7 @@ impl Channel {
         local: (i32, i32),
         elements: &[E],
     ) -> Option<()> {
-        let extent = screen.mode.size;
+        let extent = screen.seat_size();
         let target = screen.rect.size;
         let x = screen
             .rect
@@ -354,7 +354,7 @@ mod tests {
             );
             let screen = Screen::snapshot(&output).unwrap();
             let size = screen.rect.size;
-            let pixels = screen.mode.size;
+            let pixels = screen.seat_size();
             for x in 0..size.w {
                 for y in 0..size.h {
                     let (px, py) = screen.seat_point(left + x, top + y).unwrap();
@@ -376,6 +376,36 @@ mod tests {
             ] {
                 assert!(screen.seat_point(x, y).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn portrait_input_and_cursor_share_the_bottom_row_at_fractional_scale() {
+        let output = test_output("Portrait");
+        for transform in [
+            Transform::_90,
+            Transform::_270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            output.change_current_state(
+                None,
+                Some(transform),
+                Some(smithay::output::Scale::Fractional(1.25)),
+                Some((128, 8).into()),
+            );
+            let screen = Screen::snapshot(&output).unwrap();
+            assert_eq!(screen.seat_size(), (48, 64).into());
+            assert_eq!(screen.rect.size, (38, 51).into());
+            let (x, y) = screen.seat_point(128 + 37, 8 + 50).unwrap();
+            assert_eq!((x, y), (128 + 47, 8 + 63));
+            assert!(screen.contains_seat(x, y));
+            assert!(!screen.contains_seat(x + 1, y));
+            assert!(!screen.contains_seat(x, y + 1));
+            assert_eq!(
+                within(y - 8, screen.seat_size().h, screen.rect.size.h),
+                Some(50)
+            );
         }
     }
 

@@ -62,8 +62,11 @@ fi
 if $dual; then
     export JWM_DMABUF=1 JWM_DMABUF_FEEDBACK=1
     sed -i -e '/^\[behavior\]$/a wayland_mixed_refresh = true' \
-        -e '/^\[behavior\]$/a wayland_allow_async_flip = true' \
-        -e 's/^wlr_output_mgmt_allow_modeset = false/wlr_output_mgmt_allow_modeset = true/' "$config"
+        -e '/^\[behavior\]$/a wayland_allow_async_flip = true' "$config"
+fi
+if $dual || grep -qw jwm_remote_resize /proc/cmdline; then
+    # A quarter turn can change the physical desktop framebuffer envelope.
+    sed -i 's/^wlr_output_mgmt_allow_modeset = false/wlr_output_mgmt_allow_modeset = true/' "$config"
 fi
 jwm --backend wayland-udev --check-config
 jwm --backend wayland-udev >/wm.log 2>&1 &

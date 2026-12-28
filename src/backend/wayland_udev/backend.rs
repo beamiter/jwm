@@ -28,7 +28,9 @@ mod vt;
 use self::kms::KmsState;
 
 use super::compositor::{CompositorOutputTextureOwnership, WaylandCompositor};
-use super::output_management::{position_changes, proposed_output_framebuffer_size};
+use super::output_management::{
+    FramebufferHead, position_changes, proposed_output_framebuffer_size,
+};
 use crate::backend::api::{
     Backend, BackendDiagnostics, BackendEvent, Capabilities, ColorAllocator, CompositorAnnotation,
     CompositorBenchmark, CompositorControl, CompositorMedia, CompositorRect,
@@ -2598,16 +2600,9 @@ impl UdevBackend {
                     .outputs()
                     .into_iter()
                     .map(|output| {
-                        let mode = output.current_mode().ok_or_else(|| format!(
-                        "cannot validate framebuffer envelope: output '{}' has no current mode",
-                        output.name()
-                    ))?;
-                        let location = output.current_location();
-                        Ok((
-                            output.name(),
-                            (location.x, location.y),
-                            (mode.size.w, mode.size.h),
-                        ))
+                        FramebufferHead::of(&output).ok_or_else(|| {
+                            format!("cannot validate framebuffer envelope: output '{}' has no current mode", output.name())
+                        })
                     })
                     .collect::<Result<Vec<_>, String>>();
                 current_layout.and_then(|layout| {
@@ -4128,15 +4123,17 @@ impl KmsOutputGeometry {
     fn of(output: &smithay::output::Output) -> Option<Self> {
         let mode = output.current_mode()?;
         let location = output.current_location();
+        let transform = output.current_transform();
+        let desktop = transform.transform_size(mode.size);
         Some(Self {
             name: output.name(),
             x: location.x,
             y: location.y,
-            width: mode.size.w,
-            height: mode.size.h,
+            width: desktop.w,
+            height: desktop.h,
             refresh_mhz: mode.refresh,
             scale: output.current_scale().fractional_scale(),
-            transform: smithay_output_transform_to_wl(output.current_transform()),
+            transform: smithay_output_transform_to_wl(transform),
         })
     }
 }
@@ -10494,8 +10491,8 @@ mod udev_backend_selection_tests {
     #[test]
     fn output_management_envelope_preflight_allows_only_same_size_layouts() {
         let current = vec![
-            ("DP-1".to_string(), (0, 0), (1920, 1080)),
-            ("HDMI-A-1".to_string(), (1920, 0), (2560, 1440)),
+            FramebufferHead::normal("DP-1", (0, 0), (1920, 1080)),
+            FramebufferHead::normal("HDMI-A-1", (1920, 0), (2560, 1440)),
         ];
         let change =
             |name: &str, enabled: bool, position, mode| crate::backend::api::OutputConfigChange {

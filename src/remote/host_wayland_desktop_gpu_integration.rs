@@ -91,9 +91,17 @@ fn native_cli_desktop_gpu_capture_and_fresh_shm_fallback() {
     assert!(report.contains("509x501 to 256x256, four colors matched"));
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 
-    run(Failure::WithdrawGlobal, 1.25, [512, 384]);
-    run(Failure::RejectFrame, 2.0, [320, 240]);
-    run(Failure::WithdrawGlobal, 1.0, [640, 480]);
+    use smithay::utils::Transform::{_90, Normal};
+    run(
+        Failure::WithdrawGlobal,
+        Normal,
+        1.25,
+        [512, 384],
+        [400, 300],
+    );
+    run(Failure::RejectFrame, Normal, 2.0, [320, 240], [320, 240]);
+    run(Failure::RejectFrame, _90, 1.25, [384, 512], [225, 300]);
+    run(Failure::WithdrawGlobal, Normal, 1.0, [640, 480], [400, 300]);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +110,13 @@ enum Failure {
     RejectFrame,
 }
 
-fn run(failure: Failure, scale: f64, logical: [u16; 2]) {
+fn run(
+    failure: Failure,
+    transform: smithay::utils::Transform,
+    scale: f64,
+    logical: [u16; 2],
+    jpeg: [u16; 2],
+) {
     use crate::backend::wayland::state::JwmWaylandState;
     use std::os::unix::fs::MetadataExt;
     let path = PathBuf::from(
@@ -130,11 +144,16 @@ fn run(failure: Failure, scale: f64, logical: [u16; 2]) {
         .screen
         .change_current_state(
             None,
-            None,
+            Some(transform),
             Some(smithay::output::Scale::Fractional(scale)),
             None,
         );
-    fixture.lossy_aspect = Some((4, 3));
+    // NV12 needs even dimensions. A portrait picture fitted to 400x300
+    // occupies 224 columns in H.264 and 225 in JPEG. Check every pixel
+    // and both black bars against the expected size of each path.
+    let h264 = jpeg.map(|axis| axis & !1);
+    fixture.lossy_aspect = Some((usize::from(jpeg[0]), usize::from(jpeg[1])));
+    fixture.dmabuf_aspect = Some((usize::from(h264[0]), usize::from(h264[1])));
     let device = path.metadata().unwrap().rdev();
     for server in [&mut fixture.native, &mut fixture.local] {
         server.state.ensure_dmabuf_global_with_feedback(
@@ -249,10 +268,16 @@ fn run(failure: Failure, scale: f64, logical: [u16; 2]) {
             .contains("GPU capture failed, switching to JPEG on the same source")
     );
     for (stats, samples, dmabuf) in [(&first, red, true), (&cpu, f.readback_samples, false)] {
+        let encoded = if dmabuf { h264 } else { jpeg };
+        assert_eq!(
+            stats["last_sent_frame"]["encoded_dimensions"],
+            json!(encoded)
+        );
         println!(
             "{}",
             json!({
-                "scale":scale, "source_dimensions":stats["source_dimensions"],
+                "scale":scale, "rotation":transform.degrees(), "source_dimensions":stats["source_dimensions"],
+                "encoded_dimensions":encoded,
                 "failure":format!("{failure:?}"), "mode": stats["mode"], "codec": stats["last_sent_frame"]["codec"],
                 "confirmed": stats["drawn_acks"], "damage_skipped": stats["damage_skipped"],
                 "samples": samples, "viewer_dmabuf": dmabuf

@@ -15,14 +15,18 @@ size() {
         END {if (!w || !h) exit 1; printf "[%d, %d]\n", w, h}'
 }
 
-start_window_host() {
-    x11 jwm-remote host --window "$window" --listen 127.0.0.1:45271 \
+start_host() {
+    # Truncate before forking. Otherwise a fast waiter can observe the
+    # previous process's listener or first-frame confirmation.
+    : >/host.log
+    x11 jwm-remote host --listen 127.0.0.1:45271 \
         --key-file /root/test.key --once "$@" >/host.log 2>&1 &
     host=$!
     wait_log /host.log 'listening on' "$host"
 }
 
 watch_window() {
+    : >/viewer.log
     jwm-remote connect 127.0.0.1:45271 --key-file /root/test.key \
         --view-only "$@" >/viewer.log 2>&1 &
     viewer=$!
@@ -33,6 +37,18 @@ close_viewer() {
     wait_exit "$viewer"
     wait_exit "$host"
     wait "$viewer"
+}
+
+# Keep one control session through local scale and orientation changes.
+# Send the letter after the click as a barrier on the X11 event stream.
+control_click() {
+    step "$2"
+    step client_click
+    wait_title Control Grabbed
+    step "key_$3"
+    wait_log /xev.log ", $3)" "$target"
+    report "${backend}_${1}_control" jwm-tool msg get_windows
+    report "${backend}_${1}_output" jwm-tool wayland-status --json
 }
 
 for backend in x11rb xcb; do
@@ -65,10 +81,8 @@ for backend in x11rb xcb; do
         [ "$i" -lt 80 ]
         sleep .1
     done
-    DISPLAY="$display" xcompmgr -a >/xcomp.log 2>&1 &
-    comp=$!
-    sleep .3
-    DISPLAY="$display" xev -name ResizeTarget -geometry 400x260+55+44 -event structure >/xev.log 2>&1 &
+    DISPLAY="$display" xev -name ResizeTarget -geometry 400x260+55+44 \
+        -event structure -event mouse -event keyboard >/xev.log 2>&1 &
     target=$!
     i=0
     until x11 jwm-tool msg get_windows | grep -q ResizeTarget; do
@@ -82,25 +96,76 @@ for backend in x11rb xcb; do
     x11 jwm-tool msg togglefloating
     sleep .4
 
+    # Run the interactive desktop before starting the test-only external
+    # compositor. Its unshaped Composite overlay would take the X clicks.
+    start_host --allow-input
+    jwm-remote connect 127.0.0.1:45271 --key-file /root/test.key \
+        --viewer-backend wayland-desktop --grab-input --seamless-input=click >/viewer.log 2>&1 &
+    viewer=$!
+    wait_title Control "Click to control"
+    control_click flat move a
+    wlr-randr --output Virtual-1 --scale 1.25
+    sleep .6
+    control_click fractional to_lower b
+    wlr-randr --output Virtual-1 --scale 2
+    sleep .6
+    control_click double back c
+    wlr-randr --output Virtual-1 --scale 1.25 --transform 90
+    sleep 1
+    control_click upright hide d
+    step "viewer_${backend}_controlled"
+    # At this orientation the tablet point is below the 4:3 picture.
+    step to_lower
+    wait_title Control "Click to control"
+    step client_click
+    wlr-randr --output Virtual-1 --scale 1 --transform normal
+    sleep 1
+    control_click restored move e
+    step remote_release
+    close_viewer
+    awk '
+        BEGIN { print "[" }
+        /^Button(Press|Release) event,/ { edge=$1; next }
+        edge && /root:\(/ {
+            sub(/^.*root:\(/, "")
+            sub(/\).*/, "")
+            printf "%s[%d,%s]", sep, edge=="ButtonPress", $0
+            sep=","
+            edge=""
+        }
+        END { print "]" }
+    ' /xev.log >/clicks
+    report "${backend}_clicks" cat /clicks
+
+    DISPLAY="$display" xcompmgr -a >/xcomp.log 2>&1 &
+    comp=$!
+    sleep .3
+
     # The output is larger than the local viewer. The first decoded
     # frame should already fit the configured tile, even at one fps.
-    x11 jwm-remote host --listen 127.0.0.1:45271 --key-file /root/test.key \
-        --once --fps 1 >/host.log 2>&1 &
-    host=$!
-    wait_log /host.log 'listening on' "$host"
-    watch_window --viewer-backend wayland-desktop --stats-json
-    wait_log /viewer.log '"acked":[1-9]' "$viewer"
-    report "${backend}_auto" grep -m1 '"acked":[1-9]' /viewer.log
-    report "${backend}_auto_viewer" jwm-tool msg get_windows
-    close_viewer
+    for orientation in auto portrait; do
+        if [ "$orientation" = portrait ]; then
+            wlr-randr --output Virtual-1 --transform 90
+            sleep .5
+        fi
+        start_host --fps 1
+        watch_window --viewer-backend wayland-desktop --stats-json
+        wait_log /viewer.log '"acked":[1-9]' "$viewer"
+        report "${backend}_${orientation}" grep -m1 '"acked":[1-9]' /viewer.log
+        report "${backend}_${orientation}_viewer" jwm-tool msg get_windows
+        if [ "$orientation" = portrait ]; then step "viewer_${backend}_portrait"; fi
+        close_viewer
+    done
+    wlr-randr --output Virtual-1 --transform normal
+    sleep .5
 
-    start_window_host --allow-window-resize
+    start_host --window "$window" --allow-window-resize
     watch_window --viewer-backend wayland-desktop --resize-source 612x422
     wait_log /viewer.log 'source resize Applied: 612x422' "$viewer"
     report "${backend}_explicit" size
     close_viewer
 
-    start_window_host
+    start_host --window "$window"
     watch_window --follow-source-size
     wait_exit "$viewer"
     if wait "$viewer"; then exit 1; fi
@@ -108,7 +173,7 @@ for backend in x11rb xcb; do
     wait_exit "$host"
     report "${backend}_denied" size
 
-    start_window_host --allow-window-resize
+    start_host --window "$window" --allow-window-resize
     watch_window --follow-source-size
     wait_log /viewer.log 'follow confirmed Applied .* request 1' "$viewer"
     report "${backend}_initial" size

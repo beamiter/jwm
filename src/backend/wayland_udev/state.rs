@@ -4947,7 +4947,8 @@ impl JwmWaylandState {
                 continue;
             };
             first.get_or_insert(output);
-            let rect = Rectangle::new(output.current_location(), (mode.size.w, mode.size.h).into());
+            let size = output.current_transform().transform_size(mode.size);
+            let rect = Rectangle::new(output.current_location(), (size.w, size.h).into());
             if center.is_some_and(|point| rect.contains(point)) {
                 return output.current_scale().fractional_scale();
             }
