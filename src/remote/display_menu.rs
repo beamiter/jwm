@@ -1,7 +1,7 @@
 //! The display chooser is local to the viewer. Both backends use the
 //! same hit boxes, pressed state, keyboard actions and menu rendering.
 use super::{
-    canvas::Canvas,
+    canvas::{Canvas, PaintScale},
     source_session::SourceId,
     source_wire::{SourceCatalog, SourceEntry},
 };
@@ -25,17 +25,24 @@ enum Hit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
+    // The parent may use output pixels as its surface coordinates. Keep
+    // sizing, positioning, hit testing and the canvas on a single grid.
+    scale: PaintScale,
     left: usize,
     width: usize,
     rows: usize,
 }
 
 impl Layout {
-    fn new((w, h): (u16, u16), count: usize) -> Option<Self> {
-        let width = WIDTH.min(w.into());
-        let rows = usize::from(h).saturating_sub(HEADER + FOOTER) / ROW;
+    fn new((w, h): (u16, u16), count: usize, preferred: PaintScale) -> Option<Self> {
+        let scale = preferred
+            .fit(w.into(), 180)
+            .fit(h.into(), HEADER + FOOTER + ROW);
+        let width = WIDTH.min(scale.logical(w.into()));
+        let rows = scale.logical(h.into()).saturating_sub(HEADER + FOOTER) / ROW;
         (count > 0 && width >= 180 && rows > 0).then(|| Self {
-            left: (usize::from(w) - width) / 2,
+            scale,
+            left: usize::from(w).saturating_sub(scale.pixel(width)) / 2,
             width,
             rows: rows.min(count),
         })
@@ -50,8 +57,9 @@ impl Layout {
     }
 
     fn hit(self, x: i16, y: i16, open: bool, offset: usize) -> Option<Hit> {
-        let y = usize::try_from(y).ok()?;
-        if !(self.left..self.left + self.width).contains(&usize::try_from(x).ok()?)
+        let y = self.scale.logical(usize::try_from(y).ok()?);
+        if !(self.left..self.left + self.scale.pixel(self.width))
+            .contains(&usize::try_from(x).ok()?)
             || y >= self.height(open)
         {
             return None;
@@ -88,6 +96,7 @@ pub(super) enum Input {
 pub(super) struct DisplayMenu {
     entries: Vec<SourceEntry>,
     current: usize,
+    scale: PaintScale,
     layout: Option<Layout>,
     visible: bool,
     open: bool,
@@ -107,7 +116,8 @@ impl DisplayMenu {
         Self {
             entries: catalog.entries.clone(),
             current: 0,
-            layout: Layout::new(size, catalog.entries.len()),
+            scale: PaintScale::ONE,
+            layout: Layout::new(size, catalog.entries.len(), PaintScale::ONE),
             visible: false,
             open: false,
             focus: 0,
@@ -121,11 +131,16 @@ impl DisplayMenu {
         }
     }
     pub(super) fn resize(&mut self, size: (u16, u16)) {
-        let next = Layout::new(size, self.entries.len());
+        let next = Layout::new(size, self.entries.len(), self.scale);
         if next != self.layout {
             self.hide();
             self.layout = next;
         }
+    }
+    #[cfg(any(feature = "remote-wayland", test))]
+    pub(super) fn set_scale(&mut self, size: (u16, u16), scale: PaintScale) {
+        self.scale = scale;
+        self.resize(size);
     }
     pub(super) fn update(&mut self, catalog: &SourceCatalog, size: (u16, u16)) {
         self.hide();
@@ -216,7 +231,7 @@ impl DisplayMenu {
         match event {
             Input::Motion(x, y) if !dragging => {
                 let hit = layout.hit(x, y, self.open, self.offset);
-                if !self.visible && hit == Some(Hit::Header) && y < 6 {
+                if !self.visible && hit == Some(Hit::Header) && y < layout.scale.pixel(6) as i16 {
                     self.visible = true;
                     self.dirty = true;
                 }
@@ -308,7 +323,7 @@ impl DisplayMenu {
         Action::Pass
     }
 
-    pub(super) fn paint(&mut self) -> Option<(i32, Canvas<'_>)> {
+    pub(super) fn paint(&mut self, density: Option<PaintScale>) -> Option<(i32, Canvas<'_>)> {
         if self.hide_at.is_some_and(|at| Instant::now() >= at) {
             self.hide();
         }
@@ -318,7 +333,7 @@ impl DisplayMenu {
         let single = self.entries.len() == 1;
         let h = if single { 68 } else { layout.height(self.open) };
         let p = self.palette;
-        let mut c = Canvas::new(w, h, p.panel, &self.font);
+        let mut c = Canvas::scaled(w, h, p.panel, &self.font, density.unwrap_or(layout.scale));
         if single {
             c.text(12, 10, "One view shared", 15., p.ink, w - 24);
             c.text(
@@ -441,7 +456,7 @@ mod tests {
 
     #[test]
     fn layout_keeps_scrolled_rows_and_header_inside_their_hit_boxes() {
-        let layout = Layout::new((640, 165), 32).unwrap();
+        let layout = Layout::new((640, 165), 32, PaintScale::ONE).unwrap();
         assert_eq!(layout.rows, 2);
         let x = layout.left as i16;
         assert_eq!(layout.hit(x - 1, 0, true, 30), None);
@@ -451,8 +466,8 @@ mod tests {
         assert_eq!(layout.hit(x, 113, true, 30), Some(Hit::Row(31)));
         assert_eq!(layout.hit(x, 114, true, 30), Some(Hit::Panel));
         assert_eq!(layout.hit(x, 148, true, 30), None);
-        assert!(Layout::new((160, 120), 2).is_none());
-        assert!(Layout::new((180, 100), 2).is_none());
+        assert!(Layout::new((160, 120), 2, PaintScale::ONE).is_none());
+        assert!(Layout::new((180, 100), 2, PaintScale::ONE).is_none());
     }
 
     fn catalog() -> SourceCatalog {
@@ -477,13 +492,74 @@ mod tests {
         menu
     }
     fn open(menu: &mut DisplayMenu) {
-        assert_eq!(menu.event(Input::Motion(320, 2), false), Action::Consume);
-        assert_eq!(menu.event(Input::Press(1, 320, 12), false), Action::Release);
-        assert_eq!(
-            menu.event(Input::Release(1, 320, 12), false),
-            Action::Consume
-        );
+        let layout = menu.layout.unwrap();
+        let x = (layout.left + layout.scale.pixel(layout.width) / 2) as i16;
+        assert_eq!(menu.event(Input::Motion(x, 2), false), Action::Consume);
+        assert_eq!(menu.event(Input::Press(1, x, 12), false), Action::Release);
+        assert_eq!(menu.event(Input::Release(1, x, 12), false), Action::Consume);
         assert!(menu.is_open());
+    }
+
+    #[test]
+    fn chooser_scale_uses_painted_row_edges_for_pointer_selection() {
+        for (preferred, dimensions, second_row) in [
+            (120, (360, 186), 76),
+            (150, (450, 233), 95),
+            (160, (480, 248), 101),
+            (240, (720, 372), 152),
+        ] {
+            let mut menu = chooser();
+            menu.set_scale((1008, 752), PaintScale::from_120ths(preferred));
+            open(&mut menu);
+            let layout = menu.layout.unwrap();
+            let x = layout.left as i16;
+            let edge = x + dimensions.0 as i16;
+            assert_eq!(layout.hit(x - 1, second_row, true, 0), None);
+            assert_eq!(layout.hit(edge, second_row, true, 0), None);
+            assert_eq!(layout.hit(x, second_row - 1, true, 0), Some(Hit::Row(0)));
+            assert_eq!(layout.hit(edge - 1, second_row, true, 0), Some(Hit::Row(1)));
+            {
+                let (left, canvas) = menu.paint(None).unwrap();
+                assert_eq!(left as usize * 2 + dimensions.0, 1008);
+                assert_eq!(canvas.pixel_size(), dimensions);
+            }
+            assert_eq!(
+                menu.event(Input::Press(1, 510, second_row), false),
+                Action::Release
+            );
+            assert_eq!(
+                menu.event(Input::Release(1, 510, second_row), false),
+                Action::Select(SourceId(29))
+            );
+        }
+    }
+
+    #[test]
+    fn chooser_fits_small_windows_and_drops_a_press_on_scale_change() {
+        let mut menu = chooser();
+        open(&mut menu);
+        assert_eq!(menu.event(Input::Press(1, 320, 90), false), Action::Release);
+        menu.set_scale((640, 480), PaintScale::from_120ths(240));
+        assert!(!menu.is_open());
+        assert_eq!(menu.event(Input::Release(1, 320, 90), false), Action::Pass);
+        menu.set_scale((320, 190), PaintScale::from_120ths(480));
+        let layout = menu.layout.unwrap();
+        assert!(layout.width >= 180 && layout.rows == 1);
+        assert!(layout.scale.pixel(layout.width) <= 320);
+        assert!(layout.scale.pixel(layout.height(true)) <= 190);
+        menu.resize((1440, 900));
+        assert_eq!(menu.layout.unwrap().scale, PaintScale::from_120ths(480));
+    }
+
+    #[test]
+    fn a_denser_buffer_alone_preserves_logical_menu_geometry() {
+        let mut menu = chooser();
+        open(&mut menu);
+        let layout = menu.layout.unwrap();
+        let (left, canvas) = menu.paint(Some(PaintScale::from_120ths(240))).unwrap();
+        assert_eq!((left, canvas.width, canvas.height), (140, 360, 186));
+        assert_eq!(canvas.pixel_size(), (720, 372));
+        assert_eq!(layout.hit(320, 76, true, 0), Some(Hit::Row(1)));
     }
 
     #[test]

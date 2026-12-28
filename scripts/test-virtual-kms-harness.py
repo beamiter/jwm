@@ -528,7 +528,30 @@ class DesktopTests(unittest.TestCase):
                 with self.subTest(stats=bad), self.assertRaisesRegex(RuntimeError, "viewport"):
                     KMS.validate_remote_pair(path)
             KMS.save(viewport, stats)
-            self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
+            for percent, width, height, output in ((125, 450, 233, 2), (200, 720, 372, 1)):
+                scaled = frame.copy()
+                left = (KMS.PRIMARY[0] - width) // 2
+                scaled.paste("white", (left, 10, left + width, height + 5))
+                scaled.save(path / f"viewer/pair_zoom_{percent}.png")
+                window = {"class": "jwm-remote-desktop", "name": f"Virtual-{output} · Click to control"}
+                KMS.save(path / f"viewer/pair_zoom_{percent}_choice.json", dict(data=[window]))
+            result = KMS.validate_remote_pair(path)
+            self.assertEqual(result["switches"], 6)
+            self.assertEqual(result["display_menu"]["scaled_choices"], {"125": 2, "200": 1})
+            for percent in (125, 200):
+                image = path / f"viewer/pair_zoom_{percent}.png"
+                before = image.read_bytes()
+                panel.save(image)
+                with self.assertRaisesRegex(RuntimeError, "mis-scaled display menu"):
+                    KMS.validate_remote_pair(path)
+                image.write_bytes(before)
+                choice = path / f"viewer/pair_zoom_{percent}_choice.json"
+                before = choice.read_bytes()
+                other = 200 if percent == 125 else 125
+                choice.write_bytes((path / f"viewer/pair_zoom_{other}_choice.json").read_bytes())
+                with self.assertRaisesRegex(RuntimeError, "wrong display selected"):
+                    KMS.validate_remote_pair(path)
+                choice.write_bytes(before)
             for label in ("revealed", "header", "menu_cursor", "menu_edge", "menu_back", "second"):
                 image = path / f"viewer/pair_{label}.png"
                 before = image.read_bytes()

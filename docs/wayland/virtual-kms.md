@@ -150,7 +150,7 @@ done
   only through the temporary initramfs. Both ends run JWM Wayland without
   `DISPLAY`. The runner checks automatic desktop selection in `doctor`
   and `connect`, actual viewer pixels, input edges before
-  and after five source changes, clipboard delivery and local revocation.
+  and after six source changes, clipboard delivery and local revocation.
   It requires an acknowledged, compositor-upscaled 512×384 frame from the
   1024×768 primary monitor. The file-drop session also checks that explicitly
   selecting CPU scaling keeps the native viewer.
@@ -159,6 +159,9 @@ done
   picture and click-to-control mode must return when the cover closes.
   It selects non-adjacent displays by keyboard and mouse in the local
   chooser and checks that those events never reach the other guest.
+  At 125% and 200% it measures the chooser on the viewer's scanout. A
+  click at the same physical position must select the second output at
+  125% and the first at 200%, including across a viewer surface replacement.
   It also moves the remote application cursor across the edge of the open
   chooser, checks that only an overlapping sprite is hidden and verifies
   that the sprite returns before the local Escape key dismisses the menu.

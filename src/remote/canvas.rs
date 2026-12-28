@@ -22,8 +22,20 @@ impl PaintScale {
         Self(preferred.clamp(120, 480))
     }
 
-    fn pixel(self, value: usize) -> usize {
+    pub(super) fn pixel(self, value: usize) -> usize {
         value.saturating_mul(self.0 as usize).saturating_add(60) / 120
+    }
+
+    /// The last logical edge whose rounded pixel is at or before this one.
+    /// Divide after accounting for the rounding in `pixel`, so even the
+    /// first pixel of a row always selects the row it was painted into.
+    pub(super) fn logical(self, pixel: usize) -> usize {
+        pixel.saturating_mul(120).saturating_add(59) / self.0 as usize
+    }
+
+    pub(super) fn fit(self, available: usize, minimum: usize) -> Self {
+        let limit = available.saturating_mul(120).saturating_add(59) / minimum;
+        Self((self.0 as usize).min(limit).max(120) as u32)
     }
 
     fn factor(self) -> f32 {

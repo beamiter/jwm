@@ -397,7 +397,7 @@ impl Desktop {
             mask |= ClipboardDirection::ToHost.mask();
         }
         // Respect a requested pointer confinement for the entire session.
-        if globals.viewer_drop.is_some() && self.grab.constraints.is_none() {
+        if globals.jwm_desktop.is_some() && self.grab.constraints.is_none() {
             mask |= ClipboardDirection::FromHost.mask();
         }
         mask
@@ -432,7 +432,7 @@ impl WaylandViewer {
         if directions == 0 {
             return;
         }
-        if let Some(name) = globals.viewer_drop
+        if let Some(name) = globals.jwm_desktop
             && directions & ClipboardDirection::FromHost.mask() != 0
         {
             d.reverse_drop = Some(Box::new(Reverse {

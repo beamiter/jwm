@@ -2069,8 +2069,14 @@ impl WaylandViewer {
         }
         self.base_title = "jwm-remote — switching source".into();
         self.role = ViewerSurface::create(&self.state, &self.queue.handle(), &self.base_title);
+        let menu_scale = self
+            .state
+            .desktop
+            .as_ref()
+            .and_then(|_| self.watch_menu_scale());
         if let Some(d) = &mut self.state.desktop {
             self.role.toplevel.set_app_id("jwm-remote-desktop".into());
+            d.menu_scale = menu_scale;
             d.surface = Some(self.role.surface.clone());
         }
         self.prepare_wait()
@@ -2239,12 +2245,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.desktop_globals.viewporter.get_or_insert(name);
                         return;
                     }
+                    "wp_fractional_scale_manager_v1" if version >= 1 => {
+                        state.desktop_globals.fractional_scale.get_or_insert(name);
+                        return;
+                    }
                     "wp_cursor_shape_manager_v1" => {
                         state.desktop_globals.cursors = Some(name);
                         return;
                     }
                     "jwm_remote_desktop_v1" if version >= 3 => {
-                        state.desktop_globals.viewer_drop = Some(name);
+                        state.desktop_globals.jwm_desktop = Some(name);
                         return;
                     }
                     "wl_data_device_manager" if version >= 3 => {
@@ -2323,8 +2333,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 if state.desktop_globals.cursors == Some(name) {
                     state.desktop_globals.cursors = None;
                 }
-                if state.desktop_globals.viewer_drop == Some(name) {
-                    state.desktop_globals.viewer_drop = None;
+                if state.desktop_globals.fractional_scale == Some(name) {
+                    state.desktop_globals.fractional_scale = None;
+                }
+                if state.desktop_globals.jwm_desktop == Some(name) {
+                    state.desktop_globals.jwm_desktop = None;
                     if let Some(d) = &mut state.desktop {
                         d.disable_reverse_drop();
                     }

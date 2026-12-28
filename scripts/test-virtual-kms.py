@@ -156,7 +156,8 @@ class Console:
         # The guest may acknowledge a click before its popup is configured,
         # committed and scanned out. Keep the last image even on timeout.
         wait = label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
-                         "pair_menu_edge", "pair_menu_back", "pair_dismissed")
+                         "pair_menu_edge", "pair_menu_back", "pair_dismissed",
+                         "pair_zoom_125", "pair_zoom_200")
         until = time.monotonic() + 3
         while True:
             self.command("screendump", filename=str(dest), device=device, head=index)
@@ -223,7 +224,7 @@ class Console:
 
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
-                     "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66),
+                     "back": (230, 320), "hide": (600, 280), "remote_scaled_row": (512, 124),
                      "remote_menu_edge": (326, 85), "remote_header": (512, 10),
                      "remote_choose_whole": (266, 472), "remote_stop_strip": (844, 626)}
         if label in ("chord_open", "chord_commit"):
@@ -477,6 +478,19 @@ PAIR_CURSOR_BOXES = dict(
 
 
 def validate_pair_overlay(rgb, label):
+    if label in ("zoom_125", "zoom_200"):
+        # The guest uses a light menu over black bars and dark or blue
+        # desktop pixels. The top accent uses a different color, so bound
+        # the full width and the bottom edge of the light body.
+        r, g, b = rgb.split()
+        light = ImageChops.darker(ImageChops.darker(r, g), b)
+        box = light.point(lambda v: 255 if v > 140 else 0).getbbox()
+        width, height = (450, 233) if label == "zoom_125" else (720, 372)
+        require(box and abs(box[2] - box[0] - width) <= 3
+                and abs((box[2] + box[0]) / 2 - PRIMARY[0] / 2) <= 8
+                and box[1] <= 16 and abs(box[3] - 5 - height) <= 4,
+                f"missing or mis-scaled display menu on {label}: {box}")
+        return
     if label in PAIR_CURSOR_BOXES:
         # The local pointer may overlap part of the remote sprite.
         # Check its extent as well as its absence on a different head.
@@ -586,10 +600,21 @@ def validate_remote_pair(dest):
                             f"missing second screen in {label}: {pixel}")
                 else:
                     require(pixel[2] > 150 and max(pixel[:2]) < 65, f"missing blue probe in {label}: {pixel}")
-    return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
+    choices = {}
+    for percent, output in ((125, 2), (200, 1)):
+        label = f"zoom_{percent}"
+        with Image.open(dest / f"viewer/pair_{label}.png") as raw:
+            validate_pair_overlay(raw.convert("RGB"), label)
+        windows = json.loads((dest / f"viewer/pair_{label}_choice.json").read_text())["data"]
+        require(len(windows) == 1 and windows[0]["class"] == "jwm-remote-desktop"
+                and f"Virtual-{output} ·" in windows[0]["name"] and "Click to control" in windows[0]["name"],
+                f"wrong display selected at {percent}%")
+        choices[str(percent)] = output
+    return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=6,
                 viewport_upscale=frame["encoded_dimensions"],
                 cursor_restored=True, previous_cursor_removed=True, cursor_menu_overlap_checked=True,
-                display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
+                display_menu=dict(keyboard=True, pointer=True, scaled_choices=choices),
+                obscured_resume=True, revoked=True,
                 file_drop=positions[0], file_drop_scale=scale, rejected_drop=True, returned_file=returned,
                 private_drag_rejected=True, move_only_rejected=True, interrupted_drag_cancelled=True, partial_read_cancelled=True)
 

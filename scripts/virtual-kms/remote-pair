@@ -133,9 +133,28 @@ else
     step key_ret
     wait_title 'Whole desktop' "Click to control"
     step pair_menu_whole
-    step remote_menu
-    step remote_first_row
-    step client_click
+    # The same physical point is inside row two at 125% and row one at
+    # 200%. Each switch rebuilds the viewer surface on the scaled output.
+    for pct in 125 200; do
+        if [ "$pct" -eq 125 ]; then
+            factor=1.25; current='Whole desktop'; next=Virtual-2
+        else
+            factor=2; current=Virtual-2; next=Virtual-1
+        fi
+        step back
+        wlr-randr --output Virtual-1 --scale "$factor"
+        sleep 1
+        wait_title "$current" "Click to control"
+        step remote_menu
+        step "pair_zoom_$pct"
+        step remote_scaled_row
+        step client_click
+        wait_title "$next" "Click to control"
+        report "pair_zoom_${pct}_choice" jwm-tool msg get_windows
+    done
+    step back
+    wlr-randr --output Virtual-1 --scale 1
+    sleep .8
     wait_title Virtual-1 "Click to control"
     step pair_menu_return
     step back

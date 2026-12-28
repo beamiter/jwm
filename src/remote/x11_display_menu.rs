@@ -126,7 +126,7 @@ impl Menu {
         if !self.model.needs_paint() {
             return Ok(());
         }
-        let Some((left, c)) = self.model.paint() else {
+        let Some((left, c)) = self.model.paint(None) else {
             if self.mapped {
                 conn.unmap_window(self.window)?;
                 self.mapped = false;

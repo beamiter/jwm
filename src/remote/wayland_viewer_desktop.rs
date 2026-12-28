@@ -54,12 +54,13 @@ mod file_drop;
 #[derive(Default)]
 pub(super) struct Globals {
     pub(super) viewporter: Option<u32>,
+    pub(super) fractional_scale: Option<u32>,
     pub(super) activation: Option<u32>,
     pub(super) inhibit: Option<u32>,
     pub(super) constraints: Option<u32>,
     pub(super) cursors: Option<u32>,
     pub(super) data_device: Option<u32>,
-    pub(super) viewer_drop: Option<u32>,
+    pub(super) jwm_desktop: Option<u32>,
 }
 
 pub(super) struct Device;
@@ -136,6 +137,7 @@ pub(super) struct Desktop {
     pub(super) viewporter:
         Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     pub(super) menu: Option<DisplayMenu>,
+    pub(super) menu_scale: Option<super::display_menu::MenuScale>,
     // Newer xdg_popup roles must be destroyed first, including on Drop.
     // The cursor always sits above the local chooser.
     pub(super) remote_cursor: Option<super::cursor::Plane>,
@@ -414,6 +416,7 @@ impl Desktop {
         self.menu = None;
         self.clear_overlays();
         self.choice = None;
+        self.menu_scale = None;
         self.surface = None;
         self.title = None;
     }
@@ -1249,6 +1252,7 @@ impl WaylandViewer {
             .map(|name| self.registry.bind(name, 1, &qh, ()));
         let mut d = Desktop {
             viewporter,
+            menu_scale: self.watch_menu_scale(),
             identity: self.base_title.clone(),
             passive: options.can_keep_window(),
             resizes_source: options.resize_source.is_some() || options.follow_source_size,
