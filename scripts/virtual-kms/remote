@@ -110,6 +110,7 @@ step key_esc
 wait_log /remote-events ' keyboard_enter ' "$probe"
 ! grep -q ' 19 Value(Pressed)' /remote-events || exit 1
 echo "Native Remote Control shortcut returned to the application"
+. /remote-share
 start_share
 step remote_prompt
 step key_esc

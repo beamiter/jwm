@@ -1,4 +1,4 @@
-//! Build and local codec capability checks used by the remote helper.
+//! Build and local capability checks used by the remote helper.
 
 use super::{RemoteResult, messages::FrameCodec};
 use std::path::{Path, PathBuf};
@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 pub const NATIVE_WAYLAND: bool = cfg!(feature = "remote-wayland");
 pub const HARDWARE_VIDEO: bool = cfg!(feature = "remote-h264");
 pub const FAST_JPEG: bool = cfg!(feature = "remote-fast-jpeg");
+
+/// Local opt-out shared by the setup UI and the session handshake.
+/// Both parties still have to grant control and file transfer.
+pub fn file_drag_enabled() -> bool {
+    super::x11_drag::enabled()
+}
 
 pub const HARDWARE_CODECS: [FrameCodec; 2] = [FrameCodec::H264, FrameCodec::Hevc444];
 

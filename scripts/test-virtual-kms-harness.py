@@ -148,6 +148,24 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 KMS.validate_remote_resize(no_drag.__getitem__)
 
+    def test_desktop_share_requires_separate_full_prompt_and_stop_strip(self):
+        stats = dict(input_mode="x11-keyboard-pointer", acked=1, drawn=1,
+                     first_frame=dict(source_dimensions=list(KMS.PRIMARY)))
+        prompt = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+        prompt.paste("white", (364, 12, 660, 162))
+        with self.assertRaises(RuntimeError):
+            KMS.validate_desktop_share(prompt, stats)
+        prompt.paste("white", (622, 666, 1008, 728))
+        self.assertEqual(KMS.validate_desktop_share(prompt, stats)["frames"], 1)
+        for bad in (dict(acked=0), dict(drawn=0), dict(input_mode="view-only")):
+            with self.assertRaises(RuntimeError):
+                KMS.validate_desktop_share(prompt, stats | bad)
+        for box, color in (((622, 40, 1008, 102), "white"), ((364, 132, 660, 162), KMS.BLUE)):
+            broken = prompt.copy()
+            broken.paste(color, box)
+            with self.assertRaises(RuntimeError):
+                KMS.validate_desktop_share(broken, stats)
+
     def test_remote_hub_requires_filter_and_no_fade_after_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

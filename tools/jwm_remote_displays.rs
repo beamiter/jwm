@@ -1,13 +1,81 @@
-//! Change just the display policy of a JWM-generated relay service.
+//! Display choices for foreground shares and JWM-generated relay services.
 use super::{
     UNIT_NAME, autostart_host_args, current_remote_dir, invalid_input, systemctl, unit_path,
     unit_text,
 };
 use crate::picker_ui;
 use jwm::remote::RemoteResult;
-use jwm::remote::x11_capture::active_monitors;
+use jwm::remote::x11_capture::{ActiveMonitor, CaptureArea, active_monitors};
 use std::io::{self, Write};
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope<'a> {
+    Monitor(&'a ActiveMonitor),
+    Switchable,
+    Whole,
+}
+
+impl Scope<'_> {
+    fn row(self, file_drag: bool) -> String {
+        match self {
+            Self::Monitor(monitor) => picker_ui::monitor_choice(monitor),
+            Self::Switchable => {
+                "All displays  |  Switch between screens or see the whole desktop".into()
+            }
+            Self::Whole if file_drag => {
+                "Whole desktop  |  All screens in one view · Drag and drop files".into()
+            }
+            Self::Whole => "Whole desktop  |  One combined view only".into(),
+        }
+    }
+
+    // Only an explicit Whole selection omits the display argument.
+    // A single named monitor stays scoped even if it fills the desktop.
+    pub(super) fn host_arg(self, monitors: &[ActiveMonitor]) -> RemoteResult<Option<String>> {
+        match self {
+            Self::Monitor(monitor) => Ok(Some(format!("--monitor={}", monitor.name))),
+            Self::Switchable => {
+                crate::all_monitor_grants(
+                    &CaptureArea::Root,
+                    monitors.iter().map(|m| m.name.clone()).collect(),
+                )?;
+                Ok(Some("--share-all-monitors".into()))
+            }
+            Self::Whole => Ok(None),
+        }
+    }
+}
+
+fn initial_scopes(monitors: &[ActiveMonitor], persistent: bool, file_drag: bool) -> Vec<Scope<'_>> {
+    let mut choices: Vec<_> = monitors.iter().map(Scope::Monitor).collect();
+    if !persistent && (monitors.len() > 1 || (monitors.len() == 1 && file_drag)) {
+        choices.push(Scope::Whole);
+    }
+    // Preserve the existing Home (first screen) and End (switchable)
+    // shortcuts when several screens are connected.
+    if monitors.len() > 1 {
+        choices.push(Scope::Switchable);
+    }
+    choices
+}
+
+pub(super) fn choose_for_share(
+    monitors: &[ActiveMonitor],
+    persistent: bool,
+    file_drag: bool,
+) -> RemoteResult<Option<Scope<'_>>> {
+    let choices = initial_scopes(monitors, persistent, file_drag);
+    match choices.as_slice() {
+        [] => Err(invalid_input("No active displays to share.").into()),
+        [only] => Ok(Some(*only)),
+        _ => {
+            let rows: Vec<_> = choices.iter().map(|s| s.row(file_drag)).collect();
+            Ok(picker_ui::choose("Choose what to share", &rows)?
+                .and_then(|i| choices.get(i).copied()))
+        }
+    }
+}
 
 pub(crate) fn available() -> bool {
     unit_path().is_ok_and(|unit| unit.is_file())
@@ -134,31 +202,28 @@ pub(crate) fn choose() -> RemoteResult<()> {
     }
     let (mut updated, policy) = without_displays(&args)?;
     let monitors = active_monitors(None)?;
-    let mut rows = vec![
-        format!("Keep current sharing settings  |  {policy}"),
-        "All displays  |  Switch between screens or see the whole desktop".to_owned(),
-        "Whole desktop  |  One combined view only".to_owned(),
-    ];
-    rows.extend(monitors.iter().map(picker_ui::monitor_choice));
+    let mut choices = vec![Scope::Switchable, Scope::Whole];
+    choices.extend(monitors.iter().map(Scope::Monitor));
+    let mut rows = vec![format!("Keep current sharing settings  |  {policy}")];
+    rows.extend(choices.iter().map(|s| s.row(false)));
     let Some(choice) = picker_ui::choose("Shared displays", &rows)? else {
         return Ok(());
     };
+    let Some(choice) = choice.checked_sub(1).and_then(|i| choices.get(i)).copied() else {
+        return Ok(());
+    };
+    updated.extend(choice.host_arg(&monitors)?);
     let scope = match choice {
-        0 => return Ok(()),
-        1 => {
-            crate::all_monitor_grants(
-                &jwm::remote::x11_capture::CaptureArea::Root,
-                monitors.iter().map(|m| m.name.clone()).collect(),
-            )?;
-            updated.push("--share-all-monitors".into());
+        Scope::Switchable => {
             "Share all screens and the combined desktop. Detect screens at each host start."
                 .to_owned()
         }
-        2 => "The entire desktop, including all monitors, in one view.".to_owned(),
-        index => {
-            let name = &monitors[index - 3].name;
-            updated.push(format!("--monitor={name}"));
-            format!("Only {name}. Sharing will be unavailable if it is disconnected.")
+        Scope::Whole => "The entire desktop, including all monitors, in one view.".to_owned(),
+        Scope::Monitor(monitor) => {
+            format!(
+                "Only {}. Sharing will be unavailable if it is disconnected.",
+                monitor.name
+            )
         }
     };
     let executable = crate::child::installed_executable()?;
@@ -202,6 +267,42 @@ pub(crate) fn choose() -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_desktop_requires_an_explicit_foreground_choice() {
+        let monitor = |name: &str| ActiveMonitor {
+            name: name.into(),
+            primary: false,
+            origin: (0, 0),
+            size: (800, 600),
+        };
+        let screens = [monitor("DP-1"), monitor("DP-2")];
+        let one = &screens[..1];
+        let a = Scope::Monitor(&screens[0]);
+        let b = Scope::Monitor(&screens[1]);
+        assert!(initial_scopes(&[], false, true).is_empty());
+        assert_eq!(initial_scopes(one, false, false), [a]);
+        assert_eq!(initial_scopes(one, true, true), [a]);
+        assert_eq!(initial_scopes(one, false, true), [a, Scope::Whole]);
+        assert_eq!(
+            initial_scopes(&screens, true, true),
+            [a, b, Scope::Switchable]
+        );
+        for drag in [true, false] {
+            assert_eq!(
+                initial_scopes(&screens, false, drag),
+                [a, b, Scope::Whole, Scope::Switchable]
+            );
+        }
+        assert_eq!(a.host_arg(one).unwrap().as_deref(), Some("--monitor=DP-1"));
+        assert_eq!(
+            Scope::Switchable.host_arg(&screens).unwrap().as_deref(),
+            Some("--share-all-monitors")
+        );
+        assert_eq!(Scope::Whole.host_arg(&screens).unwrap(), None);
+        assert!(Scope::Whole.row(true).contains("Drag and drop files"));
+        assert!(!Scope::Whole.row(false).contains("Drag and drop files"));
+    }
     #[test]
     fn only_generated_units_can_be_changed_and_unrelated_options_survive() {
         let args = [

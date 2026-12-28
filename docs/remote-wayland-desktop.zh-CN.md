@@ -200,6 +200,18 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 
 ### 在两个桌面之间拖放文件
 
+已加入中继的电脑可以直接从菜单开始一次共享。
+
+1. 被控端按 **Super+R → Ctrl+J**，选择 **Share this desktop → Share one session… → Customize…**。
+   打开 **Input**，在 **Clipboard…** 中选 **Text, images and files** 和允许的方向。
+2. 选择 **Continue… → Whole desktop**。多屏时所有屏幕会合在一个固定画面中。
+   默认仍只选一块屏幕。选 **Only …** 或可切屏的 **All displays** 时，
+   可以按授权方向复制粘贴文件，不能拖放。设置了 `JWM_REMOTE_DRAG_FILES=0` 也会停用拖放。
+3. 核对共享范围和方向，选择 **Share**。Wayland 被控端还要在本机按
+   **Ctrl+Shift+F12** 确认，按 **Esc** 可拒绝。
+4. 控制端选中连接，按 **F2 → Clipboard…**，设置文件传输和对应方向后再连接。
+   这项设置会保存，双方都允许的方向才会生效。
+
 被控端共享固定的完整桌面，双方允许指针控制和向被控端发送文件时，原生查看器标题会显示
 **Drag files to host**。把文件或文件夹拖到远端文件管理器里松手即可复制。
 停在画面上、松手时落在黑边、来源标记为私密或仅允许移动时，查看器不会读取文件列表。

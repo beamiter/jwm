@@ -216,6 +216,23 @@ pub(super) struct Surface {
     queue: EventQueue<State>,
     state: State,
     size: (u16, u16),
+    available: (u16, u16),
+}
+
+// Keep the stop control clear of the compositor's permission prompt.
+// It docks to the top by default, or grows up from a bottom bar.
+fn strip_placement(
+    available: (u16, u16),
+    size: (u16, u16),
+    bottom_bar: bool,
+) -> (Anchor, i32, i32, i32) {
+    let right = available.0.saturating_sub(size.0).min(16).into();
+    let gap = available.1.saturating_sub(size.1).min(40).into();
+    if bottom_bar {
+        (Anchor::Top | Anchor::Right, gap, right, 0)
+    } else {
+        (Anchor::Bottom | Anchor::Right, 0, right, gap)
+    }
 }
 
 impl Surface {
@@ -227,6 +244,7 @@ impl Surface {
             queue,
             state: State::default(),
             size: (0, 0),
+            available: (0, 0),
         };
         window
             .conn
@@ -243,6 +261,7 @@ impl Surface {
         // configure measures its available area without mapping a covering
         // buffer or claiming the seat.
         let available = window.create_panel(false)?;
+        window.available = available;
         let (w, h) = layout(available.0, available.1)?;
         window.size = (u16::try_from(w)?, u16::try_from(h)?);
         let panel = window.state.panel.as_ref().unwrap();
@@ -267,9 +286,15 @@ impl Surface {
             (),
         );
         if strip {
+            use crate::config::Config;
+            let bottom_bar = Config::load_from_file(Config::resolve_load_path()).is_ok_and(|c| {
+                c.show_bar() && c.status_bar_position() == xbar_core::placement::BarEdge::Bottom
+            });
+            let (anchor, top, right, bottom) =
+                strip_placement(self.available, self.size, bottom_bar);
             role.set_size(self.size.0.into(), self.size.1.into());
-            role.set_anchor(Anchor::Top | Anchor::Right);
-            role.set_margin(40, 16, 0, 0);
+            role.set_anchor(anchor);
+            role.set_margin(top, right, bottom, 0);
         } else {
             role.set_size(0, 0);
             role.set_anchor(Anchor::Top | Anchor::Right | Anchor::Bottom | Anchor::Left);
@@ -718,6 +743,23 @@ impl Dispatch<ptr::WlPointer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_strip_faces_away_from_the_prompt_and_fits_compact_outputs() {
+        assert_eq!(
+            strip_placement((1024, 768), (386, 62), false),
+            (Anchor::Bottom | Anchor::Right, 0, 16, 40)
+        );
+        assert_eq!(
+            strip_placement((320, 240), (320, 62), true),
+            (Anchor::Top | Anchor::Right, 40, 0, 0)
+        );
+        assert_eq!(
+            strip_placement((394, 84), (386, 62), false),
+            (Anchor::Bottom | Anchor::Right, 0, 8, 22)
+        );
+    }
+
     #[test]
     fn native_dialog_keeps_launcher_chords_and_confirmation_local() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);

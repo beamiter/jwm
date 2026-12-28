@@ -2724,7 +2724,18 @@ click or hover mode so the pointer can leave. Version 3 of the local
 and pins the native target at the physical button release. The peer receives
 only a single-use token. A release in the letterbox stays inside the viewer.
 
-On a JWM Wayland host, start `host --wayland-desktop --once` with input
+For a desktop already joined to a relay, press **Super+R → Ctrl+J** on
+the host. Choose **Share this desktop → Share one session… → Customize…**.
+Enable **Input**, open **Clipboard…**, choose **Text, images and files**
+and the permitted direction, then **Continue… → Whole desktop**. Review
+the list and select **Share**. This fixed view includes every screen.
+The first screen remains selected by default. **Only …** and switchable
+**All displays** allow file copies within the clipboard grant but disable
+drag and drop. The local `JWM_REMOTE_DRAG_FILES=0` opt-out still applies.
+On the viewer, **F2 → Clipboard…** saves the permitted types and direction
+for future connections. Both sides must allow a transfer.
+
+For a command-line JWM Wayland host, start `host --wayland-desktop --once` with input
 and file clipboard permissions. Check the requested direction in the
 confirmation on the host. **Send and receive files by drag** enables both.
 Use `--clipboard-direction to-host` or `--clipboard-direction from-host`

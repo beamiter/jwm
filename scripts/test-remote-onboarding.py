@@ -237,6 +237,23 @@ exit 0
         accept('Share one session?')  # customization is not consent
         dialog('Remote Control')
         assert 'no host registered' in status()
+        # With keyboard/mouse and file copies enabled, even a single
+        # monitor can be shared as one fixed desktop. The extra choice
+        # must still lead to a separate, cancel-by-default review.
+        for screen in ('Home', 'End'):
+            setup()
+            accept('Share this desktop', 'Down')
+            accept('Desktop access', 'End')
+            # Toggling input reopens a dialog with the same title.
+            dialog('Sharing options')
+            send('key', '--delay', '200', 'Return', 'Down', 'Return')
+            accept('Share clipboard', 'End')
+            accept('Clipboard direction', 'End')
+            accept('Sharing options', 'End')
+            accept('Choose what to share', screen)
+            accept('Share one session?')
+            dialog('Remote Control')
+            assert 'no host registered' in status()
         once('Tab')
         strip = dialog('Desktop sharing')
         wait('waiting', lambda: 'host online (waiting' in status())

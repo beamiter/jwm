@@ -48,6 +48,7 @@ if [[ ${6:-} == remote-resize ]]; then
 elif [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
     cp -L "$binaries/jwm-remote" /usr/bin/{Xvfb,xdotool,xclip,curl,xev,xwininfo,xsetroot} root/usr/bin/
     if [[ $6 == remote ]]; then
+        install -m 644 "$(dirname "$0")/remote-share" root/remote-share
         cc -O2 -Wall "$(dirname "$0")/cursor-probe.c" -o root/usr/bin/cursor-probe -lX11
     fi
     # Per-run test identity, used only on the networkless guest loopback.

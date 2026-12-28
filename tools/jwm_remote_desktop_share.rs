@@ -1,10 +1,10 @@
 //! Explicit desktop sharing after enrollment. A one-session host belongs to the
 //! stop strip. Only a separate, confirmed choice can install a user service.
+use super::displays::Scope;
 use super::*;
 use crate::access_ui::{Clipboard, CopyPreset, Side};
 use crate::child::Foreground;
 use crate::phone::lock::LockGuard;
-use jwm::remote::x11_capture::CaptureArea;
 use std::process::Stdio;
 
 #[derive(Default)]
@@ -187,40 +187,25 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
         return Ok(());
     };
     let monitors = crate::desktop_monitors(wayland, None)?;
-    let choice = if monitors.len() == 1 {
-        0
-    } else {
-        let mut rows: Vec<_> = monitors.iter().map(picker_ui::monitor_choice).collect();
-        rows.push("All displays  |  Allow switching and a combined view".to_owned());
-        let Some(index) = picker_ui::choose("Choose what to share", &rows)? else {
-            return Ok(());
-        };
-        index
+    let files = clipboard.enabled && clipboard.mode == crate::ClipboardMode::All;
+    let drag = input && files && jwm::remote::capabilities::file_drag_enabled();
+    let Some(choice) = displays::choose_for_share(&monitors, persistent, drag)? else {
+        return Ok(());
     };
-    let (screen, scope) = if let Some(monitor) = monitors.get(choice) {
-        (
-            format!("--monitor={}", monitor.name),
-            format!("Only {}", monitor.name),
-        )
-    } else {
-        crate::all_monitor_grants(
-            &CaptureArea::Root,
-            monitors.iter().map(|m| m.name.clone()).collect(),
-        )?;
-        (
-            "--share-all-monitors".to_owned(),
-            "All displays at each start".to_owned(),
-        )
+    let scope = match choice {
+        Scope::Monitor(monitor) => format!("Only {}", monitor.name),
+        Scope::Switchable => "All displays with switching and a combined view".to_owned(),
+        Scope::Whole => "Whole desktop · All screens in one fixed view".to_owned(),
     };
     let mut args = vec![
         "--relay".to_owned(),
         target.as_str().to_owned(),
-        screen,
         "--relay-key-file".to_owned(),
         path_arg(&relay)?,
         "--key-file".to_owned(),
         path_arg(&desktop)?,
     ];
+    args.extend(choice.host_arg(&monitors)?);
     if wayland {
         args.push("--wayland-desktop".to_owned());
     }
@@ -257,6 +242,17 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
         clipboard.summary(Side::Desktop),
         target.as_str()
     );
+    if files {
+        message.push_str(if drag && choice == Scope::Whole {
+            match clipboard.direction {
+                crate::ClipboardDirection::Both => "\nDrag files in both directions.",
+                crate::ClipboardDirection::ToHost => "\nAccept files dragged from the viewer only.",
+                crate::ClipboardDirection::FromHost => "\nDrag files to the viewer only.",
+            }
+        } else {
+            "\nFiles can only be copied and pasted. Drag and drop is off."
+        });
+    }
     if audio {
         message.push_str("\nAllow listening to system output from all apps, including calls.");
     }

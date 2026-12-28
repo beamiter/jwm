@@ -144,25 +144,32 @@ impl Share {
     }
 
     fn summary(&self) -> String {
-        let mut parts = vec![if self.flags & INPUT != 0 {
-            "Keys + mouse"
-        } else {
-            "View only"
-        }];
-        if self.flags & CLIPBOARD != 0 {
-            parts.push("Clipboard");
-        }
-        match (self.flags & FILE_DROP != 0, self.flags & FILE_SEND != 0) {
-            (true, true) => parts.push("Send and receive files by drag"),
-            (true, false) => parts.push("Receive files by drag"),
-            (false, true) => parts.push("Send files by drag"),
-            (false, false) => {}
-        }
-        if self.flags & AUDIO != 0 {
-            parts.push("Audio");
-        }
-        parts.join(" / ")
+        permission_summary(self.flags)
     }
+}
+
+// One line for the session, one for the direction of file drags and
+// one reserved for the physical approval / stop keys. Toasts don't wrap.
+fn permission_summary(flags: u32) -> String {
+    let mut parts = vec![if flags & INPUT != 0 {
+        "Keys + mouse"
+    } else {
+        "View only"
+    }];
+    if flags & CLIPBOARD != 0 {
+        parts.push("Clipboard");
+    }
+    if flags & AUDIO != 0 {
+        parts.push("Audio");
+    }
+    let mut summary = parts.join(" / ");
+    summary.push_str(match (flags & FILE_DROP != 0, flags & FILE_SEND != 0) {
+        (true, true) => "\nSend and receive files by drag",
+        (true, false) => "\nReceive files by drag",
+        (false, true) => "\nSend files by drag",
+        (false, false) => "",
+    });
+    summary
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -663,6 +670,22 @@ mod change_tests {
     use super::super::image_copy_capture::wire_test_client::{Client, Server, test_output};
     use super::*;
     use crate::remote_desktop_protocol::WATCH_VERSION;
+
+    #[test]
+    fn approval_keeps_each_drag_direction_and_space_for_the_shortcut() {
+        assert_eq!(permission_summary(0), "View only");
+        for (flags, direction) in [
+            (FILE_DROP, "Receive files by drag"),
+            (FILE_SEND, "Send files by drag"),
+            (FILE_DROP | FILE_SEND, "Send and receive files by drag"),
+        ] {
+            let summary = permission_summary(INPUT | CLIPBOARD | AUDIO | flags);
+            assert_eq!(
+                summary,
+                format!("Keys + mouse / Clipboard / Audio\n{direction}")
+            );
+        }
+    }
 
     fn events(server: &mut Server, client: &mut Client, id: u32) -> Vec<(u16, Vec<u32>)> {
         server.roundtrip();

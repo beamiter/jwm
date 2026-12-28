@@ -1,0 +1,87 @@
+# Sourced from /remote only inside the disposable single-head guest.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+# One-shot sharing via the native menu. Private guest-only keys and a
+# loopback relay let a real X11 viewer negotiate the fixed desktop.
+(
+testdir=/root/desktop-choice
+mkdir -p "$testdir/jwm/remote"
+chmod 700 "$testdir/jwm/remote"
+keys="$testdir/jwm/remote"
+jwm-remote keygen --output "$keys/relay.key" >/tmp/relaygen 2>&1
+jwm-remote keygen --output "$keys/desktop.key" >/tmp/desktopgen 2>&1
+printf 'address = "127.0.0.1:45275"\nid = "test-ui"\n' >"$keys/relay.toml"
+chmod 600 "$keys/relay.toml"
+jwm-remote relay --listen 127.0.0.1:45275 --relay-key-file "$keys/relay.key" >/relay.log 2>&1 &
+relaypid=$!
+wait_log /relay.log 'relay listening on ' "$relaypid"
+: > /remote-events
+XDG_CONFIG_HOME="$testdir" jwm-remote pick >/hub.log 2>&1 &
+hub=$!
+wait_for_dialog "$hub"
+sleep .45
+step remote_setup
+step key_ret
+sleep 1
+# Share one session, Customize, input, all file copies, both ways.
+step key_down
+step key_ret
+sleep .4
+step key_end
+step key_ret
+sleep .4
+step key_ret
+step key_down
+step key_ret
+sleep .4
+step key_end
+step key_ret
+sleep .4
+step key_end
+step key_ret
+sleep .4
+step key_end
+step key_ret
+sleep .5
+step sharing_choose
+step remote_choose_whole
+step client_click
+sleep .5
+step sharing_review
+step key_tab
+step key_ret
+sleep 2
+step sharing_request
+status() { XDG_CONFIG_HOME="$testdir" jwm-remote doctor --relay test-ui 2>&1; }
+status | grep -q 'no host registered'
+step remote_approve
+sleep 1
+step sharing_active
+i=0
+while ! status | grep -q 'host online (waiting'; do
+    i=$((i+1))
+    [ "$i" -lt 18 ] || { echo "Missing registered share"; exit 1; }
+    sleep .15
+done
+DISPLAY=:92 XDG_CONFIG_HOME="$testdir" jwm-remote connect --relay test-ui --key-file "$keys/desktop.key" \
+    --display :92 --window-size 960x640 --grab-input --seamless-input=click --clipboard --clipboard-mode all \
+    --stats-json >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'native X11 file drag enabled' "$viewer"
+wait_log /viewer.log '"acked":[1-9]' "$viewer"
+report sharing_acks grep -m1 '"acked":[1-9]' /viewer.log
+# The strip stays clickable, without taking focus from the application.
+step key_d
+wait_log /remote-events ' 32 Value(Released)' "$probe"
+step remote_stop_strip
+step client_click
+wait_exit "$viewer"
+sleep 1
+status | grep -q 'no host registered'
+step key_esc
+wait_exit "$hub"
+wait "$hub"
+kill "$relaypid"
+wait "$relaypid" || :
+step back
+)
+echo "Native menu desktop share stopped by the local pointer"
