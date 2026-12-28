@@ -2596,7 +2596,7 @@ impl Viewer {
             .chain(shortcut)
             .chain(presentation)
             .chain(self.click_edge_deadline)
-            .chain(self.display_menu.as_ref().and_then(|menu| menu.hide_at))
+            .chain(self.display_menu.as_ref().and_then(|menu| menu.deadline()))
             .min()
     }
 

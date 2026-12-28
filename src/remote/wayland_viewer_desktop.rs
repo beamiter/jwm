@@ -7,6 +7,8 @@ use super::{
 };
 use crate::remote::{
     client::ClientOptions,
+    display_menu::{Action as MenuAction, DisplayMenu, Input as MenuInput},
+    source_session::SourceId,
     viewer_backend::SeamlessInput,
     wayland_io::{clipboard_target, read_keymap},
     x11_keymap::{KeymapTable, NativeKeymap},
@@ -129,6 +131,9 @@ fn has_local_release(map: &NativeKeymap, escape: u32) -> bool {
 
 #[derive(Default)]
 pub(super) struct Desktop {
+    pub(super) menu: Option<DisplayMenu>,
+    pub(super) overlay: Option<super::display_menu::Overlay>,
+    pub(super) choice: Option<SourceId>,
     device: Option<wl_seat::WlSeat>,
     keyboard: Option<kb::WlKeyboard>,
     pointer: Option<ptr::WlPointer>,
@@ -236,6 +241,7 @@ impl Desktop {
     pub(super) fn invalidate(&mut self) {
         self.release();
         self.invalidate_events();
+        self.hide_menu();
         self.presented = None;
     }
 
@@ -248,6 +254,9 @@ impl Desktop {
         self.position = None;
         self.pointer_serial = None;
         self.cursor_hidden = false;
+        self.menu = None;
+        self.overlay = None;
+        self.choice = None;
         self.surface = None;
         self.title = None;
     }
@@ -287,6 +296,49 @@ impl Desktop {
         Some((x, y))
     }
 
+    pub(super) fn menu_deadline(&self) -> Option<Instant> {
+        self.menu.as_ref()?.hide_at
+    }
+
+    fn hide_menu(&mut self) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.hide();
+        }
+    }
+
+    fn menu_pointer(&self) -> bool {
+        self.menu.as_ref().is_some_and(DisplayMenu::owns_pointer)
+    }
+
+    // Keep UI presses on this side of the connection. A display choice
+    // enters the existing selection path only after releasing held input.
+    fn menu_input(&mut self, input: MenuInput) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        if self.presented.is_none() {
+            return false;
+        }
+        let action = menu.event(input, !self.buttons.is_empty());
+        match action {
+            MenuAction::Pass => return false,
+            MenuAction::Consume => {}
+            MenuAction::Release => {
+                self.ungrab(false);
+            }
+            MenuAction::Cycle | MenuAction::Select(_) if self.cycle => {
+                self.ungrab(false);
+                self.invalidate();
+                if let MenuAction::Select(id) = action {
+                    self.choice = Some(id);
+                }
+                self.push(ViewerEvent::CycleSource);
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn update_cursor(&mut self) {
         let (Some(cursor), Some(pointer), Some(serial)) =
             (&self.cursor, &self.pointer, self.pointer_serial)
@@ -296,7 +348,10 @@ impl Desktop {
         // The desktop stream includes the host cursor. Hide our local
         // cursor only while forwarding inside the painted image. If the
         // compositor lacks the restore protocol, keep the local cursor.
-        let hide = self.pointer_enabled && self.grab.ready() && self.point().is_some();
+        let hide = self.pointer_enabled
+            && self.grab.ready()
+            && self.point().is_some()
+            && !self.menu_pointer();
         if hide != self.cursor_hidden {
             if hide {
                 pointer.set_cursor(serial, None, 0, 0);
@@ -309,6 +364,7 @@ impl Desktop {
 
     fn grab(&mut self, qh: &QueueHandle<State>, clicked: bool) {
         if !self.grab.requested
+            || self.menu_pointer()
             || self.grab.inhibitor.is_some()
             || !self.admitted
             || self.presented.is_none()
@@ -343,6 +399,9 @@ impl Desktop {
 
     fn motion(&mut self, x: f64, y: f64, qh: &QueueHandle<State>) {
         self.position = Some((x, y));
+        if self.menu_input(MenuInput::Motion(x.floor() as i16, y.floor() as i16)) {
+            return;
+        }
         let Some((x, y)) = self.point() else {
             if self.grab.seamless.is_some() {
                 self.ungrab(false);
@@ -356,6 +415,17 @@ impl Desktop {
     }
 
     fn button(&mut self, button: u8, pressed: bool, qh: &QueueHandle<State>) {
+        if let Some((x, y)) = self.position {
+            let (x, y) = (x.floor() as i16, y.floor() as i16);
+            let input = if pressed {
+                MenuInput::Press(button, x, y)
+            } else {
+                MenuInput::Release(button, x, y)
+            };
+            if self.menu_input(input) {
+                return;
+            }
+        }
         if !self.pointer_enabled {
             if pressed && self.negotiated.is_some() && self.point().is_some() {
                 self.grab(qh, true);
@@ -386,6 +456,15 @@ impl Desktop {
 
     fn scroll(&mut self) {
         let detents = self.axes.finish();
+        if self.menu_pointer() {
+            if let Some((x, y)) = self.position {
+                let button = if detents[0] > 0 { 5 } else { 4 };
+                for _ in 0..detents[0].abs() {
+                    self.menu_input(MenuInput::Press(button, x.floor() as i16, y.floor() as i16));
+                }
+            }
+            return;
+        }
         let Some((x, y)) = self.point() else {
             return;
         };
@@ -416,8 +495,8 @@ impl Desktop {
             return false;
         };
         let symbol = map.symbols.get(usize::from(code - 8) * 4);
-        let toggle = self.toggle && symbol == Some(&xkbcommon::xkb::keysyms::KEY_r);
-        if !toggle && symbol != Some(&self.escape) {
+        let is_r = symbol == Some(&xkbcommon::xkb::keysyms::KEY_r);
+        if !is_r && symbol != Some(&self.escape) {
             return false;
         }
         let stride = map.modifiers.len() / 8;
@@ -429,15 +508,23 @@ impl Desktop {
         if !held(6) || held(5) || held(7) {
             return false;
         }
-        if toggle && !held(2) && !held(3) {
+        if is_r && !held(2) && !held(3) {
             if held(0) {
+                if self.menu.is_some() {
+                    return self.menu_input(MenuInput::Next);
+                }
+                if !self.toggle {
+                    return false;
+                }
                 if self.cycle {
                     self.ungrab(false);
                     self.invalidate();
                     self.push(ViewerEvent::CycleSource);
                 }
-            } else {
+            } else if self.toggle {
                 self.closing = true;
+            } else {
+                return false;
             }
             return true;
         }
@@ -451,10 +538,14 @@ impl Desktop {
                 self.push(ViewerEvent::CycleSource);
             }
             (false, true) if self.clipboard => {
+                self.hide_menu();
                 self.release();
                 self.push(ViewerEvent::NarrowClipboard);
             }
-            (false, false) if self.grab.requested => self.ungrab(true),
+            (false, false) if self.grab.requested => {
+                self.hide_menu();
+                self.ungrab(true);
+            }
             _ => return false,
         }
         true
@@ -478,7 +569,20 @@ impl Desktop {
         if !self.keys_on_enter.is_empty()
             || !self.local_keys.insert(code)
             || self.local_shortcut(code)
-            || !self.admitted
+        {
+            return;
+        }
+        if self.menu.as_ref().is_some_and(DisplayMenu::is_open) {
+            let symbol = self
+                .local_map
+                .as_ref()
+                .and_then(|map| map.symbols.get(usize::from(code - 8) * 4))
+                .copied()
+                .unwrap_or_default();
+            self.menu_input(MenuInput::Key(symbol, true));
+            return;
+        }
+        if !self.admitted
             || self.presented.is_none()
             || !self.grab.ready()
             || !self
@@ -606,6 +710,7 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
             }
             kb::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
                 d.focused = false;
+                d.hide_menu();
                 d.ungrab(false);
                 d.local_keys.clear();
                 d.keys_on_enter.clear();
@@ -661,6 +766,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 d.motion(surface_x, surface_y, qh);
             }
             ptr::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
+                d.menu_input(MenuInput::Leave);
                 d.position = None;
                 d.pointer_serial = None;
                 d.cursor_hidden = false;

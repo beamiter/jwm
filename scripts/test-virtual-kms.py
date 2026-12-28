@@ -38,6 +38,7 @@ REMOTE_CHORDS = {
     "remote_cycle": ("ctrl", "meta_l", "shift", "f12"),
     "remote_restrict": ("ctrl", "meta_l", "alt", "f12"),
     "remote_next": ("meta_l", "shift", "r"),
+    "remote_open": ("meta_l", "r"),
     "remote_close": ("meta_l", "r"),
 }
 TRIPLE_CURSOR = {
@@ -158,7 +159,7 @@ class Console:
 
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
-                     "back": (230, 320), "hide": (600, 280)}
+                     "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66)}
         if label in ("chord_open", "chord_commit"):
             # One QMP request, with no frame or IPC round trip between keys.
             keys = ("f9", "a") if label == "chord_open" else ("ret", "b")
@@ -169,6 +170,11 @@ class Console:
             self.drag("right", (220, 200), (358, 284))
         elif label == "drag_move":
             self.drag("left", (460, 338), (367, 273))
+        elif label == "remote_menu":
+            self.move(512, 10)
+            time.sleep(.2)
+            self.move(512, 24)
+            self.step("client_click")
         elif label == "client_click":
             self.button("left", True)
             time.sleep(.12)
@@ -372,20 +378,31 @@ def validate_remote_pair(dest):
     for code in ("30", "46"):
         edges = [e[4] for e in events if e[0] == "key" and e[3] == code]
         require(edges == ["Value(Pressed)", "Value(Released)"], f"native pair lost key {code}")
-    require(not any(e[0] == "key" and e[3] in ("88", "19") for e in events), "display shortcut forwarded")
+    require(not any(e[0] == "key" and e[3] in ("88", "19", "107", "28") for e in events),
+            "display shortcut or local menu key forwarded")
+    require(not any(e[0] == "motion" and 460 < float(e[1]) < 560 and float(e[2]) < 100 for e in events),
+            "local menu pointer forwarded to host")
     require(any(e[0] == "axis" and "Vertical" in e[1] and float(e[2]) > 0 for e in events),
             "native pair lost scroll")
-    for label in ("first", "second", "whole", "return"):
+    for label in ("first", "second", "whole", "return", "menu_whole", "menu_return"):
         with Image.open(dest / f"viewer/pair_{label}.png") as raw:
             rgb = raw.convert("RGB")
             for x in (256, 768):
                 pixel = rgb.getpixel((x, 420))
-                if label == "second" or (label == "whole" and x > 512):
+                if label == "second" or (label in ("whole", "menu_whole") and x > 512):
                     require(max(abs(a - b) for a, b in zip(pixel, BACKGROUND)) < 18,
                             f"missing second screen in {label}: {pixel}")
                 else:
                     require(pixel[2] > 150 and max(pixel[:2]) < 65, f"missing blue probe in {label}: {pixel}")
-    return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=3, revoked=True)
+    with Image.open(dest / "viewer/pair_menu.png") as frame:
+        # Rows fill the top center of the local window, with untouched
+        # blue video on either side. Ignore text, the cursor and the header.
+        area = frame.convert("RGB").crop((355, 60, 660, 146))
+        painted = sum(count for count, color in area.getcolors(area.width * area.height)
+                      if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
+        require(painted > area.width * area.height * .75, "native display menu not drawn")
+    return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
+                display_menu=dict(keyboard=True, pointer=True), revoked=True)
 
 
 def delivered_rows(status, label, names, disabled_rates=None):

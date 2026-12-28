@@ -93,17 +93,25 @@ class DesktopTests(unittest.TestCase):
             events += self.remote_edges("key", 30) + self.remote_edges("key", 46)
             trace = path / "host/pair_events.json"
             KMS.save(trace, events)
-            for label in ("first", "second", "whole", "return"):
+            for label in ("first", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
-                if label in ("second", "whole"):
-                    frame.paste(KMS.BACKGROUND, (512 if label == "whole" else 0, 0, 1024, 768))
+                if label in ("second", "whole", "menu_whole"):
+                    frame.paste(KMS.BACKGROUND, (0 if label == "second" else 512, 0, 1024, 768))
                 frame.save(path / f"viewer/pair_{label}.png")
-            self.assertEqual(KMS.validate_remote_pair(path)["switches"], 3)
-            for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88)]:
+            panel = frame.copy()
+            panel.paste("white", (340, 8, 685, 185))
+            panel.save(path / "viewer/pair_menu.png")
+            self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
+            for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88),
+                        events + self.remote_edges("key", 28), events + [["motion", "512", "15"]]]:
                 KMS.save(trace, bad)
                 with self.assertRaises(RuntimeError):
                     KMS.validate_remote_pair(path)
             KMS.save(trace, events)
+            frame.save(path / "viewer/pair_menu.png")
+            with self.assertRaisesRegex(RuntimeError, "menu not drawn"):
+                KMS.validate_remote_pair(path)
+            panel.save(path / "viewer/pair_menu.png")
             frame.save(path / "viewer/pair_whole.png")
             with self.assertRaisesRegex(RuntimeError, "missing second screen"):
                 KMS.validate_remote_pair(path)

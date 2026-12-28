@@ -77,7 +77,7 @@ the native viewer can connect to either X11 backend. The command line
 defaults to X11. The picker chooses a native window on a compatible JWM
 Wayland desktop unless the profile requests X11 display or placement.
 
-Open **Remote Control** or run `jwm-remote pick` to search devices, join a
+Press **Super+R** or run `jwm-remote pick` to search devices, join a
 desktop or start a phone share. The hub and setup dialogs use JWM's Wayland
 layer shell without `DISPLAY`. The phone invitation (`phone --gui`) is
 removed before streaming. Its replacement Stop button leaves keyboard
@@ -90,7 +90,8 @@ in the hub using the local clipboard.
   Lock, VT switch and changes to an approved output end the grant.
 - Use `--monitor NAME` or `--region=WIDTHxHEIGHT+X+Y` for a single view.
   With `--share-all-monitors`, press **Ctrl+Super+Shift+F12** to cycle the
-  authorized outputs and the combined desktop. Keyboard input follows the
+  authorized outputs and the combined desktop. To pick a specific display,
+  move to the viewer's top center and click **Displays**. Keyboard input follows the
   focused application. Cropping the image does not isolate keys or clipboard.
 - Click the displayed frame to control it. **Ctrl+Super+F12** releases
   input. **Ctrl+Super+Alt+F12** successively disables files, images and
@@ -2315,8 +2316,9 @@ fixed at host startup. Restart the host after attaching or removing displays.
 Whole desktop includes every screen in the root. Use a single named grant
 to restrict access. No change to a relay server is needed.
 
-In a standalone X11 viewer, move to the **top center** edge and click
-**Displays**. Choose a row or use ↑ and ↓ followed by Enter. Esc dismisses
+In the standalone X11 or native Wayland desktop viewer, move to the **top
+center** edge and click **Displays**. Choose a row or use ↑ and ↓ followed
+by Enter. Home and End jump to the first and last rows. Esc dismisses
 the menu. **Super+Shift+R** cycles views in the focused window. Holding
 this shortcut or **Ctrl+Super+Shift+F12** switches only once. Switching
 releases held input and waits for the selected image. Click the image to
@@ -3565,7 +3567,7 @@ still require separate acceptance evidence.
 Choose [**Share with phone…**](#share-from-the-desktop) to pair a browser.
 See [Multiple displays](#multiple-displays-over-a-relay) to share or switch screens.
 
-On JWM X11, press **Super+R** to open **Remote Control**. JWM keeps
+On JWM X11 and Wayland, press **Super+R** to open **Remote Control**. JWM keeps
 existing bindings and chord leaders, including shortcuts to a particular
 viewer or to the hub. You can also use the launcher (**Alt+R**), the Shell
 Hub (**Alt+F10**, then **R**) or run `jwm-remote pick`.

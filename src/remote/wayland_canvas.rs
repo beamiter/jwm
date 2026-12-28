@@ -31,13 +31,78 @@ struct Buffer {
     file: File,
     object: wl_buffer::WlBuffer,
     busy: bool,
+    size: (u16, u16),
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.object.destroy();
+    }
+}
+
+/// Two bounded SHM slots, also used by the in-viewer display menu.
+/// Keep each buffer immutable until the compositor releases it.
+#[derive(Default)]
+pub(super) struct CanvasBuffers(Vec<Buffer>);
+
+impl CanvasBuffers {
+    pub(super) fn available(&self) -> bool {
+        self.0.len() < 2 || self.0.iter().any(|slot| !slot.busy)
+    }
+
+    pub(super) fn release(&mut self, object: &wl_buffer::WlBuffer) {
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.object == *object) {
+            slot.busy = false;
+        }
+    }
+
+    pub(super) fn present<D>(
+        &mut self,
+        canvas: &Canvas<'_>,
+        surface: &wl_surface::WlSurface,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+    ) -> RemoteResult<()>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
+        let size = (u16::try_from(canvas.width)?, u16::try_from(canvas.height)?);
+        self.0.retain(|slot| slot.busy || slot.size == size);
+        let slot = if let Some(i) = self.0.iter().position(|slot| !slot.busy) {
+            i
+        } else {
+            if self.0.len() >= 2 {
+                return Err("Wayland dialog buffers still busy".into());
+            }
+            let (file, object) = allocate_xrgb(shm, qh, size)?;
+            self.0.push(Buffer {
+                file,
+                object,
+                size,
+                busy: false,
+            });
+            self.0.len() - 1
+        };
+        let buffer = &mut self.0[slot];
+        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
+        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
+            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
+        }
+        buffer.file.write_all_at(&pixels, 0)?;
+        surface.attach(Some(&buffer.object), 0, 0);
+        surface.damage_buffer(0, 0, size.0.into(), size.1.into());
+        buffer.busy = true;
+        surface.commit();
+
+        Ok(())
+    }
 }
 
 struct Panel {
     surface: wl_surface::WlSurface,
     role: ZwlrLayerSurfaceV1,
     configured: Option<(u32, u32)>,
-    buffers: Vec<Buffer>,
+    buffers: CanvasBuffers,
 }
 
 #[derive(Default)]
@@ -192,7 +257,7 @@ impl Surface {
             surface,
             role,
             configured: None,
-            buffers: Vec::new(),
+            buffers: CanvasBuffers::default(),
         });
         self.wait(|s| s.panel.as_ref().unwrap().configured.is_some())?;
         let (w, h) = self.state.panel.as_ref().unwrap().configured.unwrap();
@@ -238,9 +303,6 @@ impl Surface {
         if let Some(panel) = self.state.panel.take() {
             panel.role.destroy();
             panel.surface.destroy();
-            for buffer in panel.buffers {
-                buffer.object.destroy();
-            }
         }
         self.state.focused = false;
         self.state.position = None;
@@ -297,35 +359,14 @@ impl Window for Surface {
         if self.state.panel.is_none() {
             return Err("Wayland dialog is no longer visible".into());
         }
-        self.wait(|s| {
-            let slots = &s.panel.as_ref().unwrap().buffers;
-            slots.len() < 2 || slots.iter().any(|b| !b.busy)
-        })?;
-        let qh = self.queue.handle();
+        self.wait(|s| s.panel.as_ref().unwrap().buffers.available())?;
         let panel = self.state.panel.as_mut().unwrap();
-        let slot = if let Some(i) = panel.buffers.iter().position(|b| !b.busy) {
-            i
-        } else {
-            let (file, object) = allocate_xrgb(self.state.shm.as_ref().unwrap(), &qh, self.size)?;
-            panel.buffers.push(Buffer {
-                file,
-                object,
-                busy: false,
-            });
-            panel.buffers.len() - 1
-        };
-        let buffer = &mut panel.buffers[slot];
-        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
-        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
-            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
-        }
-        buffer.file.write_all_at(&pixels, 0)?;
-        panel.surface.attach(Some(&buffer.object), 0, 0);
-        panel
-            .surface
-            .damage_buffer(0, 0, self.size.0.into(), self.size.1.into());
-        buffer.busy = true;
-        panel.surface.commit();
+        panel.buffers.present(
+            canvas,
+            &panel.surface,
+            self.state.shm.as_ref().unwrap(),
+            &self.queue.handle(),
+        )?;
         self.conn.flush()?;
         Ok(())
     }
@@ -445,12 +486,8 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let Some(buffer) = state
-            .panel
-            .as_mut()
-            .and_then(|p| p.buffers.iter_mut().find(|slot| slot.object == *object))
-        {
-            buffer.busy = false;
+        if let Some(panel) = &mut state.panel {
+            panel.buffers.release(object);
         }
     }
 }

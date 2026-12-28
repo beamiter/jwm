@@ -5199,15 +5199,26 @@ impl WaylandCompositor {
                 } else {
                     None
                 };
-                if presentation_drawn.is_some_and(|(_, interior)| {
-                    !unchanged_quad
-                        || !super::fbo_provenance::standard_quad_leaves_rect_visible(
-                            interior,
-                            (x, y, w, h),
-                            ring_extent,
-                        )
-                }) {
-                    presentation_drawn = None;
+                if let Some((candidate, interior)) = presentation_drawn {
+                    if !unchanged_quad {
+                        presentation_drawn = None;
+                    } else if !super::fbo_provenance::standard_quad_leaves_rect_visible(
+                        interior,
+                        (x, y, w, h),
+                        ring_extent,
+                    ) {
+                        // Menus and input-method candidates have independent
+                        // quads. Only certify a strip completely outside their
+                        // draw bounds, including a guard pixel at both edges.
+                        presentation_drawn =
+                            if is_auxiliary_window_id(win_id) && ring_extent.is_none() {
+                                let mut covered = super::fbo_provenance::OccludedRows::default();
+                                covered.include(draw_y, draw_h);
+                                covered.remaining(interior).map(|rect| (candidate, rect))
+                            } else {
+                                None
+                            };
+                    }
                 }
                 if let Some((candidate, radius)) = sampled {
                     presentation_drawn = candidate

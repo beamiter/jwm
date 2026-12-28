@@ -26,6 +26,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 mod damage;
 #[path = "wayland_viewer_desktop.rs"]
 mod desktop;
+#[path = "wayland_viewer_display_menu.rs"]
+mod display_menu;
 #[cfg(feature = "remote-h264")]
 #[path = "wayland_viewer_gpu.rs"]
 mod gpu;
@@ -1431,6 +1433,7 @@ impl WaylandViewer {
     pub(super) fn poll_events(&mut self) -> RemoteResult<Vec<ViewerEvent>> {
         self.pump()?;
         if self.state.desktop.is_some() {
+            self.paint_display_menu();
             self.desktop_title();
             // The transport loop writes ACKs after polling local events.
             // Keep this batch until the peer knows the newly drawn scope.
@@ -1865,6 +1868,7 @@ impl WaylandViewer {
                     .map(|change| change.started + TIMEOUT),
             )
             .chain(self.state.blocked_since.map(|at| at + TIMEOUT))
+            .chain(self.state.desktop.as_ref().and_then(|d| d.menu_deadline()))
             .min();
         let pending = match (pending, self.state.pointer.deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),

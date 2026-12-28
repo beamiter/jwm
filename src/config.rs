@@ -4111,10 +4111,18 @@ impl Config {
         self.available_fallback_keys([Self::default_desktop_shell_mode_key()])
     }
 
-    /// The hub needs X11. Leave existing direct viewers, user launchers and
-    /// chord leaders in charge of their shortcuts, including on upgrade.
+    /// Leave existing direct viewers, user launchers and chord leaders in
+    /// charge of their shortcuts, including on upgrade.
     pub fn remote_control_fallback_keys(&self) -> Vec<KeyConfig> {
-        if !cfg!(feature = "remote-x11") || get_backend_family() != BackendFamily::X11 {
+        self.remote_control_fallback_keys_for(get_backend_family())
+    }
+
+    fn remote_control_fallback_keys_for(&self, family: BackendFamily) -> Vec<KeyConfig> {
+        let native_hub = match family {
+            BackendFamily::X11 => cfg!(feature = "remote-x11"),
+            BackendFamily::Wayland => cfg!(feature = "remote-wayland"),
+        };
+        if !native_hub {
             return Vec::new();
         }
         let opens_hub = |key: &KeyConfig| {
@@ -8782,6 +8790,13 @@ mod tests {
     #[test]
     fn remote_control_fallback_keeps_explicit_bindings_and_leaders() {
         let mut config = Config::default();
+        let wayland = |config: &Config| {
+            config.remote_control_fallback_keys_for(super::BackendFamily::Wayland)
+        };
+        assert_eq!(
+            wayland(&config).len(),
+            usize::from(cfg!(feature = "remote-wayland"))
+        );
         let fallback = config.remote_control_fallback_keys().pop().unwrap();
         assert_eq!(fallback.modifier, ["Mod4"]);
         assert_eq!(fallback.key, "r");
@@ -8809,6 +8824,7 @@ mod tests {
         ]);
         config.inner.keybindings.keys.push(custom.clone());
         assert_eq!(has_hub(&config), 0);
+        assert!(wayland(&config).is_empty());
         config.inner.keybindings.keys.pop();
         custom.key = "F9".into();
         custom.argument = ArgumentConfig::StringVec(vec![
@@ -8818,10 +8834,12 @@ mod tests {
         ]);
         config.inner.keybindings.keys.push(custom);
         assert_eq!(has_hub(&config), 0);
+        assert!(wayland(&config).is_empty());
         config.inner.keybindings.keys.pop();
         config.inner.keybindings.chord.leader_modifier = fallback.modifier.clone();
         config.inner.keybindings.chord.leader_key = fallback.key.clone();
         assert_eq!(has_hub(&config), 0);
+        assert!(wayland(&config).is_empty());
         config.inner.keybindings.chord.leader_key = "F9".into();
         config.inner.keybindings.chord.bindings = vec![fallback];
         assert_eq!(has_hub(&config), 0);

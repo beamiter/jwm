@@ -97,6 +97,14 @@ step key_d
 wait_log /remote-events ' 32 Value(Released)' "$probe"
 ! grep -q ' 44 Value(Pressed)' /remote-events || exit 1
 echo "Native remote hub closed"
+# Exercise the desktop's own default shortcut and child environment too.
+: > /remote-events
+step remote_open
+wait_for_dialog "$wm"
+step key_esc
+wait_log /remote-events ' keyboard_enter ' "$probe"
+! grep -q ' 19 Value(Pressed)' /remote-events || exit 1
+echo "Native Remote Control shortcut returned to the application"
 start_share
 step remote_prompt
 step key_esc

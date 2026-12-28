@@ -6672,6 +6672,7 @@ impl Backend for UdevBackend {
         // Phase 1b: xdg menus and input method candidates use the same
         // surface tree import and logical crop as their hit-test geometry.
         let mut full_scene = std::mem::take(&mut self.scratch_full_scene);
+        let mut remote_display_menus = Vec::new();
         full_scene.clear();
         full_scene.extend_from_slice(scene);
         if let (Some(kms), Some(compositor)) = (&self.kms, &self.compositor) {
@@ -6702,6 +6703,17 @@ impl Backend for UdevBackend {
                 if let Some((update, placement)) = import(id, surface, rect, origin) {
                     tex_updates.push(update);
                     full_scene.insert(parent + 1, placement);
+                    // The viewer replaces its non-grabbing popup when the
+                    // display list expands. Its hit boxes stay in parent
+                    // coordinates, so neither popup can fade or zoom.
+                    if self
+                        .state
+                        .window_app_id
+                        .get(&owner)
+                        .is_some_and(|app| app == "jwm-remote-desktop")
+                    {
+                        remote_display_menus.push(id);
+                    }
                 }
             }
             let im_popups = self.state.im_popup_positions();
@@ -6774,6 +6786,8 @@ impl Backend for UdevBackend {
                         compositor.set_window_class(win_id, app_id, shell_layer);
                     } else if super::compositor::is_ime_popup_window_id(win_id) {
                         compositor.set_window_class(win_id, &self.state.im_popup_class, false);
+                    } else if remote_display_menus.contains(&win_id) {
+                        compositor.set_window_class(win_id, "jwm-remote-display-menu", false);
                     }
                     if self.state.x11_surfaces.contains_key(&wid) {
                         compositor.set_bounding_shape(win_id, self.state.bounding_shape(wid));

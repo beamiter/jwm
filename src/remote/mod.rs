@@ -41,6 +41,7 @@ mod connect_toggle;
 mod control_repair_wire;
 pub mod cursor;
 mod deadline;
+mod display_menu;
 mod downscale;
 pub mod engine;
 pub mod frame;

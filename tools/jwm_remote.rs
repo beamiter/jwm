@@ -1009,6 +1009,11 @@ enum ProfileAction {
 }
 
 fn main() -> std::process::ExitCode {
+    // The standalone helper also owns the hub, prompts and local viewer
+    // controls. Resolve the session theme before the first dialog opens.
+    if wayland_session() {
+        jwm::config::set_backend_family(jwm::config::BackendFamily::Wayland);
+    }
     if let Some(result) = askpass::maybe_run() {
         return result;
     }

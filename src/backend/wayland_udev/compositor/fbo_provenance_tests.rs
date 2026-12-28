@@ -236,6 +236,39 @@ fn fbo_provenance_accepts_sampled_inactive_quad_until_a_later_draw_obscures_it()
 }
 
 #[test]
+fn fbo_provenance_keeps_only_video_rows_outside_the_display_picker() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        plain(&mut comp);
+        let red = create_element_texture(&gl, 16, 12, &[255, 0, 0, 255].repeat(16 * 12));
+        let blue = create_element_texture(&gl, 16, 12, &[0, 0, 255, 255].repeat(16 * 12));
+        let menu = crate::backend::wayland_udev::compositor::XDG_POPUP_WINDOW_ID_PREFIX | 41;
+        insert_opaque_test_window(&mut comp, 7, red, 16, 12);
+        insert_opaque_test_window(&mut comp, menu, blue, 16, 12);
+        let partial = [(7, 8, 6, 16, 12), (menu, 8, 0, 16, 12)];
+        comp.set_presentation_candidate(Some(candidate(red, 1)));
+        assert!(comp.render_frame(&gl, &partial, Some(7), false, false, false, None, false));
+        let receipt = comp.take_presentation_receipt().unwrap();
+        assert_eq!(receipt.visible_rect, (8, 13, 16, 5));
+        let frame = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+        let top = frame_pixel(&frame, 64, 48, 16, 9);
+        assert!(top[2] > top[0], "menu covers the top of the root");
+        assert_eq!(frame_pixel(&frame, 64, 48, 16, 14), [255, 0, 0, 255]);
+        let covered = [(7, 8, 6, 16, 12), (menu, 8, 6, 16, 12)];
+        comp.set_presentation_candidate(Some(candidate(red, 2)));
+        assert!(comp.render_frame(&gl, &covered, Some(7), false, false, false, None, false));
+        assert!(comp.take_presentation_receipt().is_none());
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(1, &red);
+        gl.DeleteTextures(1, &blue);
+    }
+}
+
+#[test]
 fn fbo_provenance_certifies_only_pixels_outside_a_sharing_notification() {
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         return;

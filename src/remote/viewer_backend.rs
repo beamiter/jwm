@@ -533,7 +533,7 @@ impl Viewer {
         match self {
             Self::X11(viewer) => viewer.update_display_menu(catalog),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {}
+            Self::Wayland(viewer) => viewer.update_display_menu(catalog),
         }
     }
 
@@ -541,7 +541,7 @@ impl Viewer {
         match self {
             Self::X11(viewer) => viewer.take_display_choice(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => None,
+            Self::Wayland(viewer) => viewer.take_display_choice(),
         }
     }
 

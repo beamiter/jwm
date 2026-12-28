@@ -211,6 +211,7 @@ pub(crate) fn skips_open_close_effects(class_name: &str, fade_exclude: &[String]
         // particle texture when the next desktop frame is shared.
         || class_name.eq_ignore_ascii_case("jwm-remote-hub")
         || class_name.eq_ignore_ascii_case("JwmRemoteHub")
+        || class_name.eq_ignore_ascii_case("jwm-remote-display-menu")
         || super::border_style::is_desktop_clock(class_name)
         || class_matches_exclude(class_name, fade_exclude)
 }
@@ -516,8 +517,8 @@ mod tests {
     };
 
     #[test]
-    fn remote_invitations_retire_immediately_without_affecting_viewers() {
-        for name in ["jwm-remote-hub", "JwmRemoteHub"] {
+    fn remote_dialogs_and_menus_retire_immediately_without_affecting_viewers() {
+        for name in ["jwm-remote-hub", "JwmRemoteHub", "jwm-remote-display-menu"] {
             assert!(super::skips_open_close_effects(name, &[]));
         }
         for name in ["jwm-remote-desktop", "JwmRemote", "other-jwm-remote-hub"] {

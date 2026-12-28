@@ -54,7 +54,8 @@ for topology in remote remote-dual remote-pair; do
 done
 ```
 
-- `remote` opens the native hub without `DISPLAY`, filters it, checks
+- `remote` opens the native hub without `DISPLAY` from the command line
+  and with **Super+R**, filters it, checks
   keyboard focus after dismissal and closes a phone invitation without
   taking screenshots of the invitation. It also exercises local refusal
   and approval, release of held input,
@@ -71,7 +72,9 @@ done
   default route, port forwarding or external peer. A fresh key is shared
   only through the temporary initramfs. Both ends run JWM Wayland without
   `DISPLAY`. The runner checks actual viewer pixels, input edges before
-  and after three source changes, clipboard delivery and local revocation.
+  and after five source changes, clipboard delivery and local revocation.
+  It selects non-adjacent displays by keyboard and mouse in the local
+  chooser and checks that those events never reach the other guest.
 
 These tests provide software-rendered KMS evidence. They do not exercise
 a physical GPU, real Wi-Fi, the public relay or an actual phone browser.
