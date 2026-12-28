@@ -58,6 +58,14 @@ Layouts with a top/bottom split use the master factor for height. In scrolling,
 `setmfact` adjusts the focused column's width and `setcfact` moves column focus.
 Changing a layout factor or master count clears the physical resize override.
 
+In scrolling, **Alt+Left/Right** continues from the centered column when
+a floating dialog has focus. **Alt+J/K** stays within the selected tile's
+column. Neither action wraps or moves to another monitor. The shortcuts
+skip hidden and departed targets and respect `lock_fullscreen`. When the
+last tile leaves the workspace, its column disappears from `get_scroll`.
+Making the last tile fullscreen or minimizing it preserves its column
+width for when it returns.
+
 Alt+Enter (`zoom`) also clears the current layout's resize override when it
 promotes another tiled client to master. Master and stack windows then take
 their new native layout sizes, so a promoted stack window cannot retain its

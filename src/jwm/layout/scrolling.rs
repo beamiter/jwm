@@ -2,26 +2,102 @@
 
 use crate::backend::api::Backend;
 use crate::core::layout::LayoutEnum;
-use crate::core::models::{MonitorKey, ScrollingState};
+use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
 use crate::jwm::types::WMArgEnum;
 
+enum FocusStep {
+    Column,
+    Row,
+}
+
+// Traverse only the requested side, without wrapping or building a temporary
+// list. The direction comes from key bindings and IPC and need not be ±1.
+fn neighbor(
+    count: usize,
+    current: usize,
+    direction: i32,
+    find: impl FnMut(usize) -> Option<ClientKey>,
+) -> Option<ClientKey> {
+    match direction.cmp(&0) {
+        std::cmp::Ordering::Greater => (current + 1..count).find_map(find),
+        std::cmp::Ordering::Less => (0..current).rev().find_map(find),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 impl Jwm {
-    /// Get the current monitor's scrolling state (if in scrolling layout)
-    fn get_scrolling_state_for_sel_mon(&self) -> Option<(MonitorKey, &ScrollingState)> {
+    /// The strip is a layout snapshot. A minimize, move or close can reach
+    /// policy before the next arrange rebuilds its columns. Never hand a
+    /// stale target to focus(), which would fall back to an unrelated window.
+    fn scrolling_focus_target(
+        &self,
+        step: FocusStep,
+        arg: &WMArgEnum,
+    ) -> Option<(MonitorKey, ClientKey)> {
+        let WMArgEnum::Int(direction) = *arg else {
+            return None;
+        };
         let mon_key = self.state.sel_mon?;
         let monitor = self.state.monitors.get(mon_key)?;
-        let layout = &monitor.lt;
-        if **layout != LayoutEnum::SCROLLING {
+        if direction == 0
+            || *monitor.lt != LayoutEnum::SCROLLING
+            || self.monitor_key_is_locked(mon_key)
+        {
+            return None;
+        }
+        let selected = monitor.sel?;
+        let current = self.state.clients.get(selected)?;
+        if current.mon != Some(mon_key)
+            || !self.is_client_visible_on_monitor(selected, mon_key)
+            || !self.is_application_focus_eligible(selected)
+            || (current.state.is_fullscreen
+                && crate::config::CONFIG.load().behavior().lock_fullscreen)
+        {
             return None;
         }
         let state = self.scrolling_state_for_monitor(mon_key)?;
-        Some((mon_key, state))
+        let eligible = |&key: &ClientKey| key != selected && self.is_tiled_and_visible(key);
+        let target = match step {
+            FocusStep::Column => {
+                // A floating dialog doesn't move the strip. Continue from
+                // the column actually centered behind it, not column zero.
+                let index = if current.state.is_floating {
+                    state.focused_column_index()?
+                } else {
+                    state
+                        .columns
+                        .iter()
+                        .position(|col| col.contains(&selected))?
+                };
+                neighbor(state.columns.len(), index, direction, |i| {
+                    state
+                        .target_for_column(i)
+                        .filter(eligible)
+                        .or_else(|| state.columns[i].iter().copied().find(eligible))
+                })
+            }
+            FocusStep::Row => {
+                if current.state.is_floating {
+                    return None;
+                }
+                let (column, row) = state.columns.iter().find_map(|column| {
+                    column
+                        .iter()
+                        .position(|&key| key == selected)
+                        .map(|i| (column, i))
+                })?;
+                neighbor(column.len(), row, direction, |i| {
+                    eligible(&column[i]).then_some(column[i])
+                })
+            }
+        }?;
+        Some((mon_key, target))
     }
 
     pub(crate) fn scrolling_default_column_width_for_client(
         &self,
-        client_key: crate::core::models::ClientKey,
+        client_key: ClientKey,
     ) -> Option<f32> {
         let client = self.state.clients.get(client_key)?;
         scrolling_column_width_rule_for_window(
@@ -41,57 +117,8 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Column-navigation bindings must not consume a previous scrolling
-        // layout's cached columns after this workspace changes layout.
-        if !self.is_scrolling_layout() {
-            return Ok(());
-        }
-        let direction = match *arg {
-            WMArgEnum::Int(i) if i != 0 => i,
-            _ => return Ok(()),
-        };
-
-        let mon_key = match self.state.sel_mon {
-            Some(k) => k,
-            None => return Ok(()),
-        };
-
-        let sel = self.state.monitors.get(mon_key).and_then(|m| m.sel);
-        let target = {
-            let state = match self.scrolling_state_for_monitor_mut(mon_key) {
-                Some(s) => s,
-                None => return Ok(()),
-            };
-            if let Some(sel_key) = sel {
-                state.remember_focus(sel_key);
-            }
-
-            let cur_col = sel
-                .and_then(|k| state.columns.iter().position(|col| col.contains(&k)))
-                .unwrap_or(0);
-
-            let n_cols = state.columns.len();
-            if n_cols == 0 {
-                return Ok(());
-            }
-
-            let new_col = if direction > 0 {
-                (cur_col + 1).min(n_cols - 1)
-            } else {
-                cur_col.saturating_sub(1)
-            };
-
-            if new_col == cur_col {
-                None
-            } else {
-                state.target_for_column(new_col)
-            }
-        };
-
-        if let Some(target) = target {
-            if let Some(state) = self.scrolling_state_for_monitor_mut(mon_key) {
-                state.remember_focus(target);
-            }
+        if let Some((mon_key, target)) = self.scrolling_focus_target(FocusStep::Column, arg) {
+            // focus() records column history only after the backend accepts.
             self.focus(backend, Some(target))?;
             self.arrange(backend, Some(mon_key));
             self.broadcast_visible_window_states_on_monitor(backend, mon_key);
@@ -378,50 +405,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let direction = match *arg {
-            WMArgEnum::Int(i) if i != 0 => i,
-            _ => return Ok(()),
-        };
-
-        let (mon_key, state) = match self.get_scrolling_state_for_sel_mon() {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-
-        let sel = self.state.monitors.get(mon_key).and_then(|m| m.sel);
-        let sel_key = match sel {
-            Some(k) => k,
-            None => return Ok(()),
-        };
-
-        // Find the column containing the selected window
-        let (col_idx, pos) = match state
-            .columns
-            .iter()
-            .enumerate()
-            .find_map(|(ci, col)| col.iter().position(|&k| k == sel_key).map(|pos| (ci, pos)))
-        {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-
-        let col = &state.columns[col_idx];
-        let n = col.len();
-        if n <= 1 {
-            return Ok(());
-        }
-
-        let new_pos = if direction > 0 {
-            (pos + 1).min(n - 1)
-        } else {
-            pos.saturating_sub(1)
-        };
-
-        if new_pos != pos {
-            let target = col[new_pos];
-            if let Some(state) = self.scrolling_state_for_monitor_mut(mon_key) {
-                state.remember_focus(target);
-            }
+        if let Some((mon_key, target)) = self.scrolling_focus_target(FocusStep::Row, arg) {
             self.focus(backend, Some(target))?;
             self.arrange(backend, Some(mon_key));
             // Column focus rearrange moves sibling geometries; focus() only
@@ -520,6 +504,159 @@ mod tests {
         for (key, geometry) in client_rects {
             assert_eq!(jwm.state.clients[key].geometry, geometry);
         }
+    }
+
+    #[test]
+    fn scrolling_arrows_use_the_centered_column_behind_a_floating_dialog() {
+        for (direction, expected) in [(-1, 0), (1, 2)] {
+            let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+            let keys = jwm.get_monitor_clients(mon).to_vec();
+            let state = jwm.scrolling_state_for_monitor_mut(mon).unwrap();
+            state.columns = keys.iter().map(|&key| vec![key]).collect();
+            state.remember_focus(keys[1]);
+            let mut dialog = WMClient::new(WindowId::from_raw(0x5f19));
+            dialog.mon = Some(mon);
+            dialog.state.tags = jwm.state.monitors[mon].get_active_tags();
+            dialog.state.is_floating = true;
+            let floating = jwm.insert_client(dialog);
+            jwm.attach_to_monitor(floating, mon);
+            jwm.focus(&mut backend, Some(floating)).unwrap();
+            jwm.focusstack(&mut backend, &WMArgEnum::Int(-1)).unwrap();
+            assert_eq!(jwm.get_selected_client_key(), Some(floating));
+
+            jwm.scrolling_focus_column(&mut backend, &WMArgEnum::Int(direction))
+                .unwrap();
+            assert_eq!(jwm.get_selected_client_key(), Some(keys[expected]));
+            assert_eq!(
+                jwm.scrolling_state_for_monitor(mon).unwrap().focused_column,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn scrolling_skips_stale_rows_and_uses_a_live_peer_of_the_remembered_window() {
+        for across in [false, true] {
+            let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+            let before = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+            let (a, b, c) = (
+                before.columns[0][0],
+                before.columns[1][0],
+                before.columns[1][1],
+            );
+            jwm.state.clients[b].state.is_hidden = true;
+            let state = jwm.scrolling_state_for_monitor_mut(mon).unwrap();
+            if across {
+                state.columns = vec![vec![a, b], vec![c]];
+                state.focused_clients[0] = Some(b);
+                jwm.scrolling_focus_column(&mut backend, &WMArgEnum::Int(-1))
+                    .unwrap();
+            } else {
+                state.columns = vec![vec![a, b, c]];
+                jwm.focusstack(&mut backend, &WMArgEnum::Int(-1)).unwrap();
+            }
+            assert_eq!(jwm.get_selected_client_key(), Some(a));
+            let strip = jwm.scrolling_state_for_monitor(mon).unwrap();
+            assert_eq!(strip.target_for_column(0), Some(a));
+            assert!(!strip.columns.iter().flatten().any(|&key| key == b));
+        }
+    }
+
+    #[test]
+    fn scrolling_does_not_redirect_focus_or_history_to_a_foreign_output() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1280, 720),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[left].lt = Rc::new(LayoutEnum::SCROLLING);
+        let [local, moved] = [left, right].map(|mon| {
+            let mut client =
+                WMClient::new(WindowId::from_raw(0x62a0 + jwm.state.clients.len() as u64));
+            client.mon = Some(mon);
+            client.state.tags = jwm.state.monitors[mon].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, mon);
+            key
+        });
+        jwm.state.monitors[left].set_selected_client_for_current_tag(Some(local));
+        let state = jwm
+            .scrolling_state_for_monitor_mut_or_default(left)
+            .unwrap();
+        state.columns = vec![vec![local], vec![moved]];
+        state.remember_focus(local);
+        jwm.scrolling_focus_column(&mut backend, &WMArgEnum::Int(1))
+            .unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert_eq!(jwm.get_selected_client_key(), Some(local));
+        assert_eq!(
+            jwm.scrolling_state_for_monitor(left)
+                .unwrap()
+                .focused_column,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn scrolling_navigation_respects_fullscreen_lock_on_both_axes() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let current = jwm.get_selected_client_key().unwrap();
+        jwm.state.clients[current].state.is_fullscreen = true;
+        let before = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+        jwm.scrolling_focus_column(&mut backend, &WMArgEnum::Int(-1))
+            .unwrap();
+        jwm.focusstack(&mut backend, &WMArgEnum::Int(-1)).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(current));
+        let after = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(after.focused_clients, before.focused_clients);
+        assert_eq!(after.focused_column, before.focused_column);
+        assert_eq!(after.viewport_x, before.viewport_x);
+    }
+
+    #[test]
+    fn scrolling_last_tile_retains_width_across_fullscreen_and_minimize() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let current = jwm.get_selected_client_key().unwrap();
+        for (key, client) in jwm.state.clients.iter_mut() {
+            client.state.is_floating = key != current;
+        }
+        jwm.arrangemon(&mut backend, mon);
+        jwm.setfullscreen(&mut backend, current, true).unwrap();
+        jwm.arrangemon(&mut backend, mon);
+        jwm.setfullscreen(&mut backend, current, false).unwrap();
+        jwm.state.clients[current].state.is_hidden = true;
+        jwm.arrangemon(&mut backend, mon);
+        jwm.state.clients[current].state.is_hidden = false;
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, [vec![current]]);
+        assert_eq!(state.column_width_factors, [1.25]);
+    }
+
+    #[test]
+    fn scrolling_empty_view_retires_stale_ipc_columns_but_keeps_attach_mode() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        jwm.scrolling_state_for_monitor_mut(mon)
+            .unwrap()
+            .attach_new_windows_to_focused_column = true;
+        for client in jwm.state.clients.values_mut() {
+            client.state.is_floating = true;
+        }
+        jwm.arrangemon(&mut backend, mon);
+        let status = jwm.query_scrolling_status();
+        let view = &status["monitors"][0];
+        assert_eq!(view["column_count"], 0);
+        assert_eq!(view["overview_strip"]["visible"], false);
+        assert!(view["focused_column"].is_null());
+        assert_eq!(view["viewport_x"], 0.0);
+        assert_eq!(view["attach_new_windows_to_focused_column"], true);
+        let current = jwm.get_selected_client_key();
+        jwm.scrolling_focus_column(&mut backend, &WMArgEnum::Int(1))
+            .unwrap();
+        assert_eq!(jwm.get_selected_client_key(), current);
     }
 
     #[test]

@@ -61,12 +61,12 @@ impl Jwm {
         // Keep it out of the session log.
         debug!("[arrange]");
 
-        let monitors_to_process: Vec<MonitorKey> = match m_target {
-            Some(monitor_key) => vec![monitor_key],
-            None => self.state.monitor_order.clone(),
-        };
-
-        self.arrange_monitors(backend, &monitors_to_process);
+        if let Some(monitor) = m_target {
+            self.arrange_monitors(backend, &[monitor]);
+        } else {
+            let monitors = self.state.monitor_order.clone();
+            self.arrange_monitors(backend, &monitors);
+        }
     }
 
     pub(crate) fn arrange_monitors(&mut self, backend: &mut dyn Backend, monitors: &[MonitorKey]) {

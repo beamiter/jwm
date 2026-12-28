@@ -160,11 +160,31 @@ impl Jwm {
 
     pub(crate) fn scrolling(&mut self, backend: &mut dyn Backend, mon_key: MonitorKey) {
         debug!("[scrolling] via pure layout engine");
-        let Some((params, tiles)) = self.layout_inputs(mon_key) else {
+        let Some(state_key) = self.scrolling_state_key(mon_key) else {
             return;
         };
-
-        let Some(state_key) = self.scrolling_state_key(mon_key) else {
+        let Some((params, tiles)) = self.layout_inputs(mon_key) else {
+            // A fullscreen window is temporarily floating. Retain the width
+            // of a suspended tile across e.g. a work-area change during F11,
+            // but retire departed clients, even when no new tile replaces
+            // them. Do not create an empty state or reset the attach mode.
+            if let Some(state) = self.scrolling_states.get_mut(&state_key) {
+                for column in &mut state.columns {
+                    column.retain(|&key| {
+                        self.state.clients.get(key).is_some_and(|client| {
+                            let c = &client.state;
+                            client.mon == Some(mon_key)
+                                && (c.is_sticky || c.tags & state_key.1 != 0)
+                                && ((c.is_fullscreen && !c.old_state)
+                                    || (c.is_hidden && !c.is_floating))
+                        })
+                    });
+                }
+                state.retain_non_empty_columns();
+                if state.columns.is_empty() {
+                    state.viewport_x = 0.0;
+                }
+            }
             return;
         };
         let config = CONFIG.load();
