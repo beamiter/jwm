@@ -61,8 +61,8 @@ done
   keyboard focus after dismissal and closes a phone invitation without
   taking screenshots of the invitation. It shares a fixed desktop from the
   native menu at 200% scale through a loopback relay. A physical click in
-  the centered picker must select the fixed view. The test checks that the permission prompt
-  and stop control are both visible before approval, negotiates file drag
+  the centered picker must select the fixed view. The test checks the size
+  and position of the permission prompt and stop control, negotiates file drag
   and checks a real X11 viewer presentation. Local typing must still reach
   the application. Clicking **Stop sharing** must close the viewer and
   remove the relay registration. It also exercises local refusal
@@ -104,7 +104,11 @@ done
   presentation is acknowledged while hidden and verifies the changed
   desktop pixels in the same window on return.
 - `remote-dual` starts with adjacent 125% and 100% monitors. The test
-  samples the part of the first monitor beyond its logical right edge.
+  verifies that approval stays entirely on the local pointer's original
+  monitor for requests started on either head. After unplugging an
+  unshared head, the pending prompt must move to the remaining output
+  and a local refusal must still prevent listening. It samples the part of
+  the first monitor beyond its logical right edge.
   A click near its bottom right must agree with the application's input
   and the scanout cursor. A 60-frame DMA-BUF client then updates beside
   a static magenta window. The viewer must show the unique final green

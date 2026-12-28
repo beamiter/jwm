@@ -1087,6 +1087,34 @@ pub(crate) struct ToastTextureSet {
     pub(crate) buttons: Vec<Option<(u32, u32, u32)>>,
 }
 
+/// Physical bounds of the local output hosting a status card. Ordinary
+/// notifications keep the desktop's existing placement and typography.
+#[derive(Clone, Copy, PartialEq)]
+struct ToastViewport {
+    rect: [f32; 4],
+    scale: f32,
+}
+
+impl ToastViewport {
+    fn on_output((rect, scale): ([f32; 4], f32)) -> Self {
+        // Leave space for the full prompt even on a small scaled head.
+        let ceiling = (rect[2] / 320.0).min(rect[3] / 240.0).clamp(1.0, 4.0);
+        Self {
+            rect,
+            scale: scale.clamp(1.0, ceiling),
+        }
+    }
+
+    fn logical_width(self) -> f32 {
+        self.rect[2] / self.scale
+    }
+
+    fn text_limit(self) -> u32 {
+        let width = crate::backend::compositor_common::toast::max_text_width(self.logical_width());
+        (width as f32 * self.scale).floor() as u32
+    }
+}
+
 use crate::backend::compositor_common::tags_grid::TagsGridLabelKey;
 
 #[allow(dead_code)]
@@ -1738,6 +1766,7 @@ pub(crate) struct WaylandCompositor {
 
     // --- Toast notifications (cards stacked below the bar dock) ---
     toast_stack: crate::backend::compositor_common::toast::ToastStack,
+    status_toast: Option<(u64, ToastViewport)>,
     toast_textures: HashMap<u64, ToastTextureSet>,
     /// Last frame's drawn card geometry (body + action buttons), for
     /// hover-pause, click-to-dismiss, and action-button hit-testing.
@@ -3261,6 +3290,7 @@ impl WaylandCompositor {
                 tags_grid_labels: Vec::new(),
                 tags_grid_labels_key: TagsGridLabelKey::default(),
                 toast_stack: Default::default(),
+                status_toast: None,
                 toast_textures: HashMap::new(),
                 toast_rects: Vec::new(),
                 toast_hover: None,

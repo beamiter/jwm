@@ -612,12 +612,29 @@ impl WaylandCompositor {
         &mut self,
         slot: &mut Option<u64>,
         toast: crate::backend::api::ToastNotification,
+        viewport: Option<([f32; 4], f32)>,
     ) {
+        debug_assert!(toast.actions.is_empty());
         let removed = self
             .toast_stack
             .push_status(slot, toast, std::time::Instant::now());
+        self.status_toast = slot.zip(viewport.map(ToastViewport::on_output));
         self.toast_retired.extend(removed);
         self.needs_render = true;
+    }
+
+    /// A local monitor can disappear without revoking a share of a
+    /// different one. Refit the same card, preserving its original timeout.
+    pub(crate) fn move_status_toast(&mut self, output: ([f32; 4], f32)) {
+        let viewport = ToastViewport::on_output(output);
+        if let Some((id, current)) = &mut self.status_toast
+            && *current != viewport
+            && self.toast_stack.get(*id).is_some()
+        {
+            *current = viewport;
+            self.toast_retired.push(*id);
+            self.needs_render = true;
+        }
     }
 
     /// The card geometry of the last drawn frame — the very list

@@ -9738,6 +9738,16 @@ impl WaylandCompositor {
         }
     }
 
+    fn toast_viewport(&self, id: u64) -> ToastViewport {
+        self.status_toast
+            .filter(|&(slot, _)| slot == id)
+            .map(|(_, viewport)| viewport)
+            .unwrap_or(ToastViewport {
+                rect: [0.0, 0.0, self.screen_w as f32, self.screen_h as f32],
+                scale: 1.0,
+            })
+    }
+
     /// Rasterize (and cache) one toast's title/body and action-label textures.
     unsafe fn update_toast_textures(
         &mut self,
@@ -9750,7 +9760,9 @@ impl WaylandCompositor {
         }
         let config = crate::config::CONFIG.load();
         let description = config.system_ui_font();
-        let size = crate::backend::compositor_font::ui_font_pixel_size(description);
+        let viewport = self.toast_viewport(id);
+        let size =
+            crate::backend::compositor_font::ui_font_pixel_size(description) * viewport.scale;
         let ui = ui_theme::palette();
         use crate::backend::compositor_common::toast as toast_layout;
         let fit = |text: &str, max_width: u32| {
@@ -9763,23 +9775,14 @@ impl WaylandCompositor {
         // Title in the brightest ink, body one step down. A known sender is
         // baked into the title texture as a dimmer line above it, so the draw
         // pass — and every card without a sender — needs no sender case.
-        let title = fit(
-            &toast.title,
-            toast_layout::max_text_width(self.screen_w as f32),
-        );
+        let title = fit(&toast.title, viewport.text_limit());
         set.text[0] = if toast.app.is_empty() {
             unsafe { rasterize_toast_text(gl, &title, description, size, ui.value_ink) }
         } else {
-            let sender = fit(
-                &toast.app,
-                toast_layout::max_text_width(self.screen_w as f32),
-            );
+            let sender = fit(&toast.app, viewport.text_limit());
             unsafe { rasterize_toast_title_with_sender(gl, &sender, &title, description, size, ui) }
         };
-        let body = fit(
-            &toast.body,
-            toast_layout::max_text_width(self.screen_w as f32),
-        );
+        let body = fit(&toast.body, viewport.text_limit());
         set.text[1] = unsafe { rasterize_toast_text(gl, &body, description, size, ui.label_ink) };
         for action in &toast.actions {
             let text = fit(
@@ -9833,11 +9836,18 @@ impl WaylandCompositor {
         // spring moves, so the per-frame working set is the Copy triple
         // only. A notification's strings are cloned once, on the frame that
         // rasterizes its textures, never per frame.
-        let toasts: Vec<(u64, u8, f32)> = self
+        let mut toasts: Vec<(u64, u8, f32)> = self
             .toast_stack
             .iter()
             .map(|toast| (toast.id, toast.notification.urgency, toast.alpha(now)))
             .collect();
+        // A local approval must not get pushed below the visible stack
+        // by an unrelated notification. Only compositor-owned IDs qualify.
+        if let Some((slot, _)) = self.status_toast
+            && let Some(index) = toasts.iter().position(|&(id, _, _)| id == slot)
+        {
+            toasts[..=index].rotate_right(1);
+        }
         for &(id, _, _) in &toasts {
             if self.toast_textures.contains_key(&id) {
                 continue;
@@ -9856,19 +9866,20 @@ impl WaylandCompositor {
         self.ensure_glass_backdrop(gl, ui, projection, scene_linear);
         let motion_enabled = crate::config::CONFIG.load().motion_enabled();
         let button_hover = self.toast_button_hover;
-        let (pad, pad_left) = toast::card_pad(self.screen_w as f32);
-
         // The stack hangs off the bar; the shared geometry owns the OSD slot
         // reservation and the per-card offsets so both backends place the
         // stack identically.
-        let dock = self.island_dock();
+        let desktop_dock = self.island_dock();
         let hud_h = if self.debug_hud_enabled {
             self.hud_island.size().1
         } else {
             0.0
         };
-        let stack_limit = dock.stack_limit();
-        let mut top = toast::stack_start_in(self.osd_slot.get().is_some(), hud_h, stack_limit);
+        let mut top = toast::stack_start_in(
+            self.osd_slot.get().is_some(),
+            hud_h,
+            desktop_dock.stack_limit(),
+        );
 
         unsafe {
             gl.BindVertexArray(self.quad_vao);
@@ -9878,6 +9889,22 @@ impl WaylandCompositor {
             let text_opacity = super::get_uniform_loc(gl, self.sysui_text_program, "u_opacity");
 
             for &(id, urgency, alpha) in &toasts {
+                let viewport = self.toast_viewport(id);
+                let scale = viewport.scale;
+                let (pad, pad_left) = toast::card_pad(viewport.logical_width());
+                let body_gap = toast::body_gap(viewport.rect[3] / scale);
+                let status = self.status_toast.is_some_and(|(slot, _)| slot == id);
+                let (dock, pad, pad_left, body_gap) = if status {
+                    (
+                        self.island_dock_in(viewport.rect),
+                        (pad * scale).round(),
+                        (pad_left * scale).round(),
+                        (body_gap * scale).round(),
+                    )
+                } else {
+                    (desktop_dock, pad, pad_left, body_gap)
+                };
+                let stack_limit = dock.stack_limit();
                 let slots = self
                     .toast_textures
                     .get(&id)
@@ -9909,16 +9936,19 @@ impl WaylandCompositor {
                     .max(body_w)
                     .max(toast::action_row_width(button_widths))
                     .clamp(
-                        toast::min_text_width(self.screen_w as f32),
-                        toast::max_text_width(self.screen_w as f32) as f32,
+                        (toast::min_text_width(viewport.logical_width()) * scale).floor(),
+                        viewport.text_limit() as f32,
                     );
                 let target_w = content_w + pad_left + pad;
                 let mut target_h = 2.0 * pad + title_h;
                 if body_h > 0.0 {
-                    target_h += toast::body_gap(self.screen_h as f32) + body_h;
+                    target_h += body_gap + body_h;
                 }
                 if button_count > 0 {
                     target_h += toast::action_row_extra_h(button_widths, content_w);
+                }
+                if status && !toast::stack_room(top, target_h, stack_limit) {
+                    top = 0.0;
                 }
                 if !toast::stack_room(top, target_h, stack_limit) {
                     break;
@@ -9927,16 +9957,19 @@ impl WaylandCompositor {
                 let (card_w, card_h) =
                     self.toast_stack
                         .advance_motion(id, now, target_w, target_h, motion_enabled);
-                let [x, y, ..] = dock.contained_rect(card_w, card_h, top);
+                let [x, y, card_w, card_h] = dock.contained_rect(card_w, card_h, top);
+                // The labels are already full-size while the background
+                // springs open. Keep even those frames on the local head.
+                let (text_x, text_y) = if status {
+                    let [left, top, ..] = dock.contained_rect(target_w, target_h, top);
+                    (left.round(), top.round())
+                } else {
+                    (x, y)
+                };
                 // The chip row hangs under the text block, aligned with it,
                 // wrapping to the placed card's inner width.
-                let text_bottom = pad
-                    + title_h
-                    + if body_h > 0.0 {
-                        toast::body_gap(self.screen_h as f32) + body_h
-                    } else {
-                        0.0
-                    };
+                let text_bottom =
+                    pad + title_h + if body_h > 0.0 { body_gap + body_h } else { 0.0 };
                 let inner_w = (card_w - pad_left - pad).max(0.0);
                 let button_rects = toast::action_row_layout(
                     button_widths,
@@ -9946,7 +9979,7 @@ impl WaylandCompositor {
                 );
                 // Only the card actually touching the bar squares off; the
                 // dock also refuses to square anything when there is no bar.
-                let (radius_top, radius) = dock.radii(card_h, ui.toast_radius, top);
+                let (radius_top, radius) = dock.radii(card_h, ui.toast_radius * scale, top);
                 let a = alpha;
                 let opened = (card_w / target_w.max(1.0)).clamp(0.0, 1.0);
                 let content_a = a * opened * opened;
@@ -10023,15 +10056,21 @@ impl WaylandCompositor {
                 gl.Uniform1f(text_opacity, content_a);
                 gl.ActiveTexture(ffi::TEXTURE0);
                 if let Some((tex, w, h)) = slots[0] {
-                    covered.include(y + pad, h as f32);
-                    gl.Uniform4f(text_rect, x + pad_left, y + pad, w as f32, h as f32);
+                    covered.include(text_y + pad, h as f32);
+                    gl.Uniform4f(
+                        text_rect,
+                        text_x + pad_left,
+                        text_y + pad,
+                        w as f32,
+                        h as f32,
+                    );
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }
                 if let Some((tex, w, h)) = slots[1] {
-                    let label_y = y + pad + title_h + 6.0;
+                    let label_y = text_y + pad + title_h + body_gap;
                     covered.include(label_y, h as f32);
-                    gl.Uniform4f(text_rect, x + pad_left, label_y, w as f32, h as f32);
+                    gl.Uniform4f(text_rect, text_x + pad_left, label_y, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }

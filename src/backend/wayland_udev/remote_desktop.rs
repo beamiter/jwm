@@ -193,6 +193,8 @@ pub(crate) struct Desktop {
     queue: VecDeque<SeatEvent>,
     pub(super) notice: Option<ToastNotification>,
     pub(super) notice_slot: Option<u64>,
+    /// Pin the consent and status cards before a viewer can move the seat.
+    notice_output: Option<String>,
 }
 
 impl Desktop {
@@ -388,6 +390,39 @@ enum Coordinates {
     SelectedPixels,
 }
 
+fn local_output(state: &JwmWaylandState) -> Option<&Output> {
+    state.outputs.iter().find(|output| {
+        state.output_enabled(output)
+            && crate::backend::wayland::layer::seat_bounds(output)
+                .is_some_and(|bounds| bounds.to_f64().contains(state.pointer_location))
+    })
+}
+
+/// Resolve the original head again for each status update. The stop
+/// notice must still reach the local user after a disconnect or hotplug.
+pub(super) fn notice_viewport(state: &JwmWaylandState) -> Option<([f32; 4], f32)> {
+    let outputs = state.workspace_outputs();
+    let name = state.remote_desktop.notice_output.as_deref();
+    let preferred = outputs.iter().find(|out| name == Some(out.name().as_str()));
+    preferred
+        .into_iter()
+        .chain(outputs.iter())
+        .find_map(|output| {
+            let r = crate::backend::wayland::layer::seat_bounds(output)?;
+            (r.size.w > 0 && r.size.h > 0).then(|| {
+                (
+                    [
+                        r.loc.x as f32,
+                        r.loc.y as f32,
+                        r.size.w as f32,
+                        r.size.h as f32,
+                    ],
+                    output.current_scale().fractional_scale() as f32,
+                )
+            })
+        })
+}
+
 fn start(
     state: &mut JwmWaylandState,
     owner: &JwmRemoteDesktopV1,
@@ -427,6 +462,8 @@ fn start(
             screen.rect.size = screen.seat_size().to_logical(1);
         }
     }
+    state.remote_desktop.notice_output =
+        Some(local_output(state).unwrap_or(&screens[0].output).name());
     let share = Share {
         owner: owner.clone(),
         screens,
@@ -711,6 +748,45 @@ mod change_tests {
             .filter(|e| e.sender == id)
             .map(|e| (e.opcode, e.args))
             .collect()
+    }
+
+    #[test]
+    fn notices_stay_on_the_local_head_and_fall_back_after_unplug() {
+        let mut server = Server::new();
+        init(&server.display.handle());
+        let first = test_output("A");
+        first.change_current_state(
+            None,
+            Some(Transform::_90),
+            Some(smithay::output::Scale::Fractional(1.25)),
+            Some((-48, 0).into()),
+        );
+        let second = test_output("B");
+        server.state.outputs.extend([first.clone(), second.clone()]);
+        // Beyond the logical extent on a rotated and scaled head.
+        server.state.pointer_location = (-0.25, 61.5).into();
+        assert_eq!(local_output(&server.state), Some(&first));
+        let mut c = server.connect();
+        let owner = c.bind("jwm_remote_desktop_v1", SELECTED_PIXELS_VERSION);
+        events(&mut server, &mut c, owner);
+        c.request(owner, 1, &[2, u32::from_ne_bytes([b'B', 0, 0, 0])]);
+        c.request(owner, 17, &[CONFIRM_VIEW]);
+        assert!(events(&mut server, &mut c, owner).is_empty());
+        assert!(server.state.remote_desktop.pending());
+        let local = Some(([-48.0, 0.0, 48.0, 64.0], 1.25));
+        assert_eq!(notice_viewport(&server.state), local);
+        assert!(server.state.remote_desktop.notice.take().is_some());
+        confirm(&mut server.state);
+        assert_eq!(events(&mut server, &mut c, owner), vec![(3, vec![])]);
+        server.state.pointer_location = (0.0, 35.0).into();
+        assert_eq!(local_output(&server.state), Some(&second));
+        assert_eq!(notice_viewport(&server.state), local);
+        server.state.soft_disabled_outputs.insert(first.name());
+        revoke(&mut server.state);
+        let fallback = Some(([0.0, 0.0, 64.0, 48.0], 1.0));
+        assert_eq!(notice_viewport(&server.state), fallback);
+        server.state.outputs.clear();
+        assert_eq!(notice_viewport(&server.state), None);
     }
 
     #[test]

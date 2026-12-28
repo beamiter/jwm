@@ -122,6 +122,8 @@ the same controls use a 1× buffer.
 - The host defaults to viewing only. Input, clipboard or sound prompts the
   local user to press **Ctrl+Shift+F12** on the physical keyboard within
   30 seconds. **Esc** declines. Press **Ctrl+Shift+F12** again to stop.
+  The prompt stays on the monitor where the local pointer was when the
+  request arrived. Its placement does not select which monitor is shared.
   Lock, VT switch and changes to an approved output end the grant.
 - Use `--monitor NAME` or `--region=WIDTHxHEIGHT+X+Y` for a single view.
   With `--share-all-monitors`, press **Ctrl+Super+Shift+F12** to cycle the

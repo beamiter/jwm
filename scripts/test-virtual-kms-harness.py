@@ -148,11 +148,42 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 KMS.validate_remote_resize(no_drag.__getitem__)
 
+    def test_approval_stays_on_the_local_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            fallback = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+            fallback.save(path / "remote_prompt_unplugged.png")
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_prompt(path, "unplugged")
+            bounds = [212, 12, 812, 256]
+            fallback.paste("white", bounds)
+            fallback.save(path / "remote_prompt_unplugged.png")
+            self.assertEqual(KMS.validate_remote_prompt(path, "unplugged"), bounds)
+            for side, suffix, size in (("left", "", KMS.PRIMARY), ("right", "-second", KMS.SECONDARY)):
+                first = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+                second = KMS.Image.new("RGB", KMS.SECONDARY, KMS.BACKGROUND)
+                def save():
+                    first.save(path / f"remote_prompt_{side}.png")
+                    second.save(path / f"remote_prompt_{side}-second.png")
+                save()
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_prompt(path, side)
+                x = size[0] // 2
+                bounds = [x - 150, 12, x + 150, 162]
+                card, other = (second, first) if suffix else (first, second)
+                card.paste("white", bounds)
+                save()
+                self.assertEqual(KMS.validate_remote_prompt(path, side), bounds)
+                other.paste("white", (0, 12, 24, 162))
+                save()
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_prompt(path, side)
+
     def test_desktop_share_requires_separate_full_prompt_and_stop_strip(self):
         stats = dict(input_mode="x11-keyboard-pointer", acked=1, drawn=1,
                      first_frame=dict(source_dimensions=list(KMS.PRIMARY)))
         prompt = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
-        prompt.paste("white", (364, 12, 660, 162))
+        prompt.paste("white", (216, 12, 808, 298))
         with self.assertRaises(RuntimeError):
             KMS.validate_desktop_share(prompt, stats)
         misplaced = prompt.copy()
@@ -161,11 +192,16 @@ class DesktopTests(unittest.TestCase):
             KMS.validate_desktop_share(misplaced, stats)
         prompt.paste("white", (220, 564, 992, 688))
         self.assertEqual(KMS.validate_desktop_share(prompt, stats)["frames"], 1)
+        unscaled = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+        unscaled.paste("white", (364, 12, 660, 162))
+        unscaled.paste("white", (220, 564, 992, 688))
+        with self.assertRaises(RuntimeError):
+            KMS.validate_desktop_share(unscaled, stats)
         for bad in (dict(acked=0), dict(drawn=0), dict(input_mode="view-only"),
                     dict(first_frame=dict(source_dimensions=[512, 384]))):
             with self.assertRaises(RuntimeError):
                 KMS.validate_desktop_share(prompt, stats | bad)
-        for box, color in (((622, 40, 1008, 102), "white"), ((364, 132, 660, 162), KMS.BLUE)):
+        for box, color in (((622, 40, 1008, 102), "white"), ((216, 232, 808, 298), KMS.BLUE)):
             broken = prompt.copy()
             broken.paste(color, box)
             with self.assertRaises(RuntimeError):

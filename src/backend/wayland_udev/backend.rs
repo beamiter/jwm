@@ -2460,6 +2460,12 @@ impl UdevBackend {
         // surfaces follow a changed output size, and a pending session lock
         // stops waiting on an unplugged output.
         self.state.refresh_output_dependent_state();
+        if self.state.remote_desktop.notice_slot.is_some()
+            && let Some(compositor) = self.compositor.as_mut()
+            && let Some(output) = super::remote_desktop::notice_viewport(&self.state)
+        {
+            compositor.move_status_toast(output);
+        }
         // Screencasts of an unplugged or rebuilt-away output end now, not on
         // the client's next frame request: an idle stream would otherwise
         // wait for frames of an output nothing renders again.
@@ -7316,7 +7322,12 @@ impl Backend for UdevBackend {
                 && let Some(compositor) = self.compositor.as_mut()
                 && let Some(notice) = self.state.remote_desktop.notice.take()
             {
-                compositor.push_status_toast(&mut self.state.remote_desktop.notice_slot, notice);
+                let viewport = super::remote_desktop::notice_viewport(&self.state);
+                compositor.push_status_toast(
+                    &mut self.state.remote_desktop.notice_slot,
+                    notice,
+                    viewport,
+                );
                 self.request_render();
             }
             let mut handled_any = false;

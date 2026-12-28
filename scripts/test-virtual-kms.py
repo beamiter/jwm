@@ -693,6 +693,32 @@ def desktop_click(read, key, dimensions):
     return last_motion(events[:clicks[0][0]], key)
 
 
+def validate_remote_prompt(dest, side):
+    """A physical consent prompt belongs entirely to the local pointer's head."""
+    result = None
+    heads = (("left", "", PRIMARY), ("right", "-second", SECONDARY))
+    if side == "unplugged":
+        heads = (("unplugged", "", PRIMARY),)
+    for head, suffix, size in heads:
+        with Image.open(dest / f"remote_prompt_{side}{suffix}.png") as frame:
+            require(frame.size == size, f"unexpected {head} output size")
+            # Both reference cursors are below this strip. The inactive
+            # window may be dimmed, so use the local solid background.
+            height = 300 if side == "unplugged" else 256
+            band = frame.convert("RGB").crop((0, 0, size[0], height))
+            base = Image.new("RGB", band.size, band.getpixel((8, height - 1)))
+            bounds = ImageChops.difference(band, base).getbbox()
+        if side != head:
+            require(bounds is None, f"approval leaked onto {head}: {bounds}")
+            continue
+        require(bounds and 0 < bounds[0] < bounds[2] < size[0] and bounds[3] < band.height
+                and abs(bounds[0] + bounds[2] - size[0]) <= 12
+                and bounds[2] - bounds[0] >= 240 and bounds[3] - bounds[1] >= 120,
+                f"missing or clipped approval on {head}: {bounds}")
+        result = list(bounds)
+    return result
+
+
 def validate_mixed_desktop(read, dest):
     # A 2304x768 desktop in a 960x640 window starts at (0,160).
     # The release at (375,440) belongs to the first panel, beyond both
@@ -960,9 +986,9 @@ def validate_desktop_share(prompt, stats):
     area = ImageChops.difference(prompt.convert("RGB"), Image.new("RGB", PRIMARY, BLUE))
     # Ignore the pointer near the selected row. On this bar-free desktop
     # there should only be the expanded prompt above and strip below.
-    top = area.crop((24, 0, 1024, 250)).getbbox()
+    top = area.crop((24, 0, 1024, 384)).getbbox()
     stop = area.crop((24, 512, 1024, 768)).getbbox()
-    require(top and top[3] - top[1] >= 136 and 220 <= top[2] - top[0] <= 480
+    require(top and top[3] < 384 and top[3] - top[1] >= 260 and 520 <= top[2] - top[0] <= 960
             and abs((top[0] + top[2]) / 2 + 24 - 512) < 12,
             f"desktop approval is clipped or covered by the strip: {top}")
     # At scale 2 the 386x62 logical control has 32/80 physical px
@@ -2044,6 +2070,8 @@ def main():
                     def read_dual(key):
                         return json.loads((dest / (key + ".json")).read_text())
                     summary[topology] = validate_remote_dual(read_dual, inactive)
+                    summary[topology]["prompts"] = {
+                        side: validate_remote_prompt(dest, side) for side in ("left", "right", "unplugged")}
                     summary[topology]["mixed"] = validate_mixed_desktop(read_dual, dest)
                     summary[topology]["damage"] = validate_mixed_damage(read_dual)
                     summary[topology]["scaled"] = [
