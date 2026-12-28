@@ -117,7 +117,7 @@ INTERVALS = {
     "queued_to_after_paint": ("queued", "after_paint"),
 }
 
-def first_decode(trace, source=SIZE):
+def first_decode(trace, source=SIZE, streaming=None):
     events = [m.groups() for line in trace.splitlines() if (m := TRACE.fullmatch(line))]
     # The first bound raster is the initial large image. Reject a cached or
     # full-size decode, rather than counting a different path as the optimization.
@@ -135,6 +135,10 @@ def first_decode(trace, source=SIZE):
     fields = dict(re.findall(r"(\w+)=([^\s]+)", next(d for p, _, d in scoped if p == "decode_end")))
     if fields.get("backend") != "png" or fields.get("source") != f"{source[0]}x{source[1]}":
         raise ValueError("wrong PNG source or backend")
+    if streaming is True and fields.get("streamed") != "true":
+        raise ValueError("candidate did not stream PNG bands")
+    if streaming is False and fields.get("streamed", "false") != "false":
+        raise ValueError("baseline unexpectedly streamed PNG bands")
     w, h = map(int, fields["output"].split("x"))
     if not (0 < w < source[0] and 0 < h < source[1]):
         raise ValueError("not a downsampled PNG")
@@ -230,7 +234,7 @@ def observer_receipt(portion, sample, cold):
     return {f"observer_{name}_ns": value for name, value in zip(OBSERVER, values)}
 
 
-def receipt(report, manifest, binary_sha, layout, allocation=False):
+def receipt(report, manifest, binary_sha, layout, allocation=False, streaming=None):
     rows = [json.loads(line) for line in (report / "events.jsonl").read_text().splitlines()]
     if not rows or rows[-1] != {"event": "status", "status": "passed"}:
         raise ValueError("incomplete native trial")
@@ -275,7 +279,7 @@ def receipt(report, manifest, binary_sha, layout, allocation=False):
             for witness in witnesses:
                 pilot.validate_alpha_pixels(witness["pixels"])
         trace = (report / f"trial-{trial}.stderr").read_text()
-        sample = {"ms": cold, **first_decode(trace, source),
+        sample = {"ms": cold, **first_decode(trace, source, streaming),
                   **observer_receipt(portion, measured[0], cold)}
         if allocation:
             sample["allocation"] = allocation_receipt(trace, source)
@@ -283,23 +287,26 @@ def receipt(report, manifest, binary_sha, layout, allocation=False):
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, streaming=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in ({"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in (COLORS | ALPHA_COLORS | RGBA_COLORS if streaming else {"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
             args = (root / f"{layout}-{index}", manifest, hashes[variant], layout)
-            samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
+            if streaming:
+                samples = receipt(*args, streaming=(variant == "candidate"))
+            else:
+                samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
             groups[variant].extend(samples)
         # Different geometry is not a same-work comparison.
         outputs = {tuple(row["output"]) for group in groups.values() for row in group}
         if len(outputs) != 1:
             raise ValueError("different fitted output geometry")
-        if square_gray:
+        if square_gray or streaming:
             if next(iter(outputs)) != (768, 432):
                 raise ValueError("gray/gray-alpha fixture did not exercise the 5x square reduction")
         if layout in ("rgb", "rgba"):
@@ -362,12 +369,13 @@ def main():
     layouts.add_argument("--fractional-rgba", action="store_true")
     layouts.add_argument("--fractional-gray", action="store_true")
     layouts.add_argument("--square-gray", action="store_true")
+    layouts.add_argument("--streaming", action="store_true")
     p.add_argument("--allocation", action="store_true", help="require candidate admission receipts")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, streaming=args.streaming), indent=2))
 
 
 if __name__ == "__main__":

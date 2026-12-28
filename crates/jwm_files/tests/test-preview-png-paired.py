@@ -307,6 +307,36 @@ class PngPaired(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     paired.receipt(report, manifest, "abc", layout)
 
+    def test_streaming_requires_cold_candidate_witness(self):
+        original = trace()
+        streamed = original.replace("resize_us=20", "resize_us=20 streamed=true")
+        self.assertEqual(paired.first_decode(original, streaming=False),
+                         paired.first_decode(streamed, streaming=True))
+        for wrong, mode in ((original, True), (streamed, False),
+                            (streamed.replace("streamed=true", "streamed=false"), True)):
+            with self.assertRaises(ValueError):
+                paired.first_decode(wrong, streaming=mode)
+
+    def test_streaming_summary_requires_all_four_layouts_and_flags(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for v in paired.SEQUENCE:
+                (root / v).write_bytes(v.encode())
+            seen = []
+            def receipt(report, manifest, digest, layout, streaming=None):
+                index = int(report.name.rsplit("-", 1)[1])
+                self.assertEqual(streaming, paired.SEQUENCE[index - 1] == "candidate")
+                seen.append((layout, index))
+                sample = dict(paired.first_decode(trace()), output=[768, 432], ms=50,
+                              **{f"observer_{k}_ns": 1000 for k in paired.OBSERVER})
+                return [sample] * 3
+            with patch.object(paired, "receipt", side_effect=receipt):
+                result = paired.summary(root, streaming=True)
+                self.assertEqual(set(result), {"gray", "gray-alpha", "rgb", "rgba"})
+                self.assertEqual(len(seen), 16)
+                self.assertEqual(result["rgba"]["candidate"]["n"], 6)
+
     def test_initial_decode_not_cache_or_original(self):
         self.assertEqual(paired.first_decode(trace()), {"output": [640, 360], "decode_us": 10, "resize_us": 20,
                           "decode_resize_us": 30, "queue_to_worker_us": 100,

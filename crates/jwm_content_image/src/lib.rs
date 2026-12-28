@@ -114,6 +114,7 @@ pub struct SizedImagePreview {
 #[derive(Debug, Default)]
 pub struct PreviewDecodeTimings {
     pub backend: &'static str,
+    pub streamed: bool,
     pub header: Duration,
     pub allocate: Duration,
     pub decode: Duration,
@@ -163,6 +164,17 @@ fn decode_png_samples(
     consumer: Consumer,
     cancel: &dyn Fn() -> bool,
 ) -> Result<ImageSamples, ImageDecodeError> {
+    let (reader, expected, pixels) = open_png(bytes, consumer, cancel)?;
+    decode_png_reader(reader, expected, pixels, cancel)
+}
+
+type PngReader<'a> = png::Reader<Cursor<&'a [u8]>>;
+
+fn open_png<'a>(
+    bytes: &'a [u8],
+    consumer: Consumer,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(PngReader<'a>, (u32, u32), usize), ImageDecodeError> {
     ensure_active(cancel)?;
     if bytes.len() > IMAGE_PREVIEW_BYTE_LIMIT {
         return Err(ImageDecodeError::ImageLimit);
@@ -176,7 +188,7 @@ fn decode_png_samples(
     let header = decoder.read_header_info().map_err(png_error)?;
     let expected = (header.width, header.height);
     let pixels = check_image_size(expected.0, expected.1)?;
-    let mut reader = decoder.read_info().map_err(png_error)?;
+    let reader = decoder.read_info().map_err(png_error)?;
     let info = reader.info();
     if info.is_animated()
         || (matches!(consumer, Consumer::Viewer)
@@ -184,6 +196,15 @@ fn decode_png_samples(
     {
         return Err(ImageDecodeError::NotStaticPng);
     }
+    Ok((reader, expected, pixels))
+}
+
+fn decode_png_reader(
+    mut reader: PngReader<'_>,
+    expected: (u32, u32),
+    pixels: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImageSamples, ImageDecodeError> {
     let size = reader
         .output_buffer_size()
         .filter(|size| *size <= pixels * 4)
@@ -277,6 +298,212 @@ fn into_rgba(
     })
 }
 
+enum StreamFit {
+    Ineligible,
+    Restart,
+    Image(SizedImagePreview),
+}
+
+/// Fit eligible noninterlaced PNGs one output row at a time. No full
+/// source-size raster is needed; the complete CRC/trailer validation
+/// still completes before any result is returned.
+fn try_stream_png_fit(
+    reader: &mut PngReader<'_>,
+    source: (u32, u32),
+    pixels: usize,
+    size: PreviewSize,
+    start: Instant,
+    cancel: &dyn Fn() -> bool,
+) -> Result<StreamFit, ImageDecodeError> {
+    if !matches!(size, PreviewSize::Fit { .. }) {
+        return Ok(StreamFit::Ineligible);
+    }
+    let info = reader.info();
+    if info.interlaced
+        || info.icc_profile.is_some()
+        || info.frame_control.is_some()
+        || (info.width, info.height) != source
+    {
+        return Ok(StreamFit::Ineligible);
+    }
+    let Ok((width, height)) = size.dimensions(source.0, source.1) else {
+        return Ok(StreamFit::Ineligible);
+    };
+    if !source.0.is_multiple_of(width)
+        || !source.1.is_multiple_of(height)
+        || source.0 / width != source.1 / height
+        || !(2..=6).contains(&(source.0 / width))
+    {
+        return Ok(StreamFit::Ineligible);
+    }
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight || color == png::ColorType::Indexed {
+        return Ok(StreamFit::Ineligible);
+    }
+    let channels = color.samples();
+    let output_bytes = reader
+        .output_buffer_size()
+        .filter(|n| *n <= pixels * 4)
+        .ok_or(ImageDecodeError::ImageLimit)?;
+    if output_bytes != pixels * channels {
+        return Err(ImageDecodeError::NotStaticPng);
+    }
+    let mut timings = PreviewDecodeTimings {
+        backend: "png",
+        streamed: true,
+        decode: start.elapsed(),
+        ..Default::default()
+    };
+    macro_rules! choose_scale {
+        ($channels:literal) => {
+            match source.0 / width {
+                2 => stream_bands::<$channels, 2>(reader, width, height, cancel, &mut timings),
+                3 => stream_bands::<$channels, 3>(reader, width, height, cancel, &mut timings),
+                4 => stream_bands::<$channels, 4>(reader, width, height, cancel, &mut timings),
+                5 => stream_bands::<$channels, 5>(reader, width, height, cancel, &mut timings),
+                6 => stream_bands::<$channels, 6>(reader, width, height, cancel, &mut timings),
+                _ => unreachable!(),
+            }
+        };
+    }
+    let image = match channels {
+        1 => choose_scale!(1),
+        2 => choose_scale!(2),
+        3 => choose_scale!(3),
+        4 => choose_scale!(4),
+        _ => return Err(ImageDecodeError::NotStaticPng),
+    }?;
+    // Metadata that only becomes visible after finishing must still receive
+    // the same full-sample normalization as the original path.
+    if reader.info().icc_profile.is_some()
+        || reader.info().is_animated()
+        || reader.info().frame_control.is_some()
+    {
+        return Ok(StreamFit::Restart);
+    }
+    Ok(StreamFit::Image(SizedImagePreview {
+        source_width: source.0,
+        source_height: source.1,
+        image,
+        timings,
+    }))
+}
+
+fn stream_bands<const C: usize, const S: usize>(
+    reader: &mut png::Reader<Cursor<&[u8]>>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+    timings: &mut PreviewDecodeTimings,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let stride = width as usize * S * C;
+    let span = S * C;
+    let area = (S * S) as u32;
+    let mut band = vec![0; stride * S];
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for _ in 0..height {
+        let start = Instant::now();
+        for row in band.chunks_exact_mut(stride) {
+            ensure_active(cancel)?;
+            if reader.read_row(row).map_err(png_error)?.is_none() {
+                return Err(ImageDecodeError::NotStaticPng);
+            }
+        }
+        timings.decode += start.elapsed();
+        let start = Instant::now();
+        for x in 0..width as usize {
+            let mut rgb = [0_u32; 3];
+            let mut alpha = 0_u32;
+            let offset = x * span;
+            for row in band.chunks_exact(stride) {
+                for pixel in row[offset..offset + span].as_chunks::<C>().0 {
+                    let a = if C == 2 || C == 4 {
+                        u32::from(pixel[C - 1])
+                    } else {
+                        1
+                    };
+                    alpha += a;
+                    rgb[0] += a * u32::from(pixel[0]);
+                    if C >= 3 {
+                        rgb[1] += a * u32::from(pixel[1]);
+                        rgb[2] += a * u32::from(pixel[2]);
+                    }
+                }
+            }
+            if C <= 2 {
+                rgb = [rgb[0]; 3];
+            }
+            let divisor = if C == 2 || C == 4 { alpha } else { area };
+            for v in rgb {
+                rgba.push((v + divisor / 2).checked_div(divisor).unwrap_or(0) as u8);
+            }
+            rgba.push(if C == 2 || C == 4 {
+                ((alpha + area / 2) / area) as u8
+            } else {
+                255
+            });
+        }
+        timings.resize += start.elapsed();
+    }
+    let start = Instant::now();
+    if reader
+        .read_row(&mut band[..stride])
+        .map_err(png_error)?
+        .is_some()
+    {
+        return Err(ImageDecodeError::NotStaticPng);
+    }
+    reader.finish().map_err(png_error)?;
+    ensure_active(cancel)?;
+    timings.decode += start.elapsed();
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn finish_png_preview(
+    samples: ImageSamples,
+    size: PreviewSize,
+    start: Instant,
+    cancel: &dyn Fn() -> bool,
+) -> Result<SizedImagePreview, ImageDecodeError> {
+    let (source_width, source_height) = (samples.width, samples.height);
+    let mut timings = PreviewDecodeTimings {
+        backend: "png",
+        ..Default::default()
+    };
+    let packed_fit = matches!(samples.layout, SampleLayout::Gray | SampleLayout::Rgb)
+        || (samples.layout == SampleLayout::GrayAlpha
+            && size.dimensions(source_width, source_height)? != (source_width, source_height));
+    let image = if packed_fit {
+        timings.decode = start.elapsed();
+        let (width, height) = size.dimensions(source_width, source_height)?;
+        let resize = Instant::now();
+        let image = fit_samples(samples, width, height, cancel)?;
+        timings.resize = resize.elapsed();
+        image
+    } else {
+        // Preserve the original conversion, cancellation and timing
+        // boundary when no gray-alpha reduction is needed, or for
+        // RGBA PNG (including RGB tRNS).
+        let image = into_rgba(samples, cancel)?;
+        timings.decode = start.elapsed();
+        let (width, height) = size.dimensions(source_width, source_height)?;
+        let resize = Instant::now();
+        let image = fit_image(image, width, height, cancel)?;
+        timings.resize = resize.elapsed();
+        image
+    };
+    Ok(SizedImagePreview {
+        source_width,
+        source_height,
+        image,
+        timings,
+    })
+}
+
 pub fn decode_preview_image(
     bytes: &[u8],
     format: PreviewFormat,
@@ -288,41 +515,17 @@ pub fn decode_preview_image(
         PreviewFormat::Jpeg => decode_sized_jpeg(bytes, size, Consumer::Preview, cancel),
         PreviewFormat::Png => {
             let start = Instant::now();
-            let samples = decode_png_samples(bytes, Consumer::Preview, cancel)?;
-            let (source_width, source_height) = (samples.width, samples.height);
-            let mut timings = PreviewDecodeTimings {
-                backend: "png",
-                ..Default::default()
-            };
-            let packed_fit = matches!(samples.layout, SampleLayout::Gray | SampleLayout::Rgb)
-                || (samples.layout == SampleLayout::GrayAlpha
-                    && size.dimensions(source_width, source_height)?
-                        != (source_width, source_height));
-            let image = if packed_fit {
-                timings.decode = start.elapsed();
-                let (width, height) = size.dimensions(source_width, source_height)?;
-                let resize = Instant::now();
-                let image = fit_samples(samples, width, height, cancel)?;
-                timings.resize = resize.elapsed();
-                image
-            } else {
-                // Preserve the original conversion, cancellation and timing
-                // boundary when no gray-alpha reduction is needed, or for
-                // RGBA PNG (including RGB tRNS).
-                let image = into_rgba(samples, cancel)?;
-                timings.decode = start.elapsed();
-                let (width, height) = size.dimensions(source_width, source_height)?;
-                let resize = Instant::now();
-                let image = fit_image(image, width, height, cancel)?;
-                timings.resize = resize.elapsed();
-                image
-            };
-            Ok(SizedImagePreview {
-                source_width,
-                source_height,
-                image,
-                timings,
-            })
+            let (mut reader, expected, pixels) = open_png(bytes, Consumer::Preview, cancel)?;
+            let samples =
+                match try_stream_png_fit(&mut reader, expected, pixels, size, start, cancel)? {
+                    StreamFit::Image(image) => return Ok(image),
+                    StreamFit::Ineligible => decode_png_reader(reader, expected, pixels, cancel)?,
+                    StreamFit::Restart => {
+                        drop(reader);
+                        decode_png_samples(bytes, Consumer::Preview, cancel)?
+                    }
+                };
+            finish_png_preview(samples, size, start, cancel)
         }
     }
 }
@@ -1307,5 +1510,262 @@ mod orientation_performance {
             candidate.sort_by(f64::total_cmp);
             eprintln!("orientation {orientation}: baseline {baseline:?}, candidate {candidate:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod streaming_png_probe {
+    use super::*;
+    fn full(
+        bytes: &[u8],
+        size: PreviewSize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<SizedImagePreview, ImageDecodeError> {
+        ensure_active(cancel)?;
+        let start = Instant::now();
+        let samples = decode_png_samples(bytes, Consumer::Preview, cancel)?;
+        finish_png_preview(samples, size, start, cancel)
+    }
+    fn fixture(w: u32, h: u32, color: png::ColorType) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut data = Vec::with_capacity((w * h) as usize * color.samples());
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..color.samples() as u32 {
+                    data.push(((x / 7) * 13 + (y / 11) * 27 + c * 71 + (x % 5) * 3) as u8);
+                }
+            }
+        }
+        let mut enc = png::Encoder::new(&mut bytes, w, h);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+        bytes
+    }
+    #[test]
+    fn exact_stream_square_all_channels() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for s in 2..=6 {
+                for (w, h) in [(1, 1), (7, 5), (13, 9), (97, 53)] {
+                    let bytes = fixture(w * s, h * s, color);
+                    let size = PreviewSize::Fit {
+                        width: w,
+                        height: h,
+                    };
+                    let old = full(&bytes, size, &|| false).unwrap();
+                    let new =
+                        decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+                    assert!(new.timings.streamed);
+                    assert!(!old.timings.streamed);
+                    assert_eq!(new.image, old.image);
+                    assert_eq!(
+                        (new.source_width, new.source_height),
+                        (old.source_width, old.source_height)
+                    );
+                    assert!(matches!(
+                        decode_preview_image(&bytes, PreviewFormat::Png, size, &|| true),
+                        Err(ImageDecodeError::Cancelled)
+                    ));
+                    // The last byte is a trailer checksum witness. Full reader finish cannot skip it.
+                    let mut corrupt = bytes.clone();
+                    *corrupt.last_mut().unwrap() ^= 1;
+                    assert!(full(&corrupt, size, &|| false).is_err());
+                    assert!(
+                        decode_preview_image(&corrupt, PreviewFormat::Png, size, &|| false)
+                            .is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_fallbacks_and_cancel_do_not_change_results() {
+        let bytes = fixture(70, 50, png::ColorType::Rgba);
+        let reduce = PreviewSize::Fit {
+            width: 14,
+            height: 10,
+        };
+        let cancel = || false;
+        for size in [
+            PreviewSize::Original,
+            PreviewSize::Fit {
+                width: 13,
+                height: 9,
+            },
+            PreviewSize::Fit {
+                width: 0,
+                height: 10,
+            },
+        ] {
+            let before = full(&bytes, size, &cancel);
+            let after = decode_preview_image(&bytes, PreviewFormat::Png, size, &cancel);
+            match (before, after) {
+                (Ok(before), Ok(after)) => {
+                    assert!(!after.timings.streamed);
+                    assert_eq!(before.image, after.image);
+                }
+                (Err(before), Err(after)) => assert_eq!(before, after),
+                _ => panic!("fallback changed outcome"),
+            }
+        }
+        let mut profiled = Vec::new();
+        let mut info = png::Info::with_size(70, 50);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(srgb_icc_profile().unwrap().into());
+        let original = decode_png_samples(&bytes, Consumer::Preview, &cancel).unwrap();
+        png::Encoder::with_info(&mut profiled, info)
+            .unwrap()
+            .write_header()
+            .unwrap()
+            .write_image_data(&original.bytes)
+            .unwrap();
+        let result = decode_preview_image(&profiled, PreviewFormat::Png, reduce, &cancel).unwrap();
+        assert!(!result.timings.streamed);
+        assert_eq!(
+            result.image,
+            full(&profiled, reduce, &cancel).unwrap().image
+        );
+        let checks = std::cell::Cell::new(0);
+        assert!(matches!(
+            decode_preview_image(&bytes, PreviewFormat::Png, reduce, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            }),
+            Err(ImageDecodeError::Cancelled)
+        ));
+        assert_eq!(checks.get(), 10);
+        for cut in [8, 32, bytes.len() / 2, bytes.len() - 1] {
+            assert!(full(&bytes[..cut], reduce, &cancel).is_err());
+            assert!(
+                decode_preview_image(&bytes[..cut], PreviewFormat::Png, reduce, &cancel).is_err()
+            );
+        }
+        // Corrupt first IDAT CRC while retaining full PNG and IEND.
+        let mut damaged = bytes.clone();
+        let mut pos = 8;
+        loop {
+            let len = u32::from_be_bytes(damaged[pos..pos + 4].try_into().unwrap()) as usize;
+            if &damaged[pos + 4..pos + 8] == b"IDAT" {
+                damaged[pos + 8 + len] ^= 1;
+                break;
+            }
+            pos += 12 + len;
+        }
+        assert!(full(&damaged, reduce, &cancel).is_err());
+        assert!(decode_preview_image(&damaged, PreviewFormat::Png, reduce, &cancel).is_err());
+    }
+
+    #[test]
+    fn adam7_keeps_full_path_and_sixteen_bit_normalization_is_exact() {
+        // 4x4 RGB, seven Adam7 passes with genuine interlaced rows.
+        const ADAM7: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
+            8, 2, 0, 0, 1, 81, 148, 57, 191, 0, 0, 0, 52, 73, 68, 65, 84, 120, 156, 21, 198, 49, 1,
+            0, 48, 8, 3, 193, 87, 82, 17, 204, 81, 194, 140, 136, 40, 137, 18, 4, 182, 189, 233,
+            224, 49, 130, 145, 231, 231, 44, 141, 166, 119, 2, 117, 84, 114, 245, 150, 33, 173,
+            216, 201, 102, 47, 83, 66, 15, 241, 45, 147, 188, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        let size = PreviewSize::Fit {
+            width: 2,
+            height: 2,
+        };
+        let image = decode_preview_image(ADAM7, PreviewFormat::Png, size, &|| false).unwrap();
+        assert!(!image.timings.streamed);
+        assert_eq!(image.image, full(ADAM7, size, &|| false).unwrap().image);
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, 4, 4);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let samples: Vec<u8> = (0..16u16).flat_map(|x| (x * 4097).to_be_bytes()).collect();
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&samples)
+            .unwrap();
+        let image = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+        assert!(image.timings.streamed);
+        assert_eq!(image.image, full(&bytes, size, &|| false).unwrap().image);
+        // Viewer still rejects 16-bit input for its broader fallback.
+        assert!(decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false).is_err());
+    }
+
+    #[test]
+    #[ignore = "paired large fixture benchmark"]
+    fn compare_streaming() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            let bytes = fixture(3840, 2160, color);
+            assert!(bytes.len() <= IMAGE_PREVIEW_BYTE_LIMIT);
+            for scale in [2, 3, 4, 5, 6] {
+                let size = PreviewSize::Fit {
+                    width: 3840 / scale,
+                    height: 2160 / scale,
+                };
+                for control in [false, true] {
+                    for trial in 0..14 {
+                        let measure = |old: bool| {
+                            let t = Instant::now();
+                            let image = if old || control {
+                                full(&bytes, size, &|| false).unwrap().image
+                            } else {
+                                decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                                    .unwrap()
+                                    .image
+                            };
+                            (image, t.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "STREAM,{:?},{scale},{control},{trial},{:.6},{:.6}",
+                            color, a.1, b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "isolated peak RSS probe"]
+    fn isolated_memory() {
+        let bytes = std::fs::read(std::env::var_os("PNG_FIXTURE").unwrap()).unwrap();
+        let size = PreviewSize::Fit {
+            width: 768,
+            height: 432,
+        };
+        let image = if std::env::var("PNG_ARM").unwrap() == "full" {
+            full(&bytes, size, &|| false).unwrap().image
+        } else {
+            decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                .unwrap()
+                .image
+        };
+        assert_eq!(
+            (image.width, image.height, image.rgba.len()),
+            (768, 432, 768 * 432 * 4)
+        );
+        let digest = std::hint::black_box(
+            image
+                .rgba
+                .iter()
+                .fold(0u64, |h, b| h.wrapping_mul(1099511628211) ^ u64::from(*b)),
+        );
+        println!("MEMORY,{digest:016x}");
     }
 }

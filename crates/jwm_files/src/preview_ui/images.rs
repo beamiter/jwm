@@ -336,7 +336,7 @@ impl Load<'_> {
         self.trace.fields(
             "decode_end",
             format_args!(
-                "backend={} source={}x{} output={}x{} header_us={} alloc_us={} decode_us={} orient_us={} resize_us={}",
+                "backend={} source={}x{} output={}x{} header_us={} alloc_us={} decode_us={} orient_us={} resize_us={} streamed={}",
                 decoded.timings.backend,
                 decoded.source_width,
                 decoded.source_height,
@@ -346,7 +346,8 @@ impl Load<'_> {
                 decoded.timings.allocate.as_micros(),
                 decoded.timings.decode.as_micros(),
                 decoded.timings.orient.as_micros(),
-                decoded.timings.resize.as_micros()
+                decoded.timings.resize.as_micros(),
+                decoded.timings.streamed
             ),
         );
         let raster = Raster {
