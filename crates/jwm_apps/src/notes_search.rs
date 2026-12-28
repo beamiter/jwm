@@ -261,6 +261,55 @@ fn open_member_from(
     if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
         return Err("搜索结果所属目录已被替换。".into());
     }
+    let mut parts = relative.components().peekable();
+    if parts.peek().is_none() {
+        return Err("搜索结果不是普通笔记文件。".into());
+    }
+    while let Some(component) = parts.next() {
+        let Component::Normal(name) = component else {
+            return Err("无效的笔记路径。".into());
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if parts.peek().is_none() {
+                0
+            } else {
+                libc::O_DIRECTORY
+            };
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| "无效的笔记路径。")?;
+        // Resolve exactly one normal component relative to the still-open
+        // directory. This avoids allocating a procfs path and resolving its
+        // magic link. Nonblocking/no-follow and close-on-exec remain required.
+        // SAFETY: the parent FD and NUL-terminated name remain live for the
+        // syscall, no creation flag is set, and a successful FD is owned once.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        parent = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    }
+    if !parent.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("搜索结果不是普通笔记文件。".into());
+    }
+    check_root(root, identity)?;
+    Ok(parent)
+}
+
+#[cfg(test)]
+fn open_member_from_procfs(
+    root: &Path,
+    identity: (u64, u64),
+    path: &Path,
+    mut parent: File,
+) -> Result<File, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "搜索结果超出笔记目录。")?;
+    if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
+        return Err("搜索结果所属目录已被替换。".into());
+    }
     let parts: Vec<_> = relative.components().collect();
     for (index, component) in parts.iter().enumerate() {
         let Component::Normal(name) = component else {
@@ -2023,6 +2072,125 @@ mod tests {
                     "boundary":"same database, sorted query through exact opened path/stamp verification; excludes reconciliation and GUI",
                 })
             );
+        }
+    }
+
+    #[test]
+    fn descriptor_relative_open_matches_procfs_and_rejects_invalid_members() {
+        use std::io::Read;
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let fixture = Fixture::new("openat-exact");
+        let root = fixture.root();
+        let nested = root.join("中 nested");
+        fs::create_dir(&nested).unwrap();
+        let raw = nested.join(std::ffi::OsString::from_vec(b"raw-\xff.md".to_vec()));
+        fs::write(&raw, "exact bytes").unwrap();
+        fs::write(root.join("first.md"), "first").unwrap();
+        symlink(&raw, root.join("link.md")).unwrap();
+        symlink(&nested, root.join("link-dir")).unwrap();
+        fs::write(fixture.0.join("outside.md"), "outside").unwrap();
+        symlink(fixture.0.join("outside.md"), root.join("outside-link.md")).unwrap();
+        let fifo = root.join("fifo.md");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let identity = FileVersion::from(&directory(&root).unwrap().metadata().unwrap()).identity();
+        for path in [
+            &raw,
+            &root.join("first.md"),
+            &root.join("中 nested/./raw-\u{fffd}.md"),
+            &root,
+            &root.join("link.md"),
+            &root.join("outside-link.md"),
+            &root.join("link-dir").join(raw.file_name().unwrap()),
+            &root.join("fifo.md"),
+            &root.join("missing.md"),
+            &root.join("first.md/child"),
+            &root.join("../notes/first.md"),
+            &fixture.0.join("outside.md"),
+            &root.join(std::ffi::OsString::from_vec(b"nul\0.md".to_vec())),
+        ] {
+            let before = open_member_from_procfs(&root, identity, path, directory(&root).unwrap());
+            let after = open_member(&root, identity, path);
+            assert_eq!(before.is_ok(), after.is_ok(), "{path:?}");
+            if let (Ok(mut before), Ok(mut after)) = (before, after) {
+                assert_eq!(
+                    FileVersion::from(&before.metadata().unwrap()),
+                    FileVersion::from(&after.metadata().unwrap())
+                );
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                before.read_to_end(&mut a).unwrap();
+                after.read_to_end(&mut b).unwrap();
+                assert_eq!(a, b);
+                let fd_flags = unsafe { libc::fcntl(after.as_raw_fd(), libc::F_GETFD) };
+                let status_flags = unsafe { libc::fcntl(after.as_raw_fd(), libc::F_GETFL) };
+                assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0);
+                assert!(status_flags >= 0 && status_flags & libc::O_NONBLOCK != 0);
+                assert_eq!(status_flags & libc::O_ACCMODE, libc::O_RDONLY);
+            }
+        }
+        let held = directory(&root).unwrap();
+        fs::rename(&root, fixture.0.join("retired")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("first.md"), "replacement").unwrap();
+        assert!(open_member(&root, identity, &root.join("first.md")).is_err());
+        assert!(open_member_from(&root, identity, &root.join("first.md"), held).is_err());
+    }
+
+    #[test]
+    #[ignore = "paired opened-path verification, not GUI or complete search latency"]
+    fn benchmark_descriptor_relative_member_open() {
+        let fixture = Fixture::new("openat-bench");
+        let root = fixture.root();
+        let identity = FileVersion::from(&directory(&root).unwrap().metadata().unwrap()).identity();
+        for depth in [0, 2, 4] {
+            let mut paths = Vec::new();
+            for i in 0..10_000 {
+                let mut path = root.clone();
+                for level in 0..depth {
+                    path.push(format!("dir-{level}-{}", i / 100));
+                }
+                fs::create_dir_all(&path).unwrap();
+                path.push(format!("note-{depth}-{i:05}.md"));
+                fs::write(&path, "# Exact\nneedle").unwrap();
+                paths.push(path);
+            }
+            let expected: Vec<_> = paths
+                .iter()
+                .map(|p| FileVersion::from(&fs::metadata(p).unwrap()))
+                .collect();
+            for aa in [false, true] {
+                for trial in 0..if aa { 6 } else { 14 } {
+                    let mut ms = [0.; 2];
+                    for arm in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let old = arm == 0 || aa;
+                        let start = Instant::now();
+                        let actual = paths
+                            .iter()
+                            .map(|p| {
+                                let file = if old {
+                                    open_member_from_procfs(
+                                        &root,
+                                        identity,
+                                        p,
+                                        directory(&root).unwrap(),
+                                    )
+                                } else {
+                                    open_member(&root, identity, p)
+                                }
+                                .unwrap();
+                                FileVersion::from(&file.metadata().unwrap())
+                            })
+                            .collect::<Vec<_>>();
+                        ms[arm] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(actual, expected);
+                    }
+                    println!(
+                        "NOTES_OPEN_PAIR {depth},{aa},{trial},{:.6},{:.6}",
+                        ms[0], ms[1]
+                    );
+                }
+            }
         }
     }
 
