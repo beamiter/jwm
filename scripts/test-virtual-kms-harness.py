@@ -110,13 +110,18 @@ class DesktopTests(unittest.TestCase):
         drop = [["start"], ["target_ready"], ["drop_at", "647", "485"], ["drop_received"]]
         returned = drop[:2] + [["drop_at", "1120", "412"]] + drop[3:]
         data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse,
-                    edge_events=edge, drop_events=drop, x_drop_events=returned)
+                    edge_events=edge, drop_events=drop, x_drop_events=returned, ssh_events=pair("key", 30),
+                    ssh_view_pixel=KMS.BLUE, ssh_control_pixel=KMS.BLUE)
         self.assertTrue(KMS.validate_remote(data.__getitem__)["phone"]["unicode"])
         for key, bad in [("remote_pixel", KMS.BACKGROUND), ("remote_events", events[:-1]),
                          ("remote_events", events + pair("key", 88)), ("remote_events", events[1:]),
                          ("phone_events", phone[:-1]), ("phone_events", phone + [["phone_text"]]),
                          ("reverse_events", reverse[:-1]), ("reverse_events", reverse + [["KeyPress", "56"]]),
                          ("reverse_events", reverse + [["KeyPress", "96"]]),
+                         ("ssh_events", []), ("ssh_events", pair("key", 30) * 2),
+                         ("ssh_events", pair("key", 30) + pair("key", 88)),
+                         ("ssh_events", pair("key", 1) + pair("key", 30)),
+                         ("ssh_view_pixel", KMS.BACKGROUND), ("ssh_control_pixel", KMS.BACKGROUND),
                          ("edge_events", edge + [["KeyPress", "50"]]),
                          ("x_drop_events", returned[:-1]), ("x_drop_events", drop),
                          ("x_drop_events", returned * 2),

@@ -116,10 +116,11 @@ in the hub using the local clipboard.
 - Native desktop sharing runs for one foreground session. Login services,
   remote lock-screen access and XEmbed still require their X11 paths.
   Use `--wayland-select` for an individual window.
-- The SSH convenience command can open a native local window for a remote
-  X11 desktop. A repeat launch with the same monitor and settings asks the
-  compositor for attention. The compositor decides whether to focus the window.
-  To share a Wayland desktop, start a foreground share on that desktop.
+- Use `jwm-remote ssh user@desktop --wayland-desktop` to request an
+  [approved Wayland share over SSH](#quickest-over-ssh). This also requires
+  approval for viewing only. A repeat launch with the same desktop,
+  monitor and settings asks the compositor for attention. The compositor
+  decides whether to focus the window.
 
 ### X11 desktop sharing
 
@@ -1017,9 +1018,12 @@ filesystem writes can still delay process reaping; this is not a hard kernel-I/O
 shutdown guarantee.
 
 
-If you can already SSH to the other machine as the user logged in to its JWM
-session, nothing needs to be set up there beyond installing the same
-`jwm-remote` version.
+Log in over SSH as the user of the running desktop and install compatible
+`jwm-remote` builds on both ends. The remote desktop defaults to X11.
+To request a JWM Wayland desktop, choose **SSH · Wayland** in the connection
+picker or use `--wayland-desktop`. The local viewer follows your current
+desktop independently. Use `--viewer-backend x11` or
+`--viewer-backend wayland-desktop` to pin the local window.
 
 Both helpers must also use the same application protocol. Builds can both print
 `jwm-remote 0.2.0` while speaking different protocols; compare the `Local protocol`
@@ -1028,13 +1032,23 @@ line from `jwm-remote doctor` on each machine. An older host may report
 Update both helpers together in that case.
 
 ```bash
+jwm-remote ssh user@desktop --wayland-desktop --grab-input
+jwm-remote ssh user@desktop --wayland-desktop --view-only
+jwm-remote ssh user@desktop --wayland-desktop --share-all-monitors
 jwm-remote ssh user@desktop --grab-input
 jwm-remote ssh user@desktop --grab-input --monitor DP-0   # one monitor
 jwm-remote ssh user@desktop --receive-clipboard           # copy there, paste here
 jwm-remote ssh user@desktop --grab-input --clipboard      # copy and paste both ways
 ```
 
-What it does:
+**Remote Wayland approval** is required for each SSH launch, including
+view-only. On the host keyboard press **Ctrl+Shift+F12** within 30 seconds
+to accept, **Esc** to decline, or **Ctrl+Shift+F12** again to revoke.
+A pending request is withdrawn if SSH closes. For viewing without
+other permissions, the helper requires desktop protocol version 5 and
+fails if the compositor cannot obtain approval.
+
+The SSH helper takes the following steps.
 
 1. Generates a fresh 256-bit key for this one session and hands it to the
    other machine on the SSH channel's standard input (`host --key-stdin`).
@@ -1043,10 +1057,12 @@ What it does:
    (`--once`), with input unless `--view-only`. The
    [clipboard](#clipboard-sharing) stays off unless you pass
    `--receive-clipboard` or `--clipboard`. Nothing listens on the LAN.
-3. Finds the display of your running JWM session there (`--display auto`):
-   the `DISPLAY` and `XAUTHORITY` of the oldest `jwm` process you own. An SSH
-   login has neither, and a gdm session on `:1` with its cookie under
-   `/run/user/<uid>/gdm` is not guessable.
+3. For X11, `--display auto` finds the display from your running JWM session.
+   For Wayland the helper uses the remote `WAYLAND_DISPLAY` or `wayland-0` in
+   the remote `XDG_RUNTIME_DIR`. Use `--wayland-display wayland-1` or an
+   absolute remote socket path to select a different socket. It waits for
+   approval before listening. It never falls back to X11. Use `--monitor`
+   for one output or `--share-all-monitors` for the display switcher.
 4. Forwards a local loopback port to that host with `ssh -L` and opens the
    viewer on it. The window title names the machine:
    `user@desktop (DP-0) - JWM Remote - keyboard + pointer; ...`.
@@ -1057,10 +1073,8 @@ network the remote sshd may hold the channel open for much longer, but the
 session's own idle timeout ends it within seconds and the one-session host
 exits with it. Either way nothing stays running on the other machine.
 
-This grants nothing new: the SSH login can already run any program as that
-user, including a host with `--allow-input`. The session's traffic is
-encrypted twice. SSH also provides its independently authenticated channel;
-the native transport now has ephemeral forward secrecy of its own.
+The session runs inside the SSH tunnel and also uses JWM's authenticated
+transport. The SSH login does not replace approval of a Wayland share.
 
 ### Automatic hardware video
 
@@ -1213,7 +1227,7 @@ to compatible native presentation as described below.
 | Native Wayland desktop viewer | `remote-wayland` | Native presentation feedback, continuous resize and authorized source switching | Desktop keyboard, pointer, scroll, grab, clipboard, shortcut toggle and eligible direct/relay reconnects. |
 | Native Wayland single-surface capture | `remote-wayland` | JPEG tiles and negotiated lossless repair. With `remote-h264`, opt-in DMA-BUF to H.264 for a fixed view-only source. | View-only and managed one-shot control can switch among locally granted windows. Each scoped lease applies to one surface. |
 | Scoped Wayland viewer (`--viewer-backend wayland`) | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
-| SSH convenience command | `remote-x11`, optionally `remote-wayland` | X11 video negotiation through a loopback SSH tunnel | X11 host with a local X11 or native Wayland desktop viewer. |
+| SSH convenience command | `remote-x11`, optionally `remote-wayland` | One-session host through a loopback SSH tunnel | Local and remote desktops selected independently. Wayland hosts require physical approval. |
 
 For the individual Wayland modes see [native viewer](remote-wayland-viewer.md)
 and [source permissions](remote-wayland-source.md). Legacy peers must match the
@@ -3793,7 +3807,8 @@ can opt into `--low-bandwidth`. The `--jpeg`
 override is for a single `connect` or `ssh` command. Saving a profile with
 `--jpeg` is rejected.
 
-Supported settings include the address/SSH alias, monitor selection for SSH,
+Supported settings include the address/SSH alias, the remote SSH desktop
+(`--wayland-desktop` or X11 by default), monitor selection for SSH,
 local display, input mode, grab-release keysym, clipboard consent and file limit.
 Save `--viewer-backend x11` or `--viewer-backend wayland-desktop` to pin a
 local desktop viewer. If omitted, the viewer follows the current desktop each

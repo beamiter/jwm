@@ -3388,6 +3388,29 @@ pub fn run_host_with_media(
     allow_audio: bool,
     progress: fn(ShareProgress),
 ) -> RemoteResult<()> {
+    run_host_with_approval(
+        options,
+        allow_h264,
+        allow_hevc444,
+        allow_audio,
+        false,
+        progress,
+    )
+}
+
+/// Require the compositor's physical approval on a display-only launch.
+/// Control, audio and clipboard grants always require it on Wayland.
+pub fn run_host_with_approval(
+    options: HostOptions,
+    allow_h264: bool,
+    allow_hevc444: bool,
+    allow_audio: bool,
+    confirm_view: bool,
+    progress: fn(ShareProgress),
+) -> RemoteResult<()> {
+    if confirm_view && options.capture_source != CaptureSource::WaylandDesktop {
+        return Err(invalid_data("--confirm-view requires --wayland-desktop").into());
+    }
     if allow_audio
         && (options.wayland_select || matches!(options.capture_area, CaptureArea::Window(_)))
     {
@@ -3427,6 +3450,13 @@ pub fn run_host_with_media(
     }
     let key = options.key.load()?;
     let options = Arc::new(options);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let ssh = matches!(options.key, KeySource::Stdin);
+    // Watch the channel before asking for physical confirmation. Closing the
+    // viewer must also withdraw a pending request, before any listener exists.
+    if ssh {
+        stop_when_stdin_closes(Arc::clone(&shutdown))?;
+    }
     let relay = options.listen.relay_access(&key)?;
     let grants = host_source_grants(&options)?;
     // Bind the instance before announcing readiness, not on viewer arrival.
@@ -3434,16 +3464,19 @@ pub fn run_host_with_media(
     let window_capture = if options.capture_source == CaptureSource::WaylandDesktop {
         #[cfg(feature = "remote-wayland")]
         {
-            use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, INPUT};
+            use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, CONFIRM_VIEW, INPUT};
             let drops = if super::x11_drag::enabled() {
                 native_drag_flags(&options)
             } else {
                 0
             };
-            let flags = u32::from(options.allow_input) * INPUT
+            let mut flags = u32::from(options.allow_input) * INPUT
                 | u32::from(options.allow_clipboard) * CLIPBOARD
                 | drops
                 | u32::from(allow_audio) * AUDIO;
+            if flags == 0 && (confirm_view || ssh) {
+                flags = CONFIRM_VIEW;
+            }
             let areas = grants
                 .iter()
                 .map(|(_, area)| area.clone())
@@ -3453,6 +3486,7 @@ pub fn run_host_with_media(
                 &areas,
                 options.max_width,
                 flags,
+                ssh.then_some(shutdown.as_ref()),
             )?;
             Some(GrantedCapture::WaylandDesktop(Box::new(capture)))
         }
@@ -3502,7 +3536,6 @@ pub fn run_host_with_media(
         None
     };
     let window_capture = Arc::new(Mutex::new(window_capture));
-    let shutdown = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, Arc::clone(&shutdown))?;
     flag::register(SIGTERM, Arc::clone(&shutdown))?;
     #[cfg(feature = "remote-wayland")]
@@ -3555,12 +3588,12 @@ pub fn run_host_with_media(
         eprintln!("jwm-remote: outbound relay mode; no desktop listener");
         return accept_relay_sessions(relay, &key, &shutdown, &admission, progress, serve);
     }
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let listen = options.listen.tcp_address();
     let listener = bind_listener(listen).map_err(|error| listener_bind_error(listen, error))?;
     listener.set_nonblocking(true)?;
-    if matches!(options.key, KeySource::Stdin) {
-        stop_when_stdin_closes(Arc::clone(&shutdown))?;
-    }
     let local_address = listener.local_addr()?;
     if !local_address.ip().is_loopback() && !options.allow_lan {
         return Err(permission_denied(format!(

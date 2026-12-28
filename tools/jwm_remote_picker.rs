@@ -44,7 +44,10 @@ pub struct PickerArgs {
 enum Target {
     Lan(String),
     Relay(RelayTarget),
-    Ssh(String),
+    Ssh {
+        destination: String,
+        wayland_desktop: bool,
+    },
 }
 
 impl Target {
@@ -52,7 +55,14 @@ impl Target {
         match &profile.connection {
             Connection::Connect { address, .. } => Self::Lan(canonical_address(address)),
             Connection::Relay { target, .. } => Self::Relay(target.clone()),
-            Connection::Ssh { destination, .. } => Self::Ssh(destination.clone()),
+            Connection::Ssh {
+                destination,
+                wayland_desktop,
+                ..
+            } => Self::Ssh {
+                destination: destination.clone(),
+                wayland_desktop: *wayland_desktop,
+            },
         }
     }
 
@@ -63,9 +73,12 @@ impl Target {
                 &normalize_address(address).ok()?,
             ))),
             "relay" => Some(Self::Relay(address.parse().ok()?)),
-            "ssh" => {
+            "ssh" | "ssh-wayland" => {
                 validate_destination(address).ok()?;
-                Some(Self::Ssh(address.to_owned()))
+                Some(Self::Ssh {
+                    destination: address.to_owned(),
+                    wayland_desktop: transport == "ssh-wayland",
+                })
             }
             _ => None,
         }
@@ -73,7 +86,11 @@ impl Target {
 
     fn address(&self) -> &str {
         match self {
-            Self::Lan(address) | Self::Ssh(address) => address,
+            Self::Lan(address)
+            | Self::Ssh {
+                destination: address,
+                ..
+            } => address,
             Self::Relay(target) => target.as_str(),
         }
     }
@@ -82,7 +99,7 @@ impl Target {
         match self {
             Self::Lan(address) => Some(address.parse::<SocketAddr>().ok()?.ip()),
             Self::Relay(_) => None,
-            Self::Ssh(destination) => destination
+            Self::Ssh { destination, .. } => destination
                 .rsplit('@')
                 .next()?
                 .trim_matches(['[', ']'])
@@ -95,7 +112,11 @@ impl Target {
         match self {
             Self::Lan(_) => "LAN",
             Self::Relay(_) => "Relay",
-            Self::Ssh(_) => "SSH",
+            Self::Ssh {
+                wayland_desktop: true,
+                ..
+            } => "SSH · Wayland",
+            Self::Ssh { .. } => "SSH",
         }
     }
 
@@ -103,7 +124,7 @@ impl Target {
         match self {
             Self::Lan(address) => ProbeTarget::Direct(address.clone()),
             Self::Relay(target) => ProbeTarget::Direct(target.address().to_owned()),
-            Self::Ssh(destination) => ProbeTarget::Ssh(destination.clone()),
+            Self::Ssh { destination, .. } => ProbeTarget::Ssh(destination.clone()),
         }
     }
 }
@@ -256,9 +277,15 @@ fn candidates(
             entries.push(make(direct, None));
         }
         if !entries.iter().any(|entry| {
-            matches!(entry.target, Target::Ssh(_)) && entry.target.ip() == Some(peer.address)
+            matches!(entry.target, Target::Ssh { .. }) && entry.target.ip() == Some(peer.address)
         }) {
-            entries.push(make(Target::Ssh(peer.address.to_string()), None));
+            entries.push(make(
+                Target::Ssh {
+                    destination: peer.address.to_string(),
+                    wayland_desktop: false,
+                },
+                None,
+            ));
         }
     }
     entries
@@ -1143,10 +1170,17 @@ fn new_profile(
     quality: Option<StreamQuality>,
     ids: &[String],
 ) -> RemoteResult<Option<Profile>> {
-    let (ssh, relay) = if let Some(target) = &target {
+    let (ssh, relay, wayland_desktop) = if let Some(target) = &target {
         (
-            matches!(target, Target::Ssh(_)),
+            matches!(target, Target::Ssh { .. }),
             matches!(target, Target::Relay(_)),
+            matches!(
+                target,
+                Target::Ssh {
+                    wayland_desktop: true,
+                    ..
+                }
+            ),
         )
     } else {
         let mut modes: Vec<_> = ids
@@ -1154,9 +1188,10 @@ fn new_profile(
             .map(|id| format!("{id}  |  My relay · Use the keys already on this computer"))
             .collect();
         modes.extend([
-            "SSH  |  Use a login or SSH alias".to_owned(),
+            "SSH  |  Connect to the remote X11 desktop".to_owned(),
             "LAN  |  Connect to a JWM host with its desktop key".to_owned(),
             "Internet relay  |  Enter a device ID, or ID@host for manual setup".to_owned(),
+            "SSH · Wayland  |  Request the remote JWM Wayland desktop".to_owned(),
         ]);
         let Some(index) = picker_ui::choose("Connection type", &modes)? else {
             return Ok(None);
@@ -1168,9 +1203,12 @@ fn new_profile(
                 StreamQuality::Auto,
             )?));
         }
-        (index == ids.len(), index == ids.len() + 2)
+        let native = index == ids.len() + 3;
+        (index == ids.len() || native, index == ids.len() + 2, native)
     };
-    let title = if ssh {
+    let title = if wayland_desktop {
+        "Wayland SSH destination (remote approval required)"
+    } else if ssh {
         "SSH destination (user@host or alias)"
     } else if relay {
         "My relay ID or ID@host:port"
@@ -1203,6 +1241,9 @@ fn new_profile(
         if ssh { "ssh" } else { "connect" }.to_owned(),
         "--grab-input".to_owned(),
     ];
+    if wayland_desktop {
+        argv.push("--wayland-desktop".to_owned());
+    }
     if relay {
         let Some(path) = picker_ui::prompt("Relay access key file (absolute path)", "")? else {
             return Ok(None);
@@ -1335,6 +1376,41 @@ fn add_connection(directory: &Path, entries: &[Candidate]) -> RemoteResult<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ssh_history_and_one_shot_actions_preserve_the_requested_desktop() {
+        let native = Target::from_history("ssh-wayland:user@192.0.2.25").unwrap();
+        let legacy = Target::from_history("ssh:user@192.0.2.25").unwrap();
+        assert_ne!(native, legacy);
+        assert_eq!(native.label(), "SSH · Wayland");
+        assert_eq!(native.address(), legacy.address());
+        assert_eq!(native.ip().unwrap(), legacy.ip().unwrap());
+        assert!(matches!(native.probe(),ProbeTarget::Ssh(name) if name=="user@192.0.2.25"));
+        assert!(Target::from_history("ssh-wayland:-option").is_none());
+        let saved = profile_from_command(
+            Cli::try_parse_from([
+                "jwm-remote",
+                "ssh",
+                native.address(),
+                "--wayland-desktop",
+                "--grab-input",
+                "--clipboard",
+            ])
+            .unwrap()
+            .command,
+        )
+        .unwrap();
+        assert_eq!(Target::from_profile(&saved), native);
+        assert!(matches!(
+            picker_command(&view_once(&saved)).unwrap(),
+            Command::Ssh {
+                wayland_desktop: true,
+                view_only: true,
+                clipboard: false,
+                grab_input: false,
+                ..
+            }
+        ));
+    }
     #[test]
     fn preset_changes_cannot_bypass_a_busy_store_or_overwrite_a_newer_profile() {
         let temp = tempfile::tempdir().unwrap();

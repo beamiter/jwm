@@ -55,9 +55,9 @@ not a new tiling paradigm and not a feature-count race.
   produced by [juliafun/waterlily](https://github.com/beamiter/juliafun/tree/master/waterlily) on CPU, CUDA, or ROCm (no Julia dependency in JWM).
 - Live configuration reload and a newline-delimited JSON IPC API exposed through
   `jwm-tool`.
-- Authenticated JWM-to-JWM remote viewing and XTEST control over SSH, a
+- Authenticated JWM-to-JWM remote viewing and control over SSH, a
   trusted LAN or a [self-hosted Internet relay](docs/remote-control.md#internet-relay)
-  through `jwm-remote` (x11rb and xcb sessions).
+  through `jwm-remote` (x11rb, xcb and [Wayland DRM/KMS](docs/remote-wayland-desktop.zh-CN.md) sessions).
 - [Phone browser remote](docs/remote-control.md#phone-browser) over a trusted
   LAN or your own [Internet relay](docs/remote-control.md#phone-relay),
   with a one-time PIN and optional touch and keyboard control.
@@ -615,22 +615,29 @@ the terminal to stop.
 [Pairing and gestures](docs/remote-control.md#phone-browser)
 · [手机遥控指南](docs/remote-phone.zh-CN.md)
 
-## Remote control between JWM X11 sessions
+## Remote control between JWM desktops
 
 If you can SSH to the other machine, one command is enough. It starts a
 loopback-only host there for this session, with a fresh key handed over the
 SSH channel, and opens it here through an SSH tunnel:
 
 ```bash
-jwm-remote ssh user@desktop --grab-input            # whole desktop
+jwm-remote ssh user@desktop --wayland-desktop --grab-input   # JWM Wayland
+jwm-remote ssh user@desktop --grab-input                     # X11
 jwm-remote ssh user@desktop --grab-input --monitor DP-0
 jwm-remote ssh user@desktop --receive-clipboard     # copy there, paste here
 ```
 
-Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
+Choose **SSH · Wayland** in the connection picker or add `--wayland-desktop`
+to request a remote JWM Wayland session. On the computer being shared, press
+**Ctrl+Shift+F12** on its keyboard within 30 seconds to approve, **Esc** to
+decline, or **Ctrl+Shift+F12** again to stop. SSH viewing also needs approval.
+The local viewer follows your current desktop automatically.
+
+Click the viewer to take control. Press **Ctrl+Super+F12** (Super is the Win
 key) to release the local keyboard and pointer.
 
-Press **Super+R** on JWM X11 or open **Remote Control** from the launcher.
+Press **Super+R** in JWM or open **Remote Control** from the launcher.
 Existing shortcuts take priority. Type to search, then press **Enter** to
 connect or **Ctrl+Enter** for one view-only session with clipboard sharing
 off. Press **F3** to [receive new remote copies](docs/remote-control.md#clipboard-sharing)

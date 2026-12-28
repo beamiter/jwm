@@ -10,12 +10,12 @@
 //! - the host listens on the remote loopback only, reached through an SSH
 //!   local forward, so nothing is opened on the LAN and the traffic gains
 //!   SSH's forward secrecy on top of the session's own encryption;
-//! - the host finds the display of the user's running JWM session itself;
+//! - X11 hosts discover the display. A Wayland host uses its own compositor
+//!   socket and waits for a physical confirmation, even for view-only.
 //! - the host stops when the SSH channel closes, so closing or killing the
 //!   viewer leaves nothing running on the other machine.
 //!
-//! Control is not a new grant: the SSH login can already run anything as
-//! that user, including a host with `--allow-input`.
+//! The local viewer backend and the requested host desktop are independent.
 
 use super::RemoteResult;
 use super::client::{ClientOptions, run_ssh_client};
@@ -53,7 +53,7 @@ const HEVC444_HELPER_READY: &str = "hardware HEVC 4:4:4 negotiation available";
 
 #[derive(Clone, Debug)]
 pub struct SshOptions {
-    /// Local viewer only. SSH continues to launch a one-session X11 host.
+    /// Local viewer only. The remote display is selected separately.
     pub viewer_backend: ViewerBackend,
     pub viewer_wayland_display: Option<String>,
     pub quality: super::quality::StreamQuality,
@@ -68,8 +68,14 @@ pub struct SshOptions {
     pub ssh_options: Vec<String>,
     /// Path of `jwm-remote` on the other machine; found automatically if unset.
     pub remote_command: Option<String>,
-    /// Share one RandR monitor of the other machine.
+    /// Start an explicitly confirmed JWM Wayland desktop host.
+    pub wayland_desktop: bool,
+    /// Optional socket name in the host's own graphical session.
+    pub wayland_display: Option<String>,
+    /// Share one monitor of the other machine.
     pub monitor: Option<String>,
+    /// Ask the host to discover and grant each display and the combined root.
+    pub share_all_monitors: bool,
     /// Explicit additional host grants, fixed for the session.
     pub shared_sources: Vec<CaptureArea>,
     pub fps: Option<u16>,
@@ -160,6 +166,7 @@ fn run_ssh_session(
     }
     options.frame_limits.validate()?;
     validate_destination(&options.destination)?;
+    validate_remote_desktop(&options)?;
     // Reject local input errors before creating a session slot or starting SSH.
     validate_local_viewer(&options)?;
     options.viewer_backend.validate_seamless_input(
@@ -602,6 +609,37 @@ fn classify_host_line(line: &str) -> HostLine<'_> {
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reject mismatched display flags before opening the session slot or SSH.
+fn validate_remote_desktop(options: &SshOptions) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if options.share_all_monitors && !options.shared_sources.is_empty() {
+        return Err(invalid(
+            "--share-all-monitors conflicts with individual source grants",
+        ));
+    }
+    if let Some(socket) = &options.wayland_display {
+        if !options.wayland_desktop {
+            return Err(invalid("--wayland-display requires --wayland-desktop"));
+        }
+        // Do not resolve a remote display under the local runtime directory.
+        let path = Path::new(socket);
+        if socket.starts_with('-')
+            || socket.ends_with('/')
+            || socket.ends_with("/.")
+            || socket.chars().any(char::is_control)
+            || path.file_name().is_none()
+            || (!path.is_absolute() && socket.contains('/'))
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(invalid(
+                "expected a remote Wayland socket name or absolute path",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_local_viewer(options: &SshOptions) -> RemoteResult<()> {
     match options.viewer_backend {
         ViewerBackend::X11 if options.viewer_wayland_display.is_none() => Ok(()),
@@ -844,9 +882,16 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
     } else {
         String::new()
     };
+    let mut host = String::new();
+    if options.wayland_desktop {
+        host.push_str(&format!(";host_wayland={:?}", options.wayland_display));
+    }
+    if options.share_all_monitors {
+        host.push_str(";share_all_monitors");
+    }
     let digest = Sha256::digest(
         format!(
-            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}{viewer}",
+            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}{viewer}{host}",
             (&options.destination, &options.ssh_options, &options.remote_command),
             options.shared_sources,
             options.view_only,
@@ -953,8 +998,21 @@ fn remote_host_script_with_hardware(
             None => shell_quote(command),
         },
     };
-    let mut host =
-        format!("host --listen 127.0.0.1:{remote_port} --key-stdin --once --display auto");
+    let mut host = format!("host --listen 127.0.0.1:{remote_port} --key-stdin --once");
+    if options.wayland_desktop {
+        // An old helper must reject an unknown request, never silently fall
+        // back to automatic X11 discovery or an unattended view-only grant.
+        host.push_str(" --wayland-desktop --confirm-view");
+        if let Some(socket) = &options.wayland_display {
+            host.push_str(" --wayland-display ");
+            host.push_str(&shell_quote(socket));
+        }
+    } else {
+        host.push_str(" --display auto");
+    }
+    if options.share_all_monitors {
+        host.push_str(" --share-all-monitors");
+    }
     if options.stats_json {
         host.push_str(" --stats-json");
     }
@@ -1097,6 +1155,9 @@ mod tests {
             destination: "ubuntu@desk".into(),
             ssh_options: Vec::new(),
             remote_command: None,
+            wayland_desktop: false,
+            wayland_display: None,
+            share_all_monitors: false,
             monitor: None,
             shared_sources: Vec::new(),
             fps: None,
@@ -1350,6 +1411,51 @@ mod tests {
         native.viewer_backend = ViewerBackend::Wayland;
         native.display = None;
         assert!(validate_local_viewer(&native).is_err());
+    }
+
+    #[test]
+    fn ssh_remote_desktop_is_part_of_the_session_policy() {
+        let mut host = options();
+        let x11 = peer_label(&host);
+        host.wayland_desktop = true;
+        let native = peer_label(&host);
+        assert!(!same_session_policy(&x11, &native));
+        host.wayland_display = Some("wayland-2".into());
+        let other = peer_label(&host);
+        assert!(!same_session_policy(&native, &other));
+        host.share_all_monitors = true;
+        assert!(!same_session_policy(&other, &peer_label(&host)));
+        assert!(validate_remote_desktop(&host).is_ok());
+        host.shared_sources.push(CaptureArea::Root);
+        assert!(validate_remote_desktop(&host).is_err());
+    }
+
+    #[test]
+    fn ssh_remote_socket_is_validated_in_the_hosts_namespace() {
+        let mut host = options();
+        host.wayland_display = Some("wayland-1".into());
+        assert!(validate_remote_desktop(&host).is_err());
+        host.wayland_desktop = true;
+        for name in ["wayland-1", "/run/user/1234/seat one's display"] {
+            host.wayland_display = Some(name.into());
+            validate_remote_desktop(&host).unwrap();
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "-socket",
+            "nested/child",
+            "/run/../other",
+            "/",
+            "/run/",
+            "/run/.",
+            "line\nbreak",
+            "nul\0",
+        ] {
+            host.wayland_display = Some(name.into());
+            assert!(validate_remote_desktop(&host).is_err(), "{name:?}");
+        }
     }
 
     #[test]
@@ -1731,6 +1837,33 @@ mod tests {
             printed.contains("[--clipboard-file-limit]\n[2147483648]\n"),
             "{printed}"
         );
+        let mut native = options();
+        native.wayland_desktop = true;
+        native.wayland_display = Some("/run/user/1234/seat one's display".into());
+        native.viewer_backend = ViewerBackend::WaylandDesktop;
+        native.viewer_wayland_display = Some("viewer-socket".into());
+        native.view_only = true;
+        native.share_all_monitors = true;
+        native.monitor = Some("DP-2".into());
+        let output = run_script(&remote_host_script(&native, 50002), &path);
+        assert!(output.status.success(), "{output:?}");
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(printed.starts_with("[host]\n[--listen]\n[127.0.0.1:50002]\n[--key-stdin]\n[--once]\n\
+            [--wayland-desktop]\n[--confirm-view]\n[--wayland-display]\n[/run/user/1234/seat one's display]\n\
+            [--share-all-monitors]\n[--monitor]\n[DP-2]\n"), "{printed}");
+        for absent in [
+            "[--display]",
+            "viewer-socket",
+            "[--allow-input]",
+            "[--allow-clipboard]",
+            "[--allow-audio]",
+        ] {
+            assert!(!printed.contains(absent), "{printed}");
+        }
+        native.view_only = false;
+        native.clipboard = true;
+        let script = remote_host_script(&native, 50003);
+        assert!(script.contains("--allow-input") && script.contains("--allow-clipboard"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -11,8 +11,8 @@ use super::{
 use crate::{
     backend::api::ToastNotification,
     remote_desktop_protocol::{
-        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, DESKTOP_VERSION, FILE_DROP, FILE_SEND,
-        INPUT, MAX_OUTPUTS,
+        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP,
+        FILE_SEND, INPUT, MAX_OUTPUTS,
         server::jwm_remote_desktop_v1::{JwmRemoteDesktopV1, Request},
     },
     sync_ext::MutexExt,
@@ -297,7 +297,8 @@ fn start(
     screens: Vec<Screen>,
     flags: u32,
 ) {
-    if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP | FILE_SEND) != 0
+    if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP | FILE_SEND | CONFIRM_VIEW) != 0
+        || (flags & CONFIRM_VIEW != 0 && owner.version() < 5)
         || (flags & (FILE_DROP | FILE_SEND) != 0
             && (owner.version() < 2
                 || (flags & FILE_SEND != 0 && owner.version() < 4)

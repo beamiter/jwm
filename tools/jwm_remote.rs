@@ -10,7 +10,7 @@ use jwm::remote::client::{
 use jwm::remote::clipboard_files::{parse_size, staging_root};
 use jwm::remote::clipboard_policy::{ClipboardDirection, ClipboardMode};
 use jwm::remote::clipboard_staging_budget::{self, Status as StagingBudgetStatus};
-use jwm::remote::host::{HostOptions, run_host_with_media};
+use jwm::remote::host::{HostOptions, run_host_with_approval};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, DesktopBackend, Profile, Store, Viewer};
@@ -157,7 +157,7 @@ impl FrameLimitArgs {
 /// Additional immutable source grants; never inferred from viewer requests.
 #[derive(Debug, Clone, Default, Args)]
 struct ShareArgs {
-    /// Also grant this RandR monitor (repeatable; max 32 sources total).
+    /// Also grant this display (repeatable; max 32 sources total).
     #[arg(long, value_name = "NAME", value_parser = parse_monitor)]
     share_monitor: Vec<String>,
     /// Also grant this fixed root rectangle (repeatable).
@@ -202,6 +202,7 @@ impl ShareArgs {
     about = "JWM-to-JWM remote viewing and control over SSH, LAN or a private Internet relay",
     after_help = r#"When SSH login is available, start a temporary loopback host with a fresh key.
   jwm-remote ssh [USER@]HOST --grab-input
+  jwm-remote ssh [USER@]HOST --wayland-desktop --grab-input
 
 Moving to a new controller? Back up saved relay connections once, then restore
 on any JWM machine. Both actions are also available in 'jwm-remote pick'.
@@ -558,6 +559,10 @@ enum Command {
         ])]
         wayland_desktop: bool,
 
+        /// Require physical approval on the Wayland host even for view-only sharing.
+        #[arg(long, requires = "wayland_desktop")]
+        confirm_view: bool,
+
         /// Select live Wayland windows locally on one persistent connection.
         /// Plain view-only accepts comma-separated indices. Scoped modes take one index.
         #[arg(long, requires = "once", group = "native_host_source", conflicts_with_all = ["display", "window", "monitor", "region", "share_monitor", "share_region", "share_root", "allow_input", "allow_clipboard", "allow_window_resize", "key_stdin", "capture_source"])]
@@ -666,11 +671,12 @@ enum Command {
         #[arg(long)]
         stats_json: bool,
     },
-    /// Control another JWM desktop through SSH, with nothing set up there.
+    /// Open an X11 or locally approved JWM Wayland desktop through SSH.
     ///
     /// Starts a host on the other machine over SSH -- loopback only, for one
     /// session, with a fresh key handed over the SSH channel -- and opens it
     /// here through an SSH tunnel. Needs `jwm-remote` installed on both.
+    /// The remote desktop defaults to X11. Use --wayland-desktop for JWM Wayland.
     Ssh {
         /// Stream quality preset. Auto fits the viewer and keeps existing encoder settings.
         #[arg(long, value_enum, default_value = "auto")]
@@ -700,8 +706,20 @@ enum Command {
         #[arg(long, value_parser = parse_max_width)]
         max_width: Option<u16>,
 
-        /// Share one monitor of the other machine by RandR name (see
-        /// `xrandr --listmonitors` there), instead of all of them.
+        /// Request the remote JWM Wayland desktop. Someone must approve
+        /// sharing on that computer with Ctrl+Shift+F12, even for view-only.
+        #[arg(long)]
+        wayland_desktop: bool,
+
+        /// Wayland socket on the remote computer. Defaults to its WAYLAND_DISPLAY.
+        #[arg(long, value_name = "SOCKET", requires = "wayland_desktop")]
+        wayland_display: Option<String>,
+
+        /// Share each monitor and the combined desktop on the remote computer.
+        #[arg(long, conflicts_with_all = ["share_monitor", "share_region", "share_root"])]
+        share_all_monitors: bool,
+
+        /// Share one monitor by the remote X11 or Wayland output name.
         #[arg(long, value_name = "NAME", value_parser = parse_monitor)]
         monitor: Option<String>,
 
@@ -764,7 +782,7 @@ enum Command {
         #[arg(long, value_name = "DISPLAY")]
         display: Option<String>,
 
-        /// Local window backend, x11 or wayland-desktop. The SSH host still uses X11.
+        /// Local window backend, x11 or wayland-desktop. Independent of the remote host.
         #[arg(long, value_parser = parse_ssh_viewer)]
         viewer_backend: Option<ViewerBackend>,
 
@@ -1324,6 +1342,9 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
         Command::Ssh {
             viewer_backend,
             viewer_wayland_display,
+            wayland_desktop,
+            wayland_display,
+            share_all_monitors,
             quality,
             stats_json,
             destination,
@@ -1378,8 +1399,14 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
-            if !shares.is_empty() {
-                return Err(profile_error("profiles do not store extra source grants; use ssh directly with --share-monitor/--share-region/--share-root").into());
+            if wayland_display.is_some() {
+                return Err(profile_error(
+                    "profiles do not store a remote Wayland socket; use ssh directly",
+                )
+                .into());
+            }
+            if share_all_monitors || !shares.is_empty() {
+                return Err(profile_error("profiles do not store extra source grants; use ssh directly with --share-all-monitors/--share-monitor/--share-region/--share-root").into());
             }
             if remote_command.is_some() || !ssh_options.is_empty() {
                 return Err(profile_error("profiles do not store SSH commands or arbitrary options; use an SSH config alias").into());
@@ -1387,6 +1414,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             (
                 Connection::Ssh {
                     destination,
+                    wayland_desktop,
                     monitor,
                     fps,
                     jpeg_quality,
@@ -1480,6 +1508,7 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
         }
         Connection::Ssh {
             destination,
+            wayland_desktop,
             monitor,
             fps,
             jpeg_quality,
@@ -1487,6 +1516,9 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
             low_bandwidth,
         } => {
             args.extend(["ssh".to_owned(), destination.clone()]);
+            if *wayland_desktop {
+                args.push("--wayland-desktop".to_owned());
+            }
             if *low_bandwidth {
                 args.push("--low-bandwidth".to_owned());
             }
@@ -2028,6 +2060,7 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
             allow_input,
             allow_window_resize,
             wayland_desktop,
+            confirm_view,
             wayland_select,
             wayland_resize_follow,
             wayland_popups,
@@ -2104,7 +2137,7 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
             } else {
                 shares.areas(&capture_area)?
             };
-            run_host_with_media(
+            run_host_with_approval(
                 HostOptions {
                     max_control_duration: max_wayland_control_duration.unwrap_or_default(),
                     listen: relay.endpoint(Some(listen))?.with_lan(lan_listen)?,
@@ -2148,6 +2181,7 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
                 allow_h264 || automatic_video,
                 allow_hevc444 || (automatic_video && !allow_h264),
                 allow_audio,
+                confirm_view,
                 if foreground_status {
                     child::report_progress
                 } else {
@@ -2158,6 +2192,9 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
         Command::Ssh {
             viewer_backend,
             viewer_wayland_display,
+            wayland_desktop,
+            wayland_display,
+            share_all_monitors,
             quality,
             stats_json,
             destination,
@@ -2195,8 +2232,16 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
                 .clone()
                 .map_or(CaptureArea::Root, CaptureArea::Monitor);
             let shared_sources = shares.areas(&initial)?;
-            let history_target = format!("ssh:{destination}");
+            let transport = if wayland_desktop {
+                "ssh-wayland"
+            } else {
+                "ssh"
+            };
+            let history_target = format!("{transport}:{destination}");
             let options = SshOptions {
+                wayland_desktop,
+                wayland_display,
+                share_all_monitors,
                 viewer_backend: viewer_backend.unwrap_or_default(),
                 viewer_wayland_display,
                 quality,
@@ -4217,6 +4262,97 @@ mod tests {
     }
 
     #[test]
+    fn ssh_profiles_distinguish_remote_desktop_from_local_backend() {
+        let base = ["jwm-remote", "ssh", "user@desk"];
+        for remote in [false, true] {
+            let mut args = base.to_vec();
+            args.extend([
+                "--viewer-backend",
+                "x11",
+                "--monitor",
+                "DP-2",
+                "--view-only",
+            ]);
+            if remote {
+                args.push("--wayland-desktop");
+            }
+            let profile = profile_from_command(Cli::try_parse_from(args).unwrap().command).unwrap();
+            let data = serde_json::to_string(&profile).unwrap();
+            assert_eq!(data.contains("wayland_desktop"), remote);
+            let profile = validated_profile(Profile::decode(data.as_bytes()).unwrap()).unwrap();
+            let Command::Ssh {
+                wayland_desktop,
+                wayland_display: None,
+                viewer_backend: Some(ViewerBackend::X11),
+                view_only: true,
+                monitor: Some(monitor),
+                ..
+            } = command_from_profile(&profile).unwrap()
+            else {
+                panic!("SSH settings changed")
+            };
+            assert_eq!(monitor, "DP-2");
+            assert_eq!(wayland_desktop, remote);
+        }
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(base.into_iter().chain(args.iter().copied()));
+        for flag in ["--wayland-display=wayland-42", "--share-all-monitors"] {
+            let command = parse(&["--wayland-desktop", flag]).unwrap().command;
+            assert!(profile_from_command(command).is_err());
+        }
+        assert!(parse(&["--wayland-display=wayland-42"]).is_err());
+        for flag in [
+            "--share-root",
+            "--share-monitor=DP-2",
+            "--share-region=20x40+0+0",
+        ] {
+            assert!(parse(&["--share-all-monitors", flag]).is_err());
+        }
+        assert!(
+            parse(&[
+                "--wayland-desktop",
+                "--wayland-display=wayland-42",
+                "--viewer-backend=x11",
+                "--display=:22",
+                "--share-all-monitors",
+                "--monitor=DP-2"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn wayland_ssh_helper_cannot_start_a_different_capture_mode() {
+        let base = [
+            "jwm-remote",
+            "host",
+            "--once",
+            "--key-stdin",
+            "--confirm-view",
+        ];
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(
+            Cli::try_parse_from(
+                base.into_iter()
+                    .chain(["--wayland-desktop", "--display=auto"])
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(base.into_iter().chain(["--wayland-desktop"]))
+                .unwrap()
+                .command,
+            Command::Host {
+                wayland_desktop: true,
+                confirm_view: true,
+                allow_input: false,
+                allow_clipboard: false,
+                allow_audio: false,
+                ..
+            }
+        ));
+    }
+    #[test]
     fn low_bandwidth_ssh_option_survives_saved_profile_selection() {
         let args = ["jwm-remote", "ssh", "desk", "--low-bandwidth"];
         let profile = profile_from_command(Cli::try_parse_from(args).unwrap().command).unwrap();
@@ -4553,6 +4689,7 @@ mod tests {
             let mut bad = profile.clone();
             bad.connection = Connection::Ssh {
                 destination: "desk".into(),
+                wayland_desktop: false,
                 monitor: None,
                 fps,
                 jpeg_quality: quality,

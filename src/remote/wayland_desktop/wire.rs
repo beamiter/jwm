@@ -11,12 +11,14 @@ use super::super::{
     x11_keymap::{KeymapTable, NativeKeymap},
 };
 use crate::remote_desktop_protocol::{
-    CONFIRM_KEY, CONFIRM_SECONDS, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT, MAX_OUTPUTS,
+    CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT,
+    MAX_OUTPUTS,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
     fs::File,
     os::{fd::BorrowedFd, unix::net::UnixStream},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -123,9 +125,21 @@ impl Wire {
         &self.state.monitors
     }
 
-    pub(super) fn authorize(&mut self, selected: &[usize], flags: u32) -> RemoteResult<()> {
+    pub(super) fn authorize(
+        &mut self,
+        selected: &[usize],
+        flags: u32,
+        cancelled: Option<&AtomicBool>,
+    ) -> RemoteResult<()> {
         let owner = self.state.desktop.as_ref().unwrap().clone();
-        let flags = supported_flags(owner.version(), flags);
+        let flags = supported_flags(owner.version(), flags)?;
+        let check_channel = || -> RemoteResult<()> {
+            if cancelled.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                return Err("SSH closed before desktop approval".into());
+            }
+            Ok(())
+        };
+        check_channel()?;
         self.state.file_flags = flags & (FILE_DROP | FILE_SEND);
         for &i in selected {
             owner.include_output(self.state.monitors[i].name.clone());
@@ -133,13 +147,24 @@ impl Wire {
         owner.share(flags);
         if flags != 0 {
             eprintln!(
-                "jwm-remote: confirm desktop sharing on the local keyboard with {CONFIRM_KEY} within {CONFIRM_SECONDS}s. Esc declines."
+                "jwm-remote: confirm desktop sharing on the host keyboard with {CONFIRM_KEY} within {CONFIRM_SECONDS}s. Esc declines."
             );
         }
-        self.wait(
-            Instant::now() + Duration::from_secs(CONFIRM_SECONDS) + PROTOCOL_TIMEOUT,
-            |s| s.ready,
-        )?;
+        let deadline = Instant::now() + Duration::from_secs(CONFIRM_SECONDS) + PROTOCOL_TIMEOUT;
+        while !self.state.ready {
+            check_channel()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("Wayland desktop did not respond in time".into());
+            }
+            let until = if cancelled.is_some() {
+                deadline.min(now + Duration::from_millis(100))
+            } else {
+                deadline
+            };
+            self.pump(until, None)?;
+        }
+        check_channel()?;
         if flags & INPUT != 0 && self.state.keymap.is_none() {
             return Err("Wayland input is missing the approved seat keymap".into());
         }
@@ -464,27 +489,44 @@ wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
 wayland_client::delegate_noop!(State: ignore ExtImageCaptureSourceV1);
 
-fn supported_flags(version: u32, flags: u32) -> u32 {
-    match version {
+fn supported_flags(version: u32, flags: u32) -> RemoteResult<u32> {
+    if flags & CONFIRM_VIEW != 0 && version < 5 {
+        return Err(
+            "update the JWM Wayland host for physical approval of a view-only share".into(),
+        );
+    }
+    Ok(match version {
         0 | 1 => flags & !(FILE_DROP | FILE_SEND),
         2 | 3 => flags & !FILE_SEND,
         _ => flags,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn required_physical_approval_cannot_be_downgraded() {
+        for version in 1..=4 {
+            assert!(supported_flags(version, CONFIRM_VIEW).is_err());
+            assert_eq!(supported_flags(version, 0).unwrap(), 0);
+        }
+        assert_eq!(
+            supported_flags(DESKTOP_VERSION, CONFIRM_VIEW).unwrap(),
+            CONFIRM_VIEW
+        );
+    }
+
+    #[test]
     fn earlier_compositors_keep_only_supported_drop_directions() {
         let base = INPUT | crate::remote_desktop_protocol::CLIPBOARD;
         let both = base | FILE_DROP | FILE_SEND;
-        assert_eq!(supported_flags(1, both), base);
+        assert_eq!(supported_flags(1, both).unwrap(), base);
         for v in 2..=3 {
-            assert_eq!(supported_flags(v, both), base | FILE_DROP);
-            assert_eq!(supported_flags(v, base | FILE_SEND), base);
+            assert_eq!(supported_flags(v, both).unwrap(), base | FILE_DROP);
+            assert_eq!(supported_flags(v, base | FILE_SEND).unwrap(), base);
         }
-        assert_eq!(supported_flags(DESKTOP_VERSION, both), both);
-        assert_eq!(supported_flags(DESKTOP_VERSION, base), base);
+        assert_eq!(supported_flags(DESKTOP_VERSION, both).unwrap(), both);
+        assert_eq!(supported_flags(DESKTOP_VERSION, base).unwrap(), base);
     }
 }

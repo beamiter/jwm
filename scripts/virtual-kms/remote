@@ -132,18 +132,22 @@ wait_log /viewer.log 'connected;' "$viewer"
 window=$(xctl search --onlyvisible --class JwmRemote | head -1)
 test -n "$window"
 xctl windowfocus "$window"
-geometry=$(xctl getwindowgeometry --shell "$window")
-echo "$geometry"
-w=$(field WIDTH)
-h=$(field HEIGHT)
-px=$(( $(field X) + w / 4 ))
-py=$(( $(field Y) + h / 4 ))
-# Xvfb's XWD stores the header length and color count in big endian.
-# Read one pixel from the private viewer, away from the cursor and toast.
-offset=$(( $(be32 0) + 12 * $(be32 76) + py * $(be32 48) + px * 4 ))
-sleep .7
-set -- $(od -An -tu1 -N3 -j"$offset" /fb/Xvfb_screen0)
-report remote_pixel printf '[%d,%d,%d]\n' "$3" "$2" "$1"
+viewer_pixel() {
+    pixel_label=$1
+    geometry=$(xctl getwindowgeometry --shell "$window")
+    echo "$geometry"
+    w=$(field WIDTH)
+    h=$(field HEIGHT)
+    px=$(( $(field X) + w / 4 ))
+    py=$(( $(field Y) + h / 4 ))
+    # Xvfb's XWD stores the header length and color count in big endian.
+    # Read one pixel from the private viewer, away from the cursor and toast.
+    offset=$(( $(be32 0) + 12 * $(be32 76) + py * $(be32 48) + px * 4 ))
+    sleep .7
+    set -- $(od -An -tu1 -N3 -j"$offset" /fb/Xvfb_screen0)
+    report "$pixel_label" printf '[%d,%d,%d]\n' "$3" "$2" "$1"
+}
+viewer_pixel remote_pixel
 clip() { DISPLAY=:92 xclip -selection clipboard "$@"; }
 printf 'viewer-测试' | clip -in -target UTF8_STRING
 i=0
@@ -436,8 +440,8 @@ jwm-tool msg killclient
 wait_exit "$viewer"
 wait_exit "$host"
 wait "$viewer"
-# Exercise the SSH launcher's *local* window without sshd or a real login.
-# The stand-in only uses the proposed loopback port. Never run the supplied
+# Exercise both sides of the SSH launcher without sshd or a real login.
+# The stand-in verifies options on a fixed guest fixture. Never run the supplied
 # shell command, log the ephemeral key or open a non-loopback listener.
 mkdir -m700 /run/test-transport
 cat >/run/test-transport/ssh <<'EOF'
@@ -450,7 +454,28 @@ case "$2" in
     *) exit 1 ;;
 esac
 echo launched >>/test-transports
-exec jwm-remote host --once --display :92 --listen "$listen" --key-stdin
+for arg do :; done
+case "${JWM_TEST_SSH_HOST:-x11}" in
+    x11)
+        case "$arg" in *" --display auto "*) ;; *) exit 1 ;; esac
+        exec jwm-remote host --once --display :92 --listen "$listen" --key-stdin ;;
+    withdraw|deny|view|control)
+        case "$arg" in
+            *" --display auto "*|*" --allow-clipboard"*) exit 1 ;;
+            *" --wayland-desktop --confirm-view --wayland-display "*) ;;
+            *) exit 1 ;;
+        esac
+        set -- host --once --listen "$listen" --key-stdin --wayland-desktop --confirm-view \
+            --wayland-display "$WAYLAND_DISPLAY"
+        case "$JWM_TEST_SSH_HOST:$arg" in
+            control:*" --share-all-monitors --allow-input "*) set -- "$@" --share-all-monitors --allow-input ;;
+            control:*|*" --allow-input"*) exit 1 ;;
+            # Keep the diagnostics channel open until the requester leaves.
+            withdraw:*) exec 3>&2 2>/withdraw-host.log ;;
+        esac
+        exec jwm-remote "$@" ;;
+    *) exit 1 ;;
+esac
 EOF
 chmod 700 /run/test-transport/ssh
 PATH="/run/test-transport:$PATH" jwm-remote ssh fixture --view-only --jpeg >/viewer.log 2>&1 &
@@ -467,6 +492,57 @@ wait_exit "$viewer"
 wait "$viewer"
 echo "Native profile and SSH viewer completed"
 kill "$xprobe"
+# In the opposite direction, require physical approval before the temporary
+# Wayland host listens, including in a view-only session. Its stdin is the
+# private pipe held by the requester, exactly as for the X11 fixture above.
+JWM_TEST_EVENT_LOG=/ssh-events native_shell_client --fullscreen --title SshProbe \
+    --color 2020ef >/client.log 2>&1 &
+probe=$!
+wait_log /ssh-events ' keyboard_enter ' "$probe"
+for request in withdraw deny view control; do
+    set -- --view-only
+    if [ "$request" = control ]; then set -- --share-all-monitors; fi
+    PATH="/run/test-transport:$PATH" DISPLAY=:92 JWM_TEST_SSH_HOST="$request" \
+        jwm-remote ssh fixture --wayland-desktop --wayland-display "$WAYLAND_DISPLAY" \
+        --viewer-backend x11 --jpeg "$@" >/viewer.log 2>&1 &
+    viewer=$!
+    if [ "$request" = withdraw ]; then
+        wait_log /withdraw-host.log 'confirm desktop sharing' "$viewer"
+        kill "$viewer"
+        wait_exit "$viewer"
+        wait_log /withdraw-host.log 'SSH closed before desktop approval' "$probe"
+        ! grep -q 'listening on' /withdraw-host.log || exit 1
+        continue
+    fi
+    wait_log /viewer.log 'confirm desktop sharing' "$viewer"
+    sleep .5
+    ! grep -q 'connected;' /viewer.log || exit 1
+    if [ "$request" = deny ]; then
+        step key_esc
+        wait_exit "$viewer"
+        if wait "$viewer" || grep -q 'connected;' /viewer.log; then exit 1; fi
+        continue
+    fi
+    step remote_approve
+    wait_log /viewer.log 'connected;' "$viewer"
+    window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+    test -n "$window"
+    xctl windowfocus "$window"
+    viewer_pixel "ssh_${request}_pixel"
+    xctl key a
+    if [ "$request" = control ]; then
+        wait_log /ssh-events ' 30 Value(Released)' "$probe"
+    else
+        sleep .4
+        ! grep -q ' 30 Value(' /ssh-events || exit 1
+    fi
+    step remote_revoke
+    wait_exit "$viewer"
+done
+report ssh_events cat /ssh-events
+kill "$probe"
+wait_exit "$probe"
+echo "Wayland SSH host withdrawal, denial, approved viewing and control completed"
 # A 16:9 region leaves visible black bars in this 4:3 guest. Exercise
 # real local pointer crossings and check exact input at the X11 recipient.
 xctl windowfocus "$root"

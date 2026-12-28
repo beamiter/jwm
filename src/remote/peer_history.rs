@@ -221,11 +221,13 @@ fn validate_target(name: &str, target: &str) -> io::Result<()> {
     } else {
         target.len() <= 320
             && !target.chars().any(char::is_control)
-            && ["lan:", "ssh:", "relay:"].iter().any(|prefix| {
-                target
-                    .strip_prefix(prefix)
-                    .is_some_and(|value| !value.is_empty())
-            })
+            && ["lan:", "ssh:", "ssh-wayland:", "relay:"]
+                .iter()
+                .any(|prefix| {
+                    target
+                        .strip_prefix(prefix)
+                        .is_some_and(|value| !value.is_empty())
+                })
     };
     if !valid {
         return Err(invalid("invalid peer history target"));

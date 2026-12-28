@@ -70,6 +70,7 @@ impl Desktop {
         areas: &[CaptureArea],
         max_width: u16,
         flags: u32,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> RemoteResult<Self> {
         let mut wire = Wire::connect(display)?;
         if areas.is_empty() || areas.len() > super::source_session::MAX_GRANTED_SOURCES {
@@ -85,7 +86,7 @@ impl Desktop {
             .collect::<Vec<_>>();
         selected.sort_unstable();
         selected.dedup();
-        wire.authorize(&selected, flags)?;
+        wire.authorize(&selected, flags, cancelled)?;
         Ok(Self {
             wire,
             plans,

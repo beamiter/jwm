@@ -326,7 +326,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                     elif key in ("composed_events", "dma_events", "recovery_events",
                                   "keyboard_events", "drag_events", "remote_events", "phone_events",
                                   "remote_region_events", "remote_return_events", "pair_events", "drop_events",
-                                  "send_events", "received_events", "x_drop_events"):
+                                  "send_events", "received_events", "x_drop_events", "ssh_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
                     elif key.startswith("prime_"):
@@ -669,6 +669,17 @@ def validate_remote_hub(dest):
     return dict(search=True, focus_restored=True, retired=True, phone_invitation=True)
 
 
+def validate_remote_ssh(read):
+    for mode in ("view", "control"):
+        rgb = read(f"ssh_{mode}_pixel")
+        require(len(rgb) == 3 and max(abs(a - b) for a, b in zip(rgb, BLUE)) < 16,
+                f"SSH {mode} did not show the Wayland probe: {rgb}")
+    keys = [row[3:] for row in read("ssh_events") if row[0] == "key" and row[3] not in ("29", "42")]
+    require(keys == [["30", "Value(Pressed)"], ["30", "Value(Released)"]],
+            f"expected a single key pair during approved SSH control: {keys}")
+    return dict(withdrawn=True, declined=True, view_only=True, control=True, revoked=True)
+
+
 def validate_remote(read):
     """Check actual viewer pixels and the receiving native surface's edges."""
     rgb = read("remote_pixel")
@@ -712,6 +723,7 @@ def validate_remote(read):
             and abs(int(drop[2][1]) - 640) <= 12 and abs(int(drop[2][2]) - 480) <= 12,
             f"expected one verified file copy near the root center: {drop}")
     return dict(rgb=rgb, motion=positions, scroll=axes, keyboard=True, drag=True, clipboard_text=True,
+                ssh_wayland_host=validate_remote_ssh(read),
                 clipboard_images=True, clipboard_files=True, revoked_on_vt_switch=True,
                 x11_viewer_drop=returned[2][1:],
                 native_viewer=dict(keyboard=True, mouse=True, clipboard_text=True, escape=True,

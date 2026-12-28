@@ -52,12 +52,36 @@ jwm-remote connect 127.0.0.1:48221 \
 用 `profile save` 保存连接时也能加这两个参数中的一个，固定本机使用的窗口后端。
 省略时，每次打开都按当前桌面选择。中继备份不携带本机后端偏好。
 单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
-原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。使用 `jwm-remote ssh 主机名`
-时，远端仍需 X11 会话。重复打开同一连接时，已有窗口会请求桌面提醒或切入前台。
+原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。重复打开同一连接时，
+已有窗口会请求桌面提醒或切入前台。
 
 直连受信任的局域网时，在被控端明确使用本机的局域网地址并加 `--allow-lan`，
 控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。
 桌面密钥和中继访问密钥必须分开。
+
+## 通过 SSH 请求对方的 Wayland 桌面
+
+在添加连接时选 **SSH · Wayland**，或者使用以下命令。两端都要安装兼容的
+`jwm-remote`，被控端要运行更新后的 JWM Wayland 会话。用桌面用户登录 SSH。
+
+```bash
+jwm-remote ssh user@desktop --wayland-desktop --grab-input
+jwm-remote ssh user@desktop --wayland-desktop --view-only
+jwm-remote ssh user@desktop --wayland-desktop --share-all-monitors --clipboard
+jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
+```
+
+**每次通过 SSH 发起共享，包括只观看，都需要对方确认。** 对方在实体键盘上
+按 **Ctrl+Shift+F12** 同意，按 **Esc** 拒绝，30 秒内不操作则取消。确认之前
+不会启动桌面监听。共享中再按一次 **Ctrl+Shift+F12** 即可停止。关闭控制端窗口
+会结束本次临时共享。剪贴板默认关闭。
+
+`--wayland-desktop` 选择被控端，省略时保留默认的 X11 行为。
+`--viewer-backend` 只选择本机窗口。若远端 SSH 环境没有设置 `WAYLAND_DISPLAY`，
+默认尝试其 `XDG_RUNTIME_DIR` 下的 `wayland-0`。其他会话可显式传
+`--wayland-display wayland-1` 或被控端的绝对套接字路径。连接失败时不会
+自动换到 X11。配置可保存远端后端和单个显示器名称，套接字及额外显示器授权
+仅限本次命令。
 
 ## 使用多屏、键鼠和剪贴板
 
@@ -154,5 +178,5 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
 - 原生窗口需要 `wp_presentation`，抓取依赖快捷键抑制协议，限制指针还需要
   指针约束协议。面板使用 `zwlr_layer_shell_v1`，原生剪贴板使用 `ext-data-control-v1`。
 - `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
-  原生桌面共享仅用于当前前台会话。登录后自动共享、锁屏控制、SSH 自动启动
-  X11 主机和 XEmbed 嵌入仍有各自的 X11 要求。
+  原生桌面共享仅用于当前前台会话。SSH 也不能跳过本地确认。
+  原生后端不提供登录后自动共享、锁屏控制或 XEmbed 嵌入。

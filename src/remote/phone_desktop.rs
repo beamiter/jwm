@@ -240,7 +240,8 @@ impl PhoneDesktop {
         let flags = u32::from(allow_input) * INPUT
             | u32::from(clipboard) * CLIPBOARD
             | u32::from(audio) * AUDIO;
-        let capture = super::wayland_desktop::Desktop::connect(None, &[area], DETAIL_WIDTH, flags)?;
+        let capture =
+            super::wayland_desktop::Desktop::connect(None, &[area], DETAIL_WIDTH, flags, None)?;
         let control = allow_input
             .then(|| capture.input().map(PhoneControl::Wayland))
             .transpose()?;

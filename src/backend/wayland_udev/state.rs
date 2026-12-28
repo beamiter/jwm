@@ -7078,7 +7078,10 @@ impl WaylandDndGrabHandler for JwmWaylandState {
                 };
                 #[cfg(feature = "backend-wayland-udev")]
                 if let Some(tracked) = crate::backend::wayland_udev::remote_desktop::drag::offered(
-                    self, &source, &start_data, serial,
+                    self,
+                    &source,
+                    &start_data,
+                    serial,
                 ) {
                     pointer.set_grab(
                         self,

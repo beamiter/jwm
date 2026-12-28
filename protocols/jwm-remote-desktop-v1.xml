@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="4">
+  <interface name="jwm_remote_desktop_v1" version="5">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -14,7 +14,13 @@
       <arg name="name" type="string"/>
     </request>
     <request name="share">
-      <arg name="flags" type="uint" summary="bit 0 input, bit 1 clipboard, bit 2 system audio, bit 3 receive file drops (since 2), bit 4 send file drags (since 4)"/>
+      <description summary="Offer the exact local desktop scope for physical approval">
+        Bit 0 requests input, bit 1 clipboard, bit 2 system audio,
+        bit 3 receiving file drops (since 2), bit 4 sending file drags
+        (since 4). Bit 5 requires local approval even for display-only
+        sharing (since 5). It grants no additional data or input access.
+      </description>
+      <arg name="flags" type="uint" summary="requested desktop permissions and approval policy"/>
     </request>
     <request name="create_source">
       <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>

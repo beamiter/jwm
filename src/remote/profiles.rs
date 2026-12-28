@@ -40,6 +40,9 @@ pub enum Connection {
     },
     Ssh {
         destination: String,
+        /// Remote desktop choice only. Every launch needs fresh host approval.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wayland_desktop: bool,
         monitor: Option<String>,
         fps: Option<u16>,
         jpeg_quality: Option<u8>,
@@ -374,6 +377,7 @@ mod tests {
             version: 1,
             connection: Connection::Ssh {
                 destination: "user@desk".into(),
+                wayland_desktop: false,
                 monitor: Some("DP-0".into()),
                 fps: Some(30),
                 jpeg_quality: Some(85),
