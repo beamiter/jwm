@@ -37,6 +37,7 @@ use crate::backend::x11::wm::key_repeat::{ClassicKeyRepeat, KeyIdentity, RawKeyE
 use crate::backend::x11::wm::managed_unmap::{
     ManagedUnmapDisposition, ManagedUnmapTracker, SharedManagedUnmaps,
 };
+use crate::backend::x11::wm::map_notify::{MapNotification, MapNotifications};
 use crate::backend::x11::wm::pointer_event_drain::PointerEventDrain;
 use crate::backend::x11::wm::pointer_motion::coalesce_pointer_motion;
 use crate::backend::x11::wm::{
@@ -997,6 +998,19 @@ mod key_repeat_tests {
     }
 }
 
+fn raw_map_notification(event: &xcb::Event) -> Option<MapNotification> {
+    let xcb::Event::X(x::Event::MapNotify(event)) = event else {
+        return None;
+    };
+    Some(MapNotification {
+        window: event.window().resource_id(),
+        delivery: event.event().resource_id(),
+        sequence: event.sequence(),
+        override_redirect: event.override_redirect(),
+        synthetic: event.response_type() & 0x80 != 0,
+    })
+}
+
 /// calloop source for XCB's socket plus its userspace event queue.
 ///
 /// A synchronous reply can consume a ClientMessage from the socket and leave
@@ -1008,6 +1022,7 @@ struct XcbEventSource {
     prefetched: Vec<(xcb::Event, bool)>,
     resize_ids: XcbIdRegistry,
     key_repeat: ClassicKeyRepeat,
+    map_notifications: MapNotifications,
     wake_token: Option<Token>,
 }
 
@@ -1044,13 +1059,14 @@ fn xcb_async_protocol_error_level(error: &xcb::ProtocolError) -> log::Level {
 }
 
 impl XcbEventSource {
-    fn new(conn: Arc<xcb::Connection>, pointer_drain: Arc<PointerEventDrain>) -> Self {
+    fn new(conn: Arc<xcb::Connection>, pointer_drain: Arc<PointerEventDrain>, root: u32) -> Self {
         Self {
             conn,
             pointer_drain,
             prefetched: Vec::new(),
             resize_ids: XcbIdRegistry::default(),
             key_repeat: ClassicKeyRepeat::default(),
+            map_notifications: MapNotifications::new(root),
             wake_token: None,
         }
     }
@@ -1080,6 +1096,12 @@ impl XcbEventSource {
                 Ok(Some(event)) => {
                     self.resize_ids.observe_resize_raw(&self.conn, &event);
                     let repeat = self.key_repeat.observe(raw_key_event(&event));
+                    if self
+                        .map_notifications
+                        .duplicate(raw_map_notification(&event))
+                    {
+                        continue;
+                    }
                     let event = (event, repeat);
                     self.prefetched.push(event);
                     return Ok(true);
@@ -1091,6 +1113,7 @@ impl XcbEventSource {
                 Err(error) => {
                     self.resize_ids.mark_resize_uncertain();
                     self.key_repeat.observe(RawKeyEvent::Other);
+                    self.map_notifications.duplicate(None);
                     log::log!(
                         xcb_async_protocol_error_level(&error),
                         "queued XCB event error (continuing): {error}"
@@ -1099,7 +1122,7 @@ impl XcbEventSource {
             }
         }
 
-        // The bounded scan only observed protocol errors.  Schedule one fair
+        // The scan only saw errors or duplicate notifications. Schedule one fair
         // dispatch rather than continuing to spin here; process_events and the
         // next before_sleep pass will resume the remaining libxcb queue.
         Ok(true)
@@ -1126,6 +1149,7 @@ impl EventSource for XcbEventSource {
         let conn = &self.conn;
         let resize_ids = &self.resize_ids;
         let key_repeat = &mut self.key_repeat;
+        let map_notifications = &mut self.map_notifications;
         let mut remaining =
             XCB_EVENT_BATCH_LIMIT - self.prefetched.len().min(XCB_EVENT_BATCH_LIMIT);
         let events = collect_xcb_event_batch(&mut self.prefetched, || {
@@ -1138,12 +1162,17 @@ impl EventSource for XcbEventSource {
                 Ok(Some(event)) => {
                     resize_ids.observe_resize_raw(conn, &event);
                     let repeat = key_repeat.observe(raw_key_event(&event));
-                    XcbBatchPoll::Event((event, repeat))
+                    if map_notifications.duplicate(raw_map_notification(&event)) {
+                        XcbBatchPoll::Skipped
+                    } else {
+                        XcbBatchPoll::Event((event, repeat))
+                    }
                 }
                 Ok(None) => XcbBatchPoll::Empty,
                 Err(xcb::Error::Protocol(error)) => {
                     resize_ids.mark_resize_uncertain();
                     key_repeat.observe(RawKeyEvent::Other);
+                    map_notifications.duplicate(None);
                     log::log!(
                         xcb_async_protocol_error_level(&error),
                         "XCB event error (continuing): {error}"
@@ -1153,6 +1182,7 @@ impl EventSource for XcbEventSource {
                 Err(xcb::Error::Connection(error)) => {
                     resize_ids.mark_resize_uncertain();
                     key_repeat.observe(RawKeyEvent::Other);
+                    map_notifications.duplicate(None);
                     XcbBatchPoll::Fatal(xcb_err(error))
                 }
             }
@@ -3143,8 +3173,12 @@ impl Backend for XcbBackend {
 
         handle
             .insert_source(
-                XcbEventSource::new(self.conn.clone(), self.pointer_drain.clone())
-                    .with_resize_ids(self.ids.clone()),
+                XcbEventSource::new(
+                    self.conn.clone(),
+                    self.pointer_drain.clone(),
+                    self.root.resource_id(),
+                )
+                .with_resize_ids(self.ids.clone()),
                 |event, _, data| {
                     data.compositor_frame_consumed_this_dispatch = false;
                     let events = match event {
@@ -6978,6 +7012,123 @@ mod parity_tests {
     }
 
     #[test]
+    fn native_map_notifications_have_structure_and_parent_deliveries() {
+        use super::{PointerEventDrain, XcbEventSource, XcbSourceEvent};
+        use std::sync::Arc;
+        use xcb::Xid;
+        let server = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (connection, screen) = xcb::Connection::connect(Some(server.name())).unwrap();
+        let conn = Arc::new(connection);
+        let root = conn
+            .get_setup()
+            .roots()
+            .nth(screen as usize)
+            .unwrap()
+            .root();
+        conn.send_and_check_request(&x::ChangeWindowAttributes {
+            window: root,
+            value_list: &[x::Cw::EventMask(x::EventMask::SUBSTRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+        let window: x::Window = conn.generate_id();
+        conn.send_and_check_request(&x::CreateWindow {
+            depth: 0,
+            wid: window,
+            parent: root,
+            x: 5,
+            y: 6,
+            width: 40,
+            height: 50,
+            border_width: 0,
+            class: x::WindowClass::InputOutput,
+            visual: 0,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+        while conn.poll_for_event().unwrap().is_some() {}
+        conn.send_and_check_request(&x::MapWindow { window })
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut deliveries = Vec::new();
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            if let xcb::Event::X(x::Event::MapNotify(map)) = &event {
+                assert_eq!(map.window(), window);
+                deliveries.push((
+                    map.event().resource_id(),
+                    map.sequence(),
+                    map.response_type(),
+                ));
+                raw.push((event, false));
+            }
+        }
+        assert_eq!(
+            raw.len(),
+            2,
+            "root and client subscriptions each deliver MapNotify"
+        );
+        assert!(
+            deliveries
+                .iter()
+                .any(|&(event, _, _)| event == root.resource_id())
+        );
+        assert!(
+            deliveries
+                .iter()
+                .any(|&(event, _, _)| event == window.resource_id())
+        );
+        assert_eq!(deliveries[0].1, deliveries[1].1);
+        conn.send_and_check_request(&x::UnmapWindow { window })
+            .unwrap();
+        while conn.poll_for_event().unwrap().is_some() {}
+        conn.send_and_check_request(&x::MapWindow { window })
+            .unwrap();
+        let source = XcbEventSource::new(
+            conn.clone(),
+            Arc::new(PointerEventDrain::default()),
+            root.resource_id(),
+        );
+        let mut event_loop = calloop::EventLoop::<usize>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, mapped| {
+                if let XcbSourceEvent::Events(events) = event {
+                    *mapped += events
+                        .into_iter()
+                        .filter(|(event, _)| matches!(event, xcb::Event::X(x::Event::MapNotify(_))))
+                        .count();
+                }
+            })
+            .unwrap();
+        let mut mapped = 0;
+        event_loop
+            .dispatch(std::time::Duration::ZERO, &mut mapped)
+            .unwrap();
+        eprintln!("XCB native MapNotify deliveries {deliveries:?}, delivered map events {mapped}");
+        assert_eq!(mapped, 1, "one mapping reaches compositor and policy once");
+        conn.send_and_check_request(&x::UnmapWindow { window })
+            .unwrap();
+        conn.send_and_check_request(&x::MapWindow { window })
+            .unwrap();
+        event_loop
+            .dispatch(std::time::Duration::ZERO, &mut mapped)
+            .unwrap();
+        assert_eq!(mapped, 2, "unmap/remap starts a new mapping lifetime");
+        for delivery in [window, root] {
+            conn.send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(root),
+                event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY,
+                event: &x::MapNotifyEvent::new(delivery, window, false),
+            })
+            .unwrap();
+        }
+        event_loop
+            .dispatch(std::time::Duration::ZERO, &mut mapped)
+            .unwrap();
+        assert_eq!(mapped, 4, "synthetic maps retain both SendEvent deliveries");
+    }
+
+    #[test]
     fn native_pointer_queue_fence_preserves_release_payloads_and_reply_prefetch() {
         use super::{PointerEventDrain, XcbEventSource, XcbSourceEvent, pointer_release_event};
         use crate::backend::api::HitTarget;
@@ -7013,7 +7164,7 @@ mod parity_tests {
         let (driver, _) = x11rb::connect(Some(x11.name())).unwrap();
         let driver = Arc::new(driver);
         let drain = Arc::new(PointerEventDrain::default());
-        let source = XcbEventSource::new(conn.clone(), drain.clone());
+        let source = XcbEventSource::new(conn.clone(), drain.clone(), root.resource_id());
         let mut event_loop = calloop::EventLoop::<Observed>::try_new().unwrap();
         let callback_conn = conn.clone();
         let callback_driver = driver.clone();
@@ -7188,7 +7339,11 @@ mod parity_tests {
         }))
         .unwrap();
         let (driver, _) = x11rb::connect(Some(x11.name())).unwrap();
-        let mut source = XcbEventSource::new(conn.clone(), Arc::new(PointerEventDrain::default()));
+        let mut source = XcbEventSource::new(
+            conn.clone(),
+            Arc::new(PointerEventDrain::default()),
+            root.resource_id(),
+        );
         for index in 0..65_u32 {
             driver
                 .send_event(
@@ -9213,12 +9368,13 @@ mod parity_tests {
         // Split the contract string so this assertion cannot satisfy itself
         // through include_str! when the production constructor is removed.
         let queue_aware_ctor = [
-            "XcbEvent",
-            "Source::new(self.conn.clone(), self.pointer_drain.clone())",
+            ".insert_source(XcbEvent",
+            "Source::new(self.conn.clone(),self.pointer_drain.clone(),self.root.resource_id(),)",
         ]
         .concat();
+        let source = XCB_BACKEND_SRC.split_whitespace().collect::<String>();
         assert!(
-            XCB_BACKEND_SRC.matches(&queue_aware_ctor).count() == 1,
+            source.matches(&queue_aware_ctor).count() == 1,
             "the XCB backend must use its queue-aware source instead of a raw-fd-only Generic source"
         );
     }
@@ -10139,9 +10295,12 @@ mod resize_history_fence_xcb_tests {
             })
             .unwrap();
         fixture.set_proof();
-        let mut source =
-            XcbEventSource::new(fixture.conn.clone(), Arc::new(PointerEventDrain::default()))
-                .with_resize_ids(fixture.ids.clone());
+        let mut source = XcbEventSource::new(
+            fixture.conn.clone(),
+            Arc::new(PointerEventDrain::default()),
+            fixture.root.resource_id(),
+        )
+        .with_resize_ids(fixture.ids.clone());
         assert!(source.prefetch_queued_before_sleep().unwrap());
         assert_eq!(source.prefetched.len(), 1);
         assert_eq!(

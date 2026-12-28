@@ -3668,6 +3668,7 @@ mod event_source {
     use crate::backend::error::BackendError;
     use crate::backend::x11::wm::key_repeat::{ClassicKeyRepeat, KeyIdentity, RawKeyEvent};
     use crate::backend::x11::wm::managed_unmap::{ManagedUnmapDisposition, SharedManagedUnmaps};
+    use crate::backend::x11::wm::map_notify::{MapNotification, MapNotifications};
     use crate::backend::x11::wm::pointer_motion::coalesce_pointer_motion;
     use crate::backend::x11::wm::{
         ClientMessageAtoms, ClientMessageKind, PropertyKindAtoms, ProtocolErrorClass,
@@ -3706,6 +3707,19 @@ mod event_source {
             XEvent::KeyRelease(event) => RawKeyEvent::Release(identity(event)),
             _ => RawKeyEvent::Other,
         }
+    }
+
+    fn raw_map_notification(event: &XEvent) -> Option<MapNotification> {
+        let XEvent::MapNotify(event) = event else {
+            return None;
+        };
+        Some(MapNotification {
+            window: event.window,
+            delivery: event.event,
+            sequence: event.sequence,
+            override_redirect: event.override_redirect,
+            synthetic: event.response_type & 0x80 != 0,
+        })
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -3765,6 +3779,7 @@ mod event_source {
         managed_unmaps: SharedManagedUnmaps,
         pointer_drain: Arc<PointerEventDrain>,
         key_repeat: ClassicKeyRepeat,
+        map_notifications: MapNotifications,
         // Events produced beyond the single one returned by map_event (e.g. a
         // _NET_WM_STATE ClientMessage carrying two state atoms). Drained first.
         // The bool retains a raw motion's left-button bit across before_sleep
@@ -3794,6 +3809,7 @@ mod event_source {
                 managed_unmaps,
                 pointer_drain,
                 key_repeat: ClassicKeyRepeat::default(),
+                map_notifications: MapNotifications::new(root_x11),
                 pending: VecDeque::new(),
                 wake_token: None,
             }
@@ -3867,6 +3883,9 @@ mod event_source {
 
         fn map_event(&mut self, ev: XEvent) -> Option<BackendEvent> {
             let repeat = self.key_repeat.observe(raw_key_event(&ev));
+            if self.map_notifications.duplicate(raw_map_notification(&ev)) {
+                return None;
+            }
             match ev {
                 XEvent::ButtonPress(e) => {
                     log::debug!(
@@ -4498,6 +4517,129 @@ mod event_source {
         use crate::backend::api::PropertyKind;
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[test]
+        fn native_map_notifications_have_structure_and_parent_deliveries() {
+            use super::super::ids::X11IdRegistry;
+            use super::{Atoms, BackendEvent, PointerEventDrain, X11EventSource};
+            use std::sync::Arc;
+            use x11rb::connection::Connection;
+            use x11rb::protocol::{
+                Event,
+                xproto::{ConnectionExt, EventMask},
+            };
+            let server = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+            let (connection, screen) = x11rb::connect(Some(server.name())).unwrap();
+            let conn = Arc::new(connection);
+            let root = conn.setup().roots[screen].root;
+            conn.change_window_attributes(
+                root,
+                &xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                0,
+                window,
+                root,
+                5,
+                6,
+                40,
+                50,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &xproto::CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            while conn.poll_for_event().unwrap().is_some() {}
+            conn.map_window(window).unwrap().check().unwrap();
+            let mut raw = Vec::new();
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                if let Event::MapNotify(map) = &event {
+                    assert_eq!(map.window, window);
+                    raw.push(event);
+                }
+            }
+            assert_eq!(
+                raw.len(),
+                2,
+                "root and client subscriptions each deliver MapNotify"
+            );
+            let deliveries: Vec<_> = raw
+                .iter()
+                .map(|event| {
+                    let Event::MapNotify(map) = event else {
+                        unreachable!()
+                    };
+                    (map.event, map.sequence, map.response_type)
+                })
+                .collect();
+            assert!(deliveries.iter().any(|&(event, _, _)| event == root));
+            assert!(deliveries.iter().any(|&(event, _, _)| event == window));
+            assert_eq!(deliveries[0].1, deliveries[1].1);
+            let mut source = X11EventSource::new(
+                conn.clone(),
+                Atoms::new(&*conn).unwrap().reply().unwrap(),
+                root,
+                Arc::new(AtomicU32::new(0)),
+                X11IdRegistry::new(1),
+                Default::default(),
+                Arc::new(PointerEventDrain::default()),
+            );
+            let mapped = raw
+                .into_iter()
+                .filter_map(|event| source.map_event(event))
+                .filter(|event| matches!(event, BackendEvent::WindowMapped(_)))
+                .count();
+            eprintln!(
+                "X11RB native MapNotify deliveries {deliveries:?}, translated WindowMapped {mapped}"
+            );
+            assert_eq!(mapped, 1, "one mapping reaches compositor and policy once");
+            conn.unmap_window(window).unwrap().check().unwrap();
+            conn.map_window(window).unwrap().check().unwrap();
+            let mut remapped = 0;
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                remapped += usize::from(matches!(
+                    source.map_event(event),
+                    Some(BackendEvent::WindowMapped(_))
+                ));
+            }
+            assert_eq!(remapped, 1, "unmap/remap starts a new mapping lifetime");
+            for delivery in [window, root] {
+                conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_NOTIFY,
+                    xproto::MapNotifyEvent {
+                        response_type: xproto::MAP_NOTIFY_EVENT,
+                        sequence: 0,
+                        event: delivery,
+                        window,
+                        override_redirect: false,
+                    },
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            }
+            let mut synthetic = 0;
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                if let Event::MapNotify(map) = &event {
+                    assert_ne!(map.response_type & 0x80, 0, "SendEvent remains synthetic");
+                }
+                synthetic += usize::from(matches!(
+                    source.map_event(event),
+                    Some(BackendEvent::WindowMapped(_))
+                ));
+            }
+            assert_eq!(synthetic, 2, "synthetic maps must retain both deliveries");
+        }
 
         #[test]
         fn native_pointer_queue_fence_preserves_release_payloads_and_reply_prefetch() {

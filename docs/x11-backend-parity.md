@@ -10,6 +10,7 @@ must expose the same observable behavior through `backend::api`.
 | Surface | Shared contract / implementation | Transport-specific coverage |
 | --- | --- | --- |
 | Window lifecycle, configure, stacking, EWMH | `x11/wm`, backend API | Existing lifecycle, event-coalescing, property and method-parity tests |
+| Native map notifications | Collapse an adjacent root/client delivery pair before compositor and WM dispatch | Both private Xvfb tests verify two native deliveries become one map, unmap/remap survives and synthetic SendEvent maps retain both deliveries |
 | Runtime compositor registration | Pipeline geometry, attributes and compositor metadata in bounded batches of 32 windows | Both transports preserve independent failures, absent properties, complete state-list checks and override-redirect metadata in private Xvfb regressions |
 | WM startup ownership | Root `SubstructureRedirect` must be accepted before publishing WM properties | X11RB now checks exclusive event-mask claims synchronously, matching XCB |
 | Pointer grabs and capture endpoints | Continuous motion, button press/release coordinates, shared capture policy | The X11RB capture-motion regression now runs automatically on a private Xvfb server |
@@ -25,6 +26,20 @@ The compositor's input-shape hook is mandatory, so a future transport cannot
 silently inherit a successful no-op. Both implementations destroy temporary
 XFixes regions even when applying the shape fails. They report server rejection
 so the compositor does not cache an unapplied shape as successful.
+
+Normal clients subscribe to `StructureNotify` while the WM also subscribes
+to root `SubstructureNotify`. One map therefore produces two adjacent native
+`MapNotify` deliveries with the same window and sequence, addressed to the
+client and root respectively. Both transports previously dispatched both,
+repeating compositor geometry and metadata queries and the WM mapping callback.
+The shared map-notification tracker consumes the second half of that exact
+pair before dispatch. It uses constant storage and preserves pairs across
+prefetch and fairness boundaries. Any intervening event breaks the pair.
+Different windows, sequences, override-redirect flags or delivery identities
+are retained, as are all synthetic events. An unmap always permits another
+mapping even when the server sequence has not advanced. The regression
+records both raw deliveries and verifies the downstream map count. It does
+not measure end-to-end map latency.
 
 When enabling compositing at runtime, both transports pipeline geometry,
 attributes, `WM_CLASS`, `_NET_WM_BYPASS_COMPOSITOR`, `_GTK_FRAME_EXTENTS` and

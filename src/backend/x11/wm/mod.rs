@@ -34,6 +34,8 @@ pub(crate) mod key_grabs;
 pub(crate) mod key_repeat;
 /// Sequence-aware classification of JWM-owned X11 unmap requests.
 pub(crate) mod managed_unmap;
+/// Adjacent root/client delivery pairs for native MapNotify.
+pub(crate) mod map_notify;
 /// Strict codec for JWM's private maximize-restore exec-restart snapshot.
 pub(crate) mod maximize_restore;
 /// Strict codec for JWM's private minimized-client exec-restart snapshot.
