@@ -199,7 +199,7 @@ fn invite_dialog(
         }
         let mut offer = crate::phone::join::Offer::open(plan.target.id())?;
         let invite = plan.issue(dir, directory, None, import)?;
-        let mut clipboard = PhoneClipboard::default();
+        let mut clipboard = PhoneClipboard::for_local_session(crate::wayland_session())?;
         clipboard.write_private(offer.code.to_string())?;
         let claimed = picker_ui::wait_for(
             "Invitation copied",
@@ -409,7 +409,8 @@ fn join_dialog(dir: &Path) -> RemoteResult<()> {
 /// Read only after an explicit Join action, never on a background Hub probe.
 pub(crate) fn join_clipboard() -> RemoteResult<()> {
     let code = Zeroizing::new(
-        jwm::remote::phone_desktop::PhoneClipboard::read()?
+        jwm::remote::phone_desktop::PhoneClipboard::for_local_session(crate::wayland_session())?
+            .read_text()?
             .ok_or("Copy the single-use invitation first. Use Ctrl+J for an encrypted file.")?,
     );
     let ticket = crate::phone::join::Ticket::parse(code.trim())?;

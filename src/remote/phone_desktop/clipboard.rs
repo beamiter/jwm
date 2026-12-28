@@ -17,6 +17,18 @@ pub struct PhoneClipboard {
 impl PhoneClipboard {
     pub const LIMIT: usize = 32 * 1024;
 
+    /// Explicit local copy/paste in the setup dialog uses its own desktop.
+    /// A Wayland failure must not redirect an invitation to an X selection.
+    pub fn for_local_session(wayland: bool) -> RemoteResult<Self> {
+        if !wayland {
+            return Ok(Self::default());
+        }
+        #[cfg(feature = "remote-wayland")]
+        return Ok(Self::wayland(super::super::wayland_io::local_connection()?));
+        #[cfg(not(feature = "remote-wayland"))]
+        Err("Wayland clipboard requires the remote-wayland feature".into())
+    }
+
     #[cfg(feature = "remote-wayland")]
     pub(super) fn wayland(compositor: wayland_client::Connection) -> Self {
         Self {

@@ -2864,6 +2864,7 @@ dependencies = [
  "url",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "wayland-scanner",
  "winit 0.30.13",
  "x11",

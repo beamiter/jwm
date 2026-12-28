@@ -77,6 +77,13 @@ the native viewer can connect to either X11 backend. The command line
 defaults to X11. The picker chooses a native window on a compatible JWM
 Wayland desktop unless the profile requests X11 display or placement.
 
+Open **Remote Control** or run `jwm-remote pick` to search devices, join a
+desktop or start a phone share. The hub and setup dialogs use JWM's Wayland
+layer shell without `DISPLAY`. The phone invitation (`phone --gui`) is
+removed before streaming. Its replacement Stop button leaves keyboard
+focus with the application. Paste a one-time invitation with **Ctrl+V**
+in the hub using the local clipboard.
+
 - The host defaults to viewing only. Input, clipboard or sound prompts the
   local user to press **Ctrl+Shift+F12** on the physical keyboard within
   30 seconds. **Esc** declines. Press **Ctrl+Shift+F12** again to stop.

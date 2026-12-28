@@ -54,7 +54,10 @@ for topology in remote remote-dual remote-pair; do
 done
 ```
 
-- `remote` exercises local refusal and approval, release of held input,
+- `remote` opens the native hub without `DISPLAY`, filters it, checks
+  keyboard focus after dismissal and closes a phone invitation without
+  taking screenshots of the invitation. It also exercises local refusal
+  and approval, release of held input,
   HTTPS phone control, Unicode text through a test input method, clipboard
   in both directions and stopping on VT switch. An isolated Xvfb runs the
   X11 half of each test. The reverse direction checks the native viewer's

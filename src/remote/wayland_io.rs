@@ -17,6 +17,12 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+pub(super) fn local_connection() -> RemoteResult<Connection> {
+    use super::wayland_capture::{PROTOCOL_TIMEOUT, socket_path};
+    let stream = jwm_ipc_transport::connect(&socket_path(None)?, PROTOCOL_TIMEOUT)?;
+    Ok(Connection::from_socket(stream)?)
+}
+
 /// Clipboard traffic uses its own bounded queue and must not block capture.
 /// Reject replacement displays even if the same socket name was reused.
 pub(super) fn clipboard_target(

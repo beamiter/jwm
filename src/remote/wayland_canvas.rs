@@ -1,0 +1,701 @@
+//! Native Remote Control dialogs. Use one layer on the pointer's output.
+//! Invites lose their entire surface and keyboard focus before a stream
+//! starts. The separate stop strip never requests keyboard ownership.
+use super::{
+    RemoteResult,
+    canvas::{Canvas, Event, Layout, Role, Window},
+    wayland_capture::PROTOCOL_TIMEOUT,
+    wayland_io::{allocate_xrgb, local_connection, pump_wayland, read_keymap},
+};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    os::unix::fs::FileExt,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard as kb, wl_pointer as ptr, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    },
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self as layer, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+use xkbcommon::xkb;
+use zeroize::Zeroizing;
+
+struct Buffer {
+    file: File,
+    object: wl_buffer::WlBuffer,
+    busy: bool,
+}
+
+struct Panel {
+    surface: wl_surface::WlSurface,
+    role: ZwlrLayerSurfaceV1,
+    configured: Option<(u32, u32)>,
+    buffers: Vec<Buffer>,
+}
+
+#[derive(Default)]
+struct State {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shell: Option<ZwlrLayerShellV1>,
+    shm: Option<wl_shm::WlShm>,
+    panel: Option<Panel>,
+    seat: Option<u32>,
+    keyboard: Option<kb::WlKeyboard>,
+    pointer: Option<ptr::WlPointer>,
+    map: Option<xkb::State>,
+    repeat: Option<(u32, Instant)>,
+    repeat_settings: Option<(Duration, Duration)>,
+    focused: bool,
+    position: Option<(i16, i16)>,
+    scroll: f64,
+    events: VecDeque<Event>,
+    synced: bool,
+    closed: bool,
+}
+
+impl State {
+    fn emit(&mut self, event: Event) {
+        if matches!(event, Event::Motion(..))
+            && matches!(self.events.back(), Some(Event::Motion(..)))
+        {
+            self.events.pop_back();
+        }
+        if self.events.len() >= 256 {
+            self.closed = true;
+            return;
+        }
+        self.events.push_back(event);
+    }
+
+    fn key(&mut self, key: u32, first: bool) {
+        if !self.focused {
+            return;
+        }
+        let Some(map) = self.map.as_ref() else { return };
+        let active = |name: &str| map.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+        // A launcher chord can still be depressed when the new layer opens.
+        if active(xkb::MOD_NAME_LOGO) || active(xkb::MOD_NAME_ALT) {
+            return;
+        }
+        let Some(code) = key.checked_add(8).map(xkb::Keycode::new) else {
+            return;
+        };
+        let sym = map.key_get_one_sym(code);
+        if sym.raw() == 0 {
+            return;
+        }
+        let base = map
+            .get_keymap()
+            .key_get_syms_by_level(code, map.key_get_layout(code), 0)
+            .first()
+            .copied()
+            .unwrap_or(sym);
+        let control = active(xkb::MOD_NAME_CTRL);
+        let shift = active(xkb::MOD_NAME_SHIFT);
+        if first
+            && !control
+            && map.get_keymap().key_repeats(code)
+            && repeatable(sym)
+            && let Some((delay, _)) = self.repeat_settings
+        {
+            self.repeat = Some((key, Instant::now() + delay));
+        }
+        self.emit(Event::Key {
+            base: base.raw(),
+            symbol: sym.raw(),
+            shift,
+            control,
+        });
+    }
+}
+
+fn repeatable(sym: xkb::Keysym) -> bool {
+    use xkb::keysyms::*;
+    [KEY_BackSpace, KEY_Up, KEY_Down, KEY_Page_Up, KEY_Page_Down].contains(&sym.raw())
+        || char::from_u32(xkb::keysym_to_utf32(sym)).is_some_and(|c| !c.is_control())
+}
+
+pub(super) struct Surface {
+    conn: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    size: (u16, u16),
+}
+
+impl Surface {
+    pub(super) fn open(role: Role, layout: &mut Layout<'_>) -> RemoteResult<Self> {
+        let conn = local_connection()?;
+        let queue = conn.new_event_queue();
+        let mut window = Self {
+            conn,
+            queue,
+            state: State::default(),
+            size: (0, 0),
+        };
+        window
+            .conn
+            .display()
+            .get_registry(&window.queue.handle(), ());
+        window.sync()?;
+        if window.state.shm.is_none()
+            || window.state.compositor.is_none()
+            || window.state.shell.is_none()
+        {
+            return Err("Remote Control requires Wayland layer shell and shared memory".into());
+        }
+        // Let the compositor choose the pointer's output. The first empty
+        // configure measures its available area without mapping a covering
+        // buffer or claiming the seat.
+        let available = window.create_panel(false)?;
+        let (w, h) = layout(available.0, available.1)?;
+        window.size = (u16::try_from(w)?, u16::try_from(h)?);
+        let panel = window.state.panel.as_ref().unwrap();
+        panel.role.set_anchor(Anchor::empty());
+        panel.role.set_size(w as u32, h as u32);
+        if role != Role::Sharing {
+            window.keyboard()?;
+        }
+        Ok(window)
+    }
+
+    fn create_panel(&mut self, strip: bool) -> RemoteResult<(u16, u16)> {
+        let qh = self.queue.handle();
+        let s = &mut self.state;
+        let surface = s.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let role = s.shell.as_ref().unwrap().get_layer_surface(
+            &surface,
+            None,
+            Layer::Overlay,
+            "jwm-remote-hub".into(),
+            &qh,
+            (),
+        );
+        if strip {
+            role.set_size(self.size.0.into(), self.size.1.into());
+            role.set_anchor(Anchor::Top | Anchor::Right);
+            role.set_margin(40, 16, 0, 0);
+        } else {
+            role.set_size(0, 0);
+            role.set_anchor(Anchor::Top | Anchor::Right | Anchor::Bottom | Anchor::Left);
+        }
+        role.set_exclusive_zone(0);
+        role.set_keyboard_interactivity(KeyboardInteractivity::None);
+        surface.commit();
+        s.panel = Some(Panel {
+            surface,
+            role,
+            configured: None,
+            buffers: Vec::new(),
+        });
+        self.wait(|s| s.panel.as_ref().unwrap().configured.is_some())?;
+        let (w, h) = self.state.panel.as_ref().unwrap().configured.unwrap();
+        Ok((u16::try_from(w)?, u16::try_from(h)?))
+    }
+
+    fn keyboard(&mut self) -> RemoteResult<()> {
+        self.sync()?;
+        if self.state.keyboard.is_none() || self.state.map.is_none() {
+            return Err("Remote Control needs a local Wayland keyboard and keymap".into());
+        }
+        self.state
+            .panel
+            .as_ref()
+            .unwrap()
+            .role
+            .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        Ok(())
+    }
+
+    fn wait(&mut self, ready: impl Fn(&State) -> bool) -> RemoteResult<()> {
+        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+        while !ready(&self.state) {
+            if self.state.closed {
+                return Err("Wayland dialog was closed".into());
+            }
+            if Instant::now() >= deadline
+                || !pump_wayland(&self.conn, &mut self.queue, &mut self.state, deadline, None)?
+            {
+                return Err("Timed out waiting for the Wayland dialog".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> RemoteResult<()> {
+        self.state.synced = false;
+        self.conn.display().sync(&self.queue.handle(), ());
+        self.wait(|s| s.synced)
+    }
+
+    fn unmap(&mut self) {
+        if let Some(panel) = self.state.panel.take() {
+            panel.role.destroy();
+            panel.surface.destroy();
+            for buffer in panel.buffers {
+                buffer.object.destroy();
+            }
+        }
+        self.state.focused = false;
+        self.state.position = None;
+        self.state.repeat = None;
+        self.state.scroll = 0.;
+        self.state.events.clear();
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.unmap();
+        let _ = self.conn.flush();
+    }
+}
+
+impl Window for Surface {
+    fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>> {
+        let now = Instant::now();
+        let timeout = timeout_ms.map(|ms| now + Duration::from_millis(u64::from(ms.max(1))));
+        loop {
+            if self.state.closed {
+                return Ok(Some(Event::Close));
+            }
+            if let Some(event) = self.state.events.pop_front() {
+                return Ok(Some(event));
+            }
+            let now = Instant::now();
+            if let Some((key, at)) = self.state.repeat
+                && at <= now
+            {
+                self.state.repeat = self
+                    .state
+                    .repeat_settings
+                    .map(|(_, interval)| (key, now + interval));
+                self.state.key(key, false);
+                continue;
+            }
+            if timeout.is_some_and(|end| now >= end) {
+                return Ok(None);
+            }
+            let mut wake = timeout.unwrap_or(now + Duration::from_secs(60));
+            if let Some((_, at)) = self.state.repeat {
+                wake = wake.min(at)
+            }
+            pump_wayland(&self.conn, &mut self.queue, &mut self.state, wake, None)?;
+        }
+    }
+
+    fn draw(&mut self, canvas: &Canvas<'_>) -> RemoteResult<()> {
+        if (usize::from(self.size.0), usize::from(self.size.1)) != (canvas.width, canvas.height) {
+            return Err("Wayland dialog geometry changed".into());
+        }
+        if self.state.panel.is_none() {
+            return Err("Wayland dialog is no longer visible".into());
+        }
+        self.wait(|s| {
+            let slots = &s.panel.as_ref().unwrap().buffers;
+            slots.len() < 2 || slots.iter().any(|b| !b.busy)
+        })?;
+        let qh = self.queue.handle();
+        let panel = self.state.panel.as_mut().unwrap();
+        let slot = if let Some(i) = panel.buffers.iter().position(|b| !b.busy) {
+            i
+        } else {
+            let (file, object) = allocate_xrgb(self.state.shm.as_ref().unwrap(), &qh, self.size)?;
+            panel.buffers.push(Buffer {
+                file,
+                object,
+                busy: false,
+            });
+            panel.buffers.len() - 1
+        };
+        let buffer = &mut panel.buffers[slot];
+        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
+        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
+            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
+        }
+        buffer.file.write_all_at(&pixels, 0)?;
+        panel.surface.attach(Some(&buffer.object), 0, 0);
+        panel
+            .surface
+            .damage_buffer(0, 0, self.size.0.into(), self.size.1.into());
+        buffer.busy = true;
+        panel.surface.commit();
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn focus_invitation(&mut self) -> RemoteResult<()> {
+        self.keyboard()
+    }
+
+    fn status_strip(&mut self, (width, height): (usize, usize)) -> RemoteResult<()> {
+        self.dismiss()?;
+        self.size = (u16::try_from(width)?, u16::try_from(height)?);
+        self.create_panel(true)?;
+        Ok(())
+    }
+
+    fn dismiss(&mut self) -> RemoteResult<()> {
+        self.unmap();
+        // A socket flush alone cannot prove the old layer has gone.
+        self.sync()?;
+        self.state.events.clear();
+        Ok(())
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(State: ignore ZwlrLayerShellV1);
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.synced = true;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" if version >= 4 => {
+                    state.compositor = Some(registry.bind(name, 4, qh, ()))
+                }
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "zwlr_layer_shell_v1" if version >= 2 => {
+                    state.shell = Some(registry.bind(name, version.min(4), qh, ()))
+                }
+                "wl_seat" if version >= 5 && state.seat.is_none() => {
+                    state.seat = Some(name);
+                    // Since v7 the compositor can send a sealed XKB keymap,
+                    // including its required trailing NUL.
+                    let _: wl_seat::WlSeat = registry.bind(name, version.min(7), qh, ());
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } if state.seat == Some(name) => {
+                state.closed = true
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        object: &ZwlrLayerSurfaceV1,
+        event: layer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(panel) = state.panel.as_mut().filter(|p| p.role == *object) else {
+            return;
+        };
+        match event {
+            layer::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                object.ack_configure(serial);
+                if panel.configured.replace((width, height)).is_some() {
+                    state.emit(Event::Redraw);
+                }
+            }
+            layer::Event::Closed => state.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(
+        state: &mut Self,
+        object: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(buffer) = state
+            .panel
+            .as_mut()
+            .and_then(|p| p.buffers.iter_mut().find(|slot| slot.object == *object))
+        {
+            buffer.busy = false;
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                state
+                    .keyboard
+                    .get_or_insert_with(|| seat.get_keyboard(qh, ()));
+            } else if state.keyboard.is_some() {
+                state.closed = true;
+            }
+            if caps.contains(wl_seat::Capability::Pointer) {
+                state
+                    .pointer
+                    .get_or_insert_with(|| seat.get_pointer(qh, ()));
+            } else if let Some(p) = state.pointer.take() {
+                p.release();
+                state.position = None;
+                state.emit(Event::Leave);
+            }
+        }
+    }
+}
+
+fn keyboard_state(bytes: &[u8]) -> RemoteResult<xkb::State> {
+    let text = std::str::from_utf8(bytes.strip_suffix(&[0]).unwrap_or(bytes))?;
+    if text.contains('\0') {
+        return Err("Invalid Wayland keyboard map".into());
+    }
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_string(
+        &context,
+        text.into(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or("Invalid Wayland keyboard map")?;
+    Ok(xkb::State::new(&keymap))
+}
+
+impl Dispatch<kb::WlKeyboard, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &kb::WlKeyboard,
+        event: kb::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            kb::Event::Keymap {
+                format: WEnum::Value(kb::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                s.repeat = None;
+                s.map = read_keymap(fd, size)
+                    .and_then(|bytes| keyboard_state(&bytes))
+                    .ok();
+                if s.map.is_none() {
+                    s.closed = true;
+                }
+            }
+            kb::Event::Keymap { .. } => s.closed = true,
+            kb::Event::RepeatInfo { rate, delay } => {
+                s.repeat_settings = (rate > 0 && delay >= 0).then(|| {
+                    (
+                        Duration::from_millis(delay as u64),
+                        Duration::from_millis(1000 / (rate.min(100) as u64)),
+                    )
+                });
+                s.repeat = None;
+            }
+            kb::Event::Enter { surface, .. }
+                if s.panel.as_ref().is_some_and(|p| p.surface == surface) =>
+            {
+                s.focused = true;
+                s.repeat = None;
+            }
+            kb::Event::Leave { surface, .. }
+                if s.panel.as_ref().is_some_and(|p| p.surface == surface) =>
+            {
+                s.focused = false;
+                s.repeat = None;
+                s.events.clear();
+                s.emit(Event::FocusOut { lost: true });
+            }
+            kb::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(state) = s.map.as_mut() {
+                    state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+                s.repeat = None;
+            }
+            kb::Event::Key {
+                key,
+                state: WEnum::Value(kb::KeyState::Pressed),
+                ..
+            } => {
+                s.repeat = None;
+                s.key(key, true);
+            }
+            kb::Event::Key { key, .. } if s.repeat.is_some_and(|(held, _)| held == key) => {
+                s.repeat = None
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ptr::WlPointer, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &ptr::WlPointer,
+        event: ptr::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ptr::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } if s.panel.as_ref().is_some_and(|p| p.surface == surface) => {
+                s.position = Some((surface_x as i16, surface_y as i16));
+                s.emit(Event::Motion(surface_x as i16, surface_y as i16));
+            }
+            ptr::Event::Leave { surface, .. }
+                if s.panel.as_ref().is_some_and(|p| p.surface == surface) =>
+            {
+                s.position = None;
+                s.scroll = 0.;
+                s.emit(Event::Leave);
+            }
+            ptr::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } if s.position.is_some() => {
+                s.position = Some((surface_x as i16, surface_y as i16));
+                s.emit(Event::Motion(surface_x as i16, surface_y as i16));
+            }
+            ptr::Event::Button {
+                button: 272,
+                time,
+                state: WEnum::Value(edge),
+                ..
+            } => {
+                if let Some((x, y)) = s.position {
+                    s.emit(Event::Button {
+                        detail: 1,
+                        pressed: edge == ptr::ButtonState::Pressed,
+                        x,
+                        y,
+                        time,
+                    });
+                }
+            }
+            ptr::Event::Axis {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value,
+                time,
+            } => {
+                if let Some((x, y)) = s.position {
+                    s.scroll = (s.scroll + value / 15.).clamp(-16., 16.);
+                    let detail = if s.scroll > 0. { 5 } else { 4 };
+                    for _ in 0..s.scroll.abs().trunc() as usize {
+                        s.emit(Event::Button {
+                            detail,
+                            pressed: true,
+                            x,
+                            y,
+                            time,
+                        });
+                    }
+                    s.scroll = s.scroll.fract();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_dialog_keeps_launcher_chords_and_confirmation_local() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "evdev",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let mut s = State {
+            map: Some(
+                keyboard_state(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1).as_bytes())
+                    .unwrap(),
+            ),
+            repeat_settings: Some((Duration::from_millis(300), Duration::from_millis(40))),
+            ..Default::default()
+        };
+        s.key(28, true);
+        assert!(s.events.is_empty());
+        s.focused = true;
+        s.map.as_mut().unwrap().update_mask(1 << 6, 0, 0, 0, 0, 0);
+        s.key(28, true);
+        assert!(s.events.is_empty());
+        s.map.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+        s.key(28, true);
+        assert!(matches!(
+            s.events.pop_front(),
+            Some(Event::Key { symbol: 0xff0d, .. })
+        ));
+        assert!(s.repeat.is_none());
+        s.key(30, true);
+        assert!(s.repeat.is_some());
+        assert!(matches!(
+            s.events.pop_front(),
+            Some(Event::Key { symbol: 97, .. })
+        ));
+    }
+}

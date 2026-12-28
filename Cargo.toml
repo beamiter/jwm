@@ -124,8 +124,8 @@ remote-direct = ["remote-x11", "dep:str0m"]
 remote-h264 = ["remote-x11", "dep:ffmpeg-next", "dep:libloading", "dep:gbm"]
 # Alternate JPEG encoder for controlled performance comparisons.
 remote-fast-jpeg = ["remote-x11", "dep:jpeg-encoder"]
-# Native Wayland single-surface capture and native Wayland viewing.
-remote-wayland = ["remote-x11", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-scanner", "xkbcommon/x11", "dep:xcb"]
+# Native Wayland desktop and single-surface sharing, viewing and dialogs.
+remote-wayland = ["remote-x11", "dep:wayland-protocols-wlr", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-scanner", "xkbcommon/x11", "dep:xcb"]
 # XCB transport + shared X11 compositor.
 backend-xcb = ["x11-backends", "dep:xcb"]
 # Direct Wayland DRM/KMS session backend.
@@ -178,6 +178,7 @@ path = "tools/jwm_remote.rs"
 required-features = ["remote-x11"]
 
 [dependencies]
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"], optional = true }
 wayland-scanner = { version = "0.31.11", optional = true }
 wayland-client = { version = "0.31.15", optional = true }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"], optional = true }

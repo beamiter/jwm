@@ -6,6 +6,10 @@
 
 ## 从桌面开始
 
+打开 **Remote Control** 或运行 `jwm-remote pick`。设备列表、搜索、设置向导、
+手机邀请和停止共享按钮都直接显示在 JWM Wayland 桌面，不需要设置 `DISPLAY`。
+输入文字筛选设备，按一次 **Esc** 清空搜索，再按一次关闭面板并回到原来的应用。
+
 1. 在被控电脑打开 **Remote Control**，按 **Ctrl+J**。按
    [中继加入指南](remote-onboarding.zh-CN.md) 完成配对，选择 **Share one session**。
 2. 选择需要共享的屏幕和权限。需要键鼠、剪贴板或声音时，在**被控电脑的实体键盘**
@@ -15,7 +19,9 @@
 4. 控制端按 **Ctrl+Super+F12** 释放键鼠，仍可看画面。被控端按
    **Ctrl+Shift+F12** 可以停止整场共享，等待连接时也有效。
 
-手机端沿用[扫码连接流程](remote-phone.zh-CN.md)。开启输入前也需要在被控端确认。
+手机端沿用[扫码连接流程](remote-phone.zh-CN.md)。按 **Ctrl+P** 打开手机选项。
+命令行也可以给 `jwm-remote phone` 加 `--gui`，让二维码和 PIN 只显示在本机窗口。
+配对后窗口收起为停止共享条，键盘焦点回到之前的应用。开启输入前也需要在被控端确认。
 中文提交需要本机输入法和当前支持 Wayland 文本输入的焦点窗口。
 
 ## 从命令行连接
@@ -69,7 +75,7 @@ jwm-remote connect 127.0.0.1:48221 --viewer-backend wayland-desktop \
 - 若只能移动指针，检查两端键盘布局和被控端输入权限。窗口显示等待画面时，
   首帧仍在等待合成器的显示反馈，点击不会交给旧画面。
 - 原生窗口需要 `wp_presentation`，抓取依赖快捷键抑制协议，限制指针还需要
-  指针约束协议。原生剪贴板使用 `ext-data-control-v1`。
+  指针约束协议。面板使用 `zwlr_layer_shell_v1`，原生剪贴板使用 `ext-data-control-v1`。
 - `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
   原生桌面共享仅用于当前前台会话。登录后自动共享、锁屏控制、SSH 自动启动
   X11 主机和 XEmbed 嵌入仍有各自的 X11 要求。

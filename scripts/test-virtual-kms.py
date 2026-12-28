@@ -488,6 +488,25 @@ def validate_remote_dual(read, inactive):
     return dict(rgb=colors, sources=3, region=True, revoked_on_display_change=True)
 
 
+def validate_remote_hub(dest):
+    """Only sample the empty hub, never a phone pairing or credentials."""
+    def pixels(name):
+        with Image.open(dest / f"remote_hub{name}.png") as frame:
+            return frame.convert("RGB")
+
+    hub, search, closed = pixels(""), pixels("_search"), pixels("_closed")
+    box = (128, 132, 896, 640)
+    background = Image.new("RGB", closed.crop(box).size, BLUE)
+    require(ImageChops.difference(closed.crop(box), background).getbbox() is None,
+            "dismissed Remote Control layer is still visible")
+    require(ImageChops.difference(hub.crop(box), background).getbbox() == background.getbbox(),
+            "missing full native Remote Control dialog")
+    changed = ImageChops.difference(hub, search).getbbox()
+    require(changed and changed[2] - changed[0] > 400 and changed[3] - changed[1] > 140,
+            "typing did not filter the native device list")
+    return dict(search=True, focus_restored=True, retired=True, phone_invitation=True)
+
+
 def validate_remote(read):
     """Check actual viewer pixels and the receiving native surface's edges."""
     rgb = read("remote_pixel")
@@ -1463,6 +1482,7 @@ def main():
                         require(max(abs(a - b) for a, b in zip(red, [239, 32, 32])) < 18,
                                 f"native viewer did not display the X11 root: {red}")
                     summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
+                    summary[topology]["hub"] = validate_remote_hub(dest)
                 elif triple:
                     validate_triple_pixels(dest)
                     summary[topology] = validate_triple(lambda key: json.loads((dest / (key + ".json")).read_text()))

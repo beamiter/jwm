@@ -34,6 +34,10 @@ if [[ $client != - ]]; then
     cp -L "$client" "${client_elf[0]}"
 fi
 cp -L "$(guest_dependency /usr/bin/Xwayland)" /usr/bin/xkbcomp root/usr/bin/
+if [[ ${6:-} == remote* ]]; then
+    # Use the same font lookup as the desktop for real dialog geometry.
+    cp -L "$(guest_dependency /usr/bin/fc-match)" root/usr/bin/
+fi
 if [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
     cp -L "$binaries/jwm-remote" /usr/bin/{Xvfb,xdotool,xclip,curl,xev,xwininfo,xsetroot} root/usr/bin/
     # Per-run test identity, used only on the networkless guest loopback.

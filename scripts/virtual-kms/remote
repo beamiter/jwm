@@ -65,6 +65,38 @@ if $dual; then
     . /remote-dual
     exit 0
 fi
+# No DISPLAY. Open the native hub above an existing full-screen app, type
+# a filter, clear it and dismiss the hub. The app must regain focus.
+wait_for_dialog() {
+    # Keyboard focus moves to an exclusive layer on the next key. Probe
+    # with Shift alone, so a slow first paint cannot dismiss the wrong UI.
+    i=0
+    while ! grep -q ' keyboard_leave ' /remote-events; do
+        kill -0 "$1"
+        i=$((i+1))
+        [ "$i" -lt 30 ] || { echo 'No keyboard focus for dialog'; exit 1; }
+        step key_shift
+    done
+}
+: > /remote-events
+jwm-remote pick >/hub.log 2>&1 &
+hub=$!
+wait_for_dialog "$hub"
+sleep .35
+step remote_hub
+step key_z
+step remote_hub_search
+step key_esc
+kill -0 "$hub"
+step key_esc
+wait_exit "$hub"
+wait "$hub"
+sleep .15
+step remote_hub_closed
+step key_d
+wait_log /remote-events ' 32 Value(Released)' "$probe"
+! grep -q ' 44 Value(Pressed)' /remote-events || exit 1
+echo "Native remote hub closed"
 start_share
 step remote_prompt
 step key_esc
@@ -182,6 +214,19 @@ wait_log /remote-events ' 48 Value(Released)' "$probe"
 report remote_events cat /remote-events
 xctl keyup b
 echo "Remote stopped during control"
+# Exercise a private, view-only invitation without capturing the PIN or
+# taking a screenshot of the QR. Esc must close this second native layer.
+: > /remote-events
+jwm-remote phone --gui --listen 127.0.0.1:45268 --cert /root/phone.crt \
+    --tls-key /root/phone.key >/phone-window.log 2>&1 &
+gui=$!
+wait_for_dialog "$gui"
+step key_esc
+wait_exit "$gui"
+wait "$gui"
+wait_log /remote-events ' keyboard_enter ' "$probe"
+! grep -q 'PIN:' /phone-window.log || exit 1
+echo "Native phone invitation closed"
 # Exercise the foreground phone session separately, with a fresh local
 # approval. The PIN, token and HTTP bodies stay inside the guest.
 umask 077

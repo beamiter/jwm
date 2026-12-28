@@ -52,7 +52,7 @@ pub(super) fn can_return_to_hub() -> bool {
     after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --remember --allow-input\nVerify the certificate. Scan to pair in remembered mode, or enter the PIN for one session. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused window. On JWM Wayland, use the local keyboard to approve control with Ctrl+Shift+F12."
 )]
 pub(super) struct PhoneArgs {
-    /// Show the QR, PIN and Stop button in an X11 window instead of the terminal.
+    /// Show the QR, PIN and Stop button on the local X11 or JWM Wayland desktop.
     #[arg(long)]
     gui: bool,
     /// One local IPv4 address and port. Defaults to 127.0.0.1:48222 or a single private LAN address with --allow-lan.

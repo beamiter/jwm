@@ -3,21 +3,13 @@
 use clap::ValueEnum as _;
 use jwm::config::Config;
 use jwm::remote::RemoteResult;
+use jwm::remote::canvas::{self, Canvas, Event, Role};
 use jwm::remote::quality::StreamQuality;
-use jwm::remote::x11_canvas::Canvas;
 use std::io;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
-use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, GrabMode, GrabStatus,
-    InputFocus, KeyButMask, NotifyMode, PropMode, WindowClass,
-};
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 use xbar_core::components::Interaction;
 use xbar_core::shell_palette::ShellPalette;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 #[path = "jwm_remote_phone_window.rs"]
 mod phone_window;
@@ -255,16 +247,9 @@ enum Answer {
 }
 
 struct Dialog<'a> {
-    conn: RustConnection,
-    window: u32,
-    focus_handoff: Option<(u32, Instant)>,
-    gc: u32,
-    wm_delete: u32,
-    monitor: (i16, i16, u16, u16),
+    surface: Box<dyn canvas::Window>,
     width: usize,
     height: usize,
-    depth: u8,
-    masks: [u32; 3],
     title: &'a str,
     mode: Mode<'a>,
     typed: Zeroizing<String>,
@@ -274,11 +259,6 @@ struct Dialog<'a> {
     accept: bool,
     message_lines: Vec<String>,
     message_offset: usize,
-    mapping: Vec<u32>,
-    keysyms_per_keycode: usize,
-    min_keycode: u8,
-    num_lock_mask: u16,
-    level_three_mask: u16,
     font: String,
     palette: ShellPalette,
     quality_error: Option<String>,
@@ -287,26 +267,6 @@ struct Dialog<'a> {
     pressed: Option<Hit>,
     hover: Option<Hit>,
     hub: Option<Hub>,
-}
-
-fn set_window_title(conn: &RustConnection, window: u32, title: &str) -> RemoteResult<()> {
-    // WM_NAME / STRING is Latin-1. Publish the exact UTF-8 title for
-    // task switchers and accessibility tools that support EWMH.
-    let legacy_title: Vec<_> = title
-        .chars()
-        .map(|ch| u8::try_from(ch as u32).unwrap_or(b'?'))
-        .collect();
-    conn.change_property8(
-        PropMode::REPLACE,
-        window,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        &legacy_title,
-    )?;
-    let name = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
-    let utf8 = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
-    conn.change_property8(PropMode::REPLACE, window, name, utf8, title.as_bytes())?;
-    Ok(())
 }
 
 impl<'a> Dialog<'a> {
@@ -326,169 +286,48 @@ impl<'a> Dialog<'a> {
         if message.len() > 24 * 1024 {
             return Err(invalid("Remote prompt exceeds 24 KiB").into());
         }
-        let (conn, screen_index) = xbar_core::x11_connection::connect(None)?;
-        let screen = &conn.setup().roots[screen_index];
-        let monitor = placement_monitor(
-            &conn,
-            screen.root,
-            screen.width_in_pixels,
-            screen.height_in_pixels,
-        );
-        if monitor.2 < 320 || monitor.3 < 240 {
-            return Err(invalid("remote surface needs at least a 320×240 display").into());
-        }
-        let width = usize::from(monitor.2)
-            .saturating_sub(48)
-            .clamp(
-                320,
-                if matches!(mode, Mode::Phone) {
-                    760
-                } else {
-                    1040
-                },
-            )
-            .min(usize::from(monitor.2));
-        let message_lines = wrap_message(message, width - PAD * 2);
-        let preferred_height = match mode {
-            Mode::Phone => 424,
-            Mode::Choose(rows) => hub::preferred_list_height(rows.len(), hub),
-            Mode::Input { .. } => (280 + message_lines.len().min(12) * 25).clamp(330, 600),
-            Mode::Confirm(..) | Mode::Notice(_) | Mode::Waiting(_) => {
-                (200 + message_lines.len().min(16) * 25).clamp(300, 690)
-            }
+        let role = match mode {
+            Mode::Phone => Role::Sharing,
+            Mode::Waiting(_) => Role::Waiting,
+            Mode::Input { secret: true, .. } => Role::Secret,
+            _ => Role::Dialog,
         };
-        let height = usize::from(monitor.3)
-            .saturating_sub(64)
-            .clamp(240, preferred_height)
-            .min(usize::from(monitor.3));
-        let depth = screen.root_depth;
-        let visual = screen
-            .allowed_depths
-            .iter()
-            .flat_map(|depth| &depth.visuals)
-            .find(|visual| visual.visual_id == screen.root_visual)
-            .ok_or_else(|| invalid("missing X11 root visual"))?;
-        let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
-        if masks.contains(&0) {
-            return Err(invalid("remote surface needs an RGB X11 visual").into());
-        }
-        let root = screen.root;
-        let window = conn.generate_id()?;
-        let gc = conn.generate_id()?;
-        conn.create_window(
-            depth,
-            window,
-            root,
-            (i32::from(monitor.0) + (i32::from(monitor.2) - width as i32).max(0) / 2)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            (i32::from(monitor.1) + (i32::from(monitor.3) - height as i32).max(0) / 2)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            width as u16,
-            height as u16,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new().override_redirect(1).event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::KEY_PRESS
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::BUTTON_RELEASE
-                    | EventMask::POINTER_MOTION
-                    | EventMask::LEAVE_WINDOW
-                    | EventMask::FOCUS_CHANGE
-                    | EventMask::STRUCTURE_NOTIFY,
-            ),
-        )?
-        .check()?;
-        conn.create_gc(gc, window, &CreateGCAux::new())?.check()?;
-        set_window_title(&conn, window, title)?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            window,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"jwm-remote-hub\0JwmRemoteHub\0",
-        )?;
-        let protocols = conn.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
-        let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            protocols,
-            AtomEnum::ATOM,
-            &[wm_delete],
-        )?;
-        conn.map_window(window)?.check()?;
-        let acquire = !matches!(mode, Mode::Phone | Mode::Waiting(_));
-        if acquire {
-            // A launcher may still own the passive grab until the user lets go of
-            // the shortcut. Wait briefly without accepting any prompt input.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(850);
-            loop {
-                let status = conn
-                    .grab_keyboard(
-                        false,
-                        window,
-                        x11rb::CURRENT_TIME,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    )?
-                    .reply()?
-                    .status;
-                if status == GrabStatus::SUCCESS {
-                    break;
+        let (mut width, mut height, mut message_lines) = (0, 0, Vec::new());
+        let surface = canvas::open(
+            crate::wayland_session(),
+            title,
+            role,
+            |available_width, available_height| {
+                if available_width < 320 || available_height < 240 {
+                    return Err(invalid("remote surface needs at least a 320×240 display").into());
                 }
-                if status != GrabStatus::ALREADY_GRABBED || std::time::Instant::now() >= deadline {
-                    return Err(
-                        io::Error::other("remote surface could not acquire the keyboard").into(),
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-        }
-        if !matches!(mode, Mode::Phone) {
-            conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
-                .check()?;
-        }
-        // The launcher handoff is complete. An open picker must not reserve
-        // the keyboard against JWM's lock shortcut or idle lock. Only a
-        // password prompt needs exclusive input to prevent accidental typing
-        // into another application.
-        if acquire && !matches!(mode, Mode::Input { secret: true, .. }) {
-            conn.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?;
-        }
-        let min_keycode = conn.setup().min_keycode;
-        let count = conn.setup().max_keycode - min_keycode + 1;
-        let keyboard = conn.get_keyboard_mapping(min_keycode, count)?.reply()?;
-        let modifiers = conn.get_modifier_mapping()?.reply()?;
-        let per_modifier = usize::from(modifiers.keycodes_per_modifier());
-        let modifier_mask = |wanted: &[u32]| {
-            if per_modifier == 0 {
-                return 0;
-            }
-            modifiers
-                .keycodes
-                .chunks(per_modifier)
-                .enumerate()
-                .fold(0, |mask, (index, codes)| {
-                    let matches = codes
-                        .iter()
-                        .filter(|code| **code >= min_keycode)
-                        .any(|code| {
-                            let start = usize::from(*code - min_keycode)
-                                * usize::from(keyboard.keysyms_per_keycode);
-                            keyboard
-                                .keysyms
-                                .get(start..start + usize::from(keyboard.keysyms_per_keycode))
-                                .is_some_and(|symbols| {
-                                    symbols.iter().any(|symbol| wanted.contains(symbol))
-                                })
-                        });
-                    if matches { mask | (1 << index) } else { mask }
-                })
-        };
-        let num_lock_mask = modifier_mask(&[0xff7f]);
-        let level_three_mask = modifier_mask(&[0xff7e, 0xfe03]);
+                width = usize::from(available_width)
+                    .saturating_sub(48)
+                    .clamp(
+                        320,
+                        if matches!(mode, Mode::Phone) {
+                            760
+                        } else {
+                            1040
+                        },
+                    )
+                    .min(usize::from(available_width));
+                message_lines = wrap_message(message, width - PAD * 2);
+                let preferred_height = match mode {
+                    Mode::Phone => 424,
+                    Mode::Choose(rows) => hub::preferred_list_height(rows.len(), hub),
+                    Mode::Input { .. } => (280 + message_lines.len().min(12) * 25).clamp(330, 600),
+                    Mode::Confirm(..) | Mode::Notice(_) | Mode::Waiting(_) => {
+                        (200 + message_lines.len().min(16) * 25).clamp(300, 690)
+                    }
+                };
+                height = usize::from(available_height)
+                    .saturating_sub(64)
+                    .clamp(240, preferred_height)
+                    .min(usize::from(available_height));
+                Ok((width, height))
+            },
+        )?;
         let config = Config::load_from_file(Config::resolve_load_path()).unwrap_or_default();
         let palette = ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper"));
         // Reserve the full admitted input so typing never reallocates a secret.
@@ -501,17 +340,9 @@ impl<'a> Dialog<'a> {
             _ => Vec::new(),
         };
         Ok(Self {
-            conn,
-            window,
-            focus_handoff: (acquire && !matches!(mode, Mode::Input { secret: true, .. }))
-                .then(|| (root, Instant::now())),
-            gc,
-            wm_delete,
-            monitor,
+            surface,
             width,
             height,
-            depth,
-            masks,
             title,
             mode,
             typed,
@@ -521,11 +352,6 @@ impl<'a> Dialog<'a> {
             accept: false,
             message_lines,
             message_offset: 0,
-            mapping: keyboard.keysyms,
-            keysyms_per_keycode: usize::from(keyboard.keysyms_per_keycode),
-            min_keycode,
-            num_lock_mask,
-            level_three_mask,
             font: config.system_ui_font().to_owned(),
             palette,
             quality_error: None,
@@ -534,32 +360,6 @@ impl<'a> Dialog<'a> {
             hover: None,
             hub: None,
         })
-    }
-
-    // The previous dialog's unmap can produce a delayed EnterNotify on
-    // the root. A focus-follows-mouse WM may then set focus to the empty
-    // desktop after this dialog has already opened under the pointer.
-    // Recover once during handoff, never from another window or a grab.
-    fn keep_dialog_focus(&mut self) -> RemoteResult<bool> {
-        // X11 can also send a pointer-detail FocusOut to the new
-        // keyboard target itself when focus changes from its ancestor.
-        let current = self.conn.get_input_focus()?.reply()?.focus;
-        if current == self.window {
-            return Ok(true);
-        }
-        let Some((root, started)) = self.focus_handoff.take() else {
-            return Ok(false);
-        };
-        if current != root
-            || started.elapsed() > Duration::from_millis(300)
-            || self.conn.query_pointer(root)?.reply()?.child != self.window
-        {
-            return Ok(false);
-        }
-        self.conn
-            .set_input_focus(InputFocus::PARENT, self.window, x11rb::CURRENT_TIME)?
-            .check()?;
-        Ok(true)
     }
 
     fn filter(&mut self) {
@@ -647,12 +447,9 @@ impl<'a> Dialog<'a> {
                 continue;
             };
             match event {
-                Event::Expose(event) if event.count == 0 => self.draw(qualities)?,
-                Event::ClientMessage(event) if event.data.as_data32()[0] == self.wm_delete => {
-                    return Ok(Answer::Cancelled);
-                }
-                Event::DestroyNotify(_) => return Ok(Answer::Cancelled),
-                Event::FocusOut(event) => {
+                Event::Redraw => self.draw(qualities)?,
+                Event::Close => return Ok(Answer::Cancelled),
+                Event::FocusOut { lost: lost_focus } => {
                     // A grab can temporarily take focus, e.g. for the lock
                     // screen. Never retain a pending click or a positive
                     // confirmation across it. Another window taking normal
@@ -661,8 +458,9 @@ impl<'a> Dialog<'a> {
                     self.pressed = None;
                     self.hover = None;
                     self.accept = false;
-                    let lost_focus =
-                        event.mode == NotifyMode::NORMAL && !self.keep_dialog_focus()?;
+                    if lost_focus && matches!(self.mode, Mode::Input { secret: true, .. }) {
+                        return Ok(Answer::Cancelled);
+                    }
                     if let Some(hub) = &mut self.hub {
                         hub.last_click = None;
                         if lost_focus {
@@ -673,92 +471,64 @@ impl<'a> Dialog<'a> {
                         self.draw(qualities)?;
                     }
                 }
-                Event::MotionNotify(event) => {
-                    let hover = self.hit(event.event_x, event.event_y);
+                Event::Motion(x, y) => {
+                    let hover = self.hit(x, y);
                     if hover != self.hover {
                         self.hover = hover;
                         self.draw(qualities)?;
                     }
                 }
-                Event::LeaveNotify(_) if self.hover.take().is_some() => self.draw(qualities)?,
-                Event::ButtonRelease(event) if event.detail == 1 => {
+                Event::Leave if self.hover.take().is_some() => self.draw(qualities)?,
+                Event::Button {
+                    detail: 1,
+                    pressed: false,
+                    x,
+                    y,
+                    time,
+                } => {
                     if let Some(hit) = self.pressed.take() {
-                        if self.hit(event.event_x, event.event_y) == Some(hit)
-                            && let Some(answer) =
-                                self.release(hit, event.time, event.event_x, event.event_y)
+                        if self.hit(x, y) == Some(hit)
+                            && let Some(answer) = self.release(hit, time, x, y)
                         {
                             return Ok(answer);
                         }
                         self.draw(qualities)?;
                     }
                 }
-                Event::ButtonPress(event) => {
+                Event::Button {
+                    detail,
+                    pressed: true,
+                    x,
+                    y,
+                    time,
+                } => {
                     self.pressed = None;
-                    if event.detail == 1 && self.hub.is_none() {
-                        self.conn
-                            .set_input_focus(InputFocus::PARENT, self.window, event.time)?;
+                    if detail == 1 && self.hub.is_none() {
+                        self.surface.focus_click(time)?;
                     }
-                    match event.detail {
+                    match detail {
                         4 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(-1),
                         5 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(1),
                         4 => self.scroll_message(-1),
                         5 => self.scroll_message(1),
-                        1 => self.pressed = self.hit(event.event_x, event.event_y),
+                        1 => self.pressed = self.hit(x, y),
                         _ => continue,
                     }
                     self.draw(qualities)?;
                 }
-                Event::KeyPress(event) => {
+                Event::Key {
+                    base,
+                    symbol,
+                    shift,
+                    control,
+                } => {
                     if let Some(hub) = &mut self.hub {
                         hub.last_click = None;
                     }
                     self.quality_error = None;
                     self.pressed = None;
                     self.hover = None;
-                    // A launcher may release its grab before Alt/Super is
-                    // up. Never turn a remaining WM chord into a local
-                    // Return, Tab or shortcut, including on confirmations.
-                    if event.state.intersects(KeyButMask::MOD1 | KeyButMask::MOD4) {
-                        continue;
-                    }
-                    let code = usize::from(event.detail.saturating_sub(self.min_keycode));
-                    let offset = code * self.keysyms_per_keycode;
-                    let shift = event.state.contains(KeyButMask::SHIFT);
-                    let mods = u16::from(event.state);
-                    let group =
-                        if mods & self.level_three_mask != 0 && self.keysyms_per_keycode >= 4 {
-                            2
-                        } else {
-                            0
-                        };
-                    let symbols = self
-                        .mapping
-                        .get(offset..offset + self.keysyms_per_keycode)
-                        .unwrap_or_default();
-                    let base = symbols.get(group).copied().unwrap_or(0);
-                    let upper = symbols
-                        .get(group + 1)
-                        .copied()
-                        .filter(|value| *value != 0)
-                        .unwrap_or(base);
-                    let keypad = (0xff80..=0xffbd).contains(&upper);
-                    let shifted = if keypad && mods & self.num_lock_mask != 0 {
-                        !shift
-                    } else {
-                        shift
-                    };
-                    let mut symbol = if shifted { upper } else { base };
-                    if event.state.contains(KeyButMask::LOCK)
-                        && ((b'a' as u32..=b'z' as u32).contains(&base)
-                            || (b'A' as u32..=b'Z' as u32).contains(&base))
-                    {
-                        symbol = if shift {
-                            (base as u8).to_ascii_lowercase() as u32
-                        } else {
-                            (base as u8).to_ascii_uppercase() as u32
-                        };
-                    }
-                    if event.state.contains(KeyButMask::CONTROL)
+                    if control
                         && base == u32::from(b'u')
                         && (matches!(self.mode, Mode::Choose(_))
                             || matches!(self.mode, Mode::Input { secret: false, .. }))
@@ -768,7 +538,7 @@ impl<'a> Dialog<'a> {
                         self.draw(qualities)?;
                         continue;
                     }
-                    if event.state.contains(KeyButMask::CONTROL)
+                    if control
                         && let Some(&(index, _, _)) = self
                             .shortcuts
                             .iter()
@@ -776,8 +546,8 @@ impl<'a> Dialog<'a> {
                     {
                         return Ok(Answer::Choice(index));
                     }
-                    let accepts_text = matches!(self.mode, Mode::Choose(_) | Mode::Input { .. })
-                        && !event.state.contains(KeyButMask::CONTROL);
+                    let accepts_text =
+                        matches!(self.mode, Mode::Choose(_) | Mode::Input { .. }) && !control;
                     match symbol {
                         0xff1b if self.hub.is_some() && !self.typed.is_empty() => {
                             self.activate(Hit::Clear);
@@ -803,9 +573,7 @@ impl<'a> Dialog<'a> {
                             }
                         }
                         0xff09 | 0xfe20 if self.hub.is_some() => self.next_group(shift),
-                        0xff0d | 0xff8d
-                            if self.hub.is_some() && event.state.contains(KeyButMask::CONTROL) =>
-                        {
+                        0xff0d | 0xff8d if self.hub.is_some() && control => {
                             if let Some(index) = self.selected_saved() {
                                 return Ok(Answer::View(index));
                             }
@@ -876,7 +644,7 @@ impl<'a> Dialog<'a> {
         }
     }
 
-    fn draw(&self, qualities: &[StreamQuality]) -> RemoteResult<()> {
+    fn draw(&mut self, qualities: &[StreamQuality]) -> RemoteResult<()> {
         let mut canvas = Canvas::new(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
         canvas.text(
@@ -922,9 +690,7 @@ impl<'a> Dialog<'a> {
                 self.draw_prompt_actions(&mut canvas);
             }
         }
-        canvas.upload(&self.conn, self.window, self.gc, self.depth, self.masks)?;
-        self.conn.flush()?;
-        Ok(())
+        self.surface.draw(&canvas)
     }
 
     fn message_layout(&self) -> (usize, usize, usize) {
@@ -1000,55 +766,6 @@ fn wrap_message(message: &str, width: usize) -> Vec<String> {
         }
     }
     lines
-}
-
-impl Drop for Dialog<'_> {
-    fn drop(&mut self) {
-        self.typed.zeroize();
-        if matches!(self.mode, Mode::Input { secret: true, .. }) {
-            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-        }
-        let _ = self.conn.destroy_window(self.window);
-        let _ = self.conn.free_gc(self.gc);
-        let _ = self.conn.flush();
-    }
-}
-
-fn placement_monitor(
-    conn: &RustConnection,
-    root: u32,
-    width: u16,
-    height: u16,
-) -> (i16, i16, u16, u16) {
-    use x11rb::protocol::randr::ConnectionExt as _;
-    let fallback = (0, 0, width, height);
-    let Some(reply) = conn
-        .randr_get_monitors(root, true)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    else {
-        return fallback;
-    };
-    let point = conn
-        .query_pointer(root)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .map(|reply| (i32::from(reply.root_x), i32::from(reply.root_y)));
-    reply
-        .monitors
-        .iter()
-        .filter(|monitor| monitor.width > 0 && monitor.height > 0)
-        .find(|monitor| {
-            point.is_some_and(|(x, y)| {
-                x >= i32::from(monitor.x)
-                    && y >= i32::from(monitor.y)
-                    && x < i32::from(monitor.x) + i32::from(monitor.width)
-                    && y < i32::from(monitor.y) + i32::from(monitor.height)
-            })
-        })
-        .or_else(|| reply.monitors.iter().find(|monitor| monitor.primary))
-        .map(|monitor| (monitor.x, monitor.y, monitor.width, monitor.height))
-        .unwrap_or(fallback)
 }
 
 fn pop_secret(value: &mut String) {

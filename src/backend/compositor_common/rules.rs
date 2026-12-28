@@ -207,6 +207,10 @@ pub(crate) fn skips_open_close_effects(class_name: &str, fade_exclude: &[String]
     // scale would move targets away from the pointer and retain a ghost on
     // hide, even when the shell has been asked to disappear immediately.
     class_name.eq_ignore_ascii_case("JwmEdgeShell")
+        // A dismissed local invitation must never survive as a fade or
+        // particle texture when the next desktop frame is shared.
+        || class_name.eq_ignore_ascii_case("jwm-remote-hub")
+        || class_name.eq_ignore_ascii_case("JwmRemoteHub")
         || super::border_style::is_desktop_clock(class_name)
         || class_matches_exclude(class_name, fade_exclude)
 }
@@ -510,6 +514,16 @@ mod tests {
         TEMPORAL_MIX_MOTION_SPAN_PX_FROSTED_BAR, blur_draw_rect, monitor_id_by_overlap,
         temporal_mix_ratio, use_client_alpha,
     };
+
+    #[test]
+    fn remote_invitations_retire_immediately_without_affecting_viewers() {
+        for name in ["jwm-remote-hub", "JwmRemoteHub"] {
+            assert!(super::skips_open_close_effects(name, &[]));
+        }
+        for name in ["jwm-remote-desktop", "JwmRemote", "other-jwm-remote-hub"] {
+            assert!(!super::skips_open_close_effects(name, &[]));
+        }
+    }
 
     #[test]
     fn blur_tables_resolve_fractional_strengths_and_reject_bad_overrides() {

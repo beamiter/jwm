@@ -26,6 +26,7 @@ pub type RemoteResult<T> = Result<T, RemoteError>;
 #[cfg(feature = "remote-h264")]
 mod adaptive_video;
 pub mod audio;
+pub mod canvas;
 pub mod capabilities;
 pub mod child;
 pub mod client;
@@ -129,6 +130,8 @@ mod viewer_test_driver;
 mod wayland_popup_wire;
 
 pub mod viewer_backend;
+#[cfg(feature = "remote-wayland")]
+mod wayland_canvas;
 #[cfg(feature = "remote-wayland")]
 mod wayland_viewer;
 

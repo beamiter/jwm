@@ -34,6 +34,20 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_remote_hub_requires_filter_and_no_fade_after_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for suffix, color in (("", "white"), ("_search", "black"), ("_closed", KMS.BLUE)):
+                KMS.Image.new("RGB", (1024, 768), color).save(root / f"remote_hub{suffix}.png")
+            self.assertTrue(KMS.validate_remote_hub(root)["retired"])
+            for suffix, color in (("_closed", (35, 34, 239)), ("_search", "white")):
+                path = root / f"remote_hub{suffix}.png"
+                before = path.read_bytes()
+                KMS.Image.new("RGB", (1024, 768), color).save(path)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_hub(root)
+                path.write_bytes(before)
+
     @staticmethod
     def remote_edges(kind, code):
         return [[kind, "1", "2", str(code), "Value(" + edge + ")"] for edge in ("Pressed", "Released")]

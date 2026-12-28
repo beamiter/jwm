@@ -1,15 +1,12 @@
-//! Interaction and layout of the native X11 computer chooser. All network
+//! Interaction and layout of the Remote Control chooser. All network
 //! updates are applied on this thread without retargeting a selection.
+use super::Event;
 use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
 use crate::access_ui::CopyPreset;
 use crate::checks::{Checks, Computer, Registration};
 use jwm::remote::RemoteResult;
 use jwm::remote::peer_probe::ProbeTarget;
-use nix::poll::{PollFd, PollFlags, poll};
-use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
-use x11rb::protocol::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Hit {
@@ -400,17 +397,7 @@ impl Dialog<'_> {
         } else {
             matches!(self.mode, Mode::Waiting(_)).then_some(50)
         };
-        let Some(timeout) = timeout else {
-            return Ok(Some(self.conn.wait_for_event()?));
-        };
-        if let Some(event) = self.conn.poll_for_event()? {
-            return Ok(Some(event));
-        }
-        let mut fds = [PollFd::new(self.conn.stream().as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, timeout) {
-            Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        self.surface.next_event(timeout)
     }
 
     // Draw and hit-test prompt actions with the same geometry and interaction

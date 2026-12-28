@@ -4,12 +4,10 @@ use super::*;
 use jwm::backend::compositor_font::render_ui_text_to_rgba;
 use jwm::remote::relay::ShareProgress;
 use qrcode::{Color, QrCode};
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConfigureWindowAux};
 
 pub struct PhoneWindow {
     dialog: Dialog<'static>,
     invitation: Option<Invitation>,
-    previous_focus: u32,
     network: &'static str,
     machine: Option<String>,
     permission: &'static str,
@@ -334,17 +332,12 @@ impl PhoneWindow {
             PhoneCode::Browser(pin) => ("Add browser", pin),
             PhoneCode::Terminals(pin) => ("JTerm Remote", pin),
         };
-        let dialog = Dialog::new(title, Mode::Phone)?;
+        let mut dialog = Dialog::new(title, Mode::Phone)?;
         let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
-        let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
-        dialog
-            .conn
-            .set_input_focus(InputFocus::PARENT, dialog.window, x11rb::CURRENT_TIME)?
-            .check()?;
+        dialog.surface.focus_invitation()?;
         Ok(Self {
             dialog,
             invitation: Some(invitation),
-            previous_focus,
             machine: relay_id.map(str::to_owned),
             network: if relayed {
                 "Relay"
@@ -387,11 +380,9 @@ impl PhoneWindow {
         title: &'static str,
     ) -> RemoteResult<Self> {
         let dialog = Dialog::new(title, Mode::Phone)?;
-        let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
         let mut window = Self {
             dialog,
             invitation: None,
-            previous_focus,
             machine: Some(id.to_owned()),
             network: "Relay",
             permission: if allow_input { "Control" } else { "View only" },
@@ -410,49 +401,22 @@ impl PhoneWindow {
         }
         let (label, permission) = desktop_labels(phase, self.permission);
         let title = format!("Desktop sharing - {label} - {permission}");
-        set_window_title(&self.dialog.conn, self.dialog.window, &title)?;
+        self.dialog.surface.title(&title)?;
         self.desktop = Some(phase);
         self.last = None;
         Ok(())
     }
 
     // Erase the invitation before any capture can be requested. Keep only a
-    // small status strip near the corner and let keyboard input return to X11.
+    // small status strip near the corner and let keyboard input return to the previous application.
     fn connected(&mut self) -> RemoteResult<()> {
         self.invitation = None;
         self.pressed = false;
         self.last = None;
         let d = &mut self.dialog;
-        let c = &d.conn;
-        c.change_window_attributes(
-            d.window,
-            &ChangeWindowAttributesAux::new().background_pixel(0),
-        )?;
-        c.clear_area(false, d.window, 0, 0, 0, 0)?.check()?;
-        if c.get_input_focus()?.reply()?.focus == d.window {
-            let restore =
-                c.set_input_focus(InputFocus::PARENT, self.previous_focus, x11rb::CURRENT_TIME)?;
-            if restore.check().is_err() {
-                // The previous window may have closed while waiting.
-                c.set_input_focus(
-                    InputFocus::PARENT,
-                    u32::from(InputFocus::POINTER_ROOT),
-                    x11rb::CURRENT_TIME,
-                )?
-                .check()?;
-            }
-        }
         d.width = d.width.min(386);
         d.height = 62;
-        let (x, y, w, _) = d.monitor;
-        let gap = (usize::from(w) - d.width).min(16);
-        let bounds = ConfigureWindowAux::new()
-            .x(i32::from(x) + i32::from(w) - (d.width + gap) as i32)
-            .y(i32::from(y) + 40)
-            .width(d.width as u32)
-            .height(d.height as u32);
-        c.configure_window(d.window, &bounds)?.check()?;
-        Ok(())
+        d.surface.status_strip((d.width, d.height))
     }
 
     pub fn phone_clients(&mut self, count: usize, control: bool) {
@@ -465,16 +429,7 @@ impl PhoneWindow {
     }
 
     pub fn dismiss_invitation(&mut self) -> RemoteResult<()> {
-        // Synchronize erasure with the X server before capture can resume.
-        let d = &self.dialog;
-        if d.conn.get_input_focus()?.reply()?.focus == d.window {
-            let _ = d
-                .conn
-                .set_input_focus(InputFocus::PARENT, self.previous_focus, x11rb::CURRENT_TIME)?
-                .check();
-        }
-        let _ = d.conn.unmap_window(d.window)?.check();
-        Ok(())
+        self.dialog.surface.dismiss()
     }
 
     pub fn poll(
@@ -483,36 +438,38 @@ impl PhoneWindow {
         seconds_left: u64,
         attempts_left: u8,
     ) -> RemoteResult<bool> {
-        let d = &self.dialog;
+        let d = &mut self.dialog;
         // Bound input work so a flood of events cannot starve lock checks.
         for _ in 0..64 {
-            let Some(event) = d.conn.poll_for_event()? else {
+            let Some(event) = d.surface.next_event(Some(0))? else {
                 break;
             };
             match event {
-                Event::DestroyNotify(_) | Event::UnmapNotify(_) => return Ok(false),
-                Event::ClientMessage(event) if event.data.as_data32()[0] == d.wm_delete => {
-                    return Ok(false);
-                }
-                Event::KeyPress(event) => {
-                    let offset = usize::from(event.detail.saturating_sub(d.min_keycode))
-                        * d.keysyms_per_keycode;
-                    if d.mapping.get(offset) == Some(&0xff1b) {
-                        return Ok(false);
-                    }
-                }
-                Event::ButtonPress(event) if event.detail == 1 => {
-                    self.pressed = stop_at(d.width, d.height, event.event_x, event.event_y);
+                Event::Close | Event::Key { base: 0xff1b, .. } => return Ok(false),
+                Event::Button {
+                    detail: 1,
+                    pressed: true,
+                    x,
+                    y,
+                    ..
+                } => {
+                    self.pressed = stop_at(d.width, d.height, x, y);
                     self.last = None;
                 }
-                Event::ButtonRelease(event) if event.detail == 1 && self.pressed => {
-                    if stop_at(d.width, d.height, event.event_x, event.event_y) {
+                Event::Button {
+                    detail: 1,
+                    pressed: false,
+                    x,
+                    y,
+                    ..
+                } if self.pressed => {
+                    if stop_at(d.width, d.height, x, y) {
                         return Ok(false);
                     }
                     self.pressed = false;
                     self.last = None;
                 }
-                Event::Expose(event) if event.count == 0 => self.last = None,
+                Event::Redraw => self.last = None,
                 _ => {}
             }
         }
@@ -533,11 +490,11 @@ impl PhoneWindow {
         Ok(true)
     }
 
-    fn draw(&self, time: u64, attempts: u8) -> RemoteResult<()> {
+    fn draw(&mut self, time: u64, attempts: u8) -> RemoteResult<()> {
         let d = &self.dialog;
         let (w, h) = (d.width, d.height);
         let p = d.palette;
-        let mut canvas = Canvas::new(w, h, p.panel, &d.font);
+        let mut canvas = Canvas::new(w, h, p.panel, &self.dialog.font);
         canvas.rect(0, 0, w, 4, p.accent);
         let mode = format!("{} · {}", self.network, self.permission);
         if let Some(invitation) = &self.invitation {
@@ -650,9 +607,7 @@ impl PhoneWindow {
             "Stop sharing"
         };
         canvas.text(x + 13, y + 9, action, 16., style.ink, bw - 16);
-        canvas.upload(&d.conn, d.window, d.gc, d.depth, d.masks)?;
-        d.conn.flush()?;
-        Ok(())
+        self.dialog.surface.draw(&canvas)
     }
 }
 
