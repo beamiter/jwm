@@ -10,6 +10,7 @@ must expose the same observable behavior through `backend::api`.
 | Surface | Shared contract / implementation | Transport-specific coverage |
 | --- | --- | --- |
 | Window lifecycle, configure, stacking, EWMH | `x11/wm`, backend API | Existing lifecycle, event-coalescing, property and method-parity tests |
+| Runtime compositor registration | Pipeline every existing window's geometry and attributes before waiting for replies | Both transports preserve independent reply failures and override-redirect metadata in private Xvfb regressions |
 | WM startup ownership | Root `SubstructureRedirect` must be accepted before publishing WM properties | X11RB now checks exclusive event-mask claims synchronously, matching XCB |
 | Pointer grabs and capture endpoints | Continuous motion, button press/release coordinates, shared capture policy | The X11RB capture-motion regression now runs automatically on a private Xvfb server |
 | Pointer warping | Root coordinates must actually move the pointer when the capability is advertised | Real-server root-warp round trips for both transports; X11RB no longer inherits a no-op |
@@ -24,6 +25,17 @@ The compositor's input-shape hook is mandatory, so a future transport cannot
 silently inherit a successful no-op. Both implementations destroy temporary
 XFixes regions even when applying the shape fails. They report server rejection
 so the compositor does not cache an unapplied shape as successful.
+
+When enabling compositing at runtime, both transports send geometry and
+attribute queries together for the existing window set. X11RB previously
+waited for each window's attributes during registration, while XCB completed
+a geometry batch before sending the attribute batch. The combined batch
+keeps a successful geometry when attributes fail and preserves the existing
+metadata retry. Windows with failed geometry are skipped independently.
+The regression covers ordinary and override-redirect windows, an absent
+window between valid windows, and a drawable whose geometry succeeds while
+its window attributes fail. This establishes reply handling and request
+ordering in the implementation. Runtime latency still needs measurement.
 
 Protocol mechanics need not be identical. XCB uses native checked requests;
 X11RB can queue ordinary updates and reports asynchronous errors through its

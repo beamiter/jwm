@@ -1,5 +1,5 @@
 use crate::backend::error::BackendError;
-use crate::backend::x11::wm::batch::BatchCounters;
+use crate::backend::x11::wm::batch::{BatchCounters, WindowSnapshot};
 use std::collections::HashMap;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -53,6 +53,43 @@ impl X11RequestBatcher {
     pub fn system_load(&self) -> u32 {
         self.counters.system_load()
     }
+}
+
+/// Queue geometry and attributes for every window before collecting any reply.
+/// Individual windows may disappear during registration. Preserve each successful
+/// geometry even when its attributes cannot be read, so metadata can retry.
+pub(crate) fn compositor_window_snapshots<C: Connection>(
+    conn: &C,
+    windows: impl ExactSizeIterator<Item = u32>,
+) -> Result<HashMap<u32, WindowSnapshot>, BackendError> {
+    let mut cookies = Vec::with_capacity(windows.len());
+    for window in windows {
+        cookies.push((
+            window,
+            conn.get_geometry(window)?,
+            conn.get_window_attributes(window)?,
+        ));
+    }
+    conn.flush()?;
+    let mut snapshots = HashMap::with_capacity(cookies.len());
+    for (window, geometry, attributes) in cookies {
+        // Consume both replies even when the window disappeared between requests.
+        let geometry = geometry.reply();
+        let override_redirect = attributes.reply().ok().map(|reply| reply.override_redirect);
+        match geometry {
+            Ok(reply) => {
+                snapshots.insert(
+                    window,
+                    WindowSnapshot {
+                        geometry: (reply.x, reply.y, reply.width, reply.height),
+                        override_redirect,
+                    },
+                );
+            }
+            Err(error) => log::debug!("Failed to snapshot window 0x{window:x}: {error}"),
+        }
+    }
+    Ok(snapshots)
 }
 
 // ===============================================================
@@ -282,5 +319,65 @@ mod tests {
         let batcher = X11RequestBatcher::default();
         assert_eq!(batcher.pending_count(), 0);
         assert_eq!(batcher.system_load(), 50);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn compositor_snapshots_preserve_geometry_attributes_and_partial_failures() {
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let mut windows = Vec::new();
+        for override_redirect in [false, true] {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                12,
+                34,
+                120,
+                80,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(u32::from(override_redirect)),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            windows.push(window);
+        }
+        // A pixmap has readable geometry and no window attributes. Keep its
+        // geometry so the caller can independently retry missing metadata.
+        let pixmap = conn.generate_id().unwrap();
+        conn.create_pixmap(conn.setup().roots[screen].root_depth, pixmap, root, 16, 24)
+            .unwrap()
+            .check()
+            .unwrap();
+        let destroyed = conn.generate_id().unwrap();
+        let snapshots = compositor_window_snapshots(
+            &conn,
+            [windows[0], destroyed, pixmap, windows[1]].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(snapshots.len(), 3);
+        for (&window, expected) in windows.iter().zip([false, true]) {
+            let snapshot = &snapshots[&window];
+            assert_eq!(snapshot.geometry, (12, 34, 120, 80));
+            assert_eq!(snapshot.override_redirect, Some(expected));
+        }
+        assert_eq!(snapshots[&pixmap].geometry, (0, 0, 16, 24));
+        assert_eq!(snapshots[&pixmap].override_redirect, None);
+        assert!(!snapshots.contains_key(&destroyed));
+        assert!(
+            compositor_window_snapshots(&conn, std::iter::empty())
+                .unwrap()
+                .is_empty()
+        );
     }
 }

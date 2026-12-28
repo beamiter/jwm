@@ -1,5 +1,5 @@
 use crate::backend::error::BackendError;
-use crate::backend::x11::wm::batch::BatchCounters;
+use crate::backend::x11::wm::batch::{BatchCounters, WindowSnapshot};
 use std::collections::HashMap;
 use xcb::{Xid, XidNew, x};
 
@@ -47,6 +47,46 @@ impl XcbRequestBatcher {
     pub fn system_load(&self) -> u32 {
         self.counters.system_load()
     }
+}
+
+/// Pipeline geometry and attributes together for compositor registration.
+/// A failed window reply must not discard the other windows in the batch.
+pub(crate) fn compositor_window_snapshots(
+    conn: &xcb::Connection,
+    windows: impl ExactSizeIterator<Item = u32>,
+) -> Result<HashMap<u32, WindowSnapshot>, BackendError> {
+    let mut cookies = Vec::with_capacity(windows.len());
+    for window in windows {
+        let window = x::Window::new(window);
+        let geometry = conn.send_request(&x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        });
+        let attributes = conn.send_request(&x::GetWindowAttributes { window });
+        cookies.push((window.resource_id(), geometry, attributes));
+    }
+    conn.flush()
+        .map_err(|error| BackendError::Message(format!("xcb flush failed: {error}")))?;
+    let mut snapshots = HashMap::with_capacity(cookies.len());
+    for (window, geometry, attributes) in cookies {
+        let geometry = conn.wait_for_reply(geometry);
+        let override_redirect = conn
+            .wait_for_reply(attributes)
+            .ok()
+            .map(|reply| reply.override_redirect());
+        match geometry {
+            Ok(reply) => {
+                snapshots.insert(
+                    window,
+                    WindowSnapshot {
+                        geometry: (reply.x(), reply.y(), reply.width(), reply.height()),
+                        override_redirect,
+                    },
+                );
+            }
+            Err(error) => log::debug!("Failed to snapshot window 0x{window:x}: {error}"),
+        }
+    }
+    Ok(snapshots)
 }
 
 pub struct BatchedGeometryRequest<'a> {
@@ -286,14 +326,10 @@ mod tests {
         batcher.adjust_thresholds(85);
         assert_eq!(batcher.system_load(), 85);
     }
-
     #[test]
     fn test_geometry_batch_pending_count() {
-        // This test only covers local queue bookkeeping. Keep headless CI
-        // usable when no X server is available.
-        let Ok((conn, _)) = xcb::Connection::connect(None) else {
-            return;
-        };
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (conn, _) = xcb::Connection::connect(Some(x11.name())).unwrap();
         let mut batch = BatchedGeometryRequest::new(&conn);
         batch.queue_geometry(1);
         batch.queue_geometry(2);
@@ -340,5 +376,72 @@ mod property_format_tests {
         ] {
             assert_eq!(property_reply_bytes(&reply(format, &bytes)), Some(bytes));
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn compositor_snapshots_preserve_geometry_attributes_and_partial_failures() {
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (conn, screen) = xcb::Connection::connect(Some(x11.name())).unwrap();
+        let screen = conn.get_setup().roots().nth(screen as usize).unwrap();
+        let root = screen.root();
+        let mut windows = Vec::new();
+        for override_redirect in [false, true] {
+            let window: x::Window = conn.generate_id();
+            conn.send_and_check_request(&x::CreateWindow {
+                depth: x::COPY_FROM_PARENT as u8,
+                wid: window,
+                parent: root,
+                x: 12,
+                y: 34,
+                width: 120,
+                height: 80,
+                border_width: 0,
+                class: x::WindowClass::InputOutput,
+                visual: 0,
+                value_list: &[x::Cw::OverrideRedirect(override_redirect)],
+            })
+            .unwrap();
+            windows.push(window.resource_id());
+        }
+        let pixmap: x::Pixmap = conn.generate_id();
+        conn.send_and_check_request(&x::CreatePixmap {
+            depth: screen.root_depth(),
+            pid: pixmap,
+            drawable: x::Drawable::Window(root),
+            width: 16,
+            height: 24,
+        })
+        .unwrap();
+        let destroyed: x::Window = conn.generate_id();
+        let snapshots = compositor_window_snapshots(
+            &conn,
+            [
+                windows[0],
+                destroyed.resource_id(),
+                pixmap.resource_id(),
+                windows[1],
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(snapshots.len(), 3);
+        for (&window, expected) in windows.iter().zip([false, true]) {
+            let snapshot = &snapshots[&window];
+            assert_eq!(snapshot.geometry, (12, 34, 120, 80));
+            assert_eq!(snapshot.override_redirect, Some(expected));
+        }
+        assert_eq!(snapshots[&pixmap.resource_id()].geometry, (0, 0, 16, 24));
+        assert_eq!(snapshots[&pixmap.resource_id()].override_redirect, None);
+        assert!(!snapshots.contains_key(&destroyed.resource_id()));
+        assert!(
+            compositor_window_snapshots(&conn, std::iter::empty())
+                .unwrap()
+                .is_empty()
+        );
     }
 }

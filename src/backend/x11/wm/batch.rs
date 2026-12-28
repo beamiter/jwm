@@ -13,6 +13,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Geometry and independently queried attributes for compositor registration.
+/// A missing attribute reply keeps the existing per-window retry available.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WindowSnapshot {
+    pub geometry: (i16, i16, u16, u16),
+    pub override_redirect: Option<bool>,
+}
+
 /// Default flush thresholds: flush after 8 queued operations OR 8 ms.
 const DEFAULT_OP_THRESHOLD: u32 = 8;
 const DEFAULT_TIME_THRESHOLD_MS: u64 = 8;

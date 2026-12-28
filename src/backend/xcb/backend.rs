@@ -63,9 +63,7 @@ use crate::backend::x11::wm::{
     unclassified_client_message_event, window_changes_from_configure_request_parts,
     window_type_from_atom, with_maximize_atoms, wm_delete_window_message, wm_take_focus_message,
 };
-use crate::backend::xcb::batch::{
-    BatchedAttributesRequest, BatchedGeometryRequest, XcbRequestBatcher,
-};
+use crate::backend::xcb::batch::{XcbRequestBatcher, compositor_window_snapshots};
 use crate::backend::xcb::compositor_protocol::{
     XcbCompositorProtocol, XcbSharedCompositor, XcbSharedCompositorConnection,
     create_shared_compositor_connection,
@@ -1881,39 +1879,30 @@ impl XcbBackend {
             return;
         }
 
-        let mut batch = BatchedGeometryRequest::new(&self.conn);
-        for &(x11w, _) in &windows {
-            batch.queue_geometry(x11w);
-        }
-
-        match batch.flush_and_collect() {
-            Ok(geometries) => {
-                let mut attr_batch = BatchedAttributesRequest::new(&self.conn);
-                for &(x11w, _) in &windows {
-                    attr_batch.queue_attributes(x11w);
-                }
-                let attributes = attr_batch.flush_and_collect().unwrap_or_default();
+        match compositor_window_snapshots(&self.conn, windows.iter().map(|&(native, _)| native)) {
+            Ok(snapshots) => {
                 let mut registered = 0usize;
                 for (x11w, wid) in &windows {
-                    if let Some((x, y, w, h)) = geometries.get(x11w) {
-                        compositor.add_window(*x11w, *x as i32, *y as i32, *w as u32, *h as u32);
+                    if let Some(snapshot) = snapshots.get(x11w) {
+                        let (x, y, w, h) = snapshot.geometry;
+                        compositor.add_window(*x11w, x as i32, y as i32, w as u32, h as u32);
                         self.apply_compositor_window_metadata_with_attributes(
                             compositor,
                             *x11w,
                             *wid,
-                            attributes.get(x11w),
+                            snapshot.override_redirect,
                         );
                         registered += 1;
                     }
                 }
                 log::info!(
-                    "XCB backend: compositor registered {registered} existing windows via batched geometry"
+                    "XCB backend: compositor registered {registered} existing windows via batched snapshots"
                 );
                 return;
             }
             Err(e) => {
                 log::warn!(
-                    "XCB backend: batched geometry request failed: {e:?}; falling back to individual queries"
+                    "XCB backend: batched window snapshot failed: {e:?}; falling back to individual queries"
                 );
             }
         }
@@ -1944,14 +1933,13 @@ impl XcbBackend {
         compositor: &mut XcbSharedCompositor,
         x11w: u32,
         wid: WindowId,
-        attributes: Option<&x::GetWindowAttributesReply>,
+        override_redirect: Option<bool>,
     ) {
         let (_, cls) = self.property_ops.get_class(wid);
         if !cls.is_empty() {
             compositor.set_window_class(x11w, &cls);
         }
-        let override_redirect = attributes
-            .map(|attr| attr.override_redirect())
+        let override_redirect = override_redirect
             .or_else(|| {
                 self.window_ops
                     .get_window_attributes(wid)

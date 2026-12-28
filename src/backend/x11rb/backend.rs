@@ -321,14 +321,28 @@ impl X11rbBackend {
         x11w: u32,
         win: WindowId,
     ) {
+        self.apply_compositor_window_metadata_with_attributes(compositor, x11w, win, None);
+    }
+
+    fn apply_compositor_window_metadata_with_attributes(
+        &self,
+        compositor: &mut super::compositor::Compositor<RustConnection>,
+        x11w: u32,
+        win: WindowId,
+        override_redirect: Option<bool>,
+    ) {
         let (_, class) = self.property_ops.get_class(win);
         if !class.is_empty() {
             compositor.set_window_class(x11w, &class);
         }
-        if self
-            .window_ops
-            .get_window_attributes(win)
-            .is_ok_and(|attributes| attributes.override_redirect)
+        if override_redirect
+            .or_else(|| {
+                self.window_ops
+                    .get_window_attributes(win)
+                    .ok()
+                    .map(|attributes| attributes.override_redirect)
+            })
+            .unwrap_or(false)
         {
             compositor.set_window_override_redirect(x11w, true);
         }
@@ -405,29 +419,32 @@ impl X11rbBackend {
             return;
         }
 
-        use crate::backend::x11rb::batch::BatchedGeometryRequest;
-        let mut batch = BatchedGeometryRequest::new(&*self.conn);
-        for &(x11w, _) in &windows {
-            batch.queue_geometry(x11w);
-        }
-
-        match batch.flush_and_collect() {
-            Ok(geometries) => {
+        match crate::backend::x11rb::batch::compositor_window_snapshots(
+            &*self.conn,
+            windows.iter().map(|&(native, _)| native),
+        ) {
+            Ok(snapshots) => {
                 for (x11w, win) in windows {
-                    if let Some((x, y, w, h)) = geometries.get(&x11w) {
-                        compositor.add_window(x11w, *x as i32, *y as i32, *w as u32, *h as u32);
-                        self.apply_compositor_window_metadata(compositor, x11w, win);
+                    if let Some(snapshot) = snapshots.get(&x11w) {
+                        let (x, y, w, h) = snapshot.geometry;
+                        compositor.add_window(x11w, x as i32, y as i32, w as u32, h as u32);
+                        self.apply_compositor_window_metadata_with_attributes(
+                            compositor,
+                            x11w,
+                            win,
+                            snapshot.override_redirect,
+                        );
                     }
                 }
                 log::info!(
                     "Compositor enabled at runtime (batched {} windows)",
-                    geometries.len()
+                    snapshots.len()
                 );
                 return;
             }
             Err(error) => {
                 log::warn!(
-                    "Batched geometry request failed: {error:?}, falling back to individual queries"
+                    "Batched window snapshot failed: {error:?}, falling back to individual queries"
                 );
             }
         }
