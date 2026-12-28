@@ -841,6 +841,12 @@ confirmation. With sound off the legacy Hello is unchanged. Older hosts
 can reject an explicit sound request. Viewer audio and reconnect consent
 are never saved in a profile. Private LAN preferences stay local on restore.
 
+While the viewer is stalled, the host skips whole sound blocks if another
+record owns the writer or the socket has no space. This can cause a short
+gap in playback. It keeps optional sound from holding up a display switch
+or the next picture. Once a sound record starts, its 600 ms write deadline
+still applies. A failed or partial write ends the session.
+
 ### Set up two independent keys
 
 Run these commands **once on one desktop**. Use an authenticated channel to

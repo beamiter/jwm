@@ -273,17 +273,14 @@ impl<W> DeadlineWriter<W> {
         }
         if timeout.is_zero() {
             self.failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "remote video record write deadline expired",
-            ));
+            return Err(record_deadline_expired());
         }
         self.deadline = Instant::now().checked_add(timeout);
         if self.deadline.is_none() {
             self.failed = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "remote video record write deadline is too large",
+                "remote record write deadline is too large",
             ));
         }
         Ok(())
@@ -325,19 +322,13 @@ impl<W: std::io::Write + SetWriteTimeout> DeadlineWriter<W> {
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| {
                     self.failed = true;
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "remote video record write deadline expired",
-                    )
+                    record_deadline_expired()
                 })?,
             None => self.fallback_timeout,
         };
         if timeout.is_zero() {
             self.failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "remote video record write deadline expired",
-            ));
+            return Err(record_deadline_expired());
         }
         if let Err(error) = self.inner.set_write_timeout(Some(timeout)) {
             self.failed = true;
@@ -358,10 +349,7 @@ impl<W: std::io::Write + SetWriteTimeout> DeadlineWriter<W> {
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                         )
                     {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "remote video record write deadline expired",
-                        )
+                        record_deadline_expired()
                     } else {
                         error
                     },
@@ -373,10 +361,7 @@ impl<W: std::io::Write + SetWriteTimeout> DeadlineWriter<W> {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "remote video record write deadline expired",
-            ));
+            return Err(record_deadline_expired());
         }
         Ok(value)
     }
@@ -402,6 +387,13 @@ impl<W: std::io::Write + SetWriteTimeout> std::io::Write for DeadlineWriter<W> {
         let result = self.inner.flush();
         self.complete_call(result)
     }
+}
+
+fn record_deadline_expired() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "remote record write deadline expired",
+    )
 }
 
 fn poisoned_writer() -> io::Error {
@@ -5318,8 +5310,35 @@ impl Drop for SoundWorker {
     }
 }
 
-// Wait for the first actual presentation before opening a monitor. Keep
-// audio lossy under contention so a congested video sender owns its deadline.
+// Audio is disposable until we start a record. An idle video sender can
+// leave the lock free even when a paused viewer has filled the TCP queue.
+// Skip that block before it consumes a sequence number or a write deadline.
+fn try_send_audio_block(
+    writer: &SharedWriter,
+    block: &[u8; super::audio::BLOCK],
+) -> Result<bool, ProtocolError> {
+    let Ok(mut writer) = writer.try_lock() else {
+        return Ok(false);
+    };
+    let stream = writer.get_ref().get_ref();
+    let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
+    match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(0) | Err(nix::errno::Errno::EINTR) => return Ok(false),
+        Err(error) => return Err(io::Error::from(error).into()),
+        // Readiness is a hint. Let the normal write report hangups and
+        // keep the full deadline and teardown rules for a partial write.
+        Ok(_) => {}
+    }
+    write_session_record(
+        &mut writer,
+        MessageKind::Audio,
+        block,
+        Duration::from_millis(600),
+    )?;
+    Ok(true)
+}
+
+// Wait for the first actual presentation before opening a monitor.
 fn send_desktop_audio(
     writer: SharedWriter,
     running: Arc<AtomicBool>,
@@ -5352,19 +5371,15 @@ fn send_desktop_audio(
                 if !active() {
                     break;
                 }
-                let Ok(mut writer) = writer.try_lock() else {
-                    continue;
-                };
-                if write_session_record(
-                    &mut writer,
-                    MessageKind::Audio,
-                    &block,
-                    Duration::from_millis(600),
-                )
-                .is_err()
-                {
-                    running.store(false, Ordering::Release);
-                    break;
+                match try_send_audio_block(&writer, &block) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        if running.swap(false, Ordering::AcqRel) {
+                            eprintln!("jwm-remote: desktop sound write failed: {error}");
+                        }
+                        break;
+                    }
                 }
                 if !started {
                     eprintln!("jwm-remote: sending desktop sound");
@@ -14016,6 +14031,68 @@ mod tests {
         let connector = thread::spawn(move || TcpStream::connect(address).unwrap());
         let (accepted, _) = listener.accept().unwrap();
         (connector.join().unwrap(), accepted)
+    }
+
+    #[test]
+    fn desktop_audio_skips_backpressure_without_blocking_the_next_record() {
+        use crate::remote::audio::BLOCK;
+        use nix::sys::socket::{setsockopt, sockopt};
+
+        let (stream, peer) = loopback_pair();
+        // Leave the receiver idle with deliberately small queues. The
+        // sender must shed whole blocks even when no video owns the lock.
+        setsockopt(&stream, sockopt::SndBuf, &8192).unwrap();
+        setsockopt(&peer, sockopt::RcvBuf, &8192).unwrap();
+        stream.set_nodelay(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let writer = Arc::new(Mutex::new(SessionWriter::new(
+            DeadlineWriter::new(stream, WRITE_TIMEOUT),
+            [7; 32],
+        )));
+        let mut reader = SessionReader::new(peer, [7; 32]);
+        let block = [1; BLOCK];
+        {
+            let _video = writer.lock().unwrap();
+            assert!(!try_send_audio_block(&writer, &block).unwrap());
+        }
+        let sent = (0..1024)
+            .find(|_| !try_send_audio_block(&writer, &block).unwrap())
+            .expect("paused desktop did not exert backpressure");
+        assert!(sent > 0);
+        assert_eq!(writer.lock().unwrap().next_sequence(), sent);
+        for _ in 0..sent {
+            let (kind, bytes) = reader.read_message().unwrap();
+            assert_eq!(kind, MessageKind::Audio);
+            assert_eq!(bytes, block);
+        }
+
+        // After draining, the next display change and the next sound
+        // block must still be readable in order on the same connection.
+        let change = encode_source_changed(SourceVersion {
+            epoch: 2,
+            source: SourceId(2),
+        })
+        .unwrap();
+        write_session_record(
+            &mut writer.lock().unwrap(),
+            MessageKind::SourceChanged,
+            &change,
+            WRITE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read_message().unwrap(),
+            (MessageKind::SourceChanged, change.to_vec())
+        );
+        let fresh = [2; BLOCK];
+        assert!(try_send_audio_block(&writer, &fresh).unwrap());
+        assert_eq!(
+            reader.read_message().unwrap(),
+            (MessageKind::Audio, fresh.to_vec())
+        );
+
+        writer.lock().unwrap().get_mut().poison_record();
+        assert!(try_send_audio_block(&writer, &fresh).is_err());
     }
 
     mod pending_handshake_tests {
