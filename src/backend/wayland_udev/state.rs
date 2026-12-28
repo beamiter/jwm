@@ -5170,13 +5170,10 @@ impl JwmWaylandState {
                 {
                     continue;
                 }
-                let Some(mode) = output.current_mode() else {
+                let Some(rect) = super::layer::seat_bounds(output) else {
                     continue;
                 };
                 let scale = output.current_scale().fractional_scale();
-                let logical_size = mode.size.to_f64().to_logical(scale).to_i32_round();
-                let logical_size = output.current_transform().transform_size(logical_size);
-                let rect = Rectangle::<i32, Logical>::new(output.current_location(), logical_size);
                 if !rect.to_f64().contains(location) {
                     continue;
                 }
@@ -5192,18 +5189,17 @@ impl JwmWaylandState {
                 // block the next layer or the managed windows underneath it.
                 for &layer in layers {
                     for ls in map.layers_on(layer).rev() {
-                        let Some(geo) = map.layer_geometry(ls) else {
+                        let Some(placement) = super::layer::placement(&map, ls, scale) else {
                             continue;
                         };
-                        let root = (geo.loc - ls.geometry().loc).to_f64();
+                        let local = placement.local(local_location, scale);
                         if let Some((surface, child_offset)) =
-                            ls.surface_under(local_location - root, WindowSurfaceType::ALL)
+                            ls.surface_under(local, WindowSurfaceType::ALL)
                         {
-                            return Some(SeatHit::surface(
-                                None,
-                                surface,
-                                output_origin + root + child_offset.to_f64(),
-                            ));
+                            // Smithay subtracts the focus origin from the seat
+                            // position, including during an implicit click grab.
+                            let child = local - child_offset.to_f64();
+                            return Some(SeatHit::surface(None, surface, location - child));
                         }
                     }
                 }
@@ -7976,13 +7972,7 @@ impl WlrLayerShellHandler for JwmWaylandState {
             active
                 .clone()
                 .find_map(|o| {
-                    let Some(mode) = o.current_mode() else {
-                        return None;
-                    };
-                    let scale = o.current_scale().fractional_scale();
-                    let logical_size = mode.size.to_f64().to_logical(scale).to_i32_round();
-                    let logical_size = o.current_transform().transform_size(logical_size);
-                    let rect = Rectangle::<i32, Logical>::new(o.current_location(), logical_size);
+                    let rect = super::layer::seat_bounds(o)?;
                     if rect.to_f64().contains(location) {
                         Some(o.clone())
                     } else {

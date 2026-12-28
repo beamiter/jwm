@@ -150,12 +150,16 @@ class DesktopTests(unittest.TestCase):
 
     def test_desktop_share_requires_separate_full_prompt_and_stop_strip(self):
         stats = dict(input_mode="x11-keyboard-pointer", acked=1, drawn=1,
-                     first_frame=dict(source_dimensions=list(KMS.PRIMARY)))
+                     first_frame=dict(source_dimensions=[512, 384]))
         prompt = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
         prompt.paste("white", (364, 12, 660, 162))
         with self.assertRaises(RuntimeError):
             KMS.validate_desktop_share(prompt, stats)
-        prompt.paste("white", (622, 666, 1008, 728))
+        misplaced = prompt.copy()
+        misplaced.paste("white", (110, 282, 882, 406))
+        with self.assertRaises(RuntimeError):
+            KMS.validate_desktop_share(misplaced, stats)
+        prompt.paste("white", (220, 564, 992, 688))
         self.assertEqual(KMS.validate_desktop_share(prompt, stats)["frames"], 1)
         for bad in (dict(acked=0), dict(drawn=0), dict(input_mode="view-only")):
             with self.assertRaises(RuntimeError):

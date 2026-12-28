@@ -60,7 +60,8 @@ done
   and with **Super+R**, filters it, checks
   keyboard focus after dismissal and closes a phone invitation without
   taking screenshots of the invitation. It shares a fixed desktop from the
-  native menu through a loopback relay, checks that the permission prompt
+  native menu at 200% scale through a loopback relay. A physical click in
+  the centered picker must select the fixed view. The test checks that the permission prompt
   and stop control are both visible before approval, negotiates file drag
   and checks a real X11 viewer presentation. Local typing must still reach
   the application. Clicking **Stop sharing** must close the viewer and

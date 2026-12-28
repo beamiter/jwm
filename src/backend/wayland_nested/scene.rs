@@ -388,10 +388,12 @@ impl Builder<'_> {
         let map = layer_map_for_output(self.output);
         for layer in order {
             for surface in map.layers_on(layer) {
-                if let Some(geo) = map.layer_geometry(surface)
-                    && geo.overlaps(self.bounds)
+                if let Some(placement) =
+                    crate::backend::wayland::layer::placement(&map, surface, self.scale.x)
+                    && placement.visible((self.bounds.size.w, self.bounds.size.h))
                 {
-                    self.surface(surface.wl_surface(), geo.loc);
+                    let root = placement.root;
+                    self.surface(surface.wl_surface(), (root.x, root.y).into());
                 }
             }
         }

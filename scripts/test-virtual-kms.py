@@ -225,7 +225,7 @@ class Console:
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
                      "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66),
                      "remote_menu_edge": (326, 85), "remote_header": (512, 10),
-                     "remote_choose_whole": (266, 421), "remote_stop_strip": (934, 696)}
+                     "remote_choose_whole": (266, 472), "remote_stop_strip": (844, 626)}
         if label in ("chord_open", "chord_commit"):
             # One QMP request, with no frame or IPC round trip between keys.
             keys = ("f9", "a") if label == "chord_open" else ("ret", "b")
@@ -961,15 +961,18 @@ def validate_desktop_share(prompt, stats):
     # Ignore the pointer near the selected row. On this bar-free desktop
     # there should only be the expanded prompt above and strip below.
     top = area.crop((24, 0, 1024, 250)).getbbox()
-    stop = area.crop((24, 600, 1024, 768)).getbbox()
+    stop = area.crop((24, 512, 1024, 768)).getbbox()
     require(top and top[3] - top[1] >= 136 and 220 <= top[2] - top[0] <= 480
             and abs((top[0] + top[2]) / 2 + 24 - 512) < 12,
             f"desktop approval is clipped or covered by the strip: {top}")
-    require(stop == (598, 66, 984, 128), f"stop sharing strip missing or misplaced: {stop}")
+    # At scale 2 the 386x62 logical control has 32/80 physical px
+    # right/bottom margins. Check its origin as well as its size.
+    require(stop == (196, 52, 968, 176), f"stop sharing strip missing or misplaced: {stop}")
     require(stats["input_mode"] == "x11-keyboard-pointer"
-            and stats["first_frame"]["source_dimensions"] == list(PRIMARY)
+            and stats["first_frame"]["source_dimensions"] == [512, 384]
             and 0 < stats["acked"] <= stats["drawn"], "no controlled desktop frame acknowledged")
-    return dict(fixed_desktop=True, drag_negotiated=True, frames=stats["acked"], pointer_stop=True)
+    return dict(fixed_desktop=True, drag_negotiated=True, frames=stats["acked"],
+                pointer_stop=True, scale_percent=200)
 
 
 def validate_desktop_readback(read):

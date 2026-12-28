@@ -6,6 +6,9 @@
 #[path = "wayland_udev/state.rs"]
 pub mod state;
 
+#[path = "wayland_layer.rs"]
+pub(crate) mod layer;
+
 #[path = "wayland_ime.rs"]
 pub(crate) mod ime;
 

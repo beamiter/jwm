@@ -1,4 +1,5 @@
 use super::fbo_presentation::OutputRoute;
+use crate::backend::wayland::layer::placement as layer_placement;
 use crate::backend::wayland_udev::output_management::{
     desktop_pixel_size, wl_transform_to_smithay,
 };
@@ -6012,19 +6013,14 @@ impl KmsState {
             let mut any_unimportable = false;
             let mut basis = "no_layer_mapped";
             for layer_surface in map.layers_on(layer) {
-                let Some(geometry) = map.layer_geometry(layer_surface) else {
+                let Some(placement) = layer_placement(
+                    &map,
+                    layer_surface,
+                    output.output.current_scale().fractional_scale(),
+                ) else {
                     continue;
                 };
-                let overlaps = rect_overlaps_output(
-                    (
-                        output.origin.0 + geometry.loc.x,
-                        output.origin.1 + geometry.loc.y,
-                    ),
-                    (geometry.size.w, geometry.size.h),
-                    output.origin,
-                    output.desktop_size(),
-                );
-                if !overlaps {
+                if !placement.visible(output.desktop_size()) {
                     basis = "layer_outside_output";
                     continue;
                 }
@@ -6432,20 +6428,15 @@ impl KmsState {
             // Collect first: the layer map borrows the output while the
             // composite below needs the renderer.
             let map = layer_map_for_output(&output.output);
-            let mut instances: Vec<(WlSurface, Point<i32, smithay::utils::Logical>)> = Vec::new();
+            let mut instances = Vec::new();
             for layer_surface in map.layers_on(layer) {
-                let Some(geometry) = map.layer_geometry(layer_surface) else {
+                let Some(placement) = layer_placement(&map, layer_surface, scale) else {
                     continue;
                 };
-                if !rect_overlaps_output(
-                    (ox + geometry.loc.x, oy + geometry.loc.y),
-                    (geometry.size.w, geometry.size.h),
-                    (ox, oy),
-                    (out_w, out_h),
-                ) {
+                if !placement.visible((out_w, out_h)) {
                     continue;
                 }
-                instances.push((layer_surface.wl_surface().clone(), geometry.loc));
+                instances.push((layer_surface.wl_surface().clone(), placement.root));
             }
             drop(map);
             for (surface, loc) in instances {
@@ -11919,15 +11910,10 @@ impl KmsState {
                         continue;
                     }
                     for ls in map.layers_on(layer) {
-                        let Some(geo) = map.layer_geometry(ls) else {
+                        let Some(placement) = layer_placement(&map, ls, scale.x) else {
                             continue;
                         };
-                        if !rect_overlaps_output(
-                            (ox + geo.loc.x, oy + geo.loc.y),
-                            (geo.size.w, geo.size.h),
-                            (ox, oy),
-                            (out_w, out_h),
-                        ) {
+                        if !placement.visible((out_w, out_h)) {
                             continue;
                         }
 
@@ -11956,7 +11942,7 @@ impl KmsState {
                         // texture already; only the external assembly pushes
                         // elements.
                         if external_output.assembles(class) {
-                            let location: Point<i32, Physical> = (geo.loc.x, geo.loc.y).into();
+                            let location = placement.root;
                             let tree = SurfaceTree::from_surface(&surface);
                             let layer_elements: Vec<KmsRenderElement> =
                                 AsRenderElements::<GlesRenderer>::render_elements(
@@ -12465,14 +12451,10 @@ impl KmsState {
                     let map = layer_map_for_output(&out.output);
                     for layer in [WlrLayer::Bottom, WlrLayer::Background] {
                         for ls in map.layers_on(layer) {
-                            let Some(geo) = map.layer_geometry(ls) else {
+                            let Some(placement) = layer_placement(&map, ls, scale.x) else {
                                 continue;
                             };
-                            let rect_global = Rectangle::<i32, smithay::utils::Logical>::new(
-                                (ox + geo.loc.x, oy + geo.loc.y).into(),
-                                geo.size,
-                            );
-                            if !rect_global.overlaps(output_rect_global) {
+                            if !placement.visible((out_w, out_h)) {
                                 continue;
                             }
 
@@ -12497,7 +12479,7 @@ impl KmsState {
                                 |_, _, _| true,
                             );
 
-                            let location: Point<i32, Physical> = (geo.loc.x, geo.loc.y).into();
+                            let location = placement.root;
                             let tree = SurfaceTree::from_surface(&surface);
                             let layer_elements: Vec<KmsRenderElement> =
                                 AsRenderElements::<GlesRenderer>::render_elements(

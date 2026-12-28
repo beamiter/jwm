@@ -3472,15 +3472,24 @@ fn status_bar_layer_receives_pointer_on_offset_outputs() {
     use smithay::output::Scale;
     use std::os::fd::AsRawFd;
 
-    for (x, y, scale) in [(0, 0, 1), (1920, 0, 1), (-800, 120, 2), (0, -600, 1)] {
+    for (x, y, scale) in [
+        (0, 0, Scale::Integer(1)),
+        (1920, 0, Scale::Integer(1)),
+        (-800, 120, Scale::Integer(2)),
+        (0, -600, Scale::Integer(1)),
+        (240, -300, Scale::Fractional(1.25)),
+    ] {
         let mut server = Server::new();
         let output = test_output("bar-output");
-        output.change_current_state(None, None, Some(Scale::Integer(scale)), Some((x, y).into()));
+        output.change_current_state(None, None, Some(scale), Some((x, y).into()));
+        let scale = scale.fractional_scale();
         if (x, y) != (0, 0) {
             server.state.outputs.push(test_output("primary"));
         }
         server.state.outputs.push(output);
-        server.state.pointer_location = (f64::from(x + 1), f64::from(y + 1)).into();
+        // With no explicit wl_output, a pointer in the far corner of
+        // this 64x48 head must still choose it at fractional and 2x scale.
+        server.state.pointer_location = (f64::from(x + 58), f64::from(y + 38)).into();
         let mut client = server.connect();
         let compositor = client.bind("wl_compositor", 4);
         let shell = client.bind("zwlr_layer_shell_v1", 1);
@@ -3537,20 +3546,26 @@ fn status_bar_layer_receives_pointer_on_offset_outputs() {
         let geometry = server.state.window_geometry[&window];
         assert_eq!((geometry.x, geometry.y), (x + 5, y + 3));
         assert_eq!((geometry.w, geometry.h), (20, 8));
-        let point = (f64::from(x) + 7.5, f64::from(y) + 5.5).into();
-        let (_, hit, origin) = server.state.surface_under(point).unwrap_or_else(|| {
-            panic!("bar receives pointer on output ({x}, {y}) scale={scale}; geometry={geometry:?}")
-        });
-        assert_eq!(&hit, bar_surface);
-        assert_eq!((origin.x, origin.y), (f64::from(x + 5), f64::from(y + 3)));
-        let local = point - origin;
-        assert_eq!((local.x, local.y), (2.5, 2.5));
-        assert!(
-            server
-                .state
-                .surface_under((f64::from(x + 30), f64::from(y + 20)).into())
-                .is_none()
-        );
+        // Layer configure and margins remain logical. The pointer travels
+        // in upright pixels, including past the old 32 px edge at 2x.
+        let left = f64::from(x) + (5.0 * scale).round();
+        let top = f64::from(y) + (3.0 * scale).round();
+        for (u, v) in [(2.5, 2.5), (17.5, 6.5)] {
+            let point = (left + u * scale, top + v * scale).into();
+            let (_, hit, origin) = server.state.surface_under(point).unwrap_or_else(|| {
+                panic!("missing layer at {point:?} scale={scale} geometry={geometry:?}")
+            });
+            assert_eq!(&hit, bar_surface);
+            let local = point - origin;
+            assert_eq!((local.x, local.y), (u, v));
+        }
+        for miss in [
+            (left - 1.0, top),
+            (left + 20.0 * scale, top),
+            (left, top + 8.0 * scale),
+        ] {
+            assert!(server.state.surface_under(miss.into()).is_none());
+        }
     }
 }
 

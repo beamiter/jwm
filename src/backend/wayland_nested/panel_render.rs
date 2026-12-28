@@ -265,8 +265,13 @@ impl PanelRenderer {
                     .surface_to_window
                     .get(&surface.wl_surface().id())
                     .is_some_and(bar))
-                && let Some(rect) = layers.layer_geometry(surface)
+                && let Some(placement) = crate::backend::wayland::layer::placement(
+                    &layers,
+                    surface,
+                    output.current_scale().fractional_scale(),
+                )
             {
+                let rect = placement.bounds;
                 return Some([
                     rect.loc.x as f32,
                     rect.loc.y as f32,
