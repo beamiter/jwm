@@ -62,7 +62,7 @@ use crate::backend::x11::wm::{
     primary_refresh, property_kind_from_atom, protocol_error_log_level, protocol_supported,
     restack_window_changes, stack_mode_from_index, stack_mode_to_index,
     unclassified_client_message_event, window_changes_from_configure_request_parts,
-    window_type_from_atom, with_maximize_atoms, wm_delete_window_message, wm_take_focus_message,
+    window_type_from_atom, with_maximize_atoms, wm_delete_window_message,
 };
 use crate::backend::xcb::batch::{XcbRequestBatcher, compositor_registration_snapshots};
 use crate::backend::xcb::compositor_protocol::{
@@ -2881,15 +2881,40 @@ impl Backend for XcbBackend {
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> XcbResult<()> {
         if let Some(w) = win {
-            let wants_input = self
-                .property_ops
-                .get_wm_hints(w)
-                .and_then(|h| h.input)
-                .unwrap_or(true);
+            let native = self.ids.window(w)?;
+            let properties = super::focus::query(
+                &self.conn,
+                native,
+                self.atoms.wm_hints,
+                self.atoms.wm_protocols,
+                self.atoms.wm_take_focus,
+            )
+            .ok();
+            let wants_input = properties
+                .map(|properties| properties.wants_input)
+                .unwrap_or_else(|| {
+                    self.property_ops
+                        .get_wm_hints(w)
+                        .and_then(|hints| hints.input)
+                        .unwrap_or(true)
+                });
             if wants_input {
                 self.window_ops.set_input_focus(w)?;
             }
-            let _ = self.window_ops.send_take_focus(w);
+            match properties {
+                Some(properties) if properties.take_focus => {
+                    let _ = super::focus::send(
+                        &self.conn,
+                        native,
+                        self.atoms.wm_protocols,
+                        self.atoms.wm_take_focus,
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    let _ = self.window_ops.send_take_focus(w);
+                }
+            }
         } else {
             self.window_ops.set_input_focus_root()?;
         }
@@ -4044,23 +4069,12 @@ impl WindowOps for XcbWindowOps {
         if !protocol_supported(&protocols, self.atoms.wm_take_focus) {
             return Ok(false);
         }
-        let event = x::ClientMessageEvent::new(
+        super::focus::send(
+            &self.conn,
             w,
             self.atoms.wm_protocols,
-            x::ClientMessageData::Data32(wm_take_focus_message(
-                self.atoms.wm_take_focus.resource_id(),
-                x::CURRENT_TIME,
-            )),
-        );
-        self.conn
-            .send_and_check_request(&x::SendEvent {
-                propagate: false,
-                destination: x::SendEventDest::Window(w),
-                event_mask: x::EventMask::NO_EVENT,
-                event: &event,
-            })
-            .map_err(xcb_err)?;
-        self.conn.flush().map_err(xcb_err)?;
+            self.atoms.wm_take_focus,
+        )?;
         Ok(true)
     }
 
@@ -6954,7 +6968,7 @@ fn feature_atom(atoms: XcbAtoms, feature: EwmhFeature) -> Option<x::Atom> {
     Some(atom_for_ewmh_feature(feature, atoms.feature_atoms()))
 }
 
-fn xcb_err<E>(err: E) -> BackendError
+pub(super) fn xcb_err<E>(err: E) -> BackendError
 where
     E: std::error::Error + Send + Sync + 'static,
 {

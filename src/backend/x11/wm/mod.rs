@@ -14,6 +14,8 @@ pub use crate::backend::ewmh_state::{
 };
 use std::ops::BitOr;
 
+pub(crate) mod focus;
+
 pub(crate) mod output_layout;
 
 /// Protocol-free flush-batching coordinator shared by both X11 transports.

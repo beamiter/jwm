@@ -3,6 +3,7 @@ pub mod batch;
 pub mod compositor;
 pub mod edid;
 mod error_adapters;
+mod focus;
 mod shared_x11_adapters;
 pub mod systray;
 

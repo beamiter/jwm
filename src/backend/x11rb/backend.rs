@@ -1721,23 +1721,41 @@ impl Backend for X11rbBackend {
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> Result<(), BackendError> {
         if let Some(w) = win {
-            // ICCCM focus model: only call SetInputFocus when the client accepts
-            // input. The WM_HINTS input flag is absent → assume true (Passive),
-            // Some(true) → Passive/Locally Active, Some(false) → Globally Active or
-            // No Input, where the client manages its own focus and a forced
-            // SetInputFocus is incorrect (mirrors dwm's `neverfocus`).
-            let wants_input = self
-                .property_ops
-                .get_wm_hints(w)
-                .and_then(|h| h.input)
-                .unwrap_or(true);
+            let native = self.ids.x11(w)?;
+            let properties = super::focus::query(
+                &*self.conn,
+                native,
+                self.atoms.WM_PROTOCOLS,
+                self.atoms.WM_TAKE_FOCUS,
+            )
+            .ok();
+            // Absent input hints mean Passive. No Input/Globally Active
+            // clients keep their own focus, while WM_TAKE_FOCUS is independent.
+            let wants_input = properties
+                .map(|properties| properties.wants_input)
+                .unwrap_or_else(|| {
+                    self.property_ops
+                        .get_wm_hints(w)
+                        .and_then(|hints| hints.input)
+                        .unwrap_or(true)
+                });
             if wants_input {
                 self.window_ops.set_input_focus(w)?;
             }
-
-            // Always offer WM_TAKE_FOCUS; send_take_focus is a no-op unless the
-            // client advertises it in WM_PROTOCOLS (Locally/Globally Active).
-            let _ = self.window_ops.send_take_focus(w);
+            match properties {
+                Some(properties) if properties.take_focus => {
+                    let _ = super::focus::send(
+                        &*self.conn,
+                        native,
+                        self.atoms.WM_PROTOCOLS,
+                        self.atoms.WM_TAKE_FOCUS,
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    let _ = self.window_ops.send_take_focus(w);
+                }
+            }
 
             // 3. 更新 EWMH 属性
             if let Some(facade) = self.ewmh_facade.as_ref() {
@@ -7995,7 +8013,7 @@ mod window_ops {
     use crate::backend::x11::wm::managed_unmap::SharedManagedUnmaps;
     use crate::backend::x11::wm::{
         lock_modifier_combinations, protocol_supported, restack_window_changes,
-        wm_delete_window_message, wm_take_focus_message,
+        wm_delete_window_message,
     };
     use crate::backend::x11rb::Atoms;
     use crate::backend::x11rb::batch::X11RequestBatcher;
@@ -8473,15 +8491,12 @@ mod window_ops {
                 .reply()?;
             let protocols = reply.value32().into_iter().flatten().collect::<Vec<_>>();
             if protocol_supported(&protocols, self.atoms.WM_TAKE_FOCUS) {
-                let event = ClientMessageEvent::new(
-                    32,
+                crate::backend::x11rb::focus::send(
+                    &*self.conn,
                     w,
                     self.atoms.WM_PROTOCOLS,
-                    wm_take_focus_message(self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME as u32),
-                );
-                self.conn
-                    .send_event(false, w, EventMask::NO_EVENT, event.serialize())?;
-                self.conn.flush()?;
+                    self.atoms.WM_TAKE_FOCUS,
+                )?;
                 return Ok(true);
             }
             Ok(false)

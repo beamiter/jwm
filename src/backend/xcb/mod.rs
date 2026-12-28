@@ -2,6 +2,7 @@ pub mod backend;
 pub mod batch;
 pub mod clipboard;
 pub mod compositor_protocol;
+mod focus;
 pub mod present;
 
 pub mod event_coalescer {
