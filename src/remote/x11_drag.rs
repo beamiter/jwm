@@ -44,6 +44,10 @@ impl Delivery {
 enum Role {
     Host(Box<dyn Fn(u64) -> bool + Send + Sync>),
     Viewer(Mutex<Option<(u32, Delivery)>>),
+    /// Receives a local Wayland drop for the host. There is no local
+    /// X11 display or outstanding reverse delivery token.
+    #[cfg(feature = "remote-wayland")]
+    NativeViewer,
 }
 
 pub(super) struct Session {
@@ -63,6 +67,11 @@ impl Session {
 
     pub(super) fn viewer(display: Option<String>) -> Arc<Self> {
         Self::new(display, Role::Viewer(Mutex::new(None)))
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn native_viewer() -> Arc<Self> {
+        Self::new(None, Role::NativeViewer)
     }
 
     fn new(display: Option<String>, role: Role) -> Arc<Self> {
@@ -183,6 +192,28 @@ impl Drop for DeliverySlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "remote-wayland")]
+    #[test]
+    fn native_viewer_has_no_reverse_drop_target_or_token() {
+        let viewer = Session::native_viewer();
+        assert!(viewer.active());
+        assert!(!viewer.is_host());
+        assert_eq!(viewer.release_outside(1, 2), None);
+        for dest in [
+            Destination::Viewer { token: 1 },
+            Destination::Host {
+                x: 1,
+                y: 2,
+                geometry: 7,
+            },
+        ] {
+            assert!(!viewer.accepts(dest));
+            assert!(viewer.destination(dest).is_none());
+        }
+        viewer.close();
+        assert!(!viewer.active());
+    }
 
     #[test]
     fn peer_cannot_choose_viewer_coordinates_or_reuse_a_stale_geometry() {

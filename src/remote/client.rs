@@ -1456,11 +1456,20 @@ fn run_client_session(
     let popup_requested_at = Instant::now();
     #[cfg(feature = "remote-wayland")]
     let control_budget_started = Instant::now();
+    let file_drag = match options.viewer_backend {
+        ViewerBackend::X11 => true,
+        #[cfg(feature = "remote-wayland")]
+        ViewerBackend::WaylandDesktop => {
+            options.clipboard_direction.mask() & ClipboardDirection::ToHost.mask() != 0
+                && matches!(&desktop_viewer, Some(Viewer::Wayland(native)) if native.supports_file_drop())
+        }
+        _ => false,
+    };
     let input_mode = if options.wayland_gestures {
         InputMode::WaylandControlWithGestures
     } else if options.wayland_control && toggle.is_some_and(ConnectToggle::is_managed) {
         InputMode::WaylandControlWithConfirmedRelease
-    } else if options.viewer_backend == ViewerBackend::X11
+    } else if file_drag
         && request_input
         && options.clipboard
         && options.clipboard_mode == ClipboardMode::All
@@ -1919,7 +1928,11 @@ fn run_client_session(
                 eprintln!("jwm-remote: native X11 file drag enabled");
             }
             #[cfg(feature = "remote-wayland")]
-            Viewer::Wayland(_) => {}
+            Viewer::Wayland(native) => {
+                if hello.stream.clipboard_directions & ClipboardDirection::ToHost.mask() != 0 {
+                    native.enable_file_drop(outbox.control());
+                }
+            }
         }
     }
     viewer.set_clipboard_scope(

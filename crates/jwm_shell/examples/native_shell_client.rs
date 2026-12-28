@@ -2,6 +2,8 @@
 //! fullscreen through the native protocol, rather than a WM layout shortcut.
 #[path = "native_shell_client/dmabuf.rs"]
 mod dmabuf;
+#[path = "native_shell_client/drop_probe.rs"]
+mod drop_probe;
 
 use anyhow::Result;
 use smithay_client_toolkit::{
@@ -60,6 +62,9 @@ fn event_log(event: &str) {
 }
 fn main() -> Result<()> {
     event_log("start");
+    if std::env::args().any(|arg| arg == "--x11-drop-target") {
+        return drop_probe::x11_target();
+    }
     let color = option("--color")
         .map(|value| -> Result<[u8; 4]> {
             anyhow::ensure!(value.len() == 6 && value.is_ascii(), "color must be RRGGBB");
@@ -85,6 +90,9 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=5, ())?;
+    let drop_source = option("--file-offer")
+        .map(|mode| drop_probe::Source::new(&globals, &qh, seat.clone(), mode))
+        .transpose()?;
     let _keyboard = seat.get_keyboard(&qh, ());
     let _pointer = seat.get_pointer(&qh, ());
     // The disposable KMS guest has no other input method. A real
@@ -155,6 +163,7 @@ fn main() -> Result<()> {
         shm,
         pool,
         window,
+        drop_source,
         cursor,
         hide_pointer: producer.is_some() && !std::env::args().any(|arg| arg == "--keep-pointer"),
         producer,
@@ -176,6 +185,7 @@ struct Client {
     shm: Shm,
     pool: SlotPool,
     window: Window,
+    drop_source: Option<drop_probe::Source>,
     cursor: Option<CursorProbe>,
     producer: Option<dmabuf::Producer>,
     hide_pointer: bool,
@@ -438,6 +448,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let Some(source) = &state.drop_source
+            && let wl_pointer::Event::Button {
+                serial,
+                button: 272,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = &event
+        {
+            source.start(state.window.wl_surface(), *serial, qh);
+        }
         if state.hide_pointer
             && let wl_pointer::Event::Enter { serial, .. } = &event
         {
@@ -513,10 +533,9 @@ impl Dispatch<ZwpTextInputV3, ()> for Client {
                 input.commit();
                 event_log("text_enter");
             }
-            zwp_text_input_v3::Event::CommitString { text: Some(text) } => {
-                if text == "手机中文" {
-                    event_log("phone_text");
-                }
+            zwp_text_input_v3::Event::CommitString { text: Some(text) } if text == "手机中文" =>
+            {
+                event_log("phone_text");
             }
             _ => {}
         }

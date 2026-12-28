@@ -157,6 +157,39 @@ class Console:
             frame.save(dest.with_suffix(".png"))
         dest.unlink()
 
+    def file_drag(self, label):
+        windows = json.loads((self.out / "drop_windows.json").read_text())["data"]
+        source = next(w for w in windows if w["name"] == "DragSource")
+        viewer = next(w for w in windows if w["class"] == "jwm-remote-desktop")
+
+        def center(w):
+            return w["x"] + w["border_w"] + w["w"] // 2, w["y"] + w["border_w"] + w["h"] // 2
+
+        vx, vy = center(viewer)
+        if label == "drop_hover":
+            x, y = center(source)
+            self.move(x, y)
+            time.sleep(.25)
+            self.button("left", True)
+            time.sleep(.28)
+            self.move(x + 16, y)
+            time.sleep(.1)
+            self.move(vx, vy)
+            time.sleep(.3)
+            self.move(vx + 1, vy)
+            time.sleep(.35)
+        elif label == "drop_focus":
+            self.move(vx, vy)
+            time.sleep(.2)
+            self.step("client_click")
+        else:
+            if label == "drop_bar":
+                # A tall tile containing the remote 4:3 root has black bars.
+                self.move(vx, viewer["y"] + viewer["h"] - 22)
+                time.sleep(.2)
+            self.button("left", False)
+            time.sleep(.5)
+
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
                      "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66)}
@@ -175,6 +208,8 @@ class Console:
             time.sleep(.2)
             self.move(512, 24)
             self.step("client_click")
+        elif label in ("drop_hover", "drop_bar", "drop_up", "drop_focus"):
+            self.file_drag(label)
         elif label in ("edge_back", "edge_stay", "edge_deep"):
             # A 16:9 picture in the guest's 1008x752 viewport starts near y=100.
             self.move(180, 52 if label == "edge_deep" else 88)
@@ -276,7 +311,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                         save(out / (key + ".json"), [row.split() for row in data])
                     elif key in ("composed_events", "dma_events", "recovery_events",
                                   "keyboard_events", "drag_events", "remote_events", "phone_events",
-                                  "remote_region_events", "remote_return_events", "pair_events"):
+                                  "remote_region_events", "remote_return_events", "pair_events", "drop_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
                     elif key.startswith("prime_"):
@@ -626,10 +661,16 @@ def validate_remote(read):
         ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
         ["KeyPress", "54"], ["KeyRelease", "54"]],
         f"unexpected click-edge drag order or hover input: {edge}")
+    drop = read("drop_events")
+    require(len(drop) == 4 and drop[:2] == [["start"], ["target_ready"]]
+            and len(drop[2]) == 3 and drop[2][0] == "drop_at" and drop[3] == ["drop_received"]
+            and abs(int(drop[2][1]) - 640) <= 12 and abs(int(drop[2][2]) - 480) <= 12,
+            f"expected one verified file copy near the root center: {drop}")
     return dict(rgb=rgb, motion=positions, scroll=axes, keyboard=True, drag=True, clipboard_text=True,
                 clipboard_images=True, clipboard_files=True, revoked_on_vt_switch=True,
                 native_viewer=dict(keyboard=True, mouse=True, clipboard_text=True, escape=True,
-                                   clipboard_restrictions=True, edge_drag=True, hover_reentry=True),
+                                   clipboard_restrictions=True, edge_drag=True, hover_reentry=True,
+                                   file_drop=drop[2][1:]),
                 phone=dict(jpeg=True, tap=True, key=True, unicode=True, clipboard_text=True),
                 declined=True, revoked_before_admission=True, held_key_released=True)
 

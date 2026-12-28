@@ -46,12 +46,16 @@ use wayland_protocols::xdg::activation::v1::client::{
 const MAX_EVENTS: usize = 512;
 const MAX_SCROLL: i32 = 16;
 
+#[path = "wayland_viewer_file_drop.rs"]
+mod file_drop;
+
 #[derive(Default)]
 pub(super) struct Globals {
     pub(super) activation: Option<u32>,
     pub(super) inhibit: Option<u32>,
     pub(super) constraints: Option<u32>,
     pub(super) cursors: Option<u32>,
+    pub(super) data_device: Option<u32>,
 }
 
 pub(super) struct Device;
@@ -188,6 +192,7 @@ pub(super) struct Desktop {
     shown: bool,
     resizes_source: bool,
     background: Option<BackgroundWait>,
+    file_drop: Option<Box<file_drop::Target>>,
     events: Vec<ViewerEvent>,
     failure: Option<&'static str>,
     admitted: bool,
@@ -276,6 +281,9 @@ impl Desktop {
     }
 
     pub(super) fn invalidate(&mut self) {
+        if let Some(target) = &mut self.file_drop {
+            target.cancel();
+        }
         if self.shown && self.grab.seamless.is_some() {
             self.ungrab(false);
             self.grab.paused = true;
@@ -417,6 +425,7 @@ impl Desktop {
             .and_then(|menu| menu.hide_at)
             .into_iter()
             .chain(self.grab.edge_deadline)
+            .chain(self.file_drop.as_ref().and_then(|target| target.deadline()))
             .min()
     }
 
@@ -1373,6 +1382,9 @@ impl WaylandViewer {
             title.push_str(" · Clipboard ");
             title.push_str(&d.clipboard_status);
         }
+        if d.file_drop.is_some() {
+            title.push_str(" · Drag files to host");
+        }
         if let Some(activity) = &d.clipboard_activity {
             title.push_str(" · ");
             title.push_str(activity);
@@ -1386,6 +1398,7 @@ impl WaylandViewer {
     pub(super) fn cleanup_desktop(&mut self) -> bool {
         if let Some(d) = &mut self.state.desktop {
             d.admitted = false;
+            d.disable_file_drop();
             d.background = None;
             d.pointer_enabled = false;
             d.update_cursor();

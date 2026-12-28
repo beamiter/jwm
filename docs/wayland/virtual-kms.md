@@ -67,6 +67,10 @@ done
   A letterboxed region tests a shallow crossing, a timed edge release,
   dragging across a deep edge, and hover reentry with a local modifier
   held. The runner checks the resulting key and button order at the host.
+  A native Wayland file source and an XDND recipient verify the mapped
+  drop point, staged path and file contents. The source checks that hover,
+  a move-only offer, a private offer, a black bar and a revoked file grant
+  never request a URI list.
   It also opens a saved profile in reduced-permission mode and checks
   the SSH launcher's viewer and duplicate handling with a test transport
   confined to guest loopback. This test makes no real SSH login.

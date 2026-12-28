@@ -107,8 +107,9 @@ class DesktopTests(unittest.TestCase):
         edge = reverse[:4] + reverse[:2] + [
             ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
         ] + reverse[-2:]
+        drop = [["start"], ["target_ready"], ["drop_at", "647", "485"], ["drop_received"]]
         data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse,
-                    edge_events=edge)
+                    edge_events=edge, drop_events=drop)
         self.assertTrue(KMS.validate_remote(data.__getitem__)["phone"]["unicode"])
         for key, bad in [("remote_pixel", KMS.BACKGROUND), ("remote_events", events[:-1]),
                          ("remote_events", events + pair("key", 88)), ("remote_events", events[1:]),
@@ -116,6 +117,8 @@ class DesktopTests(unittest.TestCase):
                          ("reverse_events", reverse[:-1]), ("reverse_events", reverse + [["KeyPress", "56"]]),
                          ("reverse_events", reverse + [["KeyPress", "96"]]),
                          ("edge_events", edge + [["KeyPress", "50"]]),
+                         ("drop_events", drop[:-1]), ("drop_events", drop + drop[2:]),
+                         ("drop_events", drop[:2] + [["drop_at", "300", "485"]] + drop[3:]),
                          ("edge_events", edge[:-2]),
                          ("edge_events", edge[:7] + [edge[9]] + edge[7:9] + edge[10:])]:
             with self.subTest(key=key), self.assertRaises(RuntimeError):

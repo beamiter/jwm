@@ -1521,14 +1521,16 @@ request and host policy. Empty intersection disables clipboard entirely.
 Flags, selectors and file limit must agree; unknown selectors and enlarged
 acknowledgments fail before viewer clipboard startup. Transport crypto is unchanged.
 
-X11 input selector `4` offers file dragging only with pointer and clipboard
-file consent. The host may select ordinary input `1` instead. Selector `4`
+Input selector `4` offers file dragging only with pointer and clipboard
+file consent. The X11 host may select ordinary input `1` instead. Selector `4`
 adds a standalone input batch tag `5` carrying a one-use nonzero viewer
 token (u32) for an outside primary release. Transfer operation `8` follows
 a matching file Begin before any Data. Its u32 transfer ID precedes either
 `1` plus nonnegative i16 host x/y and u64 geometry epoch, or `2` plus
 the u32 viewer token. Local destination coordinates never come from the host.
-Delivery requires successful staging and local clipboard ownership.
+Delivery requires successful staging and local clipboard ownership. A native
+Wayland desktop viewer can send a host destination. It never issues an
+outside-release token or accepts an incoming drop destination.
 
 `host`, `connect` and `ssh` accept `--frame-max-width`, `--frame-max-height` and
 `--frame-max-pixels`; defaults retain the existing hard ceilings. SSH applies them
@@ -2595,7 +2597,7 @@ frame or an input event.
 
 #### Drag files between desktops
 
-Use updated X11 peers with a single whole-desktop share, pointer control,
+Use an updated X11 host with a single whole-desktop share, pointer control,
 and a nonzero file limit. On the host choose **Desktop access → Customize…**
 and enable **Input**. Set **Clipboard… → Text, images and files → Both ways**
 on both sides (press **F2** to edit a saved viewer connection). For SSH,
@@ -2604,9 +2606,13 @@ sharing. Check the local clipboard first, as connecting can share it immediately
 
 Place a local file manager beside the viewer. Click to select a file or folder,
 then hold the primary button and drag it into a folder in the remote image.
-For the reverse direction, select inside the viewer and release outside its
-window over the local folder. Selection and hover alone do not transfer files.
-This uses X11 XDND with local `text/uri-list` offers and requests COPY only.
+In the native Wayland desktop viewer, look for **Drag files to host** in the
+title. The viewer requires `wl_data_device_manager` version 3 and a source
+offering COPY. Hovering, dropping on a black bar or offering a private item
+does not request the file list. For the reverse direction use copy and paste.
+In an X11 viewer you can also select inside the viewer and release outside
+its window over the local folder. The host receives an XDND offer for
+`text/uri-list` with the COPY action.
 The receiving app handles conflicts and may ask for confirmation.
 
 The normal clipboard direction, size limit and staging rules apply. If the

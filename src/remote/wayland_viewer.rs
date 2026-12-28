@@ -1453,7 +1453,9 @@ impl WaylandViewer {
     pub(super) fn poll_events(&mut self) -> RemoteResult<Vec<ViewerEvent>> {
         self.pump()?;
         if let Some(desktop) = &mut self.state.desktop {
-            desktop.expire_edge(Instant::now());
+            let now = Instant::now();
+            desktop.expire_edge(now);
+            desktop.poll_file_drop(now, self.state.closed);
             self.paint_display_menu();
             self.desktop_title();
             // The transport loop writes ACKs after polling local events.
@@ -2159,6 +2161,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.desktop_globals.cursors = Some(name);
                         return;
                     }
+                    "wl_data_device_manager" if version >= 3 => {
+                        state.desktop_globals.data_device = Some(name);
+                        return;
+                    }
                     "xdg_activation_v1" => {
                         state.desktop_globals.activation = Some(name);
                         return;
@@ -2223,6 +2229,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 if state.desktop_globals.cursors == Some(name) {
                     state.desktop_globals.cursors = None;
+                }
+                if state.desktop_globals.data_device == Some(name) {
+                    state.desktop_globals.data_device = None;
+                    if let Some(d) = &mut state.desktop {
+                        d.disable_file_drop();
+                    }
                 }
                 if state.desktop_globals.activation == Some(name) {
                     state.desktop_globals.activation = None;

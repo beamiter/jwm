@@ -486,6 +486,63 @@ awk '
     /state .* (keycode|button)/ { gsub(/,/, "", $4); print edge,$4 }
 ' /edge-events >/edge-summary
 report edge_events cat /edge-summary
+# A real Wayland file offer on a second tile. The XdndAware recipient
+# checks the staged path and contents before recording a successful copy.
+printf 'Wayland drop fixture\n' >/root/native-drag.txt
+JWM_TEST_EVENT_LOG=/drop-events native_shell_client --x11-drop-target >/drop.log 2>&1 &
+target=$!
+wait_log /drop-events target_ready "$target"
+DISPLAY=:92 jwm-remote host --once --capture-source root --allow-input --allow-clipboard \
+    --key-file /root/test.key --listen 127.0.0.1:45269 >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'listening on' "$host"
+jwm-remote connect 127.0.0.1:45269 --clipboard --grab-input --seamless-input=click \
+    --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
+viewer=$!
+wait_title Control 'Drag files to host'
+for mode in move private copy; do
+    : >/drop-source
+    JWM_TEST_EVENT_LOG=/drop-source native_shell_client --file-offer "$mode" \
+        --color 2020ef --title DragSource >/source.log 2>&1 &
+    source_pid=$!
+    wait_log /drop-source ' commit ' "$source_pid"
+    sleep .7
+    wait_title Control 'Drag files to host'
+    report drop_windows jwm-tool msg get_windows
+    step drop_hover
+    wait_log /drop-source drag_started "$source_pid"
+    ! grep -q drag_requested /drop-source || exit 1
+    if [ "$mode" = copy ]; then
+        step drop_bar
+        ! grep -q drag_requested /drop-source || exit 1
+        step drop_hover
+        ! grep -q drag_requested /drop-source || exit 1
+        step drop_up
+        wait_log /drop-source drag_finished "$source_pid"
+        wait_log /drop-events drop_received "$target"
+        step drop_focus
+        wait_title Control Grabbed
+        step remote_restrict
+        wait_log /viewer.log 'clipboard restriction confirmed: text + images,' "$viewer"
+        step drop_hover
+        step drop_up
+        [ "$(grep -c drag_started /drop-source)" -eq 3 ]
+        [ "$(grep -c drag_requested /drop-source)" -eq 1 ]
+    else
+        step drop_up
+        ! grep -q drag_requested /drop-source || exit 1
+    fi
+    kill "$source_pid"
+    wait_exit "$source_pid"
+    sleep .4
+done
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait_exit "$host"
+wait "$viewer"
+kill "$target"
+wait_exit "$target"
+report drop_events cat /drop-events
 # Use a fresh read-only session for each connection. A forced exit of
 # this test-owned loopback server simulates transport loss, never an
 # orderly peer disconnect. The second server paints a different canvas.
