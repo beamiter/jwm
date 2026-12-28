@@ -284,6 +284,17 @@ impl Desktop {
         if let Some(target) = &mut self.file_drop {
             target.cancel();
         }
+        self.clear_picture();
+    }
+
+    pub(super) fn discard_picture(&mut self) {
+        if let Some(target) = &mut self.file_drop {
+            target.pause(self.presented, Instant::now());
+        }
+        self.clear_picture();
+    }
+
+    fn clear_picture(&mut self) {
         if self.shown && self.grab.seamless.is_some() {
             self.ungrab(false);
             self.grab.paused = true;

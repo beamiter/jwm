@@ -917,8 +917,8 @@ pub fn preferred_history_mime(mime_types: &[String]) -> Option<String> {
 #[cfg(feature = "remote-x11")]
 pub(crate) const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
 
-/// RFC 2483 URI list; see [`GNOME_COPIED_FILES_MIME`].
-#[cfg(feature = "remote-x11")]
+/// URI list for native data offers and clipboard file copies.
+#[cfg(any(feature = "remote-x11", feature = "backend-wayland-udev"))]
 pub(crate) const URI_LIST_MIME: &str = "text/uri-list";
 
 /// Most entries one copied file list may name. A selection of thousands of

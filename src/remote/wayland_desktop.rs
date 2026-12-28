@@ -3,6 +3,7 @@
 //! Window grants, including their proof and revocation rules, stay separate.
 mod layout;
 mod wire;
+pub(super) use wire::file_drop::{DropSender, DropSite};
 
 use super::{
     RemoteResult,
@@ -151,6 +152,13 @@ impl Desktop {
 
     pub(super) fn input_area(&self) -> InputArea {
         self.plans[self.selected].rect.input()
+    }
+
+    pub(super) fn file_drops(&self) -> Option<DropSender> {
+        if self.plans.len() != 1 || self.plans[0].area != CaptureArea::Root {
+            return None;
+        }
+        DropSender::new(&self.wire, self.input_area())
     }
     pub(super) fn geometry_epoch(&self) -> u64 {
         self.epoch

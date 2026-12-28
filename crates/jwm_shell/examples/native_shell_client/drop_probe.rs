@@ -2,14 +2,19 @@
 //! offered is a fixed guest fixture, independent of the clipboard.
 use super::{Client, event_log};
 use anyhow::{Result, ensure};
-use std::{io::Write, path::Path};
+use std::{
+    io::{Read, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::Path,
+    time::Duration,
+};
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     globals::GlobalList,
     protocol::{
         wl_data_device::{self as device, WlDataDevice},
         wl_data_device_manager::{DndAction, WlDataDeviceManager},
-        wl_data_offer::WlDataOffer,
+        wl_data_offer::{self as offer, WlDataOffer},
         wl_data_source::{self as source, WlDataSource},
         wl_seat::WlSeat,
         wl_surface::WlSurface,
@@ -26,13 +31,16 @@ fn require_guest() -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Source {
+pub(super) struct Endpoint {
     manager: WlDataDeviceManager,
     device: WlDataDevice,
     mode: String,
+    announced: Option<WlDataOffer>,
+    hover: Option<WlDataOffer>,
+    copy: bool,
 }
 
-impl Source {
+impl Endpoint {
     pub(super) fn new(
         globals: &GlobalList,
         qh: &QueueHandle<Client>,
@@ -40,17 +48,26 @@ impl Source {
         mode: String,
     ) -> Result<Self> {
         require_guest()?;
-        ensure!(matches!(mode.as_str(), "copy" | "move" | "private"));
+        ensure!(matches!(
+            mode.as_str(),
+            "copy" | "move" | "private" | "target" | "reject"
+        ));
         let manager = globals.bind::<WlDataDeviceManager, _, _>(qh, 3..=3, ())?;
         let device = manager.get_data_device(&seat, qh, ());
         Ok(Self {
             manager,
             device,
             mode,
+            announced: None,
+            hover: None,
+            copy: false,
         })
     }
 
     pub(super) fn start(&self, surface: &WlSurface, serial: u32, qh: &QueueHandle<Client>) {
+        if matches!(self.mode.as_str(), "target" | "reject") {
+            return;
+        }
         let source = self.manager.create_data_source(qh, ());
         source.offer(URI.into());
         if self.mode == "private" {
@@ -67,20 +84,106 @@ impl Source {
 }
 
 delegate_noop!(Client: ignore WlDataDeviceManager);
-delegate_noop!(Client: ignore WlDataOffer);
+
+fn verify_copy(bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes)?.trim();
+    let path = Path::new(
+        text.strip_prefix("file://")
+            .ok_or_else(|| anyhow::anyhow!("expected file URI"))?,
+    );
+    ensure!(
+        path.starts_with("/root/.cache/jwm/remote-clipboard") && path.ends_with("native-drag.txt")
+    );
+    ensure!(std::fs::read(path)? == b"Wayland drop fixture\n");
+    Ok(())
+}
+
+fn receive(conn: &Connection, id: &WlDataOffer) -> Result<()> {
+    let (read, writer) = UnixStream::pair()?;
+    read.set_read_timeout(Some(Duration::from_secs(4)))?;
+    id.receive(URI.into(), writer.as_fd());
+    conn.flush()?;
+    drop(writer);
+    let mut bytes = Vec::new();
+    read.take(4096).read_to_end(&mut bytes)?;
+    verify_copy(&bytes)?;
+    id.finish();
+    event_log("drop_received");
+    Ok(())
+}
 
 impl Dispatch<WlDataDevice, ()> for Client {
     wayland_client::event_created_child!(Client, WlDataDevice, [0 => (WlDataOffer, ())]);
     fn event(
-        _: &mut Client,
+        client: &mut Client,
         _: &WlDataDevice,
         event: device::Event,
+        _: &(),
+        conn: &Connection,
+        _: &QueueHandle<Client>,
+    ) {
+        let endpoint = client.file_drag.as_mut().unwrap();
+        match event {
+            device::Event::DataOffer { id } => endpoint.announced = Some(id),
+            device::Event::Selection { .. } => {
+                if let Some(id) = endpoint.announced.take() {
+                    id.destroy();
+                }
+            }
+            device::Event::Enter {
+                serial,
+                x,
+                y,
+                id: Some(id),
+                ..
+            } => {
+                assert_eq!(Some(&id), endpoint.announced.take().as_ref());
+                endpoint.copy = false;
+                if matches!(endpoint.mode.as_str(), "target" | "reject") {
+                    event_log(&format!("drop_at {} {}", x.round(), y.round()));
+                    if endpoint.mode == "target" {
+                        id.accept(serial, Some(URI.into()));
+                        id.set_actions(DndAction::Copy, DndAction::Copy);
+                    } else {
+                        id.accept(serial, None);
+                    }
+                }
+                endpoint.hover = Some(id);
+            }
+            device::Event::Drop => {
+                assert_eq!(endpoint.mode, "target");
+                assert!(endpoint.copy);
+                let id = endpoint.hover.take().unwrap();
+                if let Err(error) = receive(conn, &id) {
+                    client.failure = Some(error);
+                }
+                id.destroy();
+            }
+            device::Event::Leave => {
+                if let Some(id) = endpoint.hover.take() {
+                    id.destroy();
+                    event_log("drop_cancelled");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlDataOffer, ()> for Client {
+    fn event(
+        client: &mut Client,
+        id: &WlDataOffer,
+        event: offer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Client>,
     ) {
-        if let device::Event::DataOffer { id } = event {
-            id.destroy();
+        let endpoint = client.file_drag.as_mut().unwrap();
+        if endpoint.hover.as_ref() == Some(id)
+            && let offer::Event::Action { dnd_action } = event
+        {
+            endpoint.copy = dnd_action == WEnum::Value(DndAction::Copy);
         }
     }
 }
@@ -191,16 +294,7 @@ pub(super) fn x11_target() -> Result<()> {
                 let prop = conn
                     .get_property(true, window, a.URIS, a.URIS, 0, 4096)?
                     .reply()?;
-                let text = std::str::from_utf8(&prop.value)?.trim();
-                let path = Path::new(
-                    text.strip_prefix("file://")
-                        .ok_or_else(|| anyhow::anyhow!("expected file URI"))?,
-                );
-                ensure!(
-                    path.starts_with("/root/.cache/jwm/remote-clipboard")
-                        && path.ends_with("native-drag.txt")
-                );
-                ensure!(std::fs::read(path)? == b"Wayland drop fixture\n");
+                verify_copy(&prop.value)?;
                 send(owner, a.XdndFinished, [window, 1, a.XdndActionCopy, 0, 0])?;
                 event_log("drop_received");
             }

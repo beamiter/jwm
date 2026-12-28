@@ -3,6 +3,7 @@
 pub const INPUT: u32 = 1;
 pub const CLIPBOARD: u32 = 2;
 pub const AUDIO: u32 = 4;
+pub const FILE_DROP: u32 = 8;
 pub const MAX_OUTPUTS: usize = 32;
 pub const CONFIRM_SECONDS: u64 = 30;
 pub const CONFIRM_KEY: &str = "Ctrl+Shift+F12";

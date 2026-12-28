@@ -166,7 +166,10 @@ class Console:
             return w["x"] + w["border_w"] + w["w"] // 2, w["y"] + w["border_w"] + w["h"] // 2
 
         vx, vy = center(viewer)
-        if label == "drop_hover":
+        if label == "pair_drop_hover":
+            # The first of two horizontal displays fills the left part of the tile.
+            vx -= viewer["w"] // 4
+        if label in ("drop_hover", "pair_drop_hover"):
             x, y = center(source)
             self.move(x, y)
             time.sleep(.25)
@@ -208,7 +211,7 @@ class Console:
             time.sleep(.2)
             self.move(512, 24)
             self.step("client_click")
-        elif label in ("drop_hover", "drop_bar", "drop_up", "drop_focus"):
+        elif label in ("drop_hover", "pair_drop_hover", "drop_bar", "drop_up", "drop_focus"):
             self.file_drag(label)
         elif label in ("edge_back", "edge_stay", "edge_deep"):
             # A 16:9 picture in the guest's 1008x752 viewport starts near y=100.
@@ -396,7 +399,9 @@ def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
     # Only the two guest NICs have access to the socketpair. The host
     # never forwards any packets or opens a listening network socket.
     dest.mkdir(mode=0o700)
-    barriers = {name: threading.Barrier(2) for name in ("pair_listen", "pair_copies", "pair_switches")}
+    stages = ("pair_listen", "pair_copies", "pair_switches",
+              "pair_drop_listen", "pair_drop_reject", "pair_drop_done")
+    barriers = {name: threading.Barrier(2) for name in stages}
 
     def run(role, topology, link):
         guest = work / role
@@ -420,6 +425,13 @@ def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
 
 def validate_remote_pair(dest):
     events = json.loads((dest / "host/pair_events.json").read_text())
+    delivery = json.loads((dest / "host/drop_events.json").read_text())
+    drops = [row for row in delivery if row[0].startswith("drop_")]
+    require([row[0] for row in drops] == ["drop_at", "drop_received", "drop_at", "drop_cancelled"],
+            f"native applications must receive one copy and cancel the second drop: {drops}")
+    positions = [(int(x), int(y)) for kind, x, y in (drops[0], drops[2])]
+    require(all(abs(x - (PRIMARY[0] + SECONDARY[0]) // 4) <= 24 and abs(y - PRIMARY[1] // 2) <= 24
+                for x, y in positions), f"wrong drop position on the shared desktop: {positions}")
     require(any(e[0] == "button" and e[3] == "272" for e in events), "native pair missing click")
     for code in ("272", "273"):
         edges = [e[4] for e in events if e[0] == "button" and e[3] == code]
@@ -454,7 +466,8 @@ def validate_remote_pair(dest):
                       if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
         require(painted > area.width * area.height * .75, "native display menu not drawn")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
-                display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True)
+                display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
+                file_drop=positions[0], rejected_drop=True)
 
 
 def delivered_rows(status, label, names, disabled_rates=None):

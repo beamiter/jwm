@@ -1,5 +1,8 @@
 //! One bounded connection for the immutable catalog, local authorization,
 //! capture buffers and the control handle. Never resolve a replacement by name.
+#[path = "file_drop.rs"]
+pub(super) mod file_drop;
+
 use super::super::{
     RemoteResult,
     wayland_capture::{PROTOCOL_TIMEOUT, socket_path},
@@ -8,7 +11,7 @@ use super::super::{
     x11_keymap::{KeymapTable, NativeKeymap},
 };
 use crate::remote_desktop_protocol::{
-    CONFIRM_KEY, CONFIRM_SECONDS, INPUT, MAX_OUTPUTS,
+    CONFIRM_KEY, CONFIRM_SECONDS, FILE_DROP, INPUT, MAX_OUTPUTS,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
@@ -17,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool},
 };
 use wayland_protocols::ext::{
@@ -50,6 +53,7 @@ struct State {
     manager: Option<ExtImageCopyCaptureManagerV1>,
     monitors: Vec<ActiveMonitor>,
     catalog_done: bool,
+    file_drop: bool,
     keymap: Option<NativeKeymap>,
     input_result: Option<u32>,
     ready: bool,
@@ -121,6 +125,12 @@ impl Wire {
 
     pub(super) fn authorize(&mut self, selected: &[usize], flags: u32) -> RemoteResult<()> {
         let owner = self.state.desktop.as_ref().unwrap().clone();
+        let flags = if owner.version() < 2 {
+            flags & !FILE_DROP
+        } else {
+            flags
+        };
+        self.state.file_drop = flags & FILE_DROP != 0;
         for &i in selected {
             owner.include_output(self.state.monitors[i].name.clone());
         }
@@ -298,7 +308,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             } if version >= 1 => {
                 match interface.as_str() {
                     "jwm_remote_desktop_v1" if s.desktop.is_none() => {
-                        s.desktop = Some(registry.bind(name, 1, qh, ()))
+                        s.desktop = Some(registry.bind(name, version.min(2), qh, ()))
                     }
                     "ext_image_copy_capture_manager_v1" if s.manager.is_none() => {
                         s.manager = Some(registry.bind(name, 1, qh, ()))

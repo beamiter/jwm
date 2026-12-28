@@ -1,5 +1,8 @@
 //! Local authorization for a foreground desktop share. A selected window
 //! cannot be promoted to this scope. Only physical input can approve a share.
+#[path = "remote_desktop_drop.rs"]
+mod file_drop;
+
 use super::{
     image_copy_capture::{CaptureSource, ImageCaptureSourceData},
     state::{JwmWaylandState, client_is_sandboxed, output_logical_size},
@@ -7,7 +10,7 @@ use super::{
 use crate::{
     backend::api::ToastNotification,
     remote_desktop_protocol::{
-        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, INPUT, MAX_OUTPUTS,
+        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, FILE_DROP, INPUT, MAX_OUTPUTS,
         server::jwm_remote_desktop_v1::{JwmRemoteDesktopV1, Request},
     },
     sync_ext::MutexExt,
@@ -102,6 +105,9 @@ impl Share {
         if self.flags & CLIPBOARD != 0 {
             parts.push("Clipboard");
         }
+        if self.flags & FILE_DROP != 0 {
+            parts.push("Receive files by drag");
+        }
         if self.flags & AUDIO != 0 {
             parts.push("Audio");
         }
@@ -122,6 +128,7 @@ pub(super) enum SeatEvent {
 #[derive(Default)]
 pub(crate) struct Desktop {
     share: Option<Share>,
+    file_drop: Option<Box<file_drop::Pending>>,
     queue: VecDeque<SeatEvent>,
     pub(super) notice: Option<ToastNotification>,
     pub(super) notice_slot: Option<u64>,
@@ -151,6 +158,9 @@ impl Desktop {
     }
 
     pub(super) fn interrupt(&mut self) {
+        if let Some(drop) = &self.file_drop {
+            drop.cancel();
+        }
         if let Some(share) = &self.share {
             for event in &self.queue {
                 if matches!(event, SeatEvent::KeyboardState | SeatEvent::CommitText(_)) {
@@ -181,6 +191,7 @@ fn stop(state: &mut JwmWaylandState, reason: u32) {
         return;
     };
     state.remote_desktop.interrupt();
+    file_drop::check(state);
     if share.flags & INPUT != 0 {
         state.remote_desktop.queue.push_back(SeatEvent::ReleaseAll);
     }
@@ -215,6 +226,7 @@ pub(super) fn check(state: &mut JwmWaylandState) {
             stop(state, LAYOUT_CHANGED);
         }
     }
+    file_drop::check(state);
 }
 
 pub(super) fn confirm(state: &mut JwmWaylandState) {
@@ -270,7 +282,11 @@ fn start(
     screens: Vec<Screen>,
     flags: u32,
 ) {
-    if flags & !(INPUT | CLIPBOARD | AUDIO) != 0
+    if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP) != 0
+        || (flags & FILE_DROP != 0
+            && (owner.version() < 2
+                || flags & (INPUT | CLIPBOARD) != INPUT | CLIPBOARD
+                || !file_drop::whole_desktop(state, &screens)))
         || screens.is_empty()
         || state.remote_desktop.engaged()
         || blocked(state)
@@ -315,7 +331,7 @@ fn start(
 }
 
 pub(crate) fn init(dh: &DisplayHandle) {
-    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(1, ());
+    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(2, ());
 }
 
 impl GlobalDispatch<JwmRemoteDesktopV1, ()> for JwmWaylandState {
@@ -365,6 +381,11 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
     ) {
         let owns = state.remote_desktop.owned_by(owner);
         let event = match request {
+            Request::PrepareFileDrop { id, x, y } => {
+                let object = init.init(id, ());
+                file_drop::prepare(state, owner, object, x, y);
+                return;
+            }
             Request::Destroy => {
                 if owns {
                     revoke(state);

@@ -100,6 +100,10 @@ done
   picture and click-to-control mode must return when the cover closes.
   It selects non-adjacent displays by keyboard and mouse in the local
   chooser and checks that those events never reach the other guest.
+  A separate fixed whole-desktop session tests native file delivery at a
+  scaled point on the first display. A real Wayland data device verifies
+  the staged contents. A second application rejects the same offer and
+  must see cancellation without a drop.
 
 These tests provide software-rendered KMS evidence. They do not exercise
 a physical GPU, real Wi-Fi, the public relay or an actual phone browser.

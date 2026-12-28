@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::x11_drop_source::DropSite;
+#[cfg(feature = "remote-wayland")]
+use super::wayland_desktop;
+use super::{x11_drop_source::DropSite, x11_input::InputArea};
 
 const DROP_LIFETIME: Duration = Duration::from_secs(30);
 
@@ -23,8 +25,14 @@ pub enum Destination {
     Viewer { token: u32 },
 }
 
+enum Site {
+    X11(Box<DropSite>),
+    #[cfg(feature = "remote-wayland")]
+    Wayland(wayland_desktop::DropSite),
+}
+
 pub(super) struct Delivery {
-    site: Box<DropSite>,
+    site: Site,
     deadline: Instant,
     geometry: Option<u64>,
 }
@@ -34,15 +42,21 @@ impl Delivery {
         let deadline = Instant::now() + DROP_LIFETIME;
         let site = Box::new(DropSite::probe(display, x, y)?);
         Some(Self {
-            site,
+            site: Site::X11(site),
             deadline,
             geometry,
         })
     }
 }
 
+enum Target {
+    X11,
+    #[cfg(feature = "remote-wayland")]
+    Wayland(wayland_desktop::DropSender),
+}
+
 enum Role {
-    Host(Box<dyn Fn(u64) -> bool + Send + Sync>),
+    Host(Target, Box<dyn Fn(u64) -> bool + Send + Sync>),
     Viewer(Mutex<Option<(u32, Delivery)>>),
     /// Receives a local Wayland drop for the host. There is no local
     /// X11 display or outstanding reverse delivery token.
@@ -51,7 +65,7 @@ enum Role {
 }
 
 pub(super) struct Session {
-    pub display: Option<String>,
+    display: Option<String>,
     role: Role,
     active: AtomicBool,
     delivering: AtomicBool,
@@ -62,7 +76,15 @@ impl Session {
         display: Option<String>,
         current: impl Fn(u64) -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::new(display, Role::Host(Box::new(current)))
+        Self::new(display, Role::Host(Target::X11, Box::new(current)))
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn native_host(
+        sender: wayland_desktop::DropSender,
+        current: impl Fn(u64) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::new(None, Role::Host(Target::Wayland(sender), Box::new(current)))
     }
 
     pub(super) fn viewer(display: Option<String>) -> Arc<Self> {
@@ -94,15 +116,24 @@ impl Session {
         self.active.load(Ordering::Acquire)
     }
 
-    pub(super) fn is_host(&self) -> bool {
-        matches!(self.role, Role::Host(_))
+    pub(super) fn host_area(&self) -> Option<InputArea> {
+        match &self.role {
+            Role::Host(Target::X11, _) => Some((0, 0).into()),
+            #[cfg(feature = "remote-wayland")]
+            Role::Host(Target::Wayland(sender), _) => Some(sender.area),
+            _ => None,
+        }
+    }
+
+    pub(super) fn x11_host_display(&self) -> Option<Option<&str>> {
+        matches!(self.role, Role::Host(Target::X11, _)).then_some(self.display.as_deref())
     }
 
     /// Wire role only. A matching role does not authorize delivery.
     pub(super) fn accepts(&self, dest: Destination) -> bool {
         matches!(
             (&self.role, dest),
-            (Role::Host(_), Destination::Host { .. })
+            (Role::Host(..), Destination::Host { .. })
                 | (Role::Viewer(_), Destination::Viewer { .. })
         )
     }
@@ -136,8 +167,18 @@ impl Session {
             return None;
         }
         match (&self.role, dest) {
-            (Role::Host(current), Destination::Host { x, y, geometry }) if current(geometry) => {
-                Delivery::probe(self.display.as_deref(), x, y, Some(geometry))
+            (Role::Host(target, current), Destination::Host { x, y, geometry })
+                if current(geometry) =>
+            {
+                match target {
+                    Target::X11 => Delivery::probe(self.display.as_deref(), x, y, Some(geometry)),
+                    #[cfg(feature = "remote-wayland")]
+                    Target::Wayland(sender) => Some(Delivery {
+                        site: Site::Wayland(sender.probe(x, y)?),
+                        deadline: Instant::now() + DROP_LIFETIME,
+                        geometry: Some(geometry),
+                    }),
+                }
             }
             (Role::Viewer(pending), Destination::Viewer { token }) => {
                 let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -152,13 +193,13 @@ impl Session {
         self.active()
             && Instant::now() < deadline
             && match (&self.role, geometry) {
-                (Role::Host(current), Some(epoch)) => current(epoch),
+                (Role::Host(_, current), Some(epoch)) => current(epoch),
                 (Role::Viewer(_), None) => true,
                 _ => false,
             }
     }
 
-    /// XDND can wait on a foreign application. Bound this to one worker
+    /// Drop negotiation can wait on a foreign application. Bound this to one worker
     /// and let the staged clipboard copy stand if delivery cannot proceed.
     pub(super) fn deliver(
         self: &Arc<Self>,
@@ -173,9 +214,12 @@ impl Session {
         let _ = std::thread::Builder::new()
             .name("jwm-remote-drop-send".into())
             .spawn(move || {
-                dest.site.deliver(&paths, || {
-                    slot.0.current(dest.deadline, dest.geometry) && allowed()
-                });
+                let current = || slot.0.current(dest.deadline, dest.geometry) && allowed();
+                match dest.site {
+                    Site::X11(site) => site.deliver(&paths, current),
+                    #[cfg(feature = "remote-wayland")]
+                    Site::Wayland(site) => site.deliver(&paths, current),
+                };
             });
     }
 }
@@ -198,7 +242,8 @@ mod tests {
     fn native_viewer_has_no_reverse_drop_target_or_token() {
         let viewer = Session::native_viewer();
         assert!(viewer.active());
-        assert!(!viewer.is_host());
+        assert!(viewer.host_area().is_none());
+        assert!(viewer.x11_host_display().is_none());
         assert_eq!(viewer.release_outside(1, 2), None);
         for dest in [
             Destination::Viewer { token: 1 },

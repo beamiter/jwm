@@ -1522,7 +1522,7 @@ Flags, selectors and file limit must agree; unknown selectors and enlarged
 acknowledgments fail before viewer clipboard startup. Transport crypto is unchanged.
 
 Input selector `4` offers file dragging only with pointer and clipboard
-file consent. The X11 host may select ordinary input `1` instead. Selector `4`
+file consent. The host may select ordinary input `1` instead. Selector `4`
 adds a standalone input batch tag `5` carrying a one-use nonzero viewer
 token (u32) for an outside primary release. Transfer operation `8` follows
 a matching file Begin before any Data. Its u32 transfer ID precedes either
@@ -2597,7 +2597,7 @@ frame or an input event.
 
 #### Drag files between desktops
 
-Use an updated X11 host with a single whole-desktop share, pointer control,
+Use an updated host with a single whole-desktop share, pointer control,
 and a nonzero file limit. On the host choose **Desktop access → Customize…**
 and enable **Input**. Set **Clipboard… → Text, images and files → Both ways**
 on both sides (press **F2** to edit a saved viewer connection). For SSH,
@@ -2610,9 +2610,18 @@ In the native Wayland desktop viewer, look for **Drag files to host** in the
 title. The viewer requires `wl_data_device_manager` version 3 and a source
 offering COPY. Hovering, dropping on a black bar or offering a private item
 does not request the file list. For the reverse direction use copy and paste.
-In an X11 viewer you can also select inside the viewer and release outside
-its window over the local folder. The host receives an XDND offer for
+With X11 at both ends you can also select inside the viewer and release outside
+its window over the local folder. X11 targets receive an XDND offer for
 `text/uri-list` with the COPY action.
+
+On a JWM Wayland host, start `host --wayland-desktop --once` with input
+and file clipboard permissions. Confirm **Receive files by drag** on the
+host. This requires version 2 of the local `jwm_remote_desktop_v1` protocol.
+The helper pins the native application and its geometry before staging the
+copy. Only after the clipboard owns the completed copy can the application
+accept a COPY offer. A local seat interruption, a changed destination or
+revocation cancels delivery. For XWayland applications, older compositors
+and the reverse direction use clipboard copy and paste.
 The receiving app handles conflicts and may ask for confirmation.
 
 The normal clipboard direction, size limit and staging rules apply. If the

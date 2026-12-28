@@ -39,6 +39,7 @@ if $dual; then
     step remote_revoke
     wait_exit "$host"
     kill "$probe"
+    wait_exit "$probe"
 else
     step pair_listen
     # Implicit desktop selection and an explicit toggle must refer to
@@ -107,6 +108,69 @@ else
     step key_c
     step pair_switches
     wait_exit "$viewer"
+fi
+# Only a separate, fixed whole-desktop share can receive native file drops.
+# The first application reads the staged copy. The second declines the offer.
+if $dual; then
+    JWM_TEST_EVENT_LOG=/drop-events native_shell_client --fullscreen --file-offer target \
+        --title DropTarget --color 20ef20 >/client.log 2>&1 &
+    probe=$!
+    wait_log /drop-events ' commit 1024 768' "$probe"
+    jwm-remote host --wayland-desktop --once --allow-input --allow-clipboard \
+        --listen 192.0.2.1:45266 --allow-lan --key-file /root/test.key >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'confirm desktop sharing' "$host"
+    sleep .6
+    step remote_approve
+    wait_log /host.log 'listening on' "$host"
+    step pair_drop_listen
+    wait_log /host.log 'Wayland file drops enabled' "$host"
+    wait_log /drop-events drop_received "$probe"
+    kill "$probe"
+    wait_exit "$probe"
+    sleep .35
+    JWM_TEST_EVENT_LOG=/reject-events native_shell_client --fullscreen --file-offer reject \
+        --title RefuseDrop --color ef2020 >/client.log 2>&1 &
+    probe=$!
+    wait_log /reject-events ' commit 1024 768' "$probe"
+    sleep .4
+    step pair_drop_reject
+    wait_log /reject-events drop_cancelled "$probe"
+    [ "$(grep -c drop_received /drop-events)" -eq 1 ]
+    report drop_events cat /drop-events /reject-events
+    step pair_drop_done
+    step remote_revoke
+    wait_exit "$host"
+    kill "$probe"
+    wait_exit "$probe"
+else
+    step pair_drop_listen
+    jwm-remote connect 192.0.2.1:45266 --clipboard --grab-input --seamless-input=click \
+        --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
+    viewer=$!
+    wait_title Control 'Drag files to host'
+    printf 'Wayland drop fixture\n' >/root/native-drag.txt
+    JWM_TEST_EVENT_LOG=/drop-events native_shell_client --file-offer copy \
+        --color 2020ef --title DragSource >/client.log 2>&1 &
+    source_pid=$!
+    wait_log /drop-events ' commit ' "$source_pid"
+    sleep .7
+    wait_title Control 'Drag files to host'
+    report drop_windows jwm-tool msg get_windows
+    step pair_drop_hover
+    step pair_drop_picture
+    wait_log /drop-events drag_started "$source_pid"
+    ! grep -q drag_requested /drop-events || exit 1
+    step drop_up
+    wait_log /drop-events drag_finished "$source_pid"
+    step pair_drop_reject
+    step pair_drop_hover
+    step drop_up
+    [ "$(grep -c drag_requested /drop-events)" -eq 2 ]
+    step pair_drop_done
+    wait_exit "$viewer"
+    kill "$source_pid"
+    wait_exit "$source_pid"
 fi
 jwm-tool msg quit
 wait "$wm"

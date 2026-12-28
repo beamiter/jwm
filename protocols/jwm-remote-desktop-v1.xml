@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="1">
+  <interface name="jwm_remote_desktop_v1" version="2">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -14,7 +14,7 @@
       <arg name="name" type="string"/>
     </request>
     <request name="share">
-      <arg name="flags" type="uint" summary="bit 0 input, bit 1 clipboard, bit 2 system audio"/>
+      <arg name="flags" type="uint" summary="bit 0 input, bit 1 clipboard, bit 2 system audio, bit 3 receive file drops (since 2)"/>
     </request>
     <request name="create_source">
       <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
@@ -59,5 +59,31 @@
     <event name="stopped">
       <arg name="reason" type="uint" summary="1 denied, 2 revoked, 3 layout changed, 4 invalid request"/>
     </event>
+    <request name="prepare_file_drop" since="2">
+      <description summary="Pin the application at the release point before file staging">
+        Requires a confirmed whole desktop with input, clipboard and file
+        drops enabled. Replacing the target, changing its geometry, local
+        input or revocation invalidates the drop. Only one may be pending.
+      </description>
+      <arg name="id" type="new_id" interface="jwm_remote_file_drop_v1"/>
+      <arg name="x" type="int" summary="desktop logical x"/>
+      <arg name="y" type="int" summary="desktop logical y"/>
+    </request>
+  </interface>
+  <interface name="jwm_remote_file_drop_v1" version="1">
+    <description summary="A single copy of a locally staged file selection">
+      This object has no pointer grab, makes no focus changes and does not
+      expose application identities to the helper. Destroying it cancels any
+      unfinished delivery. The helper can fall back to clipboard paste.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="commit">
+      <description summary="Offer COPY after staging and confirming clipboard ownership"/>
+    </request>
+    <event name="send">
+      <description summary="Write a local text/uri-list for the accepting application"/>
+      <arg name="fd" type="fd"/>
+    </event>
+    <event name="stopped"/>
   </interface>
 </protocol>

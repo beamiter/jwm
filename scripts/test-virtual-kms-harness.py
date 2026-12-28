@@ -146,6 +146,10 @@ class DesktopTests(unittest.TestCase):
             events += self.remote_edges("key", 30) + self.remote_edges("key", 46)
             trace = path / "host/pair_events.json"
             KMS.save(trace, events)
+            deliveries = path / "host/drop_events.json"
+            point = ["drop_at", "590", "396"]
+            drops = [point, ["drop_received"], point, ["drop_cancelled"]]
+            KMS.save(deliveries, drops)
             KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(path / "viewer/pair_covered.png")
             for label in ("first", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
@@ -156,6 +160,12 @@ class DesktopTests(unittest.TestCase):
             panel.paste("white", (340, 8, 685, 185))
             panel.save(path / "viewer/pair_menu.png")
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
+            for bad in [drops[:-1], drops[:-1] + [["drop_received"]],
+                        [["drop_at", "23", "315"]] + drops[1:]]:
+                KMS.save(deliveries, bad)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_pair(path)
+            KMS.save(deliveries, drops)
             for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88),
                         events + self.remote_edges("key", 48),
                         events + self.remote_edges("key", 28), events + [["motion", "512", "15"]]]:

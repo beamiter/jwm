@@ -90,8 +90,8 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=5, ())?;
-    let drop_source = option("--file-offer")
-        .map(|mode| drop_probe::Source::new(&globals, &qh, seat.clone(), mode))
+    let file_drag = option("--file-offer")
+        .map(|mode| drop_probe::Endpoint::new(&globals, &qh, seat.clone(), mode))
         .transpose()?;
     let _keyboard = seat.get_keyboard(&qh, ());
     let _pointer = seat.get_pointer(&qh, ());
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
         shm,
         pool,
         window,
-        drop_source,
+        file_drag,
         cursor,
         hide_pointer: producer.is_some() && !std::env::args().any(|arg| arg == "--keep-pointer"),
         producer,
@@ -185,7 +185,7 @@ struct Client {
     shm: Shm,
     pool: SlotPool,
     window: Window,
-    drop_source: Option<drop_probe::Source>,
+    file_drag: Option<drop_probe::Endpoint>,
     cursor: Option<CursorProbe>,
     producer: Option<dmabuf::Producer>,
     hide_pointer: bool,
@@ -448,7 +448,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let Some(source) = &state.drop_source
+        if let Some(source) = &state.file_drag
             && let wl_pointer::Event::Button {
                 serial,
                 button: 272,

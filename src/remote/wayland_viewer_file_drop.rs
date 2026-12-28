@@ -25,6 +25,7 @@ use wayland_client::{
 
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REDRAW_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Types {
@@ -90,6 +91,24 @@ struct Reading {
     until: Instant,
 }
 
+// A compositor can discard a commit during an otherwise valid drag.
+// Keep the offer, never request bytes or deliver on an unconfirmed frame.
+struct Redraw {
+    last: Mapping,
+    until: Instant,
+}
+
+impl Redraw {
+    fn matches(&self, next: Mapping) -> bool {
+        self.last
+            == Mapping {
+                sequence: self.last.sequence,
+                generation: self.last.generation,
+                ..next
+            }
+    }
+}
+
 // Bound work and storage even if the source supplies an endless list.
 // Never wait on a foreign writer from the presentation/input loop.
 fn read_available(reader: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<bool> {
@@ -122,7 +141,9 @@ pub(super) struct Target {
     control: ClipboardControl,
     announced: Option<Offer>,
     hover: Option<Hover>,
+    dropped: Option<Hover>,
     reading: Option<Reading>,
+    redraw: Option<Redraw>,
 }
 
 impl Drop for Target {
@@ -136,10 +157,27 @@ impl Target {
     pub(super) fn cancel(&mut self) {
         self.announced = None;
         self.hover = None;
+        self.dropped = None;
         self.reading = None;
+        self.redraw = None;
+    }
+
+    pub(super) fn pause(&mut self, last: Option<Mapping>, now: Instant) {
+        if self.redraw.is_none()
+            && let Some(last) = last
+            && (self.hover.is_some() || self.dropped.is_some() || self.reading.is_some())
+        {
+            self.redraw = Some(Redraw {
+                last,
+                until: now + REDRAW_TIMEOUT,
+            });
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
+        if let Some(redraw) = &self.redraw {
+            return Some(redraw.until);
+        }
         self.reading
             .as_ref()
             .map(|r| r.until.min(Instant::now() + POLL_INTERVAL))
@@ -147,10 +185,17 @@ impl Target {
 
     fn update_hover(&mut self, picture: Option<Mapping>) {
         if let Some(hover) = &mut self.hover {
+            let preview = picture.or_else(|| {
+                self.redraw
+                    .as_ref()
+                    .filter(|_| hover.accepted == Some(true))
+                    .map(|r| r.last)
+            });
             hover.accept(
                 self.reading.is_none()
+                    && self.dropped.is_none()
                     && self.control.drag_active()
-                    && picture
+                    && preview
                         .and_then(|map| destination(map, hover.position))
                         .is_some(),
             );
@@ -158,7 +203,7 @@ impl Target {
     }
 
     fn receive(&mut self, picture: Option<Mapping>) {
-        let Some(hover) = self.hover.take() else {
+        let Some(hover) = self.dropped.take() else {
             return;
         };
         let Some(destination) = picture.and_then(|map| destination(map, hover.position)) else {
@@ -192,6 +237,17 @@ impl Target {
     }
 
     fn poll(&mut self, now: Instant, picture: Option<Mapping>) {
+        if let Some(redraw) = &self.redraw {
+            if now >= redraw.until || picture.is_some_and(|m| !redraw.matches(m)) {
+                self.cancel();
+                return;
+            }
+            if picture.is_none() {
+                return;
+            }
+            self.redraw = None;
+        }
+        self.receive(picture);
         let Some(mut read) = self.reading.take() else {
             return;
         };
@@ -218,19 +274,19 @@ impl Target {
 }
 
 impl Desktop {
+    fn allows_drop(&self) -> bool {
+        self.admitted
+            && !self.closing
+            && !self.reconnecting
+            && self.pointer_enabled
+            && self.clipboard
+            && self.failure.is_none()
+            && self.buttons.is_empty()
+            && !self.menu.as_ref().is_some_and(DisplayMenu::is_open)
+    }
+
     fn drop_picture(&self) -> Option<Mapping> {
-        if !self.admitted
-            || self.closing
-            || self.reconnecting
-            || !self.pointer_enabled
-            || !self.clipboard
-            || self.failure.is_some()
-            || !self.buttons.is_empty()
-            || self.menu.as_ref().is_some_and(DisplayMenu::is_open)
-        {
-            return None;
-        }
-        self.presented
+        self.presented.filter(|_| self.allows_drop())
     }
 
     pub(in crate::remote::wayland_viewer) fn disable_file_drop(&mut self) {
@@ -238,13 +294,15 @@ impl Desktop {
     }
 
     pub(in crate::remote::wayland_viewer) fn poll_file_drop(&mut self, now: Instant, closed: bool) {
-        let picture = self.drop_picture();
+        let allowed = self.allows_drop();
         if let Some(target) = &mut self.file_drop {
             if closed || !target.control.drag_active() {
                 self.disable_file_drop();
+            } else if !allowed {
+                target.cancel();
             } else {
-                target.poll(now, picture);
-                target.update_hover(picture);
+                target.poll(now, self.presented);
+                target.update_hover(self.presented);
             }
         }
     }
@@ -282,7 +340,9 @@ impl WaylandViewer {
             control,
             announced: None,
             hover: None,
+            dropped: None,
             reading: None,
+            redraw: None,
         }));
     }
 }
@@ -346,7 +406,11 @@ impl Dispatch<Device, ()> for State {
                     hover.position = (x, y);
                 }
             }
-            device::Event::Drop => target.receive(picture),
+            device::Event::Drop => {
+                if target.dropped.is_none() {
+                    target.dropped = target.hover.take();
+                }
+            }
             // A leave after the drop does not cancel the request for bytes.
             device::Event::Leave => target.hover = None,
             _ => {}
@@ -375,6 +439,7 @@ impl Dispatch<Handle, ()> for State {
             .announced
             .iter_mut()
             .chain(target.hover.iter_mut().map(|h| &mut h.offer))
+            .chain(target.dropped.iter_mut().map(|h| &mut h.offer))
             .chain(target.reading.iter_mut().map(|r| &mut r.offer))
             .find(|o| o.handle == *handle)
         else {
@@ -416,9 +481,8 @@ mod tests {
         assert!(!types.allowed());
     }
 
-    #[test]
-    fn drop_uses_presented_scale_and_geometry_and_rejects_letterbox_bars() {
-        let map = Mapping {
+    fn picture() -> Mapping {
+        Mapping {
             sequence: 42,
             source_epoch: 2,
             geometry_epoch: 17,
@@ -427,7 +491,54 @@ mod tests {
             buffer_scale: 2,
             encoded: (160, 90),
             source: (640, 360),
+        }
+    }
+
+    #[test]
+    fn a_retried_commit_must_preserve_the_entire_display_mapping() {
+        let last = picture();
+        let wait = Redraw {
+            last,
+            until: Instant::now() + REDRAW_TIMEOUT,
         };
+        assert!(wait.matches(Mapping {
+            sequence: 43,
+            generation: 2,
+            ..last
+        }));
+        for changed in [
+            Mapping {
+                source_epoch: 3,
+                ..last
+            },
+            Mapping {
+                geometry_epoch: 18,
+                ..last
+            },
+            Mapping {
+                viewport: (150, 120),
+                ..last
+            },
+            Mapping {
+                buffer_scale: 1,
+                ..last
+            },
+            Mapping {
+                encoded: (144, 90),
+                ..last
+            },
+            Mapping {
+                source: (800, 360),
+                ..last
+            },
+        ] {
+            assert!(!wait.matches(changed));
+        }
+    }
+
+    #[test]
+    fn drop_uses_presented_scale_and_geometry_and_rejects_letterbox_bars() {
+        let map = picture();
         assert_eq!(
             destination(map, (80., 60.)),
             Some(Destination::Host {

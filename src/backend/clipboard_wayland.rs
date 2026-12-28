@@ -54,7 +54,7 @@ const FILES: &[&str] = &[
     "text/plain",
 ];
 
-fn nonblocking(fd: OwnedFd) -> io::Result<File> {
+pub(crate) fn nonblocking(fd: OwnedFd) -> io::Result<File> {
     let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
     fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     Ok(fd.into())

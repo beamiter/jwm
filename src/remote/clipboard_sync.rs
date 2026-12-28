@@ -1158,11 +1158,15 @@ fn reserve_in_flight(in_flight: &AtomicU64, bytes: u64) -> bool {
 }
 
 impl ClipboardInbox {
-    pub(super) fn drag_out_negotiated(&self) -> bool {
+    pub(super) fn drag_out_negotiated(&self, area: super::x11_input::InputArea) -> bool {
         self.options.send
             && self.options.files
             && self.options.file_limit > 0
-            && self.control.drag.get().is_some_and(|s| s.is_host())
+            && self
+                .control
+                .drag
+                .get()
+                .is_some_and(|s| s.host_area() == Some(area))
     }
 
     pub(super) fn catch_release(&self, token: u32) -> Option<Catcher> {
@@ -1170,7 +1174,7 @@ impl ClipboardInbox {
         let allowed = self.control.clone();
         let sender = allowed.clone();
         x11_drop_catcher::catch_release(
-            session.display.as_deref(),
+            session.x11_host_display()?,
             move || allowed.drag_active(),
             move |paths| sender.send_drop(paths, Destination::Viewer { token }),
         )

@@ -634,6 +634,10 @@ impl State {
         if let Some(d) = &mut self.desktop {
             d.invalidate();
         }
+        self.invalidate_backing();
+    }
+
+    fn invalidate_backing(&mut self) {
         #[cfg(all(test, feature = "backend-wayland-udev"))]
         self.popup_live.invalidate();
         // Even a resize-and-restore invalidates every cached destination.
@@ -686,6 +690,10 @@ impl State {
     }
 
     fn resize_viewport(&mut self) {
+        self.queue_redraw(false);
+    }
+
+    fn queue_redraw(&mut self, retry_discarded: bool) {
         if !self.supports_continuous_viewport() {
             self.advance_generation();
             return;
@@ -700,7 +708,12 @@ impl State {
             self.pointer.invalidate_mapping();
             self.managed_resize_pending = true;
         }
-        self.invalidate_viewport();
+        if retry_discarded && let Some(desktop) = &mut self.desktop {
+            desktop.discard_picture();
+            self.invalidate_backing();
+        } else {
+            self.invalidate_viewport();
+        }
         self.viewport_redraw = Some(if acknowledge {
             ViewportRedraw::AwaitingAck
         } else {
@@ -751,7 +764,7 @@ impl State {
                 // A desktop may be temporarily covered. Invalidate input,
                 // repaint our retained image and wait for the replacement
                 // commit's own feedback. Window leases stay terminal.
-                self.resize_viewport();
+                self.queue_redraw(true);
                 self.pending = None;
                 return Ok(());
             }

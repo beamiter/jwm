@@ -820,6 +820,8 @@ type SharedNotifier =
 #[cfg(feature = "remote-wayland")]
 #[path = "clipboard_wayland.rs"]
 mod native;
+#[cfg(feature = "remote-wayland")]
+pub(crate) use native::nonblocking as nonblocking_clipboard_fd;
 
 /// Select the clipboard in the same session as the captured or presented
 /// desktop. Native clients pass an already connected, peer-checked socket.
