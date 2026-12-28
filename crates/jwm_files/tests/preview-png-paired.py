@@ -31,6 +31,7 @@ FRACTIONAL_GRAY_COLORS = {"gray-fractional": (146, 146, 146), "gray-alpha-fracti
 FRACTIONAL_RGBA_SIZE = (2047, 4095)
 ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS
 FRACTIONAL_LAYOUTS = FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS
+FRACTIONAL_STREAM_LAYOUTS = FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | {"gray-alpha-fractional": FRACTIONAL_GRAY_COLORS["gray-alpha-fractional"]}
 GRAY_ALPHA_LAYOUTS = ALPHA_COLORS | {"gray-alpha-fractional": FRACTIONAL_GRAY_COLORS["gray-alpha-fractional"]}
 ALL_ALPHA = GRAY_ALPHA_LAYOUTS | RGBA_COLORS | FRACTIONAL_RGBA_COLORS
 RGBA_LAYOUTS = RGBA_COLORS | FRACTIONAL_RGBA_COLORS
@@ -287,17 +288,17 @@ def receipt(report, manifest, binary_sha, layout, allocation=False, streaming=No
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, streaming=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, streaming=False, fractional_streaming=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (COLORS | ALPHA_COLORS | RGBA_COLORS if streaming else {"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in (FRACTIONAL_STREAM_LAYOUTS if fractional_streaming else COLORS | ALPHA_COLORS | RGBA_COLORS if streaming else {"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
             args = (root / f"{layout}-{index}", manifest, hashes[variant], layout)
-            if streaming:
+            if streaming or fractional_streaming:
                 samples = receipt(*args, streaming=(variant == "candidate"))
             else:
                 samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
@@ -370,12 +371,13 @@ def main():
     layouts.add_argument("--fractional-gray", action="store_true")
     layouts.add_argument("--square-gray", action="store_true")
     layouts.add_argument("--streaming", action="store_true")
+    layouts.add_argument("--fractional-streaming", action="store_true")
     p.add_argument("--allocation", action="store_true", help="require candidate admission receipts")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, streaming=args.streaming), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, streaming=args.streaming, fractional_streaming=args.fractional_streaming), indent=2))
 
 
 if __name__ == "__main__":

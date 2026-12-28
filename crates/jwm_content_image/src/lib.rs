@@ -329,11 +329,12 @@ fn try_stream_png_fit(
     let Ok((width, height)) = size.dimensions(source.0, source.1) else {
         return Ok(StreamFit::Ineligible);
     };
-    if !source.0.is_multiple_of(width)
-        || !source.1.is_multiple_of(height)
-        || source.0 / width != source.1 / height
-        || !(2..=6).contains(&(source.0 / width))
-    {
+    let square = source.0.is_multiple_of(width)
+        && source.1.is_multiple_of(height)
+        && source.0 / width == source.1 / height
+        && (2..=6).contains(&(source.0 / width));
+    let fractional = !source.0.is_multiple_of(width) || !source.1.is_multiple_of(height);
+    if !square && !fractional {
         return Ok(StreamFit::Ineligible);
     }
     let (color, depth) = reader.output_color_type();
@@ -341,6 +342,12 @@ fn try_stream_png_fit(
         return Ok(StreamFit::Ineligible);
     }
     let channels = color.samples();
+    // The packed grayscale filter was already fast; streamed weighted
+    // grayscale did not improve the paired 5x latency. Small footprints
+    // are outside this measured optimization.
+    if !square && (channels == 1 || source.0 / width < 3 || source.1 / height < 3) {
+        return Ok(StreamFit::Ineligible);
+    }
     let output_bytes = reader
         .output_buffer_size()
         .filter(|n| *n <= pixels * 4)
@@ -356,13 +363,17 @@ fn try_stream_png_fit(
     };
     macro_rules! choose_scale {
         ($channels:literal) => {
-            match source.0 / width {
-                2 => stream_bands::<$channels, 2>(reader, width, height, cancel, &mut timings),
-                3 => stream_bands::<$channels, 3>(reader, width, height, cancel, &mut timings),
-                4 => stream_bands::<$channels, 4>(reader, width, height, cancel, &mut timings),
-                5 => stream_bands::<$channels, 5>(reader, width, height, cancel, &mut timings),
-                6 => stream_bands::<$channels, 6>(reader, width, height, cancel, &mut timings),
-                _ => unreachable!(),
+            if !square {
+                stream_fractional::<$channels>(reader, source, width, height, cancel, &mut timings)
+            } else {
+                match source.0 / width {
+                    2 => stream_bands::<$channels, 2>(reader, width, height, cancel, &mut timings),
+                    3 => stream_bands::<$channels, 3>(reader, width, height, cancel, &mut timings),
+                    4 => stream_bands::<$channels, 4>(reader, width, height, cancel, &mut timings),
+                    5 => stream_bands::<$channels, 5>(reader, width, height, cancel, &mut timings),
+                    6 => stream_bands::<$channels, 6>(reader, width, height, cancel, &mut timings),
+                    _ => unreachable!(),
+                }
             }
         };
     }
@@ -451,6 +462,130 @@ fn stream_bands<const C: usize, const S: usize>(
         .map_err(png_error)?
         .is_some()
     {
+        return Err(ImageDecodeError::NotStaticPng);
+    }
+    reader.finish().map_err(png_error)?;
+    ensure_active(cancel)?;
+    timings.decode += start.elapsed();
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+// One normalized source row and one horizontal sum per destination
+// column. A source row shared by adjacent output rows is read and
+// horizontally reduced only once. The same integer area weights as
+// the full-raster path are used, without any intermediate rounding.
+fn stream_fractional<const C: usize>(
+    reader: &mut PngReader<'_>,
+    source: (u32, u32),
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+    timings: &mut PreviewDecodeTimings,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let (sw, sh) = source;
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let left = x * sw;
+            let right = left + sw;
+            let first = left / width;
+            let last = (right - 1) / width;
+            (
+                first as usize * C,
+                last as usize * C,
+                ((first + 1) * width).min(right) - left,
+                right - last * width,
+            )
+        })
+        .collect();
+    let mut row = vec![0; sw as usize * C];
+    let mut horizontal = vec![[0_u32; 4]; width as usize];
+    let mut sums = vec![[0_u64; 4]; width as usize];
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let area = u64::from(sw) * u64::from(sh);
+    let mut next = 0;
+    for y in 0..height {
+        let top = y * sh;
+        let bottom = top + sh;
+        sums.fill([0; 4]);
+        for sy in top / height..bottom.div_ceil(height) {
+            ensure_active(cancel)?;
+            if sy == next {
+                let t = Instant::now();
+                if reader.read_row(&mut row).map_err(png_error)?.is_none() {
+                    return Err(ImageDecodeError::NotStaticPng);
+                }
+                next += 1;
+                timings.decode += t.elapsed();
+                let t = Instant::now();
+                for (out, &(first, last, lw, rw)) in horizontal.iter_mut().zip(&columns) {
+                    let mut inner = [0_u32; 4];
+                    let alpha = |p: &[u8]| {
+                        if C == 2 || C == 4 {
+                            u32::from(p[C - 1])
+                        } else {
+                            1
+                        }
+                    };
+                    let add = |acc: &mut [u32; 4], p: &[u8], w: u32| {
+                        let a = alpha(p) * w;
+                        acc[0] += a * u32::from(p[0]);
+                        if C >= 3 {
+                            acc[1] += a * u32::from(p[1]);
+                            acc[2] += a * u32::from(p[2]);
+                        }
+                        acc[3] += a;
+                    };
+                    if first != last {
+                        for pixel in row[first + C..last].as_chunks::<C>().0 {
+                            add(&mut inner, pixel, 1);
+                        }
+                        for v in &mut inner {
+                            *v *= width;
+                        }
+                        add(&mut inner, &row[last..last + C], rw);
+                    }
+                    add(&mut inner, &row[first..first + C], lw);
+                    *out = inner;
+                }
+                timings.resize += t.elapsed();
+            }
+            debug_assert_eq!(sy + 1, next);
+            let t = Instant::now();
+            let wy = u64::from(bottom.min((sy + 1) * height) - top.max(sy * height));
+            for (acc, h) in sums.iter_mut().zip(&horizontal) {
+                for (v, w) in acc.iter_mut().zip(h) {
+                    *v += u64::from(*w) * wy;
+                }
+            }
+            timings.resize += t.elapsed();
+        }
+        let t = Instant::now();
+        for mut values in sums.iter().copied() {
+            let a = values[3];
+            if C <= 2 {
+                values[1] = values[0];
+                values[2] = values[0];
+            }
+            for v in &values[..3] {
+                rgba.push(((v + a / 2).checked_div(a).unwrap_or(0)) as u8);
+            }
+            rgba.push(if C == 2 || C == 4 {
+                ((a + area / 2) / area) as u8
+            } else {
+                255
+            });
+        }
+        timings.resize += t.elapsed();
+    }
+    let start = Instant::now();
+    if next != sh {
+        return Err(ImageDecodeError::NotStaticPng);
+    }
+    if reader.read_row(&mut row).map_err(png_error)?.is_some() {
         return Err(ImageDecodeError::NotStaticPng);
     }
     reader.finish().map_err(png_error)?;
@@ -1586,6 +1721,125 @@ mod streaming_png_probe {
     }
 
     #[test]
+    fn fractional_stream_matches_full_all_channels() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for (sw, sh) in [
+                (1, 173),
+                (173, 1),
+                (71, 53),
+                (53, 71),
+                (97, 51),
+                (17, 19),
+                (2, 3),
+            ] {
+                let bytes = fixture(sw, sh, color);
+                for (w, h) in [(1, 2), (2, 1), (3, 4), (7, 9), (13, 11), (67, 49)] {
+                    let size = PreviewSize::Fit {
+                        width: w,
+                        height: h,
+                    };
+                    let (dw, dh) = size.dimensions(sw, sh).unwrap();
+                    let actual =
+                        decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+                    if !sw.is_multiple_of(dw) || !sh.is_multiple_of(dh) {
+                        assert_eq!(
+                            actual.timings.streamed,
+                            color != png::ColorType::Grayscale && sw / dw >= 3 && sh / dh >= 3
+                        );
+                    }
+                    assert_eq!(actual.image, full(&bytes, size, &|| false).unwrap().image);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired fractional large fixture benchmark"]
+    fn compare_fractional_streaming() {
+        for color in [
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for (sw, sh, w, h) in [
+                (3839, 2159, 768, 432),
+                (3839, 2159, 223, 448),
+                (2047, 4095, 223, 448),
+            ] {
+                let bytes = fixture(sw, sh, color);
+                let size = PreviewSize::Fit {
+                    width: w,
+                    height: h,
+                };
+                for control in [false, true] {
+                    for trial in 0..14 {
+                        let measure = |old: bool| {
+                            let t = Instant::now();
+                            let image = if old || control {
+                                full(&bytes, size, &|| false).unwrap().image
+                            } else {
+                                let out =
+                                    decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                                        false
+                                    })
+                                    .unwrap();
+                                assert!(out.timings.streamed);
+                                out.image
+                            };
+                            (image, t.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "FRACTIONAL,{color:?},{sw},{sh},{w},{h},{control},{trial},{:.6},{:.6}",
+                            a.1, b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_stream_validates_trailer_and_cancellation() {
+        let bytes = fixture(71, 53, png::ColorType::Rgba);
+        let size = PreviewSize::Fit {
+            width: 14,
+            height: 11,
+        };
+        let result = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+        assert!(result.timings.streamed);
+        assert_eq!(result.image, full(&bytes, size, &|| false).unwrap().image);
+        for cut in [8, 32, bytes.len() / 2, bytes.len() - 1] {
+            assert!(
+                decode_preview_image(&bytes[..cut], PreviewFormat::Png, size, &|| false).is_err()
+            );
+        }
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(decode_preview_image(&damaged, PreviewFormat::Png, size, &|| false).is_err());
+        let checks = std::cell::Cell::new(0);
+        assert!(matches!(
+            decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            }),
+            Err(ImageDecodeError::Cancelled)
+        ));
+        assert_eq!(checks.get(), 10);
+    }
+
+    #[test]
     fn streaming_fallbacks_and_cancel_do_not_change_results() {
         let bytes = fixture(70, 50, png::ColorType::Rgba);
         let reduce = PreviewSize::Fit {
@@ -1596,8 +1850,8 @@ mod streaming_png_probe {
         for size in [
             PreviewSize::Original,
             PreviewSize::Fit {
-                width: 13,
-                height: 9,
+                width: 1,
+                height: 1,
             },
             PreviewSize::Fit {
                 width: 0,
@@ -1631,6 +1885,17 @@ mod streaming_png_probe {
         assert_eq!(
             result.image,
             full(&profiled, reduce, &cancel).unwrap().image
+        );
+        let fractional = PreviewSize::Fit {
+            width: 13,
+            height: 9,
+        };
+        let result =
+            decode_preview_image(&profiled, PreviewFormat::Png, fractional, &cancel).unwrap();
+        assert!(!result.timings.streamed);
+        assert_eq!(
+            result.image,
+            full(&profiled, fractional, &cancel).unwrap().image
         );
         let checks = std::cell::Cell::new(0);
         assert!(matches!(
@@ -1756,9 +2021,14 @@ mod streaming_png_probe {
                 .unwrap()
                 .image
         };
+        let expected_height = if std::env::var_os("PNG_FRACTIONAL").is_some() {
+            431
+        } else {
+            432
+        };
         assert_eq!(
             (image.width, image.height, image.rgba.len()),
-            (768, 432, 768 * 432 * 4)
+            (768, expected_height, 768 * expected_height as usize * 4)
         );
         let digest = std::hint::black_box(
             image
