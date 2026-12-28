@@ -100,6 +100,13 @@ nested display is evidence that physical-display capture has passed.
 
 ### Reproducing concurrent remote sessions
 
+The popup test needs a Wayland server runtime that filters dynamic globals.
+Use the [popup capability check](remote-popup-interaction.md) to diagnose an
+unavailable popup manager. To check the actual library used by the tests,
+run `cargo test --locked --lib popup_manager_advertisement_requires_filtered_dynamic_globals -- --nocapture`
+and look for `popup manager advertised=true`. The probe itself can pass
+when the manager is correctly withheld.
+
 On Linux with headless EGL and GL, run the following from the repository root.
 
 ```sh

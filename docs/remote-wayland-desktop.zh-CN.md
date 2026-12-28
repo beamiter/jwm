@@ -373,6 +373,10 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
 - 窗口显示等待画面时，首帧仍在等待合成器的显示反馈，点击不会交给旧画面。
 - 原生窗口需要 `wp_presentation`，抓取依赖快捷键抑制协议，限制指针还需要
   指针约束协议。面板使用 `zwlr_layer_shell_v1`，原生剪贴板使用 `ext-data-control-v1`。
+- 单窗口模式显式使用 `--allow-wayland-popup-pointer` 时，如果在选窗前看到
+  `native interactive popup v2 unavailable`，请检查被控端 JWM 版本和合成器加载的
+  `libwayland-server` 是否支持[动态全局对象过滤](remote-popup-interaction.md)。
+  更新后重新登录 JWM。整桌面共享不依赖这项弹窗控制能力。
 - `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
   原生桌面共享仅用于当前前台会话。SSH 也不能跳过本地确认。
   原生后端不提供登录后自动共享、锁屏控制或 XEmbed 嵌入。

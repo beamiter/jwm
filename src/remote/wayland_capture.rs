@@ -230,6 +230,29 @@ impl State {
     fn fail(&mut self, message: &'static str) {
         self.failed.get_or_insert(message);
     }
+    fn list_selectable_windows(&self) -> RemoteResult<Vec<usize>> {
+        // The interactive lease is deferred until negotiation. Check the
+        // registry now so an unavailable mode never prompts for a window.
+        if self.interactive_popup.enabled {
+            self.interactive_popup.manager_v2()?;
+        }
+        let mut listed = Vec::new();
+        for (index, item) in self.toplevels.iter().enumerate() {
+            if item.complete && !item.closed {
+                eprintln!(
+                    "jwm-remote: Wayland window [{}]: title={} app_id={}",
+                    index + 1,
+                    item.title,
+                    item.app_id
+                );
+                listed.push(index);
+            }
+        }
+        if listed.is_empty() {
+            return Err(invalid("no live Wayland toplevels are available").into());
+        }
+        Ok(listed)
+    }
     fn check(&self) -> RemoteResult<()> {
         self.interactive_popup.check()?;
         if let Some(message) = self.failed {
@@ -494,21 +517,7 @@ impl WaylandCapture {
             )
             .into());
         }
-        let mut listed = Vec::new();
-        for (index, item) in capture.state.toplevels.iter().enumerate() {
-            if item.complete && !item.closed {
-                eprintln!(
-                    "jwm-remote: Wayland window [{}]: title={} app_id={}",
-                    index + 1,
-                    item.title,
-                    item.app_id
-                );
-                listed.push(index);
-            }
-        }
-        if listed.is_empty() {
-            return Err(invalid("no live Wayland toplevels are available").into());
-        }
+        let listed = capture.state.list_selectable_windows()?;
         let indices = select(&mut capture)?;
         if indices.is_empty()
             || indices.len() > MAX_GRANTED_SOURCES
@@ -2266,6 +2275,25 @@ impl State {
 #[cfg(test)]
 mod popup_state_tests {
     use super::*;
+
+    #[test]
+    fn only_interactive_popup_selection_requires_v2_before_listing_windows() {
+        let mut state = State {
+            interactive_popup: interactive_popup::NativePopup::new(true),
+            ..State::default()
+        };
+        let error = state.list_selectable_windows().unwrap_err().to_string();
+        assert!(error.contains("native interactive popup v2 unavailable"));
+        assert!(!state.interactive_popup.started());
+
+        state.interactive_popup = interactive_popup::NativePopup::default();
+        for popups in [false, true] {
+            state.popups = popups;
+            let error = state.list_selectable_windows().unwrap_err().to_string();
+            assert_eq!(error, "no live Wayland toplevels are available");
+        }
+    }
+
     #[test]
     fn popup_canvas_is_explicit_bounded_single_and_terminal() {
         let mut state = State::default();

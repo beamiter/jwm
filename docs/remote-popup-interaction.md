@@ -20,6 +20,13 @@ without consulting the filter. Upstream 1.21 applies the filter to the
 broadcast. On an unsupported runtime the compositor reports the unavailable
 capability before any popup seat can be created. [Wayland 1.20 server source](https://github.com/wayland-mirror/wayland/blob/1.20.0/src/wayland-server.c#L1149-L1188) · [Wayland 1.21 server source](https://github.com/wayland-mirror/wayland/blob/1.21.0/src/wayland-server.c#L1156-L1195)
 
+When you run `host --wayland-select --allow-wayland-popup-pointer`, the host
+checks for the version 2 manager before listing windows or asking for an
+index. If it reports `native interactive popup v2 unavailable`, check the
+host's JWM version and the Wayland server library loaded by its compositor.
+After updating either, start a new JWM session. This check creates no lease.
+Lease creation still requires explicit agreement from both peers.
+
 Application v35 retains the v34 popup terminal-delivery and orderly-close
 contracts described below; it adds duration negotiation only for separately
 opted-in resumable combined control. **Popup leases remain nonrenewable and

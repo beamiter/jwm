@@ -234,6 +234,17 @@ impl NativePopup {
             ..Self::default()
         }
     }
+    pub(super) fn manager_v2(&self) -> io::Result<&JwmRemotePopupManagerV1> {
+        self.manager
+            .as_ref()
+            .filter(|manager| manager.version() >= 2)
+            .ok_or_else(|| {
+                invalid(
+                    "native interactive popup v2 unavailable: check the host JWM version and \
+                     libwayland-server support for filtering dynamic globals",
+                )
+            })
+    }
     fn complete_operation(&mut self, epoch: u32, operation: PopupOperation) -> bool {
         if self.revoked || self.epoch != Some(epoch) || self.operation != Some(operation) {
             return false;
@@ -492,11 +503,7 @@ impl WaylandCapture {
         original: ExtImageCaptureSourceV1,
     ) -> RemoteResult<ExtImageCaptureSourceV1> {
         let p = &mut self.state.interactive_popup;
-        let manager = p
-            .manager
-            .as_ref()
-            .filter(|m| m.version() >= 2)
-            .ok_or_else(|| invalid("native interactive popup v2 unavailable"))?;
+        let manager = p.manager_v2()?.clone();
         if p.requested_at.is_some() {
             return Err(invalid("interactive popup lease already requested").into());
         }
