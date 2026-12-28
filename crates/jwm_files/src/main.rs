@@ -1037,6 +1037,15 @@ fn request_scan_with_observation(
     request_directory_scan(state, target, address, status, observed, false);
 }
 
+// A same-directory refresh can arrive between Ctrl+L and Return. The
+// visible entry belongs to the editor, including its caret and selection.
+fn preserve_location_edit(target: &Destination, address: &gtk::Entry) -> bool {
+    matches!(
+        target,
+        Destination::Refresh { .. } | Destination::RefreshReveal { .. }
+    ) && address.is_mapped()
+}
+
 fn request_directory_scan(
     state: &Shared,
     target: Destination,
@@ -1076,6 +1085,7 @@ fn request_directory_scan(
         }
         return false;
     }
+    let editing = preserve_location_edit(&target, address);
     let (preview, summary) = {
         let mut browser = state.borrow_mut();
         browser.cancel_remote();
@@ -1160,7 +1170,9 @@ fn request_directory_scan(
     } else if new_tab {
         status.set_text("正在核对新标签页的文件夹…");
     } else {
-        address.set_text(&native_path::path_text(&path).0);
+        if !editing {
+            address.set_text(&native_path::path_text(&path).0);
+        }
         status.set_text("正在读取目录…");
     }
     true
@@ -4028,7 +4040,9 @@ fn open_window_for_tabs(
                         window.destroy();
                         return glib::ControlFlow::Break;
                     }
-                    address.set_text(&native_path::path_text(browser.path()).0);
+                    if !preserve_location_edit(&requested, &address) {
+                        address.set_text(&native_path::path_text(browser.path()).0);
+                    }
                     let failed_background = matches!(&requested, Destination::RevealTab { .. });
                     let failed_indexed = matches!(&requested, Destination::IndexedRevealTab { .. });
                     match requested {

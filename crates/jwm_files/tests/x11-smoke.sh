@@ -109,7 +109,16 @@ visit_path() {
   xdotool key --clearmodifiers ctrl+l
   xdotool type --clearmodifiers "$root/$1"
   xdotool key Return
-  [[ $(title_id "^JWM Files · .*/$1\$") == "$window" ]]
+  # Keep the search status (including timeout 124) separate from a wrong XID.
+  # Only query focus and title after failure, before the cleanup trap runs.
+  local matched rc=0
+  matched=$(title_id "^JWM Files · .*/$1\$") || rc=$?
+  if (( rc != 0 )) || [[ "$matched" != "$window" ]]; then
+    printf 'visit_path failed target=%q search_status=%s expected_xid=%s matched_xid=%q focus=%q title=%q\n' \
+      "$1" "$rc" "$window" "$matched" "$(xdotool getwindowfocus -f 2>/dev/null || true)" \
+      "$(xdotool getwindowname "$window" 2>/dev/null || true)" >&2
+    return "$((rc == 0 ? 1 : rc))"
+  fi
 }
 activate_first_row() {
   # Wait for the first row widgets to bind following navigation.
@@ -802,6 +811,7 @@ mkdir -m700 "$root/dnd"
   for test in \
     selection_actions_acceptance::native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts \
     pointer_evolution_acceptance::native_terminal_arguments_copy_keeps_exact_bytes_across_views_and_text_focus \
+    pointer_evolution_acceptance::native_breadcrumb_parent_remaps_after_compact_layout \
     pointer_evolution_acceptance::native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead \
     pointer_evolution_acceptance::native_files_round3_comparison_rubberband_filter_bidirectional_copy_and_same_kind_select \
     pointer_evolution_acceptance::native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names \

@@ -91,14 +91,12 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
         .iter()
         .find_map(|widget| widget.clone().downcast::<gtk::Entry>().ok())
         .unwrap();
-    let model = widgets
+    let selection = widgets
         .iter()
         .filter_map(|widget| widget.clone().downcast::<gtk::ListView>().ok())
         .find_map(|list| list.model().and_downcast::<gtk::MultiSelection>())
-        .unwrap()
-        .model()
-        .and_downcast::<FileRowModel>()
         .unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
     let status = widgets
         .iter()
         .find(|widget| widget.widget_name() == "jwm-files-directory-status")
@@ -267,6 +265,7 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     at(&home_choice, 1);
     visit_base();
 
+    fs::write(raw.join(".hidden"), b"hidden refresh marker").unwrap();
     let raw_uri = gio::File::for_path(&raw).uri().to_string();
     edit(&raw_uri);
     tab();
@@ -275,6 +274,64 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     entry.emit_activate();
     at(&raw, 1);
     assert!(browser.title().unwrap().contains(r"raw%\x80"));
+
+    // Submit New Folder, then start editing before the main loop can
+    // dispatch its completion. A successful mkdir alone is not a GTK receipt.
+    action("win.new-folder");
+    let form = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+            .find(|d| d.is_mapped() && d.transient_for().as_ref() == Some(&browser))
+    };
+    until(|| form().is_some(), "New Folder mapped");
+    let dialog = form().unwrap();
+    let name = descendants(dialog.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "jwm-files-name")
+        .unwrap()
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let proof = "raw-uri-proof";
+    name.set_text(proof);
+    dialog.response(gtk::ResponseType::Accept);
+    action("win.location");
+    assert!(entry.is_mapped());
+    let draft = unique.to_str().unwrap();
+    entry.set_text(draft);
+    entry.set_position(-1);
+    until(
+        || {
+            model.n_items() == 2
+                && (0..model.n_items()).any(|i| {
+                    selection.is_selected(i)
+                        && model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new(proof))
+                })
+        },
+        "created directory selected after mutation refresh",
+    );
+    assert!(raw.join(proof).is_dir());
+    assert!(!lookalike.join(proof).exists());
+    assert_eq!(entry.text(), draft);
+    assert_eq!(entry.position(), draft.chars().count() as i32);
+    assert_eq!(entry.selection_bounds(), None);
+    assert!(
+        entry.has_focus()
+            || gtk::prelude::GtkWindowExt::focus(&browser)
+                .is_some_and(|focus| focus.is_ancestor(&entry))
+    );
+    // A plain Refresh must also leave a nonempty text selection intact.
+    entry.select_region(1, 4);
+    action("win.show-hidden");
+    at(&raw, 3);
+    assert_eq!(entry.text(), draft);
+    assert_eq!(entry.selection_bounds(), Some((1, 4)));
+    assert_eq!(entry.position(), 4);
+    entry.emit_activate();
+    at(&unique, 1);
+    println!(
+        "GTK4 {backend} location: New Folder refresh preserved the literal %20 draft and focus"
+    );
     visit_base();
 
     edit("no-such-directory-prefix");

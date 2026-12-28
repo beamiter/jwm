@@ -224,6 +224,8 @@ grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 63, 1\)' "$client_log"
 kill -0 "$weston_pid"
 
 for test_name in \
+  pointer_evolution_acceptance::native_breadcrumb_parent_remaps_after_compact_layout \
+  path_completion_acceptance::native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   thumbnail_acceptance::grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels \
   grid::tests::deferred_grid_keeps_shared_model_action_state_zoom_and_reentrant_activation \

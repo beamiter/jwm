@@ -58,12 +58,18 @@ fn pump_for(millis: u64) {
 }
 
 #[track_caller]
-fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+fn until(ready: impl FnMut() -> bool, reason: &str) {
+    until_with_context(ready, reason, String::new);
+}
+
+#[track_caller]
+fn until_with_context(mut ready: impl FnMut() -> bool, reason: &str, context: impl Fn() -> String) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while !ready() {
         assert!(
             Instant::now() < deadline,
-            "pointer evolution acceptance timed out: {reason}"
+            "pointer evolution acceptance timed out: {reason}{}",
+            context()
         );
         for _ in 0..16 {
             if !glib::MainContext::default().iteration(false) {
@@ -126,6 +132,62 @@ fn selected_names(selection: &gtk::MultiSelection, model: &FileRowModel) -> Vec<
                 .map(|n| jwm_file_core::display_native_name(&n))
         })
         .collect()
+}
+
+fn workspace_parent(root: &gtk::Widget) -> Option<gtk::Button> {
+    descendants(root)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| {
+            b.child()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|l| l.text().as_str() == "workspace")
+        })
+}
+
+fn inline_target(window: &gtk::Widget, button: &gtk::Button) -> bool {
+    if !button.is_mapped() || button.ancestor(gtk::Popover::static_type()).is_some() {
+        return false;
+    }
+    let Some(bounds) = button.compute_bounds(window) else {
+        return false;
+    };
+    let x = f64::from(bounds.x() + bounds.width() / 2.0);
+    let y = f64::from(bounds.y() + bounds.height() / 2.0);
+    bounds.width() > 0.0
+        && bounds.height() > 0.0
+        && window
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .is_some_and(|w| w == *button || w.is_ancestor(button))
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display; run in its own process"]
+fn native_breadcrumb_parent_remaps_after_compact_layout() {
+    gtk::init().unwrap();
+    let bar = crate::breadcrumb::Breadcrumb::with_new_tab(|_| {}, |_| {});
+    bar.show(std::path::Path::new("/home/workspace/00-dest-folder"));
+    let window = gtk::Window::builder()
+        .child(&bar.container)
+        .default_width(190)
+        .build();
+    window.present();
+    let parent = || workspace_parent(bar.container.upcast_ref());
+    until(
+        || {
+            window.is_mapped()
+                && parent().is_some_and(|b| {
+                    !b.is_mapped() && b.ancestor(gtk::Popover::static_type()).is_some()
+                })
+        },
+        "workspace parent in closed compact menu",
+    );
+    window.set_default_size(760, 100);
+    until(
+        || parent().is_some_and(|b| inline_target(window.upcast_ref(), &b)),
+        "workspace parent hit-testable after expansion",
+    );
+    window.close();
 }
 
 #[test]
@@ -613,26 +675,49 @@ fn native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead()
     selection.select_item(pos_a, false);
     selection.select_item(pos_b, false);
     pump_for(80);
-    let crumb_a = visible_label(list.upcast_ref(), "crumb-a.txt").unwrap();
     let loc_bar: gtk::Stack = named(window.upcast_ref(), "jwm-files-location-bar");
-    let find_workspace_crumb = || {
-        descendants(loc_bar.upcast_ref())
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Button>().ok())
-            .find(|b| {
-                b.is_mapped()
-                    && b.compute_bounds(&window).is_some()
-                    && descendants(b.upcast_ref())
-                        .into_iter()
-                        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-                        .any(|l| l.text().as_str() == "workspace")
-            })
-    };
-    until(
-        || find_workspace_crumb().is_some(),
+    let viewport = loc_bar
+        .child_by_name("path")
+        .unwrap()
+        .first_child()
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let workspace_button = || workspace_parent(viewport.upcast_ref());
+    // Toolbar text metrics and transfer history can push the parent into
+    // the closed overflow menu at 1280. Only this drag needs a wide layout.
+    let before = viewport.hadjustment().page_size();
+    let overflow =
+        workspace_button().is_some_and(|b| b.ancestor(gtk::Popover::static_type()).is_some());
+    xd(&["windowsize", &xid, "1500", "760"]);
+    until_with_context(
+        || {
+            viewport.hadjustment().page_size() > before
+                && workspace_button().is_some_and(|b| inline_target(window.upcast_ref(), &b))
+        },
         "workspace breadcrumb button mapped and allocated",
+        || {
+            format!(
+                "; title={:?} window={} page={:?} viewport={before}->{} overflow_before={overflow} target(mapped,width,overflow)={:?} selected={:?}",
+                window.title(),
+                window.width(),
+                loc_bar.visible_child_name(),
+                viewport.hadjustment().page_size(),
+                workspace_button().map(|b| (
+                    b.is_mapped(),
+                    b.width(),
+                    b.ancestor(gtk::Popover::static_type()).is_some()
+                )),
+                selected_names(&selection, &model)
+            )
+        },
     );
-    let workspace_crumb = find_workspace_crumb().expect("workspace breadcrumb button");
+    assert_eq!(
+        selected_names(&selection, &model),
+        ["crumb-a.txt", "crumb-b.txt"]
+    );
+    let crumb_a = visible_label(list.upcast_ref(), "crumb-a.txt").unwrap();
+    let workspace_crumb = workspace_button().expect("workspace breadcrumb button");
+    let after = viewport.hadjustment().page_size();
     let (sx, sy) = window_point(&window, &crumb_a, 0.1, 0.5);
     let (tx, ty) = window_point(&window, &workspace_crumb, 0.5, 0.5);
     move_to(sx, sy);
@@ -671,6 +756,10 @@ fn native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead()
     assert_eq!(
         fs::read(workspace.join("crumb-b.txt")).unwrap(),
         b"from child b"
+    );
+
+    println!(
+        "GTK4 X11 breadcrumb drop: viewport={before}->{after} overflow_before={overflow} exact_files=2"
     );
 
     // 9. Multi-file drag onto Sidebar Place ("主目录")!
