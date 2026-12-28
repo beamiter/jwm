@@ -38,6 +38,7 @@ impl ShortcutScope {
             | "setcfact"
             | "incnmaster"
             | "movestack"
+            | "swap_direction"
             | "zoom"
             | "resize_horizontal"
             | "resize_vertical"
@@ -196,6 +197,10 @@ impl ShortcutRow {
             "focus_direction right" => "Focus window to the right".to_owned(),
             "focus_direction up" => "Focus window above".to_owned(),
             "focus_direction down" => "Focus window below".to_owned(),
+            "swap_direction left" => "Swap with tile to the left".to_owned(),
+            "swap_direction right" => "Swap with tile to the right".to_owned(),
+            "swap_direction up" => "Swap with tile above".to_owned(),
+            "swap_direction down" => "Swap with tile below".to_owned(),
             "loopview" => "Cycle workspaces".to_owned(),
             "setgaps" => "Adjust window gaps".to_owned(),
             "togglescratchpad" => "Toggle scratchpad".to_owned(),
@@ -293,6 +298,10 @@ fn aliases(action: &str) -> &'static str {
         "focus_direction right" => "focus right 向右聚焦窗口 右侧窗口",
         "focus_direction up" => "focus up 向上聚焦窗口 上方窗口",
         "focus_direction down" => "focus down 向下聚焦窗口 下方窗口",
+        "swap_direction left" => "swap left 向左交换平铺窗口",
+        "swap_direction right" => "swap right 向右交换平铺窗口",
+        "swap_direction up" => "swap up 向上交换平铺窗口",
+        "swap_direction down" => "swap down 向下交换平铺窗口",
         "toggle_tags_overview" => "工作区 桌面 查找窗口 聚焦窗口 find window focus",
         "toggle_expose" => "窗口 总览",
         "wallpaper_picker" => "壁纸",
@@ -497,6 +506,21 @@ mod tests {
             action: action.to_string(),
             scope: ShortcutScope::for_binding(action),
         }
+    }
+
+    #[test]
+    fn directional_swap_has_its_own_searchable_layout_action() {
+        let rows = [
+            row("Mod4+Left", "focus_direction left"),
+            row("Mod4+Shift+Left", "swap_direction left"),
+        ];
+        assert_eq!(
+            ShortcutScope::for_binding("swap_direction"),
+            ShortcutScope::Layouts
+        );
+        assert_eq!(rows[1].display().action, "Swap with tile to the left");
+        assert_eq!(search(&rows, "向左交换平铺窗口"), vec![1]);
+        assert_eq!(search(&rows, "super+shift+left"), vec![1]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Scrolling layout operations
 
 use crate::backend::api::Backend;
+use crate::core::directional_focus::Direction;
 use crate::core::layout::LayoutEnum;
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
@@ -27,6 +28,20 @@ fn neighbor(
 }
 
 impl Jwm {
+    pub(in crate::jwm) fn scrolling_direction_target(
+        &self,
+        direction: Direction,
+    ) -> Option<ClientKey> {
+        let (axis, delta) = match direction {
+            Direction::Left => (FocusStep::Column, -1),
+            Direction::Right => (FocusStep::Column, 1),
+            Direction::Up => (FocusStep::Row, -1),
+            Direction::Down => (FocusStep::Row, 1),
+        };
+        self.scrolling_focus_target(axis, &WMArgEnum::Int(delta))
+            .map(|(_, key)| key)
+    }
+
     /// The strip is a layout snapshot. A minimize, move or close can reach
     /// policy before the next arrange rebuilds its columns. Never hand a
     /// stale target to focus(), which would fall back to an unrelated window.
@@ -792,6 +807,37 @@ mod tests {
             vec![0.75, 1.0]
         );
         assert_eq!(jwm.get_selected_client_key(), selected);
+    }
+
+    #[test]
+    fn directional_swap_keeps_scrolling_widths_and_swaps_only_the_target_row() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        let (a, b, c) = (
+            state.columns[0][0],
+            state.columns[1][0],
+            state.columns[1][1],
+        );
+        let order = jwm.get_monitor_clients(mon).to_vec();
+        let stack = jwm.get_monitor_stack(mon).to_vec();
+        for (direction, columns, focus, index) in [
+            ("left", vec![vec![c], vec![b, a]], [Some(c), Some(a)], 0),
+            ("right", vec![vec![a], vec![b, c]], [Some(a), Some(c)], 1),
+            ("up", vec![vec![a], vec![c, b]], [Some(a), Some(c)], 1),
+            ("up", vec![vec![a], vec![c, b]], [Some(a), Some(c)], 1),
+            ("down", vec![vec![a], vec![b, c]], [Some(a), Some(c)], 1),
+        ] {
+            jwm.swap_direction(&mut backend, &WMArgEnum::StringVec(vec![direction.into()]))
+                .unwrap();
+            let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+            assert_eq!(state.columns, columns);
+            assert_eq!(state.column_width_factors, [0.75, 1.25]);
+            assert_eq!(state.focused_clients, focus);
+            assert_eq!(state.focused_column, Some(index));
+            assert_eq!(jwm.get_monitor_clients(mon), order);
+            assert_eq!(jwm.get_monitor_stack(mon), stack);
+            assert_eq!(jwm.get_selected_client_key(), Some(c));
+        }
     }
 
     #[test]

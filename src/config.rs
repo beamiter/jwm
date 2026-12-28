@@ -2817,13 +2817,21 @@ impl Config {
         })
     }
 
-    fn default_directional_focus_keys() -> [KeyConfig; 4] {
+    fn directional_keys(function: &str, modifiers: &[&str]) -> [KeyConfig; 4] {
         ["Left", "Right", "Up", "Down"].map(|key| KeyConfig {
-            modifier: vec!["Mod4".into()],
+            modifier: modifiers.iter().map(|s| (*s).into()).collect(),
             key: key.into(),
-            function: "focus_direction".into(),
+            function: function.into(),
             argument: ArgumentConfig::String(key.to_ascii_lowercase()),
         })
+    }
+
+    fn default_directional_focus_keys() -> [KeyConfig; 4] {
+        Self::directional_keys("focus_direction", &["Mod4"])
+    }
+
+    fn default_directional_swap_keys() -> [KeyConfig; 4] {
+        Self::directional_keys("swap_direction", &["Mod4", "Shift"])
     }
 
     fn default_monitor_swap_keys() -> [KeyConfig; 2] {
@@ -3529,6 +3537,7 @@ impl Config {
         keys.extend(Self::default_media_player_keys());
         keys.extend(Self::default_monitor_swap_keys());
         keys.extend(Self::default_directional_focus_keys());
+        keys.extend(Self::default_directional_swap_keys());
         keys.extend((1..=9).map(|tag| KeyConfig {
             modifier: vec!["Mod1".into(), "Shift".into()],
             key: format!("F{tag}"),
@@ -4443,6 +4452,7 @@ impl Config {
             .chain(self.media_player_fallback_keys())
             .chain(self.monitor_swap_fallback_keys())
             .chain(self.available_fallback_keys(Self::default_directional_focus_keys()))
+            .chain(self.available_fallback_keys(Self::default_directional_swap_keys()))
             .chain(self.eva_toggle_fallback_keys())
             .chain(self.eva_wake_toggle_fallback_keys())
             .chain(self.desktop_shell_mode_fallback_keys())
@@ -4583,6 +4593,7 @@ impl Config {
             "unlock_monitor" => Some(Jwm::unlock_monitor),
             "focusstack" => Some(Jwm::focusstack),
             "focus_direction" => Some(Jwm::focus_direction),
+            "swap_direction" => Some(Jwm::swap_direction),
             "focusmon" => Some(Jwm::focusmon),
             "focusmon_tag" => Some(Jwm::focusmon_tag),
             "take_screenshot" => Some(Jwm::take_screenshot),
@@ -4837,7 +4848,7 @@ impl Config {
     fn binding_argument_type_is_valid(function: &str, argument: &ArgumentConfig) -> bool {
         match function {
             "incnmaster" | "focusstack" => matches!(argument, ArgumentConfig::Int(_)),
-            "focus_direction" => matches!(argument, ArgumentConfig::String(name)
+            "focus_direction" | "swap_direction" => matches!(argument, ArgumentConfig::String(name)
                 if crate::core::directional_focus::Direction::parse(name).is_some()),
             "setmfact" | "resize_horizontal" | "resize_vertical" => {
                 matches!(argument, ArgumentConfig::Float(_))
@@ -4855,7 +4866,9 @@ impl Config {
     /// the argument kind and an example value.
     pub(crate) fn binding_argument_expectation(function: &str) -> (&'static str, &'static str) {
         match function {
-            "focus_direction" => ("direction string (left, right, up or down)", "\"right\""),
+            "focus_direction" | "swap_direction" => {
+                ("direction string (left, right, up or down)", "\"right\"")
+            }
             "setmfact" | "resize_horizontal" | "resize_vertical" => ("floating-point", "0.05"),
             "view" | "tag" | "toggleview" | "toggletag" => ("tag-mask integer", "1"),
             "focusmon_tag" | "tagmon_to_tag" => ("tag number from 1 to 31", "3"),
@@ -11558,6 +11571,57 @@ argument = ["duplicate"]
             explicit.argument = invalid;
             assert!(cfg.convert_key_config(&explicit).is_none());
         }
+    }
+
+    #[test]
+    fn directional_swap_defaults_are_independent_of_focus_and_preserve_overrides() {
+        use crate::jwm::{Jwm, WMFuncType};
+        let mut cfg = Config::default();
+        let defaults = Config::default_directional_swap_keys();
+        let keys = cfg.get_keys();
+        for key in &defaults {
+            let binding = cfg.convert_key_config(key).unwrap();
+            assert_eq!(binding.mask, Mods::SUPER | Mods::SHIFT);
+            assert!(!binding.repeatable);
+            let mut matches = keys
+                .iter()
+                .filter(|k| k.mask == binding.mask && k.key_sym == binding.key_sym);
+            assert!(std::ptr::fn_addr_eq(
+                matches.next().unwrap().func_opt.unwrap(),
+                Jwm::swap_direction as WMFuncType
+            ));
+            assert!(matches.next().is_none());
+        }
+        cfg.inner
+            .keybindings
+            .keys
+            .retain(|k| k.function != "swap_direction");
+        let available = |cfg: &Config| {
+            cfg.effective_key_configs()
+                .into_iter()
+                .filter(|k| k.function == "swap_direction")
+                .map(|k| k.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(available(&cfg), ["Left", "Right", "Up", "Down"]);
+        let mut occupied = defaults[0].clone();
+        occupied.function = "minimize".into();
+        occupied.argument = ArgumentConfig::Int(0);
+        cfg.inner.keybindings.keys.push(occupied);
+        cfg.inner.keybindings.chord.leader_modifier = vec!["Super".into(), "Shift".into()];
+        cfg.inner.keybindings.chord.leader_key = "Right".into();
+        assert_eq!(available(&cfg), ["Up", "Down"]);
+        let mut custom = defaults[2].clone();
+        custom.key = "F9".into();
+        cfg.inner.keybindings.keys.push(custom);
+        assert_eq!(available(&cfg), ["F9"]);
+        assert!(
+            cfg.convert_binding_argument(
+                "swap_direction",
+                &ArgumentConfig::String("diagonal".into())
+            )
+            .is_none()
+        );
     }
 
     #[test]

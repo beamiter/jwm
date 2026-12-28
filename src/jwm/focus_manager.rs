@@ -6,6 +6,7 @@ use crate::backend::api::{Backend, MaximizeAxes};
 use crate::backend::common_define::WindowId;
 use crate::config::CONFIG;
 use crate::core::animation::AnimationKind;
+use crate::core::directional_focus::Direction;
 use crate::core::layout::LayoutEnum;
 use crate::core::maximize::MaximizeOrigin;
 use crate::core::models::{ClientKey, MonitorKey, ScrollingState, WMMonitor};
@@ -157,24 +158,22 @@ impl Jwm {
         Ok(())
     }
 
-    /// Move through the current output without revealing another tag. Scrolling
-    /// has its own logical columns, including intentionally offscreen windows.
-    pub(crate) fn focus_direction(
-        &mut self,
-        backend: &mut dyn Backend,
+    /// Keyboard and IPC navigation use the same ownership and modal guards
+    /// before choosing a focus target or exchanging two layout slots.
+    pub(super) fn directional_request(
+        &self,
+        backend: &dyn Backend,
         arg: &WMArgEnum,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::core::directional_focus::Direction;
-
+    ) -> Result<Option<(MonitorKey, ClientKey, Direction)>, Box<dyn std::error::Error>> {
         let WMArgEnum::StringVec(names) = arg else {
-            return Err("focus_direction requires a direction".into());
+            return Err("directional action requires a direction".into());
         };
         let [name] = names.as_slice() else {
-            return Err("focus_direction requires exactly one direction".into());
+            return Err("directional action requires exactly one direction".into());
         };
-        let direction = Direction::parse(name).ok_or("invalid focus direction")?;
+        let direction = Direction::parse(name).ok_or("invalid window direction")?;
         let Some(mon) = self.state.sel_mon else {
-            return Ok(());
+            return Ok(None);
         };
         if backend.compositor_session_locked()
             || self.monitor_key_is_locked(mon)
@@ -187,22 +186,22 @@ impl Jwm {
             || self.tab_drag.is_some()
             || self.wallpaper_drag.is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
-        if self.is_scrolling_layout() {
-            return match direction {
-                Direction::Left => self.scrolling_focus_column(backend, &WMArgEnum::Int(-1)),
-                Direction::Right => self.scrolling_focus_column(backend, &WMArgEnum::Int(1)),
-                Direction::Up => self.scrolling_focus_window(backend, &WMArgEnum::Int(-1)),
-                Direction::Down => self.scrolling_focus_window(backend, &WMArgEnum::Int(1)),
-            };
-        }
-        let Some(monitor) = self.state.monitors.get(mon) else {
-            return Ok(());
+        let Some(current) = self.get_selected_client_key() else {
+            return Ok(None);
         };
-        let Some(current) = monitor.sel else {
-            return Ok(());
-        };
+        Ok(Some((mon, current, direction)))
+    }
+
+    pub(super) fn directional_neighbor(
+        &self,
+        mon: MonitorKey,
+        current: ClientKey,
+        direction: Direction,
+        eligible: impl Fn(ClientKey) -> bool,
+    ) -> Option<ClientKey> {
+        let monitor = self.state.monitors.get(mon)?;
         let bounds = |key| {
             let client = self.state.clients.get(key)?;
             let g = &client.geometry;
@@ -222,13 +221,11 @@ impl Jwm {
                 g.h.saturating_add(border),
             ))
         };
-        let Some(origin) = bounds(current) else {
-            return Ok(());
-        };
+        let origin = bounds(current)?;
         if self.state.clients[current].state.is_fullscreen
             && CONFIG.load().behavior().lock_fullscreen
         {
-            return Ok(());
+            return None;
         }
         let g = &monitor.geometry;
         let screen = Rect::new(g.m_x, g.m_y, g.m_w, g.m_h);
@@ -236,9 +233,29 @@ impl Jwm {
             .get_monitor_stack(mon)
             .iter()
             .copied()
-            .filter(|&key| key != current)
+            .filter(|&key| key != current && eligible(key))
             .filter_map(|key| bounds(key).map(|rect| (key, rect)));
-        if let Some(target) = direction.neighbor(screen, origin, candidates) {
+        direction.neighbor(screen, origin, candidates)
+    }
+
+    /// Scrolling has logical columns, including intentionally offscreen windows.
+    pub(crate) fn focus_direction(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((mon, current, direction)) = self.directional_request(backend, arg)? else {
+            return Ok(());
+        };
+        if self.is_scrolling_layout() {
+            return match direction {
+                Direction::Left => self.scrolling_focus_column(backend, &WMArgEnum::Int(-1)),
+                Direction::Right => self.scrolling_focus_column(backend, &WMArgEnum::Int(1)),
+                Direction::Up => self.scrolling_focus_window(backend, &WMArgEnum::Int(-1)),
+                Direction::Down => self.scrolling_focus_window(backend, &WMArgEnum::Int(1)),
+            };
+        }
+        if let Some(target) = self.directional_neighbor(mon, current, direction, |_| true) {
             self.focus_navigation_target(backend, target)?;
         }
         Ok(())

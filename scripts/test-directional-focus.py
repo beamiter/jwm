@@ -73,12 +73,13 @@ class DirectionalFocus(support.MonitorSwap):
         self.assertEqual([m['num'] for m in self.query('get_monitors') if m['focused']],
                          [self.left])
 
-    def direction(self, transport, direction):
+    def direction(self, transport, direction, *, swap=False):
         if transport == 'keyboard':
-            self.xdo('key', '--clearmodifiers', 'Super_L+' + direction.capitalize())
+            prefix = 'Super_L+Shift_L+' if swap else 'Super_L+'
+            self.xdo('key', '--clearmodifiers', prefix + direction.capitalize())
         else:
             reply = subprocess.run([
-                str(self.tool), 'msg', 'focus_direction', '--args',
+                str(self.tool), 'msg', 'swap_direction' if swap else 'focus_direction', '--args',
                 json.dumps({'direction': direction})], env=self.env,
                 capture_output=True, text=True, timeout=5)
             self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
@@ -134,6 +135,21 @@ class DirectionalFocus(support.MonitorSwap):
             (bottom_left, 'down', bottom_left), (bottom_right, 'down', bottom_right),
         ])
         self.assertEqual({w: self.geometry(w) for w in windows}, geometry)
+        # Exchange physical slots in both axes without moving input focus.
+        for transport in ['keyboard', 'ipc']:
+            self.focus(top_left)
+            for direction, peer, back in [('right', top_right, 'left'),
+                                          ('down', bottom_left, 'up')]:
+                exchanged = {**geometry, top_left: geometry[peer], peer: geometry[top_left]}
+                self.direction(transport, direction, swap=True)
+                self.wait(lambda: {w: self.geometry(w) for w in windows} == exchanged)
+                self.assert_focus(top_left)
+                self.direction(transport, direction, swap=True)
+                self.assert_focus(top_left)
+                self.assertEqual({w: self.geometry(w) for w in windows}, exchanged)
+                self.direction(transport, back, swap=True)
+                self.wait(lambda: {w: self.geometry(w) for w in windows} == geometry)
+                self.assert_focus(top_left)
         state = self.windows()
         self.assertNotEqual(state[inactive]['tags'], state[top_left]['tags'])
         self.assertNotEqual(state[foreign]['monitor'], self.left)
@@ -160,6 +176,22 @@ class DirectionalFocus(support.MonitorSwap):
         self.command('scrolling_consume', {'value': -1})
         self.wait(lambda: len(self.columns()[0]['windows']) == 2)
         first, second = [w['id'] for w in self.columns()[0]['windows']]
+        def strip():
+            return [[w['id'] for w in column['windows']] for column in self.columns()]
+        original = strip()
+        for transport in ['keyboard', 'ipc']:
+            self.focus(first)
+            self.direction(transport, 'down', swap=True)
+            self.wait(lambda: strip() == [[second, first], *original[1:]])
+            self.assert_focus(first)
+            self.direction(transport, 'up', swap=True)
+            self.wait(lambda: strip() == original)
+            self.direction(transport, 'right', swap=True)
+            self.wait(lambda: strip() == [[original[1][0], second], [first], *original[2:]])
+            self.assert_focus(first)
+            self.direction(transport, 'left', swap=True)
+            self.wait(lambda: strip() == original)
+            self.assert_focus(first)
         self.cases([
             (first, 'down', second), (second, 'up', first),
             (first, 'up', first), (second, 'down', second),
@@ -174,6 +206,7 @@ class DirectionalFocus(support.MonitorSwap):
         self.assertEqual(self.wm.returncode, 0)
         print(json.dumps({'backend': self.backend, 'grid_geometry': geometry,
                           'direction_transports': ['Super+arrow', 'jwm-tool'],
+                          'swap_transports': ['Super+Shift+arrow', 'jwm-tool'],
                           'scrolling': 'columns and rows', 'legacy_alt_navigation': 'passed'},
                          sort_keys=True))
 

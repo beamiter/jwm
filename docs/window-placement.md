@@ -750,8 +750,9 @@ Press `Esc` during a tiled drag to cancel before releasing the button.
 The usual shortcuts return when you drop or cancel. Setting
 `behavior.snap_preview = false` hides the cues without changing the drop.
 
-Keyboard `movestack` exchanges and `zoom` promotions briefly outline their
-resulting slots. They retain the usual layout order and focus rules.
+Keyboard `movestack` and [`swap_direction`](keyboard-shortcuts.md#exchange-two-tiles)
+exchanges and `zoom` promotions briefly outline their resulting slots.
+They retain the usual layout order and focus rules.
 
 Newly generated configurations use the spring curve for layout motion:
 

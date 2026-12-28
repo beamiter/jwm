@@ -82,6 +82,35 @@ impl ScrollingState {
             .or_else(|| col.first().copied())
     }
 
+    /// Keep column widths and row counts fixed. Both identities must still
+    /// occupy exactly one slot before either side of the exchange is written.
+    pub(crate) fn swap_focused_tile(&mut self, selected: ClientKey, peer: ClientKey) -> bool {
+        if selected == peer {
+            return false;
+        }
+        let mut from = None;
+        let mut to = None;
+        for (col, column) in self.columns.iter().enumerate() {
+            for (row, &key) in column.iter().enumerate() {
+                if (key == selected && from.replace((col, row)).is_some())
+                    || (key == peer && to.replace((col, row)).is_some())
+                {
+                    return false;
+                }
+            }
+        }
+        let (Some((a, i)), Some((b, j))) = (from, to) else {
+            return false;
+        };
+        self.ensure_column_metadata();
+        self.columns[a][i] = peer;
+        self.columns[b][j] = selected;
+        self.focused_clients[a] = Some(peer);
+        self.focused_clients[b] = Some(selected);
+        self.focused_column = Some(b);
+        true
+    }
+
     pub fn retain_non_empty_columns(&mut self) {
         self.ensure_column_metadata();
 
@@ -1569,6 +1598,26 @@ mod tests {
             assert_eq!(state.column_width_factors, vec![0.7, 1.3]);
             assert_eq!(state.focused_column_index(), Some(1));
             assert_eq!(state.target_for_column(1), Some(b));
+        }
+    }
+
+    #[test]
+    fn directional_swap_rejects_stale_or_ambiguous_slots_without_partial_writes() {
+        let mut keys = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let [a, b, c] = std::array::from_fn(|_| keys.insert(()));
+        for columns in [
+            vec![vec![a, c]],
+            vec![vec![b]],
+            vec![vec![a, b], vec![b, c]],
+            vec![vec![a, a, b]],
+        ] {
+            let mut state = ScrollingState::new();
+            state.columns = columns.clone();
+            assert!(!state.swap_focused_tile(a, b));
+            assert_eq!(state.columns, columns);
+            assert!(state.focused_clients.is_empty());
+            assert!(state.column_width_factors.is_empty());
+            assert!(state.focused_column.is_none());
         }
     }
 

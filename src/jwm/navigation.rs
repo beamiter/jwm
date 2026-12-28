@@ -313,28 +313,84 @@ impl Jwm {
             self.find_previous_tiled_client(selected_client_key)?
         };
 
-        if let Some(target_key) = target_client_key {
-            if selected_client_key != target_key {
-                self.swap_clients_in_monitor(selected_client_key, target_key)?;
-
-                self.arrange(backend, self.state.sel_mon);
-                self.show_layout_exchange(
-                    backend,
-                    selected_client_key,
-                    target_key,
-                    crate::backend::api::LayoutPreviewKind::Swap,
-                );
-                if let Some(mon) = self.state.sel_mon {
-                    self.broadcast_visible_window_states_on_monitor(backend, mon);
-                    self.broadcast_monitor_bar_ipc(backend, mon);
-                }
-
-                self.suppress_mouse_focus_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
-            }
+        if let Some(target_key) = target_client_key.filter(|&key| key != selected_client_key) {
+            self.swap_clients_in_monitor(selected_client_key, target_key)?;
+            self.finish_tile_exchange(backend, selected_client_key, target_key);
         }
-
         Ok(())
+    }
+
+    /// Exchange just the focused tile and its directional peer. Leave focus
+    /// history, floating windows and the other monitor's order untouched.
+    pub(crate) fn swap_direction(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::layout::LayoutEnum;
+        let Some((mon, selected, direction)) = self.directional_request(backend, arg)? else {
+            return Ok(());
+        };
+        let layout = &*self.state.monitors[mon].lt;
+        // A V-stack always recenters its focused client. Monocle and
+        // fullscreen share one slot. Reordering there would be invisible.
+        if !layout.is_tile() || layout.is_monocle() || *layout == LayoutEnum::VSTACK {
+            return Ok(());
+        }
+        let swappable = |key| {
+            self.is_tiled_and_visible(key)
+                && !self.state.clients[key].state.is_fullscreen
+                && !self.state.clients[key].state.is_pip
+                && !self.state.clients[key].state.is_maximize_realized()
+        };
+        if !swappable(selected) {
+            return Ok(());
+        }
+        let scrolling = *layout == LayoutEnum::SCROLLING;
+        let target = if scrolling {
+            self.scrolling_direction_target(direction)
+                .filter(|&key| swappable(key))
+        } else {
+            self.directional_neighbor(mon, selected, direction, swappable)
+        };
+        let Some(peer) = target else { return Ok(()) };
+        let order = self.get_monitor_clients(mon);
+        if !order.contains(&selected) || !order.contains(&peer) {
+            return Ok(());
+        }
+        if scrolling {
+            if !self
+                .scrolling_state_for_monitor_mut(mon)
+                .is_some_and(|strip| strip.swap_focused_tile(selected, peer))
+            {
+                return Ok(());
+            }
+        } else {
+            self.swap_clients_in_monitor(selected, peer)?;
+        }
+        self.finish_tile_exchange(backend, selected, peer);
+        Ok(())
+    }
+
+    fn finish_tile_exchange(
+        &mut self,
+        backend: &mut dyn Backend,
+        selected: ClientKey,
+        peer: ClientKey,
+    ) {
+        self.arrange(backend, self.state.sel_mon);
+        self.show_layout_exchange(
+            backend,
+            selected,
+            peer,
+            crate::backend::api::LayoutPreviewKind::Swap,
+        );
+        if let Some(mon) = self.state.sel_mon {
+            self.broadcast_visible_window_states_on_monitor(backend, mon);
+            self.broadcast_monitor_bar_ipc(backend, mon);
+        }
+        self.suppress_mouse_focus_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
     }
 
     pub(crate) fn is_tiled_and_visible(&self, client_key: ClientKey) -> bool {
@@ -1608,6 +1664,97 @@ mod tile_order_tests {
         let jwm = Jwm::new_with_runtime_backend(&mut backend, "test").expect("test jwm");
         let monitor = jwm.state.monitor_order[0];
         (backend, jwm, monitor)
+    }
+
+    #[test]
+    fn directional_swap_exchanges_only_tiles_without_moving_focus_or_mru() {
+        use crate::core::layout::LayoutEnum;
+        // A wide output can choose a three-column grid for four clients.
+        // Use a square output so B is the rightmost cell on A's row.
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1080, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        jwm.state.monitors[mon].lt = std::rc::Rc::new(LayoutEnum::GRID);
+        let [a, b, c, d] = [1, 2, 3, 4].map(|id| add(&mut jwm, mon, id, false));
+        let floating = add(&mut jwm, mon, 5, true);
+        let hidden = add(&mut jwm, mon, 6, false);
+        jwm.state.clients[hidden].state.is_hidden = true;
+        jwm.focus(&mut backend, Some(a)).unwrap();
+        jwm.arrange(&mut backend, Some(mon));
+        let position = |wm: &Jwm, key: ClientKey| {
+            let g = &wm.state.clients[key].geometry;
+            (g.x, g.y)
+        };
+        let origin = position(&jwm, a);
+        let target = position(&jwm, b);
+        assert!(origin.0 < target.0 && origin.1 == target.1);
+        // Both an overlay and a parked tile would be closer than the peer.
+        for key in [floating, hidden] {
+            let g = &mut jwm.state.clients[key].geometry;
+            g.x = origin.0 + 20;
+            g.y = origin.1;
+        }
+        let order = jwm.get_monitor_clients(mon).to_vec();
+        let stack = jwm.get_monitor_stack(mon).to_vec();
+        for (direction, expected) in [
+            ("left", origin),
+            ("right", target),
+            ("right", target),
+            ("left", origin),
+        ] {
+            jwm.swap_direction(&mut backend, &WMArgEnum::StringVec(vec![direction.into()]))
+                .unwrap();
+            assert_eq!(jwm.get_selected_client_key(), Some(a));
+            assert_eq!(jwm.get_monitor_stack(mon), stack);
+            assert_eq!(position(&jwm, a), expected);
+            assert_eq!(
+                position(&jwm, b),
+                if expected == origin { target } else { origin }
+            );
+            assert_eq!(&jwm.get_monitor_clients(mon)[2..4], &[c, d]);
+        }
+        assert_eq!(jwm.get_monitor_clients(mon), order);
+        assert_eq!(position(&jwm, floating), (origin.0 + 20, origin.1));
+    }
+
+    #[test]
+    fn directional_swap_preserves_ineligible_and_modal_layouts() {
+        use crate::core::layout::LayoutEnum;
+        let (mut backend, mut jwm, mon) = setup();
+        let a = add(&mut jwm, mon, 1, false);
+        let b = add(&mut jwm, mon, 2, false);
+        jwm.state.clients[b].geometry.x = 600;
+        jwm.focus(&mut backend, Some(a)).unwrap();
+        let order = jwm.get_monitor_clients(mon).to_vec();
+        let right = WMArgEnum::StringVec(vec!["right".into()]);
+        for layout in [
+            LayoutEnum::FLOAT,
+            LayoutEnum::FULLSCREEN,
+            LayoutEnum::MONOCLE,
+            LayoutEnum::VSTACK,
+        ] {
+            jwm.state.monitors[mon].lt = std::rc::Rc::new(layout);
+            jwm.swap_direction(&mut backend, &right).unwrap();
+            assert_eq!(jwm.get_monitor_clients(mon), order);
+        }
+        jwm.state.monitors[mon].lt = std::rc::Rc::new(LayoutEnum::TILE);
+        for condition in 0..6 {
+            jwm.state.clients[a].state.is_floating = condition == 0;
+            jwm.state.clients[b].state.is_fullscreen = condition == 1;
+            jwm.state.clients[b].state.tags = if condition == 2 { 2 } else { 1 };
+            jwm.state.clients[b].mon = (condition != 3).then_some(mon);
+            jwm.features.screenshot.active = condition == 4;
+            if condition == 5 {
+                assert!(
+                    jwm.features
+                        .monitor_lock
+                        .lock(jwm.state.monitors[mon].num, (0, 0, 1920, 1080))
+                );
+            }
+            jwm.swap_direction(&mut backend, &right).unwrap();
+            assert_eq!(jwm.get_monitor_clients(mon), order);
+            assert_eq!(jwm.get_selected_client_key(), Some(a));
+        }
     }
 
     #[test]

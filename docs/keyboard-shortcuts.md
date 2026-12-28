@@ -51,6 +51,36 @@ The command accepts `left`, `right`, `up` and `down` over IPC as well.
 jwm-tool msg focus_direction --args '{"direction":"right"}'
 ```
 
+## Exchange two tiles
+
+Press **Super+Shift+Left**, **Super+Shift+Right**, **Super+Shift+Up** or
+**Super+Shift+Down** to exchange the focused tile with a neighbour. Focus
+stays on the window you moved. The action preserves Alt+Tab history, tag
+membership and the current view. It leaves floating windows and other
+monitors alone. A window visible on several tags shares its monitor's tile
+order across those tags.
+
+JWM uses the same directional search as Super+arrow, skipping floating
+windows. There is no wrap at the edge. In scrolling, left and right
+exchange the selected window with the remembered window in the next column.
+Up and down exchange two rows within one column. Each column keeps its
+width and number of windows. Use `scrolling_move_column` to move an entire
+column.
+
+The action has no effect on floating or fullscreen windows, or in the
+Float, Monocle, Fullscreen and V-stack layouts. V-stack always places the
+focused window in the center. Finish any active drag, picker or overview
+before exchanging tiles.
+
+The four directions use a separate `swap_direction` binding group.
+Existing key lists gain only free combinations. A custom binding for this
+action replaces the group without changing the focus shortcuts. For
+example, the IPC equivalent of **Super+Shift+Down** is
+
+```sh
+jwm-tool msg swap_direction --args '{"direction":"down"}'
+```
+
 ## Browse shortcut groups
 
 Click **Windows**, **Workspaces**, **Layouts**, **Apps**, **System** or
