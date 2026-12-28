@@ -425,6 +425,8 @@ fn evaluate_tokens(
                     | Token::Star
                     | Token::Slash
                     | Token::Percent
+                    | Token::PercentOf
+                    | Token::PercentOff
                     | Token::Caret
                     | Token::Call(_)
             )
@@ -1653,6 +1655,8 @@ enum Token {
     Star,
     Slash,
     Percent,
+    PercentOf,
+    PercentOff,
     Caret,
     Open,
     Close,
@@ -1670,6 +1674,9 @@ enum Function {
     Max,
     Sum,
     Avg,
+    Pct,
+    Change,
+    Adjust,
 }
 
 impl Function {
@@ -1685,6 +1692,12 @@ impl Function {
             "最大值" | "最大" => Some(Self::Max),
             "求和" | "总和" | "合计" => Some(Self::Sum),
             "平均值" | "平均" => Some(Self::Avg),
+            "占比" => Some(Self::Pct),
+            "变化率" => Some(Self::Change),
+            "调整" => Some(Self::Adjust),
+            _ if name.eq_ignore_ascii_case("pct") => Some(Self::Pct),
+            _ if name.eq_ignore_ascii_case("change") => Some(Self::Change),
+            _ if name.eq_ignore_ascii_case("adjust") => Some(Self::Adjust),
             _ if name.eq_ignore_ascii_case("sqrt") => Some(Self::Sqrt),
             _ if name.eq_ignore_ascii_case("cbrt") => Some(Self::Cbrt),
             _ if name.eq_ignore_ascii_case("abs") => Some(Self::Abs),
@@ -1711,6 +1724,9 @@ impl Function {
             Self::Max => "max",
             Self::Sum => "sum",
             Self::Avg => "avg",
+            Self::Pct => "pct",
+            Self::Change => "change",
+            Self::Adjust => "adjust",
         }
     }
 
@@ -1725,10 +1741,55 @@ impl Function {
             (Self::Min, [_, _, ..]) => args.iter().copied().reduce(f64::min)?,
             (Self::Max, [_, _, ..]) => args.iter().copied().reduce(f64::max)?,
             (Self::Sum | Self::Avg, [_, _, ..]) => total(args, self == Self::Avg),
+            (Self::Pct, &[part, whole]) => percentage(part, whole)?,
+            (Self::Change, &[before, after]) if before > 0. => {
+                // Subtract first to retain small differences. Opposite signs
+                // can overflow the subtraction even for a modest change.
+                let delta = after - before;
+                if delta.is_finite() {
+                    percentage(delta, before)?
+                } else {
+                    percentage(after, before)? - 100.
+                }
+            }
+            (Self::Adjust, &[base, rate]) => portion(100. + rate, base)?,
             _ => return None,
         };
         value.is_finite().then_some(value)
     }
+}
+
+// Keep 100 in the numerator for small fractions, and in the denominator
+// for products. Change the order only if the intermediate would overflow.
+fn percentage(part: f64, whole: f64) -> Option<f64> {
+    if whole == 0. {
+        return None;
+    }
+    if part == whole {
+        return Some(100.);
+    }
+    let scaled = part * 100.;
+    let value = if scaled.is_finite() {
+        scaled / whole
+    } else {
+        (part / whole) * 100.
+    };
+    (value.is_finite() && (value != 0. || part == 0.)).then_some(value)
+}
+
+fn portion(rate: f64, base: f64) -> Option<f64> {
+    if rate == 100. {
+        return Some(base);
+    }
+    let product = rate * base;
+    let value = if product.is_finite() {
+        product / 100.
+    } else if rate.abs() >= base.abs() {
+        (rate / 100.) * base
+    } else {
+        rate * (base / 100.)
+    };
+    (value.is_finite() && (value != 0. || rate == 0. || base == 0.)).then_some(value)
 }
 
 // Neumaier summation keeps small addends when larger terms cancel.
@@ -1779,14 +1840,14 @@ fn can_start_quantity(text: &str) -> bool {
     let mut chars = text.chars().map(|c| math_char(c).to_ascii_lowercase());
     match chars.next() {
         Some('0'..='9' | '.' | '+' | '-' | '(' | 'π' | 'Π' | '√' | '∛') => true,
-        Some('p') => chars.next() == Some('i'),
+        Some('p') => matches!(chars.next(), Some('i' | 'c')),
         Some('圆') => text.starts_with("圆周率"),
-        // The longest function name has five characters. Check only the
+        // The longest function name has six characters. Check only the
         // prefix, without normalizing an entire application title.
         Some(
             'a' | 'c' | 'f' | 'm' | 'r' | 's' | '平' | '立' | '绝' | '四' | '向' | '最' | '求'
-            | '总' | '合',
-        ) => chars.take(5).any(|c| c == '(' || c.is_whitespace()),
+            | '总' | '合' | '占' | '变' | '调',
+        ) => chars.take(6).any(|c| c == '(' || c.is_whitespace()),
         _ => false,
     }
 }
@@ -1857,7 +1918,25 @@ fn tokenize(normalized: &str) -> Option<(Tokens, usize)> {
             b'-' => Token::Minus,
             b'*' | b'x' => Token::Star,
             b'/' => Token::Slash,
-            b'%' => Token::Percent,
+            b'%' => {
+                // '%' alone remains the binary remainder operator. Match
+                // a whole word so a partially typed suffix cannot be used.
+                let tail = normalized[at + 1..].trim_start();
+                if let Some((word, token)) = [("of", Token::PercentOf), ("off", Token::PercentOff)]
+                    .into_iter()
+                    .find(|(word, _)| {
+                        tail.split_at_checked(word.len())
+                            .is_some_and(|(name, rest)| {
+                                name.eq_ignore_ascii_case(word) && rest.starts_with([' ', '('])
+                            })
+                    })
+                {
+                    at = normalized.len() - tail.len() + word.len();
+                    tokens.push(token);
+                    continue;
+                }
+                Token::Percent
+            }
             b'^' => Token::Caret,
             b'(' => Token::Open,
             b')' => Token::Close,
@@ -1984,7 +2063,13 @@ impl Parser<'_> {
         loop {
             let (binding, right_associative) = match self.tokens.get(self.at) {
                 Some(Token::Plus | Token::Minus) => (1, false),
-                Some(Token::Star | Token::Slash | Token::Percent) => (2, false),
+                Some(
+                    Token::Star
+                    | Token::Slash
+                    | Token::Percent
+                    | Token::PercentOf
+                    | Token::PercentOff,
+                ) => (2, false),
                 Some(Token::Caret) => (3, true),
                 _ => break,
             };
@@ -2006,6 +2091,10 @@ impl Parser<'_> {
                 Token::Slash | Token::Percent if right == 0.0 => return None,
                 Token::Slash => (left / right, "÷"),
                 Token::Percent => (left % right, "%"),
+                Token::PercentOf => (portion(left, right)?, "% of"),
+                Token::PercentOff if (0.0..=100.0).contains(&left) => {
+                    (portion(100. - left, right)?, "% off")
+                }
                 Token::Caret => (left.powf(right), "^"),
                 _ => return None,
             };
@@ -3791,6 +3880,91 @@ mod tests {
         assert_eq!(evaluate("7%4"), Some(3.0));
         assert_eq!(evaluate("1920 * 0.6"), Some(1152.0));
         assert_eq!(evaluate("=1+1"), Some(2.0), "a leading = is allowed");
+    }
+
+    #[test]
+    fn percentages_are_explicit_and_reuse_expressions_steps_and_units() {
+        for (query, expected) in [
+            ("15% of 240", 36.),
+            ("１５％　ＯＦＦ　２４０", 204.),
+            ("15 % off(200 + 40) + 1", 205.),
+            ("(5+10)% of 2^4", 2.4),
+            ("sum(10% of 20, 5% of 40)", 4.),
+            ("200% of 125", 250.),
+            ("-25% of 80", -20.),
+            ("100% off 1e308", 0.),
+            ("pct(30, 200)", 15.),
+            ("占比（３０，２００）", 15.),
+            ("change(80,100)", 25.),
+            ("变化率（１００，８０）", -20.),
+            ("调整（２４０，－１５）", 204.),
+            ("ADJUST(240,15)", 276.),
+            ("100% of 1.7976931348623157e308", f64::MAX),
+            ("50% of 1e308", 5e307),
+            ("pct(1e308,1e308)", 100.),
+            ("change(1e308,-1e308)", -200.),
+            ("7%4", 3.),
+            ("7 % (2+2)", 3.),
+        ] {
+            assert_eq!(evaluate(query), Some(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, parse_query(query), "{query}");
+        }
+        assert_eq!(
+            parse_query("25% of 2 h to min"),
+            QueryMode::Conversion {
+                value: 30.,
+                unit: "min"
+            }
+        );
+        let (answer, details) = parse_for_panel("15% off (200+40)");
+        assert_eq!(answer, QueryMode::Answer(204.));
+        assert_eq!(
+            details.unwrap().lines,
+            ["200 + 40 = 240", "15 % off 240 = 204"]
+        );
+    }
+
+    #[test]
+    fn incomplete_percentages_and_invalid_bases_cannot_activate() {
+        for query in [
+            "15%",
+            "15% of",
+            "15% off",
+            "15% offtopic",
+            "15% o 60",
+            "15%of5",
+            "200 + 10%",
+            "101% off 12",
+            "-1% off 12",
+            "1%0",
+            "pct(1,0)",
+            "pct(1)",
+            "pct(1,2,3)",
+            "change(0,10)",
+            "change(-1,10)",
+            "adjust(1,)",
+            "调整（，１５）",
+            "200% of 1e308",
+            "1e-300% of 1e-300",
+            "pct(1e-300,1e300)",
+            "pct(1e308,0.1)^0",
+        ] {
+            assert!(
+                matches!(parse_query(query), QueryMode::Search(_)),
+                "{query}"
+            );
+            assert!(
+                matches!(
+                    parse_for_panel(&format!("={query}")),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{query}"
+            );
+        }
+        assert!(matches!(
+            parse_query("apps:15% off 200"),
+            QueryMode::Apps(_)
+        ));
     }
 
     #[test]
