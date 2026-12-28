@@ -1,5 +1,7 @@
 use crate::backend::error::BackendError;
-use crate::backend::x11::wm::batch::{BatchCounters, WindowSnapshot};
+use crate::backend::x11::wm::batch::{
+    BatchCounters, MetadataAtoms, REGISTRATION_BATCH_WINDOWS, WindowMetadata, WindowSnapshot,
+};
 use std::collections::HashMap;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -55,38 +57,85 @@ impl X11RequestBatcher {
     }
 }
 
-/// Queue geometry and attributes for every window before collecting any reply.
-/// Individual windows may disappear during registration. Preserve each successful
-/// geometry even when its attributes cannot be read, so metadata can retry.
-pub(crate) fn compositor_window_snapshots<C: Connection>(
+/// Pipeline all registration queries in bounded batches before collecting replies.
+pub(crate) fn compositor_registration_snapshots<C: Connection>(
     conn: &C,
-    windows: impl ExactSizeIterator<Item = u32>,
+    mut windows: impl ExactSizeIterator<Item = u32>,
+    atoms: MetadataAtoms<u32>,
 ) -> Result<HashMap<u32, WindowSnapshot>, BackendError> {
-    let mut cookies = Vec::with_capacity(windows.len());
-    for window in windows {
-        cookies.push((
-            window,
-            conn.get_geometry(window)?,
-            conn.get_window_attributes(window)?,
-        ));
-    }
-    conn.flush()?;
-    let mut snapshots = HashMap::with_capacity(cookies.len());
-    for (window, geometry, attributes) in cookies {
-        // Consume both replies even when the window disappeared between requests.
-        let geometry = geometry.reply();
-        let override_redirect = attributes.reply().ok().map(|reply| reply.override_redirect);
-        match geometry {
-            Ok(reply) => {
-                snapshots.insert(
+    let mut snapshots = HashMap::with_capacity(windows.len());
+    for _ in 0..windows.len().div_ceil(REGISTRATION_BATCH_WINDOWS) {
+        let mut cookies = Vec::with_capacity(windows.len().min(REGISTRATION_BATCH_WINDOWS));
+        for window in windows.by_ref().take(REGISTRATION_BATCH_WINDOWS) {
+            let geometry = conn.get_geometry(window)?;
+            let attributes = conn.get_window_attributes(window)?;
+            let metadata = [
+                conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?,
+                conn.get_property(
+                    false,
                     window,
-                    WindowSnapshot {
-                        geometry: (reply.x, reply.y, reply.width, reply.height),
-                        override_redirect,
-                    },
-                );
+                    atoms.bypass_compositor,
+                    AtomEnum::CARDINAL,
+                    0,
+                    1,
+                )?,
+                conn.get_property(false, window, atoms.frame_extents, AtomEnum::CARDINAL, 0, 4)?,
+                conn.get_property(
+                    false,
+                    window,
+                    atoms.state,
+                    AtomEnum::ATOM,
+                    0,
+                    super::backend::SNAPSHOT_STATE_LIMIT,
+                )?,
+            ];
+            cookies.push((window, geometry, attributes, metadata));
+        }
+        conn.flush()?;
+        for (window, geometry, attributes, metadata) in cookies {
+            let geometry = geometry.reply();
+            let override_redirect = attributes.reply().ok().map(|reply| reply.override_redirect);
+            let [class, bypass, extents, state] = metadata;
+            let metadata = {
+                let class = class.reply().ok().map(|reply| {
+                    if reply.type_ == u32::from(AtomEnum::STRING) && reply.format == 8 {
+                        crate::backend::x11::wm::parse_wm_class(&reply.value).1
+                    } else {
+                        String::new()
+                    }
+                });
+                let bypass_compositor = bypass
+                    .reply()
+                    .ok()
+                    .map(|reply| reply.value32().and_then(|mut words| words.next()));
+                let frame_extents = extents.reply().ok().map(|reply| {
+                    let mut words = reply.value32()?;
+                    Some([words.next()?, words.next()?, words.next()?, words.next()?])
+                });
+                let fullscreen = state
+                    .reply()
+                    .ok()
+                    .map(|reply| super::backend::snapshot_fullscreen(&reply, atoms.fullscreen));
+                WindowMetadata {
+                    class,
+                    bypass_compositor,
+                    frame_extents,
+                    fullscreen,
+                }
+            };
+            match geometry {
+                Ok(reply) => {
+                    snapshots.insert(
+                        window,
+                        WindowSnapshot {
+                            geometry: (reply.x, reply.y, reply.width, reply.height),
+                            override_redirect,
+                            metadata,
+                        },
+                    );
+                }
+                Err(error) => log::debug!("Failed to snapshot window 0x{window:x}: {error}"),
             }
-            Err(error) => log::debug!("Failed to snapshot window 0x{window:x}: {error}"),
         }
     }
     Ok(snapshots)
@@ -331,6 +380,13 @@ mod snapshot_tests {
         let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
         let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
         let root = conn.setup().roots[screen].root;
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let atoms = MetadataAtoms {
+            bypass_compositor: atom(b"_NET_WM_BYPASS_COMPOSITOR"),
+            frame_extents: atom(b"_GTK_FRAME_EXTENTS"),
+            state: atom(b"_NET_WM_STATE"),
+            fullscreen: atom(b"_NET_WM_STATE_FULLSCREEN"),
+        };
         let mut windows = Vec::new();
         for override_redirect in [false, true] {
             let window = conn.generate_id().unwrap();
@@ -360,9 +416,10 @@ mod snapshot_tests {
             .check()
             .unwrap();
         let destroyed = conn.generate_id().unwrap();
-        let snapshots = compositor_window_snapshots(
+        let snapshots = compositor_registration_snapshots(
             &conn,
             [windows[0], destroyed, pixmap, windows[1]].into_iter(),
+            atoms,
         )
         .unwrap();
         assert_eq!(snapshots.len(), 3);
@@ -375,9 +432,91 @@ mod snapshot_tests {
         assert_eq!(snapshots[&pixmap].override_redirect, None);
         assert!(!snapshots.contains_key(&destroyed));
         assert!(
-            compositor_window_snapshots(&conn, std::iter::empty())
+            compositor_registration_snapshots(&conn, std::iter::empty(), atoms)
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use crate::backend::x11::wm::batch::registration_fixture;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    #[test]
+    fn compositor_registration_batches_metadata_with_bounded_state() {
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let atoms = MetadataAtoms {
+            bypass_compositor: atom(b"_NET_WM_BYPASS_COMPOSITOR"),
+            frame_extents: atom(b"_GTK_FRAME_EXTENTS"),
+            state: atom(b"_NET_WM_STATE"),
+            fullscreen: atom(b"_NET_WM_STATE_FULLSCREEN"),
+        };
+        let mut windows = Vec::new();
+        for index in 0..REGISTRATION_BATCH_WINDOWS + 3 {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                2,
+                3,
+                40,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            windows.push(window);
+            registration_fixture::populate(
+                index,
+                super::super::backend::SNAPSHOT_STATE_LIMIT,
+                atoms.fullscreen,
+                |property, ty, data| {
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        window,
+                        atom(property),
+                        atom(ty),
+                        data,
+                    )
+                    .unwrap();
+                },
+                |property, ty, data| {
+                    conn.change_property32(
+                        PropMode::REPLACE,
+                        window,
+                        atom(property),
+                        atom(ty),
+                        data,
+                    )
+                    .unwrap();
+                },
+            );
+        }
+        let snapshots =
+            compositor_registration_snapshots(&conn, windows.iter().copied(), atoms).unwrap();
+        registration_fixture::assert_snapshots(&snapshots, &windows);
+        let pixmap = conn.generate_id().unwrap();
+        conn.create_pixmap(conn.setup().roots[screen].root_depth, pixmap, root, 4, 4)
+            .unwrap()
+            .check()
+            .unwrap();
+        let snapshots =
+            compositor_registration_snapshots(&conn, [pixmap].into_iter(), atoms).unwrap();
+        assert_eq!(
+            snapshots[&pixmap].metadata,
+            WindowMetadata::default(),
+            "transport errors remain eligible for per-field retry"
         );
     }
 }

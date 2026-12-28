@@ -19,7 +19,30 @@ use std::time::{Duration, Instant};
 pub(crate) struct WindowSnapshot {
     pub geometry: (i16, i16, u16, u16),
     pub override_redirect: Option<bool>,
+    pub metadata: WindowMetadata,
 }
+
+/// Only transport failures need a per-window retry. Successful absent or
+/// malformed properties keep the same empty/default value as PropertyOps.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowMetadata {
+    pub class: Option<String>,
+    pub bypass_compositor: Option<Option<u32>>,
+    pub frame_extents: Option<Option<[u32; 4]>>,
+    pub fullscreen: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MetadataAtoms<A> {
+    pub bypass_compositor: A,
+    pub frame_extents: A,
+    pub state: A,
+    pub fullscreen: u32,
+}
+
+/// At most 192 requests and about 550 KiB of bounded property payloads may be
+/// outstanding per registration batch, including each 16 KiB state-list cap.
+pub(crate) const REGISTRATION_BATCH_WINDOWS: usize = 32;
 
 /// Default flush thresholds: flush after 8 queued operations OR 8 ms.
 const DEFAULT_OP_THRESHOLD: u32 = 8;
@@ -219,5 +242,72 @@ mod tests {
         assert_eq!(clone.pending_count(), counters.pending_count());
         clone.on_flushed();
         assert_eq!(counters.pending_count(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod registration_fixture {
+    use super::WindowSnapshot;
+    use std::collections::HashMap;
+
+    /// Both transports exercise the same wire-level properties and defaults.
+    pub(crate) fn populate(
+        index: usize,
+        state_limit: u32,
+        fullscreen: u32,
+        mut bytes: impl FnMut(&[u8], &[u8], &[u8]),
+        mut words: impl FnMut(&[u8], &[u8], &[u32]),
+    ) {
+        match index % 6 {
+            0 => {
+                bytes(b"WM_CLASS", b"STRING", b"Instance\0Cl\xc4ss\0");
+                words(b"_NET_WM_BYPASS_COMPOSITOR", b"CARDINAL", &[2]);
+                words(b"_GTK_FRAME_EXTENTS", b"CARDINAL", &[1, 2, 3, 4]);
+                words(b"_NET_WM_STATE", b"ATOM", &[fullscreen]);
+            }
+            1 => {} // All four optional properties may be absent.
+            2 => {
+                words(b"WM_CLASS", b"CARDINAL", &[7]);
+                bytes(b"_NET_WM_BYPASS_COMPOSITOR", b"STRING", b"2");
+                bytes(b"_GTK_FRAME_EXTENTS", b"CARDINAL", b"bad");
+                words(b"_NET_WM_STATE", b"CARDINAL", &[fullscreen]);
+            }
+            3 => {
+                words(b"_GTK_FRAME_EXTENTS", b"CARDINAL", &[1, 2, 3]);
+                bytes(b"_NET_WM_STATE", b"ATOM", b"bad");
+            }
+            4 | 5 => {
+                let length = state_limit as usize + usize::from(index % 6 == 4);
+                let mut values = vec![0; length];
+                values[length - 1] = fullscreen;
+                if index % 6 == 4 {
+                    values[0] = fullscreen;
+                }
+                words(b"_NET_WM_STATE", b"ATOM", &values);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn assert_snapshots(snapshots: &HashMap<u32, WindowSnapshot>, windows: &[u32]) {
+        assert_eq!(snapshots.len(), windows.len());
+        for (index, window) in windows.iter().enumerate() {
+            let snapshot = &snapshots[window];
+            assert_eq!(snapshot.geometry, (2, 3, 40, 50));
+            let metadata = &snapshot.metadata;
+            assert_eq!(
+                metadata.class.as_deref(),
+                Some(if index % 6 == 0 { "cläss" } else { "" })
+            );
+            assert_eq!(
+                metadata.bypass_compositor,
+                Some((index % 6 == 0).then_some(2))
+            );
+            assert_eq!(
+                metadata.frame_extents,
+                Some((index % 6 == 0).then_some([1, 2, 3, 4]))
+            );
+            assert_eq!(metadata.fullscreen, Some(matches!(index % 6, 0 | 5)));
+        }
     }
 }

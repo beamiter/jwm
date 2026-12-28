@@ -58,6 +58,24 @@ use super::Atoms;
 #[path = "native_loss.rs"]
 mod native_loss;
 
+pub(super) const SNAPSHOT_STATE_LIMIT: u32 = property_ops::MAX_ATOM_LIST_ITEMS;
+
+pub(super) fn snapshot_fullscreen(
+    reply: &x11rb::protocol::xproto::GetPropertyReply,
+    fullscreen: u32,
+) -> bool {
+    let values: Vec<_> = reply.value32().into_iter().flatten().collect();
+    property_ops::decode_net_wm_state_list(
+        reply.type_,
+        u32::from(x11rb::protocol::xproto::AtomEnum::ATOM),
+        reply.format,
+        reply.value_len,
+        reply.bytes_after,
+        &values,
+    )
+    .is_some_and(|states| states.contains(&fullscreen))
+}
+
 pub struct X11rbLoopData<'a> {
     pub backend: &'a mut X11rbBackend,
     pub handler: &'a mut dyn EventHandler,
@@ -321,7 +339,7 @@ impl X11rbBackend {
         x11w: u32,
         win: WindowId,
     ) {
-        self.apply_compositor_window_metadata_with_attributes(compositor, x11w, win, None);
+        self.apply_compositor_window_metadata_with_attributes(compositor, x11w, win, None, None);
     }
 
     fn apply_compositor_window_metadata_with_attributes(
@@ -330,8 +348,12 @@ impl X11rbBackend {
         x11w: u32,
         win: WindowId,
         override_redirect: Option<bool>,
+        metadata: Option<&crate::backend::x11::wm::batch::WindowMetadata>,
     ) {
-        let (_, class) = self.property_ops.get_class(win);
+        let class = metadata
+            .and_then(|value| value.class.as_deref())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(self.property_ops.get_class(win).1));
         if !class.is_empty() {
             compositor.set_window_class(x11w, &class);
         }
@@ -346,13 +368,22 @@ impl X11rbBackend {
         {
             compositor.set_window_override_redirect(x11w, true);
         }
-        if let Some(value) = self.property_ops.get_bypass_compositor(win) {
+        if let Some(value) = metadata
+            .and_then(|value| value.bypass_compositor)
+            .unwrap_or_else(|| self.property_ops.get_bypass_compositor(win))
+        {
             compositor.set_window_bypass_compositor(x11w, value);
         }
-        if let Some([l, r, t, b]) = self.property_ops.get_gtk_frame_extents(win) {
+        if let Some([l, r, t, b]) = metadata
+            .and_then(|value| value.frame_extents)
+            .unwrap_or_else(|| self.property_ops.get_gtk_frame_extents(win))
+        {
             compositor.set_frame_extents(x11w, l, r, t, b);
         }
-        if self.property_ops.is_fullscreen(win) {
+        if metadata
+            .and_then(|value| value.fullscreen)
+            .unwrap_or_else(|| self.property_ops.is_fullscreen(win))
+        {
             compositor.set_window_fullscreen(x11w, true);
         }
     }
@@ -419,9 +450,15 @@ impl X11rbBackend {
             return;
         }
 
-        match crate::backend::x11rb::batch::compositor_window_snapshots(
+        match crate::backend::x11rb::batch::compositor_registration_snapshots(
             &*self.conn,
             windows.iter().map(|&(native, _)| native),
+            crate::backend::x11::wm::batch::MetadataAtoms {
+                bypass_compositor: self.atoms._NET_WM_BYPASS_COMPOSITOR,
+                frame_extents: self.atoms._GTK_FRAME_EXTENTS,
+                state: self.atoms._NET_WM_STATE,
+                fullscreen: self.atoms._NET_WM_STATE_FULLSCREEN,
+            },
         ) {
             Ok(snapshots) => {
                 for (x11w, win) in windows {
@@ -433,6 +470,7 @@ impl X11rbBackend {
                             x11w,
                             win,
                             snapshot.override_redirect,
+                            Some(&snapshot.metadata),
                         );
                     }
                 }

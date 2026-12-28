@@ -10,7 +10,7 @@ must expose the same observable behavior through `backend::api`.
 | Surface | Shared contract / implementation | Transport-specific coverage |
 | --- | --- | --- |
 | Window lifecycle, configure, stacking, EWMH | `x11/wm`, backend API | Existing lifecycle, event-coalescing, property and method-parity tests |
-| Runtime compositor registration | Pipeline every existing window's geometry and attributes before waiting for replies | Both transports preserve independent reply failures and override-redirect metadata in private Xvfb regressions |
+| Runtime compositor registration | Pipeline geometry, attributes and compositor metadata in bounded batches of 32 windows | Both transports preserve independent failures, absent properties, complete state-list checks and override-redirect metadata in private Xvfb regressions |
 | WM startup ownership | Root `SubstructureRedirect` must be accepted before publishing WM properties | X11RB now checks exclusive event-mask claims synchronously, matching XCB |
 | Pointer grabs and capture endpoints | Continuous motion, button press/release coordinates, shared capture policy | The X11RB capture-motion regression now runs automatically on a private Xvfb server |
 | Pointer warping | Root coordinates must actually move the pointer when the capability is advertised | Real-server root-warp round trips for both transports; X11RB no longer inherits a no-op |
@@ -26,16 +26,29 @@ silently inherit a successful no-op. Both implementations destroy temporary
 XFixes regions even when applying the shape fails. They report server rejection
 so the compositor does not cache an unapplied shape as successful.
 
-When enabling compositing at runtime, both transports send geometry and
-attribute queries together for the existing window set. X11RB previously
-waited for each window's attributes during registration, while XCB completed
-a geometry batch before sending the attribute batch. The combined batch
-keeps a successful geometry when attributes fail and preserves the existing
-metadata retry. Windows with failed geometry are skipped independently.
-The regression covers ordinary and override-redirect windows, an absent
-window between valid windows, and a drawable whose geometry succeeds while
-its window attributes fail. This establishes reply handling and request
-ordering in the implementation. Runtime latency still needs measurement.
+When enabling compositing at runtime, both transports pipeline geometry,
+attributes, `WM_CLASS`, `_NET_WM_BYPASS_COMPOSITOR`, `_GTK_FRAME_EXTENTS` and
+`_NET_WM_STATE` before waiting for replies. Each batch contains at most 32
+windows and 192 requests. The existing per-property caps remain in place,
+including 1024 bytes for class and 4096 atoms for state. State payloads are
+decoded and discarded as each batch completes. This replaces four sequential
+metadata reads per window with the bounded pipeline.
+
+A successful geometry remains usable when another reply fails. Only failed
+fields retry through the existing per-window getters. Successfully absent or
+malformed properties retain the getters' default semantics, so missing optional
+metadata does not add another round trip. Both transports reuse the existing
+class and complete state-list decoders and preserve frame-extents parsing. Failed geometry skips
+that window independently, and a batch submission failure retains the
+individual-query fallback. Later property events refresh the live metadata.
+
+The private Xvfb regressions cover normal and override-redirect windows,
+missing windows and drawable-only geometry. The registration metadata test
+crosses a batch boundary and checks Latin-1 classes, absent properties, wrong
+types and formats, short extents, a complete state list exactly at the cap,
+and a truncated list that contains fullscreen in its returned prefix.
+These checks establish protocol behavior. Runtime latency still needs
+measurement.
 
 Protocol mechanics need not be identical. XCB uses native checked requests;
 X11RB can queue ordinary updates and reports asynchronous errors through its

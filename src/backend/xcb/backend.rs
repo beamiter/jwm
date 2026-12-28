@@ -63,7 +63,7 @@ use crate::backend::x11::wm::{
     unclassified_client_message_event, window_changes_from_configure_request_parts,
     window_type_from_atom, with_maximize_atoms, wm_delete_window_message, wm_take_focus_message,
 };
-use crate::backend::xcb::batch::{XcbRequestBatcher, compositor_window_snapshots};
+use crate::backend::xcb::batch::{XcbRequestBatcher, compositor_registration_snapshots};
 use crate::backend::xcb::compositor_protocol::{
     XcbCompositorProtocol, XcbSharedCompositor, XcbSharedCompositorConnection,
     create_shared_compositor_connection,
@@ -1879,7 +1879,19 @@ impl XcbBackend {
             return;
         }
 
-        match compositor_window_snapshots(&self.conn, windows.iter().map(|&(native, _)| native)) {
+        match compositor_registration_snapshots(
+            &self.conn,
+            windows.iter().map(|&(native, _)| native),
+            crate::backend::x11::wm::batch::MetadataAtoms {
+                bypass_compositor: self.atoms.net_wm_bypass_compositor,
+                frame_extents: self.atoms.gtk_frame_extents,
+                state: self.atoms.net_wm_state,
+                fullscreen: self
+                    .atoms
+                    .atom_for_state(NetWmState::Fullscreen)
+                    .resource_id(),
+            },
+        ) {
             Ok(snapshots) => {
                 let mut registered = 0usize;
                 for (x11w, wid) in &windows {
@@ -1891,6 +1903,7 @@ impl XcbBackend {
                             *x11w,
                             *wid,
                             snapshot.override_redirect,
+                            Some(&snapshot.metadata),
                         );
                         registered += 1;
                     }
@@ -1925,7 +1938,7 @@ impl XcbBackend {
         x11w: u32,
         wid: WindowId,
     ) {
-        self.apply_compositor_window_metadata_with_attributes(compositor, x11w, wid, None);
+        self.apply_compositor_window_metadata_with_attributes(compositor, x11w, wid, None, None);
     }
 
     fn apply_compositor_window_metadata_with_attributes(
@@ -1934,8 +1947,12 @@ impl XcbBackend {
         x11w: u32,
         wid: WindowId,
         override_redirect: Option<bool>,
+        metadata: Option<&crate::backend::x11::wm::batch::WindowMetadata>,
     ) {
-        let (_, cls) = self.property_ops.get_class(wid);
+        let cls = metadata
+            .and_then(|value| value.class.as_deref())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(self.property_ops.get_class(wid).1));
         if !cls.is_empty() {
             compositor.set_window_class(x11w, &cls);
         }
@@ -1950,13 +1967,22 @@ impl XcbBackend {
         if override_redirect {
             compositor.set_window_override_redirect(x11w, true);
         }
-        if let Some(value) = self.property_ops.get_bypass_compositor(wid) {
+        if let Some(value) = metadata
+            .and_then(|value| value.bypass_compositor)
+            .unwrap_or_else(|| self.property_ops.get_bypass_compositor(wid))
+        {
             compositor.set_window_bypass_compositor(x11w, value);
         }
-        if let Some([l, r, t, b]) = self.property_ops.get_gtk_frame_extents(wid) {
+        if let Some([l, r, t, b]) = metadata
+            .and_then(|value| value.frame_extents)
+            .unwrap_or_else(|| self.property_ops.get_gtk_frame_extents(wid))
+        {
             compositor.set_frame_extents(x11w, l, r, t, b);
         }
-        if self.property_ops.is_fullscreen(wid) {
+        if metadata
+            .and_then(|value| value.fullscreen)
+            .unwrap_or_else(|| self.property_ops.is_fullscreen(wid))
+        {
             compositor.set_window_fullscreen(x11w, true);
         }
     }
@@ -6540,7 +6566,7 @@ const MAX_U32_PROPERTY_ITEMS: u32 = 4096;
 use crate::backend::ewmh_properties::MAX_ICON_ITEMS_U32;
 use crate::backend::ewmh_properties::MAX_OPAQUE_REGION_ITEMS_U32;
 const MAX_TEXT_PROPERTY_BYTES: u32 = 256 * 1024;
-const MAX_ATOM_LIST_ITEMS: u32 = 4096;
+pub(super) const MAX_ATOM_LIST_ITEMS: u32 = 4096;
 const MAX_PROTOCOL_ATOMS: u32 = 1024;
 const MAX_WM_HINTS_ITEMS: u32 = 20;
 const MAX_WM_NORMAL_HINTS_ITEMS: u32 = 18;
@@ -6593,7 +6619,7 @@ fn decode_wm_state_property(
     .unwrap_or(-1)
 }
 
-fn decode_net_wm_state_flag(
+pub(super) fn decode_net_wm_state_flag(
     actual_type: x::Atom,
     expected_type: x::Atom,
     format: u8,
