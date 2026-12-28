@@ -1,0 +1,46 @@
+name: JWM Remote for iOS
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'tools/phone/**'
+      - 'src/remote/phone_desktop*'
+      - 'src/remote/phone_desktop/**'
+      - '.github/workflows/ios-remote.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-remote-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: ios
+      - name: Run native tests on an available iPhone
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          device="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              if ".iOS-" in runtime:
+                  for device in devices:
+                      if device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          sys.exit(0)
+          sys.exit("No available iPhone simulator")
+          ')"
+          xcodebuild test -project JWMRemote.xcodeproj -scheme JWMRemote \
+            -destination "platform=iOS Simulator,id=$device" \
+            -parallel-testing-enabled NO

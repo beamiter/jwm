@@ -1,0 +1,317 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		014809AC2CA27EA3005F0101 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 014809AC2CA27EA3005F0102 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 014809AC2CA27EA3005F0103;
+			remoteInfo = JWMRemote;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		014809AC2CA27EA3005F0105 /* JWMRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JWMRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		014809AC2CA27EA3005F0106 /* JWMRemoteTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = JWMRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		014809AC2CA27EA3005F0107 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		014809AC2CA27EA3005F0108 /* JWMRemote */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = JWMRemote;
+			sourceTree = "<group>";
+		};
+		014809AC2CA27EA3005F0109 /* JWMRemoteTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = JWMRemoteTests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		014809AC2CA27EA3005F010A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		014809AC2CA27EA3005F010B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		014809AC2CA27EA3005F010C = {
+			isa = PBXGroup;
+			children = (
+				014809AC2CA27EA3005F0108 /* JWMRemote */,
+				014809AC2CA27EA3005F0109 /* JWMRemoteTests */,
+				014809AC2CA27EA3005F0107 /* Info.plist */,
+				014809AC2CA27EA3005F010D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		014809AC2CA27EA3005F010D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				014809AC2CA27EA3005F0105 /* JWMRemote.app */,
+				014809AC2CA27EA3005F0106 /* JWMRemoteTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		014809AC2CA27EA3005F0103 /* JWMRemote */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 014809AC2CA27EA3005F0119 /* Build configuration list for PBXNativeTarget "JWMRemote" */;
+			buildPhases = (
+				014809AC2CA27EA3005F0110 /* Sources */,
+				014809AC2CA27EA3005F010A /* Frameworks */,
+				014809AC2CA27EA3005F010E /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (
+				014809AC2CA27EA3005F0108 /* JWMRemote */,
+			);
+			name = JWMRemote;
+			productName = JWMRemote;
+			productReference = 014809AC2CA27EA3005F0105 /* JWMRemote.app */;
+			productType = "com.apple.product-type.application";
+		};
+		014809AC2CA27EA3005F0104 /* JWMRemoteTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 014809AC2CA27EA3005F011A /* Build configuration list for PBXNativeTarget "JWMRemoteTests" */;
+			buildPhases = (
+				014809AC2CA27EA3005F0111 /* Sources */,
+				014809AC2CA27EA3005F010B /* Frameworks */,
+				014809AC2CA27EA3005F010F /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				014809AC2CA27EA3005F0112 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				014809AC2CA27EA3005F0109 /* JWMRemoteTests */,
+			);
+			name = JWMRemoteTests;
+			productName = JWMRemoteTests;
+			productReference = 014809AC2CA27EA3005F0106 /* JWMRemoteTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		014809AC2CA27EA3005F0102 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					014809AC2CA27EA3005F0103 = {CreatedOnToolsVersion = 16.0; };
+					014809AC2CA27EA3005F0104 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = 014809AC2CA27EA3005F0103;
+					};
+				};
+			};
+			buildConfigurationList = 014809AC2CA27EA3005F011B /* Build configuration list for PBXProject "JWMRemote" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = 014809AC2CA27EA3005F010C;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 014809AC2CA27EA3005F010D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				014809AC2CA27EA3005F0103 /* JWMRemote */,
+				014809AC2CA27EA3005F0104 /* JWMRemoteTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		014809AC2CA27EA3005F010E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		014809AC2CA27EA3005F010F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		014809AC2CA27EA3005F0110 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		014809AC2CA27EA3005F0111 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		014809AC2CA27EA3005F0112 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 014809AC2CA27EA3005F0103 /* JWMRemote */;
+			targetProxy = 014809AC2CA27EA3005F0101 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		014809AC2CA27EA3005F0113 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		014809AC2CA27EA3005F0114 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		014809AC2CA27EA3005F0115 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.jwm.JWMRemote;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+			};
+			name = Debug;
+		};
+		014809AC2CA27EA3005F0116 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.jwm.JWMRemote;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+			};
+			name = Release;
+		};
+		014809AC2CA27EA3005F0117 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = org.jwm.JWMRemoteTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/JWMRemote.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/JWMRemote";
+			};
+			name = Debug;
+		};
+		014809AC2CA27EA3005F0118 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = org.jwm.JWMRemoteTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/JWMRemote.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/JWMRemote";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		014809AC2CA27EA3005F0119 /* Build configuration list for PBXNativeTarget "JWMRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				014809AC2CA27EA3005F0115 /* Debug */,
+				014809AC2CA27EA3005F0116 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		014809AC2CA27EA3005F011A /* Build configuration list for PBXNativeTarget "JWMRemoteTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				014809AC2CA27EA3005F0117 /* Debug */,
+				014809AC2CA27EA3005F0118 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		014809AC2CA27EA3005F011B /* Build configuration list for PBXProject "JWMRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				014809AC2CA27EA3005F0113 /* Debug */,
+				014809AC2CA27EA3005F0114 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 014809AC2CA27EA3005F0102 /* Project object */;
+}

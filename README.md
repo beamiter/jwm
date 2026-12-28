@@ -582,6 +582,10 @@ through sharing, invitations and revocation in Chinese.
 
 ## Control JWM from a phone
 
+The [native iPhone and iPad app](ios/README.md) uses the same desktop
+sharing window and permissions as the phone browser. Build it in Xcode 16
+or later for iOS 17 or later.
+
 On the X11 desktop, open **Remote Control** and press **Ctrl+P**. Choose
 **Trusted Wi-Fi** on the same network or **Internet relay** for mobile data.
 The relay needs a [phone port](docs/remote-control.md#phone-relay). Use

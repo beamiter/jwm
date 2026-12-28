@@ -12,6 +12,10 @@
 
 只想在多台电脑上查看和操作 Anvil、Forge、Ember、Frost、Aether 的终端标签时，请用[五终端手机遥控](terminal-remote.zh-CN.md)。它有独立的 HTTPS 入口和配对权限。
 
+## 在 iPhone 或 iPad 上使用原生客户端
+
+[JWM Remote for iOS](../ios/README.md) 使用下方同一个共享窗口。用 App 内的「扫描二维码」配对，或手动填写 HTTPS 地址。临时连接需要 8 位配对码。中继持久配对会在 App 内保存独立的设备身份，Safari 已保存的配对不会自动导入。已配对的电脑请用 **Add browser** 给 App 签发新邀请。
+
 ## 从桌面发起共享
 
 1. 在电脑上按 **Alt+R**，搜索 **Remote Control**，选择应用并回车。新版 JWM X11 也可用 **Super+R** 或运行 `jwm-remote pick`。打开面板后按 **Ctrl+P**，也可以输入 `phone` 选择 **Share with phone…**。
