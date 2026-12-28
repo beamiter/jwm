@@ -118,6 +118,7 @@ UPDATED_CONFIG_PATHS=()
 SKIP_BAR=false
 SKIP_JWM=false
 SKIP_EVA=false
+FILES_ONLY=false
 REGEN_CONFIG=false
 JOBS=""
 
@@ -140,6 +141,9 @@ usage() {
   --skip-bar                  跳过 bar 安装
   --skip-jwm                  跳过 jwm 和 Eva 编译安装（仅处理 bar）
   --skip-eva                  跳过 Eva 语音助手编译安装（共享协调器仍安装）
+  --files-only                仅更新 /usr/local 下的 Files、索引服务、默认关联工具和桌面入口
+                              保留 JWM、bar、播放器及用户配置，支持 --mode 和 --jobs
+                              不能与 --bar、--skip-jwm 或 --gen-config 同用
   JWM_COMPANION_BINARY=PATH    使用预编译的 jcompaniond，跳过固定版本构建
   单独安装/更新内置壁纸（无需编译）: bash scripts/install-wallpapers.sh
   -h, --help                  显示此帮助信息
@@ -175,6 +179,7 @@ usage() {
   $(basename "$0")                           # 安装 jwm + 官方默认 bar（winit_softbuffer_bar）
   $(basename "$0") --gen-config              # 同上，并按字段变化更新配置
   $(basename "$0") -m debug                  # debug 模式编译安装
+  $(basename "$0") --files-only -j 4         # 单独更新文件管理器，使用 4 个编译任务
   $(basename "$0") -b xcb_bar                # 安装示例 bar（非官方默认）
   $(basename "$0") -b xcb_bar --skip-jwm     # 仅安装该 bar
   $(basename "$0") --gen-config --skip-bar   # 检查并更新配置，不安装 bar
@@ -285,6 +290,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_EVA=true
             shift
             ;;
+        --files-only)
+            FILES_ONLY=true
+            shift
+            ;;
         -h|--help)
             usage
             ;;
@@ -294,6 +303,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$FILES_ONLY" == true ]]; then
+    if [[ "$JWM_BAR_SET_BY_ARGS" == true || "$REGEN_CONFIG" == true || "$SKIP_JWM" == true ]]; then
+        err "--files-only 不能与 --bar、--gen-config 或 --skip-jwm 同用"
+        exit 2
+    fi
+    SKIP_BAR=true
+fi
 
 if [[ "$SKIP_BAR" == false ]] && ! is_valid_bar "$JWM_BAR_NAME"; then
     err "未知的 bar: $JWM_BAR_NAME"
@@ -717,34 +734,50 @@ build_and_install_apps() {
 
 # Files and the native player that restores its media citations have separate locks.
 build_and_install_files() {
+    local files_dir="$PROJECT_ROOT/crates/jwm_files"
+    local files_bin="$JWM_TARGET_DIR/files/$BUILD_MODE"
+    local helper="$files_dir/scripts/jwm-files-default"
+    local desktop="$files_dir/data/org.jwm.Files.desktop"
+    local artifact
     info "构建 JWM Files（$BUILD_MODE 模式）..."
-    if ! pkg-config --exists gtk4 libjpeg; then
-        err "JWM Files 需要 GTK4 和 JPEG 开发库（libgtk-4-dev libjpeg-dev）"
+    if ! pkg-config --exists gtk4 libjpeg 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0; then
+        err "JWM Files 需要 GTK4、JPEG 和 GStreamer 1.20 或更新版本的开发库（libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev）"
         return 1
     fi
-    if ! pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0 \
+    if [[ "$FILES_ONLY" == false ]] && ! pkg-config --exists \
         gstreamer-gl-egl-1.0 gstreamer-gl-x11-1.0 gstreamer-gl-wayland-1.0 gtk4-x11 gtk4-wayland; then
         err "JWM Video 需要 GTK4 和 GStreamer 1.20 或更新版本的开发库（libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev）"
         return 1
     fi
-    cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_files/Cargo.toml" \
+    cargo build --locked --manifest-path "$files_dir/Cargo.toml" \
         --target-dir "$JWM_TARGET_DIR/files" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bins
-    info "构建知识库视频播放器 jwm-video（$BUILD_MODE 模式）..."
-    cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_video/Cargo.toml" \
-        --target-dir "$JWM_TARGET_DIR/content-media" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bin jwm-video
-    local profile=release
-    [[ "$BUILD_MODE" == release ]] || profile=debug
-    install_system_binary "$JWM_TARGET_DIR/content-media/$profile/jwm-video" /usr/local/bin
-    install_system_binary "$JWM_TARGET_DIR/files/$profile/jwm-files" /usr/local/bin
-    install_system_binary "$JWM_TARGET_DIR/files/$profile/jwm-contentd" /usr/local/bin
-    install_system_binary "$PROJECT_ROOT/crates/jwm_files/scripts/jwm-files-default" /usr/local/bin
-    sudo install -Dm644 "$PROJECT_ROOT/crates/jwm_files/data/org.jwm.Files.desktop" \
-        /usr/local/share/applications/org.jwm.Files.desktop
+    # Check the whole Files payload before replacing the first executable.
+    for artifact in "$files_bin/jwm-files" "$files_bin/jwm-contentd" "$helper"; do
+        if [[ ! -f "$artifact" || ! -x "$artifact" ]]; then
+            err "Files 安装文件缺失或不可执行: $artifact"
+            return 1
+        fi
+    done
+    if [[ ! -f "$desktop" || ! -r "$desktop" ]]; then
+        err "Files 桌面入口缺失或不可读: $desktop"
+        return 1
+    fi
+    if [[ "$FILES_ONLY" == false ]]; then
+        info "构建知识库视频播放器 jwm-video（$BUILD_MODE 模式）..."
+        cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_video/Cargo.toml" \
+            --target-dir "$JWM_TARGET_DIR/content-media" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bin jwm-video
+        install_system_binary "$JWM_TARGET_DIR/content-media/$BUILD_MODE/jwm-video" /usr/local/bin
+        ok "原生 Video 已安装"
+    fi
+    install_system_binary "$files_bin/jwm-files" /usr/local/bin
+    install_system_binary "$files_bin/jwm-contentd" /usr/local/bin
+    install_system_binary "$helper" /usr/local/bin
+    sudo install -Dm644 "$desktop" /usr/local/share/applications/org.jwm.Files.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
         sudo update-desktop-database /usr/local/share/applications || \
             warn "Files 已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"
     fi
-    ok "JWM Files、索引服务和原生 Video 已安装。已打开的 Files 窗口请关闭后重新打开"
+    ok "JWM Files、索引服务和桌面入口已安装。请关闭所有已打开的 Files 窗口后重新打开"
 }
 
 # Build with the main installer's profile/cache, then delegate user files and
@@ -1229,6 +1262,16 @@ show_jwm_tool_help() {
 # ============================================================
 # 主流程
 # ============================================================
+if [[ "$FILES_ONLY" == true ]]; then
+    cd "$PROJECT_ROOT"
+    build_and_install_files
+    # Keep per-user commands intact in this targeted update.
+    if command -v jwm-files >/dev/null && [[ ! $(command -v jwm-files) -ef /usr/local/bin/jwm-files ]]; then
+        warn "PATH 优先命中了其他版本。可直接运行 /usr/local/bin/jwm-files 使用本次安装的版本"
+    fi
+    exit 0
+fi
+
 echo ""
 info "========================================="
 info " JWM 安装脚本"

@@ -110,6 +110,7 @@ for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shel
     [[ $SCENARIO != player-missing || $binary != jwm-player ]] || continue
     [[ $SCENARIO != apps-missing || $binary != jwm-image-viewer ]] || continue
     [[ $SCENARIO != files-missing || $binary != jwm-files ]] || continue
+    [[ $SCENARIO != contentd-missing || $binary != jwm-contentd ]] || continue
     [[ $SCENARIO != video-missing || $binary != jwm-video ]] || continue
     printf '#!/bin/sh\nexit 0\n' > "$target/$profile/$binary"
     chmod +x "$target/$profile/$binary"
@@ -149,7 +150,8 @@ if [[ ( $SCENARIO == eva-deps-failure || $SCENARIO == eva-skip ) && $* == *libpu
 if [[ $SCENARIO == apps-deps-failure && $* == *pangocairo* ]]; then exit 1; fi
 if [[ $SCENARIO == clock-no-icu && $* == *icu-i18n* ]]; then exit 1; fi
 if [[ $SCENARIO == files-deps-failure && $* == *gtk4* ]]; then exit 1; fi
-if [[ $SCENARIO == video-deps-failure && $* == *gstreamer* ]]; then exit 1; fi
+if [[ $SCENARIO == video-deps-failure && $* == *gstreamer-gl* ]]; then exit 1; fi
+if [[ $SCENARIO == files-gst-missing && $* == *gstreamer-app* ]]; then exit 1; fi
 if [[ $SCENARIO == relm-old-gtk ]]; then
     case "$*" in
         '--atleast-version=4.14 gtk4') exit 1 ;;
@@ -492,6 +494,58 @@ PATH="$TEST_ROOT/bin:$PATH" HOME="$CASE_DIR/home" CARGO_HOME="$CASE_DIR/home/.ca
 for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
     [[ $(cat "$CASE_DIR/home/.cargo/bin/$binary") == "old $binary" ]] || fail "--skip-jwm removed $binary"
 done
+
+# A Files update must work from outside the repo, even when the configured
+# bar or the separate native Video stack is unavailable.
+check_files_only() (
+    local scenario=$1 mode=$2 target=$3 expected=$4 status=0
+    local resolved=$target
+    [[ $resolved == /* ]] || resolved="$REPO/$target"
+    export CASE_DIR="$TEST_ROOT/files-only-$scenario-$mode" SCENARIO=$scenario
+    export HOME="$CASE_DIR/home" CARGO_TARGET_DIR="$target" JWM_BAR_NAME=not-a-bar
+    export PATH="$TEST_ROOT/bin:$HOME/.cargo/bin:$TEST_HOST_PATH" CARGO_HOME="$HOME/.cargo"
+    export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+    mkdir -p "$CARGO_HOME/bin"
+    printf 'keep personal Files\n' > "$CARGO_HOME/bin/jwm-files"
+    chmod +x "$CARGO_HOME/bin/jwm-files"
+    cd "$CASE_DIR"
+    bash "$REPO/scripts/install-jwm.sh" --files-only --mode "$mode" -j 3 > output.log 2>&1 || status=$?
+    [[ $status == "$expected" ]] || fail "files-only $scenario returned $status, expected $expected"
+    [[ $(cat "$CARGO_HOME/bin/jwm-files") == 'keep personal Files' ]] || fail 'Files update removed personal command'
+    [[ ! -e $XDG_CONFIG_HOME && ! -e $XDG_DATA_HOME && ! -e eva.log && ! -e eva-systemctl.log ]] ||
+        fail 'Files update touched configuration, desktop defaults or services'
+    if [[ $scenario == files-deps-failure || $scenario == files-gst-missing ]]; then
+        [[ ! -e cargo.log && ! -e system.log ]] || fail 'missing Files dependencies did not stop before build'
+        exit 0
+    fi
+    local release=''
+    [[ $mode != release ]] || release=' <--release>'
+    [[ $(cat cargo.log) == "build <--locked> <--manifest-path> <$REPO/crates/jwm_files/Cargo.toml> <--target-dir> <$resolved/files>$release <-j> <3> <--bins>" ]] ||
+        fail 'Files update built unrelated targets or lost profile, jobs or cache'
+    if [[ $expected == 0 ]]; then
+        grep -Fq 'PATH 优先' output.log || fail 'Files update did not report the personal override'
+        cat > expected.log <<EOF
+install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/
+install -m755 $resolved/files/$mode/jwm-contentd /usr/local/bin/
+install -m755 $REPO/crates/jwm_files/scripts/jwm-files-default /usr/local/bin/
+install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.desktop /usr/local/share/applications/org.jwm.Files.desktop
+EOF
+        sed '/^update-desktop-database \/usr\/local\/share\/applications$/d' system.log |
+            diff -u expected.log - || fail 'Files update changed unexpected system files'
+    elif [[ $scenario == files-install-failure ]]; then
+        [[ $(wc -l < system.log) == 1 ]] || fail 'Files install continued after the first failure'
+    else
+        [[ ! -e system.log ]] || fail 'Files update started replacing binaries before the build and payload checks passed'
+    fi
+)
+check_files_only success release 'Files only target' 0
+check_files_only video-deps-failure debug "$TEST_ROOT/absolute Files only" 0
+check_files_only files-deps-failure debug 'Files missing GTK only' 1
+check_files_only files-gst-missing release 'Files missing GStreamer only' 1
+check_files_only files-failure debug 'Files only build error' 101
+check_files_only contentd-missing release 'Files incomplete payload' 1
+check_files_only files-install-failure debug 'Files only write error' 73
+
 # Reject malformed input before any build, installation or config generation.
 check_invalid_args() {
     local status=0
@@ -506,6 +560,9 @@ check_invalid_args() {
 }
 invalid_index=0
 check_invalid_args --unknown
+check_invalid_args --files-only --gen-config
+check_invalid_args --skip-jwm --files-only
+check_invalid_args --files-only -b xcb_bar
 JWM_BAR_NAME=not-a-bar check_invalid_args --skip-jwm
 for option in --mode -m --bar -b --jobs -j; do
     check_invalid_args "$option"

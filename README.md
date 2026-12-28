@@ -232,6 +232,13 @@ files and prints the commands to enable the service after login. Use `--skip-eva
 `--skip-jwm` for a bar-only installation. Eva can also be updated independently
 with `bash scripts/install-eva.sh`; see [Eva setup](eva/README.md).
 
+To update the file manager independently, run
+`./scripts/install-jwm.sh --files-only`. This builds and installs
+`jwm-files`, `jwm-contentd`, the `jwm-files-default` helper and the Files
+desktop entry under `/usr/local`. It leaves JWM, the bar, Eva, Video, user
+configuration and directory associations alone. Close all Files windows
+and reopen Files to use the updated program. See [Files installation](docs/file-workspace.md#installation-and-application-menu-launcher).
+
 The source installer includes native **JWM Notes** (`jwm-notes`) and
 **JWM Image Viewer** (`jwm-image-viewer`). Both share the sidebars' Cairo/Pango
 self-drawn GUI route, with native X11/Wayland windows and no GTK dependency.

@@ -324,11 +324,23 @@ results even if the old provider call ignores cancellation. See the document act
 
 ### Installation and application menu launcher
 
-The full source installer `bash scripts/install-jwm.sh` builds the independent
-Files crate and installs `jwm-files`, `jwm-files-default`, and
-`org.jwm.Files.desktop`. The release bundle also includes all three files and
-manages their upgrade, rollback and removal with its other payloads. Building
-Files needs GTK4 and libjpeg development libraries. The default-handler helper
+The full source installer `bash scripts/install-jwm.sh` includes Files and
+the native Video player. To update Files alone from this checkout, run
+
+```sh
+./scripts/install-jwm.sh --files-only
+```
+
+Both paths install `jwm-files`, the `jwm-contentd` index service and
+`jwm-files-default` into `/usr/local/bin`, plus `org.jwm.Files.desktop`
+into `/usr/local/share/applications`. The targeted update supports
+`--mode debug`, `--jobs N` and `CARGO_TARGET_DIR`. It leaves the current
+Video player, window manager, bar, session services, user overrides and
+directory associations in place. Close all Files windows before relaunching
+so an existing process cannot handle the request with the previous version.
+
+Building Files needs GTK4, libjpeg and GStreamer 1.20 or newer with the
+app and video development libraries. The default-handler helper
 uses Python 3 and GIO's `gio` command. See [packaging](../packaging/README.md)
 for the supported installation entry points and release lifecycle.
 
@@ -338,13 +350,14 @@ PATH uses its existing system directory handler. The application menu launcher
 uses `jwm-files -- %f` for one local directory.
 
 For an independent per-user installation from this checkout, build and install
-all three components. The following assumes `$HOME/.local/bin` is on the
+the same components. The following assumes `$HOME/.local/bin` is on the
 desktop session's PATH:
 
 ```sh
 cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml \
   --target-dir crates/jwm_files/target
 install -Dm755 crates/jwm_files/target/release/jwm-files "$HOME/.local/bin/jwm-files"
+install -Dm755 crates/jwm_files/target/release/jwm-contentd "$HOME/.local/bin/jwm-contentd"
 install -Dm755 crates/jwm_files/scripts/jwm-files-default "$HOME/.local/bin/jwm-files-default"
 install -Dm644 crates/jwm_files/data/org.jwm.Files.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop"
