@@ -303,6 +303,71 @@ pub fn contains_pointer(rect: BarPlacement, x: i32, y: i32) -> bool {
         && i64::from(y) < i64::from(rect.y) + i64::from(rect.height)
 }
 
+/// Logical sizing for the left rail. Keep the launcher and page control
+/// reachable before spending the remaining rows on shortcuts. Expanding
+/// Agents borrows one workspace row without moving the disclosure button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LauncherLayout {
+    pub size: f64,
+    pub shortcuts: usize,
+    pub agents: bool,
+    pub workspaces: std::ops::Range<usize>,
+    pub page_size: usize,
+    pub next: Option<usize>,
+}
+
+impl LauncherLayout {
+    pub const GAP: f64 = 6.0;
+    pub const INSET: f64 = 10.0;
+    pub const SECTION: f64 = 12.0;
+
+    pub fn fit(
+        width: f64,
+        height: f64,
+        shortcuts: usize,
+        agents: Option<bool>,
+        count: usize,
+        active: usize,
+    ) -> Self {
+        let available = (height - 2.0 * (Self::INSET + Self::SECTION) + Self::GAP).max(0.0);
+        // Balance the pages (e.g. 3+3+3 rather than 4+4+1).
+        let balanced = |limit: usize| {
+            let pages = count.div_ceil(limit.max(1)).max(1);
+            count.div_ceil(pages)
+        };
+        let rows = balanced(4);
+        let ideal = shortcuts + usize::from(agents.is_some()) + rows + 1;
+        let size = (available / ideal as f64 - Self::GAP)
+            .floor()
+            .clamp(32.0, 44.0)
+            .min((width - 12.0).max(1.0));
+        let slots = (available / (size + Self::GAP)) as usize;
+        let body = slots.saturating_sub(1);
+        // When space is tight, retain the application picker and up to
+        // two workspace rows. With only the footer it advances one at a time.
+        let show_agents = agents.is_some() && body >= 6;
+        let reserved = usize::from(show_agents) + rows.min(2);
+        let shortcuts = shortcuts.min(body.saturating_sub(reserved).max(body.min(1)));
+        let agent_rows = if show_agents {
+            1 + usize::from(agents == Some(true))
+        } else {
+            0
+        };
+        let capacity = body.saturating_sub(shortcuts + agent_rows).min(rows);
+        let page_size = balanced(capacity).max(1);
+        let start = active.min(count.saturating_sub(1)) / page_size * page_size;
+        let end = (start + page_size).min(count);
+        Self {
+            size,
+            shortcuts,
+            agents: show_agents,
+            workspaces: start..end.min(start + capacity),
+            page_size,
+            next: (count > capacity).then_some(if end == count { 0 } else { end }),
+        }
+    }
+}
+
 /// Combined clearance for the header and Dock on a full-height desktop.
 /// Shared by the vertical panels and the compositor's list sizing.
 pub const VERTICAL_CLEARANCE: u32 = 144;
@@ -360,6 +425,35 @@ pub fn panel_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_keeps_active_and_wraps_even_when_only_the_footer_fits() {
+        for height in [61., 96., 155., 215., 310., 440., 548., 640., 800.] {
+            for count in 1..=crate::MAX_MODEL_TAGS {
+                for agents in [None, Some(false), Some(true)] {
+                    let mut active = 0;
+                    let mut seen = vec![false; count];
+                    for _ in 0..count {
+                        let layout = LauncherLayout::fit(66., height, 6, agents, count, active);
+                        if !layout.workspaces.is_empty() {
+                            assert!(layout.workspaces.contains(&active));
+                        }
+                        for index in layout.workspaces {
+                            seen[index] = true;
+                        }
+                        let Some(next) = layout.next else { break };
+                        seen[next] = true;
+                        active = next;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(active, 0);
+                    assert!(seen.iter().all(|&s| s), "{height} {count} {agents:?}");
+                }
+            }
+        }
+    }
+
     fn immediate_config() -> EdgeShellConfig {
         EdgeShellConfig {
             reveal_delay_ms: 0,

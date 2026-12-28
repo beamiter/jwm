@@ -319,7 +319,7 @@ impl Drop for EdgeShell {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Hit {
     pub(crate) rect: [f64; 4],
     pub(crate) action: Action,
@@ -330,6 +330,41 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
+    /// Several controls open the same page. Keep the physical target and
+    /// slider identity, but let provider readings change during a gesture.
+    pub(crate) fn same_control(&self, other: &Self) -> bool {
+        self.enabled
+            && other.enabled
+            && self.rect == other.rect
+            && self.action == other.action
+            && self.slider == other.slider
+    }
+
+    pub(crate) fn scroll_action(&self, snapshot: &BarSnapshot, step: i32) -> Option<UserAction> {
+        if !self.enabled || step == 0 {
+            return None;
+        }
+        if let Some((audio, ..)) = self.slider {
+            return Some(if audio {
+                UserAction::AdjustVolume(step)
+            } else {
+                UserAction::AdjustBrightness(step)
+            });
+        }
+        let Action::Model(UserAction::ViewTagOn { monitor, .. }) = self.action else {
+            return None;
+        };
+        if snapshot.monitor != monitor || snapshot.tags.len() < 2 {
+            return None;
+        }
+        let tags = snapshot.view().header_tags();
+        let nav = xbar_core::controls::WorkspaceNavigation::new(&tags, snapshot.active_tag)?;
+        Some(UserAction::ViewTagOn {
+            tag: if step > 0 { nav.previous } else { nav.next },
+            monitor,
+        })
+    }
+
     fn diagnostic(&self) -> serde_json::Value {
         let mut value =
             serde_json::json!({"rect":self.rect,"kind":"control","enabled":self.enabled});
@@ -436,6 +471,16 @@ impl Panel {
         // Keep the old immediate reveal until the user's motion preference
         // arrives. Standalone themes deliberately opt out of this feed.
         tokens.map_or(0, |t| t.motion_ms)
+    }
+
+    /// A repaint can move, replace or disable a target during a gesture.
+    /// A live level change alone must not interrupt a slider drag.
+    pub(crate) fn validate_press(&mut self) {
+        if let Some(pressed) = &self.pressed
+            && !self.hits.iter().any(|hit| hit.same_control(pressed))
+        {
+            self.pressed = None;
+        }
     }
 
     fn local(&self, x: i16, y: i16) -> (f64, f64) {
@@ -1476,6 +1521,8 @@ impl Host {
                         self.panels[index].pressed = hit.clone();
                         if self.panels[index].edge == BarEdge::Bottom {
                             self.panels[index].dock.pointer(None, now);
+                        }
+                        if hit.is_some() {
                             self.paint(index)?;
                         }
                         if let Some(hit) = hit
@@ -1485,28 +1532,28 @@ impl Host {
                         }
                     } else if let Some(hit) = hit
                         && matches!(e.detail, 4 | 5)
-                        && let Some((audio, _, _)) = hit.slider
+                        && let Some(snapshot) = self.snapshot.as_ref()
+                        && let Some(action) =
+                            hit.scroll_action(snapshot, if e.detail == 4 { 5 } else { -5 })
                     {
-                        self.send(Action::Model(if audio {
-                            UserAction::AdjustVolume(if e.detail == 4 { 5 } else { -5 })
-                        } else {
-                            UserAction::AdjustBrightness(if e.detail == 4 { 5 } else { -5 })
-                        }));
+                        self.send(Action::Model(action));
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
                     let pressed = self.panels[index].pressed.take();
                     let (x, y) = self.panels[index].local(e.event_x, e.event_y);
-                    if self.panels[index].edge == BarEdge::Bottom {
+                    if pressed.is_some() {
                         self.paint(index)?;
                     }
                     if let Some(pressed) = pressed
+                        && window == self.panels[index].window
+                        && self.panels[index].reveal.visible()
                         && pressed.slider.is_none()
                         && let Some(hit) = self.panels[index]
                             .hits
                             .iter()
                             .find(|hit| hit.contains(x, y))
-                        && hit.action == pressed.action
+                        && hit.same_control(&pressed)
                     {
                         if pressed.action == Action::HidePanel {
                             let panel = &mut self.panels[index];
@@ -1855,6 +1902,7 @@ impl Host {
         }
         drop(ctx);
         if previous_hits != panel.hits {
+            panel.validate_press();
             let controls: Vec<_> = panel.hits.iter().map(Hit::diagnostic).collect();
             let property = self
                 .conn
