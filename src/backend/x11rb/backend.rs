@@ -3688,6 +3688,7 @@ mod event_source {
     use crate::backend::x11::wm::managed_unmap::{ManagedUnmapDisposition, SharedManagedUnmaps};
     use crate::backend::x11::wm::map_notify::{MapNotification, MapNotifications};
     use crate::backend::x11::wm::pointer_motion::coalesce_pointer_motion;
+    use crate::backend::x11::wm::title_updates::{TitleUpdates, title_key};
     use crate::backend::x11::wm::{
         ClientMessageAtoms, ClientMessageKind, PropertyKindAtoms, ProtocolErrorClass,
         classify_client_message, expand_net_wm_state_requests, forwards_property_notify,
@@ -3798,6 +3799,7 @@ mod event_source {
         pointer_drain: Arc<PointerEventDrain>,
         key_repeat: ClassicKeyRepeat,
         map_notifications: MapNotifications,
+        title_updates: TitleUpdates<(BackendEvent, bool)>,
         // Events produced beyond the single one returned by map_event (e.g. a
         // _NET_WM_STATE ClientMessage carrying two state atoms). Drained first.
         // The bool retains a raw motion's left-button bit across before_sleep
@@ -3828,6 +3830,7 @@ mod event_source {
                 pointer_drain,
                 key_repeat: ClassicKeyRepeat::default(),
                 map_notifications: MapNotifications::new(root_x11),
+                title_updates: TitleUpdates::default(),
                 pending: VecDeque::new(),
                 wake_token: None,
             }
@@ -4235,26 +4238,59 @@ mod event_source {
             &mut self,
             raw_attempts_remaining: &mut usize,
         ) -> Result<X11BoundedPoll<(BackendEvent, bool)>, ConnectionError> {
-            if let Some(ev) = self.pending.pop_front() {
-                return Ok(X11BoundedPoll::Event(ev));
+            if let Some(event) = self.pending.pop_front() {
+                self.ids.remember_mapped_lifecycle(&event.0);
+                return Ok(X11BoundedPoll::Event(event));
             }
 
-            poll_mapped_event_with_budget(raw_attempts_remaining, || {
-                let Some(event) = self.ids.poll_resize_safe_raw(self.conn.as_ref())? else {
-                    return Ok(X11RawPoll::Empty);
-                };
-                let left_button_held = matches!(
-                    &event,
-                    XEvent::MotionNotify(motion) if motion.state.bits() & (1 << 8) != 0
-                );
-                Ok(match self.map_event(event) {
-                    Some(event) => {
-                        self.ids.remember_mapped_lifecycle(&event);
-                        X11RawPoll::Event((event, left_button_held))
-                    }
-                    None => X11RawPoll::Ignored,
-                })
-            })
+            let result = poll_mapped_event_with_budget(
+                raw_attempts_remaining,
+                || -> Result<X11RawPoll<(BackendEvent, bool)>, ConnectionError> {
+                    let Some(event) = self.ids.poll_resize_safe_raw(self.conn.as_ref())? else {
+                        return Ok(X11RawPoll::Empty);
+                    };
+                    let key = match &event {
+                        XEvent::PropertyNotify(event) => title_key(
+                            event.window,
+                            event.atom,
+                            event.state == xproto::Property::NEW_VALUE,
+                            event.response_type & 0x80 != 0,
+                            self.atoms._NET_WM_NAME,
+                            u32::from(xproto::AtomEnum::WM_NAME),
+                        ),
+                        _ => None,
+                    };
+                    let left_button_held = matches!(
+                        &event,
+                        XEvent::MotionNotify(motion) if motion.state.bits() & (1 << 8) != 0
+                    );
+                    let event = self.map_event(event).map(|event| (event, left_button_held));
+                    let [previous, current] = self.title_updates.push(event, key);
+                    Ok(match (previous, current) {
+                        (Some(previous), Some(current)) => {
+                            // Preserve lifecycle/ClientMessage order, including a
+                            // secondary event already queued by map_event.
+                            self.ids.remember_mapped_lifecycle(&current.0);
+                            self.pending.push_front(current);
+                            X11RawPoll::Event(previous)
+                        }
+                        (Some(event), None) | (None, Some(event)) => X11RawPoll::Event(event),
+                        (None, None) => X11RawPoll::Ignored,
+                    })
+                },
+            )?;
+            let result = match result {
+                X11BoundedPoll::Empty | X11BoundedPoll::BudgetExhausted => self
+                    .title_updates
+                    .finish()
+                    .map(X11BoundedPoll::Event)
+                    .unwrap_or(result),
+                _ => result,
+            };
+            if let X11BoundedPoll::Event((event, _)) = &result {
+                self.ids.remember_mapped_lifecycle(event);
+            }
+            Ok(result)
         }
 
         fn prefetch_before_sleep(&mut self) -> Result<bool, ConnectionError> {
@@ -4333,8 +4369,18 @@ mod event_source {
                                 if let Some(m) = pending_motion.take() {
                                     callback(m, &mut ());
                                 }
+                                let lifecycle = matches!(
+                                    event,
+                                    BackendEvent::WindowCreated(_)
+                                        | BackendEvent::WindowMapped(_)
+                                        | BackendEvent::WindowDestroyed(_)
+                                        | BackendEvent::WindowUnmapped { .. }
+                                        | BackendEvent::WindowManagerUnmapped { .. }
+                                );
                                 callback(event, &mut ());
-                                self.ids.finish_mapped_lifecycle();
+                                if lifecycle {
+                                    self.ids.finish_mapped_lifecycle();
+                                }
                             }
                         }
                     }
@@ -4535,6 +4581,124 @@ mod event_source {
         use crate::backend::api::PropertyKind;
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[test]
+        fn native_title_notifications_preserve_refresh_boundaries() {
+            use super::super::ids::X11IdRegistry;
+            use super::{Atoms, BackendEvent, PointerEventDrain, X11EventSource};
+            use std::sync::Arc;
+            use x11rb::{
+                connection::Connection, protocol::xproto::ConnectionExt,
+                wrapper::ConnectionExt as _,
+            };
+            let server = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+            let (connection, screen) = x11rb::connect(Some(server.name())).unwrap();
+            let conn = Arc::new(connection);
+            let root = conn.setup().roots[screen].root;
+            let atoms = Atoms::new(&*conn).unwrap().reply().unwrap();
+            let title = atoms._NET_WM_NAME;
+            let utf8 = atoms.UTF8_STRING;
+            conn.change_window_attributes(
+                root,
+                &xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(xproto::EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let windows = [conn.generate_id().unwrap(), conn.generate_id().unwrap()];
+            for window in windows {
+                conn.create_window(
+                    0,
+                    window,
+                    root,
+                    0,
+                    0,
+                    40,
+                    50,
+                    0,
+                    xproto::WindowClass::INPUT_OUTPUT,
+                    0,
+                    &xproto::CreateWindowAux::new().event_mask(xproto::EventMask::PROPERTY_CHANGE),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            }
+            let window = windows[0];
+            for index in 0..20 {
+                conn.change_property8(
+                    xproto::PropMode::REPLACE,
+                    window,
+                    title,
+                    utf8,
+                    format!("terminal-{index}").as_bytes(),
+                )
+                .unwrap();
+            }
+            conn.get_input_focus().unwrap().reply().unwrap();
+            let ids = X11IdRegistry::new(1);
+            let source = X11EventSource::new(
+                conn.clone(),
+                atoms,
+                root,
+                Arc::new(AtomicU32::new(0)),
+                ids.clone(),
+                Default::default(),
+                Arc::new(PointerEventDrain::default()),
+            );
+            let mut event_loop = calloop::EventLoop::<Vec<Vec<u8>>>::try_new().unwrap();
+            let read = conn.clone();
+            let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let observed_order = order.clone();
+            event_loop
+                .handle()
+                .insert_source(source, move |event, _, values| {
+                    if let BackendEvent::PropertyChanged { window, kind } = event {
+                        let native = ids.x11(window).unwrap();
+                        let is_title = kind == PropertyKind::Title;
+                        observed_order.borrow_mut().push(is_title.then_some(native));
+                        if is_title {
+                            values.push(
+                                read.get_property(false, native, title, utf8, 0, 1024)
+                                    .unwrap()
+                                    .reply()
+                                    .unwrap()
+                                    .value,
+                            );
+                        }
+                    }
+                })
+                .unwrap();
+            let mut values = Vec::new();
+            event_loop
+                .dispatch(std::time::Duration::ZERO, &mut values)
+                .unwrap();
+            eprintln!(
+                "X11RB 20 consecutive native title writes caused {} title reads",
+                values.len()
+            );
+            assert_eq!(
+                values.len(),
+                2,
+                "first title refresh and final burst value are preserved"
+            );
+            assert!(values.iter().all(|value| value == b"terminal-19"));
+            order.borrow_mut().clear();
+            crate::backend::x11::wm::title_updates::native_boundaries(
+                server.name(),
+                root,
+                windows,
+                title,
+                utf8,
+                || {
+                    event_loop
+                        .dispatch(std::time::Duration::ZERO, &mut values)
+                        .unwrap();
+                    std::mem::take(&mut *order.borrow_mut())
+                },
+            );
+        }
 
         #[test]
         fn native_map_notifications_have_structure_and_parent_deliveries() {

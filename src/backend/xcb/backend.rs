@@ -40,6 +40,7 @@ use crate::backend::x11::wm::managed_unmap::{
 use crate::backend::x11::wm::map_notify::{MapNotification, MapNotifications};
 use crate::backend::x11::wm::pointer_event_drain::PointerEventDrain;
 use crate::backend::x11::wm::pointer_motion::coalesce_pointer_motion;
+use crate::backend::x11::wm::title_updates::{TitleKey, TitleUpdates, title_key};
 use crate::backend::x11::wm::{
     AllowedActionAtoms, ClientMessageAtoms, ClientMessageKind, DEFAULT_OUTPUT_REFRESH_MHZ,
     EwmhFeatureAtoms, NetWmStateAtoms, PropertyKindAtoms, ProtocolErrorClass,
@@ -778,20 +779,29 @@ enum XcbBatchPoll<T, E> {
 fn collect_xcb_event_batch<T, E>(
     prefetched: &mut Vec<T>,
     mut poll: impl FnMut() -> XcbBatchPoll<T, E>,
+    title_key: impl Fn(&T) -> Option<TitleKey>,
 ) -> Result<Vec<T>, E> {
     let mut events = Vec::with_capacity(XCB_EVENT_BATCH_LIMIT);
     let prefetched_count = prefetched.len().min(XCB_EVENT_BATCH_LIMIT);
-    events.extend(prefetched.drain(..prefetched_count));
+    let mut titles = TitleUpdates::default();
+    for event in prefetched.drain(..prefetched_count) {
+        let key = title_key(&event);
+        events.extend(titles.push(Some(event), key).into_iter().flatten());
+    }
 
     for _ in prefetched_count..XCB_EVENT_BATCH_LIMIT {
         match poll() {
-            XcbBatchPoll::Event(event) => events.push(event),
+            XcbBatchPoll::Event(event) => {
+                let key = title_key(&event);
+                events.extend(titles.push(Some(event), key).into_iter().flatten());
+            }
             XcbBatchPoll::Empty => break,
-            XcbBatchPoll::Skipped => {}
+            XcbBatchPoll::Skipped => events.extend(titles.push(None, None).into_iter().flatten()),
             XcbBatchPoll::Fatal(error) => return Err(error),
         }
     }
 
+    events.extend(titles.finish());
     Ok(events)
 }
 
@@ -966,33 +976,39 @@ mod key_repeat_tests {
         let mut repeat = ClassicKeyRepeat::default();
         let mut prefetched = Vec::new();
         let mut count = 0;
-        let first = collect_xcb_event_batch(&mut prefetched, || {
-            count += 1;
-            let event = if count == XCB_EVENT_BATCH_LIMIT {
-                key_event(false, identity())
-            } else {
-                key_event(
-                    true,
-                    KeyIdentity {
-                        keycode: 40,
-                        ..identity()
-                    },
-                )
-            };
-            let is_repeat = repeat.observe(raw_key_event(&event));
-            XcbBatchPoll::<_, ()>::Event((event, is_repeat))
-        })
+        let first = collect_xcb_event_batch(
+            &mut prefetched,
+            || {
+                count += 1;
+                let event = if count == XCB_EVENT_BATCH_LIMIT {
+                    key_event(false, identity())
+                } else {
+                    key_event(
+                        true,
+                        KeyIdentity {
+                            keycode: 40,
+                            ..identity()
+                        },
+                    )
+                };
+                let is_repeat = repeat.observe(raw_key_event(&event));
+                XcbBatchPoll::<_, ()>::Event((event, is_repeat))
+            },
+            |_| None,
+        )
         .unwrap();
         assert_eq!(first.len(), XCB_EVENT_BATCH_LIMIT);
         let empty =
-            collect_xcb_event_batch(&mut prefetched, || XcbBatchPoll::<_, ()>::Empty).unwrap();
+            collect_xcb_event_batch(&mut prefetched, || XcbBatchPoll::<_, ()>::Empty, |_| None)
+                .unwrap();
         assert!(empty.is_empty());
         let event = key_event(true, identity());
         let is_repeat = repeat.observe(raw_key_event(&event));
         // Model the before_sleep prefetch, already observed before dispatch.
         prefetched.push((event, is_repeat));
         let next =
-            collect_xcb_event_batch(&mut prefetched, || XcbBatchPoll::<_, ()>::Empty).unwrap();
+            collect_xcb_event_batch(&mut prefetched, || XcbBatchPoll::<_, ()>::Empty, |_| None)
+                .unwrap();
         assert_eq!(next.len(), 1);
         assert!(next[0].1);
     }
@@ -1023,6 +1039,7 @@ struct XcbEventSource {
     resize_ids: XcbIdRegistry,
     key_repeat: ClassicKeyRepeat,
     map_notifications: MapNotifications,
+    title_atom: x::Atom,
     wake_token: Option<Token>,
 }
 
@@ -1067,8 +1084,14 @@ impl XcbEventSource {
             resize_ids: XcbIdRegistry::default(),
             key_repeat: ClassicKeyRepeat::default(),
             map_notifications: MapNotifications::new(root),
+            title_atom: x::ATOM_NONE,
             wake_token: None,
         }
+    }
+
+    fn with_title_atom(mut self, atom: x::Atom) -> Self {
+        self.title_atom = atom;
+        self
     }
 
     fn with_resize_ids(mut self, ids: XcbIdRegistry) -> Self {
@@ -1150,43 +1173,60 @@ impl EventSource for XcbEventSource {
         let resize_ids = &self.resize_ids;
         let key_repeat = &mut self.key_repeat;
         let map_notifications = &mut self.map_notifications;
+        let title_atom = self.title_atom;
         let mut remaining =
             XCB_EVENT_BATCH_LIMIT - self.prefetched.len().min(XCB_EVENT_BATCH_LIMIT);
-        let events = collect_xcb_event_batch(&mut self.prefetched, || {
-            remaining -= 1;
-            let polled = match resize_ids.pop_resize_deferred() {
-                Some(event) => Ok(Some(event)),
-                None => conn.poll_for_event(),
-            };
-            match polled {
-                Ok(Some(event)) => {
-                    resize_ids.observe_resize_raw(conn, &event);
-                    let repeat = key_repeat.observe(raw_key_event(&event));
-                    if map_notifications.duplicate(raw_map_notification(&event)) {
+        let events = collect_xcb_event_batch(
+            &mut self.prefetched,
+            || {
+                remaining -= 1;
+                let polled = match resize_ids.pop_resize_deferred() {
+                    Some(event) => Ok(Some(event)),
+                    None => conn.poll_for_event(),
+                };
+                match polled {
+                    Ok(Some(event)) => {
+                        resize_ids.observe_resize_raw(conn, &event);
+                        let repeat = key_repeat.observe(raw_key_event(&event));
+                        if map_notifications.duplicate(raw_map_notification(&event)) {
+                            XcbBatchPoll::Skipped
+                        } else {
+                            XcbBatchPoll::Event((event, repeat))
+                        }
+                    }
+                    Ok(None) => XcbBatchPoll::Empty,
+                    Err(xcb::Error::Protocol(error)) => {
+                        resize_ids.mark_resize_uncertain();
+                        key_repeat.observe(RawKeyEvent::Other);
+                        map_notifications.duplicate(None);
+                        log::log!(
+                            xcb_async_protocol_error_level(&error),
+                            "XCB event error (continuing): {error}"
+                        );
                         XcbBatchPoll::Skipped
-                    } else {
-                        XcbBatchPoll::Event((event, repeat))
+                    }
+                    Err(xcb::Error::Connection(error)) => {
+                        resize_ids.mark_resize_uncertain();
+                        key_repeat.observe(RawKeyEvent::Other);
+                        map_notifications.duplicate(None);
+                        XcbBatchPoll::Fatal(xcb_err(error))
                     }
                 }
-                Ok(None) => XcbBatchPoll::Empty,
-                Err(xcb::Error::Protocol(error)) => {
-                    resize_ids.mark_resize_uncertain();
-                    key_repeat.observe(RawKeyEvent::Other);
-                    map_notifications.duplicate(None);
-                    log::log!(
-                        xcb_async_protocol_error_level(&error),
-                        "XCB event error (continuing): {error}"
-                    );
-                    XcbBatchPoll::Skipped
-                }
-                Err(xcb::Error::Connection(error)) => {
-                    resize_ids.mark_resize_uncertain();
-                    key_repeat.observe(RawKeyEvent::Other);
-                    map_notifications.duplicate(None);
-                    XcbBatchPoll::Fatal(xcb_err(error))
-                }
-            }
-        })?;
+            },
+            |(event, _)| {
+                let xcb::Event::X(x::Event::PropertyNotify(event)) = event else {
+                    return None;
+                };
+                title_key(
+                    event.window().resource_id(),
+                    event.atom().resource_id(),
+                    event.state() == x::Property::NewValue,
+                    event.response_type() & 0x80 != 0,
+                    title_atom.resource_id(),
+                    x::ATOM_WM_NAME.resource_id(),
+                )
+            },
+        )?;
         if !events.is_empty() {
             callback(XcbSourceEvent::Events(events), &mut ());
         }
@@ -3203,7 +3243,8 @@ impl Backend for XcbBackend {
                     self.pointer_drain.clone(),
                     self.root.resource_id(),
                 )
-                .with_resize_ids(self.ids.clone()),
+                .with_resize_ids(self.ids.clone())
+                .with_title_atom(self.atoms.net_wm_name),
                 |event, _, data| {
                     data.compositor_frame_consumed_this_dispatch = false;
                     let events = match event {
@@ -7026,6 +7067,132 @@ mod parity_tests {
     }
 
     #[test]
+    fn native_title_notifications_preserve_refresh_boundaries() {
+        use super::{PointerEventDrain, XcbEventSource, XcbSourceEvent};
+        use std::sync::Arc;
+        use xcb::Xid;
+        let server = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (connection, screen) = xcb::Connection::connect(Some(server.name())).unwrap();
+        let conn = Arc::new(connection);
+        let root = conn
+            .get_setup()
+            .roots()
+            .nth(screen as usize)
+            .unwrap()
+            .root();
+        let atom = |name: &[u8]| {
+            conn.wait_for_reply(conn.send_request(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            }))
+            .unwrap()
+            .atom()
+        };
+        let title = atom(b"_NET_WM_NAME");
+        let utf8 = atom(b"UTF8_STRING");
+        conn.send_and_check_request(&x::ChangeWindowAttributes {
+            window: root,
+            value_list: &[x::Cw::EventMask(x::EventMask::SUBSTRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+        let windows: [x::Window; 2] = [conn.generate_id(), conn.generate_id()];
+        for window in windows {
+            conn.send_and_check_request(&x::CreateWindow {
+                depth: 0,
+                wid: window,
+                parent: root,
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 50,
+                border_width: 0,
+                class: x::WindowClass::InputOutput,
+                visual: 0,
+                value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
+            })
+            .unwrap();
+        }
+        let window = windows[0];
+        for index in 0..20 {
+            conn.send_request(&x::ChangeProperty {
+                mode: x::PropMode::Replace,
+                window,
+                property: title,
+                r#type: utf8,
+                data: format!("terminal-{index}").as_bytes(),
+            });
+        }
+        conn.wait_for_reply(conn.send_request(&x::GetInputFocus {}))
+            .unwrap();
+        let source = XcbEventSource::new(
+            conn.clone(),
+            Arc::new(PointerEventDrain::default()),
+            root.resource_id(),
+        )
+        .with_title_atom(title);
+        let mut event_loop = calloop::EventLoop::<Vec<Vec<u8>>>::try_new().unwrap();
+        let read = conn.clone();
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed_order = order.clone();
+        event_loop
+            .handle()
+            .insert_source(source, move |event, _, values| {
+                if let XcbSourceEvent::Events(events) = event {
+                    for (event, _) in events {
+                        if let xcb::Event::X(x::Event::PropertyNotify(value)) = event {
+                            let is_title = value.atom() == title || value.atom() == x::ATOM_WM_NAME;
+                            observed_order
+                                .borrow_mut()
+                                .push(is_title.then_some(value.window().resource_id()));
+                            if is_title {
+                                let reply = read
+                                    .wait_for_reply(read.send_request(&x::GetProperty {
+                                        delete: false,
+                                        window: value.window(),
+                                        property: title,
+                                        r#type: utf8,
+                                        long_offset: 0,
+                                        long_length: 1024,
+                                    }))
+                                    .unwrap();
+                                values.push(reply.value::<u8>().to_vec());
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let mut values = Vec::new();
+        event_loop
+            .dispatch(std::time::Duration::ZERO, &mut values)
+            .unwrap();
+        eprintln!(
+            "XCB 20 consecutive native title writes caused {} title reads",
+            values.len()
+        );
+        assert_eq!(
+            values.len(),
+            2,
+            "first title refresh and final burst value are preserved"
+        );
+        assert!(values.iter().all(|value| value == b"terminal-19"));
+        order.borrow_mut().clear();
+        crate::backend::x11::wm::title_updates::native_boundaries(
+            server.name(),
+            root.resource_id(),
+            windows.map(|window| window.resource_id()),
+            title.resource_id(),
+            utf8.resource_id(),
+            || {
+                event_loop
+                    .dispatch(std::time::Duration::ZERO, &mut values)
+                    .unwrap();
+                std::mem::take(&mut *order.borrow_mut())
+            },
+        );
+    }
+
+    #[test]
     fn native_map_notifications_have_structure_and_parent_deliveries() {
         use super::{PointerEventDrain, XcbEventSource, XcbSourceEvent};
         use std::sync::Arc;
@@ -9375,7 +9542,8 @@ mod parity_tests {
         );
         let xcb_process = impl_body_after(XCB_BACKEND_SRC, "fn process_events");
         assert!(
-            xcb_process.contains("collect_xcb_event_batch(&mut self.prefetched")
+            xcb_process.contains("collect_xcb_event_batch(")
+                && xcb_process.contains("&mut self.prefetched")
                 && xcb_process.contains("callback(XcbSourceEvent::Events(events), &mut ())"),
             "XCB dispatch must use the bounded batch while preserving its callback contract"
         );
@@ -9397,14 +9565,18 @@ mod parity_tests {
     fn xcb_event_batches_bound_continuous_events_and_retryable_errors() {
         let mut prefetched = vec![0_usize];
         let mut poll_attempts = 0_usize;
-        let batch: Vec<usize> = collect_xcb_event_batch(&mut prefetched, || {
-            poll_attempts += 1;
-            if poll_attempts.is_multiple_of(5) {
-                XcbBatchPoll::<usize, ()>::Skipped
-            } else {
-                XcbBatchPoll::<usize, ()>::Event(poll_attempts)
-            }
-        })
+        let batch: Vec<usize> = collect_xcb_event_batch(
+            &mut prefetched,
+            || {
+                poll_attempts += 1;
+                if poll_attempts.is_multiple_of(5) {
+                    XcbBatchPoll::<usize, ()>::Skipped
+                } else {
+                    XcbBatchPoll::<usize, ()>::Event(poll_attempts)
+                }
+            },
+            |_| None,
+        )
         .expect("the synthetic poll stream has no fatal error");
 
         assert_eq!(poll_attempts, XCB_EVENT_BATCH_LIMIT - 1);
@@ -9417,10 +9589,14 @@ mod parity_tests {
     fn xcb_event_batches_preserve_prefetched_overflow_for_the_next_wakeup() {
         let mut prefetched = (0..XCB_EVENT_BATCH_LIMIT + 3).collect::<Vec<_>>();
         let mut poll_attempts = 0_usize;
-        let batch: Vec<usize> = collect_xcb_event_batch(&mut prefetched, || {
-            poll_attempts += 1;
-            XcbBatchPoll::<usize, ()>::Empty
-        })
+        let batch: Vec<usize> = collect_xcb_event_batch(
+            &mut prefetched,
+            || {
+                poll_attempts += 1;
+                XcbBatchPoll::<usize, ()>::Empty
+            },
+            |_| None,
+        )
         .expect("the synthetic poll stream has no fatal error");
 
         assert_eq!(batch, (0..XCB_EVENT_BATCH_LIMIT).collect::<Vec<_>>());

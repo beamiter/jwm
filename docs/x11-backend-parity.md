@@ -12,6 +12,7 @@ must expose the same observable behavior through `backend::api`.
 | Window lifecycle, configure, stacking, EWMH | `x11/wm`, backend API | Existing lifecycle, event-coalescing, property and method-parity tests |
 | Native map notifications | Collapse an adjacent root/client delivery pair before compositor and WM dispatch | Both private Xvfb tests verify two native deliveries become one map, unmap/remap survives and synthetic SendEvent maps retain both deliveries |
 | Runtime compositor registration | Pipeline geometry, attributes and compositor metadata in bounded batches of 32 windows | Both transports preserve independent failures, absent properties, complete state-list checks and override-redirect metadata in private Xvfb regressions |
+| Live title refresh | Deliver the first native title update immediately and retain the last update in each bounded continuous burst | Both private Xvfb regressions verify 20 writes cause two title reads, with real native boundaries, ordering and fair continuation |
 | ICCCM focus negotiation | Read WM_HINTS and WM_PROTOCOLS together for every focus change | Private Xvfb covers all four input models, actual focus and WM_TAKE_FOCUS messages, live property changes and bounded protocol prefixes |
 | WM startup ownership | Root `SubstructureRedirect` must be accepted before publishing WM properties | X11RB now checks exclusive event-mask claims synchronously, matching XCB |
 | Pointer grabs and capture endpoints | Continuous motion, button press/release coordinates, shared capture policy | The X11RB capture-motion regression now runs automatically on a private Xvfb server |
@@ -41,6 +42,24 @@ are retained, as are all synthetic events. An unmap always permits another
 mapping even when the server sequence has not advanced. The regression
 records both raw deliveries and verifies the downstream map count. It does
 not measure end-to-end map latency.
+
+Live terminal and browser title bursts preserve their first refresh at the
+original dispatch point. Consecutive native `NewValue` notifications for the
+same window and title atom then replace one pending tail. The tail is delivered
+before another raw event, at an empty queue or when the existing raw budget is
+spent. No timer or cross-batch value cache is introduced. `_NET_WM_NAME` and
+`WM_NAME` remain distinct keys. Deletion, synthetic `SendEvent`, another atom or
+window, ignored raw events and protocol errors all break a burst.
+
+The private Xvfb tests exercise both real event sources and actual property
+reads. The original baseline performs 20 reads for 20 queued title writes.
+The regression now requires two reads, preserving the first refresh and the
+final value. Shared native scenarios check callback order across other
+properties and windows, ignored `CreateNotify`, deletion, synthetic delivery,
+legacy/modern title changes, idle boundaries and a 130-write backlog that
+must continue in later fair dispatches. This measures reduced refresh work,
+not end-to-end title latency. X11RB keeps its per-event lifecycle and ID cleanup
+order, including the pending lifecycle guard while a title tail is delivered.
 
 Every ordinary focus change reads `WM_HINTS` and `WM_PROTOCOLS` before
 waiting for either reply. This removes the second serial property wait from
