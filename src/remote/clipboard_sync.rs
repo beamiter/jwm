@@ -1177,6 +1177,22 @@ impl ClipboardInbox {
                 .is_some_and(|s| s.host_area() == Some(area))
     }
 
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn release_native_drag(
+        &self,
+        desktop: &crate::remote_desktop_protocol::client::jwm_remote_desktop_v1::JwmRemoteDesktopV1,
+        token: u32,
+    ) -> bool {
+        self.control
+            .drag
+            .get()
+            .and_then(|s| s.native_sender())
+            .is_some_and(|sender| {
+                self.drag_out_negotiated(sender.area)
+                    && sender.release_drag(desktop, self.control.clone(), token)
+            })
+    }
+
     pub(super) fn catch_release(&self, token: u32) -> Option<Catcher> {
         let session = self.control.drag.get()?;
         let allowed = self.control.clone();

@@ -3,7 +3,7 @@
 //! Window grants, including their proof and revocation rules, stay separate.
 mod layout;
 mod wire;
-pub(super) use wire::file_drop::{DropPipe, DropSender, DropSite};
+pub(super) use wire::file_drop::{DropPipe, DropSender, DropSite, read_available};
 
 use super::{
     RemoteResult,
@@ -25,6 +25,13 @@ use std::{
     time::{Duration, Instant},
 };
 use wire::Wire;
+
+pub(super) fn drag_flags(directions: u8) -> u32 {
+    use super::clipboard_policy::ClipboardDirection;
+    use crate::remote_desktop_protocol::{FILE_DROP, FILE_SEND};
+    u32::from(directions & ClipboardDirection::ToHost.mask() != 0) * FILE_DROP
+        | u32::from(directions & ClipboardDirection::FromHost.mask() != 0) * FILE_SEND
+}
 
 #[derive(Debug)]
 pub(super) struct Stopped;
@@ -154,11 +161,11 @@ impl Desktop {
         self.plans[self.selected].rect.input()
     }
 
-    pub(super) fn file_drops(&self) -> Option<DropSender> {
+    pub(super) fn file_drops(&self, directions: u8) -> Option<DropSender> {
         if self.plans.len() != 1 || self.plans[0].area != CaptureArea::Root {
             return None;
         }
-        DropSender::new(&self.wire, self.input_area())
+        DropSender::new(&self.wire, self.input_area(), drag_flags(directions))
     }
     pub(super) fn geometry_epoch(&self) -> u64 {
         self.epoch

@@ -281,6 +281,52 @@ wait_exit "$phone"
 echo "Phone grant revoked"
 kill "$probe"
 wait_exit "$probe"
+# A separate fixed, outbound-only Wayland grant. No viewer files are shared.
+printf 'Wayland drop fixture\n' >/root/native-drag.txt
+JWM_TEST_EVENT_LOG=/sent-events native_shell_client --fullscreen --file-offer copy \
+    --title SendToX11 --color 20ef20 >/client.log 2>&1 &
+probe=$!
+wait_log /sent-events ' commit 1024 768' "$probe"
+JWM_TEST_EVENT_LOG=/x-drop-events native_shell_client --x11-drop-target >/x11.log 2>&1 &
+target=$!
+wait_log /x-drop-events target_ready "$target"
+jwm-remote host --wayland-desktop --once --allow-input --allow-clipboard --clipboard-direction from-host \
+    --key-file /root/test.key --listen 127.0.0.1:45266 >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'confirm desktop sharing' "$host"
+sleep .6
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --viewer-backend x11 --receive-clipboard=all \
+    --grab-input --seamless-input=click --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'native X11 file drag enabled' "$viewer"
+wait_log /viewer.log 'connected;' "$viewer"
+window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+test -n "$window"
+xctl windowfocus "$window" windowmove "$window" 0 0 windowsize "$window" 800 600
+sleep .9
+xctl mousemove 400 300
+sleep .2
+xctl mousedown 1
+wait_log /sent-events drag_started "$probe"
+xctl mousemove 430 300
+sleep .35
+xctl mousemove 1120 412
+sleep .45
+! grep -q drag_requested /sent-events || exit 1
+xctl mouseup 1
+wait_log /sent-events drag_finished "$probe"
+wait_log /x-drop-events drop_received "$target"
+[ "$(grep -c drag_requested /sent-events)" -eq 1 ]
+[ "$(cat /root/native-drag.txt)" = "Wayland drop fixture" ]
+report x_drop_events cat /x-drop-events
+step remote_revoke
+wait_exit "$viewer"
+wait_exit "$host"
+kill "$probe" "$target"
+wait_exit "$probe"
+wait_exit "$target"
 # Reverse direction. The native Wayland viewer has no DISPLAY. Observe
 # real server-side X events, including the local escape and reacquisition.
 DISPLAY=:92 xsetroot -solid '#ef2020'

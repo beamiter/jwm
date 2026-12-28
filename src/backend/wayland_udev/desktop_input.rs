@@ -6,7 +6,7 @@ use crate::backend::{
     common_define::keys,
     scroll::ScrollSource,
     wayland_scroll,
-    wayland_udev::remote_desktop::{self, SeatEvent},
+    wayland_udev::remote_desktop::{self, SeatEvent, drag},
 };
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState},
@@ -115,6 +115,9 @@ impl DesktopInput {
 
     fn release(&mut self, state: &mut JwmWaylandState, shared: &Arc<Mutex<SharedState>>) {
         let time = InputTime::now();
+        if self.held_buttons.contains(&272) {
+            drag::cancel_grab(state);
+        }
         let blocked = state.any_output_locked()
             || state.toplevel_capture_authorities.blocked != 0
             || !shared.lock_safe().session_active;
@@ -216,6 +219,13 @@ impl DesktopInput {
                     keyboard_input::key(state, shared, Keycode::new(code.into()), edge, time);
                 }
             }
+            SeatEvent::DragRelease(object) => {
+                let primary_alone = self.held_buttons == [272];
+                drag::release(state, object, primary_alone);
+                if update_hold(&mut self.held_buttons, 272, false) {
+                    self.button(state, shared, 272, ButtonState::Released, time);
+                }
+            }
             SeatEvent::Button(button, pressed) => {
                 let (x, y, mode, output, mods) = {
                     let s = shared.lock_safe();
@@ -271,7 +281,12 @@ impl DesktopInput {
                     } else {
                         ButtonState::Released
                     };
+                    // Never attribute a pre-existing grab to this press.
+                    let start = pressed
+                        && self.held_buttons == [272]
+                        && state.seat.get_pointer().is_some_and(|p| !p.is_grabbed());
                     self.button(state, shared, code, edge, time);
+                    drag::button(state, start);
                 }
             }
             SeatEvent::ReleaseAll | SeatEvent::KeyboardState | SeatEvent::CommitText(_) => {

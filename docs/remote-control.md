@@ -1529,8 +1529,10 @@ a matching file Begin before any Data. Its u32 transfer ID precedes either
 `1` plus nonnegative i16 host x/y and u64 geometry epoch, or `2` plus
 the u32 viewer token. Local destination coordinates never come from the host.
 Delivery requires successful staging and local clipboard ownership. A native
-Wayland desktop viewer can send a host destination. It never issues an
-outside-release token or accepts an incoming drop destination.
+Wayland desktop viewer can send a host destination and, with version 3 or
+later of the local JWM desktop protocol, issue an outside-release token.
+The compositor pins the target under the local physical release. A stale,
+unmatched or reused token cannot select a target.
 
 `host`, `connect` and `ssh` accept `--frame-max-width`, `--frame-max-height` and
 `--frame-max-pixels`; defaults retain the existing hard ceilings. SSH applies them
@@ -2611,7 +2613,7 @@ title. The viewer requires `wl_data_device_manager` version 3 and a source
 offering COPY. Hovering, dropping on a black bar or offering a private item
 does not request the file list.
 
-To drag a file from an X11 host, select it inside the viewer and release
+To drag a file from the host, select it inside the viewer and release
 outside the entire window over the local folder. X11 targets receive an
 XDND offer for `text/uri-list` with the COPY action. A native JWM Wayland
 viewer shows **Drag files out** when receiving is available. Use seamless
@@ -2621,13 +2623,21 @@ and pins the native target at the physical button release. The peer receives
 only a single-use token. A release in the letterbox stays inside the viewer.
 
 On a JWM Wayland host, start `host --wayland-desktop --once` with input
-and file clipboard permissions. Confirm **Receive files by drag** on the
-host. This requires version 2 of the local `jwm_remote_desktop_v1` protocol.
-The helper pins the native application and its geometry before staging the
-copy. Only after the clipboard owns the completed copy can the application
-accept a COPY offer. A local seat interruption, a changed destination or
-revocation cancels delivery. For XWayland applications, older compositors
-and the reverse direction use clipboard copy and paste.
+and file clipboard permissions. Check the requested direction in the
+confirmation on the host. **Send and receive files by drag** enables both.
+Use `--clipboard-direction to-host` or `--clipboard-direction from-host`
+to allow just one direction.
+
+- **Receive files by drag** requires version 2 or later of the local
+  `jwm_remote_desktop_v1` protocol. The helper pins the native application
+  and its geometry before staging the copy. Only after the clipboard owns
+  the completed copy can the application accept a COPY offer.
+- **Send files by drag** requires version 4 or later. The press must come
+  from this connection. Only its native application can supply a non-private
+  URI list with COPY enabled. A local drag on the host is never exported.
+
+Local input on the host, a changed target or revocation can cancel delivery.
+Use clipboard copy and paste for XWayland applications and older compositors.
 The receiving app handles conflicts and may ask for confirmation.
 
 The normal clipboard direction, size limit and staging rules apply. If the

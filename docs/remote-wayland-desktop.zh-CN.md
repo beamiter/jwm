@@ -101,10 +101,15 @@ jwm-remote connect 127.0.0.1:48221 \
 **Receive files by drag**，并使用支持复制的原生 Wayland 应用。接收期间切换或移动
 目标窗口、本机键鼠介入或撤销共享都会取消投递。单屏裁剪、区域和可切屏共享不接收拖放。
 
-从 x11rb 或 xcb 被控端拖回本机时，在新版 JWM Wayland 上使用无缝点击或悬停模式。
+从 x11rb、xcb 或新版 Wayland 被控端拖回本机时，使用无缝点击或悬停模式。
 允许从被控端接收文件后，查看器标题显示 **Drag files out**。在远端文件管理器中
 按住鼠标主键，拖出整个查看器，在本机原生文件管理器里松手。黑边仍在查看器内。
 本机合成器用这次实体松手确定接收窗口，远端无法指定本机窗口或坐标。
+
+Wayland 被控端需确认 **Send files by drag**，也可确认 **Send and receive files by drag**
+双向拖放。只允许向控制端发送时，被控端加 `--clipboard-direction from-host`，
+控制端使用 `--receive-clipboard=all`。只有在查看器中发起的拖动才能发回文件。
+被控电脑上其他人用本机鼠标拖动的内容不会传出。
 
 目标应用不接收拖放时，等传输完成后在目标文件夹粘贴。XWayland 应用、旧版合成器
 和锁定指针的会话也可使用复制、粘贴。连接旧版被控端前可设置 `JWM_REMOTE_DRAG_FILES=0`。

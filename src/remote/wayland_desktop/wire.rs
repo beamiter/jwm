@@ -11,7 +11,7 @@ use super::super::{
     x11_keymap::{KeymapTable, NativeKeymap},
 };
 use crate::remote_desktop_protocol::{
-    CONFIRM_KEY, CONFIRM_SECONDS, FILE_DROP, INPUT, MAX_OUTPUTS,
+    CONFIRM_KEY, CONFIRM_SECONDS, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT, MAX_OUTPUTS,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
@@ -53,7 +53,7 @@ struct State {
     manager: Option<ExtImageCopyCaptureManagerV1>,
     monitors: Vec<ActiveMonitor>,
     catalog_done: bool,
-    file_drop: bool,
+    file_flags: u32,
     keymap: Option<NativeKeymap>,
     input_result: Option<u32>,
     ready: bool,
@@ -125,12 +125,8 @@ impl Wire {
 
     pub(super) fn authorize(&mut self, selected: &[usize], flags: u32) -> RemoteResult<()> {
         let owner = self.state.desktop.as_ref().unwrap().clone();
-        let flags = if owner.version() < 2 {
-            flags & !FILE_DROP
-        } else {
-            flags
-        };
-        self.state.file_drop = flags & FILE_DROP != 0;
+        let flags = supported_flags(owner.version(), flags);
+        self.state.file_flags = flags & (FILE_DROP | FILE_SEND);
         for &i in selected {
             owner.include_output(self.state.monitors[i].name.clone());
         }
@@ -308,7 +304,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             } if version >= 1 => {
                 match interface.as_str() {
                     "jwm_remote_desktop_v1" if s.desktop.is_none() => {
-                        s.desktop = Some(registry.bind(name, version.min(2), qh, ()))
+                        s.desktop = Some(registry.bind(name, version.min(DESKTOP_VERSION), qh, ()))
                     }
                     "ext_image_copy_capture_manager_v1" if s.manager.is_none() => {
                         s.manager = Some(registry.bind(name, 1, qh, ()))
@@ -467,3 +463,28 @@ wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
 wayland_client::delegate_noop!(State: ignore ExtImageCaptureSourceV1);
+
+fn supported_flags(version: u32, flags: u32) -> u32 {
+    match version {
+        0 | 1 => flags & !(FILE_DROP | FILE_SEND),
+        2 | 3 => flags & !FILE_SEND,
+        _ => flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn earlier_compositors_keep_only_supported_drop_directions() {
+        let base = INPUT | crate::remote_desktop_protocol::CLIPBOARD;
+        let both = base | FILE_DROP | FILE_SEND;
+        assert_eq!(supported_flags(1, both), base);
+        for v in 2..=3 {
+            assert_eq!(supported_flags(v, both), base | FILE_DROP);
+            assert_eq!(supported_flags(v, base | FILE_SEND), base);
+        }
+        assert_eq!(supported_flags(DESKTOP_VERSION, both), both);
+        assert_eq!(supported_flags(DESKTOP_VERSION, base), base);
+    }
+}

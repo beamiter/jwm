@@ -3,11 +3,11 @@
 //! request URI bytes. The existing clipboard worker stages the transfer.
 use super::{Desktop, DisplayMenu, Mapping, State, WaylandViewer, map_point};
 use crate::{
-    backend::clipboard_offer::{MAX_TEXT_BYTES, URI_LIST_MIME, is_secret, parse_file_list},
+    backend::clipboard_offer::{URI_LIST_MIME, is_secret, parse_file_list},
     remote::{
         clipboard_policy::ClipboardDirection,
         clipboard_sync::{ClipboardControl, Destination},
-        wayland_desktop::{DropPipe, DropSite},
+        wayland_desktop::{DropPipe, DropSite, read_available},
         x11_drag::Session,
     },
     remote_desktop_protocol::client::{
@@ -16,7 +16,6 @@ use crate::{
     },
 };
 use std::{
-    io::{self, Read},
     os::{fd::AsFd, unix::net::UnixStream},
     time::{Duration, Instant},
 };
@@ -112,24 +111,6 @@ impl Redraw {
                 generation: self.last.generation,
                 ..next
             }
-    }
-}
-
-// Bound work and storage even if the source supplies an endless list.
-// Never wait on a foreign writer from the presentation/input loop.
-fn read_available(reader: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<bool> {
-    let remaining = MAX_TEXT_BYTES.saturating_sub(bytes.len()) + 1;
-    let result = reader.take(remaining as u64).read_to_end(bytes);
-    if bytes.len() > MAX_TEXT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file drop URI list too large",
-        ));
-    }
-    match result {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-        Err(error) => Err(error),
     }
 }
 
@@ -597,7 +578,8 @@ impl Dispatch<Handle, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::backend::clipboard_offer::MAX_TEXT_BYTES;
+    use std::io::{self, Write};
 
     #[test]
     fn only_explicit_copy_offers_without_private_hints_are_eligible() {

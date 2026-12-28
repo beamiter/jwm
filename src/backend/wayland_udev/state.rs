@@ -7076,6 +7076,18 @@ impl WaylandDndGrabHandler for JwmWaylandState {
                     source.cancel();
                     return;
                 };
+                #[cfg(feature = "backend-wayland-udev")]
+                if let Some(tracked) = crate::backend::wayland_udev::remote_desktop::drag::offered(
+                    self, &source, &start_data, serial,
+                ) {
+                    pointer.set_grab(
+                        self,
+                        DnDGrab::new_pointer(&self.display_handle, start_data, tracked, seat),
+                        serial,
+                        Focus::Keep,
+                    );
+                    return;
+                }
                 pointer.set_grab(
                     self,
                     DnDGrab::new_pointer(&self.display_handle, start_data, source, seat),
@@ -7103,6 +7115,11 @@ impl WaylandDndGrabHandler for JwmWaylandState {
 }
 
 impl DndGrabHandler for JwmWaylandState {
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.dnd_icon = None;
+        self.needs_redraw = true;
+    }
+
     fn dropped(
         &mut self,
         _target: Option<DndTarget<'_, Self>>,

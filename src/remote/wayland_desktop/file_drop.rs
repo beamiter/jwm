@@ -1,6 +1,10 @@
 //! Transfer the staged URI list via the original desktop grant. The capture
 //! queue receives the application pipe but never waits for a slow reader.
+#[path = "file_drag.rs"]
+mod from_host;
+
 use super::{JwmRemoteDesktopV1, State, Wire};
+use crate::remote_desktop_protocol::FILE_DROP;
 use crate::{
     backend::{
         clipboard_offer::{MAX_TEXT_BYTES, file_list_payloads},
@@ -13,13 +17,14 @@ use crate::{
 };
 use nix::poll::{PollFd, PollFlags, poll};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::FileTypeExt,
     },
     path::PathBuf,
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -31,6 +36,8 @@ pub(in crate::remote) struct DropSender {
     desktop: JwmRemoteDesktopV1,
     conn: Connection,
     queue: QueueHandle<State>,
+    flags: u32,
+    reading: Arc<AtomicBool>,
     pub(in crate::remote) area: InputArea,
 }
 
@@ -46,21 +53,28 @@ fn release_point(area: InputArea, x: i16, y: i16) -> Option<(i32, i32)> {
 }
 
 impl DropSender {
-    pub(in crate::remote::wayland_desktop) fn new(wire: &Wire, area: InputArea) -> Option<Self> {
-        if !wire.state.file_drop || !wire.state.ready {
+    pub(in crate::remote::wayland_desktop) fn new(
+        wire: &Wire,
+        area: InputArea,
+        permitted: u32,
+    ) -> Option<Self> {
+        let flags = wire.state.file_flags & permitted;
+        if flags == 0 || !wire.state.ready {
             return None;
         }
         Some(Self {
             desktop: wire.state.desktop.clone()?,
             conn: wire.conn.clone(),
             queue: wire.queue.handle(),
+            flags,
+            reading: Arc::default(),
             area,
         })
     }
 
     pub(in crate::remote) fn probe(&self, x: i16, y: i16) -> Option<DropSite> {
         let (x, y) = release_point(self.area, x, y)?;
-        if !self.desktop.is_alive() {
+        if self.flags & FILE_DROP == 0 || !self.desktop.is_alive() {
             return None;
         }
         let (tx, rx) = mpsc::sync_channel(2);
@@ -166,6 +180,27 @@ impl DropSite {
             }
         }
         false
+    }
+}
+
+// Bound work and storage even if the source supplies an endless list.
+// Never wait on a foreign writer from the presentation/input loop.
+pub(in crate::remote) fn read_available(
+    reader: &mut impl Read,
+    bytes: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let remaining = MAX_TEXT_BYTES.saturating_sub(bytes.len()) + 1;
+    let result = reader.take(remaining as u64).read_to_end(bytes);
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file drop URI list too large",
+        ));
+    }
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

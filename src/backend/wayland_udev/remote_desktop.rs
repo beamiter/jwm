@@ -2,6 +2,7 @@
 //! cannot be promoted to this scope. Only physical input can approve a share.
 #[path = "remote_desktop_drop.rs"]
 pub(super) mod file_drop;
+pub(crate) use file_drop::drag;
 
 use super::{
     image_copy_capture::{CaptureSource, ImageCaptureSourceData},
@@ -10,7 +11,8 @@ use super::{
 use crate::{
     backend::api::ToastNotification,
     remote_desktop_protocol::{
-        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, FILE_DROP, INPUT, MAX_OUTPUTS,
+        AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, DESKTOP_VERSION, FILE_DROP, FILE_SEND,
+        INPUT, MAX_OUTPUTS,
         server::jwm_remote_desktop_v1::{JwmRemoteDesktopV1, Request},
     },
     sync_ext::MutexExt,
@@ -105,8 +107,11 @@ impl Share {
         if self.flags & CLIPBOARD != 0 {
             parts.push("Clipboard");
         }
-        if self.flags & FILE_DROP != 0 {
-            parts.push("Receive files by drag");
+        match (self.flags & FILE_DROP != 0, self.flags & FILE_SEND != 0) {
+            (true, true) => parts.push("Send and receive files by drag"),
+            (true, false) => parts.push("Receive files by drag"),
+            (false, true) => parts.push("Send files by drag"),
+            (false, false) => {}
         }
         if self.flags & AUDIO != 0 {
             parts.push("Audio");
@@ -119,6 +124,7 @@ impl Share {
 pub(super) enum SeatEvent {
     Motion(i32, i32),
     Button(u8, bool),
+    DragRelease(drag::Object),
     Key(u8, bool),
     KeyboardState,
     CommitText(String),
@@ -130,6 +136,7 @@ pub(crate) struct Desktop {
     share: Option<Share>,
     file_drop: Option<Box<file_drop::Pending>>,
     viewer_press: Option<file_drop::ViewerPress>,
+    pub(super) outgoing: drag::Outgoing,
     queue: VecDeque<SeatEvent>,
     pub(super) notice: Option<ToastNotification>,
     pub(super) notice_slot: Option<u64>,
@@ -159,13 +166,18 @@ impl Desktop {
     }
 
     pub(super) fn interrupt(&mut self) {
+        self.outgoing.cancel();
         if let Some(drop) = &self.file_drop {
             drop.cancel();
         }
         if let Some(share) = &self.share {
             for event in &self.queue {
-                if matches!(event, SeatEvent::KeyboardState | SeatEvent::CommitText(_)) {
-                    share.owner.input_result(0);
+                match event {
+                    SeatEvent::KeyboardState | SeatEvent::CommitText(_) => {
+                        share.owner.input_result(0)
+                    }
+                    SeatEvent::DragRelease(object) if object.is_alive() => object.stopped(),
+                    _ => {}
                 }
             }
         }
@@ -229,6 +241,7 @@ pub(super) fn check(state: &mut JwmWaylandState) {
         }
     }
     file_drop::check(state);
+    drag::check(state);
 }
 
 pub(super) fn confirm(state: &mut JwmWaylandState) {
@@ -284,9 +297,10 @@ fn start(
     screens: Vec<Screen>,
     flags: u32,
 ) {
-    if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP) != 0
-        || (flags & FILE_DROP != 0
+    if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP | FILE_SEND) != 0
+        || (flags & (FILE_DROP | FILE_SEND) != 0
             && (owner.version() < 2
+                || (flags & FILE_SEND != 0 && owner.version() < 4)
                 || flags & (INPUT | CLIPBOARD) != INPUT | CLIPBOARD
                 || !file_drop::whole_desktop(state, &screens)))
         || screens.is_empty()
@@ -333,7 +347,7 @@ fn start(
 }
 
 pub(crate) fn init(dh: &DisplayHandle) {
-    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(3, ());
+    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(DESKTOP_VERSION, ());
 }
 
 impl GlobalDispatch<JwmRemoteDesktopV1, ()> for JwmWaylandState {
@@ -383,6 +397,20 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
     ) {
         let owns = state.remote_desktop.owned_by(owner);
         let event = match request {
+            Request::ReleaseFileDrag { id } => {
+                let object = init.init(id, ());
+                if !owns
+                    || !state
+                        .remote_desktop
+                        .share
+                        .as_ref()
+                        .is_some_and(|s| s.flags & FILE_SEND != 0)
+                {
+                    object.stopped();
+                    return;
+                }
+                SeatEvent::DragRelease(object)
+            }
             Request::WatchViewerDrop { id, serial } => {
                 let object = init.init(id, ());
                 file_drop::watch(state, owner, object, serial.into());

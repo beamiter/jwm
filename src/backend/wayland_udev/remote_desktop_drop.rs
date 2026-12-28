@@ -1,5 +1,7 @@
 //! COPY a staged selection into the native application under the release.
 //! This is independent of pointer focus and never installs a seat grab.
+#[path = "remote_desktop_drag.rs"]
+pub(crate) mod drag;
 #[path = "remote_desktop_drop_viewer.rs"]
 mod viewer;
 pub(super) use viewer::{ViewerPress, revoke_viewer, watch};

@@ -27,7 +27,8 @@ def fixture(work):
     import gi
     gi.require_version('Gtk', '3.0')
     gi.require_version('Gdk', '3.0')
-    from gi.repository import Gdk, Gtk
+    gi.require_version('GdkX11', '3.0')
+    from gi.repository import Gdk, GdkX11, GLib, Gtk
 
     window = Gtk.Window()
     window.set_decorated(False)
@@ -49,6 +50,31 @@ def fixture(work):
         source.get_child().set_text('Selected')
         source.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, types, actions)
 
+    feedback = None
+
+    def begin(_, context):
+        nonlocal feedback
+        record('dragging')
+        if work.name != 'local':
+            return
+
+        def watch_status():
+            nonlocal feedback
+            # Observe XdndStatus without requesting any URI bytes.
+            dest = context.get_dest_window()
+            if dest is not None and context.get_selected_action() == Gdk.DragAction.COPY:
+                feedback = None
+                record('copy_ready', window=GdkX11.X11Window.get_xid(dest))
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        feedback = GLib.timeout_add(10, watch_status)
+
+    def ended(*_):
+        if feedback is not None:
+            GLib.source_remove(feedback)
+        record('ended')
+
     def offer(_, context, data, info, stamp):
         paths = sorted((work / 'originals').iterdir())
         record('offered', accepted=data.set_uris([path.as_uri() for path in paths]))
@@ -61,10 +87,10 @@ def fixture(work):
     actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
     source.add_events(Gdk.EventMask.BUTTON_RELEASE_MASK)
     source.connect('button-release-event', select)
-    source.connect('drag-begin', lambda *_: record('dragging'))
+    source.connect('drag-begin', begin)
     source.connect('drag-data-get', offer)
     source.connect('drag-data-delete', lambda *_: record('deleted'))
-    source.connect('drag-end', lambda *_: record('ended'))
+    source.connect('drag-end', ended)
     target.drag_dest_set(Gtk.DestDefaults.ALL, types, actions)
     target.connect('drag-data-received', receive)
     window.show_all()
@@ -157,6 +183,10 @@ def run(binary, work, direction, seamless):
             send('mousemove', start_x + 65, start_y, 'sleep', .08,
                  'mousemove', end_x - 15, end_y, 'sleep', .10,
                  'mousemove', end_x, end_y, 'sleep', .10)
+            if source == 'local' and direction != 'from-host':
+                wait_for('viewer XDND copy feedback',
+                         lambda: any(row['window'] == int(win) for row in events(source, 'copy_ready')),
+                         *actors)
             require(not events(source, 'offered'), 'hover alone exported files')
             if source == 'host' and direction != 'to-host':
                 cursor = screen.xfixes_get_cursor_image(window)

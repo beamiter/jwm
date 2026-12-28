@@ -38,6 +38,7 @@ pub(super) struct Endpoint {
     announced: Option<WlDataOffer>,
     hover: Option<WlDataOffer>,
     copy: bool,
+    pending_write: Option<std::fs::File>,
 }
 
 impl Endpoint {
@@ -50,7 +51,7 @@ impl Endpoint {
         require_guest()?;
         ensure!(matches!(
             mode.as_str(),
-            "copy" | "move" | "private" | "target" | "reject"
+            "copy" | "move" | "private" | "delayed" | "target" | "reject"
         ));
         let manager = globals.bind::<WlDataDeviceManager, _, _>(qh, 3..=3, ())?;
         let device = manager.get_data_device(&seat, qh, ());
@@ -61,6 +62,7 @@ impl Endpoint {
             announced: None,
             hover: None,
             copy: false,
+            pending_write: None,
         })
     }
 
@@ -190,7 +192,7 @@ impl Dispatch<WlDataOffer, ()> for Client {
 
 impl Dispatch<WlDataSource, ()> for Client {
     fn event(
-        _: &mut Client,
+        client: &mut Client,
         source: &WlDataSource,
         event: source::Event,
         _: &(),
@@ -199,16 +201,22 @@ impl Dispatch<WlDataSource, ()> for Client {
     ) {
         match event {
             source::Event::Send { mime_type, fd } => {
-                event_log("drag_requested");
-                if mime_type == URI {
-                    let _ = std::fs::File::from(fd).write_all(b"file:///root/native-drag.txt\r\n");
+                assert_eq!(mime_type, URI);
+                let mut file = std::fs::File::from(fd);
+                file.write_all(b"file:///root/native-drag.txt\r\n").unwrap();
+                let endpoint = client.file_drag.as_mut().unwrap();
+                if endpoint.mode == "delayed" {
+                    // A complete-looking list is not a completed offer until EOF.
+                    endpoint.pending_write = Some(file);
                 }
+                event_log("drag_requested");
             }
             source::Event::DndFinished => {
                 event_log("drag_finished");
                 source.destroy();
             }
             source::Event::Cancelled => {
+                client.file_drag.as_mut().unwrap().pending_write = None;
                 event_log("drag_cancelled");
                 source.destroy();
             }

@@ -108,8 +108,9 @@ class DesktopTests(unittest.TestCase):
             ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
         ] + reverse[-2:]
         drop = [["start"], ["target_ready"], ["drop_at", "647", "485"], ["drop_received"]]
+        returned = drop[:2] + [["drop_at", "1120", "412"]] + drop[3:]
         data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse,
-                    edge_events=edge, drop_events=drop)
+                    edge_events=edge, drop_events=drop, x_drop_events=returned)
         self.assertTrue(KMS.validate_remote(data.__getitem__)["phone"]["unicode"])
         for key, bad in [("remote_pixel", KMS.BACKGROUND), ("remote_events", events[:-1]),
                          ("remote_events", events + pair("key", 88)), ("remote_events", events[1:]),
@@ -117,6 +118,8 @@ class DesktopTests(unittest.TestCase):
                          ("reverse_events", reverse[:-1]), ("reverse_events", reverse + [["KeyPress", "56"]]),
                          ("reverse_events", reverse + [["KeyPress", "96"]]),
                          ("edge_events", edge + [["KeyPress", "50"]]),
+                         ("x_drop_events", returned[:-1]), ("x_drop_events", drop),
+                         ("x_drop_events", returned * 2),
                          ("drop_events", drop[:-1]), ("drop_events", drop + drop[2:]),
                          ("drop_events", drop[:2] + [["drop_at", "300", "485"]] + drop[3:]),
                          ("edge_events", edge[:-2]),
@@ -150,6 +153,15 @@ class DesktopTests(unittest.TestCase):
             point = ["drop_at", "590", "396"]
             drops = [point, ["drop_received"], point, ["drop_cancelled"]]
             KMS.save(deliveries, drops)
+            sent = path / "host/send_events.json"
+            received = path / "viewer/received_events.json"
+            attempts = [["drag_started"], ["drag_cancelled"]] * 3 + [
+                ["drag_started"], ["drag_requested"], ["drag_cancelled"],
+                ["drag_started"], ["drag_requested"], ["drag_finished"]]
+            returned = [["drop_at", "277", "364"], ["drop_received"]]
+            KMS.save(sent, attempts)
+            KMS.save(received, returned)
+            KMS.save(path / "viewer/drop_windows.json", dict(data=[dict(name="DragSource", w=551, h=724)]))
             KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(path / "viewer/pair_covered.png")
             for label in ("first", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
@@ -160,6 +172,16 @@ class DesktopTests(unittest.TestCase):
             panel.paste("white", (340, 8, 685, 185))
             panel.save(path / "viewer/pair_menu.png")
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
+            for bad in [attempts[:-1], [["drag_requested"]] + attempts, attempts[2:]]:
+                KMS.save(sent, bad)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_pair(path)
+            KMS.save(sent, attempts)
+            for bad in [returned[:-1], returned * 2, [["drop_at", "39", "364"], ["drop_received"]]]:
+                KMS.save(received, bad)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_pair(path)
+            KMS.save(received, returned)
             for bad in [drops[:-1], drops[:-1] + [["drop_received"]],
                         [["drop_at", "23", "315"]] + drops[1:]]:
                 KMS.save(deliveries, bad)

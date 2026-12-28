@@ -1,7 +1,7 @@
 //! Desktop transport selection after authentication. The X11 and Wayland
 //! transports validate the same logical buttons, coordinates and key edges.
 use super::*;
-use crate::remote::{RemoteResult, x11_keymap::KeymapTable};
+use crate::remote::{RemoteResult, clipboard_sync::ClipboardInbox, x11_keymap::KeymapTable};
 #[cfg(feature = "remote-wayland")]
 use crate::{
     remote::{wayland_desktop, x11_capture::ActiveMonitor},
@@ -61,7 +61,7 @@ impl DesktopInput {
         }
     }
 
-    pub(in crate::remote) fn primary_held(&self) -> bool {
+    fn primary_held(&self) -> bool {
         match self {
             Self::X11(x) => x.primary_held(),
             #[cfg(feature = "remote-wayland")]
@@ -69,11 +69,25 @@ impl DesktopInput {
         }
     }
 
-    pub(in crate::remote) fn sync(&self) -> Result<(), InputError> {
+    pub(in crate::remote) fn drop_outside(
+        &mut self,
+        area: InputArea,
+        token: u32,
+        clipboard: &ClipboardInbox,
+    ) -> Result<(), InputError> {
+        if !self.primary_held() {
+            return Ok(());
+        }
+        let events = [InputEvent::DropOutside { token }];
         match self {
-            Self::X11(x) => x.sync(),
+            Self::X11(x) => {
+                x.sync()?;
+                // Keep the XDND catcher until the physical release is flushed.
+                let _catcher = clipboard.catch_release(token);
+                x.inject_batch(&events, area)
+            }
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(w) => w.flush(),
+            Self::Wayland(w) => w.batch(&events, area, Some((clipboard, token))),
         }
     }
 
@@ -85,7 +99,7 @@ impl DesktopInput {
         match self {
             Self::X11(x) => x.inject_batch(events, area),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(w) => w.batch(events, area),
+            Self::Wayland(w) => w.batch(events, area, None),
         }
     }
 
@@ -115,7 +129,12 @@ impl WaylandInput {
             .map_err(|err| InputError::Wayland(std::io::Error::other(err)))
     }
 
-    fn batch(&mut self, events: &[InputEvent], area: InputArea) -> Result<(), InputError> {
+    fn batch(
+        &mut self,
+        events: &[InputEvent],
+        area: InputArea,
+        drag: Option<(&ClipboardInbox, u32)>,
+    ) -> Result<(), InputError> {
         let (prepared, next, uncertain) = prepare_batch(
             events,
             &self.pressed,
@@ -138,6 +157,11 @@ impl WaylandInput {
                     KEY_PRESS_EVENT | KEY_RELEASE_EVENT => {
                         desktop.key(detail, u32::from(request.type_ == KEY_PRESS_EVENT))
                     }
+                    BUTTON_RELEASE_EVENT
+                        if detail == 1
+                            && drag.is_some_and(|(clipboard, token)| {
+                                clipboard.release_native_drag(desktop, token)
+                            }) => {}
                     BUTTON_PRESS_EVENT | BUTTON_RELEASE_EVENT => {
                         desktop.button(detail, u32::from(request.type_ == BUTTON_PRESS_EVENT))
                     }

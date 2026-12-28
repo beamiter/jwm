@@ -140,6 +140,14 @@ impl Session {
         matches!(self.role, Role::Host(Target::X11, _)).then_some(self.display.as_deref())
     }
 
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn native_sender(&self) -> Option<&wayland_desktop::DropSender> {
+        match &self.role {
+            Role::Host(Target::Wayland(sender), _) if self.active() => Some(sender),
+            _ => None,
+        }
+    }
+
     /// Wire role only. A matching role does not authorize delivery.
     pub(super) fn accepts(&self, dest: Destination) -> bool {
         matches!(

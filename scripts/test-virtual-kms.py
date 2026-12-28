@@ -166,10 +166,21 @@ class Console:
             return w["x"] + w["border_w"] + w["w"] // 2, w["y"] + w["border_w"] + w["h"] // 2
 
         vx, vy = center(viewer)
-        if label == "pair_drop_hover":
+        if label in ("pair_drop_hover", "pair_send_hold"):
             # The first of two horizontal displays fills the left part of the tile.
             vx -= viewer["w"] // 4
-        if label in ("drop_hover", "pair_drop_hover"):
+        if label == "pair_send_hold":
+            self.move(vx, vy)
+            time.sleep(.3)
+            self.button("left", True)
+            time.sleep(.35)
+            self.move(vx + 16, vy)
+            time.sleep(.32)
+            self.move(vx + 38, vy)
+            time.sleep(.25)
+            self.move(*center(source))
+            time.sleep(.35)
+        elif label in ("drop_hover", "pair_drop_hover"):
             x, y = center(source)
             self.move(x, y)
             time.sleep(.25)
@@ -211,7 +222,7 @@ class Console:
             time.sleep(.2)
             self.move(512, 24)
             self.step("client_click")
-        elif label in ("drop_hover", "pair_drop_hover", "drop_bar", "drop_up", "drop_focus"):
+        elif label in ("pair_send_hold", "drop_hover", "pair_drop_hover", "drop_bar", "drop_up", "drop_focus"):
             self.file_drag(label)
         elif label in ("edge_back", "edge_stay", "edge_deep"):
             # A 16:9 picture in the guest's 1008x752 viewport starts near y=100.
@@ -314,7 +325,8 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                         save(out / (key + ".json"), [row.split() for row in data])
                     elif key in ("composed_events", "dma_events", "recovery_events",
                                   "keyboard_events", "drag_events", "remote_events", "phone_events",
-                                  "remote_region_events", "remote_return_events", "pair_events", "drop_events"):
+                                  "remote_region_events", "remote_return_events", "pair_events", "drop_events",
+                                  "send_events", "received_events", "x_drop_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
                     elif key.startswith("prime_"):
@@ -400,7 +412,8 @@ def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
     # never forwards any packets or opens a listening network socket.
     dest.mkdir(mode=0o700)
     stages = ("pair_listen", "pair_copies", "pair_switches",
-              "pair_drop_listen", "pair_drop_reject", "pair_drop_done")
+              "pair_drop_listen", "pair_drop_reject", "pair_drop_done",
+              "pair_send_ready", "pair_send_hover", "pair_send_release", "pair_send_done")
     barriers = {name: threading.Barrier(2) for name in stages}
 
     def run(role, topology, link):
@@ -432,6 +445,21 @@ def validate_remote_pair(dest):
     positions = [(int(x), int(y)) for kind, x, y in (drops[0], drops[2])]
     require(all(abs(x - (PRIMARY[0] + SECONDARY[0]) // 4) <= 24 and abs(y - PRIMARY[1] // 2) <= 24
                 for x, y in positions), f"wrong drop position on the shared desktop: {positions}")
+    sent = json.loads((dest / "host/send_events.json").read_text())
+    received = json.loads((dest / "viewer/received_events.json").read_text())
+    requests = [row[0] for row in sent if row[0].startswith("drag_")]
+    require(requests == ["drag_started", "drag_cancelled"] * 3 +
+            ["drag_started", "drag_requested", "drag_cancelled"] +
+            ["drag_started", "drag_requested", "drag_finished"],
+            f"incorrect request on private, move-only, interrupted or accepted drag: {requests}")
+    result = [row for row in received if row[0].startswith("drop_")]
+    require(len(result) == 2 and len(result[0]) == 3 and result[0][0] == "drop_at"
+            and result[1] == ["drop_received"], f"expected one verified return drop: {result}")
+    returned = [int(v) for v in result[0][1:]]
+    windows = json.loads((dest / "viewer/drop_windows.json").read_text())["data"]
+    tile = next(w for w in windows if w["name"] == "DragSource")
+    require(all(abs(a - tile[d] // 2) < 8 for a, d in zip(returned, ("w", "h"))),
+            f"incorrect local drop at {returned}")
     require(any(e[0] == "button" and e[3] == "272" for e in events), "native pair missing click")
     for code in ("272", "273"):
         edges = [e[4] for e in events if e[0] == "button" and e[3] == code]
@@ -467,7 +495,8 @@ def validate_remote_pair(dest):
         require(painted > area.width * area.height * .75, "native display menu not drawn")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
                 display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
-                file_drop=positions[0], rejected_drop=True)
+                file_drop=positions[0], rejected_drop=True, returned_file=returned,
+                private_drag_rejected=True, move_only_rejected=True, interrupted_drag_cancelled=True, partial_read_cancelled=True)
 
 
 def delivered_rows(status, label, names, disabled_rates=None):
@@ -674,6 +703,9 @@ def validate_remote(read):
         ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
         ["KeyPress", "54"], ["KeyRelease", "54"]],
         f"unexpected click-edge drag order or hover input: {edge}")
+    returned = read("x_drop_events")
+    require(returned == [["start"], ["target_ready"], ["drop_at", "1120", "412"], ["drop_received"]],
+            f"expected one staged Wayland copy at the X11 viewer's physical release: {returned}")
     drop = read("drop_events")
     require(len(drop) == 4 and drop[:2] == [["start"], ["target_ready"]]
             and len(drop[2]) == 3 and drop[2][0] == "drop_at" and drop[3] == ["drop_received"]
@@ -681,6 +713,7 @@ def validate_remote(read):
             f"expected one verified file copy near the root center: {drop}")
     return dict(rgb=rgb, motion=positions, scroll=axes, keyboard=True, drag=True, clipboard_text=True,
                 clipboard_images=True, clipboard_files=True, revoked_on_vt_switch=True,
+                x11_viewer_drop=returned[2][1:],
                 native_viewer=dict(keyboard=True, mouse=True, clipboard_text=True, escape=True,
                                    clipboard_restrictions=True, edge_drag=True, hover_reentry=True,
                                    file_drop=drop[2][1:]),

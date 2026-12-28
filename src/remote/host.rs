@@ -2399,16 +2399,20 @@ pub struct HostOptions {
 }
 
 #[cfg(feature = "remote-wayland")]
-fn allow_native_file_drops(options: &HostOptions) -> bool {
-    options.capture_source == CaptureSource::WaylandDesktop
+fn native_drag_flags(options: &HostOptions) -> u32 {
+    if options.capture_source == CaptureSource::WaylandDesktop
         && options.once
         && options.allow_input
         && options.allow_clipboard
         && options.clipboard_mode == ClipboardMode::All
         && options.clipboard_file_limit > 0
-        && options.clipboard_direction != ClipboardDirection::FromHost
         && options.capture_area == CaptureArea::Root
         && options.shared_sources.is_empty()
+    {
+        super::wayland_desktop::drag_flags(options.clipboard_direction.mask())
+    } else {
+        0
+    }
 }
 
 /// Build an immutable host-only grant set. Initial selection is always first;
@@ -3430,11 +3434,15 @@ pub fn run_host_with_media(
     let window_capture = if options.capture_source == CaptureSource::WaylandDesktop {
         #[cfg(feature = "remote-wayland")]
         {
-            use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, FILE_DROP, INPUT};
-            let drops = allow_native_file_drops(&options) && super::x11_drag::enabled();
+            use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, INPUT};
+            let drops = if super::x11_drag::enabled() {
+                native_drag_flags(&options)
+            } else {
+                0
+            };
             let flags = u32::from(options.allow_input) * INPUT
                 | u32::from(options.allow_clipboard) * CLIPBOARD
-                | u32::from(drops) * FILE_DROP
+                | drops
                 | u32::from(allow_audio) * AUDIO;
             let areas = grants
                 .iter()
@@ -4587,13 +4595,9 @@ fn serve_authenticated_with_video_policy(
                         super::x11_drag::Session::host(options.display.clone(), current),
                     ),
                     #[cfg(feature = "remote-wayland")]
-                    HostCapture::WaylandDesktop(desktop)
-                        if clipboard_policy.1 & ClipboardDirection::ToHost.mask() != 0 =>
-                    {
-                        desktop
-                            .file_drops()
-                            .map(|sender| super::x11_drag::Session::native_host(sender, current))
-                    }
+                    HostCapture::WaylandDesktop(desktop) => desktop
+                        .file_drops(clipboard_policy.1)
+                        .map(|sender| super::x11_drag::Session::native_host(sender, current)),
                     _ => None,
                 };
                 if let Some(session) = session {
@@ -8094,28 +8098,19 @@ fn receive_input_scoped(
                                         .map_err(LocalRuntimeFailure::input)?;
                                 }
                                 // The codec isolates this release in its own scoped batch.
-                                // Keep the catcher alive until the real release is flushed.
-                                let _catcher =
-                                    if let [super::x11_input::InputEvent::DropOutside { token }] =
-                                        events.as_slice()
-                                    {
-                                        let clipboard = clipboard
-                                            .filter(|c| c.drag_out_negotiated(area))
-                                            .ok_or_else(|| {
-                                                invalid_data("file drag was not negotiated")
-                                            })?;
-                                        if injector.primary_held() {
-                                            injector.sync().map_err(LocalRuntimeFailure::input)?;
-                                            clipboard.catch_release(*token)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                injector
-                                    .inject_batch(&events, area)
-                                    .map_err(LocalRuntimeFailure::input)?;
+                                if let [super::x11_input::InputEvent::DropOutside { token }] =
+                                    events.as_slice()
+                                {
+                                    let clipboard = clipboard
+                                        .filter(|c| c.drag_out_negotiated(area))
+                                        .ok_or_else(|| {
+                                            invalid_data("file drag was not negotiated")
+                                        })?;
+                                    injector.drop_outside(area, *token, clipboard)
+                                } else {
+                                    injector.inject_batch(&events, area)
+                                }
+                                .map_err(LocalRuntimeFailure::input)?;
                                 Ok(())
                             }
                         }
@@ -11500,23 +11495,28 @@ mod tests {
 
     #[cfg(feature = "remote-wayland")]
     #[test]
-    fn native_file_drops_require_an_immutable_root_and_file_receive_consent() {
+    fn native_file_drops_require_an_immutable_root_and_each_authorized_direction() {
+        use crate::remote_desktop_protocol::{FILE_DROP, FILE_SEND};
         let mut options = test_host_source_options();
         options.capture_source = CaptureSource::WaylandDesktop;
         options.capture_area = CaptureArea::Root;
         options.allow_input = true;
         options.allow_clipboard = true;
         options.clipboard_file_limit = 1024;
-        assert!(allow_native_file_drops(&options));
+        options.clipboard_direction = ClipboardDirection::Both;
+        assert_eq!(native_drag_flags(&options), FILE_DROP | FILE_SEND);
         options.clipboard_direction = ClipboardDirection::ToHost;
-        assert!(allow_native_file_drops(&options));
+        assert_eq!(native_drag_flags(&options), FILE_DROP);
+        options.clipboard_direction = ClipboardDirection::FromHost;
+        assert_eq!(native_drag_flags(&options), FILE_SEND);
+        options.clipboard_direction = ClipboardDirection::Both;
         for case in 0..9 {
             let mut denied = options.clone();
             match case {
                 0 => denied.allow_clipboard = false,
                 1 => denied.allow_input = false,
                 2 => denied.clipboard_mode = ClipboardMode::TextImages,
-                3 => denied.clipboard_direction = ClipboardDirection::FromHost,
+                3 => denied.capture_source = CaptureSource::Root,
                 4 => denied.clipboard_file_limit = 0,
                 5 => denied.capture_area = CaptureArea::Monitor("DP-1".into()),
                 6 => denied
@@ -11525,7 +11525,7 @@ mod tests {
                 7 => denied.capture_area = CaptureArea::Window(42),
                 _ => denied.once = false,
             }
-            assert!(!allow_native_file_drops(&denied), "case {case}");
+            assert_eq!(native_drag_flags(&denied), 0, "case {case}");
         }
     }
 
