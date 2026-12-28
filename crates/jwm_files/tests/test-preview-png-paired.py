@@ -113,6 +113,45 @@ class PngPaired(unittest.TestCase):
             with patch.object(paired,"receipt",return_value=[sample(341,682)]*3), self.assertRaises(ValueError):
                 paired.summary(root,fractional_rgba=True)
 
+    def test_fractional_gray_fixtures_and_strict_geometry(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for layout, mode in (("gray-fractional","L"),("gray-alpha-fractional","LA")):
+                paired.fixture(root / layout, layout)
+                images, entries = pilot.verified_fixture(root / layout)
+                item = entries[2]
+                self.assertEqual(item["size"], list(paired.FRACTIONAL_RGBA_SIZE))
+                self.assertEqual(item.get("gray_alpha", False), mode == "LA")
+                with Image.open(images / item["name"]) as image:
+                    self.assertEqual(image.mode, mode)
+                    for header in (64,80,120,144):
+                        surface = Image.new("RGB",(800,480),(25,27,30))
+                        height = surface.height - header
+                        width = image.width * height // image.height
+                        preview = image.convert("RGBA").resize((width,height),Image.Resampling.BOX)
+                        surface.paste(preview,((800-width)//2,header),preview.getchannel("A"))
+                        pixel = lambda x,y: surface.getpixel((x,y))
+                        bounds = pilot.verify_large_marker(pixel,*surface.size,item["center_rgb"],3)
+                        if mode == "LA":
+                            pilot.alpha_pixels(pixel,bounds)
+            source_trace = trace().replace("3840x2160","2047x4095").replace("640x360","223x448")
+            got = paired.first_decode(source_trace,paired.FRACTIONAL_RGBA_SIZE)
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            def sample(w,h):
+                return dict(got,output=[w,h],ms=50,
+                            **{f"observer_{name}_ns":12_500_000 for name in paired.OBSERVER})
+            with patch.object(paired,"receipt",return_value=[sample(223,448)]*3):
+                result = paired.summary(root,fractional_gray=True)
+                self.assertEqual(set(result),set(paired.FRACTIONAL_GRAY_COLORS))
+                self.assertTrue(all(v["baseline"]["n"]==6 for v in result.values()))
+            with patch.object(paired,"receipt",return_value=[sample(341,682)]*3), self.assertRaises(ValueError):
+                paired.summary(root,fractional_gray=True)
+
+    def test_fractional_gray_alpha_receipt_requires_both_witnesses(self):
+        self.check_alpha_receipt("gray-alpha-fractional","gray_alpha",[146,146,146])
+
     def test_previous_wide_fixture_can_miss_window_center_with_chrome(self):
         # The failed baseline had decoded 8191x1023 -> 768x95 and reached
         # after-paint. Model that raster with 80px of top chrome; the
@@ -173,7 +212,7 @@ class PngPaired(unittest.TestCase):
             root = Path(directory)
             manifest = root / "manifest.json"
             image = {"name": "03-large-alpha.png", "center_rgb": rgb, marker: True}
-            if layout == "rgba-fractional":
+            if layout in ("rgba-fractional", "gray-alpha-fractional"):
                 image["size"] = list(paired.FRACTIONAL_RGBA_SIZE)
             manifest.write_text(json.dumps({"images": [{}, {}, image]}))
             report = root / "report"
@@ -194,7 +233,7 @@ class PngPaired(unittest.TestCase):
                                          input_ns=5_000_000, discovery_ns=15_000_000,
                                          ownership_ns=5_000_000, pixel_poll_ns=25_000_000))
                 rows.append(dict(event="verified_cache_hit", trial=i, body=image["name"]))
-                (report / f"trial-{i}.stderr").write_text(trace().replace("3840x2160", "2047x4095").replace("640x360", "223x448") if layout == "rgba-fractional" else trace())
+                (report / f"trial-{i}.stderr").write_text(trace().replace("3840x2160", "2047x4095").replace("640x360", "223x448") if layout in ("rgba-fractional", "gray-alpha-fractional") else trace())
             rows.append(dict(event="status", status="passed"))
             def write(records):
                 (report / "events.jsonl").write_text("\n".join(map(json.dumps, records)))
