@@ -1,10 +1,12 @@
 //! Per-attempt FBO evidence. A texture allocation identity is not a content serial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FboPresentationCandidate {
     pub(crate) token: u64,
     pub(crate) window: u64,
     pub(crate) texture: u32,
     pub(crate) texture_size: (u32, u32),
+    /// Expected sampling rectangle from the same committed attachment.
+    pub(crate) content_uv: [f32; 4],
     pub(crate) rect: (i32, i32, u32, u32),
 }
 /// Deliberately non-Clone: the backend consumes each successful draw receipt once.
@@ -208,6 +210,7 @@ mod tests {
             window: 2,
             texture: 3,
             texture_size: (10, 10),
+            content_uv: [0.0, 0.0, 1.0, 1.0],
             rect: (0, 0, 10, 10),
         }
     }

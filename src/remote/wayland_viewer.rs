@@ -3,7 +3,7 @@
 //! explicit scoped input mode is enabled and admitted.
 //! A buffer release only frees storage. Only wp_presentation.presented earns ACK.
 use super::RemoteResult;
-use super::frame::RecyclableDecodedFrame;
+use super::frame::{FrameInfo, RecyclableDecodedFrame};
 use super::window_size::WindowSize;
 use super::x11_viewer::ViewerEvent;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -42,6 +42,8 @@ mod pointer;
 #[cfg(all(test, feature = "backend-wayland-udev"))]
 #[path = "wayland_viewer_popup_presentation.rs"]
 pub(crate) mod popup_presentation;
+#[path = "wayland_viewer_scale.rs"]
+mod scale;
 
 #[cfg(all(test, feature = "backend-wayland-udev"))]
 thread_local! {
@@ -238,6 +240,7 @@ pub(super) fn socket_path(display: Option<&str>) -> RemoteResult<PathBuf> {
     Ok(runtime.join(path))
 }
 struct Pending {
+    upscaled: bool,
     mapping: pointer::Mapping,
     token: u64,
     sequence: u64,
@@ -760,11 +763,9 @@ impl State {
             return Err("stale or duplicate Wayland presentation feedback".into());
         }
         if !presented {
-            if self
-                .desktop
-                .as_mut()
-                .is_some_and(|d| d.retry_discarded(pending.started, Instant::now()))
-            {
+            if self.desktop.as_mut().is_some_and(|d| {
+                d.retry_discarded(pending.started, Instant::now(), pending.upscaled)
+            }) {
                 // A desktop may be temporarily covered. Invalidate input,
                 // repaint our retained image and wait for the replacement
                 // commit's own feedback. Window leases stay terminal.
@@ -809,6 +810,7 @@ impl State {
 }
 
 struct ViewerSurface {
+    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
@@ -825,13 +827,17 @@ impl ViewerSurface {
         toplevel.set_app_id("jwm-remote-readonly".into());
         surface.commit();
         Self {
+            viewport: None,
             surface,
             xdg_surface,
             toplevel,
         }
     }
 
-    fn destroy(&self) {
+    fn destroy(&mut self) {
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
         self.toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();
@@ -1568,17 +1574,17 @@ impl WaylandViewer {
         }
         let scope = (frame.source_epoch(), frame.geometry_epoch());
         self.prepare_draw_scope(scope)?;
-        let Some(index) = self.prepare_slot()? else {
+        let Some((index, upload)) = self.prepare_slot(frame.dimensions())? else {
             return Ok(false);
         };
         if let Some(previous) = self.last_frame.as_mut() {
             frame.reuse_canvas_from(previous);
         }
-        let delta = incremental_damage(self.last_frame.as_ref(), &frame, self.state.buffer_size());
+        let delta = incremental_damage(self.last_frame.as_ref(), &frame, upload.size);
         // Replace immediately after transferring its RGB allocation. On any
         // upload error below the session ends without attaching partial pixels.
         self.last_frame = None;
-        self.commit_prepared(index, &frame, delta, acknowledge)?;
+        self.commit_prepared(index, upload, &frame, delta, acknowledge)?;
         #[cfg(feature = "remote-h264")]
         {
             self.last_native = None;
@@ -1599,18 +1605,24 @@ impl WaylandViewer {
         self.state.check()
     }
 
-    fn prepare_slot(&mut self) -> RemoteResult<Option<usize>> {
+    fn prepare_slot(
+        &mut self,
+        encoded: (u32, u32),
+    ) -> RemoteResult<Option<(usize, scale::Upload)>> {
+        let encoded = (u16::try_from(encoded.0)?, u16::try_from(encoded.1)?);
+        super::frame::validate_dimensions(encoded.0, encoded.1)?;
         // The retirement fence can dispatch a newer configure. Replan after
         // the old storage is retired, before writing a replacement buffer.
         while !self.state.closed {
-            let (width, height) = self.state.buffer_size();
+            let upload = self.state.upload_plan(encoded);
+            let (width, height) = upload.size;
             let metas: Vec<_> = self.state.slots.iter().map(|slot| slot.meta).collect();
             match plan_slot(&metas, (width, height))? {
-                SlotPlan::Reuse(index) => return Ok(Some(index)),
+                SlotPlan::Reuse(index) => return Ok(Some((index, upload))),
                 SlotPlan::Replace(index) => self.retire_slot(index)?,
                 SlotPlan::Allocate => {
                     let bytes = usize::from(width) * usize::from(height) * 4;
-                    return self.allocate_slot(width, height, bytes).map(Some);
+                    return Ok(Some((self.allocate_slot(width, height, bytes)?, upload)));
                 }
             }
         }
@@ -1620,24 +1632,26 @@ impl WaylandViewer {
     fn commit_prepared(
         &mut self,
         index: usize,
+        upload: scale::Upload,
         frame: &RecyclableDecodedFrame,
         delta: Option<super::frame::DamageRegions>,
         acknowledge: bool,
     ) -> RemoteResult<()> {
         let image = frame.image();
-        if image.width() == 0 || image.height() == 0 {
-            return Err("empty Wayland frame".into());
+        if image.dimensions() != frame.dimensions() {
+            return Err("invalid Wayland frame dimensions".into());
         }
-        super::frame::validate_dimensions(
-            u16::try_from(image.width())?,
-            u16::try_from(image.height())?,
-        )?;
-        let (width, height) = self.state.buffer_size();
+        let (width, height) = upload.size;
         dimensions(width, height)?;
         // Busy slots accumulate metadata only; release is still the sole
         // permission to write their storage. Each slot may lag by many commits.
         for slot in &mut self.state.slots {
-            slot.damage.accumulate(delta, (width, height));
+            let changes = if slot.meta.size == upload.size {
+                delta
+            } else {
+                None
+            };
+            slot.damage.accumulate(changes, upload.size);
         }
         let slot = &mut self.state.slots[index];
         if slot.meta.busy {
@@ -1666,28 +1680,24 @@ impl WaylandViewer {
         slot.damage.uploaded();
         let buffer = slot.buffer.clone();
         slot.meta.busy = true;
-        self.commit_buffer(
-            &buffer,
-            frame.sequence(),
-            (frame.source_epoch(), frame.geometry_epoch()),
-            (image.width() as u16, image.height() as u16),
-            (frame.source_width(), frame.source_height()),
-            dirty,
-            acknowledge,
-        )
+        self.commit_buffer(&buffer, frame.info(), upload, dirty, acknowledge)
     }
 
     fn commit_buffer(
         &mut self,
         buffer: &wl_buffer::WlBuffer,
-        sequence: u64,
-        scope: (u64, u64),
-        encoded: (u16, u16),
-        source: (u16, u16),
+        info: FrameInfo,
+        upload: scale::Upload,
         dirty: super::frame::DamageRegions,
         acknowledge: bool,
     ) -> RemoteResult<()> {
-        let (width, height) = self.state.buffer_size();
+        let (width, height) = upload.size;
+        let sequence = info.sequence;
+        let scope = (info.source_epoch, info.geometry_epoch);
+        let encoded = (
+            u16::try_from(info.encoded_size.0)?,
+            u16::try_from(info.encoded_size.1)?,
+        );
         let scale = self.state.buffer_scale();
         self.token = self
             .token
@@ -1713,15 +1723,17 @@ impl WaylandViewer {
                 .unwrap()
                 .feedback(&self.role.surface, &qh, self.token);
         self.state.pending = Some(Pending {
+            upscaled: upload.upscaled_by_compositor(),
             mapping: pointer::Mapping {
                 sequence,
                 source_epoch: scope.0,
                 geometry_epoch: scope.1,
                 generation: self.state.generation,
                 viewport: self.viewport(),
+                // Keep physical content geometry independent of SHM storage.
                 buffer_scale: scale,
                 encoded,
-                source,
+                source: info.source_size,
             },
             token: self.token,
             sequence,
@@ -1739,7 +1751,7 @@ impl WaylandViewer {
         let commit_observer = CONTROL_FRAME_OBSERVER.with(|slot| slot.borrow().clone());
         #[cfg(all(test, feature = "backend-wayland-udev"))]
         let mut commit_observation = commit_observer.as_ref().map(|o| o.lock().unwrap());
-        self.role.surface.set_buffer_scale(i32::from(scale));
+        self.role.apply_upload(&self.state, &qh, upload)?;
         self.role.surface.attach(Some(buffer), 0, 0);
         // The slot's accumulated damage covers every change since the last
         // attached image too. Keepalives/NativeProof still require a fresh
@@ -1749,7 +1761,8 @@ impl WaylandViewer {
                 .surface
                 .damage_buffer(0, 0, i32::from(width), i32::from(height));
         }
-        for &(x, y, w, h) in dirty.as_slice() {
+        for &rect in dirty.as_slice() {
+            let (x, y, w, h) = upload.damage(rect);
             self.role
                 .surface
                 .damage_buffer(i32::from(x), i32::from(y), i32::from(w), i32::from(h));
@@ -1836,6 +1849,18 @@ impl WaylandViewer {
         });
         Ok(index)
     }
+    /// Only one desktop commit can complete before the viewer drains it.
+    /// A resize or retry may have used a different path from the first draw.
+    pub(super) fn presented_with_viewport(&self, sequence: u64) -> bool {
+        self.role.viewport.is_some()
+            && self
+                .state
+                .desktop
+                .as_ref()
+                .and_then(|d| d.presented)
+                .is_some_and(|map| map.sequence == sequence)
+    }
+
     pub(super) fn take_presented_sequences(&mut self) -> RemoteResult<Vec<u64>> {
         self.pump()?;
         let sequences = std::mem::take(&mut self.state.completed);
@@ -1954,12 +1979,13 @@ impl WaylandViewer {
         {
             return Ok(());
         }
-        let Some(index) = self.prepare_slot()? else {
+        let encoded = self.last_frame.as_ref().unwrap().dimensions();
+        let Some((index, upload)) = self.prepare_slot(encoded)? else {
             return Ok(());
         };
         let acknowledge = self.state.viewport_redraw == Some(ViewportRedraw::AwaitingAck);
         let frame = self.last_frame.take().unwrap();
-        let result = self.commit_prepared(index, &frame, None, acknowledge);
+        let result = self.commit_prepared(index, upload, &frame, None, acknowledge);
         self.last_frame = Some(frame);
         result
     }
@@ -2175,6 +2201,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.desktop_globals.inhibit = Some(name);
                         return;
                     }
+                    "wp_viewporter" if version >= 1 => {
+                        state.desktop_globals.viewporter.get_or_insert(name);
+                        return;
+                    }
                     "wp_cursor_shape_manager_v1" => {
                         state.desktop_globals.cursors = Some(name);
                         return;
@@ -2248,6 +2278,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 if state.handoff.global == Some(name) && state.handoff.enabled {
                     state.handoff.fail("local handoff global removed");
+                }
+                if state.desktop_globals.viewporter == Some(name) {
+                    state.desktop_globals.viewporter = None;
+                    if let Some(manager) = state.desktop.as_mut().and_then(|d| d.viewporter.take())
+                    {
+                        manager.destroy();
+                    }
                 }
                 if state.desktop_globals.cursors == Some(name) {
                     state.desktop_globals.cursors = None;

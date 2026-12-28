@@ -5153,7 +5153,7 @@ impl WaylandCompositor {
                         && unchanged_quad
                         && !wt.has_alpha
                         && wt.color_transform.is_none()
-                        && wt.content_uv == [0.0, 0.0, 1.0, 1.0]
+                        && wt.content_uv == candidate.content_uv
                         && fade == 1.0
                         // Keep an ordinary visible contribution through the
                         // final output's quantization, including the default

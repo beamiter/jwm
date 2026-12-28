@@ -96,7 +96,7 @@ pub(super) struct SessionArgs {
     /// XEmbed container window ID (decimal) owned by the local application.
     #[arg(long, conflicts_with = "window_size")]
     x11_parent_window: Option<std::num::NonZeroU32>,
-    /// Scaling preference.
+    /// Viewer upscaling policy. auto and gpu can use the Wayland desktop compositor or XRender. cpu disables both.
     #[arg(long, default_value = "auto", value_parser = parse_scaling)]
     scaling: ScalingPolicy,
 }
@@ -107,7 +107,6 @@ impl SessionArgs {
             && self.display.is_none()
             && self.viewer_wayland_display.is_none()
             && self.x11_parent_window.is_none()
-            && self.scaling == ScalingPolicy::Auto
             && !self.wayland_scroll
             && !self.wayland_horizontal_scroll
             && !self.wayland_gestures
@@ -531,6 +530,8 @@ mod tests {
             &[][..],
             &["--control"],
             &["--reconnect-attempts", "2"],
+            &["--scaling", "cpu"],
+            &["--scaling", "gpu"],
             &["--clipboard"],
         ] {
             let mut cmd = command(flags);
@@ -545,7 +546,6 @@ mod tests {
             &["--viewer-backend", "wayland"],
             &["--display", ":10"],
             &["--x11-parent-window", "42"],
-            &["--scaling", "cpu"],
             &["--control", "--wayland-scroll"],
             &["--control", "--wayland-gestures"],
         ] {

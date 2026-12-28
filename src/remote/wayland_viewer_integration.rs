@@ -29,6 +29,7 @@ enum Command {
     Draw(u64),
     DrawFrame(Box<RecyclableDecodedFrame>),
     EnableReadOnlyResize,
+    PrepareDesktop(crate::remote::ScalingPolicy),
     Poll,
     Redraw,
     InvalidateSource,
@@ -91,6 +92,18 @@ impl Peer {
                             }
                             Command::DrawFrame(frame) => {
                                 tx.send(Reply::Drawn(viewer.draw_recyclable(*frame)?))?;
+                            }
+                            Command::PrepareDesktop(scaling) => {
+                                let mut options = readonly_options(
+                                    String::from("owned viewer"),
+                                    vec![0x4e; 32],
+                                    None,
+                                );
+                                options.viewer_backend =
+                                    crate::remote::viewer_backend::ViewerBackend::WaylandDesktop;
+                                options.scaling = scaling;
+                                viewer.prepare_desktop(&options)?;
+                                tx.send(Reply::ResizeEnabled)?;
                             }
                             Command::EnableReadOnlyResize => {
                                 viewer.enable_view_only_session();
@@ -194,6 +207,50 @@ impl Peer {
         self.thread.take().unwrap().join().unwrap();
     }
 }
+fn readonly_options(
+    address: String,
+    key: Vec<u8>,
+    display: Option<String>,
+) -> crate::remote::client::ClientOptions {
+    crate::remote::client::ClientOptions {
+        stats_json: false,
+        control_duration: Default::default(),
+        viewer_backend: crate::remote::viewer_backend::ViewerBackend::Wayland,
+        viewer_wayland_display: display,
+        wayland_keyboard: false,
+        wayland_pointer: false,
+        wayland_control: false,
+        wayland_gestures: false,
+        resumable_control: false,
+        wayland_seamless_input: false,
+        wayland_text: None,
+        static_lossless: false,
+        wayland_scroll: false,
+        wayland_horizontal_scroll: false,
+        wayland_popup_pointer: false,
+        resize_source: None,
+        follow_source_size: false,
+        window_size: None,
+        window_position: None,
+        quality: Default::default(),
+        x11_parent_window: None,
+        frame_limits: Default::default(),
+        address: address.clone().into(),
+        peer_label: address,
+        key: crate::remote::key::KeySource::Bytes(key),
+        display: None,
+        view_only: true,
+        grab_input: false,
+        seamless_input: None,
+        clipboard: false,
+        clipboard_mode: Default::default(),
+        clipboard_direction: Default::default(),
+        clipboard_file_limit: 0,
+        escape_key: "Escape".into(),
+        scaling: Default::default(),
+    }
+}
+
 // Production nested state intentionally exposes no presentation global. The
 // owned compositor explicitly takes responsibility for controlled GL feedback.
 fn register_test_presentation(server: &mut Server) {
@@ -306,6 +363,22 @@ fn verify_actual_gl_color(
     capture: &mut Capture,
     blue: bool,
 ) {
+    let pixels = read_viewer_pixels(server, gl, capture);
+    assert!(
+        pixels.chunks_exact(4).all(|p| if blue {
+            p[0] >= 250 && p[1] <= 3 && p[2] <= 3 && p[3] == 255
+        } else {
+            p[0] <= 3 && p[1] <= 3 && p[2] >= 250 && p[3] == 255
+        }),
+        "viewer must render selected red frame, not unrelated blue app"
+    );
+}
+
+fn read_viewer_pixels(
+    server: &mut Server,
+    gl: &mut HeadlessSmithayGles,
+    capture: &mut Capture,
+) -> Vec<u8> {
     let (buffer, mut file) = shm_buffer_file(server, &mut capture.client, [0x5a; 4]);
     let frame = capture.client.new_id();
     capture.client.request(capture.session, 0, &[frame]);
@@ -326,16 +399,9 @@ fn verify_actual_gl_color(
     let mut pixels = Vec::new();
     file.read_to_end(&mut pixels).unwrap();
     assert_eq!(pixels.len(), 800 * 600 * 4);
-    assert!(
-        pixels.chunks_exact(4).all(|p| if blue {
-            p[0] >= 250 && p[1] <= 3 && p[2] <= 3 && p[3] == 255
-        } else {
-            p[0] <= 3 && p[1] <= 3 && p[2] >= 250 && p[3] == 255
-        }),
-        "viewer must render selected red frame, not unrelated blue app"
-    );
     capture.client.request(frame, 0, &[]);
     server.roundtrip();
+    pixels
 }
 
 #[test]
@@ -847,11 +913,9 @@ fn actual_wayland_viewer_rapid_read_only_resize_retires_feedback_and_storage_sep
 fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
     use super::*;
     use crate::remote::{
-        client::ClientOptions,
         engine::{RemoteSession, SessionCommand, SessionState},
         source_wire::{SourceRequest, encode_source_changed},
         tile::{TileEncodeRequest, TileEncoder},
-        viewer_backend::ViewerBackend,
     };
     use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
     struct SocketDirectory(std::path::PathBuf);
@@ -1011,43 +1075,7 @@ fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
             }
         }
     });
-    let options = ClientOptions {
-        stats_json: false,
-        control_duration: Default::default(),
-        viewer_backend: ViewerBackend::Wayland,
-        viewer_wayland_display: Some(path.to_str().unwrap().into()),
-        wayland_keyboard: false,
-        wayland_pointer: false,
-        wayland_control: false,
-        wayland_gestures: false,
-        resumable_control: false,
-        wayland_seamless_input: false,
-        wayland_text: None,
-        static_lossless: false,
-        wayland_scroll: false,
-        wayland_horizontal_scroll: false,
-        wayland_popup_pointer: false,
-        resize_source: None,
-        follow_source_size: false,
-        window_size: None,
-        window_position: None,
-        quality: Default::default(),
-        x11_parent_window: None,
-        frame_limits: Default::default(),
-        address: address.clone().into(),
-        peer_label: address,
-        key: crate::remote::key::KeySource::Bytes(key),
-        display: None,
-        view_only: true,
-        grab_input: false,
-        seamless_input: None,
-        clipboard: false,
-        clipboard_mode: Default::default(),
-        clipboard_direction: Default::default(),
-        clipboard_file_limit: 0,
-        escape_key: "Escape".into(),
-        scaling: Default::default(),
-    };
+    let options = readonly_options(address, key, Some(path.to_str().unwrap().into()));
     let viewer =
         RemoteSession::connect(options, crate::remote::messages::FrameCodec::JpegTiles, 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1425,3 +1453,6 @@ mod popup_action_integration;
 
 #[path = "wayland_viewer_damage_integration.rs"]
 mod damage_integration;
+
+#[path = "wayland_viewer_scale_integration.rs"]
+mod scale_integration;

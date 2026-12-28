@@ -22,6 +22,7 @@ fn candidate(texture: u32, token: u64) -> FboPresentationCandidate {
         window: 7,
         texture,
         texture_size: (16, 12),
+        content_uv: [0.0, 0.0, 1.0, 1.0],
         rect: (8, 6, 16, 12),
     }
 }
@@ -991,6 +992,69 @@ mod native {
             })
             .unwrap();
     }
+    #[test]
+    fn scaled_shm_receipt_requires_the_committed_crop_and_current_attachment() {
+        let Some(mut gl) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        let (mut server, mut app) = setup();
+        let manager = app.client.bind("wp_viewporter", 1);
+        let viewport = app.client.new_id();
+        app.client.request(manager, 1, &[viewport, app.surface]);
+        app.client
+            .request(viewport, 1, &[128, 0, 15 * 256, 12 * 256]);
+        app.client.request(viewport, 2, &[32, 24]);
+        let first = commit(&mut server, &mut app, [0, 0, 255, 255], 1);
+        let scene = [(app.window.raw(), 8, 6, 32, 24)];
+        let prepared = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
+        let c = prepared.candidate();
+        assert_eq!(c.texture_size, (16, 12));
+        assert_eq!(c.rect, (8, 6, 32, 24));
+        assert_eq!(c.content_uv, [0.5 / 16., 0., 15. / 16., 1.]);
+        let receipt = gl
+            .renderer
+            .with_context(|raw| {
+                let mut comp = unsafe { WaylandCompositor::new(raw, 64, 48, false) }.unwrap();
+                plain(&mut comp);
+                insert_opaque_test_window(&mut comp, c.window, c.texture, 16, 12);
+                // A draw with the right texture ID but the old full UVs cannot
+                // complete the viewport commit, even though the pixels are red.
+                comp.set_presentation_candidate(Some(c));
+                assert!(draw(&mut comp, raw, &scene));
+                assert!(comp.take_presentation_receipt().is_none());
+                comp.windows.get_mut(&c.window).unwrap().content_uv = c.content_uv;
+                comp.set_presentation_candidate(Some(c));
+                assert!(draw(&mut comp, raw, &scene));
+                let pixels = unsafe { read_fbo_frame(raw, comp.output_fbo, 64, 48) };
+                assert_eq!(frame_pixel(&pixels, 64, 48, 32, 18), [255, 0, 0, 255]);
+                let receipt = comp.take_presentation_receipt().unwrap();
+                unsafe {
+                    comp.release_gpu_resources(raw, CompositorOutputTextureOwnership::RawCompositor)
+                };
+                receipt
+            })
+            .unwrap();
+        app.client.request(viewport, 1, &[0, 0, 16 * 256, 12 * 256]);
+        commit(&mut server, &mut app, [255, 0, 0, 255], 1);
+        assert!(prepared.finish(receipt, &server.state).is_none());
+        server.roundtrip();
+        assert!(
+            app.client
+                .events()
+                .iter()
+                .any(|e| e.sender == first && e.opcode == 2)
+        );
+        let next = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
+        assert_eq!(next.candidate().content_uv, [0., 0., 1., 1.]);
+        drop(next);
+        // Only opaque SHM enlargements can use this direct import.
+        commit(&mut server, &mut app, [0, 0, 255, 255], 0);
+        assert!(fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).is_none());
+        app.client.request(viewport, 2, &[8, 6]);
+        commit(&mut server, &mut app, [0, 0, 255, 255], 1);
+        assert!(fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).is_none());
+    }
+
     #[test]
     fn fbo_provenance_unsupported_alpha_does_not_reuse_previous_import_as_proof() {
         let Some(mut gl) = HeadlessSmithayGles::new() else {

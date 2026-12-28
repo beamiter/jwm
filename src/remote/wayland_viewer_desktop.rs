@@ -51,6 +51,7 @@ mod file_drop;
 
 #[derive(Default)]
 pub(super) struct Globals {
+    pub(super) viewporter: Option<u32>,
     pub(super) activation: Option<u32>,
     pub(super) inhibit: Option<u32>,
     pub(super) constraints: Option<u32>,
@@ -164,6 +165,8 @@ impl BackgroundWait {
 
 #[derive(Default)]
 pub(super) struct Desktop {
+    pub(super) viewporter:
+        Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     pub(super) menu: Option<DisplayMenu>,
     // Newer xdg_popup roles must be destroyed first, including on Drop.
     // The cursor always sits above the local chooser.
@@ -407,7 +410,12 @@ impl Desktop {
                 .is_some_and(|t| now < t)
     }
 
-    pub(super) fn retry_discarded(&mut self, started: Instant, now: Instant) -> bool {
+    pub(super) fn retry_discarded(
+        &mut self,
+        started: Instant,
+        now: Instant,
+        upscaled: bool,
+    ) -> bool {
         if self.inactive() {
             // Limit replay even if the compositor immediately discards every
             // commit. Focus and a successful presentation cancel the delay.
@@ -419,6 +427,16 @@ impl Desktop {
         }
         // First frames and active windows retain their bounded retry count.
         self.discarded = self.discarded.saturating_add(1);
+        // Older compositors advertise wp_viewporter but cannot certify a
+        // scaled desktop frame. Give the remaining retries to a fresh full
+        // upload. Only its own presented event can satisfy the pending ACK.
+        if upscaled
+            && self.discarded >= 2
+            && let Some(manager) = self.viewporter.take()
+        {
+            manager.destroy();
+            eprintln!("jwm-remote: scaled Wayland frames discarded, using CPU scaling");
+        }
         self.discarded <= 3
     }
 
@@ -1207,7 +1225,14 @@ impl WaylandViewer {
             return Err("Wayland desktop viewer requires an unambiguous wl_seat v5+".into());
         }
         let qh = self.queue.handle();
+        let viewporter = self
+            .state
+            .desktop_globals
+            .viewporter
+            .filter(|_| options.scaling != crate::remote::ScalingPolicy::Cpu)
+            .map(|name| self.registry.bind(name, 1, &qh, ()));
         let mut d = Desktop {
+            viewporter,
             identity: self.base_title.clone(),
             passive: options.can_keep_window(),
             resizes_source: options.resize_source.is_some() || options.follow_source_size,
@@ -1611,6 +1636,7 @@ mod tests {
     #[test]
     fn native_desktop_recovery_ignores_old_feedback_even_with_reused_frame_ids() {
         let pending = |token, generation| super::super::Pending {
+            upscaled: false,
             token,
             sequence: 1,
             source_epoch: 1,
@@ -1727,7 +1753,7 @@ mod tests {
         for i in 0..8 {
             let commit = start + Duration::from_secs(i);
             let discarded = commit + Duration::from_millis(100);
-            assert!(d.retry_discarded(commit, discarded));
+            assert!(d.retry_discarded(commit, discarded, false));
             d.invalidate();
             assert!(d.retry_pending(discarded));
             assert!(!d.retry_pending(discarded + Duration::from_millis(500)));
@@ -1736,11 +1762,11 @@ mod tests {
         }
         d.presented(presented());
         assert!(d.background.is_none());
-        assert!(d.retry_discarded(start, start));
+        assert!(d.retry_discarded(start, start, false));
         d.detach_surface();
         assert!(d.background.is_none() && !d.inactive());
         d.presented(presented());
-        assert!(d.retry_discarded(start, start));
+        assert!(d.retry_discarded(start, start, false));
         d.freeze();
         assert!(d.background.is_none() && !d.inactive());
     }
@@ -1785,11 +1811,11 @@ mod tests {
         );
         assert_eq!(Desktop::default().events(true), [ViewerEvent::Close]);
         for _ in 0..3 {
-            assert!(d.retry_discarded(Instant::now(), Instant::now()));
+            assert!(d.retry_discarded(Instant::now(), Instant::now(), false));
         }
-        assert!(!d.retry_discarded(Instant::now(), Instant::now()));
+        assert!(!d.retry_discarded(Instant::now(), Instant::now(), false));
         d.presented(presented());
-        assert!(d.retry_discarded(Instant::now(), Instant::now()));
+        assert!(d.retry_discarded(Instant::now(), Instant::now(), false));
     }
 
     #[test]

@@ -7,13 +7,13 @@ use x11rb::rust_connection::RustConnection;
 /// Where frames are scaled to the target dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScalingPolicy {
-    /// Use XRender downscaling/upscaling, except on NVIDIA's proprietary driver
-    /// where operations on composited or offscreen pixmaps can return unfinished frames.
+    /// Prefer compositor upscaling for native desktop viewers. Use XRender
+    /// on X11 except on NVIDIA's proprietary driver, where reads can race.
     #[default]
     Auto,
-    /// Always use XRender scaling in the X server.
+    /// Prefer the Wayland compositor or XRender when available.
     Gpu,
-    /// Force CPU scaling and the host's core X11 readback.
+    /// Force CPU scaling and, on X11 hosts, core readback.
     Cpu,
 }
 

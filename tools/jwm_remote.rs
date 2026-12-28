@@ -464,11 +464,11 @@ enum Command {
         #[arg(long, default_value = "30", value_parser = parse_fps)]
         fps: u16,
 
-        /// Allow H.264 hardware video. Wayland needs an opt-in DMA-BUF capture device.
+        /// Allow H.264 hardware video. Scoped Wayland windows need an opt-in DMA-BUF capture device.
         #[arg(long, conflicts_with_all = ["window", "scroll_copy", "allow_static_lossless"])]
         allow_h264: bool,
 
-        /// Allow mutually requested NVENC HEVC 4:4:4 for an X11 desktop.
+        /// Allow mutually requested NVENC HEVC 4:4:4 for a desktop.
         #[arg(long, requires = "allow_h264", conflicts_with = "wayland_select")]
         allow_hevc444: bool,
 
@@ -501,7 +501,9 @@ enum Command {
 
         /// Where frames are shrunk to the viewer's size: auto, gpu or cpu.
         ///
-        /// gpu uses XRender in the X server and reads back only what is sent.
+        /// Wayland desktop capture uses CPU resizing unless GPU capture
+        /// is configured. cpu also disables DMA-BUF capture. On X11, gpu
+        /// uses XRender and reads back only what is sent.
         /// auto does that except on NVIDIA's proprietary driver, where such
         /// reads can return a half-drawn frame. There the host checks a private
         /// pixmap readback against core GetImage and scales on the CPU.
@@ -804,9 +806,10 @@ enum Command {
         #[arg(long = "ssh-option", value_name = "OPTION")]
         ssh_options: Vec<String>,
 
-        /// auto uses GPU/XRender scaling except on NVIDIA's proprietary driver,
-        /// where XRender operations can return unfinished frames; there it scales
-        /// on the CPU. gpu forces XRender; cpu forces CPU scaling.
+        /// Scaling for the host and viewer. On X11, auto uses XRender except
+        /// on NVIDIA's proprietary driver. Native Wayland desktop viewers
+        /// can enlarge frames in the compositor. gpu prefers acceleration
+        /// when available and cpu forces CPU scaling.
         #[arg(long, default_value = "auto", value_parser = parse_scaling)]
         scaling: ScalingPolicy,
     },
@@ -987,9 +990,9 @@ enum Command {
         #[command(flatten)]
         frame_limits: FrameLimitArgs,
 
-        /// auto uses GPU/XRender upscaling except on NVIDIA's proprietary driver,
-        /// where XRender operations can return unfinished frames; there it scales
-        /// on the CPU. gpu forces XRender; cpu forces CPU scaling.
+        /// Native Wayland desktop viewers use wp_viewporter for upscaling.
+        /// On X11, auto uses XRender except on NVIDIA's proprietary driver.
+        /// gpu prefers compositor or XRender scaling and cpu forces CPU scaling.
         #[arg(long, default_value = "auto", value_parser = parse_scaling)]
         scaling: ScalingPolicy,
     },
@@ -1873,7 +1876,6 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
             viewer_wayland_display: None,
             display: None,
             window_position: None,
-            scaling: ScalingPolicy::Auto,
             wayland_keyboard: false,
             wayland_pointer: false,
             wayland_control: false,
@@ -1881,7 +1883,6 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
             wayland_popup_pointer: false,
             wayland_scroll: false,
             wayland_horizontal_scroll: false,
-            static_lossless: false,
             ..
         }
         | Command::Ssh {
@@ -1889,7 +1890,6 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
             viewer_wayland_display: None,
             display: None,
             window_position: None,
-            scaling: ScalingPolicy::Auto,
             ..
         }
         | Command::Doctor {
@@ -3110,7 +3110,12 @@ mod tests {
         for mut command in [
             parse(&["connect", "host", "--view-only"]),
             parse(&["connect", "host", "--view-only", "--follow-source-size"]),
+            parse(&["connect", "host", "--view-only", "--static-lossless"]),
             parse(&["connect", "host", "--toggle", "--grab-input"]),
+            parse(&["connect", "host", "--scaling", "gpu"]),
+            parse(&["connect", "host", "--scaling", "cpu"]),
+            parse(&["ssh", "host", "--scaling", "gpu"]),
+            parse(&["ssh", "host", "--scaling", "cpu"]),
             parse(&["ssh", "host", "--view-only"]),
             parse(&["doctor"]),
         ] {
@@ -3136,7 +3141,6 @@ mod tests {
             parse(&["ssh", "host", "--display", ":7"]),
             parse(&["connect", "host", "--viewer-backend", "x11"]),
             parse(&["connect", "host", "--window-position", "1,2"]),
-            parse(&["connect", "host", "--scaling", "gpu"]),
             parse(&["connect", "host", "--wayland-keyboard"]),
             parse(&[
                 "connect",

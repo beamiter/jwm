@@ -76,10 +76,29 @@ existing [relay](#internet-relay). The X11 viewer can use this host, and
 the native viewer can connect to either X11 backend. On a compatible JWM
 Wayland desktop, `connect`, `session`, `ssh`, `profile run`, the picker and local
 `doctor` select the native desktop viewer. Elsewhere the default is X11.
-An explicit backend takes precedence. X11 display, position and scaling
-overrides keep the X11 path. For a specific Wayland socket use both
+An explicit backend takes precedence. X11 display and position overrides
+keep the X11 path. For a specific Wayland socket use both
 `--viewer-backend wayland-desktop` and `--viewer-wayland-display SOCKET`.
 Saving a profile does not probe the display or store Wayland permissions.
+
+For desktop viewing, `--scaling auto` and `--scaling gpu` let a Wayland
+compositor with `wp_viewporter` enlarge smaller shared-memory images.
+This also works with JPEG. An exact 2× enlargement uploads one quarter
+as many pixels. Letterboxes remain outside the input area. The viewer keeps
+the full buffer for downscaling, high-DPI detail that would be lost in
+logical pixels, and compositors without this protocol. `--scaling cpu`
+disables compositor upscaling. These choices apply to the selected desktop
+viewer and do not require X11. The scoped single-window viewer retains
+its own buffer and input mapping.
+With `--stats-json`, a presented upscaled SHM frame reports
+`last_presentation_path` as `wayland-shm-viewport`. If a compositor repeatedly
+discards that path, the viewer repaints at full size and waits for new
+presentation feedback before acknowledging the frame.
+
+For read-only text or code, combine `host --wayland-desktop --once
+--allow-static-lossless` with `connect HOST --view-only --static-lossless`.
+Stable tiles receive bounded PNG repairs at the encoded resolution. This
+desktop option excludes input, clipboard sharing and remote resizing.
 
 Press **Super+R** or run `jwm-remote pick` to search devices, join a
 desktop or start a phone share. The hub and setup dialogs use JWM's Wayland

@@ -331,10 +331,8 @@ impl WaylandViewer {
             self.last_frame = None;
             self.commit_buffer(
                 &buffer.object,
-                info.sequence,
-                scope,
-                encoded,
-                info.source_size,
+                info,
+                super::scale::Upload::direct(size),
                 DamageRegions::default(),
                 acknowledge,
             )?;

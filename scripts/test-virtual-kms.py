@@ -483,6 +483,13 @@ def validate_pair_overlay(rgb, label):
 
 
 def validate_remote_pair(dest):
+    stats = json.loads((dest / "viewer/pair_viewport.json").read_text())
+    frame = stats.get("last_frame") or {}
+    require(stats.get("last_presentation_path") == "wayland-shm-viewport"
+            and stats.get("drawn", 0) > 0 and stats.get("acked", 0) > 0
+            and frame.get("source_dimensions") == list(PRIMARY)
+            and frame.get("encoded_dimensions") == [512, 384],
+            "missing presented, half-resolution Wayland viewport")
     events = json.loads((dest / "host/pair_events.json").read_text())
     delivery = json.loads((dest / "host/drop_events.json").read_text())
     drops = [row for row in delivery if row[0].startswith("drop_")]
@@ -534,6 +541,7 @@ def validate_remote_pair(dest):
                 else:
                     require(pixel[2] > 150 and max(pixel[:2]) < 65, f"missing blue probe in {label}: {pixel}")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
+                viewport_upscale=frame["encoded_dimensions"],
                 cursor_restored=True, previous_cursor_removed=True, cursor_menu_overlap_checked=True,
                 display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
                 file_drop=positions[0], rejected_drop=True, returned_file=returned,

@@ -274,6 +274,15 @@ class DesktopTests(unittest.TestCase):
             panel = frame.copy()
             panel.paste("white", (340, 8, 685, 185))
             panel.save(path / "viewer/pair_menu.png")
+            viewport = path / "viewer/pair_viewport.json"
+            stats = dict(last_presentation_path="wayland-shm-viewport", drawn=2, acked=2,
+                         last_frame=dict(encoded_dimensions=[512, 384], source_dimensions=list(KMS.PRIMARY)))
+            for bad in [dict(acked=0), dict(drawn=0), dict(last_presentation_path="rgb"),
+                        dict(last_frame=None), dict(last_frame=stats["last_frame"] | dict(encoded_dimensions=[1024, 768]))]:
+                KMS.save(viewport, stats | bad)
+                with self.subTest(stats=bad), self.assertRaisesRegex(RuntimeError, "viewport"):
+                    KMS.validate_remote_pair(path)
+            KMS.save(viewport, stats)
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
             for label in ("revealed", "header", "menu_cursor", "menu_edge", "menu_back", "second"):
                 image = path / f"viewer/pair_{label}.png"

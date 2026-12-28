@@ -21,7 +21,7 @@ if $dual; then
     probe=$!
     sleep .8
     step move
-    jwm-remote host --wayland-desktop --once --monitor Virtual-1 --share-all-monitors \
+    jwm-remote host --wayland-desktop --once --monitor Virtual-1 --share-all-monitors --max-width 512 \
         --listen 192.0.2.1:45266 --allow-lan --key-file /root/test.key --allow-input --allow-clipboard \
         >/host.log 2>&1 &
     host=$!
@@ -56,7 +56,7 @@ else
     jwm-remote doctor --key-file /root/test.key >/doctor.log
     grep -q 'selected viewer: wayland-desktop' /doctor.log
     JWM_REMOTE_READ_AHEAD=1 jwm-remote connect 192.0.2.1:45266 \
-        --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+        --stats-json --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
     viewer=$!
     wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
     wait_title Virtual-1 "Click to control"
@@ -69,6 +69,10 @@ else
     printf 'native-controller-测试' | wl-copy -t text/plain
     wait_paste 'native-host-测试'
     step pair_copies
+    # The first 1024x768 monitor fits in a 512x384 encoded frame. Require
+    # a real presentation through wp_viewport before obscuring the viewer.
+    wait_log /viewer.log '"last_presentation_path":"wayland-shm-viewport"' "$viewer"
+    report pair_viewport grep -m1 '"last_presentation_path":"wayland-shm-viewport"' /viewer.log
     # The inactive viewer releases its grab. The other application takes
     # the keyboard and its input must stay local while the picture waits.
     native_shell_client --fullscreen --title RemoteCover --color 20ef20 >/cover.log 2>&1 &
@@ -164,7 +168,7 @@ if $dual; then
     wait_exit "$probe"
 else
     step pair_drop_listen
-    jwm-remote connect 192.0.2.1:45266 --clipboard --grab-input --seamless-input=click \
+    jwm-remote connect 192.0.2.1:45266 --scaling cpu --clipboard --grab-input --seamless-input=click \
         --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
     viewer=$!
     wait_title Control 'Drag files to host'

@@ -4081,33 +4081,34 @@ fn viewer_loop(
 
         apply_pending_cursor(viewer, state, source_epoch)?;
         for sequence in viewer.take_presented_sequences()? {
-            let purpose = pending_presentations
-                .iter()
+            let timing = pending_presentations
+                .iter_mut()
                 .find(|timing| timing.sequence == sequence)
-                .ok_or_else(|| invalid_data("presentation lacks authenticated frame purpose"))?
-                .purpose;
-            if let Some(timing) = pending_presentations
-                .iter()
-                .find(|timing| timing.sequence == sequence)
+                .ok_or_else(|| invalid_data("presentation lacks authenticated frame purpose"))?;
+            if timing.source_epoch != source_epoch {
+                continue;
+            }
+            #[cfg(feature = "remote-wayland")]
+            if let Viewer::Wayland(native_viewer) = viewer
+                && native_viewer.presented_with_viewport(sequence)
             {
-                if timing.source_epoch != source_epoch {
-                    continue;
-                }
-                if purpose != FramePurpose::VisualRepair {
-                    presented_scope = (timing.source_epoch, timing.geometry_epoch);
-                    last_presented = Some(DrawnScope {
-                        source_epoch: presented_scope.0,
-                        geometry_epoch: presented_scope.1,
-                        frame_sequence: sequence,
-                    });
-                    if let Some(follow) = state.resize.lock().unwrap().follow.as_mut() {
-                        follow.presented(
-                            presented_scope,
-                            timing.source_size,
-                            timing.viewport_revision,
-                            Instant::now(),
-                        );
-                    }
+                timing.presentation_path = "wayland-shm-viewport";
+            }
+            let purpose = timing.purpose;
+            if purpose != FramePurpose::VisualRepair {
+                presented_scope = (timing.source_epoch, timing.geometry_epoch);
+                last_presented = Some(DrawnScope {
+                    source_epoch: presented_scope.0,
+                    geometry_epoch: presented_scope.1,
+                    frame_sequence: sequence,
+                });
+                if let Some(follow) = state.resize.lock().unwrap().follow.as_mut() {
+                    follow.presented(
+                        presented_scope,
+                        timing.source_size,
+                        timing.viewport_revision,
+                        Instant::now(),
+                    );
                 }
             }
             // Publish actual NativeProof presentation evidence before its ACK

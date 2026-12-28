@@ -107,6 +107,9 @@ done
   `DISPLAY`. The runner checks automatic desktop selection in `doctor`
   and `connect`, actual viewer pixels, input edges before
   and after five source changes, clipboard delivery and local revocation.
+  It requires an acknowledged, compositor-upscaled 512×384 frame from the
+  1024×768 primary monitor. The file-drop session also checks that explicitly
+  selecting CPU scaling keeps the native viewer.
   A fullscreen application covers the viewer during a prolonged wait
   with read-ahead enabled. Its keystroke must stay local. The remote
   picture and click-to-control mode must return when the cover closes.

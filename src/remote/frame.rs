@@ -72,14 +72,7 @@ pub(super) struct FrameInfo {
 impl FrameLease {
     pub(super) fn info(&self) -> FrameInfo {
         match self {
-            Self::Cpu(frame) => FrameInfo {
-                session_epoch: u128::from_be_bytes(frame.scope.session_epoch),
-                source_epoch: frame.source_epoch(),
-                geometry_epoch: frame.geometry_epoch(),
-                sequence: frame.sequence(),
-                source_size: (frame.source_width(), frame.source_height()),
-                encoded_size: frame.dimensions(),
-            },
+            Self::Cpu(frame) => frame.info(),
             #[cfg(feature = "remote-h264")]
             Self::Vaapi { info, .. } => *info,
         }
@@ -389,6 +382,17 @@ pub(crate) struct RecyclableDecodedFrame {
 }
 
 impl RecyclableDecodedFrame {
+    pub(super) fn info(&self) -> FrameInfo {
+        FrameInfo {
+            session_epoch: u128::from_be_bytes(self.scope.session_epoch),
+            source_epoch: self.source_epoch(),
+            geometry_epoch: self.geometry_epoch(),
+            sequence: self.sequence(),
+            source_size: (self.source_width(), self.source_height()),
+            encoded_size: self.dimensions(),
+        }
+    }
+
     pub(crate) fn new(
         sequence: u64,
         source_width: u16,

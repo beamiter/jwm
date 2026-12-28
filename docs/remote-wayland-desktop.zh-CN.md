@@ -41,7 +41,7 @@ jwm-remote host --wayland-desktop --once --listen 127.0.0.1:48221 \
 控制端运行下列命令。仅观看时改用 `--view-only`，去掉抓取和剪贴板参数。
 新版 JWM Wayland 会话中，`connect`、`session`、`profile run`、`ssh` 和设备列表会自动
 选择原生窗口。运行 `jwm-remote doctor` 可查看选择结果。显式指定后端优先，
-指定 X11 显示、窗口坐标或 X11 缩放策略时保留 X11 窗口。
+指定 X11 显示或窗口坐标时保留 X11 窗口。
 
 ```sh
 jwm-remote connect 127.0.0.1:48221 \
@@ -54,6 +54,22 @@ jwm-remote connect 127.0.0.1:48221 \
 单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
 原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。重复打开同一连接时，
 已有窗口会请求桌面提醒或切入前台。
+
+当收到的画面小于窗口时，原生桌面查看器默认通过 `wp_viewporter` 让合成器
+放大画面。比如将 512×384 的画面放大到 1024×768 时，查看器只需上传原来
+四分之一的像素。黑边仍在控制区域之外，指针和独立光标随画面一起缩放。
+`--scaling auto` 和 `--scaling gpu` 都可以使用这条路径，无需 H.264。
+合成器缺少该协议，或使用它可能丢失高分屏细节时，查看器会在本机按窗口大小
+准备画面。需要固定使用 CPU 时加 `--scaling cpu`。缩放选项不会切换查看器后端。
+查看器加 `--stats-json` 后，`last_presentation_path` 为 `wayland-shm-viewport`
+表示这一帧通过合成器放大并已显示。旧版合成器若连续丢弃放大帧，查看器会
+自动重绘完整画面，收到新画面的显示确认后才恢复输入。
+
+只读查看代码或文档时，可在被控端使用
+`host --wayland-desktop --once --allow-static-lossless`，控制端使用
+`connect 地址 --view-only --static-lossless`。画面稳定后，主机会用 PNG 分批
+修复压缩造成的细节损失。修复针对传输分辨率，不能补回缩小前的空间细节。
+这种桌面模式不能同时启用键鼠、剪贴板或远端窗口尺寸调整。
 
 直连受信任的局域网时，在被控端明确使用本机的局域网地址并加 `--allow-lan`，
 控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。

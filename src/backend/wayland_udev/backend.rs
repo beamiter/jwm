@@ -6426,6 +6426,31 @@ impl Backend for UdevBackend {
                     // outside the client contour. Preserve transparent holes
                     // in the same offscreen pass used for surface trees.
                     let shape = self.state.bounding_shape(win).cloned();
+                    // Keep the exact imported texture for an opaque upscaled
+                    // SHM root. Other trees, CSD crops and resize transitions
+                    // still require Smithay's complete viewport handling.
+                    if has_viewport_state
+                        && shape.is_none()
+                        && !hidden_minimized_capture
+                        && !self.state.x11_surfaces.contains_key(&win)
+                        && let Some(root) = kms_ref.with_gles_renderer(|renderer| {
+                            surface_texture::scaled_root(renderer, &surface)
+                        })
+                        && root.destination == (w, h)
+                    {
+                        let inverted = root.texture.is_y_inverted();
+                        offscreen.remove(&win_id);
+                        tex_updates.push((
+                            win_id,
+                            root.texture,
+                            root.size.0,
+                            root.size.1,
+                            false,
+                            inverted,
+                            root.uv,
+                        ));
+                        continue;
+                    }
                     if !get_children(&surface).is_empty() || has_viewport_state || shape.is_some() {
                         let (gx, gy, cw, ch) = with_states(&surface, |states| {
                             let mut cached = states.cached_state.get::<SurfaceCachedState>();

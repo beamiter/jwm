@@ -194,7 +194,12 @@ impl Prepared {
             || window != self.candidate.window
             || !get_children(&self.surface).is_empty()
             || surface_texture(renderer, &self.surface)?
-                != (self.candidate.texture, self.candidate.texture_size, (w, h))
+                != (
+                    self.candidate.texture,
+                    self.candidate.texture_size,
+                    (w, h),
+                    self.candidate.content_uv,
+                )
         {
             return None;
         }
@@ -333,17 +338,13 @@ pub(crate) fn prepare(
     let (simple, geometry) = with_states(&surface, |states| {
         let mut attrs = states.cached_state.get::<SurfaceAttributes>();
         let attrs = attrs.current();
-        let mut viewport = states.cached_state.get::<ViewportCachedState>();
-        let viewport = viewport.current();
         let mut shell = states.cached_state.get::<SurfaceCachedState>();
         let geometry = shell.current().geometry;
         let simple = attrs.buffer_scale > 0
             && attrs.buffer_transform == wl_output::Transform::Normal
             && attrs
                 .buffer_delta
-                .is_none_or(|delta| delta.x == 0 && delta.y == 0)
-            && viewport.src.is_none()
-            && viewport.dst.is_none();
+                .is_none_or(|delta| delta.x == 0 && delta.y == 0);
         (simple, geometry)
     });
     let has_feedback = with_states(&surface, |states| {
@@ -353,7 +354,7 @@ pub(crate) fn prepare(
     if !simple || !has_feedback {
         return None;
     }
-    let (texture, texture_size, (width, height)) = surface_texture(renderer, &surface)?;
+    let (texture, texture_size, (width, height), content_uv) = surface_texture(renderer, &surface)?;
     if geometry.is_some_and(|r| {
         r.loc.x != 0 || r.loc.y != 0 || r.size.w != width as i32 || r.size.h != height as i32
     }) {
@@ -371,6 +372,7 @@ pub(crate) fn prepare(
             window,
             texture,
             texture_size,
+            content_uv,
             rect: (x, y, width, height),
         },
         surface,
@@ -383,10 +385,20 @@ pub(crate) fn prepare(
     })
 }
 
-fn surface_texture(
-    renderer: &mut GlesRenderer,
-    surface: &WlSurface,
-) -> Option<(u32, (u32, u32), (u32, u32))> {
+type Sample = (u32, (u32, u32), (u32, u32), [f32; 4]);
+
+fn surface_texture(renderer: &mut GlesRenderer, surface: &WlSurface) -> Option<Sample> {
+    let has_viewport = with_states(surface, |states| {
+        let mut viewport = states.cached_state.get::<ViewportCachedState>();
+        let view = viewport.current();
+        view.src.is_some() || view.dst.is_some()
+    });
+    if has_viewport {
+        // Use exactly the eligibility and source rectangle of the direct
+        // import. The tree compositor's offscreen texture cannot certify it.
+        let root = super::surface_texture::scaled_root(renderer, surface)?;
+        return Some((root.texture.tex_id(), root.size, root.destination, root.uv));
+    }
     import_surface_tree(renderer, surface).ok()?;
     let (texture, buffer_size, logical_size, has_alpha) = with_states(surface, |states| {
         let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
@@ -429,7 +441,7 @@ fn surface_texture(
     if has_alpha && !surface_declares_opaque_rect(surface, target) {
         return None;
     }
-    Some((texture, buffer_size, logical_size))
+    Some((texture, buffer_size, logical_size, [0.0, 0.0, 1.0, 1.0]))
 }
 
 #[cfg(test)]

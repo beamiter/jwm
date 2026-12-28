@@ -9,15 +9,90 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface_tree};
-use smithay::backend::renderer::{Bind, Color32F, Offscreen, Renderer, Texture, buffer_has_alpha};
+use smithay::backend::renderer::{
+    Bind, BufferType, Color32F, Offscreen, Renderer, Texture, buffer_has_alpha, buffer_type,
+};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{SurfaceAttributes, get_children, with_states};
+use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use std::collections::HashMap;
 
 pub(super) type OffscreenCache = HashMap<u64, (GlesTexture, u32, u32)>;
 pub(super) type TextureUpdate = (u64, GlesTexture, u32, u32, bool, bool, [f32; 4]);
+
+/// One opaque SHM root enlarged to its whole logical surface. Drawing the
+/// imported texture with the committed sampling rectangle avoids an extra
+/// FBO copy and keeps its identity available for presentation feedback.
+pub(super) struct ScaledRoot {
+    pub(super) texture: GlesTexture,
+    pub(super) size: (u32, u32),
+    pub(super) destination: (u32, u32),
+    pub(super) uv: [f32; 4],
+}
+
+pub(super) fn scaled_root(renderer: &mut GlesRenderer, surface: &WlSurface) -> Option<ScaledRoot> {
+    if !get_children(surface).is_empty() {
+        return None;
+    }
+    import_surface_tree(renderer, surface).ok()?;
+    with_states(surface, |states| {
+        let mut viewport = states.cached_state.get::<ViewportCachedState>();
+        let viewport = viewport.current();
+        let destination = viewport.dst?;
+        let mut shell = states.cached_state.get::<SurfaceCachedState>();
+        if shell
+            .current()
+            .geometry
+            .is_some_and(|geo| geo != Rectangle::from_size(destination))
+        {
+            return None;
+        }
+        let data = states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()?
+            .lock_safe();
+        let buffer = data.buffer()?;
+        if !matches!(buffer_type(buffer), Some(BufferType::Shm))
+            || buffer_has_alpha(buffer)?
+            || data.buffer_transform() != Transform::Normal
+            || data.buffer_scale() != 1
+        {
+            return None;
+        }
+        let view = data.view()?;
+        let texture = data.texture::<GlesTexture>(renderer.context_id())?;
+        let size = data.buffer_size()?;
+        let bounds = Rectangle::from_size(size.to_f64());
+        if size.is_empty()
+            || (texture.width(), texture.height()) != (size.w as u32, size.h as u32)
+            || view.offset != (0, 0).into()
+            || view.dst != destination
+            || destination.w < size.w
+            || destination.h < size.h
+            || view.src != viewport.src.unwrap_or(bounds)
+            || view.src.size.w < 1.0
+            || view.src.size.h < 1.0
+            || !bounds.contains_rect(view.src)
+        {
+            return None;
+        }
+        let src = view.src;
+        let uv = [
+            (src.loc.x / bounds.size.w) as f32,
+            (src.loc.y / bounds.size.h) as f32,
+            (src.size.w / bounds.size.w) as f32,
+            (src.size.h / bounds.size.h) as f32,
+        ];
+        Some(ScaledRoot {
+            texture: texture.clone(),
+            size: (size.w as u32, size.h as u32),
+            destination: (destination.w as u32, destination.h as u32),
+            uv,
+        })
+    })
+}
 
 /// Return the part of the popup that can contribute pixels, in coordinates
 /// local to its root. Neither a client-supplied positioner nor a distant
