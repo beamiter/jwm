@@ -35,12 +35,17 @@ use wayland_protocols::wp::{
         zwp_pointer_constraints_v1::{self as constraints, ZwpPointerConstraintsV1 as Constraints},
     },
 };
+use wayland_protocols::xdg::activation::v1::client::{
+    xdg_activation_token_v1::{self as activation_token, XdgActivationTokenV1 as ActivationToken},
+    xdg_activation_v1::XdgActivationV1 as Activation,
+};
 
 const MAX_EVENTS: usize = 512;
 const MAX_SCROLL: i32 = 16;
 
 #[derive(Default)]
 pub(super) struct Globals {
+    pub(super) activation: Option<u32>,
     pub(super) inhibit: Option<u32>,
     pub(super) constraints: Option<u32>,
     pub(super) cursors: Option<u32>,
@@ -138,6 +143,8 @@ pub(super) struct Desktop {
     keyboard: Option<kb::WlKeyboard>,
     pointer: Option<ptr::WlPointer>,
     pub(super) surface: Option<WlSurface>,
+    activation: Option<Activation>,
+    pending_activation: Option<ActivationToken>,
     local_map: Option<NativeKeymap>,
     negotiated: Option<KeymapTable>,
     // Activation is driven by focus on our own surface. Entry never
@@ -165,6 +172,7 @@ pub(super) struct Desktop {
     toggle: bool,
     closing: bool,
     grab: Grab,
+    identity: String,
     title: Option<String>,
     pub(super) clipboard_status: String,
     pub(super) clipboard_activity: Option<String>,
@@ -247,6 +255,9 @@ impl Desktop {
 
     pub(super) fn detach_surface(&mut self) {
         self.invalidate();
+        if let Some(token) = self.pending_activation.take() {
+            token.destroy();
+        }
         self.ungrab(false);
         self.focused = false;
         self.local_keys.clear();
@@ -259,6 +270,15 @@ impl Desktop {
         self.choice = None;
         self.surface = None;
         self.title = None;
+    }
+
+    pub(super) fn remove_activation(&mut self) {
+        if let Some(token) = self.pending_activation.take() {
+            token.destroy();
+        }
+        if let Some(manager) = self.activation.take() {
+            manager.destroy();
+        }
     }
 
     pub(super) fn retry_discarded(&mut self) -> bool {
@@ -818,6 +838,32 @@ impl Dispatch<ptr::WlPointer, Device> for State {
 }
 
 wayland_client::delegate_noop!(State: ignore Cursor);
+wayland_client::delegate_noop!(State: ignore Activation);
+
+impl Dispatch<ActivationToken, Device> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ActivationToken,
+        event: activation_token::Event,
+        _: &Device,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let activation_token::Event::Done { token } = event
+            && let Some(d) = state.desktop.as_mut()
+            && d.pending_activation.as_ref() == Some(proxy)
+        {
+            d.pending_activation = None;
+            proxy.destroy();
+            if !d.focused
+                && !d.closing
+                && let (Some(manager), Some(surface)) = (&d.activation, &d.surface)
+            {
+                manager.activate(token, surface);
+            }
+        }
+    }
+}
 wayland_client::delegate_noop!(State: ignore Cursors);
 wayland_client::delegate_noop!(State: ignore InhibitManager);
 wayland_client::delegate_noop!(State: ignore Constraints);
@@ -871,6 +917,25 @@ impl Dispatch<Confined, Device> for State {
 }
 
 impl WaylandViewer {
+    /// A separate local invocation has no input serial. Ask the compositor
+    /// for attention and let its normal focus policy decide what to do.
+    pub(in crate::remote) fn request_activation(&mut self) {
+        let Some(d) = self.state.desktop.as_mut() else {
+            return;
+        };
+        if !d.focused
+            && !d.closing
+            && d.pending_activation.is_none()
+            && let (Some(manager), Some(surface)) = (&d.activation, &d.surface)
+        {
+            let token = manager.get_activation_token(&self.queue.handle(), Device);
+            token.set_surface(surface);
+            token.set_app_id("jwm-remote-desktop".into());
+            token.commit();
+            d.pending_activation = Some(token);
+        }
+    }
+
     pub(in crate::remote) fn prepare_desktop(
         &mut self,
         options: &ClientOptions,
@@ -886,7 +951,13 @@ impl WaylandViewer {
         }
         let qh = self.queue.handle();
         let mut d = Desktop {
+            identity: self.base_title.clone(),
             surface: Some(self.role.surface.clone()),
+            activation: self
+                .state
+                .desktop_globals
+                .activation
+                .map(|id| self.registry.bind(id, 1, &qh, ())),
             escape: escape_keysym_from_name(&options.escape_key)?,
             escape_name: options.escape_key.clone(),
             ..Default::default()
@@ -1086,21 +1157,36 @@ impl WaylandViewer {
             (false, true) => "Keyboard only",
             (false, false) => "View only",
         };
-        let mut title = format!("{} — {control}", self.base_title);
+        let mut title = d.identity.clone();
+        if self.base_title != d.identity {
+            title.push_str(" · ");
+            title.push_str(&self.base_title);
+        }
+        title.push_str(" — ");
+        title.push_str(control);
         if d.presented.is_none() {
             title.push_str(" · Waiting for frame");
         } else if d.grab.requested {
             if d.grab.ready() {
                 title.push_str(" · Grabbed · Release with Ctrl+Super+");
                 title.push_str(&d.escape_name);
+                if d.grab.seamless.is_some() {
+                    title.push_str(" or leave the image");
+                }
             } else if d.grab.seamless == Some(SeamlessInput::Hover) {
-                title.push_str(" · Enter image to control");
+                title.push_str(if d.grab.paused {
+                    " · Leave and re-enter to control"
+                } else {
+                    " · Enter image to control"
+                });
             } else {
                 title.push_str(" · Click to control");
             }
+        } else if d.pointer_enabled || d.negotiated.is_some() {
+            title.push_str(" · Input while focused");
         }
         if !d.clipboard_status.is_empty() {
-            title.push_str(" · ");
+            title.push_str(" · Clipboard ");
             title.push_str(&d.clipboard_status);
         }
         if let Some(activity) = &d.clipboard_activity {

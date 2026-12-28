@@ -108,12 +108,17 @@ impl Viewer {
         #[cfg(feature = "remote-wayland")]
         {
             let size = wayland_initial_size(options.window_size);
+            // SSH identifies native windows via a local control channel.
+            // The policy fingerprint is not part of the visible peer name.
+            let peer = super::ssh::split_session_label(&options.peer_label)
+                .map_or(options.peer_label.as_str(), |(name, _)| name);
+            let title = super::usability::viewer_identity(peer);
             let mut viewer = super::wayland_viewer::WaylandViewer::connect(
                 options.viewer_wayland_display.as_deref(),
                 size.width,
                 size.height,
                 Some(size),
-                &options.peer_label,
+                &title,
             )?;
             viewer.prepare_desktop(options)?;
             Ok(Some(Self::Wayland(Box::new(viewer))))
@@ -413,11 +418,14 @@ impl Viewer {
             Self::Wayland(v) => v.set_source_label(label),
         }
     }
-    pub(super) fn request_activation(&self) -> RemoteResult<()> {
+    pub(super) fn request_activation(&mut self) -> RemoteResult<()> {
         match self {
             Self::X11(v) => v.request_activation(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Ok(()),
+            Self::Wayland(viewer) => {
+                viewer.request_activation();
+                Ok(())
+            }
         }
     }
     pub(super) fn source_presented(&mut self, epoch: u64) {

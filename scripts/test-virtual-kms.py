@@ -1494,12 +1494,17 @@ def main():
                     summary[topology] = validate_remote_dual(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), inactive)
                 elif topology == "remote":
-                    with Image.open(dest / "remote_viewer.png") as frame:
-                        red = frame.convert("RGB").getpixel((180, 276))
-                        require(max(abs(a - b) for a, b in zip(red, [239, 32, 32])) < 18,
-                                f"native viewer did not display the X11 root: {red}")
+                    for launch in ("viewer", "profile", "ssh_viewer"):
+                        with Image.open(dest / f"remote_{launch}.png") as frame:
+                            # The previous grab leaves the local cursor at (180, 276).
+                            rgb = frame.convert("RGB")
+                            for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
+                                red = rgb.getpixel(sample)
+                                require(max(abs(a - b) for a, b in zip(red, [239, 32, 32])) < 18,
+                                        f"native {launch} missing X11 root at {sample}: {red}")
                     summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["hub"] = validate_remote_hub(dest)
+                    summary[topology]["native_launch"] = dict(profile=True, ssh_loopback_fixture=True)
                 elif triple:
                     validate_triple_pixels(dest)
                     summary[topology] = validate_triple(lambda key: json.loads((dest / (key + ".json")).read_text()))

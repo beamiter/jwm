@@ -25,7 +25,7 @@ wait_title() {
     i=0
     # The source's label is known before its first presentation. Only
     # click a frame for which the viewer has installed an input mapping.
-    until jwm-tool msg get_windows | grep -F "$1" | grep -qF "$2"; do
+    until jwm-tool msg get_windows | grep -vF 'Waiting for frame' | grep -F "$1" | grep -qF "$2"; do
         kill -0 "$viewer"
         i=$((i+1))
         [ "$i" -lt 90 ] || { jwm-tool msg get_windows; exit 1; }
@@ -121,7 +121,8 @@ start_share --allow-clipboard
 step remote_approve
 wait_log /host.log 'listening on' "$host"
 # Only the controller is on this private X display.
-DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --viewer-backend x11 \
+    --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
 viewer=$!
 wait_log /viewer.log 'connected;' "$viewer"
 window=$(xctl search --onlyvisible --class JwmRemote | head -1)
@@ -368,6 +369,53 @@ for close in shortcut process; do
     ! grep -q 'cleanup incomplete' /viewer.log || exit 1
     echo "Native viewer exclusive grab closed by $close"
 done
+# A saved connection inherits the local desktop, including when its
+# permissions have been narrowed just for this invocation.
+jwm-remote profile --directory /root/test-profiles init
+jwm-remote profile --directory /root/test-profiles save desk -- connect 127.0.0.1:45269 \
+    --key-file /root/test.key --grab-input --clipboard
+DISPLAY=:92 jwm-remote host --once --key-file /root/test.key --listen 127.0.0.1:45269 \
+    >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'listening on' "$host"
+jwm-remote profile --directory /root/test-profiles run desk --view-only --no-clipboard >/viewer.log 2>&1 &
+viewer=$!
+wait_title 'View only' 'View only'
+step remote_profile
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait_exit "$host"
+wait "$viewer"
+# Exercise the SSH launcher's *local* window without sshd or a real login.
+# The stand-in only uses the proposed loopback port. Never run the supplied
+# shell command, log the ephemeral key or open a non-loopback listener.
+mkdir -m700 /run/test-transport
+cat >/run/test-transport/ssh <<'EOF'
+#!/bin/sh
+set -eu
+[ -f /jwm-test-guest ] || exit 1
+while [ "$#" -gt 0 ] && [ "$1" != -L ]; do shift; done
+case "$2" in
+    127.0.0.1:*:127.0.0.1:*) listen=${2%:127.0.0.1:*} ;;
+    *) exit 1 ;;
+esac
+echo launched >>/test-transports
+exec jwm-remote host --once --display :92 --listen "$listen" --key-stdin
+EOF
+chmod 700 /run/test-transport/ssh
+PATH="/run/test-transport:$PATH" jwm-remote ssh fixture --view-only --jpeg >/viewer.log 2>&1 &
+viewer=$!
+wait_title 'View only' 'fixture'
+step remote_ssh_viewer
+PATH="/run/test-transport:$PATH" jwm-remote ssh fixture --view-only --jpeg \
+    --viewer-backend wayland-desktop >/repeat.log 2>&1
+grep -q 'requested activation' /repeat.log
+[ "$(wc -l </test-transports)" -eq 1 ]
+kill -0 "$viewer"
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait "$viewer"
+echo "Native profile and SSH viewer completed"
 kill "$xprobe"
 kill "$xvfb"
 start_share

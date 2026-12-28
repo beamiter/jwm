@@ -73,9 +73,13 @@ jwm-remote connect 127.0.0.1 --viewer-backend wayland-desktop --grab-input --sea
 For a trusted LAN, specify the host's local address with `--listen` and
 `--allow-lan`, and connect to that address. The same flags also work with an
 existing [relay](#internet-relay). The X11 viewer can use this host, and
-the native viewer can connect to either X11 backend. The command line
-defaults to X11. The picker chooses a native window on a compatible JWM
-Wayland desktop unless the profile requests X11 display or placement.
+the native viewer can connect to either X11 backend. On a compatible JWM
+Wayland desktop, `connect`, `ssh`, `profile run`, the picker and local
+`doctor` select the native desktop viewer. Elsewhere the default is X11.
+An explicit backend takes precedence. X11 display, position and scaling
+overrides keep the X11 path. For a specific Wayland socket use both
+`--viewer-backend wayland-desktop` and `--viewer-wayland-display SOCKET`.
+Saving a profile does not probe the display or store Wayland permissions.
 
 Press **Super+R** or run `jwm-remote pick` to search devices, join a
 desktop or start a phone share. The hub and setup dialogs use JWM's Wayland
@@ -102,8 +106,12 @@ in the hub using the local clipboard.
   exclusive grabs. Clipboard sharing uses `ext-data-control-v1` and the
   same content, direction, staging and file limits as X11.
 - Native desktop sharing runs for one foreground session. Login services,
-  remote lock-screen access, XEmbed and the SSH convenience launcher still
-  require their X11 paths. Use `--wayland-select` for an individual window.
+  remote lock-screen access and XEmbed still require their X11 paths.
+  Use `--wayland-select` for an individual window.
+- The SSH convenience command can open a native local window for a remote
+  X11 desktop. A repeat launch with the same monitor and settings asks the
+  compositor for attention. The compositor decides whether to focus the window.
+  To share a Wayland desktop, start a foreground share on that desktop.
 
 ### X11 desktop sharing
 
@@ -1197,7 +1205,7 @@ to compatible native presentation as described below.
 | Native Wayland desktop viewer | `remote-wayland` | Native presentation feedback, continuous resize and authorized source switching | Desktop keyboard, pointer, scroll, grab, clipboard, shortcut toggle and eligible direct/relay reconnects. |
 | Native Wayland single-surface capture | `remote-wayland` | JPEG tiles and negotiated lossless repair. With `remote-h264`, opt-in DMA-BUF to H.264 for a fixed view-only source. | View-only and managed one-shot control can switch among locally granted windows. Each scoped lease applies to one surface. |
 | Scoped Wayland viewer (`--viewer-backend wayland`) | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
-| SSH convenience command | `remote-x11` | Same X11 video negotiation through a loopback SSH tunnel | Uses an X11 host and viewer. |
+| SSH convenience command | `remote-x11`, optionally `remote-wayland` | X11 video negotiation through a loopback SSH tunnel | X11 host with a local X11 or native Wayland desktop viewer. |
 
 For the individual Wayland modes see [native viewer](remote-wayland-viewer.md)
 and [source permissions](remote-wayland-source.md). Legacy peers must match the

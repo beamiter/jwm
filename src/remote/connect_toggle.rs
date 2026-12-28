@@ -29,9 +29,18 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
 
 pub(super) struct ConnectToggle {
+    kind: Owner,
     state: Arc<ControlState>,
     stop: Option<UnixStream>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Owner {
+    Managed,
+    Shortcut,
+    #[cfg(feature = "remote-wayland")]
+    Ssh,
 }
 
 #[derive(Default)]
@@ -44,6 +53,7 @@ pub(super) struct ControlState {
 struct SessionControl {
     phase: Phase,
     next_source: bool,
+    attention: bool,
     first_presentation: bool,
     sources: Option<SessionSources>,
     selected_source: Option<SourceId>,
@@ -77,6 +87,7 @@ impl ConnectToggle {
         let state = Arc::new(ControlState::default());
         (
             Self {
+                kind: Owner::Managed,
                 state: Arc::clone(&state),
                 stop: None,
                 worker: None,
@@ -126,13 +137,14 @@ impl ConnectToggle {
         if !claimed? {
             return Ok(None);
         }
-        Self::watch(next_source, move |stopped, state| {
+        Self::watch(Owner::Shortcut, next_source, move |stopped, state| {
             watch_actions(&conn, selection, cycle, window, stopped, state)
         })
         .map(Some)
     }
 
     fn watch(
+        kind: Owner,
         next_source: bool,
         run: impl FnOnce(&UnixStream, &ControlState) -> RemoteResult<()> + Send + 'static,
     ) -> RemoteResult<Self> {
@@ -154,6 +166,7 @@ impl ConnectToggle {
                 }
             })?;
         Ok(Self {
+            kind,
             state,
             stop: Some(stop),
             worker: Some(worker),
@@ -161,7 +174,11 @@ impl ConnectToggle {
     }
 
     pub(super) fn owns_shortcut(&self) -> bool {
-        self.stop.is_some()
+        self.kind == Owner::Shortcut
+    }
+
+    pub(super) fn is_managed(&self) -> bool {
+        self.kind == Owner::Managed
     }
 
     pub(super) fn presented_source(&self, sources: Option<SessionSources>) {
@@ -260,7 +277,11 @@ impl ConnectToggle {
 
     pub(super) fn next_source_pending(&self) -> bool {
         let session = self.state.session.lock().unwrap();
-        session.next_source || session.selected_source.is_some()
+        session.next_source || session.selected_source.is_some() || session.attention
+    }
+
+    pub(super) fn take_attention(&self) -> bool {
+        std::mem::take(&mut self.state.session.lock().unwrap().attention)
     }
 
     pub(super) fn take_next_source(&self) -> (Option<SourceId>, bool) {
@@ -355,6 +376,7 @@ impl ControlState {
             return false;
         }
         if matches!(next, Phase::Starting(_) | Phase::WaitingRetry) {
+            session.attention = false;
             session.first_presentation = false;
             session.sources = None;
             session.selected_source = None;
@@ -375,6 +397,7 @@ impl ControlState {
         let previous = {
             let mut session = self.session.lock().unwrap();
             session.next_source = false;
+            session.attention = false;
             session.sources = None;
             session.selected_source = None;
             session.clipboard = None;

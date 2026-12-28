@@ -18,13 +18,13 @@
 //! that user, including a host with `--allow-input`.
 
 use super::RemoteResult;
-use super::client::{ClientOptions, run_client_with_video_codec};
+use super::client::{ClientOptions, run_ssh_client};
 use super::clipboard_policy::{ClipboardDirection, ClipboardMode};
 use super::key::{KeySource, generate_session_key};
 use super::messages::{FrameCodec, FrameLimits};
 use super::scaling::ScalingPolicy;
 use super::ssh_diagnostics::DiagnosticPump;
-use super::viewer_backend::SeamlessInput;
+use super::viewer_backend::{SeamlessInput, ViewerBackend};
 use super::x11_capture::CaptureArea;
 use super::x11_viewer::{close_existing_viewer, focus_existing_viewer};
 use std::fs::File;
@@ -53,6 +53,9 @@ const HEVC444_HELPER_READY: &str = "hardware HEVC 4:4:4 negotiation available";
 
 #[derive(Clone, Debug)]
 pub struct SshOptions {
+    /// Local viewer only. SSH continues to launch a one-session X11 host.
+    pub viewer_backend: ViewerBackend,
+    pub viewer_wayland_display: Option<String>,
     pub quality: super::quality::StreamQuality,
     pub stats_json: bool,
     /// Explicit local client-area startup size; None preserves automatic sizing.
@@ -158,7 +161,8 @@ fn run_ssh_session(
     options.frame_limits.validate()?;
     validate_destination(&options.destination)?;
     // Reject local input errors before creating a session slot or starting SSH.
-    super::viewer_backend::ViewerBackend::X11.validate_seamless_input(
+    validate_local_viewer(&options)?;
+    options.viewer_backend.validate_seamless_input(
         options.seamless_input,
         options.grab_input,
         options.view_only,
@@ -256,12 +260,12 @@ fn run_ssh_session(
             if offer_hardware && preferred == FrameCodec::JpegTiles {
                 eprintln!("jwm-remote: the SSH helper uses the JPEG stream profile");
             }
-            run_client_with_video_codec(
+            run_ssh_client(
                 ClientOptions {
                     stats_json: options.stats_json,
                     control_duration: Default::default(),
-                    viewer_backend: crate::remote::viewer_backend::ViewerBackend::X11,
-                    viewer_wayland_display: None,
+                    viewer_backend: options.viewer_backend,
+                    viewer_wayland_display: options.viewer_wayland_display.clone(),
                     wayland_keyboard: false,
                     wayland_pointer: false,
                     wayland_control: false,
@@ -597,20 +601,53 @@ fn classify_host_line(line: &str) -> HostLine<'_> {
 /// `HOST_STOP_TIMEOUT`.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Reject mismatched display flags before opening the session slot or SSH.
+fn validate_local_viewer(options: &SshOptions) -> RemoteResult<()> {
+    match options.viewer_backend {
+        ViewerBackend::X11 if options.viewer_wayland_display.is_none() => Ok(()),
+        #[cfg(feature = "remote-wayland")]
+        ViewerBackend::WaylandDesktop
+            if options.display.is_none() && options.window_position.is_none() =>
+        {
+            super::wayland_capture::socket_path(options.viewer_wayland_display.as_deref())?;
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ssh needs an X11 viewer or a native wayland-desktop viewer without X11 placement",
+        )
+        .into()),
+    }
+}
+
+fn existing_viewer(options: &SshOptions, label: &str, close: bool) -> RemoteResult<bool> {
+    #[cfg(feature = "remote-wayland")]
+    if options.viewer_backend == ViewerBackend::WaylandDesktop {
+        return super::connect_toggle::ConnectToggle::request_ssh_wayland(
+            options.viewer_wayland_display.as_deref(),
+            label,
+            close,
+        );
+    }
+    if close {
+        close_existing_viewer(options.display.as_deref(), label)
+    } else {
+        focus_existing_viewer(options.display.as_deref(), label)
+    }
+}
+
 /// Take the machine's session slot, or settle the request without one.
 ///
-/// One host captures a screen at a time, so a machine has one session. The
-/// same monitor and policy means "take me back there"; another monitor with
-/// identical policy means "switch", which closes the open viewer first. A
-/// different immutable policy is rejected until the prior session is closed. `None` means
-/// the request was settled without starting a session.
+/// With identical policy, a repeated request focuses the existing monitor
+/// or closes the old viewer before switching to another monitor. A different
+/// policy requires closing the prior session explicitly.
 fn claim_session(options: &SshOptions, label: &str) -> RemoteResult<Option<SessionLock>> {
     let mut lock = match SessionLock::acquire(&options.destination)? {
         Ok(lock) => lock,
         Err(holder) => match dispatch_held_session(
             &holder,
             label,
-            || focus_existing_viewer(options.display.as_deref(), label),
+            || existing_viewer(options, label, false),
             || switch_from(options, &holder, label),
         )? {
             Some(lock) => lock,
@@ -621,7 +658,7 @@ fn claim_session(options: &SshOptions, label: &str) -> RemoteResult<Option<Sessi
     Ok(Some(lock))
 }
 
-/// Validate immutable policy before either callback can touch an X window.
+/// Validate immutable policy before either callback can touch a viewer.
 fn dispatch_held_session<T>(
     holder: &str,
     label: &str,
@@ -636,7 +673,7 @@ fn dispatch_held_session<T>(
     }
     if holder == label {
         if focus()? {
-            eprintln!("jwm-remote: {label} is already open; brought it to the front");
+            eprintln!("jwm-remote: {label} is already open; requested activation");
         } else {
             eprintln!("jwm-remote: a connection to {label} is already starting");
         }
@@ -654,7 +691,7 @@ fn switch_from(
 ) -> RemoteResult<Option<SessionLock>> {
     // An empty holder has not named its monitor yet, and a holder without a
     // window is still connecting: neither can be closed cleanly yet.
-    if holder.is_empty() || !close_existing_viewer(options.display.as_deref(), holder)? {
+    if holder.is_empty() || !existing_viewer(options, holder, true)? {
         let starting = if holder.is_empty() {
             options.destination.as_str()
         } else {
@@ -800,9 +837,16 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
     } else {
         format!(";quality={:?}", options.quality)
     };
+    // Keep the existing X11 label byte-for-byte. A native window and an
+    // X11 window cannot take each other's place, even on the same computer.
+    let viewer = if options.viewer_backend == ViewerBackend::WaylandDesktop {
+        format!(";wayland-desktop={:?}", options.viewer_wayland_display)
+    } else {
+        String::new()
+    };
     let digest = Sha256::digest(
         format!(
-            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}",
+            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}{viewer}",
             (&options.destination, &options.ssh_options, &options.remote_command),
             options.shared_sources,
             options.view_only,
@@ -815,15 +859,16 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
     format!("{initial} [policy-v2 {fingerprint}]")
 }
 
+pub(super) fn split_session_label(label: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = label.rsplit_once(" [policy-v2 ")?;
+    let hash = suffix.strip_suffix(']')?;
+    (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some((name, hash))
+}
+
 // A monitor change can reuse the machine slot only after checking identical
 // immutable policy. Legacy labels have no policy and fail closed.
 fn same_session_policy(left: &str, right: &str) -> bool {
-    fn fingerprint(label: &str) -> Option<&str> {
-        let (_, suffix) = label.rsplit_once(" [policy-v2 ")?;
-        let hash = suffix.strip_suffix(']')?;
-        (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
-    }
-    matches!((fingerprint(left), fingerprint(right)), (Some(a), Some(b)) if a == b)
+    matches!((split_session_label(left), split_session_label(right)), (Some((_, a)), Some((_, b))) if a == b)
 }
 
 /// An SSH destination as accepted here: no option-like or multi-word values,
@@ -1043,6 +1088,8 @@ mod tests {
 
     fn options() -> SshOptions {
         SshOptions {
+            viewer_backend: ViewerBackend::X11,
+            viewer_wayland_display: None,
             quality: Default::default(),
             stats_json: false,
             window_position: None,
@@ -1270,6 +1317,39 @@ mod tests {
                 .to_string()
                 .contains("window size")
         );
+    }
+
+    #[test]
+    fn native_ssh_viewer_is_local_and_keeps_session_identity_separate() {
+        let x11 = options();
+        let mut native = x11.clone();
+        native.viewer_backend = ViewerBackend::WaylandDesktop;
+        native.viewer_wayland_display = Some("/test/display-a".into());
+        assert_eq!(
+            validate_local_viewer(&native).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        assert_eq!(
+            remote_host_script(&native, 50000),
+            remote_host_script(&x11, 50000)
+        );
+        let original = peer_label(&native);
+        assert_eq!(
+            split_session_label(&original).unwrap().0,
+            native.destination
+        );
+        assert!(!same_session_policy(&original, &peer_label(&x11)));
+        native.monitor = Some("DP-2".into());
+        assert!(same_session_policy(&original, &peer_label(&native)));
+        native.viewer_wayland_display = Some("/test/display-b".into());
+        assert!(!same_session_policy(&original, &peer_label(&native)));
+        native.display = Some(":3".into());
+        assert!(validate_local_viewer(&native).is_err());
+        native.viewer_backend = ViewerBackend::X11;
+        assert!(validate_local_viewer(&native).is_err());
+        native.viewer_backend = ViewerBackend::Wayland;
+        native.display = None;
+        assert!(validate_local_viewer(&native).is_err());
     }
 
     #[test]

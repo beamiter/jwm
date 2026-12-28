@@ -403,9 +403,9 @@ enum Command {
         /// Local X11 display (defaults to DISPLAY); presence is not connectivity.
         #[arg(long, value_name = "DISPLAY")]
         display: Option<String>,
-        /// Local viewer backend to check.
-        #[arg(long, default_value_t = ViewerBackend::X11, conflicts_with = "display")]
-        viewer_backend: ViewerBackend,
+        /// Local viewer backend to check. Defaults to the desktop used by connect.
+        #[arg(long, conflicts_with = "display")]
+        viewer_backend: Option<ViewerBackend>,
         /// Native Wayland socket (defaults to the same socket as connect).
         #[arg(long, value_name = "SOCKET", conflicts_with = "display")]
         viewer_wayland_display: Option<String>,
@@ -764,6 +764,19 @@ enum Command {
         #[arg(long, value_name = "DISPLAY")]
         display: Option<String>,
 
+        /// Local window backend, x11 or wayland-desktop. The SSH host still uses X11.
+        #[arg(long, value_parser = parse_ssh_viewer)]
+        viewer_backend: Option<ViewerBackend>,
+
+        /// Local compositor socket for --viewer-backend wayland-desktop.
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            requires = "viewer_backend",
+            conflicts_with = "display"
+        )]
+        viewer_wayland_display: Option<String>,
+
         /// Path of jwm-remote on the other machine (default: PATH, then the
         /// managed bundle). A leading ~/ is that machine's home.
         #[arg(long, value_name = "PATH")]
@@ -792,10 +805,10 @@ enum Command {
         #[arg(long)]
         stats_json: bool,
 
-        /// Local backend: x11, wayland for an explicit scoped mode or view-only,
-        /// or wayland-desktop for full desktop sessions (use --view-only to just watch).
-        #[arg(long, default_value_t=ViewerBackend::X11, requires_if("wayland", "native_viewer_mode"))]
-        viewer_backend: ViewerBackend,
+        /// Default to wayland-desktop on a compatible JWM Wayland desktop, x11
+        /// elsewhere. Use wayland for an explicit scoped mode or view-only.
+        #[arg(long, requires_if("wayland", "native_viewer_mode"))]
+        viewer_backend: Option<ViewerBackend>,
 
         /// Native viewer Wayland socket; never an X11 display.
         #[arg(long, value_name = "SOCKET")]
@@ -1209,7 +1222,9 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
-            if viewer_backend != ViewerBackend::X11 || viewer_wayland_display.is_some() {
+            if viewer_backend.unwrap_or_default() != ViewerBackend::X11
+                || viewer_wayland_display.is_some()
+            {
                 return Err(profile_error(
                     "native Wayland viewer selection cannot be saved in a profile",
                 )
@@ -1288,6 +1303,8 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             )
         }
         Command::Ssh {
+            viewer_backend,
+            viewer_wayland_display,
             quality,
             stats_json,
             destination,
@@ -1315,6 +1332,14 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             ssh_options,
             scaling,
         } => {
+            if viewer_backend.unwrap_or_default() != ViewerBackend::X11
+                || viewer_wayland_display.is_some()
+            {
+                return Err(profile_error(
+                    "native Wayland viewer selection cannot be saved in a profile",
+                )
+                .into());
+            }
             let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
                 clipboard,
                 clipboard_mode,
@@ -1778,7 +1803,59 @@ fn run(command: Command) -> RemoteResult<()> {
     run_with_ssh_prompt(command, None)
 }
 
-fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
+// Choose a local window only when actually opening a connection. Parsing,
+// saving or inspecting a profile must never open a display or change its
+// permissions. Explicit placement and scoped input keep their own backends.
+fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> bool) {
+    let selected = match command {
+        Command::Connect {
+            viewer_backend,
+            viewer_wayland_display: None,
+            display: None,
+            window_position: None,
+            follow_source_size: false,
+            scaling: ScalingPolicy::Auto,
+            wayland_keyboard: false,
+            wayland_pointer: false,
+            wayland_control: false,
+            wayland_text_stdin: false,
+            wayland_popup_pointer: false,
+            wayland_scroll: false,
+            wayland_horizontal_scroll: false,
+            static_lossless: false,
+            ..
+        }
+        | Command::Ssh {
+            viewer_backend,
+            viewer_wayland_display: None,
+            display: None,
+            window_position: None,
+            scaling: ScalingPolicy::Auto,
+            ..
+        }
+        | Command::Doctor {
+            viewer_backend,
+            viewer_wayland_display: None,
+            display: None,
+            relay_check: None,
+            probes:
+                DoctorProbeArgs {
+                    probe_gpu_present: None,
+                    ..
+                },
+            ..
+        } => viewer_backend,
+        _ => return,
+    };
+    if selected.is_none() && compatible() {
+        *selected = Some(ViewerBackend::WaylandDesktop);
+    }
+}
+
+fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
+    prefer_session_viewer(&mut command, || {
+        capabilities::NATIVE_WAYLAND && wayland_session() && desktop_monitors(true, None).is_ok()
+    });
     match command {
         Command::Terminal { action } => phone::terminal::run(action),
         Command::Phone(args) => phone::run(args),
@@ -1894,7 +1971,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         } => run_doctor(
             resolve_key_path(key_file)?,
             display,
-            viewer_backend,
+            viewer_backend.unwrap_or_default(),
             viewer_wayland_display,
             probes,
         ),
@@ -2052,6 +2129,8 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             )
         }
         Command::Ssh {
+            viewer_backend,
+            viewer_wayland_display,
             quality,
             stats_json,
             destination,
@@ -2091,6 +2170,8 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             let shared_sources = shares.areas(&initial)?;
             let history_target = format!("ssh:{destination}");
             let options = SshOptions {
+                viewer_backend: viewer_backend.unwrap_or_default(),
+                viewer_wayland_display,
                 quality,
                 stats_json,
                 destination,
@@ -2421,6 +2502,13 @@ fn parse_max_width(value: &str) -> Result<u16, String> {
 
 fn parse_capture_source(value: &str) -> Result<CaptureSource, String> {
     value.parse()
+}
+
+fn parse_ssh_viewer(value: &str) -> Result<ViewerBackend, String> {
+    match value.parse::<ViewerBackend>()? {
+        ViewerBackend::Wayland => Err("SSH viewer must be x11 or wayland-desktop".into()),
+        backend => Ok(backend),
+    }
 }
 
 fn parse_scaling(value: &str) -> Result<ScalingPolicy, String> {
@@ -2927,12 +3015,92 @@ mod tests {
     }
 
     #[test]
+    fn session_viewer_picks_native_only_for_unqualified_desktop_launches() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("jwm-remote").chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        for mut command in [
+            parse(&["connect", "host", "--view-only"]),
+            parse(&["connect", "host", "--toggle", "--grab-input"]),
+            parse(&["ssh", "host", "--view-only"]),
+            parse(&["doctor"]),
+        ] {
+            prefer_session_viewer(&mut command, || false);
+            prefer_session_viewer(&mut command, || true);
+            assert!(matches!(
+                command,
+                Command::Connect {
+                    viewer_backend: Some(ViewerBackend::WaylandDesktop),
+                    ..
+                } | Command::Ssh {
+                    viewer_backend: Some(ViewerBackend::WaylandDesktop),
+                    ..
+                } | Command::Doctor {
+                    viewer_backend: Some(ViewerBackend::WaylandDesktop),
+                    ..
+                }
+            ));
+        }
+        for mut command in [
+            parse(&["connect", "host", "--display", ":8"]),
+            parse(&["ssh", "host", "--viewer-backend", "x11"]),
+            parse(&["ssh", "host", "--display", ":7"]),
+            parse(&["connect", "host", "--viewer-backend", "x11"]),
+            parse(&["connect", "host", "--window-position", "1,2"]),
+            parse(&["connect", "host", "--scaling", "gpu"]),
+            parse(&["connect", "host", "--wayland-keyboard"]),
+            parse(&[
+                "connect",
+                "host",
+                "--viewer-backend",
+                "wayland",
+                "--view-only",
+            ]),
+            parse(&[
+                "connect",
+                "host",
+                "--viewer-wayland-display",
+                "wayland-owned",
+            ]),
+            parse(&["doctor", "--probe-gpu-present", "/dev/dri/renderD128"]),
+            parse(&["doctor", "--viewer-backend", "x11"]),
+            parse(&["host", "--once"]),
+        ] {
+            prefer_session_viewer(&mut command, || panic!("unexpected desktop connection"));
+        }
+        let profile = profile_from_command(parse(&["connect", "host", "--view-only"])).unwrap();
+        assert!(
+            profile_from_command(parse(&[
+                "ssh",
+                "host",
+                "--viewer-backend",
+                "wayland-desktop"
+            ]))
+            .is_err()
+        );
+        let mut opened = command_from_profile(&profile).unwrap();
+        prefer_session_viewer(&mut opened, || true);
+        assert!(matches!(
+            opened,
+            Command::Connect {
+                viewer_backend: Some(ViewerBackend::WaylandDesktop),
+                view_only: true,
+                clipboard: false,
+                grab_input: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn native_viewer_backend_requires_explicit_mode_and_is_not_profile_saved() {
         let cli = Cli::try_parse_from(["jwm-remote", "connect", "host"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Connect {
-                viewer_backend: ViewerBackend::X11,
+                viewer_backend: None,
                 ..
             }
         ));
@@ -2995,7 +3163,7 @@ mod tests {
         assert!(matches!(
             &cli.command,
             Command::Connect {
-                viewer_backend: ViewerBackend::Wayland,
+                viewer_backend: Some(ViewerBackend::Wayland),
                 wayland_keyboard: true,
                 view_only: false,
                 wayland_pointer: false,
@@ -3215,7 +3383,7 @@ mod tests {
         assert!(matches!(
             &cli.command,
             Command::Connect {
-                viewer_backend: ViewerBackend::Wayland,
+                viewer_backend: Some(ViewerBackend::Wayland),
                 wayland_pointer: true,
                 wayland_keyboard: false,
                 wayland_scroll: false,
@@ -6069,6 +6237,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         clipboard_direction,
         receive_clipboard,
     );
+    let viewer_backend = viewer_backend.unwrap_or_default();
     if toggle && viewer_backend == ViewerBackend::Wayland {
         return Err(profile_error("--toggle requires a desktop viewer").into());
     }

@@ -651,6 +651,18 @@ pub(super) fn run_client_with_video_codec(
     run_client_attempt(options, preferred.into(), None, None)
 }
 
+pub(super) fn run_ssh_client(options: ClientOptions, preferred: FrameCodec) -> RemoteResult<()> {
+    #[cfg(feature = "remote-wayland")]
+    if options.viewer_backend == ViewerBackend::WaylandDesktop {
+        let owner = ConnectToggle::listen_ssh_wayland(
+            options.viewer_wayland_display.as_deref(),
+            &options.peer_label,
+        )?;
+        return run_client_attempt(options, preferred.into(), Some(&owner), None);
+    }
+    run_client_with_video_codec(options, preferred)
+}
+
 fn run_client_attempt(
     options: ClientOptions,
     preferred: ClientMedia,
@@ -661,7 +673,7 @@ fn run_client_attempt(
         return Ok(());
     }
     let mut stage = ClientStage::Setup;
-    if options.wayland_gestures && !toggle.is_some_and(|toggle| !toggle.owns_shortcut()) {
+    if options.wayland_gestures && !toggle.is_some_and(ConnectToggle::is_managed) {
         return Err(invalid_data("Wayland gestures require a managed session").into());
     }
     let result = run_client_session(options, preferred, &mut stage, toggle, window);
@@ -1423,7 +1435,7 @@ fn run_client_session(
     let control_budget_started = Instant::now();
     let input_mode = if options.wayland_gestures {
         InputMode::WaylandControlWithGestures
-    } else if options.wayland_control && toggle.is_some_and(|t| !t.owns_shortcut()) {
+    } else if options.wayland_control && toggle.is_some_and(ConnectToggle::is_managed) {
         InputMode::WaylandControlWithConfirmedRelease
     } else if options.viewer_backend == ViewerBackend::X11
         && request_input
@@ -1532,9 +1544,8 @@ fn run_client_session(
         eprintln!("jwm-remote: clipboard files are not enabled for this session");
     }
     let (mut wake_receiver, wake_sender) = wake_pair()?;
-    let managed_clipboard = toggle.filter(|toggle| {
-        !toggle.owns_shortcut() && options.viewer_backend != ViewerBackend::Wayland
-    });
+    let managed_clipboard = toggle
+        .filter(|toggle| toggle.is_managed() && options.viewer_backend != ViewerBackend::Wayland);
     let (mut clipboard_sync, clipboard_inbox, clipboard_outbox) = if hello.clipboard_enabled {
         *stage = ClientStage::LocalClipboard;
         let clipboard_wake = Arc::new(wake_sender.try_clone()?);
@@ -1598,7 +1609,7 @@ fn run_client_session(
             && native.is_none()
             && std::env::var_os("JWM_REMOTE_VAAPI_DIRECT_MAP").as_deref() == Some("1".as_ref());
     }
-    let engine_toggle = toggle.filter(|toggle| !toggle.owns_shortcut());
+    let engine_toggle = toggle.filter(|toggle| toggle.is_managed());
     let detailed_telemetry = options.stats_json || engine_toggle.is_some();
     initial_state.telemetry.detailed = detailed_telemetry;
     initial_state.read_ahead = (options.viewer_backend != ViewerBackend::Wayland
@@ -3003,7 +3014,7 @@ fn viewer_loop(
     let relay_hint = display_peer
         .as_deref()
         .is_some_and(|peer| peer.starts_with("relay:"));
-    let local_controller = toggle.filter(|toggle| !toggle.owns_shortcut());
+    let local_controller = toggle.filter(|toggle| toggle.is_managed());
     let fixed_control_geometry = viewer.managed_wayland_layout_generation().is_some();
     let managed_source_control =
         fixed_control_geometry && source_cycle_available && local_controller.is_some();
@@ -3793,7 +3804,7 @@ fn viewer_loop(
         if source_ready && !switching && !events.contains(&ViewerEvent::Close) {
             let (selected_source, external_cycle) =
                 toggle.map_or((None, false), ConnectToggle::take_next_source);
-            if external_cycle {
+            if toggle.is_some_and(ConnectToggle::take_attention) || external_cycle {
                 viewer.request_activation()?;
             }
             // An explicit choice always wins, including on the first frame.
@@ -4236,7 +4247,7 @@ fn viewer_loop(
             }
             if (!source_ready || switching)
                 && let Some(toggle) = toggle
-                && !toggle.owns_shortcut()
+                && toggle.is_managed()
             {
                 let sources = state
                     .catalog
@@ -4631,6 +4642,34 @@ fn next_source(
         .position(|entry| entry.id == catalog.current.source)?;
     let next = &catalog.entries[(index + 1) % catalog.entries.len()];
     Some((next.id, next.label.clone()))
+}
+
+#[cfg(all(test, feature = "remote-wayland"))]
+#[test]
+fn native_ssh_request_only_targets_a_live_matching_viewer() {
+    let path = format!("/test-ssh-viewer-{}", std::process::id());
+    let display = Some(path.as_str());
+    let owner = ConnectToggle::listen_ssh_wayland(display, "one").unwrap();
+    assert!(!owner.is_managed() && !owner.owns_shortcut());
+    // A second invocation while the first is starting cannot close it.
+    let request = |name, close| ConnectToggle::request_ssh_wayland(display, name, close).unwrap();
+    assert!(!request("one", true));
+    assert!(!owner.close_requested());
+    let (_receiver, sender) = wake_pair().unwrap();
+    assert!(owner.begin_viewing(&sender).unwrap());
+    assert!(!request("two", true));
+    assert!(request("one", false));
+    assert!(owner.take_attention());
+    assert!(!owner.take_attention());
+    assert!(!owner.next_source_pending());
+    let toggle = ConnectToggle::claim_wayland(display, "one", false)
+        .unwrap()
+        .unwrap();
+    assert!(request("one", true));
+    assert!(owner.close_requested());
+    assert!(!toggle.close_requested());
+    drop(owner);
+    assert!(!request("one", false));
 }
 
 #[cfg(test)]

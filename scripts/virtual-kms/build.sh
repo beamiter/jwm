@@ -24,6 +24,9 @@ guest_dependency() {
 
 mkdir root
 mkdir -p root/{bin,sbin,etc,run,dev,sys,proc,tmp/.X11-unix,root,pics,lib64,lib/x86_64-linux-gnu,usr/{bin,share,lib/udev/rules.d}}
+# Keep the runtime directory's ancestors private from other writers even
+# when the build host uses a group-writable umask.
+chmod 755 root root/run
 chmod 1777 root/tmp{,/.X11-unix}
 # Ubuntu 22.04's static BusyBox omits the base64 applet used by capture.
 cp -L "$(guest_dependency /usr/bin/busybox)" /usr/bin/{udevadm,base64} "$binaries"/{jwm,jwm-tool} \

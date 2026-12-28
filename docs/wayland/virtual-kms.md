@@ -63,6 +63,9 @@ done
   in both directions and stopping on VT switch. An isolated Xvfb runs the
   X11 half of each test. The reverse direction checks the native viewer's
   grab, release, reacquisition, clipboard restrictions and toggle shortcuts.
+  It also opens a saved profile in reduced-permission mode and checks
+  the SSH launcher's viewer and duplicate handling with a test transport
+  confined to guest loopback. This test makes no real SSH login.
 - `remote-dual` checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
   share with translated pointer coordinates.
@@ -71,7 +74,8 @@ done
   a private socket pair between the guests. There is no host interface,
   default route, port forwarding or external peer. A fresh key is shared
   only through the temporary initramfs. Both ends run JWM Wayland without
-  `DISPLAY`. The runner checks actual viewer pixels, input edges before
+  `DISPLAY`. The runner checks automatic desktop selection in `doctor`
+  and `connect`, actual viewer pixels, input edges before
   and after five source changes, clipboard delivery and local revocation.
   It selects non-adjacent displays by keyboard and mouse in the local
   chooser and checks that those events never reach the other guest.

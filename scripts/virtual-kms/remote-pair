@@ -41,7 +41,11 @@ if $dual; then
     kill "$probe"
 else
     step pair_listen
-    jwm-remote connect 192.0.2.1:45266 --viewer-backend wayland-desktop \
+    # Implicit desktop selection and an explicit toggle must refer to
+    # the same native window. There is no Xwayland in either guest.
+    jwm-remote doctor --key-file /root/test.key >/doctor.log
+    grep -q 'selected viewer: wayland-desktop' /doctor.log
+    jwm-remote connect 192.0.2.1:45266 \
         --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
     viewer=$!
     wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"

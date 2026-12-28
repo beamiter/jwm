@@ -39,13 +39,18 @@ jwm-remote host --wayland-desktop --once --listen 127.0.0.1:48221 \
 ```
 
 控制端运行下列命令。仅观看时改用 `--view-only`，去掉抓取和剪贴板参数。
-如果控制端使用 X11，将 `--viewer-backend wayland-desktop` 换成
-`--viewer-backend x11`。原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。
+新版 JWM Wayland 会话中，`connect`、`profile run`、`ssh` 和设备列表会自动
+选择原生窗口。运行 `jwm-remote doctor` 可查看选择结果。显式指定后端优先，
+指定 X11 显示、窗口坐标或 X11 缩放策略时保留 X11 窗口。
 
 ```sh
-jwm-remote connect 127.0.0.1:48221 --viewer-backend wayland-desktop \
+jwm-remote connect 127.0.0.1:48221 \
   --key-file "$HOME/.config/jwm/remote.key" --grab-input --seamless-input=click --clipboard
 ```
+
+可用 `--viewer-backend x11` 或 `--viewer-backend wayland-desktop` 显式选择。
+原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。使用 `jwm-remote ssh 主机名`
+时，远端仍需 X11 会话。重复打开同一连接时，已有窗口会请求桌面提醒或切入前台。
 
 直连受信任的局域网时，在被控端明确使用本机的局域网地址并加 `--allow-lan`，
 控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。

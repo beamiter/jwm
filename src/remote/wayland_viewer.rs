@@ -1,6 +1,6 @@
-//! Native Wayland viewer, read-only unless one explicit scoped input mode is enabled.
-//! Independent input modes stay exclusive. Explicit control observes both devices
-//! on one seat with cross-device exclusion; no clipboard, grab or X11 binding.
+//! Native Wayland viewer. Desktop input, clipboard and grabs are confined to
+//! the desktop mode. The individual-window path is read-only unless an
+//! explicit scoped input mode is enabled and admitted.
 //! A buffer release only frees storage. Only wp_presentation.presented earns ACK.
 use super::RemoteResult;
 use super::frame::RecyclableDecodedFrame;
@@ -791,7 +791,7 @@ impl WaylandViewer {
         let stream = jwm_ipc_transport::connect(&socket_path(display)?, TIMEOUT)?;
         Self::connect_stream(stream, width, height, window_size, title)
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "backend-wayland-udev"))]
     pub(crate) fn connect_test_stream(
         stream: UnixStream,
         width: u16,
@@ -2131,6 +2131,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.desktop_globals.cursors = Some(name);
                         return;
                     }
+                    "xdg_activation_v1" => {
+                        state.desktop_globals.activation = Some(name);
+                        return;
+                    }
                     "zwp_pointer_constraints_v1" => {
                         state.desktop_globals.constraints = Some(name);
                         return;
@@ -2191,6 +2195,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 if state.desktop_globals.cursors == Some(name) {
                     state.desktop_globals.cursors = None;
+                }
+                if state.desktop_globals.activation == Some(name) {
+                    state.desktop_globals.activation = None;
+                    if let Some(d) = &mut state.desktop {
+                        d.remove_activation();
+                    }
                 }
                 if state.desktop_globals.inhibit == Some(name) {
                     state.desktop_globals.inhibit = None;

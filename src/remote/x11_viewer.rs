@@ -6021,7 +6021,7 @@ mod scoped_pointer_resize_history_tests {
 
 /// Whether a viewer window title belongs to `peer_label`.
 fn is_viewer_of(title: &[u8], peer_label: &str) -> bool {
-    title.starts_with(format!("{peer_label} - JWM Remote").as_bytes())
+    title.starts_with(super::usability::viewer_identity(peer_label).as_bytes())
 }
 
 fn intern_atom(conn: &RustConnection, name: &[u8]) -> RemoteResult<Atom> {

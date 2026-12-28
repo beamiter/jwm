@@ -348,6 +348,12 @@ pub fn session_mode(pointer: bool, keyboard: bool) -> &'static str {
     }
 }
 
+/// Keep the peer first so several viewers remain distinguishable in short
+/// task switcher labels. The X11 launcher also matches this exact prefix.
+pub(super) fn viewer_identity(peer: &str) -> String {
+    format!("{peer} - JWM Remote")
+}
+
 pub fn viewer_title(
     peer: &str,
     pointer: bool,
@@ -368,14 +374,13 @@ pub fn viewer_title(
     } else {
         "; input while focused".to_owned()
     };
-    // The peer comes first: with several viewers open, which machine a
-    // window shows matters more than its input mode.
     let activity = clipboard_activity
         .filter(|_| clipboard)
         .map(|activity| format!(" - {activity}"))
         .unwrap_or_default();
     format!(
-        "{peer} - JWM Remote - {mode}{input}; clipboard {}{activity}",
+        "{} - {mode}{input}; clipboard {}{activity}",
+        viewer_identity(peer),
         if clipboard { "ON" } else { "off" }
     )
 }

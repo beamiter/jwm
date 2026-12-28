@@ -24,7 +24,7 @@ cycle() {
     sleep .6
 }
 open_viewer() {
-    DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --key-file /root/test.key \
+    DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --display :92 --key-file /root/test.key \
         --window-size 960x640 >/viewer.log 2>&1 &
     viewer=$!
     wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
