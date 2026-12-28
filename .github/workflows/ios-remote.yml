@@ -2,6 +2,11 @@ name: JWM Remote for iOS
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-remote.yml'
   pull_request:
     paths:
       - 'ios/**'
