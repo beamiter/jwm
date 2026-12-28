@@ -3,7 +3,7 @@ name: JWM Remote for iOS
 on:
   workflow_dispatch:
   push:
-    branches: [master]
+    branches: [master, 'ios/**']
     paths:
       - 'ios/**'
       - '.github/workflows/ios-remote.yml'
@@ -51,3 +51,8 @@ jobs:
           xcodebuild test -project JWMRemote.xcodeproj -scheme JWMRemote \
             -destination "platform=iOS Simulator,id=$device,arch=arm64" \
             -parallel-testing-enabled NO
+      - name: Compile hardware decoding for physical iOS devices
+        working-directory: ios
+        run: |
+          xcodebuild build -project JWMRemote.xcodeproj -scheme JWMRemote \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO

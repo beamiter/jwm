@@ -5,9 +5,26 @@ import XCTest
 /// Request N starts only after DesktopSession has processed response N−1.
 /// Use these boundaries instead of sleeping or relying on screen rendering.
 @MainActor
-private final class ScriptedDesktop: DesktopChannel {
+final class ScriptedDesktop: DesktopChannel {
     var onFrame: (Int) throws -> JWMFrame? = { _ in nil }
     var onInput: (RemoteInput) throws -> Void = { _ in }
+    var onStream: (StreamKind, Bool) throws -> MediaStream = { _, _ in
+        XCTFail("Unexpected media request")
+        throw JWMError.invalidResponse
+    }
+    var onFeedback: (VideoReceipt) throws -> Void = { _ in XCTFail("Unexpected feedback") }
+
+    func openStream(_ kind: StreamKind, checkLayout: Bool) throws -> MediaStream {
+        try onStream(kind, checkLayout)
+    }
+
+    func feedback(_ receipt: VideoReceipt) async throws { try onFeedback(receipt) }
+
+    func files(_ body: [String: Any]) async throws -> Data {
+        XCTFail("Unexpected file request")
+        throw JWMError.invalidResponse
+    }
+
     let disconnected = XCTestExpectation(description: "desktop disconnected")
     private(set) var revisions: [UInt32] = []
     private(set) var inputs: [RemoteInput] = []
@@ -43,14 +60,16 @@ private final class ScriptedDesktop: DesktopChannel {
         disconnected.fulfill()
     }
 
-    func session(control: Bool = true, multiple: Bool = false) throws -> DesktopSession {
+    func session(control: Bool = true, multiple: Bool = false, media: Bool = false) throws -> DesktopSession {
         let layout = multiple ? """
             {"schema_version":1,"width":8,"height":8,"monitors":[
               {"name":"A","origin":[0,0],"size":[4,8],"primary":true},
               {"name":"B","origin":[4,0],"size":[4,8]}]}
             """ : "null"
+        let codec = media ? "avc1.42C02A" : ""
         let grant = try JWMGrant.decode(Data("""
-            {"token":"test-grant","allow_input":\(control),"services":{"clipboard":true},
+            {"token":"test-grant","allow_input":\(control),"video":"\(codec)",
+             "services":{"clipboard":true,"audio":\(media),"files":\(media)},
              "zoom_detail":true,"layout":\(layout)}
             """.utf8))
         return DesktopSession(client: self, grant: grant, host: "desktop.invalid")
@@ -309,5 +328,120 @@ final class DesktopSessionTests: XCTestCase {
         XCTAssertEqual(channel.inputs, [.text("first"), .text("second")])
         XCTAssertEqual(session.draft, "next")
         XCTAssertFalse(session.unconfirmedText)
+    }
+
+    @MainActor
+    func testVideoRequiresFirstJPEGAndZoomRestartsFullDetail() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session(control: false, multiple: true, media: true)
+        defer { session.stop() }
+        let jpeg = channel.jpeg()
+        let started = expectation(description: "video started")
+        let canceled = expectation(description: "video canceled")
+        let detail = expectation(description: "detail JPEG requested")
+        channel.onFrame = { request in
+            if request == 1 { return jpeg }
+            if request == 2 { detail.fulfill() }
+            return nil
+        }
+        channel.onStream = { [weak session] kind, layout in
+            XCTAssertEqual(kind, .video)
+            XCTAssertTrue(layout)
+            XCTAssertTrue(session?.ready == true)
+            XCTAssertFalse(session?.canSend == true)
+            let (packets, sink) = AsyncThrowingStream<MediaPacket, Error>.makeStream()
+            started.fulfill()
+            return MediaStream(packets: packets) { sink.finish(); canceled.fulfill() }
+        }
+        session.resume()
+        await fulfillment(of: [started], timeout: 3)
+        XCTAssertFalse(session.grant.audio)
+        XCTAssertFalse(session.grant.files)
+        session.setAudio(true)
+        XCTAssertFalse(session.audioEnabled)
+        session.zoom = 2
+        await fulfillment(of: [canceled, detail], timeout: 3)
+        XCTAssertTrue(session.prefersVideo)
+        XCTAssertEqual(Array(channel.revisions.prefix(2)), [0, 0])
+        XCTAssertEqual(Array(channel.details.prefix(2)), [false, true])
+    }
+
+    @MainActor
+    func testVideoDecodeFailureDisablesInputUntilNextJPEG() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session(media: true)
+        defer { session.stop() }
+        let jpeg = channel.jpeg()
+        let recovered = expectation(description: "JPEG restored")
+        channel.onFrame = { [weak session] request in
+            if request == 1 { return jpeg }
+            if request == 2 {
+                XCTAssertFalse(session?.ready == true)
+                session?.send(.key("Tab"))
+                return jpeg
+            }
+            if request == 3 { recovered.fulfill() }
+            return nil
+        }
+        channel.onStream = { _, _ in
+            let (packets, sink) = AsyncThrowingStream<MediaPacket, Error>.makeStream()
+            let broken = VideoRecord(stream: 3, sequence: 1, captureMS: 0, kind: .key,
+                                     payload: Data([0xff]), received: ProcessInfo.processInfo.systemUptime,
+                                     transferMS: 0)
+            sink.yield(.video(broken))
+            return MediaStream(packets: packets) { sink.finish() }
+        }
+        session.resume()
+        await fulfillment(of: [recovered], timeout: 3)
+        XCTAssertTrue(session.canSend)
+        XCTAssertTrue(channel.inputs.isEmpty)
+        XCTAssertFalse(session.prefersVideo)
+        XCTAssertEqual(Array(channel.revisions.prefix(3)), [0, 0, 42])
+    }
+
+    @MainActor
+    func testAudioIsOptInAndPauseClosesBothStreams() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session(media: true)
+        defer { session.stop() }
+        let jpeg = channel.jpeg()
+        let video = expectation(description: "video started")
+        let audio = expectation(description: "audio started")
+        let closed = expectation(description: "both streams canceled")
+        closed.expectedFulfillmentCount = 2
+        channel.onFrame = { _ in jpeg }
+        channel.onStream = { kind, _ in
+            let (packets, sink) = AsyncThrowingStream<MediaPacket, Error>.makeStream()
+            (kind == .audio ? audio : video).fulfill()
+            return MediaStream(packets: packets) { sink.finish(); closed.fulfill() }
+        }
+        session.setAudio(true)
+        XCTAssertFalse(session.audioEnabled)
+        session.resume()
+        await fulfillment(of: [video], timeout: 3)
+        XCTAssertFalse(session.audioEnabled)
+        session.setAudio(true)
+        session.setAudio(true)
+        await fulfillment(of: [audio], timeout: 3)
+        XCTAssertTrue(session.audioEnabled)
+        session.pause()
+        await fulfillment(of: [closed], timeout: 3)
+        XCTAssertFalse(session.audioEnabled)
+        XCTAssertNil(session.image)
+    }
+
+    @MainActor
+    func testRevokedVideoEndsSessionInsteadOfRetrying() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session(media: true)
+        defer { session.stop() }
+        let jpeg = channel.jpeg()
+        channel.onFrame = { _ in jpeg }
+        channel.onStream = { _, _ in throw JWMError.http(401) }
+        session.resume()
+        await fulfillment(of: [channel.disconnected], timeout: 3)
+        XCTAssertEqual(channel.revisions, [0])
+        XCTAssertNotNil(session.ended)
+        XCTAssertFalse(session.canSend)
     }
 }

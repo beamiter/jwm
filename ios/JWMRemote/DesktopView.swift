@@ -12,6 +12,7 @@ struct DesktopView: View {
     @State private var immersive = false
     @State private var confirming = false
     @State private var details = false
+    @State private var showingFiles = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -70,13 +71,16 @@ struct DesktopView: View {
         } message: {
             Text(session.grant.remembered == nil ? "临时连接断开后，需要在电脑上重新发起共享。" : "将保留已保存的配对。")
         }
+        .sheet(isPresented: $showingFiles) {
+            FileTransferView(session: session)
+        }
         .sheet(isPresented: $details) {
             SessionDetails(session: session).presentationDetents([.medium, .large])
         }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Button { details = true } label: {
                 HStack(spacing: 8) {
                     Circle().fill(session.ready ? Ink.accent : Ink.warning).frame(width: 8, height: 8)
@@ -86,6 +90,16 @@ struct DesktopView: View {
                 }.frame(minHeight: 44)
             }
             Spacer(minLength: 0)
+            if session.control && session.grant.audio {
+                Button { session.setAudio(!session.audioEnabled) } label: {
+                    Image(systemName: session.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                        .foregroundColor(session.audioEnabled ? Ink.accent : Ink.muted)
+                        .frame(width: 44, height: 44)
+                }
+                .disabled(!session.canSend)
+                .accessibilityLabel(session.audioEnabled ? "关闭电脑声音" : "播放电脑声音")
+                .accessibilityValue(session.audioStatus)
+            }
             if !session.monitors.isEmpty { displayMenu }
             Text(session.control ? "可控制" : "仅查看")
                 .font(.caption.bold()).foregroundColor(Ink.accent)
@@ -215,6 +229,11 @@ struct DesktopView: View {
                             }.disabled(session.transferring)
                         }
                     } label: { tool("command", "快捷键") }
+                    if session.grant.files {
+                        Button { showingFiles = true } label: {
+                            tool("folder", "文件")
+                        }.accessibilityLabel("文件传输")
+                    }
                 }.disabled(!session.canSend)
             }
             Button { immersive = true } label: {
@@ -304,6 +323,12 @@ private struct SessionDetails: View {
     @ObservedObject var session: DesktopSession
     @Environment(\.dismiss) private var dismiss
 
+    private var format: String {
+        guard session.ready else { return "等待画面" }
+        guard let hardware = session.videoHardware else { return "JPEG" }
+        return hardware ? "H.264 · 硬件解码" : "H.264"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -322,7 +347,20 @@ private struct SessionDetails: View {
                     if let image = session.image {
                         LabeledContent("画面", value: "\(Int(image.size.width)) × \(Int(image.size.height))")
                     }
+                }
+                Section("画面与声音") {
+                    if session.grant.video {
+                        LabeledContent("当前格式", value: format)
+                        Toggle("优先使用 H.264", isOn: $session.prefersVideo).tint(Ink.accent)
+                        Text("放大、单独查看显示器或开启省流量时使用 JPEG。视频中断后，可在这里重新开启。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Toggle("省流量", isOn: $session.dataSaver).tint(Ink.accent)
+                    if session.control && session.grant.audio {
+                        Toggle("播放电脑声音", isOn: Binding(get: { session.audioEnabled }, set: session.setAudio))
+                            .disabled(!session.canSend).tint(Ink.accent)
+                        Text(session.audioStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 Section("操作提示") {
                     if session.control {

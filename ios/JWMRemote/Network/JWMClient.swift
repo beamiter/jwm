@@ -101,6 +101,32 @@ final class JWMClient {
         guard response.statusCode == 204 else { throw JWMError.invalidResponse }
     }
 
+    func openStream(_ kind: StreamKind, checkLayout: Bool) throws -> MediaStream {
+        let (connection, grant) = try session()
+        let request = try grant.streamRequest(origin: origin, kind: kind, checkLayout: checkLayout)
+        return connection.stream(request, kind: kind)
+    }
+
+    func feedback(_ receipt: VideoReceipt) async throws {
+        let (connection, grant) = try session()
+        guard grant.video else { throw JWMError.http(403) }
+        let request = try JWMTransport.request(origin: origin, path: "/feedback", token: grant.token,
+                                               body: receipt.body)
+        let (_, response) = try await connection.send(request)
+        guard response.statusCode == 204 else { throw JWMError.invalidResponse }
+    }
+
+    func files(_ body: [String: Any]) async throws -> Data {
+        let (connection, grant) = try session()
+        guard grant.files else { throw JWMError.http(403) }
+        let request = try JWMTransport.request(origin: origin, path: "/files", token: grant.token, body: body)
+        guard let length = request.httpBody?.count, length <= 200 * 1024 else { throw JWMError.http(413) }
+        let (data, response) = try await connection.send(request)
+        let expectsJSON = ["list", "begin", "download"].contains(body["op"] as? String ?? "")
+        guard response.statusCode == (expectsJSON ? 200 : 204) else { throw JWMError.invalidResponse }
+        return data
+    }
+
     func readClipboard() async throws -> String {
         struct Clipboard: Decodable { let text: String }
         let (connection, grant) = try session()
@@ -147,6 +173,17 @@ final class JWMClient {
 }
 
 extension JWMGrant {
+    func streamRequest(origin: URL, kind: StreamKind, checkLayout: Bool) throws -> URLRequest {
+        guard kind == .audio ? audio : video else { throw JWMError.http(403) }
+        var request = try JWMTransport.request(origin: origin, path: kind == .audio ? "/audio" : "/stream",
+                                               token: token)
+        request.timeoutInterval = 4.5
+        if kind == .video && checkLayout && !monitors.isEmpty {
+            request.setValue("1", forHTTPHeaderField: "X-JWM-Layout")
+        }
+        return request
+    }
+
     func frameRequest(origin: URL, revision: UInt32, detail: Bool, dataSaver: Bool,
                       checkLayout: Bool) throws -> URLRequest {
         var request = try JWMTransport.request(origin: origin, path: "/frame", token: token)
