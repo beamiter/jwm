@@ -1195,6 +1195,9 @@ impl Jwm {
         // Re-focusing the same window is a no-op for this payload (window/focus
         // still fires for callers that only watch that topic).
         if previous_focus != client_key_opt {
+            // Re-rank once with both sides of the focus change, including
+            // when a retag moves the old selection out of the active view.
+            self.refresh_launcher_locations();
             if let Some(prev) = previous_focus {
                 self.broadcast_window_state_ipc(backend, prev);
             }

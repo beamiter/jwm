@@ -1200,10 +1200,13 @@ impl Jwm {
                 }
 
                 self.retarget_client_spawn_pin(backend, sel_client_key);
-                self.refresh_launcher_window_location(sel_client_key);
                 self.setclienttagprop(backend, sel_client_key)?;
 
                 self.focus(backend, None)?;
+                // A focus transfer already refreshed all launcher rows.
+                if self.get_selected_client_key() == Some(sel_client_key) {
+                    self.refresh_launcher_window_location(sel_client_key);
+                }
                 self.arrange(backend, self.state.sel_mon);
                 self.broadcast_window_state_ipc(backend, sel_client_key);
                 if was_fullscreen {

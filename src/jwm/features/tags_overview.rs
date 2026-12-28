@@ -1648,6 +1648,36 @@ mod tests {
     }
 
     #[test]
+    fn toggling_the_active_tag_refreshes_both_sides_of_a_focus_transfer() {
+        use crate::jwm::features::SystemUiState;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        let next = attach_window(&mut jwm, left, 42);
+        jwm.state.clients[next].name = "Remaining notes".into();
+        let initial = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[initial].name = "Shared notes".into();
+        jwm.state.clients[initial].state.tags = 1 | 2;
+        jwm.focus(&mut backend, Some(initial)).unwrap();
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        for ch in "/is:focused".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(41));
+        jwm.toggletag(&mut backend, &WMArgEnum::UInt(1)).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(next));
+        let rows = jwm.features.system_ui.overlay_parts();
+        assert_eq!(rows.items.len(), 1);
+        assert!(rows.items[0].contains("Remaining notes"));
+        assert_eq!(rows.selected, None);
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(42));
+    }
+
+    #[test]
     fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
         use crate::backend::common_define::Mods;
 
