@@ -1352,10 +1352,12 @@ viewer has `--receive-clipboard` or `--clipboard`.
 The viewer terminal reports connecting, authentication/negotiation, waiting for
 the first frame, and finally connected **after a frame is drawn and ACKed**. This is the existing viewer draw/ACK
 contract, not a guarantee that a physical display has completed scanout.
-The title shows actual negotiated permissions: view-only, pointer-only when
-keymaps differ, or keyboard + pointer. It shows clipboard ON/off, transfer
-progress (`clipboard ON - receiving 3 files 40%`) and, once X11 confirms
-ownership, `3 files ready to paste`. With `--grab-input`, it also shows whether
+The title shows the negotiated permissions, including view-only and
+pointer-only when keyboard maps differ. On both desktop viewers it shows
+the effective clipboard content and direction alongside any host restriction.
+For example, `Clipboard text, from host` on Wayland means only text can be
+received. Look for transfer progress and `3 files ready to paste` after
+local clipboard ownership is confirmed. With `--grab-input`, it also shows whether
 input is released or grabbed and how to release it.
 An authenticated connection waiting on capture is not reported as a connected
 desktop. View-only and host input denial remain view-only; there is no fallback
@@ -1363,7 +1365,10 @@ that enables input automatically.
 
 ### Listener and connection errors
 
-- The host opens its X display before it listens and prints what it shares,
+- For a native Wayland desktop, run `jwm-remote doctor --viewer-backend wayland-desktop`
+  in the intended session. Check the compositor version and the selected
+  Wayland socket. An explicit X11 display selects the X11 viewer.
+- An X11 host opens its X display before it listens and prints what it shares,
   for example `sharing the whole 5120x1440 root`. A display it cannot open
   fails there, as `cannot open X11 display ":1": ...`, instead of after the
   first viewer has authenticated. When that still happens mid-run, the viewer
@@ -1805,8 +1810,8 @@ with explicit `--replace`, backed up, and restored by final uninstall.
 Rolling back to a release without the helper leaves the managed symlink
 inactive until a release containing it becomes current again.
 
-The default build includes `remote-direct`, which enables the optional
-phone WebRTC path in addition to `remote-x11`. Browser video uses bundled
+The default build includes `remote-wayland`, `remote-x11` and
+`remote-direct`, which enables the optional phone WebRTC path. Browser video uses bundled
 OpenH264, independent of the desktop hardware video feature. Install
 NASM before building on x86 for the optimized codec.
 
@@ -1821,11 +1826,19 @@ cargo build --locked --release --no-default-features \
   --features backend-xcb,remote-x11 --bin jwm --bin jwm-remote
 ```
 
-Both machines need an X11 JWM session. The host X server needs Composite;
-interactive control additionally needs XTEST. The two machines should use the
-same XKB layout for keyboard control because the MVP forwards X11 keycodes
-(physical keys), not text. The handshake compares both keymaps; a mismatch
-fails closed by disabling keyboard injection while leaving pointer control on.
+An X11 host needs Composite and interactive control additionally needs
+XTEST. To include native desktop sharing in a slim JWM Wayland build,
+build the compositor and the helper together, then start a new JWM session.
+
+```bash
+cargo build --locked --release --no-default-features \
+  --features backend-wayland-udev,remote-wayland --bin jwm --bin jwm-remote
+```
+
+The host and viewer can use different desktop backends. Use compatible
+XKB layouts for physical key forwarding. A keyboard mismatch disables
+keyboard control. Pointer control remains available with click-to-control.
+Hover mode needs both permissions.
 
 ### Keyboard layouts
 
@@ -1868,7 +1881,7 @@ A layout difference confined to AltGr (third-level) symbols can go undetected.
 When keys do differ, the host terminal names them:
 
 ```text
-jwm-remote: peer X11 keymap differs (2 keys differ (keycodes 29, 52)); keyboard disabled, pointer remains enabled
+jwm-remote: peer desktop keymap differs (2 keys differ (keycodes 29, 52)); keyboard disabled, pointer remains enabled
 ```
 
 Binding a spare keycode during a session keeps the connection open. The

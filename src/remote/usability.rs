@@ -294,7 +294,7 @@ pub enum ClientStage {
 pub fn failure_hint(stage: ClientStage, kind: Option<io::ErrorKind>) -> &'static str {
     match stage {
         ClientStage::Setup => {
-            "Check the local key path/permissions, DISPLAY and X11 keyboard setup. No remote desktop connection was opened."
+            "Check the local key file and keyboard layout. Run jwm-remote doctor to check the selected display. No remote desktop connection was opened."
         }
         ClientStage::Connect => match kind {
             Some(io::ErrorKind::ConnectionRefused) => {
@@ -328,7 +328,7 @@ pub fn failure_hint(stage: ClientStage, kind: Option<io::ErrorKind>) -> &'static
             "Authentication completed; local clipboard setup or capture failed. Check the reported local clipboard/display error. No downgrade was attempted."
         }
         ClientStage::Display => {
-            "Authentication completed; local viewer setup or drawing failed. Check the local X11 display and the reported rendering error."
+            "Authentication succeeded but local viewer setup or drawing failed. Check the selected display with jwm-remote doctor and review the rendering error above."
         }
         ClientStage::FirstFrameAck => {
             "The first desktop frame was drawn, but its acknowledgement failed. Check the connection and host terminal before reconnecting."

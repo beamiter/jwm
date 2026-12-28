@@ -1543,12 +1543,12 @@ fn run_client_session(
         eprintln!("jwm-remote: host accepted a view-only session; input will not be forwarded");
     } else if request_input && !hello.keyboard_enabled {
         eprintln!(
-            "jwm-remote: X11 keymaps differ; pointer works but keyboard is disabled \
-             (the host terminal names the keys that differ)"
+            "jwm-remote: pointer only. Keyboard disabled because the desktop keymaps \
+             could not be matched. Check the keyboard layouts and host log."
         );
     }
 
-    // Its own X connection and thread, so a slow selection owner on either
+    // Its own display connection and thread, so a slow selection owner on either
     // desktop can never delay a frame or an input event.
     let clipboard_notice = clipboard_policy::viewer_notice(
         clipboard_policy::requested(

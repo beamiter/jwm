@@ -216,11 +216,30 @@ pub(super) struct Desktop {
     grab: Grab,
     identity: String,
     title: Option<String>,
-    pub(super) clipboard_status: String,
-    pub(super) clipboard_activity: Option<String>,
+    clipboard_status: String,
+    clipboard_activity: Option<String>,
 }
 
 impl Desktop {
+    fn set_clipboard_scope(
+        &mut self,
+        enabled: bool,
+        mut policy: String,
+        notice: Option<&'static str>,
+    ) {
+        // A notice can explain just one of several restrictions. Preserve
+        // the actual content AND direction, including a denied request.
+        if let Some(notice) = notice {
+            policy.push_str(" · ");
+            policy.push_str(notice);
+        }
+        self.clipboard = enabled;
+        self.clipboard_status = policy;
+        if !enabled {
+            self.clipboard_activity = None;
+        }
+    }
+
     pub(super) fn check(&self) -> RemoteResult<()> {
         if let Some(reason) = self.failure {
             return Err(reason.into());
@@ -1411,11 +1430,7 @@ impl WaylandViewer {
         notice: Option<&'static str>,
     ) {
         if let Some(d) = &mut self.state.desktop {
-            d.clipboard = enabled;
-            d.clipboard_status = notice.map_or(policy, str::to_owned);
-            if !enabled {
-                d.clipboard_activity = None;
-            }
+            d.set_clipboard_scope(enabled, policy, notice);
         }
     }
 
@@ -1427,7 +1442,7 @@ impl WaylandViewer {
 
     pub(in crate::remote) fn desktop_clipboard_activity(&mut self, activity: Option<String>) {
         if let Some(d) = &mut self.state.desktop {
-            d.clipboard_activity = activity;
+            d.clipboard_activity = activity.filter(|_| d.clipboard);
         }
     }
 
@@ -1439,7 +1454,7 @@ impl WaylandViewer {
         d.update_cursor();
         let control = match (d.pointer_enabled, d.negotiated.is_some()) {
             (true, true) => "Control",
-            (true, false) => "Pointer only",
+            (true, false) => "Pointer only · Keyboard disabled",
             (false, true) => "Keyboard only",
             (false, false) => "View only",
         };
@@ -1619,6 +1634,28 @@ impl WaylandViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_desktop_titles_keep_clipboard_scope_alongside_host_restrictions() {
+        use crate::remote::clipboard_policy::{label, viewer_notice};
+        let mut desktop = Desktop::default();
+        let request = (7, 3);
+        let grant = (1, 2);
+        desktop.set_clipboard_scope(true, label(grant.0, grant.1), viewer_notice(request, grant));
+        assert_eq!(
+            desktop.clipboard_status,
+            "text, from host · host allows desktop to viewer only"
+        );
+        desktop.clipboard_activity = Some("receiving text".into());
+        desktop.set_clipboard_scope(false, label(0, 0), viewer_notice(request, (0, 0)));
+        assert_eq!(
+            desktop.clipboard_status,
+            "off · check desktop clipboard permissions"
+        );
+        assert!(!desktop.clipboard && desktop.clipboard_activity.is_none());
+        desktop.set_clipboard_scope(false, label(0, 0), None);
+        assert_eq!(desktop.clipboard_status, "off");
+    }
 
     fn presented() -> Mapping {
         Mapping {

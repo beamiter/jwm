@@ -158,6 +158,11 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 或失去焦点会立即释放控制。详见[边缘操作](remote-seamless-input.md)。
 
 `--escape-key` 可以替换控制端组合键中的 F12。被控端的实体键盘停止键保持不变。
+窗口标题显示实际允许传送的内容和方向。比如双方都请求了剪贴板，但被控端
+只允许传出文字时，控制端会显示 `Clipboard text, from host`。
+收到 `Clipboard off` 和 `check desktop clipboard permissions` 时，请检查
+被控端是否授权，以及双方允许的方向是否有交集。
+
 剪贴板文件通过文件管理器复制、粘贴，传输受文件额度和接收端暂存策略约束。
 桌面控制的按键会发往当前焦点，切换或裁剪画面不会隔离键盘和剪贴板。
 需要只授权一个窗口时，使用[单窗口授权](remote-wayland-source.md)。
@@ -281,8 +286,10 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
 
 - 在被控端锁屏、切换虚拟终端、撤销授权、移除获准的显示器或改变它的布局，
   共享会结束。批准的键盘映射发生变化时也需要重新连接。
-- 若只能移动指针，检查两端键盘布局和被控端输入权限。窗口显示等待画面时，
-  首帧仍在等待合成器的显示反馈，点击不会交给旧画面。
+- 若标题显示 `Pointer only · Keyboard disabled`，检查两端的 XKB 布局和
+  被控端日志中列出的键码，详见[键盘映射检查](remote-control.md#keyboard-layouts)。
+  键盘不兼容时可用点击模式控制鼠标，悬停接管需要键盘和鼠标都可用。
+- 窗口显示等待画面时，首帧仍在等待合成器的显示反馈，点击不会交给旧画面。
 - 原生窗口需要 `wp_presentation`，抓取依赖快捷键抑制协议，限制指针还需要
   指针约束协议。面板使用 `zwlr_layer_shell_v1`，原生剪贴板使用 `ext-data-control-v1`。
 - `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
