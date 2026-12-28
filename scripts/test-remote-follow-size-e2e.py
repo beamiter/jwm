@@ -153,7 +153,7 @@ def run(args):
         hx, vx = Native(env['DISPLAY']), Native(view_env['DISPLAY'])
         connections.extend([hx, vx])
         target, other = hx.create('Follow target', 40), hx.create('Unrelated client', 700)
-        wm = children.spawn(['dbus-run-session', '--', args.jwm, '--backend', 'x11rb'], env, work / 'jwm.log')
+        wm = children.spawn(BASE.private_wm_command(work, args.jwm), env, work / 'jwm.log')
         ipc = work / 'runtime/jwm-ipc.sock'
         wait(lambda: ipc.is_socket() and wm.poll() is None, 'private WM IPC')
         compositor = children.spawn(['xcompmgr', '-a'], env, work / 'compositor.log')
