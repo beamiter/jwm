@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="8">
+  <interface name="jwm_remote_desktop_v1" version="9">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -150,6 +150,16 @@
         instead of the logical extents for the entire grant, including
         motion, file drop coordinates, cursor position and cursor image.
         The original share request retains its logical coordinate units.
+      </description>
+      <arg name="flags" type="uint" summary="same permissions and approval policy as share"/>
+    </request>
+    <request name="share_selected_pixels" since="9">
+      <description summary="Share only the included outputs at their native resolution">
+        Like share, but use each included output's output_pixels extents
+        for the picture, motion, cursor and drop positions. The selection
+        may contain just one display. All original approval, permission
+        and lifetime rules apply. File drag still requires a grant for
+        the entire desktop. Use share for logical coordinate regions.
       </description>
       <arg name="flags" type="uint" summary="same permissions and approval policy as share"/>
     </request>

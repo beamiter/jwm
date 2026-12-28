@@ -96,11 +96,11 @@ fn native_cli_desktop_gpu_capture_and_fresh_shm_fallback() {
         Failure::WithdrawGlobal,
         Normal,
         1.25,
-        [512, 384],
+        [640, 480],
         [400, 300],
     );
-    run(Failure::RejectFrame, Normal, 2.0, [320, 240], [320, 240]);
-    run(Failure::RejectFrame, _90, 1.25, [384, 512], [225, 300]);
+    run(Failure::RejectFrame, Normal, 2.0, [640, 480], [400, 300]);
+    run(Failure::RejectFrame, _90, 1.25, [480, 640], [225, 300]);
     run(Failure::WithdrawGlobal, Normal, 1.0, [640, 480], [400, 300]);
 }
 
@@ -114,7 +114,7 @@ fn run(
     failure: Failure,
     transform: smithay::utils::Transform,
     scale: f64,
-    logical: [u16; 2],
+    source: [u16; 2],
     jpeg: [u16; 2],
 ) {
     use crate::backend::wayland::state::JwmWaylandState;
@@ -136,7 +136,7 @@ fn run(
                 .env("JWM_REMOTE_GPU_CAPTURE", &path);
         });
     // Configure the physical 640x480 output before dispatching the first
-    // desktop request. Both transports must report the same logical area.
+    // desktop request. Both transports must keep all upright output pixels.
     fixture
         .output
         .as_ref()
@@ -208,7 +208,7 @@ fn run(
         },
     );
     let first = latest_host_stats(f).unwrap();
-    assert_eq!(first["source_dimensions"], json!(logical));
+    assert_eq!(first["source_dimensions"], json!(source));
     let native_presentations = f.dmabuf_presentations;
     assert!(native_presentations > 0);
     let role = f.surface.clone().unwrap();
@@ -252,7 +252,7 @@ fn run(
     );
     assert!(!f.output.as_ref().unwrap().reject);
     let cpu = latest_host_stats(f).unwrap();
-    assert_eq!(cpu["source_dimensions"], json!(logical));
+    assert_eq!(cpu["source_dimensions"], json!(source));
     assert_eq!(first["session_id"], cpu["session_id"]);
     for key in ["source_epoch", "geometry_epoch"] {
         assert_eq!(first["last_sent_frame"][key], cpu["last_sent_frame"][key]);

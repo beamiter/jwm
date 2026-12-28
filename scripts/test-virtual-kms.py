@@ -681,10 +681,10 @@ def last_motion(rows, key):
     return point
 
 
-def desktop_click(read, key, logical):
+def desktop_click(read, key, dimensions):
     stats = read(key + "_frame")
-    require(stats.get("source_dimensions") == logical and stats.get("drawn_acks", 0) > 0,
-            f"{key} missing an acknowledged frame of {logical}")
+    require(stats.get("source_dimensions") == dimensions and stats.get("drawn_acks", 0) > 0,
+            f"{key} missing an acknowledged frame of {dimensions}")
     require(max(abs(a - b) for a, b in zip(read(key), BLUE, strict=True)) < 20, f"{key} missing probe")
     events = read(key + "_events")
     clicks = [(i, e[4]) for i, e in enumerate(events) if e[0] == "button" and e[3] == "272"]
@@ -754,20 +754,20 @@ def validate_portrait_desktop(read, dest):
     return dict(source=[768, 1024], remote=point, cursor=True)
 
 
-def validate_scaled_desktop(read, dest, ratio, logical):
+def validate_scaled_desktop(read, dest, ratio):
     key = f"remote_scaled_{ratio}"
-    remote = desktop_click(read, key, logical)
+    remote = desktop_click(read, key, list(PRIMARY))
     # In a 960x640 viewer, (640,480) on the fitted 4:3 image is the
-    # physical point (704,576). Allow a logical pixel of rounding.
+    # physical point (704,576). Allow a pixel of resampling error.
     local = last_motion(read(f"remote_local_{ratio}_events"), key)
     require(abs(local[0] - 704) < 1 and abs(local[1] - 576) < 1, f"{key} local reference {local}")
-    require(max(abs(a - b) for a, b in zip(local, remote)) <= 2.5,
+    require(max(abs(a - b) for a, b in zip(local, remote)) <= 1.5,
             f"{key} local {local} and remote {remote} point to different pixels")
     x, y = map(round, remote)
     with Image.open(dest / (key + "_unplugged.png")) as frame:
         cursor = frame.convert("RGB").crop((x - 80, y - 80, x + 80, y + 80))
         validate_cursor(cursor, key, (80, 80), background=BLUE)
-    return dict(scale_percent=ratio, source=logical, local=local, remote=remote, cursor=True)
+    return dict(scale_percent=ratio, source=list(PRIMARY), local=local, remote=remote, cursor=True)
 
 
 def validate_remote_dual(read, inactive):
@@ -969,7 +969,7 @@ def validate_desktop_share(prompt, stats):
     # right/bottom margins. Check its origin as well as its size.
     require(stop == (196, 52, 968, 176), f"stop sharing strip missing or misplaced: {stop}")
     require(stats["input_mode"] == "x11-keyboard-pointer"
-            and stats["first_frame"]["source_dimensions"] == [512, 384]
+            and stats["first_frame"]["source_dimensions"] == list(PRIMARY)
             and 0 < stats["acked"] <= stats["drawn"], "no controlled desktop frame acknowledged")
     return dict(fixed_desktop=True, drag_negotiated=True, frames=stats["acked"],
                 pointer_stop=True, scale_percent=200)
@@ -2047,8 +2047,8 @@ def main():
                     summary[topology]["mixed"] = validate_mixed_desktop(read_dual, dest)
                     summary[topology]["damage"] = validate_mixed_damage(read_dual)
                     summary[topology]["scaled"] = [
-                        validate_scaled_desktop(read_dual, dest, 125, [819, 614]),
-                        validate_scaled_desktop(read_dual, dest, 200, [512, 384])]
+                        validate_scaled_desktop(read_dual, dest, 125),
+                        validate_scaled_desktop(read_dual, dest, 200)]
                     summary[topology]["portrait"] = validate_portrait_desktop(read_dual, dest)
                 elif topology == "remote-resize":
                     def read_resize(key):

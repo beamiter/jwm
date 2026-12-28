@@ -126,9 +126,14 @@ in the hub using the local clipboard.
   Update both the compositor and helper on the host. A combined desktop
   uses the pixel extents after rotation for the picture, cursor, input and
   file drops. This also applies when cycling with `--share-all-monitors`.
-  A standalone monitor or region still uses logical coordinates. Older
-  versions and pixel layouts outside the supported frame bounds keep the
-  logical catalog.
+  With v9, a single screen and individually selected monitors also use
+  their native pixel dimensions. For example, a 1024×768 monitor at 200%
+  provides a 1024×768 source. Viewer and encoder limits may still reduce
+  the transmitted frame. Only selected monitors enter the grant.
+  A selection containing a region always uses logical coordinates for
+  every source so a crop cannot change scope. Older versions and pixel
+  layouts outside the supported frame bounds keep the corresponding
+  logical dimensions.
 - In a combined view the Wayland host can reuse unchanged outputs. A
   window crossing a seam updates both screens. Source changes, resizing
   and the periodic two-second refresh still read the whole selection.
@@ -3344,8 +3349,10 @@ includes the time to consume its event.
   compositor's render node and use `host --wayland-desktop --once --allow-h264`.
   Choose a single full output with `--monitor NAME` or use a single-output
   desktop. Integer and fractional output scales are supported. The host
-  imports the full capture buffer and reports the logical desktop size
-  for input and cursor placement, including after a fallback. The compositor
+  imports the full capture buffer. With local desktop protocol v9, source
+  dimensions, cursor placement and input all use upright output pixels.
+  Earlier versions use the logical size for a single display. JPEG fallback
+  preserves the negotiated coordinates and source identity. The compositor
   must support linear XRGB8888 DMA-BUFs on that device. Region, combined
   multi-output and switchable shares keep the ordinary SHM path.
   Desktop permissions, cursor handling and change notifications are the

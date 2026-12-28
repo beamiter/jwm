@@ -117,10 +117,11 @@ done
   The fixture checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
   share with translated pointer coordinates. After unplugging the second
-  output, it starts separate 125% and 200% shares. An off-center click in
+  output, it starts separate 125% and 200% shares. Both must acknowledge
+  the full 1024×768 source. An off-center click in
   the letterboxed X11 viewer must reach the same application pixel as the
-  virtual tablet, within one logical pixel. The test also checks the actual
-  scanout cursor and the dimensions of the acknowledged source frame.
+  virtual tablet, within rounding error. The test also checks the actual
+  scanout cursor.
   Finally it rotates the remaining output by 90°, checks the full 768×1024
   desktop on the physical 1024×768 scanout and clicks below the old bottom
   edge. The fullscreen surface, cursor and input event must agree.

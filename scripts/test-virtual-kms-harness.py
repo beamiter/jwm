@@ -150,7 +150,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_desktop_share_requires_separate_full_prompt_and_stop_strip(self):
         stats = dict(input_mode="x11-keyboard-pointer", acked=1, drawn=1,
-                     first_frame=dict(source_dimensions=[512, 384]))
+                     first_frame=dict(source_dimensions=list(KMS.PRIMARY)))
         prompt = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
         prompt.paste("white", (364, 12, 660, 162))
         with self.assertRaises(RuntimeError):
@@ -161,7 +161,8 @@ class DesktopTests(unittest.TestCase):
             KMS.validate_desktop_share(misplaced, stats)
         prompt.paste("white", (220, 564, 992, 688))
         self.assertEqual(KMS.validate_desktop_share(prompt, stats)["frames"], 1)
-        for bad in (dict(acked=0), dict(drawn=0), dict(input_mode="view-only")):
+        for bad in (dict(acked=0), dict(drawn=0), dict(input_mode="view-only"),
+                    dict(first_frame=dict(source_dimensions=[512, 384]))):
             with self.assertRaises(RuntimeError):
                 KMS.validate_desktop_share(prompt, stats | bad)
         for box, color in (((622, 40, 1008, 102), "white"), ((364, 132, 660, 162), KMS.BLUE)):
@@ -341,23 +342,23 @@ class DesktopTests(unittest.TestCase):
             dest = Path(tmp)
             path = dest / "remote_scaled_200_unplugged.png"
             frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
-            frame.paste("magenta", (704, 574, 716, 595))
+            frame.paste("magenta", (704, 576, 716, 597))
             frame.save(path)
             click = self.remote_edges("button", 272)
-            events = [["motion", "704", "574"]] + click
-            stats = dict(source_dimensions=[512, 384], drawn_acks=1)
+            events = [["motion", "704", "576"]] + click
+            stats = dict(source_dimensions=list(KMS.PRIMARY), drawn_acks=1)
             data = dict(remote_scaled_200=KMS.BLUE, remote_scaled_200_events=events,
                         remote_local_200_events=[["motion", "704", "576"]], remote_scaled_200_frame=stats)
 
             def check(**changes):
-                return KMS.validate_scaled_desktop((data | changes).__getitem__, dest, 200, [512, 384])
+                return KMS.validate_scaled_desktop((data | changes).__getitem__, dest, 200)
 
-            self.assertEqual(check()["remote"], (704, 574))
+            self.assertEqual(check()["remote"], (704, 576))
             for bad in [dict(remote_scaled_200_events=[["motion", "352", "287"]] + click),
                         dict(remote_scaled_200_events=events[:-1]), dict(remote_scaled_200_events=click),
                         dict(remote_local_200_events=[]), dict(remote_scaled_200=KMS.BACKGROUND),
                         dict(remote_scaled_200_frame=stats | dict(drawn_acks=0)),
-                        dict(remote_scaled_200_frame=stats | dict(source_dimensions=[1024, 768]))]:
+                        dict(remote_scaled_200_frame=stats | dict(source_dimensions=[512, 384]))]:
                 with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                     check(**bad)
             KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE).save(path)

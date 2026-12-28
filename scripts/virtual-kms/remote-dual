@@ -113,7 +113,7 @@ report mixed_periodic jwm-tool msg get_capture_status
 
 # Revoke by changing the scale, then cycle through both monitors and
 # the full desktop at 200% + 100%. The first head must still expose
-# 1024x768 pixels, even though an isolated share uses only 512x384.
+# 1024x768 pixels even though its logical size is only 512x384.
 wlr-randr --output Virtual-1 --scale 2
 wait_exit "$host"
 wait_exit "$viewer"
@@ -168,8 +168,8 @@ report remote_region_events cat /remote-events
 step remote_revoke
 wait_exit "$host"
 wait_exit "$viewer"
-# The physical screen stays 1024x768. Each new logical size needs a
-# separate grant. Click well away from the center of a letterboxed viewer.
+# Each new scale needs a fresh grant. The source stays 1024x768.
+# Click well away from the center of a letterboxed viewer.
 for ratio in 125 200; do
     if [ "$ratio" = 125 ]; then scale=1.25; else scale=2; fi
     wlr-randr --output Virtual-1 --scale "$scale"

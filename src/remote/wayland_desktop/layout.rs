@@ -163,18 +163,19 @@ impl Plan {
     }
 }
 
-/// The udev desktop places displays at physical pixel origins. Combining
-/// those origins with scaled logical widths introduces artificial holes
-/// between adjacent monitors. Preserve real gaps and signed positions.
-/// Old compositors and explicitly logical selections keep their catalog.
+/// Keep the full scanout resolution and use the same units as each
+/// output's signed origin. v8 only permits complete multi-head grants.
+/// A region is an explicit logical rectangle. Never change its units,
+/// even when the same grant can also switch to a full-size view.
 pub(super) fn pixel_catalog(
     areas: &[CaptureArea],
     monitors: &[ActiveMonitor],
     sizes: &[(u16, u16)],
+    selected_pixels: bool,
 ) -> Option<Vec<ActiveMonitor>> {
-    if monitors.len() < 2
+    if areas.is_empty()
         || monitors.len() != sizes.len()
-        || !areas.contains(&CaptureArea::Root)
+        || (!selected_pixels && (monitors.len() < 2 || !areas.contains(&CaptureArea::Root)))
         || !areas
             .iter()
             .all(|a| matches!(a, CaptureArea::Root | CaptureArea::Monitor(_)))
@@ -186,8 +187,11 @@ pub(super) fn pixel_catalog(
     for (m, &size) in pixels.iter_mut().zip(sizes) {
         m.size = size;
     }
-    // A sparse or very large desktop may only fit the logical limits.
-    Plan::new(CaptureArea::Root, &pixels).ok()?;
+    // Check the actual selection. An unrelated head outside the frame
+    // limits cannot force the only shared monitor to downscale.
+    for area in areas {
+        Plan::new(area.clone(), &pixels).ok()?;
+    }
     Some(pixels)
 }
 
@@ -239,7 +243,7 @@ mod tests {
         let root = CaptureArea::Root;
         let selected = CaptureArea::Monitor("A".into());
         let areas = [selected.clone(), root.clone()];
-        let pixels = pixel_catalog(&areas, &monitors, &sizes).unwrap();
+        let pixels = pixel_catalog(&areas, &monitors, &sizes, false).unwrap();
         let plan = Plan::new(root.clone(), &pixels).unwrap();
         assert!(plan.disjoint);
         assert_eq!(plan.rect.size(), (112, 64));
@@ -251,18 +255,70 @@ mod tests {
             Plan::new(selected.clone(), &pixels).unwrap().rect.size(),
             (64, 48)
         );
-        assert!(pixel_catalog(&[selected], &monitors, &sizes).is_none());
+        assert!(pixel_catalog(&[selected], &monitors, &sizes, false).is_none());
         let crop = CaptureArea::Region(CaptureRegion {
             x: 0,
             y: 0,
             width: 1,
             height: 1,
         });
-        assert!(pixel_catalog(&[root, crop], &monitors, &sizes).is_none());
-        assert!(pixel_catalog(&areas, &monitors, &[]).is_none());
-        assert!(pixel_catalog(&areas, &monitors, &[(64, 48)]).is_none());
-        assert!(pixel_catalog(&areas, &monitors, &[(51, 38), (48, 64)]).is_none());
-        assert!(pixel_catalog(&areas, &monitors, &[(64, 48), (u16::MAX, 64)]).is_none());
+        for selected_pixels in [true, false] {
+            assert!(
+                pixel_catalog(
+                    &[root.clone(), crop.clone()],
+                    &monitors,
+                    &sizes,
+                    selected_pixels
+                )
+                .is_none()
+            );
+            assert!(pixel_catalog(&areas, &monitors, &[], selected_pixels).is_none());
+            assert!(pixel_catalog(&areas, &monitors, &[(64, 48)], selected_pixels).is_none());
+            assert!(
+                pixel_catalog(&areas, &monitors, &[(51, 38), (48, 64)], selected_pixels).is_none()
+            );
+            assert!(
+                pixel_catalog(
+                    &areas,
+                    &monitors,
+                    &[(64, 48), (u16::MAX, 64)],
+                    selected_pixels
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn native_resolution_needs_v9_for_one_display_and_preserves_monitor_scope() {
+        let mut screen = ActiveMonitor {
+            name: "A".into(),
+            origin: (-1024, 0),
+            size: (512, 384),
+            primary: true,
+        };
+        let named = CaptureArea::Monitor(screen.name.clone());
+        let monitor = std::slice::from_ref(&screen);
+        for area in [CaptureArea::Root, named.clone()] {
+            let selection = std::slice::from_ref(&area);
+            assert!(pixel_catalog(selection, monitor, &[(1024, 768)], false).is_none());
+            let pixels = pixel_catalog(selection, monitor, &[(1024, 768)], true).unwrap();
+            let plan = Plan::new(area, &pixels).unwrap();
+            assert_eq!(plan.rect.size(), (1024, 768));
+            assert_eq!(plan.local_cursor(&pixels, (-1, 767)), Some((1023, 767)));
+            assert_eq!(plan.local_cursor(&pixels, (0, 767)), None);
+        }
+        let a = screen.clone();
+        screen.name = "B".into();
+        screen.origin = (0, 0);
+        let pixels = pixel_catalog(
+            std::slice::from_ref(&named),
+            &[a, screen],
+            &[(1024, 768), (u16::MAX, 768)],
+            true,
+        )
+        .unwrap();
+        assert_eq!(Plan::new(named, &pixels).unwrap().monitors, [0]);
     }
 
     #[test]

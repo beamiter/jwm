@@ -14,7 +14,7 @@ use crate::{
     backend::api::ToastNotification,
     remote_desktop_protocol::{
         AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP,
-        FILE_SEND, INPUT, MAX_OUTPUTS, PIXEL_LAYOUT_VERSION,
+        FILE_SEND, INPUT, MAX_OUTPUTS, PIXEL_LAYOUT_VERSION, SELECTED_PIXELS_VERSION,
         server::jwm_remote_desktop_v1::{JwmRemoteDesktopV1, Request},
     },
     sync_ext::MutexExt,
@@ -381,18 +381,26 @@ pub(super) fn confirm(state: &mut JwmWaylandState) {
     state.request_client_flush();
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Coordinates {
+    Logical,
+    DesktopPixels,
+    SelectedPixels,
+}
+
 fn start(
     state: &mut JwmWaylandState,
     owner: &JwmRemoteDesktopV1,
     mut screens: Vec<Screen>,
     flags: u32,
-    pixels: bool,
+    coordinates: Coordinates,
 ) {
     if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP | FILE_SEND | CONFIRM_VIEW) != 0
-        || (pixels
+        || (coordinates == Coordinates::DesktopPixels
             && (owner.version() < PIXEL_LAYOUT_VERSION
                 || screens.len() < 2
                 || !file_drop::whole_desktop(state, &screens)))
+        || (coordinates == Coordinates::SelectedPixels && owner.version() < SELECTED_PIXELS_VERSION)
         || (flags & CONFIRM_VIEW != 0 && owner.version() < 5)
         || (flags & (FILE_DROP | FILE_SEND) != 0
             && (owner.version() < 2
@@ -414,7 +422,7 @@ fn start(
         owner.stopped(DENIED);
         return;
     }
-    if pixels {
+    if coordinates != Coordinates::Logical {
         for screen in &mut screens {
             screen.rect.size = screen.seat_size().to_logical(1);
         }
@@ -592,10 +600,18 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
                 }
                 return;
             }
-            Request::Share { flags } | Request::SharePixels { flags } if !owns => {
+            Request::Share { flags }
+            | Request::SharePixels { flags }
+            | Request::ShareSelectedPixels { flags }
+                if !owns =>
+            {
                 if let Some(screens) = data.selected.lock_safe().take() {
-                    let pixels = matches!(request, Request::SharePixels { .. });
-                    start(state, owner, screens, flags, pixels);
+                    let coordinates = match request {
+                        Request::SharePixels { .. } => Coordinates::DesktopPixels,
+                        Request::ShareSelectedPixels { .. } => Coordinates::SelectedPixels,
+                        _ => Coordinates::Logical,
+                    };
+                    start(state, owner, screens, flags, coordinates);
                 } else {
                     owner.stopped(INVALID);
                 }
@@ -730,6 +746,30 @@ mod change_tests {
         assert_eq!(events(&mut server, &mut c, part), vec![(5, vec![DENIED])]);
         assert!(!server.state.remote_desktop.engaged());
 
+        // Native pixels do not extend a one-monitor grant to its neighbor
+        // or make the selection eligible for a full-desktop file drag.
+        let drag = c.bind("jwm_remote_desktop_v1", SELECTED_PIXELS_VERSION);
+        events(&mut server, &mut c, drag);
+        c.request(drag, 1, &name(b'A'));
+        c.request(drag, 17, &[INPUT | CLIPBOARD | FILE_DROP]);
+        assert_eq!(events(&mut server, &mut c, drag), vec![(5, vec![DENIED])]);
+        let one = c.bind("jwm_remote_desktop_v1", SELECTED_PIXELS_VERSION);
+        events(&mut server, &mut c, one);
+        c.request(one, 1, &name(b'A'));
+        c.request(one, 17, &[CONFIRM_VIEW]);
+        assert!(events(&mut server, &mut c, one).is_empty());
+        assert!(server.state.remote_desktop.pending());
+        assert!(server.state.remote_desktop.notice.take().is_some());
+        confirm(&mut server.state);
+        assert_eq!(events(&mut server, &mut c, one), vec![(3, vec![])]);
+        assert_eq!(
+            server.state.remote_desktop.seat_point(47, 63),
+            Some((47, 63))
+        );
+        assert_eq!(server.state.remote_desktop.seat_point(48, 0), None);
+        assert!(!server.state.remote_desktop.controls_seat());
+        revoke(&mut server.state);
+        assert_eq!(events(&mut server, &mut c, one), vec![(5, vec![REVOKED])]);
         let all = c.bind("jwm_remote_desktop_v1", PIXEL_LAYOUT_VERSION);
         events(&mut server, &mut c, all);
         for ch in b"AB" {

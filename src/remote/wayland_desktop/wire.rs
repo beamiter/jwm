@@ -19,7 +19,7 @@ use super::super::{
 };
 use crate::remote_desktop_protocol::{
     CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT,
-    MAX_OUTPUTS, PIXEL_LAYOUT_VERSION, WATCH_VERSION,
+    MAX_OUTPUTS, PIXEL_LAYOUT_VERSION, SELECTED_PIXELS_VERSION, WATCH_VERSION,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
@@ -149,9 +149,17 @@ impl Wire {
     }
 
     pub(super) fn prepare_layout(&mut self, areas: &[super::CaptureArea]) {
-        if let Some(monitors) =
-            super::layout::pixel_catalog(areas, &self.state.monitors, &self.state.pixel_sizes)
-        {
+        let selected_pixels = self
+            .state
+            .desktop
+            .as_ref()
+            .is_some_and(|owner| owner.version() >= SELECTED_PIXELS_VERSION);
+        if let Some(monitors) = super::layout::pixel_catalog(
+            areas,
+            &self.state.monitors,
+            &self.state.pixel_sizes,
+            selected_pixels,
+        ) {
             self.state.monitors = monitors;
             self.state.pixel_layout = true;
         }
@@ -176,10 +184,12 @@ impl Wire {
         for &i in selected {
             owner.include_output(self.state.monitors[i].name.clone());
         }
-        if self.state.pixel_layout {
+        if !self.state.pixel_layout {
+            owner.share(flags);
+        } else if selected.len() > 1 && selected.len() == self.state.monitors.len() {
             owner.share_pixels(flags);
         } else {
-            owner.share(flags);
+            owner.share_selected_pixels(flags);
         }
         if flags != 0 {
             eprintln!(
