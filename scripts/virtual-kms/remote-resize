@@ -143,20 +143,28 @@ for backend in x11rb xcb; do
 
     # The output is larger than the local viewer. The first decoded
     # frame should already fit the configured tile, even at one fps.
-    for orientation in auto portrait; do
-        if [ "$orientation" = portrait ]; then
-            wlr-randr --output Virtual-1 --transform 90
-            sleep .5
-        fi
+    for orientation in auto auto125 auto200 portrait portrait150; do
+        case "$orientation" in
+            auto) scale=1 transform=normal ;;
+            auto125) scale=1.25 transform=normal ;;
+            auto200) scale=2 transform=normal ;;
+            portrait) scale=1 transform=90 ;;
+            portrait150) scale=1.5 transform=90 ;;
+        esac
+        wlr-randr --output Virtual-1 --scale "$scale" --transform "$transform"
+        sleep .5
         start_host --fps 1
         watch_window --viewer-backend wayland-desktop --stats-json
         wait_log /viewer.log '"acked":[1-9]' "$viewer"
         report "${backend}_${orientation}" grep -m1 '"acked":[1-9]' /viewer.log
         report "${backend}_${orientation}_viewer" jwm-tool msg get_windows
-        if [ "$orientation" = portrait ]; then step "viewer_${backend}_portrait"; fi
+        report "${backend}_${orientation}_output" jwm-tool wayland-status --json
+        case "$orientation" in
+            portrait*) step "viewer_${backend}_${orientation}" ;;
+        esac
         close_viewer
     done
-    wlr-randr --output Virtual-1 --transform normal
+    wlr-randr --output Virtual-1 --scale 1 --transform normal
     sleep .5
 
     start_host --window "$window" --allow-window-resize

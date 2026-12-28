@@ -135,8 +135,9 @@ done
   matching button presses and releases at the expected root coordinates.
   A click below the portrait picture must stay local.
   Separate view-only sessions use a 1280×960 root at one frame per second
-  to check that the first frame fits the tile
-  assigned to the Wayland viewer in both landscape and portrait. The
+  to check that the first frame fits the tile at 100%, 125% and 200%
+  in landscape and at 100% and 150% in portrait. At higher scales the
+  compositor must present the smaller shared buffer via a viewport. The
   portrait scanout must show the X11 test window between two black bars.
   Back in landscape, it checks one-shot sizing, refusal without resize
   permission and the actual X window dimensions before and after a native

@@ -122,10 +122,26 @@ class DesktopTests(unittest.TestCase):
             portrait = frame | dict(encoded_dimensions=[752, 564])
             data[name + "_portrait"] = dict(acked=1, first_frame=portrait, last_frame=portrait)
             data[name + "_portrait_viewer"] = dict(data=[dict(w=752, h=1008, name="View only")])
+            for step, scale in (("auto", 1), ("auto125", 1.25), ("auto200", 2),
+                                ("portrait", 1), ("portrait150", 1.5)):
+                base = "portrait" if step.startswith("portrait") else "auto"
+                w, h = KMS.PRIMARY[::-1] if base == "portrait" else KMS.PRIMARY
+                key = f"{name}_{step}"
+                data[key + "_output"] = {"wayland_status": {"outputs": [
+                    dict(scale=scale, geometry=dict(width=w, height=h))]}}
+                if scale > 1:
+                    data[key] = data[f"{name}_{base}"] | dict(last_presentation_path="wayland-shm-viewport")
+                    data[key + "_viewer"] = data[f"{name}_{base}_viewer"]
             for step, w, h in (("initial", 1008, 752), ("resized", 870, 668)):
                 data[f"{name}_{step}"] = [w, h]
                 data[f"{name}_{step}_viewer"] = {"data": [{"w": w, "h": h, "name": "View only"}]}
         self.assertEqual(set(KMS.validate_remote_resize(data.__getitem__)), {"x11rb", "xcb"})
+        for key, bad in [("x11rb_auto125_output", data["x11rb_auto_output"]),
+                         ("xcb_auto200", data["xcb_auto"]),
+                         ("xcb_portrait150", data["xcb_auto125"]),
+                         ("x11rb_portrait150_viewer", data["x11rb_auto_viewer"])]:
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_resize((data | {key: bad}).__getitem__)
         for name in ("x11rb", "xcb"):
             auto = data[name + "_auto"]
             first = auto["first_frame"]

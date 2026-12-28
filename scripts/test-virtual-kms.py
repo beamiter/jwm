@@ -885,11 +885,18 @@ def validate_remote_resize(read):
             return [windows[0]["w"], windows[0]["h"]]
 
         observed = {}
-        for step in ("auto", "portrait"):
+        for step, scale in (("auto", 1), ("auto125", 1.25), ("auto200", 2),
+                            ("portrait", 1), ("portrait150", 1.5)):
             stats = values(step)
             first = stats.get("first_frame") or {}
             last = stats.get("last_frame") or {}
             width, height = viewer_size(step)
+            outputs = values(step + "_output")["wayland_status"]["outputs"]
+            scanout = PRIMARY[::-1] if step.startswith("portrait") else PRIMARY
+            require(len(outputs) == 1 and outputs[0]["scale"] == scale and
+                    [outputs[0]["geometry"][k] for k in ("width", "height")] == list(scanout)
+                    and (width, height) == (scanout[0] - 16, scanout[1] - 16),
+                    f"{backend} {step} unexpected orientation, scale or viewer dimensions")
             # The test Xvfb root is 1280x960. Fit, preserving aspect ratio.
             expected = [min(width, height * 4 // 3), min(height, width * 3 // 4)]
             require(stats.get("acked", 0) > 0 and first.get("sequence") == 0
@@ -897,8 +904,10 @@ def validate_remote_resize(read):
                     and first.get("encoded_dimensions") == last.get("encoded_dimensions") == expected
                     and first.get("geometry_epoch") == last.get("geometry_epoch"),
                     f"{backend} {step} did not fit the first frame to {width}x{height}: {first}, {last}")
-            require((height > width) == (step == "portrait"), f"wrong {step} orientation on {backend}")
-            observed["first_frame" if step == "auto" else "portrait_frame"] = expected
+            if scale > 1:
+                require(stats.get("last_presentation_path") == "wayland-shm-viewport",
+                        f"{backend} {step} did not present directly from the smaller buffer")
+            observed["first_frame" if step == "auto" else step + "_frame"] = expected
         require(values("explicit") == [612, 422], f"{backend} one-shot request missed")
         require(values("denied") == values("explicit"), f"{backend} resized without permission")
         for step in ("initial", "resized"):
@@ -2084,7 +2093,7 @@ def main():
                     summary[topology] = validate_remote_resize(read_resize)
                     for backend, sizes in summary[topology].items():
                         sizes["control_clicks"] = validate_live_viewer_control(read_resize, backend)
-                        for stage in ("portrait", "controlled"):
+                        for stage in ("portrait", "portrait150", "controlled"):
                             with Image.open(dest / f"viewer_{backend}_{stage}.png") as frame:
                                 validate_portrait_viewer(frame, backend, sizes["portrait_frame"])
                 elif topology == "remote":
