@@ -5405,6 +5405,15 @@ fn select_native_pixel_writer_from_format(
     }
 }
 
+// Both the viewer and the desktop dialogs upload packed RGB. The visual
+// must also have the expected channel masks before using the fast path.
+pub(super) fn is_bgrx32_image(image: &XImage<'_>) -> bool {
+    image.depth() == 24
+        && image.bits_per_pixel() == BitsPerPixel::B32
+        && image.scanline_pad() == ScanlinePad::Pad32
+        && image.byte_order() == ImageOrder::LsbFirst
+}
+
 fn is_bgrx32_format(format: Format) -> bool {
     format.depth == 24 && format.bits_per_pixel == 32 && format.scanline_pad == 32
 }
@@ -5489,11 +5498,7 @@ fn write_native_region(
     {
         return Err(invalid_data("damage rectangle exceeds decoded image").into());
     }
-    let fast = writer == NativePixelWriter::Bgrx32
-        && image.depth() == 24
-        && image.bits_per_pixel() == BitsPerPixel::B32
-        && image.scanline_pad() == ScanlinePad::Pad32
-        && image.byte_order() == ImageOrder::LsbFirst;
+    let fast = writer == NativePixelWriter::Bgrx32 && is_bgrx32_image(image);
     if fast && image.data().len() == usize::from(width) * usize::from(height) * 4 {
         let source_stride = rgb.width() as usize * 3;
         let target_stride = usize::from(width) * 4;
@@ -5542,10 +5547,7 @@ fn write_native_pixels(
     }
 
     if writer == NativePixelWriter::Bgrx32
-        && image.depth() == 24
-        && image.bits_per_pixel() == BitsPerPixel::B32
-        && image.scanline_pad() == ScanlinePad::Pad32
-        && image.byte_order() == ImageOrder::LsbFirst
+        && is_bgrx32_image(image)
         && write_bgrx32_pixels(rgb, image.data_mut())?
     {
         return Ok(());

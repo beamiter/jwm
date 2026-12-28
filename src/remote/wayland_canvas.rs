@@ -77,10 +77,9 @@ impl CanvasBuffers {
     {
         let (width, height) = canvas.pixel_size();
         let size = (u16::try_from(width)?, u16::try_from(height)?);
-        let mut pixels = Zeroizing::new(Vec::with_capacity(width * height * 4));
-        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
-            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
-        }
+        let (_, len) = buffer_layout(size.0.into(), size.1.into())?;
+        let mut pixels = Zeroizing::new(vec![0; len]);
+        jwm_remote_pixels::rgb_to_xrgb(&canvas.pixels, &mut pixels);
         self.present_pixels(size, wl_shm::Format::Xrgb8888, &pixels, surface, shm, qh)
     }
 
