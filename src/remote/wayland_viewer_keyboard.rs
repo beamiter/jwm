@@ -1,12 +1,14 @@
 //! Opt-in, same-connection keyboard evidence for the existing native lease.
 use super::*;
+use crate::remote::wayland_io::read_keymap;
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
 use wayland_client::protocol::{wl_keyboard, wl_seat};
 use xkbcommon::xkb;
 
-const MAX_KEYMAP: usize = 1024 * 1024;
+#[cfg(test)]
+use crate::remote::wayland_io::MAX_KEYMAP;
 const MAX_EVENTS: usize = 32;
 pub(super) const FOCUS_LEFT: &str = "Wayland keyboard focus left";
 pub(super) struct KeyboardFence(pub u64);
@@ -150,21 +152,6 @@ impl Keyboard {
             pressed,
         });
     }
-}
-
-fn read_keymap(fd: OwnedFd, size: u32) -> RemoteResult<Vec<u8>> {
-    let file = File::from(fd);
-    let size = size as usize;
-    let metadata = file.metadata()?;
-    if !(2..=MAX_KEYMAP).contains(&size) || !metadata.is_file() || metadata.len() != size as u64 {
-        return Err("Wayland keymap must be a bounded regular file".into());
-    }
-    let mut bytes = vec![0; size];
-    file.read_exact_at(&mut bytes, 0)?;
-    if bytes.last() != Some(&0) || bytes[..size - 1].contains(&0) {
-        return Err("Wayland keymap must have exactly one terminal NUL".into());
-    }
-    Ok(bytes)
 }
 
 impl Dispatch<wl_callback::WlCallback, KeyboardFence> for State {

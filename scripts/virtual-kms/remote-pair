@@ -1,0 +1,82 @@
+# Two private KMS guests share a single socketpair NIC. There is no
+# forwarding, host interface or default route on either side.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+if $dual; then
+    ip addr add 192.0.2.1/30 dev eth0
+else
+    ip addr add 192.0.2.2/30 dev eth0
+fi
+ip link set eth0 up
+wait_paste() {
+    i=0
+    until [ "$(timeout 2 wl-paste -n -t text/plain 2>/dev/null || true)" = "$1" ]; do
+        i=$((i+1))
+        [ "$i" -lt 80 ] || { echo "Native paste failed"; exit 1; }
+        sleep .1
+    done
+}
+if $dual; then
+    JWM_TEST_EVENT_LOG=/pair-events native_shell_client --fullscreen --title RemoteProbe \
+        --color 2020ef >/client.log 2>&1 &
+    probe=$!
+    sleep .8
+    jwm-remote host --wayland-desktop --once --monitor Virtual-1 --share-all-monitors \
+        --listen 192.0.2.1:45266 --allow-lan --key-file /root/test.key --allow-input --allow-clipboard \
+        >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'confirm desktop sharing' "$host"
+    sleep .5
+    step remote_approve
+    wait_log /host.log 'listening on' "$host"
+    step pair_listen
+    wait_log /pair-events ' 30 Value(Released)' "$probe"
+    wait_paste 'native-controller-测试'
+    printf 'native-host-测试' | wl-copy -t text/plain
+    step pair_copies
+    step pair_switches
+    wait_log /pair-events ' 46 Value(Released)' "$probe"
+    report pair_events cat /pair-events
+    step remote_revoke
+    wait_exit "$host"
+    kill "$probe"
+else
+    step pair_listen
+    jwm-remote connect 192.0.2.1:45266 --viewer-backend wayland-desktop \
+        --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+    viewer=$!
+    wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
+    wait_title Virtual-1 "Click to control"
+    step pair_first
+    step move
+    step client_click
+    wait_title Virtual-1 Grabbed
+    step key_a
+    step wheel_down
+    printf 'native-controller-测试' | wl-copy -t text/plain
+    wait_paste 'native-host-测试'
+    step pair_copies
+    step remote_cycle
+    wait_title Virtual-2 "Click to control"
+    step pair_second
+    step back
+    step client_click
+    wait_title Virtual-2 Grabbed
+    step remote_next
+    wait_title 'Whole desktop' "Click to control"
+    step pair_whole
+    step move
+    step client_click
+    wait_title 'Whole desktop' Grabbed
+    jwm-remote connect 192.0.2.1:45266 --viewer-backend wayland-desktop \
+        --key-file /root/test.key --toggle --next-source
+    wait_title Virtual-1 "Click to control"
+    step pair_return
+    step back
+    step client_click
+    wait_title Virtual-1 Grabbed
+    step key_c
+    step pair_switches
+    wait_exit "$viewer"
+fi
+jwm-tool msg quit
+wait "$wm"

@@ -180,7 +180,7 @@ required-features = ["remote-x11"]
 [dependencies]
 wayland-scanner = { version = "0.31.11", optional = true }
 wayland-client = { version = "0.31.15", optional = true }
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"], optional = true }
 desktop_visual = { path = "crates/desktop_visual" }
 jwm_remote_pixels = { path = "crates/jwm_remote_pixels", optional = true }
 companion-client = { git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }

@@ -11,6 +11,7 @@ current development/testing contract, not a production-support promise.
 | Nested Wayland | CI/development smoke backends | Host presentation and capture vary. The built-in lock screen and wlr-output-management (kanshi/wlr-randr) require a desktop backend |
 | X11RB | First-class compatibility; integrated compositor | Inherits X11's session-wide trust model; server/driver extensions vary |
 | XCB | Differential policy coverage with X11RB | Parity tests cannot cover every server, extension, or GPU |
+| Remote desktop | [Desktop sharing](remote-control.md#wayland-desktop-sharing) across x11rb, xcb and wayland-udev | Wayland desktop host requires a current compositor and a foreground one-session grant. X11 login services and XEmbed remain platform-specific |
 | XWayland | Available in Wayland sessions | Inherits X11 isolation limits and application/driver quirks |
 | Portal/bars | Optional, separate components | Portal needs PipeWire 1.2 metadata; some toolkit bars have narrower gates |
 

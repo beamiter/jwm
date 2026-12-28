@@ -33,6 +33,8 @@ pub mod image_copy_capture;
 #[cfg(feature = "backend-wayland-udev")]
 pub(crate) mod owner_location;
 pub(crate) mod remote_control;
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) mod remote_desktop;
 pub(crate) mod remote_keyboard;
 pub(crate) mod remote_pointer;
 pub(crate) mod remote_text;

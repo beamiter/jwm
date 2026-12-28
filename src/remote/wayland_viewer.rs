@@ -24,6 +24,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 #[path = "wayland_viewer_damage.rs"]
 mod damage;
+#[path = "wayland_viewer_desktop.rs"]
+mod desktop;
 #[cfg(feature = "remote-h264")]
 #[path = "wayland_viewer_gpu.rs"]
 mod gpu;
@@ -461,6 +463,8 @@ struct State {
     control_events: Vec<ViewerEvent>,
     pointer: pointer::Pointer,
     keyboard: keyboard::Keyboard,
+    desktop: Option<Box<desktop::Desktop>>,
+    desktop_globals: desktop::Globals,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm: Option<xdg_wm_base::XdgWmBase>,
@@ -515,6 +519,9 @@ impl State {
     }
 
     fn check(&mut self) -> RemoteResult<()> {
+        if let Some(d) = &self.desktop {
+            d.check()?;
+        }
         self.handoff.check()?;
         if let Some(failure) = &self.failure {
             return Err(match failure {
@@ -577,6 +584,9 @@ impl State {
     }
 
     fn invalidate_viewport(&mut self) {
+        if let Some(d) = &mut self.desktop {
+            d.invalidate();
+        }
         #[cfg(all(test, feature = "backend-wayland-udev"))]
         self.popup_live.invalidate();
         // Even a resize-and-restore invalidates every cached destination.
@@ -599,7 +609,7 @@ impl State {
     }
 
     fn supports_continuous_viewport(&self) -> bool {
-        self.is_view_only_session() || self.managed_control_viewport
+        self.is_view_only_session() || self.managed_control_viewport || self.desktop.is_some()
     }
 
     fn pending_is_obsolete(&self, pending: &Pending) -> bool {
@@ -680,15 +690,26 @@ impl State {
             pending.presented = true;
             return Ok(());
         }
-        if !presented {
-            return Err(Failure::Discarded);
-        }
         if pending.generation != self.generation
             || self.scope != Some((pending.source_epoch, pending.geometry_epoch))
         {
             return Err("stale or duplicate Wayland presentation feedback".into());
         }
+        if !presented {
+            if self.desktop.as_mut().is_some_and(|d| d.retry_discarded()) {
+                // A desktop may be temporarily covered. Invalidate input,
+                // repaint our retained image and wait for the replacement
+                // commit's own feedback. Window leases stay terminal.
+                self.resize_viewport();
+                self.pending = None;
+                return Ok(());
+            }
+            return Err(Failure::Discarded);
+        }
         pending.presented = true;
+        if let Some(d) = &mut self.desktop {
+            d.presented(pending.mapping);
+        }
         if pending.acknowledge {
             if !self.completed.is_empty() {
                 return Err("unconsumed Wayland presentation completion".into());
@@ -808,6 +829,8 @@ impl WaylandViewer {
             handoff: handoff::Handoff::default(),
             pointer: pointer::Pointer::default(),
             keyboard: keyboard::Keyboard::default(),
+            desktop: None,
+            desktop_globals: desktop::Globals::default(),
             compositor: None,
             shm: None,
             wm: None,
@@ -1402,8 +1425,25 @@ impl WaylandViewer {
         }
         Ok(())
     }
+    pub(super) fn is_desktop_viewer(&self) -> bool {
+        self.state.desktop.is_some()
+    }
     pub(super) fn poll_events(&mut self) -> RemoteResult<Vec<ViewerEvent>> {
         self.pump()?;
+        if self.state.desktop.is_some() {
+            self.desktop_title();
+            // The transport loop writes ACKs after polling local events.
+            // Keep this batch until the peer knows the newly drawn scope.
+            if !self.state.closed && !self.state.completed.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(self
+                .state
+                .desktop
+                .as_mut()
+                .unwrap()
+                .events(self.state.closed));
+        }
         // An input frame does not fence xdg/registry history. Synchronize the
         // same connection before releasing this batch, never future events.
         if self.state.control_mode {
@@ -1799,6 +1839,7 @@ impl WaylandViewer {
         Ok(work
             || self.state.closed
             || !self.state.completed.is_empty()
+            || self.state.desktop.as_ref().is_some_and(|d| d.pending())
             || self.state.pointer.has_events())
     }
     pub(super) fn connection_fd(&self) -> BorrowedFd<'_> {
@@ -1873,11 +1914,14 @@ impl WaylandViewer {
         result
     }
     pub(super) fn begin_source_change(&mut self) -> RemoteResult<()> {
-        if !self.state.is_view_only_session()
+        if (!self.state.is_view_only_session() && self.state.desktop.is_none())
             || !self.state.configured
             || self.state.source_change.is_some()
         {
-            return Err("Wayland source selection requires a configured view-only session".into());
+            return Err(
+                "Wayland source selection requires a configured desktop or view-only session"
+                    .into(),
+            );
         }
         self.state.role_id = self
             .state
@@ -1905,6 +1949,10 @@ impl WaylandViewer {
             self.state.retire_feedback(previous);
         }
         self.state.check()?;
+        if let Some(d) = &mut self.state.desktop {
+            // Withdraw constraints while the old surface is still valid.
+            d.detach_surface();
+        }
         self.role.destroy();
         #[cfg(feature = "remote-h264")]
         {
@@ -1913,6 +1961,10 @@ impl WaylandViewer {
         }
         self.base_title = "jwm-remote — switching source".into();
         self.role = ViewerSurface::create(&self.state, &self.queue.handle(), &self.base_title);
+        if let Some(d) = &mut self.state.desktop {
+            self.role.toplevel.set_app_id("jwm-remote-desktop".into());
+            d.surface = Some(self.role.surface.clone());
+        }
         self.prepare_wait()
     }
 
@@ -1933,9 +1985,11 @@ impl WaylandViewer {
             return self.state.check();
         }
         self.state.pointer.revoke("Wayland pointer source changed");
-        self.state.failure = Some(
-            "Wayland viewer rejected a source change without a matching view-only selection".into(),
-        );
+        self.state.failure = Some(if self.state.desktop.is_some() {
+            "Wayland viewer rejected a source change without a matching desktop selection".into()
+        } else {
+            "Wayland viewer rejected a source change without a matching view-only selection".into()
+        });
         self.state.completed.clear();
         self.state.check()
     }
@@ -1951,7 +2005,11 @@ impl WaylandViewer {
         if label != self.base_title {
             self.base_title = label;
             self.pointer_title_status = None;
-            self.role.toplevel.set_title(self.base_title.clone());
+            if self.state.desktop.is_some() {
+                self.desktop_title();
+            } else {
+                self.role.toplevel.set_title(self.base_title.clone());
+            }
         }
     }
 }
@@ -2061,7 +2119,22 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.handoff.global = Some(name);
                         return;
                     }
+                    "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                        state.desktop_globals.inhibit = Some(name);
+                        return;
+                    }
+                    "wp_cursor_shape_manager_v1" => {
+                        state.desktop_globals.cursors = Some(name);
+                        return;
+                    }
+                    "zwp_pointer_constraints_v1" => {
+                        state.desktop_globals.constraints = Some(name);
+                        return;
+                    }
                     "wl_seat" => {
+                        if let Some(d) = &mut state.desktop {
+                            d.disconnected();
+                        }
                         state
                             .pointer
                             .revoke("Wayland pointer seat topology changed");
@@ -2112,7 +2185,25 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 if state.handoff.global == Some(name) && state.handoff.enabled {
                     state.handoff.fail("local handoff global removed");
                 }
+                if state.desktop_globals.cursors == Some(name) {
+                    state.desktop_globals.cursors = None;
+                }
+                if state.desktop_globals.inhibit == Some(name) {
+                    state.desktop_globals.inhibit = None;
+                    if let Some(d) = &mut state.desktop {
+                        d.manager_removed(true);
+                    }
+                }
+                if state.desktop_globals.constraints == Some(name) {
+                    state.desktop_globals.constraints = None;
+                    if let Some(d) = &mut state.desktop {
+                        d.manager_removed(false);
+                    }
+                }
                 if state.keyboard.seats.iter().any(|(id, _)| *id == name) {
+                    if let Some(d) = &mut state.desktop {
+                        d.disconnected();
+                    }
                     state.pointer.revoke("Wayland pointer seat removed");
                 }
                 state.keyboard.removed(name);

@@ -1,6 +1,6 @@
 # 公网中继加入新电脑与换机
 
-两台电脑都需要新版 **Remote Control**，可随 JWM 安装，也可安装桌面独立包。被控电脑需要 X11 图形会话，登录后自动共享还需要 **JWM X11**。中继已部署时，桌面端使用同一个中继地址和访问密钥，通常只需能向外连接 TCP 48221。中继服务器无需为每台新电脑单独开端口。尚未部署时请先看[中继服务器配置](remote-relay-server.zh-CN.md)。
+两台电脑都需要新版 **Remote Control**，可随 JWM 安装，也可安装桌面独立包。被控电脑可以使用 X11 或新版 [JWM Wayland 桌面](remote-wayland-desktop.zh-CN.md)。Wayland 支持前台单次共享，登录后自动共享需要 **JWM X11**。中继已部署时，桌面端使用同一个中继地址和访问密钥，通常只需能向外连接 TCP 48221。中继服务器无需为每台新电脑单独开端口。尚未部署时请先看[中继服务器配置](remote-relay-server.zh-CN.md)。
 
 打开 **Remote Control**，按 **Ctrl+J**，或选择 **Set up a computer…**。已有的 Alt+R 等自定义快捷键会保留。新版 JWM X11 在快捷键可用时默认用 Super+R，也可以运行 `jwm-remote pick`。独立包可用 `"$HOME/.local/bin/jwm-remote" pick`，下文命令中的 `jwm-remote` 也可以换成该程序的完整路径。
 
@@ -71,7 +71,7 @@
 
 ## 双向复制粘贴
 
-两端都使用 X11 时，可以直接在一台电脑按 **Ctrl+C**，切到另一台按 **Ctrl+V**，无需打开传输面板。多数终端用 **Ctrl+Shift+C / V**。
+两端使用 X11 或新版 JWM Wayland 桌面并已授权剪贴板时，可以直接在一台电脑按 **Ctrl+C**，切到另一台按 **Ctrl+V**，无需打开传输面板。多数终端用 **Ctrl+Shift+C / V**。
 
 1. **被控端** 在 **Share one session… → Desktop access** 选择 **Control + copies both ways**，核对权限后点 **Share**。这会允许键鼠控制和双向共享文字、图片。需要关闭键鼠控制时，用 **Customize… → Clipboard…** 选择内容和 **Both ways**，保持 **Input** 关闭。
 2. **控制端** 在 Remote Control 选中已保存的电脑，按 **F4** 或点 **Copy both ways**，核对目标和共享范围后点 **Connect once**。**连接时可能立即发送控制端剪贴板中已有的内容**，请先清除敏感信息。被控端连接前复制的内容需要重新复制。
@@ -117,7 +117,7 @@ jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
 jwm-remote ssh user@desktop --receive-clipboard
 ```
 
-桌面剪贴板共享需要 X11。只收文字用 `--receive-clipboard=text`，包含文件用 `--receive-clipboard=all`。手机浏览器可按[手机远控指南](remote-phone.zh-CN.md)在 **传输** 中取回文字。
+桌面剪贴板共享可跨 X11 和原生 Wayland 桌面使用。只收文字用 `--receive-clipboard=text`，包含文件用 `--receive-clipboard=all`。手机浏览器可按[手机远控指南](remote-phone.zh-CN.md)在 **传输** 中取回文字。
 
 ## 直连优先、文件和声音
 

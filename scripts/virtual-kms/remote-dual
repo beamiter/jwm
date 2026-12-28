@@ -1,0 +1,83 @@
+# Sourced from /remote only in the disposable two-head virtual KMS guest.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+# Sample a pixel in Xvfb's private XWD after each real source change.
+sample_view() {
+    geometry=$(xctl getwindowgeometry --shell "$window")
+    w=$(field WIDTH)
+    h=$(field HEIGHT)
+    px=$(( $(field X) + w * $2 / 8 ))
+    py=$(( $(field Y) + h * 9 / 16 ))
+    offset=$(( $(be32 0) + 12 * $(be32 76) + py * $(be32 48) + px * 4 ))
+    label=$1
+    set -- $(od -An -tu1 -N3 -j"$offset" /fb/Xvfb_screen0)
+    report "$label" printf '[%d,%d,%d]\n' "$3" "$2" "$1"
+}
+cycle() {
+    xctl key ctrl+Super_L+shift+F12
+    i=0
+    until xctl getwindowname "$window" | grep -q "$1"; do
+        kill -0 "$viewer"
+        i=$((i+1))
+        [ "$i" -lt 80 ] || { xctl getwindowname "$window"; exit 1; }
+        sleep .1
+    done
+    sleep .6
+}
+open_viewer() {
+    DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --key-file /root/test.key \
+        --window-size 960x640 >/viewer.log 2>&1 &
+    viewer=$!
+    wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
+    window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+    test -n "$window"
+    xctl windowfocus "$window"
+    sleep .7
+}
+start_share --share-all-monitors
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+open_viewer
+step dual_remote
+sample_view remote_first 2
+cycle Virtual-2
+sample_view remote_second 2
+xctl mousemove --window "$window" $((w / 2)) $((h / 2))
+sleep .4
+step remote_second_cursor
+cycle 'Whole desktop'
+sample_view remote_whole_left 2
+sample_view remote_whole_right 6
+cycle Virtual-1
+sample_view remote_return 2
+: > /remote-events
+xctl mousemove --window "$window" $((w / 2)) $((h / 2))
+xctl click 1
+wait_log /remote-events ' 272 Value(Released)' "$probe"
+report remote_return_events cat /remote-events
+# Losing a granted head invalidates even an idle/other source.
+wlr-randr --output Virtual-2 --off
+wait_exit "$host"
+wait_exit "$viewer"
+echo "Remote grant revoked on display change"
+# A cropped share must produce only its declared rectangle. Check the
+# location of a click in source coordinates after a letterboxed resize.
+jwm-remote host --wayland-desktop --region=320x240+400+260 --once \
+    --key-file /root/test.key --listen 127.0.0.1:45266 --allow-input >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'confirm desktop sharing' "$host"
+sleep .5
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+open_viewer
+sample_view remote_region 6
+: > /remote-events
+xctl mousemove --window "$window" $((w / 2)) $((h / 2))
+xctl click 1
+wait_log /remote-events ' 272 Value(Released)' "$probe"
+report remote_region_events cat /remote-events
+step remote_revoke
+wait_exit "$host"
+wait_exit "$viewer"
+kill "$probe" "$xvfb"
+jwm-tool msg quit
+wait "$wm"

@@ -236,6 +236,59 @@ fn fbo_provenance_accepts_sampled_inactive_quad_until_a_later_draw_obscures_it()
 }
 
 #[test]
+fn fbo_provenance_certifies_only_pixels_outside_a_sharing_notification() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 640, 480, false).unwrap();
+        plain(&mut comp);
+        let texture = create_element_texture(&gl, 640, 480, &[255, 0, 0, 255].repeat(640 * 480));
+        insert_opaque_test_window(&mut comp, 7, texture, 640, 480);
+        let scene = [(7, 0, 0, 640, 480)];
+        assert!(draw(&mut comp, &gl, &scene));
+        comp.focus_highlight_start = None;
+        let removed = comp.toast_stack.push(
+            crate::backend::api::ToastNotification {
+                title: "Desktop sharing".into(),
+                body: "Keys + mouse".into(),
+                timeout_ms: 60_000,
+                ..Default::default()
+            },
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        assert!(removed.is_empty());
+        // The first layout normally starts the card at zero width. Seed
+        // the open spring independently of the notification's fade clock.
+        let id = comp.toast_stack.iter().next().unwrap().id;
+        comp.toast_stack
+            .advance_motion(id, std::time::Instant::now(), 224., 84., false);
+        comp.set_presentation_candidate(Some(FboPresentationCandidate {
+            rect: (0, 0, 640, 480),
+            texture_size: (640, 480),
+            ..candidate(texture, 1)
+        }));
+        assert!(draw(&mut comp, &gl, &scene));
+        let [left, top, width, height] = comp.toast_hit_rects()[0].card;
+        let (x, y, w, h) = comp.take_presentation_receipt().unwrap().visible_rect;
+        assert!(w > 0 && h > 0);
+        assert!(y as f32 >= top + height || y as f32 + h as f32 <= top);
+        let frame = read_fbo_frame(&gl, comp.output_fbo, 640, 480);
+        let pixel = |x, y| frame_pixel(&frame, 640, 480, x, y);
+        assert_ne!(
+            pixel((left + width / 2.) as usize, (top + height / 2.) as usize),
+            [255, 0, 0, 255],
+        );
+        assert!((y as usize..y as usize + h as usize).all(|y| {
+            (x as usize..x as usize + w as usize).all(|x| pixel(x, y) == [255, 0, 0, 255])
+        }));
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(1, &texture);
+    }
+}
+
+#[test]
 fn fbo_provenance_certifies_only_interiors_outside_actual_tab_draws() {
     use crate::backend::compositor_common::window_tabs::{Tab, TabGroup};
     use std::time::Instant;

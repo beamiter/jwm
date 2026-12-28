@@ -1,4 +1,7 @@
-//! Local ownership and shortcuts for direct and relayed X11 viewers.
+//! Local ownership and shortcuts for direct and relayed desktop viewers.
+
+#[cfg(feature = "remote-wayland")]
+mod wayland;
 
 use super::RemoteResult;
 use super::client::WakeSender;
@@ -123,6 +126,16 @@ impl ConnectToggle {
         if !claimed? {
             return Ok(None);
         }
+        Self::watch(next_source, move |stopped, state| {
+            watch_actions(&conn, selection, cycle, window, stopped, state)
+        })
+        .map(Some)
+    }
+
+    fn watch(
+        next_source: bool,
+        run: impl FnOnce(&UnixStream, &ControlState) -> RemoteResult<()> + Send + 'static,
+    ) -> RemoteResult<Self> {
         let state = Arc::new(ControlState {
             session: Mutex::new(SessionControl {
                 next_source,
@@ -135,18 +148,16 @@ impl ConnectToggle {
         let worker = thread::Builder::new()
             .name("jwm-remote-toggle".into())
             .spawn(move || {
-                if let Err(error) =
-                    watch_actions(&conn, selection, cycle, window, &stopped, &worker_state)
-                {
+                if let Err(error) = run(&stopped, &worker_state) {
                     eprintln!("jwm-remote: viewer shortcuts stopped: {error}");
                     worker_state.close();
                 }
             })?;
-        Ok(Some(Self {
+        Ok(Self {
             state,
             stop: Some(stop),
             worker: Some(worker),
-        }))
+        })
     }
 
     pub(super) fn owns_shortcut(&self) -> bool {

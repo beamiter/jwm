@@ -22,7 +22,7 @@ pub(super) struct Mapping {
 }
 /// Exactly the integer nearest-neighbour fit used by upload_xrgb, not X11's
 /// renderer transform. A half-open black bar is never clamped onto content.
-fn map_point(map: Mapping, x: f64, y: f64) -> Option<(u16, u16, i16, i16)> {
+pub(super) fn map_point(map: Mapping, x: f64, y: f64) -> Option<(u16, u16, i16, i16)> {
     if !x.is_finite()
         || !y.is_finite()
         || x < 0.0

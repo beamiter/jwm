@@ -41,13 +41,13 @@ pub(super) struct SessionArgs {
     /// Private session key file. The standard JWM key path is the default.
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Request keyboard and pointer control. Wayland uses a one-shot lease per authorized window.
+    /// Request keyboard and pointer control. The scoped Wayland viewer uses a one-shot lease per authorized window.
     #[arg(long)]
     control: bool,
-    /// Share the clipboard with the X11 host when it also grants clipboard access.
+    /// Share the clipboard with the desktop host when it also grants clipboard access.
     #[arg(long, group = "clipboard_consent")]
     clipboard: bool,
-    /// Receive new X11 host copies locally only. Defaults to text-images.
+    /// Receive new desktop host copies locally only. Defaults to text-images.
     /// Use =text for text alone or =all to include files.
     #[arg(long, group = "clipboard_consent", num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard_mode", "clipboard_direction"])]
     receive_clipboard: Option<ClipboardMode>,
@@ -386,7 +386,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         args.receive_clipboard,
     );
     let wayland_control = args.control && args.viewer_backend == ViewerBackend::Wayland;
-    let x11_control = args.control && args.viewer_backend == ViewerBackend::X11;
+    let desktop_control = args.control && args.viewer_backend != ViewerBackend::Wayland;
     if args.x11_parent_window.is_some() && args.viewer_backend != ViewerBackend::X11 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -394,10 +394,10 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         )
         .into());
     }
-    if clipboard && args.viewer_backend != ViewerBackend::X11 {
+    if clipboard && args.viewer_backend == ViewerBackend::Wayland {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Clipboard sharing requires the X11 viewer",
+            "Clipboard sharing requires an X11 or Wayland desktop viewer",
         )
         .into());
     }
@@ -455,8 +455,8 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         wayland_scroll: args.wayland_scroll,
         wayland_horizontal_scroll: args.wayland_horizontal_scroll,
         view_only: !args.control,
-        grab_input: x11_control,
-        seamless_input: x11_control.then_some(SeamlessInput::Click),
+        grab_input: desktop_control,
+        seamless_input: desktop_control.then_some(SeamlessInput::Click),
         clipboard,
         clipboard_mode,
         clipboard_direction,

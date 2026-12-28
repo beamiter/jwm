@@ -30,6 +30,8 @@ pub mod readonly_resize_capture_protocol;
 pub mod remote;
 #[cfg(any(feature = "remote-wayland", feature = "wayland-backends"))]
 pub mod remote_control_protocol;
+#[cfg(any(feature = "remote-wayland", feature = "backend-wayland-udev"))]
+pub mod remote_desktop_protocol;
 #[cfg(any(feature = "remote-wayland", feature = "wayland-backends"))]
 pub mod remote_keyboard_protocol;
 #[cfg(any(feature = "remote-wayland", feature = "wayland-backends"))]

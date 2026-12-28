@@ -112,7 +112,10 @@ fn record_damage_rect(damage: &mut Vec<CaptureDamageRect>, rect: CaptureDamageRe
 
 #[derive(Clone)]
 pub enum CaptureSource {
-    Output(Output),
+    /// A local desktop share retains the only strong reference to its
+    /// readiness flag. Revoking it also retires already queued output frames.
+    /// Ordinary ext-output sources have no such share.
+    Output(Output, Option<std::sync::Weak<AtomicBool>>),
     Toplevel(Arc<CaptureAuthority>),
 }
 
@@ -198,7 +201,7 @@ impl CaptureAuthority {
 #[derive(Default)]
 pub(crate) struct ToplevelCaptureAuthorities {
     by_window: HashMap<WindowId, Vec<std::sync::Weak<CaptureAuthority>>>,
-    blocked: u8,
+    pub(super) blocked: u8,
 }
 #[cfg(feature = "backend-wayland-udev")]
 pub(crate) const CAPTURE_BLOCK_BUILTIN_LOCK: u8 = 1;
@@ -458,6 +461,8 @@ pub(crate) fn set_toplevel_capture_block(state: &mut JwmWaylandState, bit: u8, b
         state.toplevel_capture_authorities.blocked &= !bit;
     }
     if blocked && was & bit == 0 {
+        #[cfg(feature = "backend-wayland-udev")]
+        super::remote_desktop::revoke(state);
         stop_all_toplevel_capture_sessions(state);
     }
 }
@@ -612,6 +617,21 @@ unsafe impl Send for PendingImageCapture {}
 // publish ready authority or authorize input from an unrendered frame.
 impl PendingImageCapture {
     #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn output_grant_live(&self) -> bool {
+        !matches!(&self.source, CaptureSource::Output(_, Some(grant)) if grant.upgrade().is_none())
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn output_ready(&self) {
+        if let CaptureSource::Output(_, Some(grant)) = &self.source
+            && let Some(ready) = grant.upgrade()
+        {
+            ready.store(true, Ordering::Release);
+        }
+        self.frame.ready();
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
     pub(crate) fn mark_ready(&self, state: &JwmWaylandState, rendered_elements: usize) {
         if let Some(data) = self.frame.data::<CaptureFrameData>() {
             if data.ready.load(Ordering::Acquire) {
@@ -671,7 +691,7 @@ impl PendingImageCapture {
                 .frame
                 .client()
                 .is_some_and(|client| client.id() == authority.owner),
-            CaptureSource::Output(_) => true,
+            CaptureSource::Output(..) => true,
         };
         let family_valid = data
             .family_proof
@@ -723,7 +743,12 @@ fn stop_session(session: &ExtImageCopyCaptureSessionV1) -> bool {
 ///   never comes back for this id.
 fn source_is_gone(state: &JwmWaylandState, source: &CaptureSource) -> bool {
     match source {
-        CaptureSource::Output(output) => !state.outputs.contains(output),
+        CaptureSource::Output(output, grant) => {
+            !state.outputs.contains(output)
+                || grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.upgrade().is_none())
+        }
         CaptureSource::Toplevel(authority) => !authority_is_current(state, authority),
     }
 }
@@ -748,7 +773,7 @@ fn track_session(
     source: Option<&CaptureSource>,
 ) {
     match source {
-        Some(CaptureSource::Output(output)) => {
+        Some(CaptureSource::Output(output, _)) => {
             output
                 .user_data()
                 .insert_if_missing_threadsafe(OutputCaptureSessions::default);
@@ -875,10 +900,10 @@ fn send_session_constraints(
     source: Option<&CaptureSource>,
 ) {
     let size = match source {
-        Some(CaptureSource::Output(output)) if state.outputs.contains(output) => output
+        Some(source @ CaptureSource::Output(output, _)) if !source_is_gone(state, source) => output
             .current_mode()
             .map(|mode| (mode.size.w as u32, mode.size.h as u32)),
-        Some(CaptureSource::Output(_)) => None,
+        Some(CaptureSource::Output(..)) => None,
         Some(CaptureSource::Toplevel(authority)) => {
             authority_is_current(state, authority).then_some((authority.width, authority.height))
         }
@@ -895,7 +920,7 @@ fn send_session_constraints(
     advertise_session_dmabuf(sess, state);
     sess.done();
     match source {
-        Some(CaptureSource::Output(output)) => {
+        Some(CaptureSource::Output(output, _)) => {
             debug!(
                 "[image-capture] session created: output={} size={w}x{h}",
                 output.name()
@@ -979,7 +1004,8 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, OutputSourceManagerData> for
             } => {
                 // The new_id must always be initialized: returning without it
                 // aborts the compositor inside wayland-backend.
-                let capture_source = Output::from_resource(&wl_output).map(CaptureSource::Output);
+                let capture_source = Output::from_resource(&wl_output)
+                    .map(|output| CaptureSource::Output(output, None));
                 if capture_source.is_none() {
                     warn!(
                         "[image-capture] output source requested for a wl_output that no longer \
@@ -1386,7 +1412,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, CaptureFrameData> for JwmWaylandState 
                         {
                             let mut counters = state.capture_counters.lock_safe();
                             match &source {
-                                CaptureSource::Output(_) => {
+                                CaptureSource::Output(..) => {
                                     counters.note_image_copy_queued("output");
                                 }
                                 CaptureSource::Toplevel(_) => {

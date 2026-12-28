@@ -1,0 +1,75 @@
+# 在 JWM Wayland 桌面上远控
+
+被控端需要运行支持桌面共享的新版 JWM `wayland-udev`。两端的
+`jwm-remote` 都要包含 `remote-wayland`，默认构建已启用。更新后重新登录，
+使正在运行的合成器也加载新协议。单独替换命令行工具无法更新已经运行的 JWM。
+
+## 从桌面开始
+
+1. 在被控电脑打开 **Remote Control**，按 **Ctrl+J**。按
+   [中继加入指南](remote-onboarding.zh-CN.md) 完成配对，选择 **Share one session**。
+2. 选择需要共享的屏幕和权限。需要键鼠、剪贴板或声音时，在**被控电脑的实体键盘**
+   上于 30 秒内按 **Ctrl+Shift+F12** 确认。按 **Esc** 拒绝。
+3. 在控制电脑选择已配对的设备。使用新版 JWM Wayland 且没有指定 X11 显示或
+   窗口坐标时，选择器使用原生桌面窗口。画面显示后，按窗口标题的提示点击接管。
+4. 控制端按 **Ctrl+Super+F12** 释放键鼠，仍可看画面。被控端按
+   **Ctrl+Shift+F12** 可以停止整场共享，等待连接时也有效。
+
+手机端沿用[扫码连接流程](remote-phone.zh-CN.md)。开启输入前也需要在被控端确认。
+中文提交需要本机输入法和当前支持 Wayland 文本输入的焦点窗口。
+
+## 从命令行连接
+
+下面以一对已经配置相同桌面密钥的设备为例。默认监听回环地址，适合在同一台
+电脑测试或接入已有的本地转发。密钥文件只保存在这两台设备上。
+
+在被控电脑的 Wayland 图形会话中启动一次共享。按需删除 `--allow-input` 或
+`--allow-clipboard`。省略这两项且不启用声音时，仅共享画面。
+
+```sh
+jwm-remote host --wayland-desktop --once --listen 127.0.0.1:48221 \
+  --key-file "$HOME/.config/jwm/remote.key" --allow-input --allow-clipboard
+```
+
+控制端运行下列命令。仅观看时改用 `--view-only`，去掉抓取和剪贴板参数。
+如果控制端使用 X11，将 `--viewer-backend wayland-desktop` 换成
+`--viewer-backend x11`。原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。
+
+```sh
+jwm-remote connect 127.0.0.1:48221 --viewer-backend wayland-desktop \
+  --key-file "$HOME/.config/jwm/remote.key" --grab-input --seamless-input=click --clipboard
+```
+
+直连受信任的局域网时，在被控端明确使用本机的局域网地址并加 `--allow-lan`，
+控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。
+桌面密钥和中继访问密钥必须分开。
+
+## 使用多屏、键鼠和剪贴板
+
+| 操作 | 选项或快捷键 |
+| --- | --- |
+| 只分享一块屏幕 | 被控端加 `--monitor DP-1`，名称以本机输出为准 |
+| 分享矩形区域 | 被控端加 `--region=1280x720+100+80`，使用桌面逻辑坐标 |
+| 逐屏切换及查看整个桌面 | 被控端加 `--share-all-monitors`。控制端按 **Ctrl+Super+Shift+F12** |
+| 移入接管、移出释放 | 控制端用 `--grab-input --seamless-input=hover`，需要双方键盘映射兼容 |
+| 点击后限制指针在窗口内 | 控制端只用 `--grab-input`，用释放快捷键退出 |
+| 开关同一连接 | 控制端加 `--toggle`。再次执行关闭，加 `--next-source` 切屏。抓取中也可按 **Super+R** 关闭、**Super+Shift+R** 切屏 |
+| 单向接收文本 | 被控端允许剪贴板，控制端用 `--receive-clipboard=text` |
+| 逐步缩小剪贴板权限 | 控制端按 **Ctrl+Super+Alt+F12**，依次停用文件、图片、文本。重新扩大权限需要新会话 |
+
+`--escape-key` 可以替换控制端组合键中的 F12。被控端的实体键盘停止键保持不变。
+剪贴板文件通过文件管理器复制、粘贴，传输受文件额度和接收端暂存策略约束。
+桌面控制的按键会发往当前焦点，切换或裁剪画面不会隔离键盘和剪贴板。
+需要只授权一个窗口时，使用[单窗口授权](remote-wayland-source.md)。
+
+## 停止条件与排查
+
+- 在被控端锁屏、切换虚拟终端、撤销授权、移除获准的显示器或改变它的布局，
+  共享会结束。批准的键盘映射发生变化时也需要重新连接。
+- 若只能移动指针，检查两端键盘布局和被控端输入权限。窗口显示等待画面时，
+  首帧仍在等待合成器的显示反馈，点击不会交给旧画面。
+- 原生窗口需要 `wp_presentation`，抓取依赖快捷键抑制协议，限制指针还需要
+  指针约束协议。原生剪贴板使用 `ext-data-control-v1`。
+- `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
+  原生桌面共享仅用于当前前台会话。登录后自动共享、锁屏控制、SSH 自动启动
+  X11 主机和 XEmbed 嵌入仍有各自的 X11 要求。

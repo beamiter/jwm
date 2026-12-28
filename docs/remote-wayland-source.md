@@ -1,5 +1,9 @@
 # Native Wayland single-surface source (experimental)
 
+For whole displays, regions, keyboard and pointer control, phone access and
+clipboard sharing see [Wayland desktop sharing](remote-control.md#wayland-desktop-sharing).
+The restrictions below apply to the separate `--wayland-select` path.
+
 This document describes the native Wayland **source** and explicitly selected
 native Wayland viewer. The X11 viewer remains available. Building the helper with
 `remote-wayland` also enables shared `remote-x11` code, but selecting native

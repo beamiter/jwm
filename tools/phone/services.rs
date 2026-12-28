@@ -24,12 +24,17 @@ pub(super) struct Services {
 }
 
 impl Services {
+    #[cfg(test)]
     pub fn new(permissions: Permissions) -> Arc<Self> {
+        Self::with_clipboard(permissions, PhoneClipboard::default())
+    }
+
+    pub fn with_clipboard(permissions: Permissions, clipboard: PhoneClipboard) -> Arc<Self> {
         Arc::new(Self {
             permissions,
             revoked: AtomicBool::new(false),
             files: Mutex::default(),
-            clipboard: Mutex::default(),
+            clipboard: Mutex::new(clipboard),
         })
     }
 
@@ -73,7 +78,7 @@ impl Services {
                     return Ok(Reply::Status(429));
                 };
                 match action {
-                    Clipboard::Read {} => Ok(match PhoneClipboard::read()? {
+                    Clipboard::Read {} => Ok(match clipboard.read_text()? {
                         Some(text) => {
                             Reply::Json(serde_json::to_vec(&serde_json::json!({"text": text}))?)
                         }

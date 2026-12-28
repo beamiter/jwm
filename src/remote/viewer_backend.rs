@@ -21,9 +21,12 @@ pub enum ViewerBackend {
     #[default]
     X11,
     Wayland,
+    /// Native viewer for hosts offering desktop permissions. Never enables
+    /// ordinary input on a single-window lease.
+    WaylandDesktop,
 }
 
-/// How an X11 viewer that releases input at the image edge acquires it.
+/// How a desktop viewer that releases input at the image edge acquires it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SeamlessInput {
     Hover,
@@ -61,9 +64,9 @@ impl ViewerBackend {
         grab: bool,
         view_only: bool,
     ) -> RemoteResult<()> {
-        if seamless.is_some() && (!grab || view_only || self != Self::X11) {
+        if seamless.is_some() && (!grab || view_only || self == Self::Wayland) {
             return Err(std::io::Error::other(
-                "seamless input requires X11, --grab-input and input control",
+                "seamless input requires a desktop viewer, --grab-input and input control",
             )
             .into());
         }
@@ -76,7 +79,8 @@ impl std::str::FromStr for ViewerBackend {
         match value {
             "x11" => Ok(Self::X11),
             "wayland" => Ok(Self::Wayland),
-            _ => Err("viewer backend must be x11 or wayland".into()),
+            "wayland-desktop" => Ok(Self::WaylandDesktop),
+            _ => Err("viewer backend must be x11, wayland or wayland-desktop".into()),
         }
     }
 }
@@ -85,6 +89,7 @@ impl std::fmt::Display for ViewerBackend {
         f.write_str(match self {
             Self::X11 => "x11",
             Self::Wayland => "wayland",
+            Self::WaylandDesktop => "wayland-desktop",
         })
     }
 }
@@ -94,6 +99,68 @@ pub(super) enum Viewer {
     Wayland(Box<super::wayland_viewer::WaylandViewer>),
 }
 impl Viewer {
+    /// Bind the seat before negotiation and retain that exact connection.
+    /// It has no image or input grant until admission and presentation.
+    pub(super) fn prepare_desktop(options: &ClientOptions) -> RemoteResult<Option<Self>> {
+        if options.viewer_backend != ViewerBackend::WaylandDesktop {
+            return Ok(None);
+        }
+        #[cfg(feature = "remote-wayland")]
+        {
+            let size = wayland_initial_size(options.window_size);
+            let mut viewer = super::wayland_viewer::WaylandViewer::connect(
+                options.viewer_wayland_display.as_deref(),
+                size.width,
+                size.height,
+                Some(size),
+                &options.peer_label,
+            )?;
+            viewer.prepare_desktop(options)?;
+            Ok(Some(Self::Wayland(Box::new(viewer))))
+        }
+        #[cfg(not(feature = "remote-wayland"))]
+        Err("native desktop viewer requires remote-wayland".into())
+    }
+
+    pub(super) fn desktop_keymap(&self) -> RemoteResult<KeymapTable> {
+        match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => v.desktop_keymap(),
+            _ => Err("not a Wayland desktop".into()),
+        }
+    }
+
+    pub(super) fn desktop_clipboard(
+        &self,
+        _display: Option<&str>,
+    ) -> RemoteResult<crate::backend::clipboard_x11::ClipboardTarget> {
+        match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => v.desktop_clipboard(_display),
+            _ => Err("not a Wayland desktop".into()),
+        }
+    }
+
+    pub(super) fn admit_desktop(
+        &mut self,
+        options: &ClientOptions,
+        pointer: bool,
+        keyboard: bool,
+        _keymap: &KeymapTable,
+    ) -> RemoteResult<()> {
+        let _seamless = match options.seamless_input {
+            Some(mode) => mode.resolve(pointer, keyboard)?,
+            None => None,
+        };
+        match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => {
+                v.admit_desktop(pointer, keyboard, _keymap, options.grab_input, _seamless)
+            }
+            _ => Err("not a Wayland desktop".into()),
+        }
+    }
+
     pub(super) fn connect(
         options: &ClientOptions,
         width: u16,
@@ -131,10 +198,13 @@ impl Viewer {
                 viewer.set_seamless_input(seamless);
                 Ok(Self::X11(Box::new(viewer)))
             }
+            ViewerBackend::WaylandDesktop => {
+                Err("native desktop viewer must be bound before authentication".into())
+            }
             ViewerBackend::Wayland => {
                 #[cfg(feature = "remote-wayland")]
                 {
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "backend-wayland-udev"))]
                     if let Some(stream) = TEST_WAYLAND_STREAM.with(|slot| slot.borrow_mut().take())
                     {
                         let mut viewer = super::wayland_viewer::WaylandViewer::connect_test_stream(
@@ -179,7 +249,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.enable_toggle_shortcut(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => unreachable!("the connection toggle requires X11"),
+            Self::Wayland(v) => v.desktop_toggle_shortcut(),
         }
     }
     pub(super) fn request_close(&mut self) {
@@ -252,11 +322,18 @@ impl Viewer {
             Self::Wayland(v) => v.user_close_requested(),
         }
     }
+    pub(super) fn is_desktop_viewer(&self) -> bool {
+        match self {
+            Self::X11(_) => true,
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => v.is_desktop_viewer(),
+        }
+    }
     pub(super) fn managed_input_grab(&self) -> Option<bool> {
         match self {
             Self::X11(v) => v.managed_input_grab(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => None,
+            Self::Wayland(v) => v.desktop_grab(),
         }
     }
     pub(super) fn release_managed_input(
@@ -266,7 +343,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.release_managed_input(events),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Err("managed input release requires an X11 grab".into()),
+            Self::Wayland(v) => v.desktop_release(events),
         }
     }
     pub(super) fn release_managed_wayland_control(&mut self) -> RemoteResult<()> {
@@ -354,7 +431,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.user_released_grab(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => false,
+            Self::Wayland(v) => v.desktop_user_released(),
         }
     }
     /// End local X11 grabs or explicit native Wayland handoff before worker joins.
@@ -472,9 +549,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.enable_source_cycle(enabled),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = enabled;
-            }
+            Self::Wayland(v) => v.desktop_cycle(enabled),
         }
     }
     pub(super) fn set_clipboard_scope(
@@ -486,25 +561,21 @@ impl Viewer {
         match self {
             Self::X11(v) => v.set_clipboard_scope(enabled, policy, notice),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {}
+            Self::Wayland(v) => v.desktop_clipboard_scope(enabled, policy, notice),
         }
     }
     pub(super) fn set_clipboard_policy(&mut self, policy: String) {
         match self {
             Self::X11(v) => v.set_clipboard_policy(policy),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = policy;
-            }
+            Self::Wayland(v) => v.desktop_clipboard_policy(policy),
         }
     }
     pub(super) fn set_clipboard_activity(&mut self, activity: Option<String>) {
         match self {
             Self::X11(v) => v.set_clipboard_activity(activity),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = activity;
-            }
+            Self::Wayland(v) => v.desktop_clipboard_activity(activity),
         }
     }
     pub(super) fn set_wayland_pointer_status(&mut self, status: &'static str) {
@@ -715,10 +786,10 @@ impl Viewer {
     }
 }
 
-#[cfg(all(test, feature = "remote-wayland"))]
+#[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
 thread_local! { static TEST_WAYLAND_STREAM: std::cell::RefCell<Option<std::os::unix::net::UnixStream>> = const { std::cell::RefCell::new(None) }; }
 /// A once-only test transport. Never selected from production environment state.
-#[cfg(all(test, feature = "remote-wayland"))]
+#[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
 pub(crate) fn with_wayland_test_stream<T>(
     stream: std::os::unix::net::UnixStream,
     run: impl FnOnce() -> T,
@@ -843,8 +914,12 @@ pub(crate) fn with_wayland_pointer_candidate_observer<T>(
 mod tests {
     use super::*;
     #[test]
-    fn seamless_input_requires_explicit_x11_control_at_every_entry_point() {
-        for backend in [ViewerBackend::X11, ViewerBackend::Wayland] {
+    fn seamless_input_requires_explicit_desktop_control_at_every_entry_point() {
+        for backend in [
+            ViewerBackend::X11,
+            ViewerBackend::Wayland,
+            ViewerBackend::WaylandDesktop,
+        ] {
             for seamless in [
                 None,
                 Some(SeamlessInput::Hover),
@@ -858,7 +933,7 @@ mod tests {
                                 .validate_seamless_input(seamless, grab, view_only)
                                 .is_ok(),
                             seamless.is_none()
-                                || (backend == ViewerBackend::X11 && grab && !view_only),
+                                || (backend != ViewerBackend::Wayland && grab && !view_only),
                             "{backend:?}, seamless={seamless:?}, grab={grab}, view_only={view_only}",
                         );
                     }

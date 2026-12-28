@@ -10,10 +10,32 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct PhoneClipboard {
     owner: Option<RemoteSetter>,
+    #[cfg(feature = "remote-wayland")]
+    compositor: Option<wayland_client::Connection>,
 }
 
 impl PhoneClipboard {
     pub const LIMIT: usize = 32 * 1024;
+
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn wayland(compositor: wayland_client::Connection) -> Self {
+        Self {
+            owner: None,
+            compositor: Some(compositor),
+        }
+    }
+
+    fn start(
+        &self,
+        read: bool,
+    ) -> RemoteResult<(crate::backend::clipboard_x11::RemoteCaptures, RemoteSetter)> {
+        #[cfg(feature = "remote-wayland")]
+        if let Some(conn) = &self.compositor {
+            let target = super::super::wayland_io::clipboard_target(None, conn)?;
+            return Ok(RemoteClipboard::start_on(target, Self::options(read))?);
+        }
+        Ok(RemoteClipboard::start(None, Self::options(read))?)
+    }
 
     fn options(read: bool) -> RemoteClipboardOptions {
         RemoteClipboardOptions {
@@ -41,7 +63,7 @@ impl PhoneClipboard {
             return Err("unsupported clipboard text".into());
         }
         if self.owner.as_ref().is_none_or(|owner| !owner.is_healthy()) {
-            self.owner = Some(RemoteClipboard::start(None, Self::options(false))?.1);
+            self.owner = Some(self.start(false)?.1);
         }
         let (receipt, result) = ClipboardReceiptGuard::tracked();
         if !self.owner.as_ref().unwrap().send(RemoteServe::TrackedText {
@@ -66,7 +88,11 @@ impl PhoneClipboard {
     /// This short-lived watcher runs only on user request. A slow owner
     /// blocks the requesting worker, never the sharing or input thread.
     pub fn read() -> RemoteResult<Option<String>> {
-        let (reader, _setter) = RemoteClipboard::start(None, Self::options(true))?;
+        Self::default().read_text()
+    }
+
+    pub fn read_text(&self) -> RemoteResult<Option<String>> {
+        let (reader, _setter) = self.start(true)?;
         match reader.recv_timeout(Duration::from_millis(1200))? {
             Some(CopiedClipboard::Text(text))
                 if !text.is_empty() && text.len() <= Self::LIMIT && !text.contains('\0') =>

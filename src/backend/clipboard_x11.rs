@@ -817,12 +817,30 @@ impl Drop for ClipboardWorkerLifetime {
 type SharedNotifier =
     std::sync::Arc<std::sync::Mutex<Option<crate::backend::update_notifier::AsyncUpdateNotifier>>>;
 
+#[cfg(feature = "remote-wayland")]
+#[path = "clipboard_wayland.rs"]
+mod native;
+
+/// Select the clipboard in the same session as the captured or presented
+/// desktop. Native clients pass an already connected, peer-checked socket.
+pub(crate) enum ClipboardTarget {
+    X11(Option<String>),
+    #[cfg(feature = "remote-wayland")]
+    Wayland(std::os::unix::net::UnixStream),
+}
+
+impl ClipboardTarget {
+    pub(crate) fn x11(display: Option<&str>) -> Self {
+        Self::X11(display.map(str::to_owned))
+    }
+}
+
 /// Start a watcher on its own connection and thread.
 ///
 /// The watcher is built on the thread that will own it: RustConnection is not
 /// Sync, and nothing outside the thread may touch it.
 fn spawn_watcher(
-    display: Option<&str>,
+    target: ClipboardTarget,
     profile: CaptureProfile,
     sink: CaptureSink,
     source: ServeSource,
@@ -839,7 +857,6 @@ fn spawn_watcher(
         #[cfg(feature = "remote-x11")]
         ServeSource::Remote(_) => true,
     };
-    let display = display.map(str::to_string);
     let (shutdown, shutdown_rx) = std::sync::mpsc::sync_channel(1);
     let (done_tx, done) = std::sync::mpsc::channel();
     let worker_wake = crate::backend::update_notifier::AsyncUpdateNotifier::new()
@@ -850,24 +867,37 @@ fn spawn_watcher(
     let join = std::thread::Builder::new()
         .name("jwm-clipboard".to_string())
         .spawn(move || {
-            match Watcher::new(display.as_deref(), profile) {
-                Ok(mut watcher) => {
-                    #[cfg(feature = "remote-x11")]
-                    if let ServeSource::Remote(source) = &endpoints.source {
-                        watcher.remote_policy = Some(source.0.policy());
-                    }
-                    let _ = ready_tx.send(Ok(()));
-                    watcher.run(
-                        &endpoints.sink,
-                        &endpoints.source,
-                        &notifier,
+            match target {
+                #[cfg(feature = "remote-wayland")]
+                ClipboardTarget::Wayland(socket) => {
+                    native::run(
+                        socket,
+                        profile,
+                        &endpoints,
                         &thread_wake,
                         &shutdown_rx,
+                        ready_tx,
                     );
                 }
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                }
+                ClipboardTarget::X11(display) => match Watcher::new(display.as_deref(), profile) {
+                    Ok(mut watcher) => {
+                        #[cfg(feature = "remote-x11")]
+                        if let ServeSource::Remote(source) = &endpoints.source {
+                            watcher.remote_policy = Some(source.0.policy());
+                        }
+                        let _ = ready_tx.send(Ok(()));
+                        watcher.run(
+                            &endpoints.sink,
+                            &endpoints.source,
+                            &notifier,
+                            &thread_wake,
+                            &shutdown_rx,
+                        );
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                },
             }
             thread_wake.mark_unhealthy();
             let _ = done_tx.send(());
@@ -895,7 +925,7 @@ impl Clipboard {
         let (serve, serve_rx) = std::sync::mpsc::channel();
         let notifier = std::sync::Arc::new(std::sync::Mutex::new(None));
         let (worker_wake, worker) = spawn_watcher(
-            display,
+            ClipboardTarget::x11(display),
             CaptureProfile::HISTORY,
             CaptureSink::History(captured_tx),
             ServeSource::History(serve_rx),
@@ -1013,6 +1043,13 @@ impl RemoteClipboard {
         display: Option<&str>,
         options: RemoteClipboardOptions,
     ) -> Result<(RemoteCaptures, RemoteSetter), String> {
+        Self::start_on(ClipboardTarget::x11(display), options)
+    }
+
+    pub(crate) fn start_on(
+        target: ClipboardTarget,
+        options: RemoteClipboardOptions,
+    ) -> Result<(RemoteCaptures, RemoteSetter), String> {
         if options.files && !options.images {
             return Err(
                 "remote clipboard files require the canonical image-and-file content grant".into(),
@@ -1025,7 +1062,7 @@ impl RemoteClipboard {
         let serve = std::sync::Arc::new(remote_mailbox::ServeQueue::with_policy(policy));
         let serve_rx = remote_mailbox::ServeReceiver(serve.clone());
         let (wake, worker) = spawn_watcher(
-            display,
+            target,
             CaptureProfile {
                 capture_enabled: options.send,
                 images: options.images,

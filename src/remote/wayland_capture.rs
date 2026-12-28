@@ -32,9 +32,9 @@ use control::NativeControl;
 #[cfg(feature = "remote-h264")]
 #[path = "wayland_capture_gpu.rs"]
 mod gpu;
+use super::wayland_io::{allocate_xrgb, buffer_layout, decode_xrgb, pump_wayland};
 use image::RgbImage;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::memfd::{MFdFlags, memfd_create};
+use nix::poll::{PollFd, PollFlags, poll};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -42,7 +42,6 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
 };
@@ -85,7 +84,7 @@ pub(crate) fn with_wayland_capture_frame_observer<T>(
     let _reset = Reset;
     run()
 }
-const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TOPLEVELS: usize = 256;
 const MAX_LABEL_BYTES: usize = 256;
@@ -1075,26 +1074,8 @@ impl WaylandCapture {
             .state
             .size
             .ok_or_else(|| invalid("missing Wayland buffer dimensions"))?;
-        let (stride, bytes) = buffer_layout(u32::from(size.0), u32::from(size.1))?;
-        let file = File::from(memfd_create("jwm-remote-wayland", MFdFlags::MFD_CLOEXEC)?);
-        file.set_len(bytes as u64)?;
-        let qh = self.queue.handle();
-        let pool = self.state.shm.as_ref().unwrap().create_pool(
-            file.as_fd(),
-            i32::try_from(bytes)?,
-            &qh,
-            (),
-        );
-        let buffer = pool.create_buffer(
-            0,
-            i32::from(size.0),
-            i32::from(size.1),
-            stride,
-            wl_shm::Format::Xrgb8888,
-            &qh,
-            (),
-        );
-        pool.destroy();
+        let (file, buffer) =
+            allocate_xrgb(self.state.shm.as_ref().unwrap(), &self.queue.handle(), size)?;
         self.file = Some(file);
         self.buffer = Some(buffer);
         Ok(())
@@ -1175,81 +1156,9 @@ impl WaylandCapture {
         deadline: Instant,
         wake: Option<BorrowedFd<'_>>,
     ) -> RemoteResult<bool> {
-        let dispatched = self.queue.dispatch_pending(&mut self.state)?;
+        let ready = pump_wayland(&self.conn, &mut self.queue, &mut self.state, deadline, wake)?;
         self.state.check()?;
-        if dispatched > 0 {
-            return Ok(true);
-        }
-        let backend = self.conn.backend();
-        if backend.dispatch_inner_queue()? > 0 {
-            self.queue.dispatch_pending(&mut self.state)?;
-            self.state.check()?;
-            return Ok(true);
-        }
-        let Some(guard) = backend.prepare_read() else {
-            self.queue.dispatch_pending(&mut self.state)?;
-            self.state.check()?;
-            return Ok(true);
-        };
-        let needs_write = match backend.flush() {
-            Ok(()) => false,
-            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => true,
-            Err(error) => return Err(error.into()),
-        };
-        let mut flags = PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP;
-        if needs_write {
-            flags |= PollFlags::POLLOUT;
-        }
-        // Keep ordinary protocol pumps allocation-free and single-fd. The
-        // second stack entry is outside the polled slice when no wake exists.
-        let mut storage = [
-            PollFd::new(backend.poll_fd(), flags),
-            PollFd::new(
-                wake.unwrap_or_else(|| backend.poll_fd()),
-                PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP,
-            ),
-        ];
-        let fds = &mut storage[..if wake.is_some() { 2 } else { 1 }];
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(false);
-            };
-            let millis = remaining
-                .as_millis()
-                .saturating_add(1)
-                .min(i32::MAX as u128) as i32;
-            let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
-            match poll(fds, timeout) {
-                Ok(0) => return Ok(false),
-                Ok(_) => break,
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let ready = activity_readiness(
-            fds[0].revents().unwrap_or(PollFlags::empty()),
-            fds.get(1)
-                .and_then(PollFd::revents)
-                .unwrap_or(PollFlags::empty()),
-        );
-        if ready.native_failed {
-            return Err(invalid("Wayland compositor disconnected").into());
-        }
-        if ready.read_native {
-            match guard.read() {
-                Ok(_) => {}
-                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            drop(guard);
-        }
-        self.queue.dispatch_pending(&mut self.state)?;
-        self.state.check()?;
-        if ready.wake_failed {
-            return Err(invalid("host activity wake descriptor failed").into());
-        }
-        Ok(true)
+        Ok(ready)
     }
 
     pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
@@ -1967,7 +1876,7 @@ impl Dispatch<JwmReadonlyResizeCaptureManagerV1, ()> for State {
     }
 }
 
-fn socket_path(display: Option<&str>) -> RemoteResult<PathBuf> {
+pub(super) fn socket_path(display: Option<&str>) -> RemoteResult<PathBuf> {
     let name = display
         .map(str::to_owned)
         .or_else(|| std::env::var("WAYLAND_DISPLAY").ok())
@@ -2047,50 +1956,6 @@ fn safe_label(value: &str) -> String {
         output.push_str(&escaped);
     }
     output
-}
-fn buffer_layout(width: u32, height: u32) -> RemoteResult<(i32, usize)> {
-    let width = u16::try_from(width)?;
-    let height = u16::try_from(height)?;
-    super::frame::validate_dimensions(width, height)?;
-    let stride = u32::from(width)
-        .checked_mul(4)
-        .ok_or_else(|| invalid("Wayland stride overflow"))?;
-    let bytes = u64::from(stride)
-        .checked_mul(u64::from(height))
-        .ok_or_else(|| invalid("Wayland SHM size overflow"))?;
-    let bytes = usize::try_from(bytes)?;
-    i32::try_from(bytes)?;
-    Ok((i32::try_from(stride)?, bytes))
-}
-fn decode_xrgb(
-    bytes: &[u8],
-    width: u16,
-    height: u16,
-    recycler: &mut CaptureImageRecycler,
-) -> RemoteResult<RgbImage> {
-    let (_stride, expected) = buffer_layout(u32::from(width), u32::from(height))?;
-    if bytes.len() != expected {
-        return Err(invalid("Wayland SHM buffer length changed").into());
-    }
-    #[cfg(target_endian = "little")]
-    {
-        super::x11_capture::decode_bgrx32_rows_reusing(
-            bytes,
-            width,
-            height,
-            _stride as usize,
-            recycler,
-        )
-    }
-    #[cfg(target_endian = "big")]
-    {
-        let mut rgb = recycler.take(width, height)?;
-        for (pixel, output) in bytes.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-            output.copy_from_slice(&pixel[1..4]);
-        }
-        RgbImage::from_raw(u32::from(width), u32::from(height), rgb)
-            .ok_or_else(|| invalid("invalid decoded Wayland image").into())
-    }
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -2474,44 +2339,5 @@ mod popup_follow_state_tests {
         state.follow_event(resize_manager::Event::Suspended { epoch: 4 });
         assert!(state.failed.is_some());
         assert_eq!(state.follow_epoch, 3);
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ActivityReadiness {
-    native_failed: bool,
-    read_native: bool,
-    wake_failed: bool,
-}
-fn activity_readiness(native: PollFlags, wake: PollFlags) -> ActivityReadiness {
-    let errors = PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL;
-    ActivityReadiness {
-        native_failed: native.intersects(errors),
-        read_native: native.contains(PollFlags::POLLIN),
-        wake_failed: wake.intersects(errors),
-    }
-}
-#[cfg(test)]
-mod activity_wake_tests {
-    use super::*;
-    #[test]
-    fn wake_only_never_reads_native_guard() {
-        let ready = activity_readiness(PollFlags::empty(), PollFlags::POLLIN);
-        assert!(!ready.read_native && !ready.native_failed && !ready.wake_failed);
-    }
-    #[test]
-    fn simultaneous_native_data_is_not_skipped_by_wake() {
-        let ready = activity_readiness(PollFlags::POLLIN, PollFlags::POLLIN);
-        assert!(ready.read_native && !ready.native_failed);
-        let ready = activity_readiness(PollFlags::POLLIN, PollFlags::POLLHUP);
-        assert!(ready.read_native && ready.wake_failed);
-    }
-    #[test]
-    fn native_error_precedes_any_wakeup() {
-        for error in [PollFlags::POLLERR, PollFlags::POLLHUP, PollFlags::POLLNVAL] {
-            assert!(activity_readiness(error | PollFlags::POLLIN, PollFlags::POLLIN).native_failed);
-            assert!(activity_readiness(PollFlags::empty(), error).wake_failed);
-        }
-        assert!(!activity_readiness(PollFlags::POLLOUT, PollFlags::POLLIN).read_native);
     }
 }

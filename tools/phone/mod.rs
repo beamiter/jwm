@@ -49,7 +49,7 @@ pub(super) fn can_return_to_hub() -> bool {
 
 #[derive(Debug, Args, Default)]
 #[command(
-    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --remember --allow-input\nVerify the certificate. Scan to pair in remembered mode, or enter the PIN for one session. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
+    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --remember --allow-input\nVerify the certificate. Scan to pair in remembered mode, or enter the PIN for one session. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused window. On JWM Wayland, use the local keyboard to approve control with Ctrl+Shift+F12."
 )]
 pub(super) struct PhoneArgs {
     /// Show the QR, PIN and Stop button in an X11 window instead of the terminal.
@@ -81,7 +81,7 @@ pub(super) struct PhoneArgs {
     /// browsers use phone-access set-permissions.
     #[command(flatten)]
     permissions: permissions::Permissions,
-    /// Share only this active RandR monitor (default: entire X11 desktop).
+    /// Share only this active monitor (default: entire desktop).
     #[arg(long, value_name = "NAME")]
     monitor: Option<String>,
     /// PEM certificate chain trusted by the phone. Default: temporary self-signed certificate.
@@ -266,10 +266,9 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         }
         return Ok(());
     }
-    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.eq_ignore_ascii_case("wayland"))
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-    {
-        return Err("phone sharing requires an X11 session, not Xwayland".into());
+    let wayland = crate::wayland_session();
+    if wayland && matches!(start, Start::Automatic(..)) {
+        return Err("Wayland phone sharing needs confirmation from an unlocked desktop.".into());
     }
     let manual = matches!(start, Start::Manual);
     let adding = matches!(start, Start::AddBrowser);
@@ -279,7 +278,10 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     };
     let automatic = access.is_some();
     let mut desktop = session::Desktop::new(args.monitor.clone(), args.allow_input);
-    if !automatic {
+    if wayland {
+        desktop.native_services(args.permissions.clipboard, args.permissions.audio);
+    }
+    if !automatic && !(wayland && args.remember) {
         desktop.acquire()?;
     }
     let mut device = None;
@@ -318,6 +320,11 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             )?;
             if !manual && !paired.trusted() {
                 return Err("The saved pairing or relay address changed. Select Internet relay to scan a new QR.".into());
+            }
+            if wayland {
+                let (clipboard, audio) = paired.desktop_services();
+                desktop.native_services(clipboard, audio);
+                desktop.acquire()?;
             }
             paired.start_adding = adding;
             if let Some(access) = access {

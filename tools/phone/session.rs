@@ -1,4 +1,4 @@
-//! Own the X11 connections on one thread. A stalled TLS client must never
+//! Own the desktop connections on one thread. A stalled TLS client must never
 //! prevent an automatic button release or extend the lifetime of a grant.
 use super::{
     PhoneWindow,
@@ -245,6 +245,7 @@ pub(super) struct Desktop {
     monitor: Option<String>,
     allow_input: bool,
     current: Option<PhoneDesktop>,
+    wayland_services: Option<(bool, bool)>,
 }
 
 impl Desktop {
@@ -253,16 +254,52 @@ impl Desktop {
             monitor,
             allow_input,
             current: None,
+            wayland_services: None,
         }
+    }
+
+    pub(super) fn native_services(&mut self, clipboard: bool, audio: bool) {
+        self.wayland_services = Some((self.allow_input && clipboard, self.allow_input && audio));
+    }
+
+    // A persistent browser permission can be edited while a foreground
+    // invitation is open. Never expand what was approved at the console.
+    fn approved_permissions(&self, mut permissions: Permissions) -> Permissions {
+        if let Some((clipboard, audio)) = self.wayland_services {
+            permissions.clipboard &= clipboard;
+            permissions.audio &= audio;
+        }
+        permissions
+    }
+
+    fn shortcuts(&self, guard: &LockGuard) -> bool {
+        if self.wayland_services.is_some() {
+            return self.allow_input
+                && self
+                    .current
+                    .as_ref()
+                    .and_then(PhoneDesktop::wayland_peer)
+                    .is_some_and(|peer| guard.peer_pid().ok() == Some(peer));
+        }
+        self.allow_input && guard.supports_shortcuts()
     }
 
     pub(super) fn acquire(&mut self) -> RemoteResult<()> {
         if self.current.is_none() {
-            self.current = Some(PhoneDesktop::connect(
-                None,
-                self.monitor.as_deref(),
-                self.allow_input,
-            )?);
+            self.current = Some(match self.wayland_services {
+                None => PhoneDesktop::connect(None, self.monitor.as_deref(), self.allow_input)?,
+                #[cfg(feature = "remote-wayland")]
+                Some((clipboard, audio)) => PhoneDesktop::connect_wayland(
+                    self.monitor.as_deref(),
+                    self.allow_input,
+                    clipboard,
+                    audio,
+                )?,
+                #[cfg(not(feature = "remote-wayland"))]
+                Some(_) => {
+                    return Err("Build jwm-remote with remote-wayland for phone access".into());
+                }
+            });
         }
         Ok(())
     }
@@ -314,7 +351,7 @@ impl Session {
             device,
             checked_device: now,
             temporary_permissions: Permissions::default(),
-            jwm_shortcuts: desktop.allow_input && guard.supports_shortcuts(),
+            jwm_shortcuts: desktop.shortcuts(&guard),
             window,
             relayed,
             desktop,
@@ -415,7 +452,10 @@ impl Session {
             self.release()?;
             for client in &mut self.clients {
                 client.services.revoke();
-                client.services = Services::new(client.permissions);
+                client.services = Services::with_clipboard(
+                    client.permissions,
+                    self.desktop.active()?.clipboard(),
+                );
             }
             let device = self.device.as_mut().unwrap();
             if let Some(url) = device.invite() {
@@ -466,7 +506,9 @@ impl Session {
                             .and_then(|d| d.member(id))
                             .is_none_or(|m| {
                                 client.control
-                                    && (!m.control || client.permissions != m.permissions)
+                                    && (!m.control
+                                        || client.permissions
+                                            != self.desktop.approved_permissions(m.permissions))
                             })
                     })
             {
@@ -527,6 +569,9 @@ impl Session {
 
     fn check_lock(&mut self) -> RemoteResult<()> {
         self.guard.check()?;
+        if let Some(desktop) = &mut self.desktop.current {
+            desktop.check_live()?;
+        }
         self.last_lock_check = Instant::now();
         Ok(())
     }
@@ -634,6 +679,7 @@ impl Session {
                     .unwrap_or_default(),
                 (None, true) => self.temporary_permissions,
             };
+            let permissions = self.desktop.approved_permissions(permissions);
             let info = serde_json::json!({
                 "token": token, "browser_id": browser, "allow_input": control, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
@@ -662,7 +708,7 @@ impl Session {
                 #[cfg(feature = "remote-direct")]
                 probe: Weak::new(),
                 permissions,
-                services: Services::new(permissions),
+                services: Services::with_clipboard(permissions, self.desktop.active()?.clipboard()),
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.

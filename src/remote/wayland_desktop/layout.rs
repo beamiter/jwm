@@ -1,0 +1,212 @@
+//! Build a local, immutable layout. A network source ID may only select
+//! an existing plan. Areas and pointer positions use desktop logical pixels.
+use super::super::{
+    RemoteResult,
+    x11_capture::{ActiveMonitor, CaptureArea},
+    x11_input::InputArea,
+};
+use image::RgbImage;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    pub(super) fn monitor(m: &ActiveMonitor) -> Self {
+        Self {
+            x: m.origin.0.into(),
+            y: m.origin.1.into(),
+            w: m.size.0.into(),
+            h: m.size.1.into(),
+        }
+    }
+
+    pub(super) fn size(self) -> (u16, u16) {
+        (self.w as u16, self.h as u16)
+    }
+
+    pub(super) fn input(self) -> InputArea {
+        InputArea {
+            origin: (self.x as i16, self.y as i16),
+            size: Some(self.size()),
+        }
+    }
+
+    fn overlap(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let w = (self.x + self.w).min(other.x + other.w) - x;
+        let h = (self.y + self.h).min(other.y + other.h) - y;
+        (w > 0 && h > 0).then_some(Self { x, y, w, h })
+    }
+
+    fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: (self.x + self.w).max(other.x + other.w) - x,
+            h: (self.y + self.h).max(other.y + other.h) - y,
+        }
+    }
+
+    /// Copy only pixels actually covered by this output. Gaps between
+    /// monitors stay black and cropped shares never expose adjacent pixels.
+    fn paint(self, canvas: &mut [u8], monitor: Self, image: &RgbImage) {
+        let Some(overlap) = self.overlap(monitor) else {
+            return;
+        };
+        let src_width = monitor.w as usize * 3;
+        let dst_width = self.w as usize * 3;
+        let len = overlap.w as usize * 3;
+        for y in overlap.y..overlap.y + overlap.h {
+            let src = (y - monitor.y) as usize * src_width + (overlap.x - monitor.x) as usize * 3;
+            let dst = (y - self.y) as usize * dst_width + (overlap.x - self.x) as usize * 3;
+            canvas[dst..dst + len].copy_from_slice(&image.as_raw()[src..src + len]);
+        }
+    }
+}
+
+pub(super) struct Plan {
+    pub area: CaptureArea,
+    pub rect: Rect,
+    pub monitors: Vec<usize>,
+}
+
+impl Plan {
+    pub(super) fn paint(&self, canvas: &mut [u8], monitor: &ActiveMonitor, image: &RgbImage) {
+        self.rect.paint(canvas, Rect::monitor(monitor), image);
+    }
+
+    pub(super) fn new(area: CaptureArea, outputs: &[ActiveMonitor]) -> RemoteResult<Self> {
+        let root = outputs
+            .iter()
+            .map(Rect::monitor)
+            .reduce(Rect::union)
+            .ok_or("no active Wayland outputs")?;
+        let mut selected = None;
+        let rect = match &area {
+            CaptureArea::Root => root,
+            CaptureArea::Monitor(name) => {
+                let index = outputs
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("Wayland display {name} is not active"))?;
+                selected = Some(index);
+                Rect::monitor(&outputs[index])
+            }
+            CaptureArea::Region(r) => root
+                .overlap(Rect {
+                    x: r.x.into(),
+                    y: r.y.into(),
+                    w: r.width.into(),
+                    h: r.height.into(),
+                })
+                .ok_or("Wayland sharing region is outside the desktop")?,
+            CaptureArea::Window(_) => {
+                return Err("use --wayland-select for individual application windows".into());
+            }
+        };
+        super::super::frame::validate_dimensions(u16::try_from(rect.w)?, u16::try_from(rect.h)?)?;
+        i16::try_from(rect.x + rect.w - 1)?;
+        i16::try_from(rect.y + rect.h - 1)?;
+        let monitors: Vec<_> = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                (selected.is_none_or(|index| index == i)
+                    && rect.overlap(Rect::monitor(m)).is_some())
+                .then_some(i)
+            })
+            .collect();
+        if monitors.is_empty() {
+            return Err("Wayland sharing region has no visible pixels".into());
+        }
+        Ok(Self {
+            rect,
+            area,
+            monitors,
+        })
+    }
+}
+
+/// A click in a blank part of a combined image must not fall through to
+/// an unshared output. Map the cursor to the nearest visible shared pixel.
+pub(in crate::remote) fn project(
+    monitors: &[ActiveMonitor],
+    area: InputArea,
+    x: i16,
+    y: i16,
+) -> Option<(i32, i32)> {
+    let (w, h) = area.size?;
+    let scope = Rect {
+        x: area.origin.0.into(),
+        y: area.origin.1.into(),
+        w: w.into(),
+        h: h.into(),
+    };
+    let (x, y) = (i32::from(x), i32::from(y));
+    monitors
+        .iter()
+        .filter_map(|m| scope.overlap(Rect::monitor(m)))
+        .map(|r| (x.clamp(r.x, r.x + r.w - 1), y.clamp(r.y, r.y + r.h - 1)))
+        .min_by_key(|&(a, b)| i64::from(a - x).pow(2) + i64::from(b - y).pow(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::x11_capture::CaptureRegion;
+
+    #[test]
+    fn logical_origin_crop_gaps_and_source_isolation() {
+        let monitor = |name: &str, origin| ActiveMonitor {
+            name: name.to_owned(),
+            origin,
+            size: (3, 2),
+            primary: false,
+        };
+        let outputs = [monitor("Left", (-3, 1)), monitor("Right", (1, 0))];
+        let plan = Plan::new(CaptureArea::Root, &outputs).unwrap();
+        assert_eq!(plan.rect.size(), (7, 3));
+        assert_eq!(plan.rect.input().origin, (-3, 0));
+        let mut pixels = vec![0; 3 * 7 * 3];
+        for (i, m) in outputs.iter().enumerate() {
+            let image = RgbImage::from_pixel(3, 2, image::Rgb([1 + i as u8; 3]));
+            plan.paint(&mut pixels, m, &image);
+        }
+        let rows = pixels.chunks_exact(3).map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                0, 0, 0, 0, 2, 2, 2, 1, 1, 1, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(project(&outputs, plan.rect.input(), 0, 2), Some((-1, 2)));
+        let right = Plan::new(CaptureArea::Monitor("right".into()), &outputs).unwrap();
+        assert_eq!(right.monitors, [1]);
+        assert_eq!(project(&outputs, right.rect.input(), -3, 1), Some((1, 1)));
+        let region = |x, width| {
+            CaptureArea::Region(CaptureRegion {
+                x,
+                y: 0,
+                width,
+                height: 4,
+            })
+        };
+        assert!(Plan::new(region(0, 1), &outputs).is_err());
+        let crop = Plan::new(region(2, 9), &outputs).unwrap();
+        assert_eq!(crop.rect.size(), (2, 3));
+        assert_eq!(crop.monitors, [1]);
+        let mut pixels = vec![0; 2 * 3 * 3];
+        let right = RgbImage::from_fn(3, 2, |x, y| image::Rgb([(y * 3 + x + 1) as u8; 3]));
+        crop.paint(&mut pixels, &outputs[1], &right);
+        let rows = pixels.chunks_exact(3).map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(rows, [2, 3, 5, 6, 0, 0]);
+    }
+}

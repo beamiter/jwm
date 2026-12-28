@@ -3974,15 +3974,16 @@ impl WaylandCompositor {
         self.prev_ordinary_borders = ordinary_borders;
         let tabs_visible = self.window_tabs_enabled && !self.window_groups.is_empty();
         // Ordinary damage and color delivery still classify the complete
-        // tail. Presentation may account for finite tab draws individually.
+        // tail. Presentation can exclude the measured tab and toast draws.
         let other_tail_visible = |compositor: &Self| {
             tail_domain::TailOverlayVisibility {
                 tab_bar: false,
+                toast: false,
                 ..compositor.tail_overlay_visibility()
             }
             .any()
         };
-        let frame_is_calm_outside_tabs = !smart_borders_flipped
+        let frame_is_calm_outside_tabs_and_toasts = !smart_borders_flipped
             && !any_animating
             && !force_render
             && !self.peek_active
@@ -4014,7 +4015,8 @@ impl WaylandCompositor {
             // The ordinary damage box is based on the policy rectangle.
             // A scale above 1 can paint beyond it, even without animation.
             && !scene.iter().any(|(id, ..)| self.windows.get(id).is_some_and(|win| win.scale > 1.0));
-        let frame_is_calm = frame_is_calm_outside_tabs && !tabs_visible;
+        let frame_is_calm =
+            frame_is_calm_outside_tabs_and_toasts && !tabs_visible && self.toast_stack.is_empty();
         let partial_plan = partial_damage_plan(
             self.partial_damage_enabled,
             self.force_full_damage_next,
@@ -4661,7 +4663,7 @@ impl WaylandCompositor {
             && presentation_candidate
                 .is_some_and(|c| c.covers_scene(scene, (self.screen_w, self.screen_h)))
             && damage_scissor.is_none()
-            && frame_is_calm_outside_tabs
+            && frame_is_calm_outside_tabs_and_toasts
             && self.external_elements.is_empty()
             && self.desktop_visual.is_none()
             && !self.eva_overlay.visible()
@@ -5724,7 +5726,10 @@ impl WaylandCompositor {
             }
             gl.BindFramebuffer(ffi::FRAMEBUFFER, chrome_target);
             self.render_desktop_visual(gl, &projection, tail_draws_linear);
-            self.render_toasts(gl, &projection, tail_draws_linear);
+            let covered = self.render_toasts(gl, &projection, tail_draws_linear);
+            if let Some((candidate, interior)) = presentation_drawn {
+                presentation_drawn = covered.remaining(interior).map(|rect| (candidate, rect));
+            }
             gl.BindFramebuffer(ffi::FRAMEBUFFER, chrome_target);
             self.render_osd(gl, &projection, tail_draws_linear);
             self.render_companion_node(gl, &projection, tail_draws_linear);
@@ -9788,7 +9793,8 @@ impl WaylandCompositor {
         gl: &ffi::Gles2,
         projection: &[f32; 16],
         scene_linear: bool,
-    ) {
+    ) -> super::fbo_provenance::OccludedRows {
+        let mut covered = super::fbo_provenance::OccludedRows::default();
         let now = std::time::Instant::now();
         let mut removed = std::mem::take(&mut self.toast_retired);
         removed.extend(self.toast_stack.prune(now));
@@ -9796,7 +9802,7 @@ impl WaylandCompositor {
         if self.toast_stack.is_empty() {
             self.toast_rects.clear();
             self.refresh_toast_hover(now);
-            return;
+            return covered;
         }
         // Rebuilt below from the cards actually drawn this frame, so
         // hover/click hit-testing never sees stale geometry.
@@ -9931,6 +9937,9 @@ impl WaylandCompositor {
                     _ => self.border_gradient_color_a,
                 };
 
+                // Record the actual quads, including labels which can
+                // extend beyond the card while its opening spring runs.
+                covered.include(y, card_h);
                 // No drop shadow: the top edge is flush with the bar, and a
                 // shadow spreading up over it is the seam this removes.
                 self.ui_fill_island(
@@ -9961,6 +9970,7 @@ impl WaylandCompositor {
                 // Action chips: raised chip fill with an accent hairline; the
                 // hovered chip trades its fill for an accent wash.
                 for (index, rect) in button_rects.iter().enumerate() {
+                    covered.include(rect[1], rect[3]);
                     let hovered = button_hover == Some((id, index));
                     let fill = if hovered {
                         [accent[0], accent[1], accent[2], 0.45 * content_a]
@@ -9994,28 +10004,27 @@ impl WaylandCompositor {
                 gl.Uniform1f(text_opacity, content_a);
                 gl.ActiveTexture(ffi::TEXTURE0);
                 if let Some((tex, w, h)) = slots[0] {
+                    covered.include(y + pad, h as f32);
                     gl.Uniform4f(text_rect, x + pad_left, y + pad, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }
                 if let Some((tex, w, h)) = slots[1] {
-                    gl.Uniform4f(
-                        text_rect,
-                        x + pad_left,
-                        y + pad + title_h + 6.0,
-                        w as f32,
-                        h as f32,
-                    );
+                    let label_y = y + pad + title_h + 6.0;
+                    covered.include(label_y, h as f32);
+                    gl.Uniform4f(text_rect, x + pad_left, label_y, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }
                 for (index, rect) in button_rects.iter().enumerate() {
                     if let Some((tex, w, h)) = button_slots.get(index).copied().flatten() {
                         // Centered in the chip.
+                        let label_y = rect[1] + (rect[3] - h as f32) / 2.0;
+                        covered.include(label_y, h as f32);
                         gl.Uniform4f(
                             text_rect,
                             rect[0] + (rect[2] - w as f32) / 2.0,
-                            rect[1] + (rect[3] - h as f32) / 2.0,
+                            label_y,
                             w as f32,
                             h as f32,
                         );
@@ -10041,6 +10050,7 @@ impl WaylandCompositor {
         // out from under — a motionless pointer. The pause follows the
         // geometry just recorded, not the last motion event.
         self.refresh_toast_hover(now);
+        covered
     }
 
     /// Upload the shared Eva typography only when content, font or theme changes.

@@ -1053,6 +1053,20 @@ fn open(profile: &Profile) -> RemoteResult<()> {
 
 fn picker_command(profile: &Profile) -> RemoteResult<Command> {
     let mut command = command_from_profile(profile)?;
+    // Profile permissions stay unchanged. Only choose a native desktop
+    // window for JWM's own compositor, with no explicit X11 placement.
+    #[cfg(feature = "remote-wayland")]
+    if let Command::Connect {
+        viewer_backend,
+        display: None,
+        window_position: None,
+        ..
+    } = &mut command
+        && crate::wayland_session()
+        && crate::desktop_monitors(true, None).is_ok()
+    {
+        *viewer_backend = crate::ViewerBackend::WaylandDesktop;
+    }
     match &mut command {
         Command::Connect {
             grab_input: true,

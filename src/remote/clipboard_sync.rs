@@ -50,9 +50,9 @@ use crate::backend::clipboard_offer::{
     ClipboardReceipt, ClipboardReceiptGuard, ClipboardReceiptStatus,
 };
 use crate::backend::clipboard_x11::{
-    CopiedClipboard, FileFulfilReceipt, PendingKind, RemoteCaptures, RemoteClipboard,
-    RemoteClipboardOptions, RemoteClipboardShutdown, RemoteServe, RemoteSetter,
-    RuntimeClipboardPolicy,
+    ClipboardTarget as ClipboardDisplay, CopiedClipboard, FileFulfilReceipt, PendingKind,
+    RemoteCaptures, RemoteClipboard, RemoteClipboardOptions, RemoteClipboardShutdown, RemoteServe,
+    RemoteSetter, RuntimeClipboardPolicy,
 };
 use std::collections::VecDeque;
 use std::io;
@@ -1008,13 +1008,21 @@ impl ClipboardSync {
         options: SyncOptions,
         wake: Option<Wake>,
     ) -> Result<(Self, ClipboardInbox, ClipboardOutbox), String> {
+        Self::start_on(ClipboardDisplay::x11(display), options, wake)
+    }
+
+    pub(crate) fn start_on(
+        target: ClipboardDisplay,
+        options: SyncOptions,
+        wake: Option<Wake>,
+    ) -> Result<(Self, ClipboardInbox, ClipboardOutbox), String> {
         let transfer_budget = if options.send && (options.images || options.files) {
             TransferBudget::local()?
         } else {
             TransferBudget::default()
         };
-        let (captures, setter) = RemoteClipboard::start(
-            display,
+        let (captures, setter) = RemoteClipboard::start_on(
+            target,
             RemoteClipboardOptions {
                 send: options.send,
                 images: options.images,

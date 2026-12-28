@@ -641,7 +641,39 @@ impl ToastStack {
     /// the evicted cards', and a replaced card's own — that card stays in the
     /// stack, and the renderer rasterizes its new text on the next frame
     /// because it finds no textures for it.
-    pub(crate) fn push(&mut self, mut notification: ToastNotification, now: Instant) -> Vec<u64> {
+    pub(crate) fn push(&mut self, notification: ToastNotification, now: Instant) -> Vec<u64> {
+        let index = self.replacement_index(notification.notification_id);
+        self.push_at(notification, now, index)
+    }
+
+    /// Replace a standalone compositor status without borrowing an id from
+    /// the notification center. An expired or dismissed card gets a new slot.
+    #[cfg(any(feature = "backend-wayland-udev", test))]
+    pub(crate) fn push_status(
+        &mut self,
+        slot: &mut Option<u64>,
+        notification: ToastNotification,
+        now: Instant,
+    ) -> Vec<u64> {
+        debug_assert_eq!(notification.notification_id, 0);
+        let index = self.toasts.iter().position(|toast| {
+            Some(toast.id) == *slot
+                && toast.notification.notification_id == 0
+                && toast.dismissed.is_none()
+                && !toast.expired(now)
+        });
+        if index.is_none() {
+            *slot = Some(self.next_id);
+        }
+        self.push_at(notification, now, index)
+    }
+
+    fn push_at(
+        &mut self,
+        mut notification: ToastNotification,
+        now: Instant,
+        index: Option<usize>,
+    ) -> Vec<u64> {
         sanitize_notification(&mut notification);
         let timeout = if notification.timeout_ms == 0 {
             DEFAULT_TIMEOUT
@@ -650,7 +682,7 @@ impl ToastStack {
                 .clamp(MIN_TIMEOUT, MAX_TIMEOUT)
         };
         let mut removed = Vec::new();
-        match self.replacement_index(notification.notification_id) {
+        match index {
             Some(index) => {
                 let existing = &mut self.toasts[index];
                 existing.replace(notification, timeout, now);
@@ -862,6 +894,41 @@ mod tests {
             timeout_ms,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn standalone_status_replaces_only_its_own_live_card() {
+        let mut stack = ToastStack::default();
+        let mut slot = None;
+        let now = Instant::now();
+        stack.push(toast("other", 5000), now);
+        assert!(
+            stack
+                .push_status(&mut slot, toast("prompt", 30000), now)
+                .is_empty()
+        );
+        let id = slot.unwrap();
+        assert_eq!(
+            stack.push_status(&mut slot, toast("active", 1000), now),
+            [id]
+        );
+        assert_eq!(
+            stack
+                .iter()
+                .map(|t| t.notification.title.as_str())
+                .collect::<Vec<_>>(),
+            ["other", "active"]
+        );
+        assert_eq!(
+            stack.push_status(
+                &mut slot,
+                toast("stopped", 1000),
+                now + Duration::from_secs(2)
+            ),
+            [id]
+        );
+        assert_ne!(slot, Some(id));
+        assert_eq!(stack.iter().count(), 2);
     }
 
     #[test]

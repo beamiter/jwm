@@ -29,6 +29,13 @@ use wayland_protocols::wp::tearing_control::v1::client::{
     wp_tearing_control_manager_v1::WpTearingControlManagerV1,
     wp_tearing_control_v1::{PresentationHint, WpTearingControlV1},
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ZwpTextInputV3},
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
+};
 
 fn option(name: &str) -> Option<String> {
     let args: Vec<_> = std::env::args().collect();
@@ -80,6 +87,22 @@ fn main() -> Result<()> {
     let seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=5, ())?;
     let _keyboard = seat.get_keyboard(&qh, ());
     let _pointer = seat.get_pointer(&qh, ());
+    // The disposable KMS guest has no other input method. A real
+    // text-input-v3 recipient is required for the phone IME round trip.
+    let _text_probe = if std::env::args().any(|arg| arg == "--text-probe") {
+        anyhow::ensure!(
+            std::path::Path::new("/jwm-test-guest").exists(),
+            "guest-only text probe"
+        );
+        let ime = globals.bind::<ZwpInputMethodManagerV2, _, _>(&qh, 1..=1, ())?;
+        let text = globals.bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())?;
+        Some((
+            ime.get_input_method(&seat, &qh, ()),
+            text.get_text_input(&seat, &qh, ()),
+        ))
+    } else {
+        None
+    };
     let window = shell.create_window(
         compositor.create_surface(&qh),
         WindowDecorations::RequestServer,
@@ -458,11 +481,47 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
                 button,
                 state,
             } => event_log(&format!("button {serial} {time} {button} {state:?}")),
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => event_log(&format!("motion {surface_x} {surface_y}")),
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                event_log(&format!("axis {axis:?} {value}"))
+            }
             _ => {}
         }
     }
 }
 delegate_noop!(Client: ignore wl_seat::WlSeat);
+delegate_noop!(Client: ignore ZwpTextInputManagerV3);
+delegate_noop!(Client: ignore ZwpInputMethodManagerV2);
+delegate_noop!(Client: ignore ZwpInputMethodV2);
+
+impl Dispatch<ZwpTextInputV3, ()> for Client {
+    fn event(
+        _: &mut Self,
+        input: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                input.enable();
+                input.commit();
+                event_log("text_enter");
+            }
+            zwp_text_input_v3::Event::CommitString { text: Some(text) } => {
+                if text == "手机中文" {
+                    event_log("phone_text");
+                }
+            }
+            _ => {}
+        }
+    }
+}
 delegate_noop!(Client: ignore WpTearingControlManagerV1);
 delegate_noop!(Client: ignore WpTearingControlV1);
 delegate_compositor!(Client);

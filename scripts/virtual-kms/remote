@@ -1,0 +1,327 @@
+# Only for disposable virtual KMS guests. There is no external network,
+# physical display, user configuration or persistent key material.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+ip link set lo up
+unset DISPLAY
+wait_log() {
+    i=0
+    while ! grep -q "$2" "$1"; do
+        if [ "$1" = /x-events ]; then kill -0 "$viewer"; fi
+        kill -0 "$3"
+        i=$((i+1))
+        [ "$i" -lt 150 ] || { echo "Timeout waiting for $2"; exit 1; }
+        sleep .1
+    done
+}
+wait_exit() {
+    i=0
+    while kill -0 "$1" 2>/dev/null; do
+        i=$((i+1))
+        [ "$i" -lt 120 ] || { echo "Process $1 did not stop"; exit 1; }
+        sleep .1
+    done
+}
+wait_title() {
+    i=0
+    # The source's label is known before its first presentation. Only
+    # click a frame for which the viewer has installed an input mapping.
+    until jwm-tool msg get_windows | grep -F "$1" | grep -qF "$2"; do
+        kill -0 "$viewer"
+        i=$((i+1))
+        [ "$i" -lt 90 ] || { jwm-tool msg get_windows; exit 1; }
+        sleep .1
+    done
+    sleep .25
+}
+if grep -qw jwm_remote_pair /proc/cmdline; then
+    . /remote-pair
+    exit 0
+fi
+JWM_TEST_EVENT_LOG=/remote-events native_shell_client --fullscreen --text-probe --title RemoteProbe \
+    --color 2020ef >/client.log 2>&1 &
+probe=$!
+mkdir /fb
+Xvfb :92 -screen 0 1280x960x24 -fbdir /fb -nolisten tcp -noreset >/xvfb.log 2>&1 &
+xvfb=$!
+jwm-remote keygen --output /root/test.key
+sleep 1
+start_share() {
+    jwm-remote host --wayland-desktop --monitor Virtual-1 --once \
+        --key-file /root/test.key --listen 127.0.0.1:45266 --allow-input "$@" >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'confirm desktop sharing' "$host"
+    sleep .5
+    ! grep -q 'listening on' /host.log || exit 1
+}
+xctl() {
+    DISPLAY=:92 xdotool "$@"
+}
+field() { echo "$geometry" | sed -n "s/^$1=//p"; }
+be32() {
+    set -- $(od -An -tu1 -N4 -j"$1" /fb/Xvfb_screen0)
+    echo $(( (($1*256+$2)*256+$3)*256+$4 ))
+}
+if $dual; then
+    . /remote-dual
+    exit 0
+fi
+start_share
+step remote_prompt
+step key_esc
+wait_exit "$host"
+if wait "$host" || grep -q 'listening on' /host.log; then exit 1; fi
+echo "Remote declined before listen"
+start_share
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+step remote_revoke
+wait_exit "$host"
+echo "Remote stopped before admission"
+start_share --allow-clipboard
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+# Only the controller is on this private X display.
+DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'connected;' "$viewer"
+window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+test -n "$window"
+xctl windowfocus "$window"
+geometry=$(xctl getwindowgeometry --shell "$window")
+echo "$geometry"
+w=$(field WIDTH)
+h=$(field HEIGHT)
+px=$(( $(field X) + w / 4 ))
+py=$(( $(field Y) + h / 4 ))
+# Xvfb's XWD stores the header length and color count in big endian.
+# Read one pixel from the private viewer, away from the cursor and toast.
+offset=$(( $(be32 0) + 12 * $(be32 76) + py * $(be32 48) + px * 4 ))
+sleep .7
+set -- $(od -An -tu1 -N3 -j"$offset" /fb/Xvfb_screen0)
+report remote_pixel printf '[%d,%d,%d]\n' "$3" "$2" "$1"
+clip() { DISPLAY=:92 xclip -selection clipboard "$@"; }
+printf 'viewer-测试' | clip -in -target UTF8_STRING
+i=0
+until [ "$(timeout 2 wl-paste -n -t text/plain 2>/dev/null || true)" = 'viewer-测试' ]; do
+    i=$((i+1))
+    [ "$i" -lt 30 ] || { echo "Wayland paste failed"; exit 1; }
+    sleep .1
+done
+printf 'host-测试' | wl-copy -t text/plain
+i=0
+until [ "$(clip -out -target UTF8_STRING 2>/dev/null || true)" = 'host-测试' ]; do
+    i=$((i+1))
+    [ "$i" -lt 30 ] || { echo "X11 paste failed"; exit 1; }
+    sleep .1
+done
+echo "Remote text clipboard round trip"
+# Same small 3 x 2 RGBA fixture used by test-remote-managed-clipboard.
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAE0lEQVR4nGPUT5z+nwEKmBiQAAAxeAIqtOhcAQAAAABJRU5ErkJggg==' |
+    base64 -d >/image.png
+get_clipboard() {
+    case "$1" in
+        native) timeout 3 wl-paste -n -t "$2" 2>/dev/null ;;
+        x11) DISPLAY=:92 timeout 3 xclip -selection clipboard -out -target "$2" 2>/dev/null ;;
+    esac
+}
+check_copy() {
+    i=0
+    while [ "$i" -lt 35 ]; do
+        if get_clipboard "$1" "$2" >/pasted; then
+            case "$2" in
+                image/png)
+                    # Re-encoding is allowed. Check signature and IHDR.
+                    if [ "$(od -An -tx1 -N24 /pasted | tr -d ' \n')" = 89504e470d0a1a0a0000000d494844520000000300000002 ]; then
+                        return
+                    fi
+                    ;;
+                text/uri-list)
+                    path=$(tr -d '\r\n' </pasted | sed -n 's|^file://||p')
+                    case "$path" in
+                        /root/.cache/jwm/remote-clipboard/*/"$3")
+                            if cmp /root/"$3" "$path"; then return; fi ;;
+                    esac
+                    ;;
+            esac
+        fi
+        i=$((i+1))
+        sleep .1
+    done
+    echo "Missing $2 on $1"
+    exit 1
+}
+wl-copy -t image/png </image.png
+check_copy x11 image/png
+printf 'x11-file-data' >/root/from-x11.txt
+printf 'file:///root/from-x11.txt\r\n' | clip -in -target text/uri-list
+check_copy native text/uri-list from-x11.txt
+clip -in -target image/png </image.png
+check_copy native image/png
+printf 'wayland-file-data' >/root/from-wayland.txt
+printf 'copy\nfile:///root/from-wayland.txt' | wl-copy -t x-special/gnome-copied-files
+check_copy x11 text/uri-list from-wayland.txt
+echo "Remote images and file clipboard round trip"
+: > /remote-events
+step remote_active
+xctl mousemove --window "$window" $((w * 5 / 8)) $((h * 5 / 8))
+sleep .3
+xctl mousedown 1
+xctl mousemove --window "$window" $((w * 3 / 4)) $((h * 3 / 4))
+xctl mouseup 1
+xctl mousemove --window "$window" $((w / 4)) $((h / 4))
+xctl click 3
+xctl click 5
+xctl click 6
+xctl key a
+xctl keydown b
+wait_log /remote-events ' 48 Value(Pressed)' "$probe"
+step remote_revoke
+wait_exit "$host"
+wait_exit "$viewer"
+wait_log /remote-events ' 48 Value(Released)' "$probe"
+report remote_events cat /remote-events
+xctl keyup b
+echo "Remote stopped during control"
+# Exercise the foreground phone session separately, with a fresh local
+# approval. The PIN, token and HTTP bodies stay inside the guest.
+umask 077
+jwm-remote phone --listen 127.0.0.1:45268 --cert /root/phone.crt --tls-key /root/phone.key \
+    --allow-input --allow-clipboard >/phone.log 2>&1 &
+phone=$!
+wait_log /phone.log 'confirm desktop sharing' "$phone"
+sleep .5
+step remote_approve
+wait_log /phone.log 'PIN: ' "$phone"
+origin=https://127.0.0.1:45268
+request() {
+    # Keep credentials out of both the command line and serial evidence.
+    reply=$(curl --http1.1 --cacert /root/phone.crt -sS -o /reply -w '%{http_code}' \
+        --max-time 6 --request POST -H "Origin: $origin" -H 'Content-Type: application/json' \
+        -H @/headers --data-binary @- "$origin/$1")
+    [ "$reply" = "$2" ] || { echo "Phone $1 returned $reply"; exit 1; }
+}
+: > /headers
+sed -n 's/^PIN: \([0-9]\{8\}\)$/{"pin":"\1"}/p' /phone.log | request pair 200
+sed -n 's/^.*"token":"\([^"]*\)".*$/Authorization: Bearer \1/p' /reply >/headers
+test -s /headers
+request frame 200 </dev/null
+[ "$(head -c 3 /reply | od -An -tx1 | tr -d ' ')" = ffd8ff ]
+: > /remote-events
+echo '{"type":"tap","x":0.25,"y":0.5}' | request input 204
+echo '{"type":"key","key":"a"}' | request input 204
+echo '{"type":"text","text":"手机中文"}' | request input 204
+echo '{"op":"write","text":"phone-测试"}' | request clipboard 204
+[ "$(wl-paste -n -t text/plain)" = 'phone-测试' ]
+printf 'from-host' | wl-copy -t text/plain
+sleep .2
+echo '{"op":"read"}' | request clipboard 200
+grep -q 'from-host' /reply
+wait_log /remote-events ' phone_text$' "$probe"
+report phone_events cat /remote-events
+step remote_revoke
+wait_exit "$phone"
+echo "Phone grant revoked"
+kill "$probe"
+wait_exit "$probe"
+# Reverse direction. The native Wayland viewer has no DISPLAY. Observe
+# real server-side X events, including the local escape and reacquisition.
+DISPLAY=:92 xsetroot -solid '#ef2020'
+root=$(DISPLAY=:92 xwininfo -root -int | sed -n 's/^xwininfo: Window id: \([0-9]*\).*/\1/p')
+test -n "$root"
+xctl windowfocus "$root"
+DISPLAY=:92 xev -root -event keyboard -event mouse >/x-events 2>&1 &
+xprobe=$!
+DISPLAY=:92 jwm-remote host --once --key-file /root/test.key --listen 127.0.0.1:45269 \
+    --allow-input --allow-clipboard >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'listening on' "$host"
+jwm-remote connect 127.0.0.1:45269 --viewer-backend wayland-desktop \
+    --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
+wait_title "Control" "Click to control"
+step remote_viewer
+step move
+step client_click
+wait_title Control Grabbed
+step key_a
+step wheel_down
+step remote_release
+step key_b
+step back
+step client_click
+wait_title Control Grabbed
+step key_c
+wait_log /x-events 'keysym 0x63, c' "$xprobe"
+awk '
+    /^(Key|Button)(Press|Release) event,/ { edge=$1 }
+    /state .* (keycode|button)/ { gsub(/,/, "", $4); print edge,$4 }
+' /x-events >/reverse-events
+report reverse_events cat /reverse-events
+printf 'native-viewer-测试' | wl-copy -t text/plain
+i=0
+until [ "$(clip -out -target UTF8_STRING 2>/dev/null || true)" = 'native-viewer-测试' ]; do
+    i=$((i+1))
+    [ "$i" -lt 30 ] || { echo "Native viewer copy failed"; exit 1; }
+    sleep .1
+done
+printf 'x-host-测试' | clip -in -target UTF8_STRING
+i=0
+until [ "$(timeout 2 wl-paste -n -t text/plain 2>/dev/null || true)" = 'x-host-测试' ]; do
+    i=$((i+1))
+    [ "$i" -lt 30 ] || { echo "Native viewer paste failed"; exit 1; }
+    sleep .1
+done
+echo "Native viewer clipboard round trip"
+for label in 'text + images,' 'text,' 'off'; do
+    step remote_restrict
+    wait_log /viewer.log "clipboard restriction confirmed: $label" "$viewer"
+done
+printf 'viewer-private' | wl-copy -t text/plain
+sleep .7
+test "$(clip -out -target UTF8_STRING 2>/dev/null || true)" = 'x-host-测试'
+printf 'host-private' | clip -in -target UTF8_STRING
+sleep .7
+test "$(timeout 2 wl-paste -n -t text/plain 2>/dev/null || true)" = 'viewer-private'
+echo "Native clipboard disabled in both directions"
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait_exit "$host"
+wait "$viewer"
+if grep -q 'cleanup incomplete' /viewer.log; then exit 1; fi
+# The exclusive mode holds a pointer constraint as well as a shortcut
+# inhibitor. Exercise Super+R from the grabbed window, then start a new
+# instance and forward the close request from another process.
+for close in shortcut process; do
+    DISPLAY=:92 jwm-remote host --once --key-file /root/test.key --listen 127.0.0.1:45269 \
+        --allow-input >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'listening on' "$host"
+    toggle_viewer() {
+        jwm-remote connect 127.0.0.1:45269 --viewer-backend wayland-desktop --toggle \
+            --grab-input --key-file /root/test.key
+    }
+    toggle_viewer >/viewer.log 2>&1 &
+    viewer=$!
+    wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
+    wait_title Control 'Click to control'
+    step move
+    step client_click
+    wait_title Control Grabbed
+    if [ "$close" = shortcut ]; then step remote_close; else toggle_viewer; fi
+    wait_exit "$viewer"
+    wait_exit "$host"
+    wait "$viewer"
+    ! grep -q 'cleanup incomplete' /viewer.log || exit 1
+    echo "Native viewer exclusive grab closed by $close"
+done
+kill "$xprobe"
+kill "$xvfb"
+start_share
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+switch_vt
+wait_exit "$host"
+echo "Remote grant revoked on VT switch"
+jwm-tool msg quit
+wait "$wm"

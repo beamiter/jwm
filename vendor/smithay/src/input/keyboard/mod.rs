@@ -857,6 +857,16 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         })
     }
 
+    /// Read the configured seat keymap only while it is also the map
+    /// advertised to clients. A temporary virtual keyboard map is distinct.
+    /// The callback runs under the keymap lock and must not re-enter the seat.
+    #[cfg(feature = "wayland_frontend")]
+    pub fn with_current_keymap<T>(&self, read: impl FnOnce(&KeymapFile, KeymapFileId) -> T) -> Option<T> {
+        let map = self.arc.keymap.lock().unwrap();
+        let id = map.id();
+        (id == *self.arc.active_keymap.read().unwrap()).then(|| read(&map, id))
+    }
+
     #[cfg(feature = "wayland_frontend")]
     #[instrument(parent = &self.arc.span, skip(self, data, keymap))]
     pub(crate) fn change_keymap(

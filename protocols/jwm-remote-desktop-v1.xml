@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="jwm_remote_desktop_v1">
+  <interface name="jwm_remote_desktop_v1" version="1">
+    <description summary="One foreground desktop share on the local JWM seat">
+      A binding gets an immutable output catalog followed by done. The local
+      helper includes each desired output before requesting a single share.
+      The compositor requires a physical confirmation before granting control.
+      Input targets the desktop seat, including the focused application. This
+      is independent of the single-surface protocols and grants no lock-screen
+      access. Stopped is terminal, including for already issued capture sources.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="include_output">
+      <arg name="name" type="string"/>
+    </request>
+    <request name="share">
+      <arg name="flags" type="uint" summary="bit 0 input, bit 1 clipboard, bit 2 system audio"/>
+    </request>
+    <request name="create_source">
+      <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
+      <arg name="name" type="string"/>
+    </request>
+    <request name="motion">
+      <arg name="x" type="int" summary="desktop logical x"/>
+      <arg name="y" type="int" summary="desktop logical y"/>
+    </request>
+    <request name="button">
+      <arg name="button" type="uint" summary="logical desktop button, 4 to 7 encode wheel detents"/>
+      <arg name="pressed" type="uint"/>
+    </request>
+    <request name="key">
+      <arg name="keycode" type="uint" summary="XKB keycode"/>
+      <arg name="pressed" type="uint"/>
+    </request>
+    <request name="release_all"/>
+    <request name="keyboard_state">
+      <description summary="Check the active keymap group and lock state after queued input"/>
+    </request>
+    <request name="commit_text">
+      <description summary="Commit short UTF-8 to a focused, eligible text-input-v3 field"/>
+      <arg name="text" type="array"/>
+    </request>
+    <event name="output">
+      <arg name="name" type="string"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+    <event name="done"/>
+    <event name="keymap">
+      <arg name="fd" type="fd" summary="XKB text v1"/>
+      <arg name="size" type="uint"/>
+    </event>
+    <event name="ready"/>
+    <event name="input_result">
+      <arg name="status" type="uint" summary="0 refused, 1 accepted, 2 keyboard ready with caps lock"/>
+    </event>
+    <event name="stopped">
+      <arg name="reason" type="uint" summary="1 denied, 2 revoked, 3 layout changed, 4 invalid request"/>
+    </event>
+  </interface>
+</protocol>

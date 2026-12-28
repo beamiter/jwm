@@ -6133,7 +6133,7 @@ pub fn validate_escape_key(name: &str) -> RemoteResult<()> {
 }
 
 /// Resolve an X keysym name such as `F12`, `Pause` or `Scroll_Lock`.
-fn escape_keysym_from_name(name: &str) -> RemoteResult<u32> {
+pub(super) fn escape_keysym_from_name(name: &str) -> RemoteResult<u32> {
     let keysym = xkbcommon::xkb::keysym_from_name(name, xkbcommon::xkb::KEYSYM_NO_FLAGS);
     if keysym.raw() == xkbcommon::xkb::keysyms::KEY_NoSymbol {
         return Err(invalid_input(format!(

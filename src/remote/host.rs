@@ -57,7 +57,7 @@ use super::x11_capture::{
     CaptureArea, CaptureImageRecycler, CaptureMode, CaptureOutcome, CaptureSource, CapturedFrame,
     ScalingPolicy, X11Capture, X11CaptureMetrics, validate_capture_area,
 };
-use super::x11_input::{InputArea, InputError, InputInjector};
+use super::x11_input::{DesktopInput, InputArea, InputError};
 use super::x11_keymap::KeymapTable;
 use super::{host_capture::HostCapture, window_capture::WindowCapture};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -2405,13 +2405,13 @@ fn source_label(area: &CaptureArea, monitors: &[super::x11_capture::ActiveMonito
 
 #[derive(Clone)]
 enum SourceGrant {
-    X11(CaptureArea),
+    Area(CaptureArea),
     Wayland,
 }
 
 impl From<CaptureArea> for SourceGrant {
     fn from(area: CaptureArea) -> Self {
-        Self::X11(area)
+        Self::Area(area)
     }
 }
 
@@ -3187,8 +3187,24 @@ fn validate_window_policy(options: &HostOptions) -> RemoteResult<()> {
         )
         .into());
     }
-    if options.wayland_display.is_some() {
-        return Err(invalid_data("--wayland-display requires --wayland-select").into());
+    if options.capture_source == CaptureSource::WaylandDesktop {
+        if !cfg!(feature = "remote-wayland")
+            || !options.once
+            || options.display.is_some()
+            || options.allow_window_resize
+            || matches!(options.capture_area, CaptureArea::Window(_))
+            || options
+                .shared_sources
+                .iter()
+                .any(|area| matches!(area, CaptureArea::Window(_)))
+        {
+            return Err(permission_denied("Wayland desktop sharing requires remote-wayland, --once and desktop output grants only").into());
+        }
+    } else if options.wayland_display.is_some() {
+        return Err(invalid_data(
+            "--wayland-display requires --wayland-select or --wayland-desktop",
+        )
+        .into());
     }
     let window = matches!(options.capture_area, CaptureArea::Window(_));
     if (options.allow_window_resize && !window)
@@ -3213,6 +3229,8 @@ fn validate_window_policy(options: &HostOptions) -> RemoteResult<()> {
 // Only pre-authorized single-instance sources cross the accept-worker boundary.
 // Desktop X11Capture contains thread-affine SHM mappings and stays local.
 enum GrantedCapture {
+    #[cfg(feature = "remote-wayland")]
+    WaylandDesktop(Box<super::wayland_desktop::Desktop>),
     Window(Box<WindowCapture>),
     #[cfg(feature = "remote-wayland")]
     Wayland(Box<super::wayland_capture::WaylandCapture>),
@@ -3222,9 +3240,48 @@ impl GrantedCapture {
         match self {
             Self::Window(capture) => HostCapture::Window(capture),
             #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(capture) => HostCapture::WaylandDesktop(capture),
+            #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => HostCapture::Wayland(capture),
         }
     }
+}
+
+/// Before admission there is no video loop to dispatch the compositor's
+/// stop, lock, VT switch or disconnect. Keep revocation effective even
+/// while a listener or an outbound invitation is waiting for its peer.
+#[cfg(feature = "remote-wayland")]
+fn watch_desktop_grant(
+    capture: &Arc<Mutex<Option<GrantedCapture>>>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let waiting = Arc::downgrade(capture);
+    std::thread::Builder::new()
+        .name("remote-desktop-grant".into())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                {
+                    let Some(grant) = waiting.upgrade() else {
+                        break;
+                    };
+                    let mut slot = grant.lock().unwrap();
+                    let Some(GrantedCapture::WaylandDesktop(desktop)) = slot.as_mut() else {
+                        break;
+                    };
+                    if let Err(err) =
+                        desktop.wait_for_activity_with_wake(Duration::from_millis(80), None)
+                    {
+                        eprintln!("jwm-remote: desktop sharing ended before admission: {err}");
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                // Give an authenticated peer an opportunity to take the
+                // capture. The watcher never owns the lifetime of the host.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })?;
+    Ok(())
 }
 
 pub fn run_host(options: HostOptions) -> RemoteResult<()> {
@@ -3324,7 +3381,28 @@ pub fn run_host_with_media(
     let grants = host_source_grants(&options)?;
     // Bind the instance before announcing readiness, not on viewer arrival.
     // Keep its X connection and pixmap alive throughout the waiting period.
-    let window_capture = if options.wayland_select {
+    let window_capture = if options.capture_source == CaptureSource::WaylandDesktop {
+        #[cfg(feature = "remote-wayland")]
+        {
+            use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, INPUT};
+            let flags = u32::from(options.allow_input) * INPUT
+                | u32::from(options.allow_clipboard) * CLIPBOARD
+                | u32::from(allow_audio) * AUDIO;
+            let areas = grants
+                .iter()
+                .map(|(_, area)| area.clone())
+                .collect::<Vec<_>>();
+            let capture = super::wayland_desktop::Desktop::connect(
+                options.wayland_display.as_deref(),
+                &areas,
+                options.max_width,
+                flags,
+            )?;
+            Some(GrantedCapture::WaylandDesktop(Box::new(capture)))
+        }
+        #[cfg(not(feature = "remote-wayland"))]
+        return Err("Wayland desktop sharing is not compiled".into());
+    } else if options.wayland_select {
         #[cfg(feature = "remote-wayland")]
         {
             let capture = if options.allow_wayland_popup_pointer {
@@ -3367,10 +3445,14 @@ pub fn run_host_with_media(
         }
         None
     };
-    let window_capture = Mutex::new(window_capture);
+    let window_capture = Arc::new(Mutex::new(window_capture));
     let shutdown = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, Arc::clone(&shutdown))?;
     flag::register(SIGTERM, Arc::clone(&shutdown))?;
+    #[cfg(feature = "remote-wayland")]
+    if options.capture_source == CaptureSource::WaylandDesktop {
+        watch_desktop_grant(&window_capture, Arc::clone(&shutdown))?;
+    }
     let session_shutdown = Arc::clone(&shutdown);
     let session_options = Arc::clone(&options);
     let serve = move |peer| {
@@ -4059,24 +4141,26 @@ fn serve_authenticated_with_video_policy(
         .stream
         .negotiate_file_limit(options.clipboard_file_limit);
     let files_enabled = clipboard_policy.0 & 4 != 0 && file_limit > 0;
-    let capture_result =
-        if options.wayland_select || matches!(options.capture_area, CaptureArea::Window(_)) {
-            window_capture
-                .lock()
-                .unwrap()
-                .take()
-                .map(GrantedCapture::into_capture)
-                .ok_or_else(|| permission_denied("window instance grant already consumed").into())
-        } else {
-            X11Capture::connect(
-                options.display.as_deref(),
-                options.capture_source,
-                options.max_width,
-                options.capture_area.clone(),
-                options.scaling,
-            )
-            .map(|capture| HostCapture::Desktop(Box::new(capture)))
-        };
+    let capture_result = if options.wayland_select
+        || options.capture_source == CaptureSource::WaylandDesktop
+        || matches!(options.capture_area, CaptureArea::Window(_))
+    {
+        window_capture
+            .lock()
+            .unwrap()
+            .take()
+            .map(GrantedCapture::into_capture)
+            .ok_or_else(|| permission_denied("window instance grant already consumed").into())
+    } else {
+        X11Capture::connect(
+            options.display.as_deref(),
+            options.capture_source,
+            options.max_width,
+            options.capture_area.clone(),
+            options.scaling,
+        )
+        .map(|capture| HostCapture::Desktop(Box::new(capture)))
+    };
     let mut capture = match capture_result {
         Ok(capture) => capture,
         Err(error) => {
@@ -4095,7 +4179,8 @@ fn serve_authenticated_with_video_policy(
     }
     let mut negotiated_stream = hello.stream;
     negotiated_stream.audio &= allow_audio;
-    let desktop = matches!(&capture, HostCapture::Desktop(_));
+    let x11_desktop = matches!(&capture, HostCapture::Desktop(_));
+    let desktop = x11_desktop || options.capture_source == CaptureSource::WaylandDesktop;
     let offered = hello.stream.codec;
     negotiated_stream.frame_limits = frame_limits;
     negotiated_stream.scroll_copy = hello.stream.negotiate_scroll_copy(options.scroll_copy);
@@ -4288,7 +4373,7 @@ fn serve_authenticated_with_video_policy(
     let mut keyboard_enabled = false;
     let mut verified_keymap = None;
     let injector = if options.allow_input && hello.request_input {
-        match InputInjector::connect(options.display.as_deref()) {
+        match capture.input(options.display.as_deref()) {
             Ok(injector) => {
                 match injector.keymap() {
                     Ok(host_keymap) => match hello.keymap.negotiate_host(&host_keymap) {
@@ -4297,20 +4382,20 @@ fn serve_authenticated_with_video_policy(
                             verified_keymap = Some(shared);
                         }
                         Err(mismatch) => eprintln!(
-                            "jwm-remote: peer X11 keymap differs ({mismatch}); keyboard disabled, \
+                            "jwm-remote: peer desktop keymap differs ({mismatch}); keyboard disabled, \
                              pointer remains enabled"
                         ),
                     },
                     Err(error) => {
                         eprintln!(
-                            "jwm-remote: could not verify the host X11 keymap; keyboard disabled: {error}"
+                            "jwm-remote: could not verify the host desktop keymap; keyboard disabled: {error}"
                         );
                     }
                 }
                 Some(injector)
             }
             Err(error) => {
-                eprintln!("jwm-remote: XTEST input unavailable; continuing view-only: {error}");
+                eprintln!("jwm-remote: desktop input unavailable; continuing view-only: {error}");
                 None
             }
         }
@@ -4318,14 +4403,27 @@ fn serve_authenticated_with_video_policy(
         None
     };
     let pointer_enabled = injector.is_some();
-    // Clipboard sharing needs its own X connection and threads; the watcher
+    // Clipboard sharing needs its own display connection and threads; the watcher
     // must not be able to delay a frame, and a conversion blocks until the
     // current selection owner answers. The host does not push what was
     // already copied here: the viewer's clipboard is the one shared on
     // connect, so the two machines do not swap clipboards.
     let (mut clipboard_sync, clipboard_inbox, clipboard_outbox) = if clipboard_enabled {
-        match ClipboardSync::start(
-            options.display.as_deref(),
+        let target = match &capture {
+            HostCapture::Desktop(_) => {
+                crate::backend::clipboard_x11::ClipboardTarget::x11(options.display.as_deref())
+            }
+            #[cfg(feature = "remote-wayland")]
+            HostCapture::WaylandDesktop(c) => c
+                .clipboard_target(options.wayland_display.as_deref())
+                .map_err(|error| {
+                    decline_session(&mut writer, clipboard_refusal());
+                    host_clipboard_start_failed(error.to_string())
+                })?,
+            _ => return Err(permission_denied("clipboard needs a desktop grant").into()),
+        };
+        match ClipboardSync::start_on(
+            target,
             SyncOptions {
                 send: clipboard_policy.1 & 2 != 0,
                 receive: clipboard_policy.1 & 1 != 0,
@@ -4379,7 +4477,7 @@ fn serve_authenticated_with_video_policy(
                 .collect(),
             None => host_source_grants(options)?
                 .into_iter()
-                .map(|(id, area)| (id, SourceGrant::X11(area)))
+                .map(|(id, area)| (id, SourceGrant::Area(area)))
                 .collect::<Vec<_>>(),
         };
         // Descriptive text only. Source selection still uses the immutable
@@ -4387,9 +4485,9 @@ fn serve_authenticated_with_video_policy(
         let monitors = if grants.len() > 1
             && grants
                 .iter()
-                .any(|(_, grant)| matches!(grant, SourceGrant::X11(CaptureArea::Monitor(_))))
+                .any(|(_, grant)| matches!(grant, SourceGrant::Area(CaptureArea::Monitor(_))))
         {
-            super::x11_capture::active_monitors(options.display.as_deref()).unwrap_or_default()
+            capture.monitors(options.display.as_deref())
         } else {
             Vec::new()
         };
@@ -4407,7 +4505,7 @@ fn serve_authenticated_with_video_policy(
                             "Authorized Wayland surface".into()
                         }
                         SourceGrant::Wayland => format!("Authorized Wayland window {}", id.0),
-                        SourceGrant::X11(area) => source_label(area, &monitors),
+                        SourceGrant::Area(area) => source_label(area, &monitors),
                     },
                 })
                 .collect(),
@@ -4422,7 +4520,7 @@ fn serve_authenticated_with_video_policy(
             // switchable or view-only grant must never acquire that power.
             if pointer_enabled
                 && files_enabled
-                && desktop
+                && x11_desktop
                 && options.capture_area == CaptureArea::Root
                 && options.shared_sources.is_empty()
                 && super::x11_drag::enabled()
@@ -4908,6 +5006,11 @@ impl LocalRuntimeFailure {
     /// Only actual X11 transport/reply failures establish backend loss.
     fn input(source: InputError) -> super::RemoteError {
         match source {
+            #[cfg(feature = "remote-wayland")]
+            source @ InputError::Wayland(_) => Box::new(Self {
+                close: RuntimeClose::InputUnavailable,
+                source: source.into(),
+            }),
             source @ (InputError::Connection(_) | InputError::Reply(_)) => Box::new(Self {
                 close: RuntimeClose::InputUnavailable,
                 source: source.into(),
@@ -5022,6 +5125,15 @@ fn capture_stop_notice(
     first_stop: &FirstStop,
 ) -> Option<RuntimeClose> {
     if let Err(error) = result {
+        #[cfg(feature = "remote-wayland")]
+        if error
+            .downcast_ref::<LocalRuntimeFailure>()
+            .is_some_and(|e| e.source.is::<super::wayland_desktop::Stopped>())
+        {
+            return first_stop.record(StopCause::Graceful).then(|| {
+                SessionClose::new(SessionCloseCode::HostStopping, HOST_STOPPING_REASON).into()
+            });
+        }
         // The loop also carries mailbox, source-state and transport errors.
         // Only tagged backend operations can claim CaptureUnavailable.
         return first_stop
@@ -5719,7 +5831,7 @@ fn stream_frames(
                 // Input was released before this request became visible.
                 // A failed install closes the session, never restores old pixels.
                 match grant {
-                    SourceGrant::X11(area) => capture.switch_area(area),
+                    SourceGrant::Area(area) => capture.switch_area(area),
                     SourceGrant::Wayland => capture.switch_wayland_source(version.source),
                 }
                 .map_err(LocalRuntimeFailure::capture)?;
@@ -7809,7 +7921,7 @@ fn print_host_telemetry(
 
 fn receive_input_scoped(
     mut reader: SessionReader<TcpStream>,
-    mut injector: Option<InputInjector>,
+    mut injector: Option<DesktopInput>,
     input_area: InputArea,
     keyboard_enabled: bool,
     verified_keymap: Option<KeymapTable>,
@@ -7839,7 +7951,7 @@ fn receive_input_scoped(
             // must not extend a held key to the eight-second socket timeout.
             let held_deadline = injector
                 .as_ref()
-                .is_some_and(InputInjector::has_pressed)
+                .is_some_and(DesktopInput::has_pressed)
                 .then(|| Instant::now() + HELD_INPUT_SILENCE_TIMEOUT);
             if held_deadline.is_some()
                 && !wait_readable(reader.get_ref(), HELD_INPUT_SILENCE_TIMEOUT)?
@@ -7867,7 +7979,7 @@ fn receive_input_scoped(
                 refresh_input_geometry(&mut input_geometry, geometry, || {
                     injector
                         .as_mut()
-                        .map_or(Ok(()), InputInjector::release_all)
+                        .map_or(Ok(()), DesktopInput::release_all)
                         .map_err(LocalRuntimeFailure::input)
                 })?;
             }
@@ -8435,7 +8547,7 @@ fn receive_input_scoped(
         |injector| {
             injector
                 .as_mut()
-                .map_or(Ok(()), InputInjector::release_all)
+                .map_or(Ok(()), DesktopInput::release_all)
                 .map_err(Into::into)
         },
     );
@@ -8466,7 +8578,7 @@ impl InputExit {
 
 /// Stop producers before release work, and finish both the explicit release
 /// and injector destruction before returning a report to the outer wrapper.
-/// InputInjector::Drop retries release_all, so moving notification into this
+/// DesktopInput::Drop retries release_all, so moving notification into this
 /// helper before drop would put a socket write ahead of held-input cleanup.
 fn finalize_input<I>(
     session_result: RemoteResult<()>,
@@ -8529,7 +8641,7 @@ fn read_input_record(
 }
 
 fn verify_injector_keymap(
-    injector: &mut InputInjector,
+    injector: &mut DesktopInput,
     verified_keymap: Option<&KeymapTable>,
 ) -> RemoteResult<()> {
     let changed = injector
@@ -11103,6 +11215,37 @@ mod tests {
                 _ => denied.allow_wayland_scroll = true,
             }
             assert!(validate_window_policy(&denied).is_err(), "case {case}");
+        }
+    }
+    #[test]
+    fn native_desktop_never_enlarges_a_window_grant_or_a_persistent_host() {
+        let mut options = test_host_source_options();
+        options.capture_source = CaptureSource::WaylandDesktop;
+        options.capture_area = CaptureArea::Root;
+        options.wayland_display = Some("wayland-test".into());
+        options.allow_input = true;
+        options.allow_clipboard = true;
+        assert_eq!(
+            validate_window_policy(&options).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        for case in 0..9 {
+            let mut denied = options.clone();
+            match case {
+                0 => denied.wayland_select = true,
+                1 => denied.display = Some(":0".into()),
+                2 => denied.allow_window_resize = true,
+                3 => denied.allow_wayland_keyboard = true,
+                4 => denied.allow_wayland_pointer = true,
+                5 => denied.once = false,
+                6 => denied.capture_area = CaptureArea::Window(7),
+                7 => denied.shared_sources.push(CaptureArea::Window(7)),
+                _ => denied.wayland_popups = true,
+            }
+            assert!(
+                validate_window_policy(&denied).is_err(),
+                "desktop case {case}"
+            );
         }
     }
     #[test]

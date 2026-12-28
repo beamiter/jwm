@@ -9,6 +9,8 @@ use crate::backend::wayland_udev::color_management::ParametricParams;
 use crate::backend::wayland_udev::color_pipeline::ColorTransform;
 use crate::sync_ext::MutexExt;
 
+#[path = "desktop_input.rs"]
+mod desktop_input;
 #[path = "../fbo_presentation.rs"]
 pub(crate) mod fbo_presentation;
 #[path = "keyboard_input.rs"]
@@ -4441,7 +4443,7 @@ impl BackendDiagnostics for UdevBackend {
                     .filter(|pending| {
                         matches!(
                             &pending.source,
-                            crate::backend::wayland_udev::image_copy_capture::CaptureSource::Output(_)
+                            crate::backend::wayland_udev::image_copy_capture::CaptureSource::Output(..)
                         )
                     })
                     .count();
@@ -7273,6 +7275,14 @@ impl Backend for UdevBackend {
         loop {
             // Apply revocation before draining queued output/gamma requests.
             self.suspend_pending_kms();
+            super::remote_desktop::check(&mut self.state);
+            if !self.state.any_output_locked()
+                && let Some(compositor) = self.compositor.as_mut()
+                && let Some(notice) = self.state.remote_desktop.notice.take()
+            {
+                compositor.push_status_toast(&mut self.state.remote_desktop.notice_slot, notice);
+                self.request_render();
+            }
             let mut handled_any = false;
             loop {
                 let next = { self.pending_events.lock_safe().pop_front() };
@@ -7420,6 +7430,13 @@ impl Backend for UdevBackend {
                     None => {
                         let resumed = self.physical_input.borrow_mut().resume(&mut self.state);
                         if !resumed {
+                            if self
+                                .physical_input
+                                .borrow_mut()
+                                .resume_desktop(&mut self.state)
+                            {
+                                continue;
+                            }
                             break;
                         }
                         // A deferred physical chord can also request a VT.

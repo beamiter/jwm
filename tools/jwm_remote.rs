@@ -257,7 +257,7 @@ enum Command {
         #[command(subcommand)]
         action: phone::terminal::Action,
     },
-    /// Share this X11 desktop with phone browsers over HTTPS.
+    /// Share this JWM desktop with phone browsers over HTTPS.
     Phone(phone::PhoneArgs),
     /// Manage paired browsers and automatic access after JWM X11 login.
     PhoneAccess {
@@ -507,7 +507,7 @@ enum Command {
         #[arg(long, default_value = "auto", value_parser = parse_scaling)]
         scaling: ScalingPolicy,
 
-        /// Share one RandR monitor instead of the whole root, by name.
+        /// Share one named monitor on X11 or JWM Wayland.
         ///
         /// The root spans every monitor, so on a dual 1920x1080 desk it is
         /// 3840x1080 and each display arrives at less than half the requested
@@ -515,7 +515,7 @@ enum Command {
         #[arg(long, value_name = "NAME", conflicts_with = "region", value_parser = parse_monitor)]
         monitor: Option<String>,
 
-        /// Share every active X11 monitor separately and the combined desktop.
+        /// Share every active monitor separately and the combined desktop.
         /// Starts on the primary display unless --monitor specifies another.
         /// Discovers the displays each time the host starts.
         #[arg(long, conflicts_with_all = ["window", "region", "share_monitor", "share_region", "share_root", "wayland_select"])]
@@ -547,9 +547,20 @@ enum Command {
         #[arg(long, requires_all = ["window", "once"])]
         allow_window_resize: bool,
 
+        /// Share the JWM Wayland desktop for one session. Control, copies
+        /// and sound require confirmation on the local physical keyboard.
+        #[arg(long, requires = "once", group = "native_host_source", conflicts_with_all = [
+            "display", "window", "capture_source", "wayland_select", "allow_window_resize",
+            "wayland_resize_follow", "wayland_popups", "allow_wayland_keyboard", "allow_wayland_pointer",
+            "allow_wayland_control", "allow_wayland_gestures", "allow_resumable_control",
+            "max_wayland_control_duration", "allow_wayland_text", "allow_wayland_popup_pointer",
+            "allow_wayland_scroll", "allow_wayland_horizontal_scroll",
+        ])]
+        wayland_desktop: bool,
+
         /// Select live Wayland windows locally on one persistent connection.
         /// Plain view-only accepts comma-separated indices. Scoped modes take one index.
-        #[arg(long, requires = "once", conflicts_with_all = ["display", "window", "monitor", "region", "share_monitor", "share_region", "share_root", "allow_input", "allow_clipboard", "allow_window_resize", "key_stdin", "capture_source"])]
+        #[arg(long, requires = "once", group = "native_host_source", conflicts_with_all = ["display", "window", "monitor", "region", "share_monitor", "share_region", "share_root", "allow_input", "allow_clipboard", "allow_window_resize", "key_stdin", "capture_source"])]
         wayland_select: bool,
 
         /// Keep a read-only selected Wayland source when the application changes size.
@@ -617,7 +628,7 @@ enum Command {
         allow_wayland_horizontal_scroll: bool,
 
         /// Native Wayland socket for local selection (defaults to WAYLAND_DISPLAY).
-        #[arg(long, value_name = "SOCKET", requires = "wayland_select")]
+        #[arg(long, value_name = "SOCKET", requires = "native_host_source")]
         wayland_display: Option<String>,
 
         /// Share the clipboard with the authenticated peer, both directions:
@@ -705,7 +716,7 @@ enum Command {
         #[arg(long, conflicts_with = "view_only")]
         grab_input: bool,
 
-        /// X11: leave the remote image to release input. Choose whether hovering or clicking acquires it.
+        /// Leave the remote image to release input. Choose whether hovering or clicking acquires it.
         #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "hover", requires = "grab_input", conflicts_with = "view_only")]
         seamless_input: Option<SeamlessInput>,
 
@@ -718,7 +729,7 @@ enum Command {
         #[arg(long)]
         clipboard: bool,
 
-        /// X11 only. Paste new remote copies locally without sharing this
+        /// Paste new remote copies locally without sharing this
         /// computer's clipboard. Defaults to text-images. Use =text for text
         /// only, =all to include files. The host must grant clipboard access.
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard", "clipboard_mode", "clipboard_direction"])]
@@ -781,7 +792,8 @@ enum Command {
         #[arg(long)]
         stats_json: bool,
 
-        /// Local backend; Wayland requires an explicit read-only or scoped input mode.
+        /// Local backend: x11, wayland for an explicit scoped mode or view-only,
+        /// or wayland-desktop for full desktop sessions (use --view-only to just watch).
         #[arg(long, default_value_t=ViewerBackend::X11, requires_if("wayland", "native_viewer_mode"))]
         viewer_backend: ViewerBackend,
 
@@ -807,7 +819,7 @@ enum Command {
         #[arg(long)]
         jpeg: bool,
 
-        /// Open or close this endpoint's X11 viewer. Super+R also closes it while it holds input.
+        /// Open or close this endpoint's desktop viewer. Super+R also closes it while it holds input.
         #[arg(long)]
         toggle: bool,
 
@@ -905,7 +917,7 @@ enum Command {
         #[arg(long, conflicts_with = "view_only")]
         grab_input: bool,
 
-        /// X11: leave the remote image to release input. Choose whether hovering or clicking acquires it.
+        /// Release input on leaving the remote image. Choose hover or click to acquire it.
         #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "hover", requires = "grab_input", conflicts_with = "view_only")]
         seamless_input: Option<SeamlessInput>,
 
@@ -922,7 +934,7 @@ enum Command {
         #[arg(long)]
         clipboard: bool,
 
-        /// X11 only. Paste new remote copies locally without sharing this
+        /// Paste new remote copies locally without sharing this
         /// computer's clipboard. Defaults to text-images. Use =text for text
         /// only, =all to include files. The host must grant clipboard access.
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard", "clipboard_mode", "clipboard_direction", "resize_source", "follow_source_size", "wayland_keyboard", "wayland_pointer", "wayland_control", "wayland_text_stdin", "wayland_popup_pointer", "static_lossless"])]
@@ -1192,7 +1204,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
-            if viewer_backend == ViewerBackend::Wayland || viewer_wayland_display.is_some() {
+            if viewer_backend != ViewerBackend::X11 || viewer_wayland_display.is_some() {
                 return Err(profile_error(
                     "native Wayland viewer selection cannot be saved in a profile",
                 )
@@ -1906,6 +1918,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             allow_lan,
             allow_input,
             allow_window_resize,
+            wayland_desktop,
             wayland_select,
             wayland_resize_follow,
             wayland_popups,
@@ -1942,7 +1955,12 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             } else {
                 KeySource::File(relay.desktop_key(key_file, Role::Host)?)
             };
-            let display = if wayland_select {
+            let capture_source = if wayland_desktop {
+                CaptureSource::WaylandDesktop
+            } else {
+                capture_source
+            };
+            let display = if wayland_select || wayland_desktop {
                 None
             } else {
                 resolve_host_display(display)?
@@ -1963,7 +1981,11 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 (None, None, None) => CaptureArea::Root,
             };
             let shared_sources = if share_all_monitors {
-                let monitors = active_monitors(display.as_deref())?;
+                let monitors = if wayland_desktop {
+                    desktop_monitors(true, wayland_display.as_deref())?
+                } else {
+                    active_monitors(display.as_deref())?
+                };
                 let (initial, others) = all_monitor_grants(
                     &capture_area,
                     monitors.into_iter().map(|m| m.name).collect(),
@@ -2128,6 +2150,27 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
     }
 }
 
+fn wayland_session() -> bool {
+    match std::env::var("XDG_SESSION_TYPE") {
+        Ok(s) if s.eq_ignore_ascii_case("wayland") => true,
+        Ok(s) if s.eq_ignore_ascii_case("x11") => false,
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()),
+    }
+}
+
+fn desktop_monitors(
+    wayland: bool,
+    display: Option<&str>,
+) -> RemoteResult<Vec<jwm::remote::x11_capture::ActiveMonitor>> {
+    if wayland {
+        #[cfg(feature = "remote-wayland")]
+        return jwm::remote::wayland_desktop::active_monitors(display);
+        #[cfg(not(feature = "remote-wayland"))]
+        return Err("Install jwm-remote with remote-wayland to share JWM Wayland outputs.".into());
+    }
+    active_monitors(display)
+}
+
 fn all_monitor_grants(
     initial: &CaptureArea,
     mut names: Vec<String>,
@@ -2241,7 +2284,7 @@ fn run_doctor(
                 true
             }
         }
-        ViewerBackend::Wayland => {
+        ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => {
             use std::os::unix::fs::FileTypeExt;
             match capabilities::viewer_wayland_socket(wayland_display.as_deref()) {
                 Ok(path) => {
@@ -2249,10 +2292,22 @@ fn run_doctor(
                         .metadata()
                         .is_ok_and(|info| info.file_type().is_socket());
                     println!("Wayland socket: {path:?}; exists={exists} (not opened)");
-                    println!(
-                        "Native viewer: view-only or one scoped keyboard, pointer, control, text or popup mode"
-                    );
-                    println!("Wayland capture scope: one selected surface with JPEG tiles");
+                    if backend == ViewerBackend::WaylandDesktop {
+                        println!(
+                            "Native Wayland desktop viewer: keyboard, mouse, display switching and optional clipboard"
+                        );
+                        println!(
+                            "Host: jwm-remote host --wayland-desktop --once on JWM wayland-udev"
+                        );
+                        println!(
+                            "Control, clipboard and audio need confirmation on the local desktop."
+                        );
+                    } else {
+                        println!(
+                            "Native viewer: view-only or one scoped keyboard, pointer, control, text or popup mode"
+                        );
+                        println!("Wayland capture scope: one selected surface with JPEG tiles");
+                    }
                     if capabilities::HARDWARE_VIDEO {
                         println!(
                             "Wayland GPU capture can use H.264 for a fixed view-only surface. \
@@ -2647,7 +2702,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_is_an_explicit_direct_x11_action() {
+    fn toggle_is_an_explicit_desktop_viewer_action() {
         let arguments = [
             "jwm-remote",
             "connect",
@@ -2691,7 +2746,7 @@ mod tests {
             connect_options(native)
                 .unwrap_err()
                 .to_string()
-                .contains("--toggle requires the X11 viewer")
+                .contains("--toggle requires a desktop viewer")
         );
     }
 
@@ -4744,6 +4799,52 @@ mod wayland_source_cli_tests {
         }
     }
     #[test]
+    fn native_desktop_explicitly_selects_output_permissions_and_excludes_window_grants() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["jwm-remote", "host", "--wayland-desktop"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        let Command::Host {
+            wayland_desktop: true,
+            wayland_select: false,
+            allow_input: false,
+            allow_clipboard: false,
+            allow_audio: false,
+            ..
+        } = parse(&["--once"]).unwrap().command
+        else {
+            panic!("desktop grants must default to view only")
+        };
+        assert!(
+            parse(&[
+                "--once",
+                "--wayland-display=wayland-local",
+                "--allow-input",
+                "--allow-clipboard",
+                "--allow-audio",
+                "--monitor=DP-2",
+                "--share-all-monitors"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--once", "--region=800x600+0+0", "--share-monitor=HDMI-A-1"]).is_ok());
+        for denied in [
+            "--wayland-select",
+            "--window=12",
+            "--display=:78",
+            "--capture-source=overlay",
+            "--allow-wayland-control",
+            "--allow-window-resize",
+        ] {
+            assert!(parse(&["--once", denied]).is_err(), "{denied}");
+        }
+    }
+
+    #[test]
     fn wayland_selection_is_local_single_use_and_has_no_x11_permissions() {
         assert!(Cli::try_parse_from(["jwm-remote", "host", "--wayland-select", "--once"]).is_ok());
         assert!(Cli::try_parse_from(["jwm-remote", "host", "--wayland-select"]).is_err());
@@ -5963,8 +6064,8 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         clipboard_direction,
         receive_clipboard,
     );
-    if toggle && viewer_backend != ViewerBackend::X11 {
-        return Err(profile_error("--toggle requires the X11 viewer").into());
+    if toggle && viewer_backend == ViewerBackend::Wayland {
+        return Err(profile_error("--toggle requires a desktop viewer").into());
     }
     validate_control_lossless_cli(
         static_lossless,

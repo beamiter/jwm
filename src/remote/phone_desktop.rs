@@ -1,4 +1,4 @@
-//! X11 capture and bounded touch input for paired browsers.
+//! Desktop capture and bounded touch input for paired browsers.
 //!
 //! The host chooses the display and area. Phone coordinates are relative
 //! to the visible image, never root pixels or X11 keycodes.
@@ -6,6 +6,7 @@
 use super::RemoteResult;
 use super::downscale::CpuScaler;
 use super::frame::BoundedPayloadWriter;
+use super::host_capture::HostCapture;
 use super::protocol::MAX_PAYLOAD_LEN;
 use super::x11_capture::{
     ActiveMonitor, CaptureArea, CaptureImageRecycler, CaptureOutcome, CaptureRegion, CaptureSource,
@@ -168,8 +169,8 @@ pub enum PhoneInput {
 /// Owned by the foreground sharing session. View-only sessions never open
 /// an injector or need XTEST support.
 pub struct PhoneDesktop {
-    capture: X11Capture,
-    control: Option<Control>,
+    capture: HostCapture,
+    control: Option<PhoneControl>,
     source: Option<(u16, u16)>,
     previous: Option<CapturedFrame>,
     views: PhoneViews,
@@ -177,6 +178,12 @@ pub struct PhoneDesktop {
     revision: u64,
     video: Option<Arc<image::RgbImage>>,
     scaler: CpuScaler,
+}
+
+enum PhoneControl {
+    X11(Box<Control>),
+    #[cfg(feature = "remote-wayland")]
+    Wayland(super::x11_input::DesktopInput),
 }
 
 struct Control {
@@ -213,7 +220,38 @@ impl PhoneDesktop {
         } else {
             None
         };
-        Ok(Self {
+        Ok(Self::new(
+            HostCapture::Desktop(Box::new(capture)),
+            control.map(|c| PhoneControl::X11(Box::new(c))),
+        ))
+    }
+
+    /// A foreground phone share is bound to the same approved compositor,
+    /// monitor selection and lock/VT lifecycle as desktop-to-desktop sharing.
+    #[cfg(feature = "remote-wayland")]
+    pub fn connect_wayland(
+        monitor: Option<&str>,
+        allow_input: bool,
+        clipboard: bool,
+        audio: bool,
+    ) -> RemoteResult<Self> {
+        use crate::remote_desktop_protocol::{AUDIO, CLIPBOARD, INPUT};
+        let area = monitor.map_or(CaptureArea::Root, |name| CaptureArea::Monitor(name.into()));
+        let flags = u32::from(allow_input) * INPUT
+            | u32::from(clipboard) * CLIPBOARD
+            | u32::from(audio) * AUDIO;
+        let capture = super::wayland_desktop::Desktop::connect(None, &[area], DETAIL_WIDTH, flags)?;
+        let control = allow_input
+            .then(|| capture.input().map(PhoneControl::Wayland))
+            .transpose()?;
+        Ok(Self::new(
+            HostCapture::WaylandDesktop(Box::new(capture)),
+            control,
+        ))
+    }
+
+    fn new(capture: HostCapture, control: Option<PhoneControl>) -> Self {
+        Self {
             capture,
             control,
             source: None,
@@ -223,13 +261,50 @@ impl PhoneDesktop {
             revision: 0,
             video: None,
             scaler: CpuScaler::default(),
-        })
+        }
+    }
+
+    /// Keep local revocation responsive while a QR code is displayed and no
+    /// browser is asking for frames.
+    pub fn check_live(&mut self) -> RemoteResult<()> {
+        #[cfg(feature = "remote-wayland")]
+        if let HostCapture::WaylandDesktop(c) = &mut self.capture {
+            c.check_live()?;
+        }
+        Ok(())
+    }
+
+    pub fn clipboard(&self) -> PhoneClipboard {
+        #[cfg(feature = "remote-wayland")]
+        if let HostCapture::WaylandDesktop(c) = &self.capture {
+            return PhoneClipboard::wayland(c.connection().clone());
+        }
+        PhoneClipboard::default()
+    }
+
+    pub fn wayland_peer(&self) -> Option<u32> {
+        #[cfg(feature = "remote-wayland")]
+        if let HostCapture::WaylandDesktop(c) = &self.capture {
+            use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+            return u32::try_from(
+                getsockopt(&c.connection().backend().poll_fd(), PeerCredentials)
+                    .ok()?
+                    .pid(),
+            )
+            .ok();
+        }
+        None
     }
 
     /// Omit the selector on scoped shares, single screens and X servers
     /// without usable RandR monitor metadata.
     pub fn layout(&self) -> Option<PhoneLayout> {
-        let (width, height, monitors) = self.capture.monitor_layout().ok()?;
+        let (width, height, monitors) = match &self.capture {
+            HostCapture::Desktop(c) => c.monitor_layout().ok()?,
+            #[cfg(feature = "remote-wayland")]
+            HostCapture::WaylandDesktop(c) => c.monitor_layout()?,
+            _ => return None,
+        };
         PhoneLayout::new(width, height, monitors)
     }
 
@@ -343,7 +418,14 @@ impl PhoneDesktop {
         let size = self
             .source
             .ok_or("wait for a desktop frame before sending input")?;
-        let result = control.send(input, size, self.capture.input_area(), recheck);
+        let area = self.capture.input_area();
+        let result = match control {
+            PhoneControl::X11(c) => c.send(input, size, area, recheck),
+            #[cfg(feature = "remote-wayland")]
+            PhoneControl::Wayland(injector) => {
+                send_wayland(&mut self.capture, injector, input, size, area, recheck)
+            }
+        };
         if result.is_err() {
             // A rejected motion or a failed XTEST flush must not leave the
             // previous drag active. InputInjector also unwinds on drop.
@@ -360,19 +442,79 @@ impl PhoneDesktop {
         let size = self
             .source
             .ok_or("wait for a desktop frame before sending input")?;
-        control.check_modifiers()?;
-        control.check_area(size, self.capture.input_area())
+        match control {
+            PhoneControl::X11(c) => {
+                c.check_modifiers()?;
+                c.check_area(size, self.capture.input_area())
+            }
+            #[cfg(feature = "remote-wayland")]
+            PhoneControl::Wayland(_) => {
+                let HostCapture::WaylandDesktop(c) = &mut self.capture else {
+                    return Err("invalid desktop grant".into());
+                };
+                c.keyboard()?;
+                Ok(())
+            }
+        }
     }
 
     /// Call when the browser disconnects, is suspended or its input lease expires.
     pub fn release(&mut self) -> RemoteResult<()> {
-        if let Some(control) = &mut self.control
-            && control.injector.has_pressed()
-        {
-            control.injector.release_all()?;
+        match &mut self.control {
+            Some(PhoneControl::X11(c)) if c.injector.has_pressed() => c.injector.release_all()?,
+            #[cfg(feature = "remote-wayland")]
+            Some(PhoneControl::Wayland(injector)) => injector.release_all()?,
+            _ => {}
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "remote-wayland")]
+fn send_wayland(
+    capture: &mut HostCapture,
+    injector: &mut super::x11_input::DesktopInput,
+    input: PhoneInput,
+    size: (u16, u16),
+    area: InputArea,
+    mut recheck: impl FnMut() -> bool,
+) -> RemoteResult<()> {
+    let HostCapture::WaylandDesktop(c) = capture else {
+        return Err("invalid desktop grant".into());
+    };
+    if area.size != Some(size) {
+        return Err("Wayland desktop size changed".into());
+    }
+    let events = match input {
+        PhoneInput::Text { text } if !text.is_ascii() => {
+            if !recheck() {
+                return Err("phone input interrupted".into());
+            }
+            return c.commit_text(&text);
+        }
+        PhoneInput::Key { key } => {
+            let (map, caps) = c.keyboard()?;
+            if let Some(shortcut) = shortcut(&key) {
+                shortcut_events(shortcut, 8, 4, &map.symbols, &map.modifiers)
+            } else {
+                key_events(
+                    keysym(&key).ok_or("unsupported phone key")?,
+                    8,
+                    4,
+                    &map.symbols,
+                    caps,
+                )
+            }
+            .ok_or("key unavailable in the host keyboard map")?
+        }
+        PhoneInput::Text { text } => {
+            let (map, caps) = c.keyboard()?;
+            text_events(&text, 8, 4, &map.symbols, caps).ok_or("unsupported phone text")?
+        }
+        other => pointer_events(other, size)?,
+    };
+    injector.inject_batch(&events, area)?;
+    Ok(())
 }
 
 // The encoder can keep reading an older revision. Reuse the session's private

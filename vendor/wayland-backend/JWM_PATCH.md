@@ -63,3 +63,13 @@ same production module by path. It does not disable or claim to run the
 upstream unpublished scanner-dependent test suite. The application also has
 an owned-display reentrant-global regression for CI; neither suite is evidence
 of execution until its actual test result is recorded.
+
+## Client disconnection during resource teardown
+
+The system server can retire the client before destroying its individual
+resources. A destructor can still ask a live sibling to send an event with
+an object argument on the departing connection. Both object and new-id
+events now return InvalidId when the client lookup fails, releasing any
+array arguments already converted. Live objects still require matching
+clients and interfaces. The remote virtual KMS test closes a focused text
+client and its input method together, then checks for a normal JWM exit.

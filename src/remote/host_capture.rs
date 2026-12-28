@@ -12,12 +12,35 @@ use std::time::{Duration, Instant};
 
 pub(super) enum HostCapture {
     Desktop(Box<X11Capture>),
+    #[cfg(feature = "remote-wayland")]
+    WaylandDesktop(Box<super::wayland_desktop::Desktop>),
     Window(Box<WindowCapture>),
     #[cfg(feature = "remote-wayland")]
     Wayland(Box<super::wayland_capture::WaylandCapture>),
 }
 
 impl HostCapture {
+    pub(super) fn input(
+        &self,
+        display: Option<&str>,
+    ) -> RemoteResult<super::x11_input::DesktopInput> {
+        match self {
+            Self::Desktop(_) => super::x11_input::DesktopInput::x11(display),
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.input(),
+            _ => Err("desktop input requires an explicit desktop grant".into()),
+        }
+    }
+
+    pub(super) fn monitors(&self, display: Option<&str>) -> Vec<super::x11_capture::ActiveMonitor> {
+        match self {
+            Self::Desktop(_) => super::x11_capture::active_monitors(display).unwrap_or_default(),
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.monitors().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn enable_control(
         &mut self,
         scroll_enabled: bool,
@@ -291,6 +314,8 @@ impl HostCapture {
         target: (u16, u16),
     ) -> RemoteResult<(u16, u16)> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => Err("native resize requires a single window".into()),
             Self::Window(c) => c.request_native_resize(expected, target),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => Err(std::io::Error::other("Wayland source is read-only").into()),
@@ -302,6 +327,8 @@ impl HostCapture {
 
     pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.frame(),
             Self::Desktop(c) => c.frame(),
             Self::Window(c) => c.frame(),
             #[cfg(feature = "remote-wayland")]
@@ -310,6 +337,8 @@ impl HostCapture {
     }
     pub(super) fn enable_capture_metrics(&mut self) {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.measure = true,
             Self::Desktop(capture) => capture.enable_capture_metrics(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.enable_capture_metrics(),
@@ -324,6 +353,8 @@ impl HostCapture {
         fps: u16,
     ) -> RemoteResult<std::path::PathBuf> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => Err("native desktop outputs use SHM readback".into()),
             Self::Desktop(capture) => capture.probe_gpu_capture(node, fps),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.probe_gpu_capture(node, fps),
@@ -334,6 +365,8 @@ impl HostCapture {
     #[cfg(feature = "remote-h264")]
     pub(super) fn frame_gpu(&mut self) -> RemoteResult<Option<super::gpu_host_video::Frame>> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => Err("native desktop outputs use SHM readback".into()),
             Self::Desktop(capture) => capture.frame_gpu(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.frame_gpu(),
@@ -344,6 +377,8 @@ impl HostCapture {
     #[cfg(feature = "remote-h264")]
     pub(super) fn prepare_cpu_fallback(&mut self) {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => {}
             Self::Desktop(capture) => capture.prepare_cpu_fallback(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.prepare_gpu_fallback(),
@@ -356,6 +391,8 @@ impl HostCapture {
         &mut self,
     ) -> Option<super::wayland_capture::CaptureObservation> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.observation.take(),
             Self::Wayland(capture) => capture.take_capture_observation(),
             _ => None,
         }
@@ -384,6 +421,8 @@ impl HostCapture {
     }
     pub(super) fn set_frame_limits(&mut self, limits: FrameLimits) -> bool {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.set_frame_limits(limits),
             Self::Desktop(c) => c.set_frame_limits(limits),
             Self::Window(c) => c.set_frame_limits(limits),
             #[cfg(feature = "remote-wayland")]
@@ -392,6 +431,8 @@ impl HostCapture {
     }
     pub(super) fn set_encoded_bounds(&mut self, width: u16, height: u16) -> bool {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.set_encoded_bounds(width, height),
             Self::Desktop(c) => c.set_encoded_bounds(width, height),
             Self::Window(c) => c.set_encoded_bounds(width, height),
             #[cfg(feature = "remote-wayland")]
@@ -400,6 +441,8 @@ impl HostCapture {
     }
     pub(super) fn geometry_epoch(&self) -> u64 {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.geometry_epoch(),
             Self::Desktop(c) => c.geometry_epoch(),
             Self::Window(c) => c.geometry_epoch(),
             #[cfg(feature = "remote-wayland")]
@@ -408,6 +451,8 @@ impl HostCapture {
     }
     pub(super) fn image_recycler(&self) -> CaptureImageRecycler {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.recycler.clone(),
             Self::Desktop(c) => c.image_recycler(),
             Self::Window(c) => c.image_recycler(),
             #[cfg(feature = "remote-wayland")]
@@ -423,6 +468,8 @@ impl HostCapture {
         let _ = wake;
 
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.wait_for_activity_with_wake(timeout, wake),
             Self::Desktop(c) => c.wait_for_activity(timeout),
             Self::Window(c) => c.wait_for_activity(timeout),
             #[cfg(feature = "remote-wayland")]
@@ -431,6 +478,13 @@ impl HostCapture {
     }
     pub(super) fn mode(&self) -> CaptureMode {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => {
+                CaptureMode::WAYLAND
+                    | CaptureMode::DESKTOP_OUTPUT
+                    | CaptureMode::SHM
+                    | CaptureMode::GEOMETRY_EVENTS
+            }
             Self::Desktop(c) => c.mode(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => {
@@ -443,6 +497,8 @@ impl HostCapture {
     }
     pub(super) fn input_area(&self) -> InputArea {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.input_area(),
             Self::Desktop(c) => c.input_area(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => InputArea {
@@ -457,6 +513,8 @@ impl HostCapture {
     }
     pub(super) fn enable_cursor_plane(&mut self) -> bool {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => false,
             Self::Desktop(c) => c.enable_cursor_plane(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => false,
@@ -465,6 +523,8 @@ impl HostCapture {
     }
     pub(super) fn cursor_plane_enabled(&self) -> bool {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => false,
             Self::Desktop(c) => c.cursor_plane_enabled(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => false,
@@ -473,6 +533,8 @@ impl HostCapture {
     }
     pub(super) fn poll_cursor_plane(&mut self) -> RemoteResult<Option<CursorSample>> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(_) => Ok(None),
             Self::Desktop(c) => c.poll_cursor_plane(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => Ok(None),
@@ -494,6 +556,8 @@ impl HostCapture {
     }
     pub(super) fn switch_area(&mut self, area: CaptureArea) -> RemoteResult<()> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::WaylandDesktop(c) => c.switch_area(area),
             Self::Desktop(c) => c.switch_area(area),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => {

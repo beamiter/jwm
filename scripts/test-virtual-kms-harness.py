@@ -34,6 +34,66 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    @staticmethod
+    def remote_edges(kind, code):
+        return [[kind, "1", "2", str(code), "Value(" + edge + ")"] for edge in ("Pressed", "Released")]
+
+    def test_remote_requires_real_keys_scroll_phone_commit_and_local_escape(self):
+        pair = self.remote_edges
+        events = (pair("key", 30) + pair("key", 48) + pair("button", 272) + pair("button", 273)
+                  + [["motion", "640", "480"], ["motion", "768", "576"],
+                     ["axis", "VerticalScroll", "15"], ["axis", "HorizontalScroll", "-15"]])
+        phone = pair("button", 272) + pair("key", 30) + [["phone_text"]]
+        reverse = [[kind + edge, str(code)] for kind, code in
+                   [("Button", 1), ("Key", 38), ("Button", 5), ("Button", 1), ("Key", 54)]
+                   for edge in ("Press", "Release")]
+        data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse)
+        self.assertTrue(KMS.validate_remote(data.__getitem__)["phone"]["unicode"])
+        for key, bad in [("remote_pixel", KMS.BACKGROUND), ("remote_events", events[:-1]),
+                         ("remote_events", events + pair("key", 88)), ("remote_events", events[1:]),
+                         ("phone_events", phone[:-1]), ("phone_events", phone + [["phone_text"]]),
+                         ("reverse_events", reverse[:-1]), ("reverse_events", reverse + [["KeyPress", "56"]]),
+                         ("reverse_events", reverse + [["KeyPress", "96"]])]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                KMS.validate_remote((data | {key: bad}).__getitem__)
+
+    def test_remote_dual_requires_both_sides_of_the_canvas_and_region_origin(self):
+        dimmed = (35, 36, 188)
+        data = dict(remote_first=KMS.BLUE, remote_second=KMS.BACKGROUND, remote_whole_left=dimmed,
+                    remote_whole_right=KMS.BACKGROUND, remote_return=dimmed, remote_region=KMS.BLUE)
+        for name, x, y in [("return", 512, 384), ("region", 560, 380)]:
+            data[f"remote_{name}_events"] = [["motion", str(x), str(y)]] + self.remote_edges("button", 272)
+        self.assertTrue(KMS.validate_remote_dual(data.__getitem__, dimmed)["region"])
+        for key, bad in [("remote_whole_right", dimmed), ("remote_whole_left", KMS.BACKGROUND),
+                         ("remote_region_events", data["remote_return_events"]),
+                         ("remote_return_events", data["remote_return_events"][:-1])]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                KMS.validate_remote_dual((data | {key: bad}).__getitem__, dimmed)
+
+    def test_native_pair_requires_new_pixels_and_reacquired_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "viewer").mkdir()
+            (path / "host").mkdir()
+            events = self.remote_edges("button", 272) + [["axis", "VerticalScroll", "15"]]
+            events += self.remote_edges("key", 30) + self.remote_edges("key", 46)
+            trace = path / "host/pair_events.json"
+            KMS.save(trace, events)
+            for label in ("first", "second", "whole", "return"):
+                frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+                if label in ("second", "whole"):
+                    frame.paste(KMS.BACKGROUND, (512 if label == "whole" else 0, 0, 1024, 768))
+                frame.save(path / f"viewer/pair_{label}.png")
+            self.assertEqual(KMS.validate_remote_pair(path)["switches"], 3)
+            for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88)]:
+                KMS.save(trace, bad)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_pair(path)
+            KMS.save(trace, events)
+            frame.save(path / "viewer/pair_whole.png")
+            with self.assertRaisesRegex(RuntimeError, "missing second screen"):
+                KMS.validate_remote_pair(path)
+
     def test_switching_requires_the_same_clients_and_every_focus_commit(self):
         data = dict(switch_open=dict(success=True, data=dict(window_switcher=True)))
         for label, focus in (("focus_before", 2), ("focus_wheel", 1),

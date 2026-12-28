@@ -739,6 +739,8 @@ pub struct JwmWaylandState {
     pub(crate) viewer_handoff: crate::backend::wayland_udev::viewer_handoff::HandoffState,
     #[cfg(feature = "backend-wayland-udev")]
     pub(crate) owner_location: crate::backend::wayland_udev::owner_location::OwnerLocationState,
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) remote_desktop: crate::backend::wayland_udev::remote_desktop::Desktop,
     pub(crate) remote_control: crate::backend::wayland_udev::remote_control::RemoteControlState,
     pub(crate) remote_popup: crate::backend::wayland_udev::remote_popup::RemotePopupState,
     pub(crate) remote_keyboard: crate::backend::wayland_udev::remote_keyboard::RemoteKeyboardState,
@@ -1999,6 +2001,8 @@ impl SessionLockHandler for JwmWaylandState {
         self.invalidate_presentation_generation();
         self.active_session_lock = None;
         self.lock_surfaces.clear();
+        #[cfg(feature = "backend-wayland-udev")]
+        crate::backend::wayland_udev::remote_desktop::revoke(self);
         self.session_locked = true;
         #[cfg(feature = "backend-wayland-udev")]
         {
@@ -2178,6 +2182,10 @@ impl JwmWaylandState {
                 .is_none()
     }
     pub(crate) fn remote_keyboard_seat_eligible(&self) -> bool {
+        #[cfg(feature = "backend-wayland-udev")]
+        if self.remote_desktop.controls_seat() {
+            return false;
+        }
         !self.session_locked
             && !self.virtual_input_blocked
             && self
@@ -4478,6 +4486,8 @@ impl JwmWaylandState {
                 behavior.wayland_enable_image_copy_capture,
                 "JWM_ENABLE_IMAGE_COPY_CAPTURE",
             ) {
+            #[cfg(feature = "backend-wayland-udev")]
+            crate::backend::wayland_udev::remote_desktop::init(dh);
             // ext-image-copy-capture-v1 – modern screen capture (replaces wlr-screencopy).
             Some(crate::backend::wayland_udev::image_copy_capture::init_image_copy_capture(dh))
         } else {
@@ -4777,6 +4787,8 @@ impl JwmWaylandState {
                 image_capture_pending,
                 toplevel_capture_sessions: HashMap::new(),
                 toplevel_capture_authorities: Default::default(),
+                #[cfg(feature = "backend-wayland-udev")]
+                remote_desktop: Default::default(),
                 remote_control: Default::default(),
                 viewer_handoff: Default::default(),
                 #[cfg(feature = "backend-wayland-udev")]
@@ -8031,7 +8043,7 @@ fn match_x11_window_by_surface_id(
 /// The logical size an output covers: its mode scaled down by the output
 /// scale, then rotated by its transform. Session-lock surfaces are
 /// configured with it and hit-tested against it.
-fn output_logical_size(
+pub(crate) fn output_logical_size(
     mode_size: smithay::utils::Size<i32, smithay::utils::Physical>,
     scale: f64,
     transform: smithay::utils::Transform,

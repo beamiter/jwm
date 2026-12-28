@@ -1,6 +1,8 @@
 # 用手机控制 JWM
 
-在**要用手机控制的那台电脑**的 JWM **X11** 桌面上打开 **Remote Control**，就能让手机扫码连接。手机使用支持 TLS 1.3 和触摸事件的现代浏览器即可，无需安装应用。
+在**要用手机控制的那台电脑**的 JWM **X11** 或 [**Wayland**](remote-wayland-desktop.zh-CN.md) 桌面上打开 **Remote Control**，就能让手机扫码连接。手机使用支持 TLS 1.3 和触摸事件的现代浏览器即可，无需安装应用。
+
+在 `wayland-udev` 上使用前台共享。请求键鼠、剪贴板或声音时，需在电脑实体键盘上于 30 秒内按 **Ctrl+Shift+F12** 确认，按 **Esc** 拒绝。再次按 **Ctrl+Shift+F12** 可停止共享。下文的自动启动和锁屏访问仅适用于 JWM X11。
 
 <p>
   <img src="images/remote-phone-pair.png" width="230" alt="手机浏览器中用于临时连接的八位配对码输入界面">
@@ -140,7 +142,7 @@ jwm-remote phone-access status
 
 缩放只改变手机上的显示，电脑端分辨率和授权范围保持不变。点击时短暂显示的圆点标记手机发出的点击位置，操作结果以电脑画面为准。
 
-电脑允许控制且能确认当前 JWM X11 桌面时，工具栏会出现 **JWM**。这 50 个快捷键直接调用电脑上的 JWM 命令，改过键位也能用。
+电脑允许控制且能确认当前 JWM 桌面时，工具栏会出现 **JWM**。这 50 个快捷键直接调用电脑上的 JWM 命令，改过键位也能用。
 
 - **常用 → 启动器** 打开应用搜索，按钮区自动切回基础按键。点键盘输入应用名，用方向键选择，回车启动，Esc 退出。**剪贴板** 打开电脑上的历史记录。
 - **窗口** 可切换、最大化、最小化或恢复窗口。**工作区** 可以连续点选 1 至 9。**布局** 可以切换平铺、网格等布局。
@@ -242,7 +244,7 @@ jwm-remote phone-access set-permissions home 123456789a
 
 ## 局域网直连
 
-要从终端启动共享，可在电脑的 X11 会话中运行以下命令。
+要从终端启动共享，可在电脑的 JWM 图形会话中运行以下命令。
 
 ```bash
 jwm-remote phone --allow-lan --allow-input
@@ -320,5 +322,5 @@ jwm-remote phone --allow-lan --allow-input --listen 192.168.1.50:48222 \
 - 公网模式下电脑未显示配对码时，检查双方版本、入口标识、密钥和注册端口 48221。若已有配对码但手机打不开网址，保持共享运行，检查手机能否解析域名并访问中继的 8443 端口。
 - 手机连续 90 秒没有发出有效请求，或本次会话满 30 分钟，会话结束。已配对的共享会回到等待状态，可重新打开书签。页面在前台时会主动刷新画面。拖动过程中连续 4 秒没有输入，电脑会释放鼠标按键。
 - 检测到 JWM 自带锁屏、显示器解锁面板或已连接的 JWM 状态接口断开时，桌面共享会话会结束。只有单独授权的浏览器可以重新连接整机锁屏键盘。第三方 X11 锁屏器不在检测范围内。离开电脑前主动停止共享。
-- 支持 JWM 的 `x11rb` 和 `xcb` 会话。原生 Wayland、Xwayland 和普通 SSH 会话不提供手机共享。仅运行桌面中继时，手机入口默认关闭。
+- 支持 JWM 的 `x11rb`、`xcb` 和 `wayland-udev` 图形会话。Wayland 共享需要新版 JWM 合成器和带 `remote-wayland` 的工具。仅运行桌面中继时，手机入口默认关闭。
 - 如果命令提示找不到 `phone` 子命令，请更新电脑上的 `jwm-remote`。从源码目录可运行 `cargo build --locked --release --no-default-features --features remote-direct --bin jwm-remote`，然后使用 `target/release/jwm-remote phone --allow-lan --allow-input`。仅构建 `remote-x11` 也能使用 HTTPS 视频，但没有可选的 WebRTC 直连。

@@ -255,7 +255,7 @@ impl WaylandViewer {
         if !self.can_submit_frame() {
             return Ok(false);
         }
-        if !self.state.is_view_only_session() {
+        if !self.state.is_view_only_session() && self.state.desktop.is_none() {
             return Err("Wayland DMA-BUF video requires a view-only session".into());
         }
         self.gpu_capability(device)?;

@@ -26,6 +26,7 @@ pub(super) struct PhysicalInput {
     session: LibSeatSession,
     devices: Rc<RefCell<InputDevices>>,
     toast_swallowed_buttons: HashSet<u32>,
+    desktop: desktop_input::DesktopInput,
     batch: InputBatch<LibinputInputBackend>,
 }
 
@@ -41,6 +42,7 @@ impl PhysicalInput {
             devices,
             toast_swallowed_buttons: HashSet::new(),
             batch: InputBatch::new(),
+            desktop: Default::default(),
         }
     }
 
@@ -58,7 +60,12 @@ impl PhysicalInput {
 
     pub(super) fn pause(&mut self) {
         self.batch.pause();
+        self.desktop = Default::default();
         self.toast_swallowed_buttons.clear();
+    }
+
+    pub(super) fn resume_desktop(&mut self, state: &mut JwmWaylandState) -> bool {
+        self.desktop.dispatch_next(state, &self.shared)
     }
 
     pub(super) fn resume(&mut self, state: &mut JwmWaylandState) -> bool {
@@ -83,6 +90,7 @@ impl PhysicalInput {
                 if event.state() == KeyState::Released
                     && vt::physical_transition(event.state(), event.seat_key_count()) =>
             {
+                self.desktop.forget_key(event.key_code());
                 keyboard_input::retire(state, &self.shared, event.key_code(), event.time());
             }
             InputEvent::PointerButton { event } if event.state() == ButtonState::Released => {
@@ -102,6 +110,9 @@ impl PhysicalInput {
     fn dispatch(&mut self, state: &mut JwmWaylandState, event: PhysicalEvent, received: Instant) {
         let shared = &self.shared;
         let device_event = device_event(&event);
+        if !device_event {
+            self.desktop.local_activity(state, shared);
+        }
         crate::backend::wayland_udev::remote_keyboard::revoke(
             state,
             crate::backend::wayland_udev::remote_keyboard::LOCAL,
@@ -148,6 +159,7 @@ impl PhysicalInput {
                     .added(device, crate::config::CONFIG.load().input());
             }
             InputEvent::DeviceRemoved { device } => {
+                self.desktop.forget_modifiers();
                 self.devices.borrow_mut().removed(&device);
                 shared
                     .lock_safe()
@@ -216,6 +228,9 @@ impl PhysicalInput {
                 let keycode = event.key_code();
                 let state_key = event.state();
                 if !vt::physical_transition(state_key, event.seat_key_count()) {
+                    return;
+                }
+                if self.desktop.physical_key(state, shared, keycode, state_key) {
                     return;
                 }
                 if vt::route_key(state, shared, keycode, state_key, |number| {

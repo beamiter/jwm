@@ -7,6 +7,7 @@ socket, disk image, system service or external network is used.
 """
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -18,6 +19,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 from PIL import Image, ImageChops
@@ -29,6 +31,15 @@ BACKGROUND = (25, 38, 64)
 PRIMARY = (1024, 768)
 SECONDARY = (1280, 768)
 HEAD_SUFFIX = ("", "-second", "-third")
+REMOTE_CHORDS = {
+    "remote_approve": ("ctrl", "shift", "f12"),
+    "remote_revoke": ("ctrl", "shift", "f12"),
+    "remote_release": ("ctrl", "meta_l", "f12"),
+    "remote_cycle": ("ctrl", "meta_l", "shift", "f12"),
+    "remote_restrict": ("ctrl", "meta_l", "alt", "f12"),
+    "remote_next": ("meta_l", "shift", "r"),
+    "remote_close": ("meta_l", "r"),
+}
 TRIPLE_CURSOR = {
     "initial": (0, 0, 0), "arranged": (0, 0, 0),
     "middle": (1, 360, 312), "right": (2, 412, 380), "left": (0, 230, 320),
@@ -179,6 +190,11 @@ class Console:
                 edges = edges[-1:]
             self.command("input-send-event", events=edges)
             time.sleep(.55)
+        elif label in REMOTE_CHORDS:
+            chord = REMOTE_CHORDS[label]
+            self.command("send-key", keys=[{"type": "qcode", "data": key} for key in chord],
+                         **{"hold-time": 100})
+            time.sleep(.5)
         elif label.startswith("key_"):
             chord = ("ctrl", "alt", "tab") if label == "key_overview" else (label[4:],)
             self.command("send-key", keys=[{"type": "qcode", "data": key} for key in chord],
@@ -224,7 +240,7 @@ def set_connector(env, plugged):
                    check=True, timeout=5, env=env, stdout=subprocess.DEVNULL)
 
 
-def collect(proc, work, dual, out, env, multi_gpu=False, triple=False):
+def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=None):
     """The guest sends JSON, captures, client events and synchronous input barriers."""
     data, key, success = [], None, False
     console = None
@@ -237,8 +253,11 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False):
                     if key in ("png", "dma_png"):
                         dest = "compositor.png" if key == "png" else "dma_compositor.png"
                         (out / dest).write_bytes(base64.b64decode("".join(data), validate=True))
+                    elif key == "reverse_events":
+                        save(out / (key + ".json"), [row.split() for row in data])
                     elif key in ("composed_events", "dma_events", "recovery_events",
-                                  "keyboard_events", "drag_events"):
+                                  "keyboard_events", "drag_events", "remote_events", "phone_events",
+                                  "remote_region_events", "remote_return_events", "pair_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
                     elif key.startswith("prime_"):
@@ -256,7 +275,9 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False):
                     console_type = TripleConsole if triple else Console
                     console = console_type(work / "qmp.sock", dual, out, multi_gpu)
                     stack.callback(console.close)
-                if match[1] in ("plug", "unplug"):
+                if barriers and match[1] in barriers:
+                    barriers[match[1]].wait(timeout=45)
+                elif match[1] in ("plug", "unplug"):
                     require(dual and not multi_gpu, "connector step requires two heads on one GPU")
                     set_connector(env, match[1] == "plug")
                 else:
@@ -268,14 +289,22 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False):
     require(proc.wait(timeout=10) == 0 and success and key is None, f"guest failed, see {out}/serial.log")
 
 
-def boot(qemu, firmware, kernel, env, work, out, topology, accel, cirrus_rom=None):
+def boot(qemu, firmware, kernel, env, work, out, topology, accel, cirrus_rom=None, *, link=None, barriers=None):
     out.mkdir(mode=0o700)
-    dual = topology != "single"
+    dual = topology not in ("single", "remote")
     triple = topology == "triple"
     multi_gpu = topology in ("multi-gpu", "prime", "triple")
     recovery = multi_gpu or topology == "recovery"
     timeout, cpu, cores = ("720s", "max", "2") if accel == "tcg" else ("300s", "host", "4")
     flags = (" jwm_dual" if dual else "") + (" jwm_recovery" if recovery else "")
+    if topology in ("remote", "remote-dual"):
+        flags += " jwm_remote"
+    network = ["-nic", "none"]
+    if link is not None:
+        flags += " jwm_remote_pair net.ifnames=0"
+        address = "52:54:00:42:42:01" if dual else "52:54:00:42:42:02"
+        network = ["-netdev", f"socket,id=pair,fd={link.fileno()}",
+                   "-device", f"virtio-net-pci,netdev=pair,mac={address},romfile="]
     if multi_gpu:
         flags += " jwm_multi_gpu"
     devices = ["-device", "virtio-gpu-pci,id=gpu,xres=1024,yres=768,max_outputs=2"]
@@ -292,18 +321,71 @@ def boot(qemu, firmware, kernel, env, work, out, topology, accel, cirrus_rom=Non
         flags += " jwm_tcg"
     cmd = ["timeout", "-k", "5s", timeout, qemu, *firmware,
            "-machine", "q35,accel=" + accel, "-cpu", cpu, "-smp", cores, "-m", "2560",
-           "-nodefaults", "-no-user-config", "-nic", "none",
+           "-nodefaults", "-no-user-config", *network,
            "-display", "dbus,gl=off" if dual and not multi_gpu else "none", *devices,
            "-device", "virtio-tablet-pci", "-device", "virtio-keyboard-pci", "-monitor", "none",
            "-serial", "stdio", "-qmp", "unix:qmp.sock,server=on,wait=off", "-no-reboot",
            "-kernel", kernel, "-initrd", "initrd.zst",
            "-append", "console=ttyS0 rdinit=/init quiet panic=1" + flags]
-    with child(cmd, cwd=work, env=env, stdin=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+    with child(cmd, cwd=work, env=env, stdin=subprocess.PIPE, stderr=subprocess.STDOUT,
+               pass_fds=() if link is None else (link.fileno(),)) as proc:
         if dual and not multi_gpu:
             subprocess.run(["gdbus", "wait", "--session", "--timeout", "20", "org.qemu"],
                            check=True, env=env)
             set_connector(env, True)
-        collect(proc, work, dual, out, env, multi_gpu, triple)
+        collect(proc, work, dual, out, env, multi_gpu, triple, barriers)
+
+
+def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
+    # Only the two guest NICs have access to the socketpair. The host
+    # never forwards any packets or opens a listening network socket.
+    dest.mkdir(mode=0o700)
+    barriers = {name: threading.Barrier(2) for name in ("pair_listen", "pair_copies", "pair_switches")}
+
+    def run(role, topology, link):
+        guest = work / role
+        guest.mkdir()
+        (guest / "initrd.zst").symlink_to(work / "initrd.zst")
+        try:
+            boot(qemu, firmware, kernel, env, guest, dest / role, topology, accel,
+                 link=link, barriers=barriers)
+        except BaseException:
+            for barrier in barriers.values():
+                barrier.abort()
+            raise
+
+    left, right = socket.socketpair()
+    with left, right, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(run, "host", "remote-dual", left)
+        b = pool.submit(run, "viewer", "remote", right)
+        a.result()
+        b.result()
+
+
+def validate_remote_pair(dest):
+    events = json.loads((dest / "host/pair_events.json").read_text())
+    require(any(e[0] == "button" and e[3] == "272" for e in events), "native pair missing click")
+    for code in ("272", "273"):
+        edges = [e[4] for e in events if e[0] == "button" and e[3] == code]
+        require(edges == ["Value(Pressed)", "Value(Released)"] * (len(edges) // 2),
+                f"unbalanced native pair button {code}")
+    for code in ("30", "46"):
+        edges = [e[4] for e in events if e[0] == "key" and e[3] == code]
+        require(edges == ["Value(Pressed)", "Value(Released)"], f"native pair lost key {code}")
+    require(not any(e[0] == "key" and e[3] in ("88", "19") for e in events), "display shortcut forwarded")
+    require(any(e[0] == "axis" and "Vertical" in e[1] and float(e[2]) > 0 for e in events),
+            "native pair lost scroll")
+    for label in ("first", "second", "whole", "return"):
+        with Image.open(dest / f"viewer/pair_{label}.png") as raw:
+            rgb = raw.convert("RGB")
+            for x in (256, 768):
+                pixel = rgb.getpixel((x, 420))
+                if label == "second" or (label == "whole" and x > 512):
+                    require(max(abs(a - b) for a, b in zip(pixel, BACKGROUND)) < 18,
+                            f"missing second screen in {label}: {pixel}")
+                else:
+                    require(pixel[2] > 150 and max(pixel[:2]) < 65, f"missing blue probe in {label}: {pixel}")
+    return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=3, revoked=True)
 
 
 def delivered_rows(status, label, names, disabled_rates=None):
@@ -385,6 +467,61 @@ def validate_vt_inputs(read):
     require(devices and devices == sorted(d["identifier"] for d in after["devices"]),
             "input devices missing before first physical event")
     return len(devices)
+
+
+def validate_remote_dual(read, inactive):
+    """Verify real X11 viewer pixels, a source round trip and cropped input."""
+    colors = {}
+    for key in ("first", "second", "whole_left", "whole_right", "return", "region"):
+        rgb = read("remote_" + key)
+        expected = {"second": BACKGROUND, "whole_right": BACKGROUND,
+                    "whole_left": inactive, "return": inactive}.get(key, BLUE)
+        require(len(rgb) == 3 and max(abs(a - b) for a, b in zip(rgb, expected)) < 20,
+                f"wrong {key} monitor pixels: {rgb}")
+        colors[key] = rgb
+    for key, x, y in (("remote_return_events", 512, 384), ("remote_region_events", 560, 380)):
+        events = read(key)
+        buttons = [e[4] for e in events if e[0] == "button" and e[3] == "272"]
+        require(buttons == ["Value(Pressed)", "Value(Released)"], f"{key} missing click")
+        require(any(e[0] == "motion" and abs(float(e[1]) - x) < 4 and abs(float(e[2]) - y) < 4
+                    for e in events), f"{key} missing translated motion at {x},{y}")
+    return dict(rgb=colors, sources=3, region=True, revoked_on_display_change=True)
+
+
+def validate_remote(read):
+    """Check actual viewer pixels and the receiving native surface's edges."""
+    rgb = read("remote_pixel")
+    require(len(rgb) == 3 and max(abs(a - b) for a, b in zip(rgb, [32, 32, 239])) < 16,
+            f"viewer did not show the blue Wayland probe: {rgb}")
+    events = read("remote_events")
+    for kind, code in (("key", "30"), ("key", "48"), ("button", "272"), ("button", "273")):
+        edges = [e[4] for e in events if len(e) == 5 and e[0] == kind and e[3] == code]
+        require(edges == ["Value(Pressed)", "Value(Released)"], f"missing {kind} {code} pair: {edges}")
+    positions = [(float(e[1]), float(e[2])) for e in events if e[0] == "motion"]
+    for x, y in ((640, 480), (768, 576)):
+        require(any(abs(x - a) < 4 and abs(y - b) < 4 for a, b in positions), f"missing motion at {x},{y}")
+    axes = [(e[1], float(e[2])) for e in events if e[0] == "axis"]
+    require(any("Vertical" in axis and dy > 0 for axis, dy in axes), f"vertical wheel missing: {axes}")
+    require(any("Horizontal" in axis and dx < 0 for axis, dx in axes), f"horizontal wheel missing: {axes}")
+    require(not any(e[0] == "key" and e[3] == "88" for e in events), "local stop reached the app")
+    phone = read("phone_events")
+    for kind, code in (("key", "30"), ("button", "272")):
+        edges = [e[4] for e in phone if len(e) == 5 and e[0] == kind and e[3] == code]
+        require(edges == ["Value(Pressed)", "Value(Released)"], f"phone {kind} {code} pair: {edges}")
+    require(phone.count(["phone_text"]) == 1, "missing or duplicate phone Unicode commit")
+    reverse = read("reverse_events")
+    for kind, code in (("Key", "38"), ("Key", "54"), ("Button", "5"), ("Button", "1")):
+        actual = [event for event, detail in reverse if event.startswith(kind) and detail == code]
+        expected = [kind + "Press", kind + "Release"] * (2 if code == "1" else 1)
+        require(actual == expected, f"Wayland viewer lost {kind} {code}: {actual}")
+    require(not any(event.startswith("Key") and code in ("56", "96") for event, code in reverse),
+            "viewer sent the local escape or a key typed after release")
+    return dict(rgb=rgb, motion=positions, scroll=axes, keyboard=True, drag=True, clipboard_text=True,
+                clipboard_images=True, clipboard_files=True, revoked_on_vt_switch=True,
+                native_viewer=dict(keyboard=True, mouse=True, clipboard_text=True, escape=True,
+                                   clipboard_restrictions=True),
+                phone=dict(jpeg=True, tap=True, key=True, unicode=True, clipboard_text=True),
+                declined=True, revoked_before_admission=True, held_key_released=True)
 
 
 def validate_keyboard(read):
@@ -1241,7 +1378,7 @@ def main():
                         help="optional extracted QEMU, SeaBIOS, seatd and wlr-randr packages")
     parser.add_argument("--kernel-root", type=Path, default=Path("/"),
                         help="root of an extracted kernel and its matching modules")
-    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime", "triple"),
+    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime", "triple", "remote", "remote-dual", "remote-pair"),
                         default="both")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     args = parser.parse_args()
@@ -1285,7 +1422,9 @@ def main():
              **({"aux_gpu": "cirrus-vga"} if prime else {}),
              **({"aux_gpu": "virtio-gpu-pci", "third_gpu": "cirrus-vga"} if triple else {}),
              "sha256": {p.name: digest(p) for p in (kernel, qemu, GUEST / "build.sh", GUEST / "init",
-                        Path(__file__), *[work / "root/bin" / name for name in programs], cirrus_rom) if p}})
+                        Path(__file__), *[work / "root/bin" / name for name in programs], cirrus_rom,
+                        *([GUEST / "remote", GUEST / "remote-dual", GUEST / "remote-pair", work / "root/usr/bin/jwm-remote"]
+                           if args.topology.startswith("remote") else [])) if p}})
         with child(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env) as bus:
             address = bus.stdout.readline().decode().strip()
             require(address.startswith("unix:"), "missing private D-Bus")
@@ -1301,8 +1440,30 @@ def main():
                 (work / "qmp.sock").unlink(missing_ok=True)
                 print(f"Booting {topology} virtual KMS fixture", flush=True)
                 dest = out / topology
+                if topology == "remote-pair":
+                    boot_remote_pair(qemu, firmware, kernel, env, work, dest, args.accel)
+                    summary[topology] = validate_remote_pair(dest)
+                    print(f"{topology} virtual KMS passed", flush=True)
+                    continue
                 boot(qemu, firmware, kernel, env, work, dest, topology, args.accel, cirrus_rom)
-                if triple:
+                if topology == "remote-dual":
+                    # Moving to the second output dims the primary window.
+                    # Compare against its actual scanout, away from the cursor.
+                    with Image.open(dest / "remote_second_cursor.png") as frame:
+                        inactive = frame.convert("RGB").getpixel((200, 380))
+                        require(inactive[2] >= 150 and max(inactive[:2]) < 60, "missing primary window")
+                    with Image.open(dest / "remote_second_cursor-second.png") as frame:
+                        validate_cursor(frame.convert("RGB").crop((560, 304, 720, 464)),
+                                        "remote second output", (80, 80))
+                    summary[topology] = validate_remote_dual(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()), inactive)
+                elif topology == "remote":
+                    with Image.open(dest / "remote_viewer.png") as frame:
+                        red = frame.convert("RGB").getpixel((180, 276))
+                        require(max(abs(a - b) for a, b in zip(red, [239, 32, 32])) < 18,
+                                f"native viewer did not display the X11 root: {red}")
+                    summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
+                elif triple:
                     validate_triple_pixels(dest)
                     summary[topology] = validate_triple(lambda key: json.loads((dest / (key + ".json")).read_text()))
                 elif recovery:

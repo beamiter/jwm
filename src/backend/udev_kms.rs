@@ -9079,14 +9079,14 @@ impl KmsState {
             let unservable: Vec<_> = queue
                 .lock_safe()
                 .extract_if(.., |frame| match &frame.source {
-                    CaptureSource::Output(output) => {
+                    CaptureSource::Output(output, _) => {
                         disposition(output) != QueuedCaptureDisposition::Fulfill
                     }
                     CaptureSource::Toplevel(_) => false,
                 })
                 .collect();
             for frame in unservable {
-                let CaptureSource::Output(output) = &frame.source else {
+                let CaptureSource::Output(output, _) = &frame.source else {
                     continue;
                 };
                 let reason = match disposition(output) {
@@ -9386,11 +9386,17 @@ impl KmsState {
             let mut remaining = Vec::new();
             for f in queue.drain(..) {
                 match &f.source {
-                    CaptureSource::Output(o) if o == output => matching.push(f),
+                    CaptureSource::Output(o, _) if o == output => {
+                        if f.output_grant_live() {
+                            matching.push(f);
+                        } else {
+                            f.frame.failed(FailureReason::Stopped);
+                        }
+                    }
                     // Toplevel frames are output-independent; leave them queued for
                     // `fulfill_image_capture_toplevel_frames`, which runs once after
                     // the per-output loop with access to per-window surface state.
-                    CaptureSource::Output(_) | CaptureSource::Toplevel(_) => remaining.push(f),
+                    CaptureSource::Output(..) | CaptureSource::Toplevel(_) => remaining.push(f),
                 }
             }
             *queue = remaining;
@@ -9422,7 +9428,7 @@ impl KmsState {
                             (tv_sec & 0xFFFFFFFF) as u32,
                             now.subsec_nanos(),
                         );
-                        f.frame.ready();
+                        f.output_ready();
                         Self::note_image_capture_fulfilled(counters);
                     } else {
                         Self::note_image_capture_render_failed(counters);
@@ -9541,7 +9547,7 @@ impl KmsState {
                         (tv_sec & 0xFFFFFFFF) as u32,
                         now.subsec_nanos(),
                     );
-                    frame_info.frame.ready();
+                    frame_info.output_ready();
                     Self::note_image_capture_fulfilled(counters);
                 }
                 Err(e) => {
@@ -9579,7 +9585,7 @@ impl KmsState {
             for f in queue.drain(..) {
                 match &f.source {
                     CaptureSource::Toplevel(_) => matching.push(f),
-                    CaptureSource::Output(_) => remaining.push(f),
+                    CaptureSource::Output(..) => remaining.push(f),
                 }
             }
             *queue = remaining;
@@ -11319,6 +11325,9 @@ impl KmsState {
                 .collect(),
             compositor.is_some() && self.native_presentation_supported(),
         );
+        // Output management can change the layout after the input loop.
+        // Retire the previous grant before a queued output readback runs.
+        crate::backend::wayland_udev::remote_desktop::check(state);
         // Ahead of the early return: a capture of a dark or replaced output
         // must be answered even when nothing on screen needs a frame.
         self.fail_unservable_output_captures(&state.soft_disabled_outputs);

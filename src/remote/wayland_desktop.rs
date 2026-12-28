@@ -1,0 +1,300 @@
+//! Explicit JWM desktop output sharing. Uses the desktop wire contract so
+//! existing viewers can select screens, resize and send negotiated input.
+//! Window grants, including their proof and revocation rules, stay separate.
+mod layout;
+mod wire;
+
+use super::{
+    RemoteResult,
+    messages::FrameLimits,
+    triangle_patch::TrianglePatch,
+    wayland_capture::{CaptureObservation, PROTOCOL_TIMEOUT},
+    wayland_io::{buffer_layout, decode_xrgb},
+    x11_capture::{
+        ActiveMonitor, CaptureArea, CaptureImageRecycler, CaptureOutcome, CapturedFrame,
+        frame_dimensions,
+    },
+    x11_input::{DesktopInput, InputArea},
+};
+use image::RgbImage;
+pub(super) use layout::project;
+use layout::{Plan, Rect};
+use std::{
+    os::{fd::BorrowedFd, unix::fs::FileExt},
+    time::{Duration, Instant},
+};
+use wire::Wire;
+
+#[derive(Debug)]
+pub(super) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wayland desktop sharing stopped locally")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Enumerating the local share choices creates no capture or input grant.
+pub fn active_monitors(display: Option<&str>) -> RemoteResult<Vec<ActiveMonitor>> {
+    Ok(Wire::connect(display)?.monitors().to_vec())
+}
+
+pub(super) struct Desktop {
+    wire: Wire,
+    plans: Vec<Plan>,
+    selected: usize,
+    epoch: u64,
+    limits: FrameLimits,
+    host_width: u16,
+    bounds: (u16, u16),
+    staging: Vec<u8>,
+    scaler: TrianglePatch,
+    pub(super) recycler: CaptureImageRecycler,
+    pub(super) measure: bool,
+    pub(super) observation: Option<CaptureObservation>,
+}
+
+impl Desktop {
+    pub(super) fn connect(
+        display: Option<&str>,
+        areas: &[CaptureArea],
+        max_width: u16,
+        flags: u32,
+    ) -> RemoteResult<Self> {
+        let mut wire = Wire::connect(display)?;
+        if areas.is_empty() || areas.len() > super::source_session::MAX_GRANTED_SOURCES {
+            return Err("invalid Wayland desktop selection".into());
+        }
+        let plans = areas
+            .iter()
+            .map(|area| Plan::new(area.clone(), wire.monitors()))
+            .collect::<RemoteResult<Vec<_>>>()?;
+        let mut selected = plans
+            .iter()
+            .flat_map(|p| p.monitors.iter().copied())
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        selected.dedup();
+        wire.authorize(&selected, flags)?;
+        Ok(Self {
+            wire,
+            plans,
+            selected: 0,
+            epoch: 1,
+            limits: Default::default(),
+            host_width: max_width,
+            bounds: (max_width, 0),
+            staging: Vec::new(),
+            scaler: Default::default(),
+            recycler: Default::default(),
+            measure: false,
+            observation: None,
+        })
+    }
+
+    pub(super) fn monitors(&self) -> &[ActiveMonitor] {
+        self.wire.monitors()
+    }
+
+    pub(super) fn clipboard_target(
+        &self,
+        display: Option<&str>,
+    ) -> RemoteResult<crate::backend::clipboard_x11::ClipboardTarget> {
+        super::wayland_io::clipboard_target(display, self.wire.connection())
+    }
+
+    pub(super) fn input(&self) -> RemoteResult<DesktopInput> {
+        let (conn, proxy, keymap) = self
+            .wire
+            .control()
+            .ok_or("Wayland desktop input was not authorized")?;
+        Ok(DesktopInput::wayland(
+            conn,
+            proxy,
+            keymap,
+            self.monitors().to_vec(),
+        ))
+    }
+
+    pub(super) fn keyboard(&mut self) -> RemoteResult<(&super::x11_keymap::NativeKeymap, bool)> {
+        self.wire.keyboard()
+    }
+
+    pub(super) fn commit_text(&mut self, text: &str) -> RemoteResult<()> {
+        self.wire.commit_text(text)
+    }
+
+    pub(super) fn check_live(&mut self) -> RemoteResult<()> {
+        self.wire.sync(Instant::now() + PROTOCOL_TIMEOUT)
+    }
+
+    pub(super) fn connection(&self) -> &wayland_client::Connection {
+        self.wire.connection()
+    }
+
+    pub(super) fn monitor_layout(&self) -> Option<(u16, u16, Vec<ActiveMonitor>)> {
+        let plan = &self.plans[self.selected];
+        if plan.area != CaptureArea::Root {
+            return None;
+        }
+        let origin = self.input_area().origin;
+        let mut monitors = self.monitors().to_vec();
+        for m in &mut monitors {
+            m.origin.0 = m.origin.0.checked_sub(origin.0)?;
+            m.origin.1 = m.origin.1.checked_sub(origin.1)?;
+        }
+        let (width, height) = plan.rect.size();
+        Some((width, height, monitors))
+    }
+
+    pub(super) fn input_area(&self) -> InputArea {
+        self.plans[self.selected].rect.input()
+    }
+    pub(super) fn geometry_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(super) fn switch_area(&mut self, area: CaptureArea) -> RemoteResult<()> {
+        let index = self
+            .plans
+            .iter()
+            .position(|p| p.area == area)
+            .ok_or("display is outside the approved Wayland catalog")?;
+        self.wire.sync(Instant::now() + PROTOCOL_TIMEOUT)?;
+        self.selected = index;
+        self.epoch += 1;
+        Ok(())
+    }
+
+    pub(super) fn set_frame_limits(&mut self, limits: FrameLimits) -> bool {
+        let limits = self.limits.intersect(limits);
+        if limits == self.limits {
+            return false;
+        }
+        self.limits = limits;
+        self.epoch += 1;
+        true
+    }
+
+    pub(super) fn set_encoded_bounds(&mut self, width: u16, height: u16) -> bool {
+        let width = match (self.host_width, width) {
+            (0, n) | (n, 0) => n,
+            (a, b) => a.min(b),
+        };
+        if self.bounds == (width, height) {
+            return false;
+        }
+        self.bounds = (width, height);
+        self.epoch += 1;
+        true
+    }
+
+    pub(super) fn wait_for_activity_with_wake(
+        &mut self,
+        timeout: Duration,
+        wake: Option<BorrowedFd<'_>>,
+    ) -> RemoteResult<bool> {
+        self.wire.pump(Instant::now() + timeout, wake)
+    }
+
+    pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
+        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+        let plan = &self.plans[self.selected];
+        let (width, height) = plan.rect.size();
+        let dims = frame_dimensions(width, height, self.bounds.0, self.bounds.1, self.limits);
+        self.limits.validate_dimensions(dims.0, dims.1)?;
+        self.wire.request_frames(&plan.monitors, deadline)?;
+        let mut stats = CaptureObservation {
+            readback: Duration::ZERO,
+            conversion: Duration::ZERO,
+            resize: None,
+            bytes_read: 0,
+            staging_grew: false,
+        };
+        let mut image = None;
+        let mut canvas = None;
+        for &index in &plan.monitors {
+            let monitor = &self.wire.monitors()[index];
+            let rect = Rect::monitor(monitor);
+            let (file, (w, h)) = self.wire.buffer(index);
+            let (_, bytes) = buffer_layout(w.into(), h.into())?;
+            stats.staging_grew |= bytes > self.staging.capacity();
+            stats.bytes_read += bytes;
+            self.staging
+                .try_reserve_exact(bytes.saturating_sub(self.staging.len()))?;
+            self.staging.resize(bytes, 0);
+            let started = self.measure.then(Instant::now);
+            file.read_exact_at(&mut self.staging, 0)?;
+            if let Some(t) = started {
+                stats.readback += t.elapsed();
+            }
+            let started = self.measure.then(Instant::now);
+            let raw = decode_xrgb(&self.staging, w, h, &mut self.recycler)?;
+            if let Some(t) = started {
+                stats.conversion += t.elapsed();
+            }
+            if plan.monitors.len() == 1 && rect == plan.rect {
+                image = Some(raw);
+                break;
+            }
+            let rgb = resize(
+                raw,
+                monitor.size,
+                &mut self.recycler,
+                &mut self.scaler,
+                &mut stats,
+            )?;
+            let pixels = match &mut canvas {
+                Some(pixels) => pixels,
+                None => {
+                    let mut pixels = self.recycler.take(width, height)?;
+                    pixels.fill(0);
+                    canvas.insert(pixels)
+                }
+            };
+            plan.paint(pixels, monitor, &rgb);
+            self.recycler.recycle_image(rgb);
+        }
+        let rgb = match image {
+            Some(image) => image,
+            None => RgbImage::from_raw(
+                width.into(),
+                height.into(),
+                canvas.ok_or("empty Wayland capture")?,
+            )
+            .ok_or("invalid Wayland desktop canvas")?,
+        };
+        let image = resize(rgb, dims, &mut self.recycler, &mut self.scaler, &mut stats)?;
+        // Detect a lock, output replacement or local stop that raced readback
+        // before any pixels from this capture can reach the encoder.
+        self.wire.sync(deadline)?;
+        self.observation = self.measure.then_some(stats);
+        Ok(CaptureOutcome::Frame(CapturedFrame {
+            geometry_epoch: self.epoch,
+            image,
+            source_width: width,
+            source_height: height,
+        }))
+    }
+}
+
+fn resize(
+    source: RgbImage,
+    size: (u16, u16),
+    recycler: &mut CaptureImageRecycler,
+    scaler: &mut TrianglePatch,
+    stats: &mut CaptureObservation,
+) -> RemoteResult<RgbImage> {
+    let (w, h) = (size.0.into(), size.1.into());
+    if source.dimensions() == (w, h) {
+        return Ok(source);
+    }
+    let started = Instant::now();
+    let mut pixels = recycler.take(size.0, size.1)?;
+    scaler.resize_into(&source, size, &mut pixels);
+    recycler.recycle_image(source);
+    *stats.resize.get_or_insert(Duration::ZERO) += started.elapsed();
+    RgbImage::from_raw(w, h, pixels).ok_or_else(|| "invalid resized Wayland desktop".into())
+}

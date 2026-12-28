@@ -34,6 +34,23 @@ if [[ $client != - ]]; then
     cp -L "$client" "${client_elf[0]}"
 fi
 cp -L "$(guest_dependency /usr/bin/Xwayland)" /usr/bin/xkbcomp root/usr/bin/
+if [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
+    cp -L "$binaries/jwm-remote" /usr/bin/{Xvfb,xdotool,xclip,curl,xev,xwininfo,xsetroot} root/usr/bin/
+    # Per-run test identity, used only on the networkless guest loopback.
+    # The initramfs and key live under the runner's private temporary tree.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+        -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+        -keyout root/root/phone.key -out root/root/phone.crt
+    chmod 600 root/root/phone.key
+    cp -L "$(guest_dependency /usr/bin/wl-copy)" "$(guest_dependency /usr/bin/wl-paste)" root/usr/bin/
+    install -m 644 "$(dirname "$0")/remote" root/remote
+    install -m 644 "$(dirname "$0")/remote-dual" root/remote-dual
+elif [[ ${6:-} == remote-pair ]]; then
+    cp -L "$binaries/jwm-remote" "$(guest_dependency /usr/bin/wl-copy)" "$(guest_dependency /usr/bin/wl-paste)" root/usr/bin/
+    install -m 644 "$(dirname "$0")/remote" "$(dirname "$0")/remote-pair" root/
+    # Only these two guests receive this one-use key in the private initrd.
+    root/usr/bin/jwm-remote keygen --output root/root/test.key
+fi
 ln -s busybox root/bin/sh
 ln -s udevadm root/bin/systemd-udevd
 printf 'root:x:0:0:Guest:/root:/bin/sh\nnobody:x:65534:65534:Guest:/:/bin/false\n' > root/etc/passwd
@@ -48,6 +65,7 @@ done
 : > root/modules
 # A built-in driver produces no insmod lines.
 drivers=(virtio-gpu virtio_input evdev)
+if [[ ${6:-} == remote-pair ]]; then drivers+=(virtio_net); fi
 if [[ ${6:-} == prime || ${6:-} == triple ]]; then drivers+=(cirrus); fi
 for driver in "${drivers[@]}"; do
     modprobe -d "$kernel_root" --set-version="$kernel" --show-depends "$driver" | awk '/^insmod/ {print $2}' |

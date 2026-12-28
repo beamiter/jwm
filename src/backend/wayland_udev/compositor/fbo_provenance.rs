@@ -74,6 +74,46 @@ impl FboProvenance {
         self.published
     }
 }
+/// Conservative screen rows covered by an overlay pass. Include the whole
+/// horizontal band, rounding outwards with a guard pixel at either edge.
+#[derive(Default)]
+pub(super) struct OccludedRows(Option<(i64, i64)>);
+
+impl OccludedRows {
+    pub(super) fn include(&mut self, y: f32, height: f32) {
+        if !y.is_finite() || !height.is_finite() || height < 0.0 {
+            self.0 = Some((i64::MIN, i64::MAX));
+            return;
+        }
+        let start = (f64::from(y).floor() as i64).saturating_sub(1);
+        let end = ((f64::from(y) + f64::from(height)).ceil() as i64).saturating_add(1);
+        self.0 = Some(match self.0 {
+            None => (start, end),
+            Some((min, max)) => (min.min(start), max.max(end)),
+        });
+    }
+
+    /// Keep one contiguous strip of the sampled quad wholly outside the
+    /// recorded draws. Cursor visibility is verified independently at scanout.
+    pub(super) fn remaining(&self, rect: (i32, i32, u32, u32)) -> Option<(i32, i32, u32, u32)> {
+        let Some((start, end)) = self.0 else {
+            return Some(rect);
+        };
+        let (x, y, w, h) = rect;
+        let top = i64::from(y);
+        let bottom = top + i64::from(h);
+        let above = start.clamp(top, bottom) - top;
+        let below = bottom - end.clamp(top, bottom);
+        if above == 0 && below == 0 {
+            None
+        } else if above >= below {
+            Some((x, y, w, above as u32))
+        } else {
+            Some((x, i32::try_from(bottom - below).ok()?, w, below as u32))
+        }
+    }
+}
+
 impl FboPresentationCandidate {
     pub(super) fn visible_interior(
         self,
@@ -247,4 +287,24 @@ mod tests {
         assert!(c.visible_interior(3.0, Some(3.0)).is_none());
         assert!(c.visible_interior(f32::NAN, None).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fbo_provenance_toast_bounds_exclude_labels_and_fully_covered_interiors() {
+    let mut rows = OccludedRows::default();
+    let area = (5, 10, 90, 80);
+    assert_eq!(rows.remaining(area), Some(area));
+    rows.include(8.4, 10.2);
+    assert_eq!(rows.remaining(area), Some((5, 20, 90, 70)));
+    rows.include(20.0, 30.5);
+    assert_eq!(rows.remaining(area), Some((5, 52, 90, 38)));
+    assert!(rows.remaining((8, 25, 10, 20)).is_none());
+    rows.include(65.0, 30.0);
+    assert!(rows.remaining(area).is_none());
+    let mut bottom = OccludedRows::default();
+    bottom.include(70.2, 21.);
+    assert_eq!(bottom.remaining(area), Some((5, 10, 90, 59)));
+    bottom.include(f32::NAN, 2.);
+    assert!(bottom.remaining(area).is_none());
 }

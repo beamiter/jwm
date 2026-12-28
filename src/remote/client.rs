@@ -709,24 +709,33 @@ pub fn run_client_reconnecting_with_video_codec(
     reconnect_client(options, attempts, preferred, None, false)
 }
 
-/// Toggle one direct viewer per X11 screen and endpoint, or cycle its shared source.
+/// Toggle one viewer per local display and endpoint, or cycle its shared source.
 pub fn run_client_toggling_with_video_codec(
     options: ClientOptions,
     attempts: u8,
     preferred: impl Into<ClientMedia>,
     next_source: bool,
 ) -> RemoteResult<()> {
-    if options.viewer_backend != ViewerBackend::X11 {
-        return Err(invalid_data("--toggle requires the X11 viewer").into());
-    }
+    validate_viewer_backend(&options)?;
     // Keep existing direct selection names. Relayed viewers sharing a TCP
     // endpoint must still have distinct shortcuts for each desktop.
     let endpoint = match &options.address {
         super::relay::Endpoint::Direct(address) => address.clone(),
         relay => relay.history_target(),
     };
-    let Some(toggle) = ConnectToggle::claim(options.display.as_deref(), &endpoint, next_source)?
-    else {
+    let owner = match options.viewer_backend {
+        ViewerBackend::X11 => {
+            ConnectToggle::claim(options.display.as_deref(), &endpoint, next_source)?
+        }
+        #[cfg(feature = "remote-wayland")]
+        ViewerBackend::WaylandDesktop => ConnectToggle::claim_wayland(
+            options.viewer_wayland_display.as_deref(),
+            &endpoint,
+            next_source,
+        )?,
+        _ => return Err(invalid_data("--toggle requires a desktop viewer").into()),
+    };
+    let Some(toggle) = owner else {
         return Ok(());
     };
     reconnect_client(options, attempts, preferred, Some(&toggle), false)
@@ -1133,6 +1142,25 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
             invalid_data("--viewer-wayland-display requires Wayland viewer backend").into(),
         );
     }
+    if options.viewer_backend == ViewerBackend::WaylandDesktop
+        && (!super::capabilities::NATIVE_WAYLAND
+            || options.wayland_keyboard
+            || options.wayland_pointer
+            || options.wayland_control
+            || options.wayland_text.is_some()
+            || options.wayland_popup_pointer
+            || options.wayland_scroll
+            || options.wayland_horizontal_scroll
+            || options.wayland_gestures
+            || options.resumable_control
+            || options.wayland_seamless_input
+            || options.display.is_some()
+            || options.window_position.is_some()
+            || options.x11_parent_window.is_some()
+            || (options.view_only && options.grab_input))
+    {
+        return Err(invalid_data("wayland-desktop needs a native desktop viewer without scoped input or X11 display settings").into());
+    }
     if options.viewer_backend == ViewerBackend::Wayland {
         if !super::capabilities::NATIVE_WAYLAND
             || usize::from(options.view_only)
@@ -1214,7 +1242,7 @@ fn requested_video_codec(options: &ClientOptions, preferred: FrameCodec) -> Fram
     if !preferred.is_hardware() {
         return FrameCodec::JpegTiles;
     }
-    if (options.viewer_backend != ViewerBackend::X11 && !options.view_only)
+    if (options.viewer_backend == ViewerBackend::Wayland && !options.view_only)
         || options.static_lossless
         || options.wayland_keyboard
         || options.wayland_pointer
@@ -1299,8 +1327,12 @@ fn run_client_session(
         && !options.wayland_control
         && options.wayland_text.is_none()
         && !options.wayland_popup_pointer;
+    let desktop_viewer = Viewer::prepare_desktop(&options)?;
     let keymap = if request_input {
-        read_display(options.display.as_deref())?
+        match &desktop_viewer {
+            Some(viewer) => viewer.desktop_keymap()?,
+            None => read_display(options.display.as_deref())?,
+        }
     } else {
         KeymapTable::empty()
     };
@@ -1324,7 +1356,7 @@ fn run_client_session(
             },
             super::x11_viewer::supports_cursor_plane(options.display.as_deref())?,
         ),
-        ViewerBackend::Wayland => (
+        ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => (
             super::viewer_backend::wayland_initial_size(options.window_size).dimensions(),
             false,
         ),
@@ -1500,14 +1532,19 @@ fn run_client_session(
         eprintln!("jwm-remote: clipboard files are not enabled for this session");
     }
     let (mut wake_receiver, wake_sender) = wake_pair()?;
-    let managed_clipboard = toggle
-        .filter(|toggle| !toggle.owns_shortcut() && options.viewer_backend == ViewerBackend::X11);
+    let managed_clipboard = toggle.filter(|toggle| {
+        !toggle.owns_shortcut() && options.viewer_backend != ViewerBackend::Wayland
+    });
     let (mut clipboard_sync, clipboard_inbox, clipboard_outbox) = if hello.clipboard_enabled {
         *stage = ClientStage::LocalClipboard;
         let clipboard_wake = Arc::new(wake_sender.try_clone()?);
         let record_wake = Arc::clone(&clipboard_wake);
-        match ClipboardSync::start(
-            options.display.as_deref(),
+        let target = match &desktop_viewer {
+            Some(viewer) => viewer.desktop_clipboard(options.viewer_wayland_display.as_deref())?,
+            None => crate::backend::clipboard_x11::ClipboardTarget::x11(options.display.as_deref()),
+        };
+        match ClipboardSync::start_on(
+            target,
             SyncOptions {
                 send: hello.stream.clipboard_directions & 1 != 0,
                 receive: hello.stream.clipboard_directions & 2 != 0,
@@ -1564,7 +1601,8 @@ fn run_client_session(
     let engine_toggle = toggle.filter(|toggle| !toggle.owns_shortcut());
     let detailed_telemetry = options.stats_json || engine_toggle.is_some();
     initial_state.telemetry.detailed = detailed_telemetry;
-    initial_state.read_ahead = (options.viewer_backend == ViewerBackend::X11 || options.view_only)
+    initial_state.read_ahead = (options.viewer_backend != ViewerBackend::Wayland
+        || options.view_only)
         && !hello.stream.wayland_keyboard
         && !hello.stream.wayland_pointer
         && !hello.stream.wayland_control
@@ -1730,8 +1768,15 @@ fn run_client_session(
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
-    let mut viewer = if let Some(mut viewer) = recovery_window.as_deref_mut().and_then(Option::take)
-    {
+    let mut viewer = if let Some(mut viewer) = desktop_viewer {
+        viewer.admit_desktop(
+            &options,
+            hello.pointer_enabled,
+            hello.keyboard_enabled,
+            &keymap,
+        )?;
+        viewer
+    } else if let Some(mut viewer) = recovery_window.as_deref_mut().and_then(Option::take) {
         if !viewer.resume_disconnected_window(current_source_label(&state))? {
             return Ok(());
         }
@@ -2940,7 +2985,7 @@ fn viewer_loop(
         .is_some_and(|catalog| catalog.entries.len() > 1);
     // Only ordinary desktop connections use local display preferences.
     // A transport retry still starts at the host's default source.
-    let display_peer = (toggle.is_none() && matches!(viewer, Viewer::X11(_)))
+    let display_peer = (toggle.is_none() && viewer.is_desktop_viewer())
         .then(|| {
             OUTBOUND_HISTORY.with_borrow(|history| {
                 let history = history.as_ref()?;
@@ -3849,10 +3894,18 @@ fn viewer_loop(
         // into its final size, so a drag produces one request rather than one
         // per intermediate size.
         let viewport = viewer.viewport();
-        if let Some(follow) = state.resize.lock().unwrap().follow.as_mut() {
-            follow.viewport(viewport);
-        }
-        if !outcome.close {
+        let explicit_resize = {
+            let mut resize = state.resize.lock().unwrap();
+            if let Some(follow) = resize.follow.as_mut() {
+                follow.viewport(viewport);
+            }
+            resize.explicit_in_progress()
+        };
+        // Fitting the viewer after the first frame can advance the host's
+        // geometry epoch before the one-shot resize for that frame reaches
+        // it. Leave the reported size untouched until the reply, then fit
+        // the newest viewport. Never retry a stale native request.
+        if !outcome.close && !explicit_resize {
             if state.wayland_popup.lock().unwrap().enabled {
                 // Popup proofs describe the fixed native canvas. Record the
                 // local viewport for the invalidation check, never request
@@ -6698,6 +6751,10 @@ struct ClientResize {
     pending: Option<(super::window_resize::ResizeRequest, Instant)>,
 }
 impl ClientResize {
+    fn explicit_in_progress(&self) -> bool {
+        self.requested.is_some() || self.pending.is_some()
+    }
+
     fn after_presentation(
         &mut self,
         scope: (u64, u64),
@@ -12948,7 +13005,9 @@ mod explicit_resize_tests {
             }),
             pending: None,
         };
+        assert!(state.explicit_in_progress());
         let req = state.after_presentation((3, 7), now).unwrap();
+        assert!(state.explicit_in_progress());
         assert_eq!((req.source_epoch, req.geometry_epoch), (3, 7));
         assert!(state.after_presentation((3, 8), now).is_none());
         assert!(state.check_timeout(now + Duration::from_secs(5)).is_err());
@@ -12965,6 +13024,7 @@ mod explicit_resize_tests {
         assert!(state.pending.is_some());
         result.source_epoch = 3;
         state.receive(result).unwrap();
+        assert!(!state.explicit_in_progress());
         assert!(state.pending.is_none());
         assert!(state.receive(result).is_err());
     }
@@ -13018,6 +13078,40 @@ mod native_viewer_permission_tests {
             validate_viewer_backend(&options).is_ok(),
             cfg!(feature = "remote-wayland")
         );
+        let mut desktop = options.clone();
+        desktop.viewer_backend = ViewerBackend::WaylandDesktop;
+        desktop.viewer_wayland_display = Some("wayland-test".into());
+        desktop.clipboard = true;
+        assert_eq!(
+            validate_viewer_backend(&desktop).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        desktop.view_only = false;
+        desktop.grab_input = true;
+        desktop.seamless_input = Some(SeamlessInput::Click);
+        assert_eq!(
+            validate_viewer_backend(&desktop).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        for mutation in 0..10 {
+            let mut invalid = desktop.clone();
+            match mutation {
+                0 => invalid.display = Some(":0".into()),
+                1 => invalid.wayland_keyboard = true,
+                2 => invalid.wayland_pointer = true,
+                3 => invalid.wayland_control = true,
+                4 => invalid.wayland_popup_pointer = true,
+                5 => invalid.x11_parent_window = std::num::NonZeroU32::new(1),
+                6 => invalid.resumable_control = true,
+                7 => invalid.view_only = true,
+                8 => invalid.wayland_scroll = true,
+                _ => invalid.grab_input = false,
+            }
+            assert!(
+                validate_viewer_backend(&invalid).is_err(),
+                "desktop mutation {mutation}"
+            );
+        }
         // No display, socket or key file may be opened for an unsupported
         // seamless policy, including callers of the concrete viewer factory.
         for (backend, grab, view_only) in [
@@ -13030,7 +13124,8 @@ mod native_viewer_permission_tests {
             seamless.grab_input = grab;
             seamless.view_only = view_only;
             seamless.seamless_input = Some(SeamlessInput::Hover);
-            let expected = "seamless input requires X11, --grab-input and input control";
+            let expected =
+                "seamless input requires a desktop viewer, --grab-input and input control";
             assert_eq!(
                 validate_viewer_backend(&seamless).unwrap_err().to_string(),
                 expected

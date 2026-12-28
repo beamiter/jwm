@@ -9,6 +9,9 @@ when the viewer can reach the host. For a phone, choose a
 to an existing relay, open Remote Control and press **Ctrl+J** ·
 [新电脑加入指南](remote-onboarding.zh-CN.md).
 
+On JWM `wayland-udev`, use [native desktop sharing](#wayland-desktop-sharing)
+or read the [Wayland 远控指南](remote-wayland-desktop.zh-CN.md).
+
 ## Third-party remote desktop shortcuts
 
 When Sunlogin / 向日葵, RustDesk, a VM viewer, or another remote client does
@@ -48,10 +51,53 @@ no exit remains.
 
 ## Built-in JWM remote control
 
-The initial X11 compatibility target shares one JWM X11 desktop with another JWM X11 session. It is
-implemented once for the X Composite surface used by both the `x11rb` and
-`xcb` backends. Scoped native Wayland capture and viewing were added later (see below). Windows/macOS and other Linux window
-managers are outside this first compatibility target.
+The desktop protocol works across JWM `x11rb`, `xcb` and `wayland-udev`.
+Both X11 backends use the same X Composite path. Native Wayland shares
+selected outputs using JWM's compositor and uses a separate local grant
+for input. A [single-window grant](remote-wayland-source.md) retains its own
+scope and never authorizes desktop control.
+
+### Wayland desktop sharing
+
+Run an up-to-date JWM compositor and a helper built with `remote-wayland`
+(included by default). On the host, choose **Share one session** in Remote
+Control, or start the host from the unlocked graphical session. The following
+example assumes the same private desktop key has been installed on both sides
+and uses the default loopback listener.
+
+```sh
+jwm-remote host --wayland-desktop --once --allow-input --allow-clipboard
+jwm-remote connect 127.0.0.1 --viewer-backend wayland-desktop --grab-input --seamless-input=click --clipboard
+```
+
+For a trusted LAN, specify the host's local address with `--listen` and
+`--allow-lan`, and connect to that address. The same flags also work with an
+existing [relay](#internet-relay). The X11 viewer can use this host, and
+the native viewer can connect to either X11 backend. The command line
+defaults to X11. The picker chooses a native window on a compatible JWM
+Wayland desktop unless the profile requests X11 display or placement.
+
+- The host defaults to viewing only. Input, clipboard or sound prompts the
+  local user to press **Ctrl+Shift+F12** on the physical keyboard within
+  30 seconds. **Esc** declines. Press **Ctrl+Shift+F12** again to stop.
+  Lock, VT switch and changes to an approved output end the grant.
+- Use `--monitor NAME` or `--region=WIDTHxHEIGHT+X+Y` for a single view.
+  With `--share-all-monitors`, press **Ctrl+Super+Shift+F12** to cycle the
+  authorized outputs and the combined desktop. Keyboard input follows the
+  focused application. Cropping the image does not isolate keys or clipboard.
+- Click the displayed frame to control it. **Ctrl+Super+F12** releases
+  input. **Ctrl+Super+Alt+F12** successively disables files, images and
+  text. The viewer's `--escape-key` changes F12 for these local shortcuts.
+  In `--toggle` mode **Super+R** closes and **Super+Shift+R** switches source.
+- The native viewer checks presentation feedback and its local keymap.
+  Grab mode requires shortcut inhibition, plus pointer constraints for
+  exclusive grabs. Clipboard sharing uses `ext-data-control-v1` and the
+  same content, direction, staging and file limits as X11.
+- Native desktop sharing runs for one foreground session. Login services,
+  remote lock-screen access, XEmbed and the SSH convenience launcher still
+  require their X11 paths. Use `--wayland-select` for an individual window.
+
+### X11 desktop sharing
 
 The helper is a separate process: X11 readback, JPEG encoding, a slow peer,
 and a broken network stay outside JWM's compositor event loop. With
@@ -706,7 +752,7 @@ jwm-remote host --relay office --lan-listen 192.168.1.50 --allow-audio
 jwm-remote connect --relay office --prefer-lan 192.168.1.50 --audio --reconnect-attempts 2
 ```
 
-Sound requires a current X11 desktop host with `parec` and a viewer
+Sound requires a desktop host with `parec` and a viewer
 with `paplay`. The output monitor includes sounds from other applications.
 The optional Hello flag 0x10 negotiates 20 ms blocks of 24 kHz mono
 signed 16-bit little-endian PCM (record kind 55) after first frame
@@ -1139,8 +1185,10 @@ to compatible native presentation as described below.
 | --- | --- | --- | --- |
 | X11 desktop capture and X11 viewer | `remote-x11` | JPEG tiles. With `remote-h264`, H.264 or HEVC 4:4:4 when both peers pass their hardware probes | Opt-in XTEST and clipboard. Direct and relayed viewers can cycle explicitly shared sources and retry eligible transport failures. |
 | X11 single-window source | `remote-x11` | JPEG tiles | Explicit one-session grant and view-only, with a separate [native resize opt-in](remote-window-view.md#explicit-native-source-resize-experimental). |
+| Native Wayland desktop host | `remote-wayland` | Composited outputs, combined desktop or region with embedded cursor | One session. Locally confirmed desktop input, clipboard and optional sound. Also available to the foreground phone host. |
+| Native Wayland desktop viewer | `remote-wayland` | Native presentation feedback, continuous resize and authorized source switching | Desktop keyboard, pointer, scroll, grab, clipboard, shortcut toggle and eligible direct/relay reconnects. |
 | Native Wayland single-surface capture | `remote-wayland` | JPEG tiles and negotiated lossless repair. With `remote-h264`, opt-in DMA-BUF to H.264 for a fixed view-only source. | View-only and managed one-shot control can switch among locally granted windows. Each scoped lease applies to one surface. |
-| Native Wayland viewer | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
+| Scoped Wayland viewer (`--viewer-backend wayland`) | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
 | SSH convenience command | `remote-x11` | Same X11 video negotiation through a loopback SSH tunnel | Uses an X11 host and viewer. |
 
 For the individual Wayland modes see [native viewer](remote-wayland-viewer.md)

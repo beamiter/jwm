@@ -240,52 +240,57 @@ fn flush_teardown(
 
 impl WaylandViewer {
     pub(in crate::remote) fn begin_local_cleanup(&mut self) -> RemoteResult<()> {
+        let desktop = self.cleanup_desktop();
         let backend = self.conn.backend();
-        self.state.handoff.cleanup(|| {
-            flush_teardown(
-                || {
-                    backend.flush().map_err(|error| match error {
-                        WaylandError::Io(error) => error,
-                        error => io::Error::other(error),
-                    })
-                },
-                |remaining| {
-                    let mut fds = [PollFd::new(backend.poll_fd(), PollFlags::POLLOUT)];
-                    let timeout = PollTimeout::try_from(remaining).map_err(io::Error::other)?;
-                    poll(&mut fds, timeout).map_err(io::Error::from)?;
-                    if fds[0]
-                        .revents()
-                        .unwrap_or(PollFlags::empty())
-                        .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "local Wayland connection closed",
-                        ));
-                    }
-                    Ok(())
-                },
-                || {
-                    use std::os::fd::AsRawFd;
-                    // SAFETY: poll_fd is the live socket of this viewer's own
-                    // backend. Shutdown changes neither fd ownership nor its
-                    // lifetime; Connection/its proxies still close it normally.
-                    if unsafe { libc::shutdown(backend.poll_fd().as_raw_fd(), libc::SHUT_RDWR) }
-                        == 0
-                    {
+        let flush =
+            || {
+                flush_teardown(
+                    || {
+                        backend.flush().map_err(|error| match error {
+                            WaylandError::Io(error) => error,
+                            error => io::Error::other(error),
+                        })
+                    },
+                    |remaining| {
+                        let mut fds = [PollFd::new(backend.poll_fd(), PollFlags::POLLOUT)];
+                        let timeout = PollTimeout::try_from(remaining).map_err(io::Error::other)?;
+                        poll(&mut fds, timeout).map_err(io::Error::from)?;
+                        if fds[0].revents().unwrap_or(PollFlags::empty()).intersects(
+                            PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL,
+                        ) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "local Wayland connection closed",
+                            ));
+                        }
                         Ok(())
-                    } else {
-                        let error = io::Error::last_os_error();
-                        if error.kind() == io::ErrorKind::NotConnected {
+                    },
+                    || {
+                        use std::os::fd::AsRawFd;
+                        // SAFETY: poll_fd is the live socket of this viewer's own
+                        // backend. Shutdown changes neither fd ownership nor its
+                        // lifetime; Connection/its proxies still close it normally.
+                        if unsafe { libc::shutdown(backend.poll_fd().as_raw_fd(), libc::SHUT_RDWR) }
+                            == 0
+                        {
                             Ok(())
                         } else {
-                            Err(error)
+                            let error = io::Error::last_os_error();
+                            if error.kind() == io::ErrorKind::NotConnected {
+                                Ok(())
+                            } else {
+                                Err(error)
+                            }
                         }
-                    }
-                },
-                Instant::now,
-            )
-        })
+                    },
+                    Instant::now,
+                )
+            };
+        if desktop {
+            flush()
+        } else {
+            self.state.handoff.cleanup(flush)
+        }
     }
     pub(in crate::remote) fn enable_wayland_seamless_input(
         &mut self,

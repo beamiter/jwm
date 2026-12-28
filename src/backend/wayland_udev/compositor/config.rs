@@ -608,6 +608,18 @@ impl WaylandCompositor {
         self.needs_render = true;
     }
 
+    pub(crate) fn push_status_toast(
+        &mut self,
+        slot: &mut Option<u64>,
+        toast: crate::backend::api::ToastNotification,
+    ) {
+        let removed = self
+            .toast_stack
+            .push_status(slot, toast, std::time::Instant::now());
+        self.toast_retired.extend(removed);
+        self.needs_render = true;
+    }
+
     /// The card geometry of the last drawn frame — the very list
     /// [`Self::click_toast`] resolves against. The backend publishes it to the
     /// input dispatcher so a press on a card is kept away from the client the

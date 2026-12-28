@@ -116,6 +116,15 @@ impl fmt::Display for KeymapMatch {
     }
 }
 
+/// Canonical local levels for translating named phone actions. Only the
+/// compact comparison table is ever sent to a desktop peer.
+#[cfg(feature = "remote-wayland")]
+pub(super) struct NativeKeymap {
+    pub table: KeymapTable,
+    pub symbols: Vec<u32>,
+    pub modifiers: Vec<u8>,
+}
+
 impl KeymapTable {
     /// The table a view-only viewer sends: no keyboard to describe.
     #[must_use]
@@ -152,6 +161,84 @@ impl KeymapTable {
             modifiers.keycodes_per_modifier(),
             &modifiers.keycodes,
         ))
+    }
+
+    /// Describe the compositor's *actual* XKB map in the same two groups and
+    /// two levels the desktop wire protocol compares for a core X11 keyboard.
+    /// This is never used in place of the full proof for a scoped lease.
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn native(bytes: &[u8]) -> RemoteResult<NativeKeymap> {
+        use xkbcommon::xkb;
+        let text = std::str::from_utf8(bytes.strip_suffix(&[0]).unwrap_or(bytes))?;
+        if text.is_empty() || text.len() > super::wayland_io::MAX_KEYMAP || text.contains('\0') {
+            return Err(invalid_data("invalid desktop keyboard map").into());
+        }
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_string(
+            &ctx,
+            text.into(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| invalid_data("cannot compile desktop keyboard map"))?;
+        // xkbcommon exposes the real modifier bindings in its own canonical
+        // serialization. Never parse the peer's original text for this.
+        let names = [
+            "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5",
+        ];
+        let mut rows: [Vec<u8>; 8] = Default::default();
+        let malformed = || invalid_data("unrepresentable desktop modifier mapping");
+        let canonical = map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        for line in canonical.lines().map(str::trim) {
+            let Some(line) = line.strip_prefix("modifier_map ") else {
+                continue;
+            };
+            let (modifier, values) = line.split_once('{').ok_or_else(malformed)?;
+            let index = names
+                .iter()
+                .position(|&name| name == modifier.trim())
+                .ok_or_else(malformed)?;
+            for key in values.strip_suffix("};").ok_or_else(malformed)?.split(',') {
+                let name = key
+                    .trim()
+                    .strip_prefix('<')
+                    .and_then(|v| v.strip_suffix('>'))
+                    .ok_or_else(malformed)?;
+                let code = map.key_by_name(name).ok_or_else(malformed)?;
+                rows[index].push(u8::try_from(u32::from(code))?);
+            }
+        }
+        let width = rows.iter().map(Vec::len).max().unwrap_or_default();
+        if width == 0 || width > u8::MAX.into() {
+            return Err(malformed().into());
+        }
+        let mut modifiers = Vec::with_capacity(8 * width);
+        for row in &mut rows {
+            row.resize(width, 0);
+            modifiers.extend_from_slice(row);
+        }
+        let mut symbols = Vec::with_capacity(248 * 4);
+        for code in MIN_X11_KEYCODE..=u8::MAX {
+            let key = xkb::Keycode::new(code.into());
+            let mut row = [0; 4];
+            let mut supported = true;
+            for group in 0..map.num_layouts_for_key(key).min(2) {
+                for level in 0..map.num_levels_for_key(key, group).min(2) {
+                    match map.key_get_syms_by_level(key, group, level) {
+                        [] => {}
+                        [sym] => row[(2 * group + level) as usize] = sym.raw(),
+                        _ => supported = false,
+                    }
+                }
+            }
+            symbols.extend(if supported { row } else { [0; 4] });
+        }
+        let table = Self::from_core(MIN_X11_KEYCODE, 248, 4, &symbols, width as u8, &modifiers);
+        Ok(NativeKeymap {
+            table,
+            symbols,
+            modifiers,
+        })
     }
 
     /// Build a table from the raw core-protocol replies.
@@ -423,6 +510,49 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        feature = "remote-wayland",
+        any(
+            feature = "backend-x11rb",
+            feature = "backend-xcb",
+            feature = "wayland-backends"
+        )
+    ))]
+    #[test]
+    fn native_desktop_map_negotiates_with_the_real_x11_desktop() {
+        use xkbcommon::xkb;
+        let x = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let core = read_display(Some(x.name())).unwrap();
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = |layout| {
+            let xkb = xkb::Keymap::new_from_names(
+                &ctx,
+                "evdev",
+                "pc105",
+                layout,
+                "",
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap();
+            KeymapTable::native(xkb.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1).as_bytes())
+                .unwrap()
+                .table
+        };
+        let us = map("us");
+        assert_eq!(core.compare(&us), KeymapMatch::Compatible);
+        assert_eq!(us.compare(&core), KeymapMatch::Compatible);
+        let verified = core.negotiate_host(&us).unwrap();
+        for code in [9, 37, 38, 50, 64, 108, 133] {
+            assert!(verified.forwards_key(code));
+        }
+        assert!(!verified.forwards_key(203));
+        let de = map("de");
+        assert_ne!(us.key(29), de.key(29)); // Y and Z are exchanged.
+        assert_ne!(core.compare(&de), KeymapMatch::Compatible);
+        assert!(KeymapTable::native(b"broken\0map").is_err());
+    }
 
     const ESCAPE: u32 = 0xff1b;
     const SHIFT_L: u32 = 0xffe1;

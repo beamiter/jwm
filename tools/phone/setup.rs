@@ -9,7 +9,6 @@ use jwm::remote::relay_setup::{
     RelayConfig, RelayRoute, current_remote_dir, load_config, relay_key_path,
 };
 use jwm::remote::usability::key_metadata;
-use jwm::remote::x11_capture::active_monitors;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 
@@ -38,7 +37,7 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
             "Turn off phone access…  |  {} · Keep pairing",
             grant.target
         ));
-    } else {
+    } else if !crate::wayland_session() {
         choices.extend(saved.iter().map(|p| {
             format!(
                 "Always allow {}…  |  Start at login · {}",
@@ -109,7 +108,7 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
     };
     // Pin a single monitor by name so attaching another display cannot
     // automatically broaden this grant. A combined view needs an explicit choice.
-    let monitors = active_monitors(None)?;
+    let monitors = crate::desktop_monitors(crate::wayland_session(), None)?;
     let selected = if monitors.len() == 1 {
         0
     } else {
@@ -352,7 +351,7 @@ fn reopen(phone: &SavedPhone) -> RemoteResult<()> {
 
 pub(super) fn saved_args(phone: &SavedPhone) -> RemoteResult<PhoneArgs> {
     if let Some(name) = &phone.monitor
-        && !active_monitors(None)?
+        && !crate::desktop_monitors(crate::wayland_session(), None)?
             .iter()
             .any(|monitor| &monitor.name == name)
     {

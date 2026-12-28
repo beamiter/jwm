@@ -4,6 +4,10 @@
 //! independent of whichever transport (`x11rb` or `xcb`) the running JWM uses,
 //! while XTEST still injects into the same X server-wide input stream.
 
+#[path = "desktop_input.rs"]
+mod desktop_input;
+pub(super) use desktop_input::DesktopInput;
+
 use std::error::Error;
 use std::fmt;
 
@@ -51,20 +55,40 @@ pub enum InputEvent {
 /// Errors reported while opening X11 or injecting an input operation.
 #[derive(Debug)]
 pub enum InputError {
+    #[cfg(feature = "remote-wayland")]
+    Wayland(std::io::Error),
     Connect(x11rb::rust_connection::ConnectError),
     Connection(x11rb::errors::ConnectionError),
     Reply(x11rb::errors::ReplyError),
-    ScreenUnavailable { screen: usize },
-    UnsupportedXtestVersion { major: u8, minor: u16 },
-    InvalidKeycode { keycode: u8, min: u8, max: u8 },
-    InvalidButton { button: u8 },
-    UnmappedButton { button: u8 },
-    CoordinateOutOfRange { axis: char, value: u16 },
+    ScreenUnavailable {
+        screen: usize,
+    },
+    UnsupportedXtestVersion {
+        major: u8,
+        minor: u16,
+    },
+    InvalidKeycode {
+        keycode: u8,
+        min: u8,
+        max: u8,
+    },
+    InvalidButton {
+        button: u8,
+    },
+    UnmappedButton {
+        button: u8,
+    },
+    CoordinateOutOfRange {
+        axis: char,
+        value: u16,
+    },
 }
 
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(error) => write!(f, "Wayland input unavailable: {error}"),
             Self::Connect(error) => write!(f, "could not connect to X11: {error}"),
             Self::Connection(error) => write!(f, "X11 connection error: {error}"),
             Self::Reply(error) => write!(f, "X11 reply error: {error}"),
@@ -98,6 +122,8 @@ impl fmt::Display for InputError {
 impl Error for InputError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(error) => Some(error),
             Self::Connect(error) => Some(error),
             Self::Connection(error) => Some(error),
             Self::Reply(error) => Some(error),

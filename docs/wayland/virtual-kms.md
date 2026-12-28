@@ -38,6 +38,41 @@ The runner expects the standard `usr/bin`, `usr/sbin`, `usr/share` and
 `usr/lib/x86_64-linux-gnu` layout beneath that directory. It installs nothing.
 Use `--topology single` to skip the second boot.
 
+## Remote desktop
+
+Build `jwm-remote` from the same checkout as the compositor, with default
+features. In addition to the dependencies above the desktop fixtures use
+`wl-copy` and `wl-paste`. The two mixed-backend fixtures need Xvfb, xdotool,
+xclip, xev, xwininfo, xsetroot, OpenSSL and curl.
+
+```sh
+cargo build --locked --release --bin jwm --bin jwm-tool --bin jwm-remote
+cargo build --locked --manifest-path crates/jwm_shell/Cargo.toml --example native_shell_client
+for topology in remote remote-dual remote-pair; do
+  python3 scripts/test-virtual-kms.py --topology "$topology" \
+    --evidence-dir "artifacts/$topology-$(date +%s)"
+done
+```
+
+- `remote` exercises local refusal and approval, release of held input,
+  HTTPS phone control, Unicode text through a test input method, clipboard
+  in both directions and stopping on VT switch. An isolated Xvfb runs the
+  X11 half of each test. The reverse direction checks the native viewer's
+  grab, release, reacquisition, clipboard restrictions and toggle shortcuts.
+- `remote-dual` checks both monitors, the combined view, cursor placement,
+  return to the original source, revocation on output change and a cropped
+  share with translated pointer coordinates.
+- `remote-pair` runs **two** KVM guests. Allow about 6 GiB of free RAM and
+  include virtio-net in the guest kernel. QEMU passes Ethernet frames over
+  a private socket pair between the guests. There is no host interface,
+  default route, port forwarding or external peer. A fresh key is shared
+  only through the temporary initramfs. Both ends run JWM Wayland without
+  `DISPLAY`. The runner checks actual viewer pixels, input edges before
+  and after three source changes, clipboard delivery and local revocation.
+
+These tests provide software-rendered KMS evidence. They do not exercise
+a physical GPU, real Wi-Fi, the public relay or an actual phone browser.
+
 ## Dual-output recovery without KVM
 
 Use this shorter fixture on an x86-64 host without access to KVM. It boots

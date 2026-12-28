@@ -1163,6 +1163,20 @@ impl<D: 'static> ErasedState for State<D> {
             );
         }
 
+        // During wl_client_destroy the client's destroy listener can run
+        // before the per-resource destructors. A live sibling resource may
+        // therefore no longer have a client. Never unwrap that lookup in
+        // an FFI destructor (e.g. text-input leave on input-method exit).
+        let valid_object = |object: &InnerObjectId| {
+            let (Ok(sender), Ok(owner)) = (self.get_client(id.clone()), self.get_client(object.clone())) else {
+                return false;
+            };
+            if sender.id.ptr != owner.id.ptr {
+                panic!("Attempting to send an event with objects from wrong client.");
+            }
+            true
+        };
+
         let mut argument_list = SmallVec::<[wl_argument; 4]>::with_capacity(args.len());
         let mut arg_interfaces = message_desc.arg_interfaces.iter();
         for (i, arg) in args.iter().enumerate() {
@@ -1184,15 +1198,9 @@ impl<D: 'static> ErasedState for State<D> {
                 Argument::Object(ref o) => {
                     let next_interface = arg_interfaces.next().unwrap();
                     if !o.id.ptr.is_null() {
-                        if !o.id.alive.load(Ordering::Acquire) {
+                        if !valid_object(&o.id) {
                             unsafe { free_arrays(message_desc.signature, &argument_list) };
                             return Err(InvalidId);
-                        }
-                        // check that the object belongs to the right client
-                        if self.get_client(id.clone()).unwrap().id.ptr
-                            != self.get_client(o.id.clone()).unwrap().id.ptr
-                        {
-                            panic!("Attempting to send an event with objects from wrong client.");
                         }
                         if !same_interface(next_interface, o.id.interface) {
                             panic!("Event {}@{}.{} expects an argument of interface {} but {} was provided instead.", id.interface.name, id.id, message_desc.name, next_interface.name, o.id.interface.name);
@@ -1210,15 +1218,9 @@ impl<D: 'static> ErasedState for State<D> {
                 }
                 Argument::NewId(ref o) => {
                     if !o.id.ptr.is_null() {
-                        if !id.alive.load(Ordering::Acquire) {
+                        if !valid_object(&o.id) {
                             unsafe { free_arrays(message_desc.signature, &argument_list) };
                             return Err(InvalidId);
-                        }
-                        // check that the object belongs to the right client
-                        if self.get_client(id.clone()).unwrap().id.ptr
-                            != self.get_client(o.id.clone()).unwrap().id.ptr
-                        {
-                            panic!("Attempting to send an event with objects from wrong client.");
                         }
                         let child_interface = match message_desc.child_interface {
                             Some(iface) => iface,

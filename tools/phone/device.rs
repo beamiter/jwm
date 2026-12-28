@@ -619,6 +619,18 @@ impl Device {
         Ok(true)
     }
 
+    pub fn desktop_services(&self) -> (bool, bool) {
+        self.scope.members().iter().filter(|m| m.control).fold(
+            (false, false),
+            |(clipboard, audio), member| {
+                (
+                    clipboard || member.permissions.clipboard,
+                    audio || member.permissions.audio,
+                )
+            },
+        )
+    }
+
     pub fn member(&self, id: &str) -> Option<Browser> {
         self.scope.members().into_iter().find(|m| m.id() == id)
     }

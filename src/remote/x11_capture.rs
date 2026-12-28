@@ -87,6 +87,8 @@ bitflags::bitflags! {
         const WINDOW = 1 << 7;
         /// Native Wayland single-surface SHM capture (never an X drawable).
         const WAYLAND = 1 << 8;
+        /// A locally selected native desktop output or composite.
+        const DESKTOP_OUTPUT = 1 << 10;
         /// X11 server copy and DRI3 export followed by VA-API scaling.
         const GPU_EXPORT = 1 << 9;
         /// Downscaling in the X server instead of on the CPU.
@@ -110,7 +112,9 @@ impl CaptureMode {
     #[must_use]
     pub fn describe(self) -> String {
         let mut parts = Vec::with_capacity(5);
-        parts.push(if self.contains(Self::WAYLAND) {
+        parts.push(if self.contains(Self::DESKTOP_OUTPUT) {
+            "wayland-desktop"
+        } else if self.contains(Self::WAYLAND) {
             "wayland-surface"
         } else if self.contains(Self::WINDOW) {
             "window-pixmap"
@@ -142,7 +146,9 @@ impl CaptureMode {
         } else {
             "no-damage"
         });
-        parts.push(if self.intersects(Self::WINDOW | Self::WAYLAND) {
+        parts.push(if self.contains(Self::DESKTOP_OUTPUT) {
+            "embedded-cursor"
+        } else if self.intersects(Self::WINDOW | Self::WAYLAND) {
             "no-cursor"
         } else if self.contains(Self::CURSOR_EVENTS) {
             "cursor-events"
@@ -232,13 +238,15 @@ const ROOT_STAGING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub use super::scaling::{ScalingPolicy, nvidia_driver};
 
-/// Which X drawable supplies the remote desktop image.
+/// Which desktop supplies the remote image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureSource {
     /// Prefer the compositor overlay and fall back to the root drawable when
     /// Composite is unavailable.
     #[default]
     Auto,
+    /// Explicitly selected JWM Wayland outputs. Never open an X drawable.
+    WaylandDesktop,
     /// Capture the Composite overlay.  This includes JWM's effects and system
     /// UI, but requires the Composite extension.
     Overlay,
@@ -1330,6 +1338,9 @@ impl X11Capture {
         area: CaptureArea,
         scaling: ScalingPolicy,
     ) -> RemoteResult<Self> {
+        if requested_source == CaptureSource::WaylandDesktop {
+            return Err("Wayland desktop capture cannot use an X11 connection".into());
+        }
         Self::connect_with_driver_probe(
             display,
             requested_source,
@@ -1413,6 +1424,9 @@ impl X11Capture {
         let compositor_owner = conn.get_selection_owner(selection)?.reply()?.owner;
         let compositor = CompositorTracker::new(selection, compositor_owner, event_driven);
         let (drawable, overlay_acquired, next_overlay_retry) = match requested_source {
+            CaptureSource::WaylandDesktop => {
+                return Err("Wayland desktop requires the native capture backend".into());
+            }
             CaptureSource::Root => (root, false, None),
             CaptureSource::Auto if !composite_ready || compositor_owner == x11rb::NONE => {
                 if composite_ready && compositor_owner == x11rb::NONE {

@@ -163,13 +163,52 @@ pub(crate) fn axis<B: InputBackend>(
     x: f64,
     y: f64,
 ) {
-    set_mode(state, mode);
-    let mut frame = crate::backend::wayland_axis::pointer_axis_frame(event, native);
+    let frame = crate::backend::wayland_axis::pointer_axis_frame(event, native);
     let source = match event.source() {
         AxisSource::Finger => ScrollSource::Finger,
         AxisSource::Continuous => ScrollSource::Continuous,
         _ => ScrollSource::Wheel,
     };
+    let v120 = event
+        .amount_v120(Axis::Horizontal)
+        .or(event.amount_v120(Axis::Vertical))
+        .map(|_| {
+            (
+                event.amount_v120(Axis::Horizontal).unwrap_or(0.0),
+                event.amount_v120(Axis::Vertical).unwrap_or(0.0),
+            )
+        });
+    route_frame(
+        state,
+        frame,
+        event.device().id(),
+        v120,
+        source,
+        mode,
+        native,
+        target,
+        modifiers,
+        x,
+        y,
+    );
+}
+
+/// Route libinput, nested-host and authorized desktop wheel frames through
+/// the same focus, popup and configured wheel binding policy.
+pub(crate) fn route_frame(
+    state: &mut JwmWaylandState,
+    mut frame: AxisFrame,
+    device: String,
+    v120: Option<(f64, f64)>,
+    source: ScrollSource,
+    mode: ScrollMode,
+    native: bool,
+    target: HitTarget,
+    modifiers: u16,
+    x: f64,
+    y: f64,
+) {
+    set_mode(state, mode);
     let pointer = state.seat.get_pointer();
     // Input regions, menus or candidates can change under a stationary
     // pointer. Re-evaluate before a scroll starts. Keep an implicit grab
@@ -201,7 +240,7 @@ pub(crate) fn axis<B: InputBackend>(
                 &MotionEvent {
                     location,
                     serial: smithay::utils::SERIAL_COUNTER.next_serial(),
-                    time: event.time(),
+                    time: frame.time,
                 },
             );
             pointer.frame(state);
@@ -213,20 +252,12 @@ pub(crate) fn axis<B: InputBackend>(
         pointer.as_ref().and_then(|p| p.current_focus())
     };
     let mut packet = PointerScroll {
-        device: event.device().id(),
+        device,
         delta: frame.axis,
-        v120: event
-            .amount_v120(Axis::Horizontal)
-            .or(event.amount_v120(Axis::Vertical))
-            .map(|_| {
-                (
-                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0),
-                    event.amount_v120(Axis::Vertical).unwrap_or(0.0),
-                )
-            }),
+        v120,
         source,
         stop: frame.stop,
-        time: event.time().millis(),
+        time: frame.time.millis(),
         ..Default::default()
     };
     // Desktop wheel bindings share the WM's detent accumulator. Absence of

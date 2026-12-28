@@ -1,10 +1,10 @@
-//! Explicit X11 sharing after enrollment. A one-session host belongs to the
+//! Explicit desktop sharing after enrollment. A one-session host belongs to the
 //! stop strip. Only a separate, confirmed choice can install a user service.
 use super::*;
 use crate::access_ui::{Clipboard, CopyPreset, Side};
 use crate::child::Foreground;
 use crate::phone::lock::LockGuard;
-use jwm::remote::x11_capture::{CaptureArea, active_monitors};
+use jwm::remote::x11_capture::CaptureArea;
 use std::process::Stdio;
 
 #[derive(Default)]
@@ -156,7 +156,8 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
         format!("Done  |  {} · Keep current sharing settings", target.id()),
         "Share one session…  |  Stops on disconnect, JWM lock or Stop sharing".to_owned(),
     ];
-    if !displays::available() {
+    let wayland = crate::wayland_session();
+    if !wayland && !displays::available() {
         choices.push("Share after login…  |  Requires JWM X11 · Start now and at login".to_owned());
     }
     let persistent = match picker_ui::choose(title, &choices)? {
@@ -164,11 +165,6 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
         Some(2) => true,
         _ => return Ok(()),
     };
-    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
-    {
-        return Err(invalid_input("Sign in to a JWM X11 session to share this desktop.").into());
-    }
     if persistent && !jwm::remote::session_env::jwm_desktop(None) {
         return picker_ui::notice(
             "Automatic sharing unavailable",
@@ -190,7 +186,7 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
     else {
         return Ok(());
     };
-    let monitors = active_monitors(None)?;
+    let monitors = crate::desktop_monitors(wayland, None)?;
     let choice = if monitors.len() == 1 {
         0
     } else {
@@ -225,6 +221,9 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
         "--key-file".to_owned(),
         path_arg(&desktop)?,
     ];
+    if wayland {
+        args.push("--wayland-desktop".to_owned());
+    }
     if input {
         args.push("--allow-input".to_owned());
     }
@@ -260,6 +259,12 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
     );
     if audio {
         message.push_str("\nAllow listening to system output from all apps, including calls.");
+    }
+    if wayland {
+        if input || clipboard.enabled || audio {
+            message.push_str("\nPress Ctrl+Shift+F12 on this computer to confirm within 30 seconds. Esc declines.");
+        }
+        message.push_str("\nDuring sharing, Ctrl+Shift+F12 stops access.");
     }
     if let Some(ip) = lan {
         message.push_str(&format!(

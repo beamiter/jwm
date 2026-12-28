@@ -1,0 +1,1221 @@
+//! Native presentation of a desktop connection. Keep window leases on their
+//! original input objects: desktop events use the negotiated desktop record
+//! and are accepted only against the image actually on screen.
+use super::{
+    RemoteResult, State, ViewerEvent, WaylandViewer,
+    pointer::{Mapping, map_point},
+};
+use crate::remote::{
+    client::ClientOptions,
+    viewer_backend::SeamlessInput,
+    wayland_io::{clipboard_target, read_keymap},
+    x11_keymap::{KeymapTable, NativeKeymap},
+    x11_viewer::escape_keysym_from_name,
+};
+use std::{collections::HashSet, time::Instant};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, WEnum,
+    protocol::{wl_keyboard as kb, wl_pointer as ptr, wl_seat, wl_surface::WlSurface},
+};
+use wayland_protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1 as Cursor},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as Cursors,
+    },
+    keyboard_shortcuts_inhibit::zv1::client::{
+        zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as InhibitManager,
+        zwp_keyboard_shortcuts_inhibitor_v1::{
+            self as inhibitor, ZwpKeyboardShortcutsInhibitorV1 as Inhibitor,
+        },
+    },
+    pointer_constraints::zv1::client::{
+        zwp_confined_pointer_v1::{self as confinement, ZwpConfinedPointerV1 as Confined},
+        zwp_pointer_constraints_v1::{self as constraints, ZwpPointerConstraintsV1 as Constraints},
+    },
+};
+
+const MAX_EVENTS: usize = 512;
+const MAX_SCROLL: i32 = 16;
+
+#[derive(Default)]
+pub(super) struct Globals {
+    pub(super) inhibit: Option<u32>,
+    pub(super) constraints: Option<u32>,
+    pub(super) cursors: Option<u32>,
+}
+
+pub(super) struct Device;
+#[derive(Default)]
+struct Axes {
+    continuous: [f64; 2],
+    discrete: [Option<i32>; 2],
+    v120: [Option<i32>; 2],
+    remainder: [f64; 2],
+}
+
+impl Axes {
+    fn finish(&mut self) -> [i32; 2] {
+        let mut detents = [0; 2];
+        for (i, out) in detents.iter_mut().enumerate() {
+            let delta = if let Some(v) = self.v120[i].take() {
+                f64::from(v) / 120.0
+            } else if let Some(v) = self.discrete[i] {
+                f64::from(v)
+            } else {
+                self.continuous[i] / 15.0
+            };
+            self.discrete[i] = None;
+            self.continuous[i] = 0.0;
+            if !delta.is_finite() {
+                self.remainder[i] = 0.;
+                continue;
+            }
+            let value = self.remainder[i] + delta;
+            let bounded = value.clamp(-f64::from(MAX_SCROLL), f64::from(MAX_SCROLL));
+            *out = bounded.trunc() as i32;
+            self.remainder[i] = bounded.fract();
+        }
+        detents
+    }
+}
+
+#[derive(Default)]
+struct Grab {
+    requested: bool,
+    seamless: Option<SeamlessInput>,
+    inhibit: Option<InhibitManager>,
+    constraints: Option<Constraints>,
+    inhibitor: Option<Inhibitor>,
+    confinement: Option<Confined>,
+    active: bool,
+    confined: bool,
+    paused: bool,
+    user_released: bool,
+}
+
+impl Grab {
+    fn release(&mut self) {
+        if let Some(object) = self.inhibitor.take() {
+            object.destroy();
+        }
+        if let Some(object) = self.confinement.take() {
+            object.destroy();
+        }
+        self.active = false;
+        self.confined = false;
+    }
+
+    fn ready(&self) -> bool {
+        !self.requested || (self.active && (self.confinement.is_none() || self.confined))
+    }
+}
+
+fn has_local_release(map: &NativeKeymap, escape: u32) -> bool {
+    let width = map.modifiers.len() / 8;
+    let physical_modifier = |row: usize| {
+        map.modifiers[row * width..(row + 1) * width]
+            .iter()
+            .any(|&key| key >= 9 && map.symbols[usize::from(key - 8) * 4] != 0)
+    };
+    physical_modifier(2)
+        && physical_modifier(6)
+        && escape != 0
+        && map
+            .symbols
+            .chunks_exact(4)
+            .skip(1)
+            .any(|row| row[0] == escape)
+}
+
+#[derive(Default)]
+pub(super) struct Desktop {
+    device: Option<wl_seat::WlSeat>,
+    keyboard: Option<kb::WlKeyboard>,
+    pointer: Option<ptr::WlPointer>,
+    pub(super) surface: Option<WlSurface>,
+    local_map: Option<NativeKeymap>,
+    negotiated: Option<KeymapTable>,
+    // Activation is driven by focus on our own surface. Entry never
+    // replays any keys the user already held over another application.
+    focused: bool,
+    keys_on_enter: HashSet<u8>,
+    local_keys: HashSet<u8>,
+    keys: HashSet<u8>,
+    buttons: HashSet<u8>,
+    position: Option<(f64, f64)>,
+    cursor: Option<Cursor>,
+    pointer_serial: Option<u32>,
+    cursor_hidden: bool,
+    axes: Axes,
+    presented: Option<Mapping>,
+    discarded: u8,
+    events: Vec<ViewerEvent>,
+    failure: Option<&'static str>,
+    admitted: bool,
+    pointer_enabled: bool,
+    cycle: bool,
+    clipboard: bool,
+    escape: u32,
+    escape_name: String,
+    toggle: bool,
+    closing: bool,
+    grab: Grab,
+    title: Option<String>,
+    pub(super) clipboard_status: String,
+    pub(super) clipboard_activity: Option<String>,
+}
+
+impl Desktop {
+    pub(super) fn check(&self) -> RemoteResult<()> {
+        if let Some(reason) = self.failure {
+            return Err(reason.into());
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, event: ViewerEvent) {
+        if matches!(event, ViewerEvent::Pointer { .. })
+            && matches!(self.events.last(), Some(ViewerEvent::Pointer { .. }))
+        {
+            self.events.pop();
+        }
+        if self.events.len() >= MAX_EVENTS {
+            self.failure = Some("Wayland desktop viewer input backlog exceeded");
+            return;
+        }
+        self.events.push(event);
+    }
+
+    fn release(&mut self) {
+        if !self.keys.is_empty() || !self.buttons.is_empty() {
+            self.push(ViewerEvent::ReleaseAll);
+        }
+        self.keys.clear();
+        self.buttons.clear();
+        self.axes = Axes::default();
+    }
+
+    fn ungrab(&mut self, user: bool) {
+        self.release();
+        self.grab.release();
+        if user {
+            self.grab.user_released = true;
+            self.grab.paused = true;
+        }
+    }
+
+    pub(super) fn manager_removed(&mut self, shortcuts: bool) {
+        if (shortcuts && self.grab.inhibit.is_some())
+            || (!shortcuts && self.grab.constraints.is_some())
+        {
+            self.disconnected();
+        }
+    }
+
+    fn invalidate_events(&mut self) {
+        // Input that has not reached the client loop belongs to the old
+        // viewport. Do not allow a queued down to survive loss of its map.
+        let before = self.events.len();
+        self.events.retain(|event| {
+            matches!(
+                event,
+                ViewerEvent::Close
+                    | ViewerEvent::CycleSource
+                    | ViewerEvent::NarrowClipboard
+                    | ViewerEvent::ReleaseAll
+            )
+        });
+        // Removing an unsent up can leave a previously sent down held.
+        if self.events.len() != before
+            && !matches!(self.events.last(), Some(ViewerEvent::ReleaseAll))
+        {
+            self.push(ViewerEvent::ReleaseAll);
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.release();
+        self.invalidate_events();
+        self.presented = None;
+    }
+
+    pub(super) fn detach_surface(&mut self) {
+        self.invalidate();
+        self.ungrab(false);
+        self.focused = false;
+        self.local_keys.clear();
+        self.keys_on_enter.clear();
+        self.position = None;
+        self.pointer_serial = None;
+        self.cursor_hidden = false;
+        self.surface = None;
+        self.title = None;
+    }
+
+    pub(super) fn retry_discarded(&mut self) -> bool {
+        // Do not spin on an occluded window, or lend the old feedback
+        // any display credit. A fresh commit must be independently proven.
+        self.discarded = self.discarded.saturating_add(1);
+        self.discarded <= 3
+    }
+
+    pub(super) fn presented(&mut self, mapping: Mapping) {
+        self.discarded = 0;
+        if self.presented.is_some_and(|old| {
+            (
+                old.source_epoch,
+                old.geometry_epoch,
+                old.generation,
+                old.viewport,
+                old.source,
+            ) != (
+                mapping.source_epoch,
+                mapping.geometry_epoch,
+                mapping.generation,
+                mapping.viewport,
+                mapping.source,
+            )
+        }) {
+            self.invalidate();
+        }
+        self.presented = Some(mapping);
+    }
+
+    fn point(&self) -> Option<(u16, u16)> {
+        let (x, y) = self.position?;
+        let (x, y, _, _) = map_point(self.presented?, x, y)?;
+        Some((x, y))
+    }
+
+    fn update_cursor(&mut self) {
+        let (Some(cursor), Some(pointer), Some(serial)) =
+            (&self.cursor, &self.pointer, self.pointer_serial)
+        else {
+            return;
+        };
+        // The desktop stream includes the host cursor. Hide our local
+        // cursor only while forwarding inside the painted image. If the
+        // compositor lacks the restore protocol, keep the local cursor.
+        let hide = self.pointer_enabled && self.grab.ready() && self.point().is_some();
+        if hide != self.cursor_hidden {
+            if hide {
+                pointer.set_cursor(serial, None, 0, 0);
+            } else {
+                cursor.set_shape(serial, Shape::Default);
+            }
+            self.cursor_hidden = hide;
+        }
+    }
+
+    fn grab(&mut self, qh: &QueueHandle<State>, clicked: bool) {
+        if !self.grab.requested
+            || self.grab.inhibitor.is_some()
+            || !self.admitted
+            || self.presented.is_none()
+            || (self.grab.paused && !clicked)
+            || (self.grab.seamless != Some(SeamlessInput::Hover) && !clicked)
+            || (self.grab.seamless.is_some() && self.point().is_none())
+            || (!self.focused && !clicked)
+        {
+            return;
+        }
+        let (Some(manager), Some(seat), Some(surface)) =
+            (&self.grab.inhibit, &self.device, &self.surface)
+        else {
+            return;
+        };
+        self.grab.inhibitor = Some(manager.inhibit_shortcuts(surface, seat, qh, Device));
+        self.grab.paused = false;
+        if self.pointer_enabled
+            && self.grab.seamless.is_none()
+            && let (Some(constraints), Some(pointer)) = (&self.grab.constraints, &self.pointer)
+        {
+            self.grab.confinement = Some(constraints.confine_pointer(
+                surface,
+                pointer,
+                None,
+                constraints::Lifetime::Persistent,
+                qh,
+                Device,
+            ));
+        }
+    }
+
+    fn motion(&mut self, x: f64, y: f64, qh: &QueueHandle<State>) {
+        self.position = Some((x, y));
+        let Some((x, y)) = self.point() else {
+            if self.grab.seamless.is_some() {
+                self.ungrab(false);
+            }
+            return;
+        };
+        self.grab(qh, false);
+        if self.pointer_enabled && self.grab.ready() {
+            self.push(ViewerEvent::Pointer { x, y });
+        }
+    }
+
+    fn button(&mut self, button: u8, pressed: bool, qh: &QueueHandle<State>) {
+        if !self.pointer_enabled {
+            if pressed && self.negotiated.is_some() && self.point().is_some() {
+                self.grab(qh, true);
+            }
+            return;
+        }
+        if pressed {
+            let Some((x, y)) = self.point() else {
+                return;
+            };
+            self.grab(qh, true);
+            // The initiating click is already delivered on our surface.
+            // Only forward keyboard shortcuts after inhibitor activation.
+            if self.grab.requested && self.grab.inhibitor.is_none() {
+                return;
+            }
+            if !self.buttons.insert(button) {
+                return;
+            }
+            self.push(ViewerEvent::Pointer { x, y });
+        } else if !self.buttons.remove(&button) {
+            return;
+        } else if let Some((x, y)) = self.point() {
+            self.push(ViewerEvent::Pointer { x, y });
+        }
+        self.push(ViewerEvent::Button { button, pressed });
+    }
+
+    fn scroll(&mut self) {
+        let detents = self.axes.finish();
+        let Some((x, y)) = self.point() else {
+            return;
+        };
+        if !self.pointer_enabled || !self.grab.ready() {
+            return;
+        }
+        for (axis, count) in detents.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            self.push(ViewerEvent::Pointer { x, y });
+            let button = if axis == 0 { 4 } else { 6 } + u8::from(count > 0);
+            for _ in 0..count.abs() {
+                self.push(ViewerEvent::Button {
+                    button,
+                    pressed: true,
+                });
+                self.push(ViewerEvent::Button {
+                    button,
+                    pressed: false,
+                });
+            }
+        }
+    }
+
+    fn local_shortcut(&mut self, code: u8) -> bool {
+        let Some(map) = &self.local_map else {
+            return false;
+        };
+        let symbol = map.symbols.get(usize::from(code - 8) * 4);
+        let toggle = self.toggle && symbol == Some(&xkbcommon::xkb::keysyms::KEY_r);
+        if !toggle && symbol != Some(&self.escape) {
+            return false;
+        }
+        let stride = map.modifiers.len() / 8;
+        let held = |row: usize| {
+            map.modifiers[row * stride..(row + 1) * stride]
+                .iter()
+                .any(|k| self.local_keys.contains(k))
+        };
+        if !held(6) || held(5) || held(7) {
+            return false;
+        }
+        if toggle && !held(2) && !held(3) {
+            if held(0) {
+                if self.cycle {
+                    self.ungrab(false);
+                    self.invalidate();
+                    self.push(ViewerEvent::CycleSource);
+                }
+            } else {
+                self.closing = true;
+            }
+            return true;
+        }
+        if !held(2) || symbol != Some(&self.escape) {
+            return false;
+        }
+        match (held(0), held(3)) {
+            (true, false) if self.cycle => {
+                self.ungrab(false);
+                self.invalidate();
+                self.push(ViewerEvent::CycleSource);
+            }
+            (false, true) if self.clipboard => {
+                self.release();
+                self.push(ViewerEvent::NarrowClipboard);
+            }
+            (false, false) if self.grab.requested => self.ungrab(true),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key(&mut self, code: u8, pressed: bool) {
+        if !self.focused || code < 9 {
+            return;
+        }
+        if !pressed {
+            self.keys_on_enter.remove(&code);
+            self.local_keys.remove(&code);
+            if self.keys.remove(&code) {
+                self.push(ViewerEvent::Key {
+                    keycode: code,
+                    pressed: false,
+                });
+            }
+            return;
+        }
+        if !self.keys_on_enter.is_empty()
+            || !self.local_keys.insert(code)
+            || self.local_shortcut(code)
+            || !self.admitted
+            || self.presented.is_none()
+            || !self.grab.ready()
+            || !self
+                .negotiated
+                .as_ref()
+                .is_some_and(|map| map.forwards_key(code))
+        {
+            return;
+        }
+        self.keys.insert(code);
+        self.push(ViewerEvent::Key {
+            keycode: code,
+            pressed: true,
+        });
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    pub(super) fn events(&mut self, closed: bool) -> Vec<ViewerEvent> {
+        if closed {
+            self.ungrab(false);
+            self.events.clear();
+            if self.pointer_enabled || self.negotiated.is_some() {
+                self.push(ViewerEvent::ReleaseAll);
+            }
+            self.push(ViewerEvent::Close);
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.ungrab(false);
+        self.failure = Some("Wayland desktop seat changed. Reconnect to use the current seat.");
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, Device> for State {
+    fn event(
+        s: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &Device,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(d) = &mut s.desktop else {
+            return;
+        };
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let WEnum::Value(caps) = capabilities else {
+                d.disconnected();
+                return;
+            };
+            let keyboard = caps.contains(wl_seat::Capability::Keyboard);
+            let pointer = caps.contains(wl_seat::Capability::Pointer);
+            if d.device.is_some()
+                && (keyboard != d.keyboard.is_some() || pointer != d.pointer.is_some())
+            {
+                d.disconnected();
+                return;
+            }
+            if d.device.is_none() {
+                d.device = Some(seat.clone());
+                if keyboard {
+                    d.keyboard = Some(seat.get_keyboard(qh, Device));
+                }
+                if pointer {
+                    d.pointer = Some(seat.get_pointer(qh, Device));
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<kb::WlKeyboard, Device> for State {
+    fn event(
+        s: &mut Self,
+        _: &kb::WlKeyboard,
+        event: kb::Event,
+        _: &Device,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(d) = &mut s.desktop else {
+            return;
+        };
+        match event {
+            kb::Event::Keymap {
+                format: WEnum::Value(kb::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                let Ok(map) = read_keymap(fd, size).and_then(|b| KeymapTable::native(&b)) else {
+                    d.disconnected();
+                    return;
+                };
+                if (d.grab.requested && !has_local_release(&map, d.escape))
+                    || d.negotiated
+                        .as_ref()
+                        .is_some_and(|old| !map.table.still_covers(old))
+                {
+                    d.ungrab(false);
+                    d.failure = Some(
+                        "Wayland viewer keymap changed. Reconnect to renegotiate keyboard control.",
+                    );
+                    return;
+                }
+                d.local_map = Some(map);
+            }
+            kb::Event::Keymap { .. } => d.disconnected(),
+            kb::Event::Enter { surface, keys, .. } if d.surface.as_ref() == Some(&surface) => {
+                d.focused = true;
+                d.keys_on_enter = keys
+                    .chunks_exact(4)
+                    .filter_map(|bytes| {
+                        u32::from_ne_bytes(bytes.try_into().ok()?)
+                            .checked_add(8)?
+                            .try_into()
+                            .ok()
+                    })
+                    .collect();
+                d.grab(qh, false);
+            }
+            kb::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
+                d.focused = false;
+                d.ungrab(false);
+                d.local_keys.clear();
+                d.keys_on_enter.clear();
+            }
+            kb::Event::Key {
+                key,
+                state: WEnum::Value(edge),
+                ..
+            } => {
+                if let Some(code) = key
+                    .checked_add(8)
+                    .and_then(|value| u8::try_from(value).ok())
+                {
+                    d.key(code, edge == kb::KeyState::Pressed);
+                    s.closed |= d.closing;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ptr::WlPointer, Device> for State {
+    fn event(
+        s: &mut Self,
+        _: &ptr::WlPointer,
+        event: ptr::Event,
+        _: &Device,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(d) = &mut s.desktop else {
+            return;
+        };
+        let axis_index = |axis| match axis {
+            WEnum::Value(ptr::Axis::VerticalScroll) => Some(0usize),
+            WEnum::Value(ptr::Axis::HorizontalScroll) => Some(1),
+            _ => None,
+        };
+        match event {
+            ptr::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } if d.surface.as_ref() == Some(&surface) => {
+                d.pointer_serial = Some(serial);
+                d.cursor_hidden = false;
+                if d.grab.seamless.is_some() {
+                    d.grab.paused = false;
+                }
+                d.motion(surface_x, surface_y, qh);
+            }
+            ptr::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
+                d.position = None;
+                d.pointer_serial = None;
+                d.cursor_hidden = false;
+                if d.grab.seamless.is_some() {
+                    d.ungrab(false);
+                } else {
+                    d.release();
+                }
+            }
+            ptr::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } if d.position.is_some() => d.motion(surface_x, surface_y, qh),
+            ptr::Event::Button {
+                button,
+                state: WEnum::Value(edge),
+                ..
+            } => {
+                let button = match button {
+                    272 => 1,
+                    273 => 3,
+                    274 => 2,
+                    275 => 8,
+                    276 => 9,
+                    _ => return,
+                };
+                d.button(button, edge == ptr::ButtonState::Pressed, qh);
+            }
+            ptr::Event::Axis { axis, value, .. } => {
+                if let Some(i) = axis_index(axis) {
+                    d.axes.continuous[i] += value;
+                }
+            }
+            ptr::Event::AxisDiscrete { axis, discrete } => {
+                if let Some(i) = axis_index(axis) {
+                    d.axes.discrete[i] = Some(discrete);
+                }
+            }
+            ptr::Event::AxisValue120 { axis, value120 } => {
+                if let Some(i) = axis_index(axis) {
+                    d.axes.v120[i] = Some(value120);
+                }
+            }
+            ptr::Event::Frame => d.scroll(),
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore Cursor);
+wayland_client::delegate_noop!(State: ignore Cursors);
+wayland_client::delegate_noop!(State: ignore InhibitManager);
+wayland_client::delegate_noop!(State: ignore Constraints);
+
+impl Dispatch<Inhibitor, Device> for State {
+    fn event(
+        s: &mut Self,
+        proxy: &Inhibitor,
+        event: inhibitor::Event,
+        _: &Device,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(d) = s
+            .desktop
+            .as_mut()
+            .filter(|d| d.grab.inhibitor.as_ref() == Some(proxy))
+        else {
+            return;
+        };
+        match event {
+            inhibitor::Event::Active => d.grab.active = true,
+            inhibitor::Event::Inactive => d.ungrab(false),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<Confined, Device> for State {
+    fn event(
+        s: &mut Self,
+        proxy: &Confined,
+        event: confinement::Event,
+        _: &Device,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(d) = s
+            .desktop
+            .as_mut()
+            .filter(|d| d.grab.confinement.as_ref() == Some(proxy))
+        else {
+            return;
+        };
+        match event {
+            confinement::Event::Confined => d.grab.confined = true,
+            confinement::Event::Unconfined => d.ungrab(false),
+            _ => {}
+        }
+    }
+}
+
+impl WaylandViewer {
+    pub(in crate::remote) fn prepare_desktop(
+        &mut self,
+        options: &ClientOptions,
+    ) -> RemoteResult<()> {
+        let deadline = Instant::now() + super::TIMEOUT;
+        self.keyboard_fence(deadline)?;
+        let keyboard = &self.state.keyboard;
+        let [(name, version)] = keyboard.seats[..] else {
+            return Err("Wayland desktop viewer requires one local seat".into());
+        };
+        if keyboard.ambiguous || version < 5 {
+            return Err("Wayland desktop viewer requires an unambiguous wl_seat v5+".into());
+        }
+        let qh = self.queue.handle();
+        let mut d = Desktop {
+            surface: Some(self.role.surface.clone()),
+            escape: escape_keysym_from_name(&options.escape_key)?,
+            escape_name: options.escape_key.clone(),
+            ..Default::default()
+        };
+        if options.grab_input {
+            let inhibit = self
+                .state
+                .desktop_globals
+                .inhibit
+                .ok_or("Wayland input grab requires keyboard shortcut inhibition")?;
+            d.grab.inhibit = Some(self.registry.bind(inhibit, 1, &qh, ()));
+            if options.seamless_input.is_none() {
+                let constraints = self
+                    .state
+                    .desktop_globals
+                    .constraints
+                    .ok_or("Wayland input grab requires pointer confinement")?;
+                d.grab.constraints = Some(self.registry.bind(constraints, 1, &qh, ()));
+            }
+        }
+        self.role.toplevel.set_app_id("jwm-remote-desktop".into());
+        self.state.desktop = Some(Box::new(d));
+        let _seat: wl_seat::WlSeat = self.registry.bind(name, version.min(8), &qh, Device);
+        // The capabilities callback creates devices. Fence their initial
+        // events separately so the offer describes the actual viewer seat.
+        self.keyboard_fence(deadline)?;
+        self.keyboard_fence(deadline)?;
+        let d = self.desktop()?;
+        if d.device.is_none() || (d.keyboard.is_some() && d.local_map.is_none()) {
+            return Err("missing Wayland desktop seat or keymap".into());
+        }
+        if options.grab_input
+            && !d
+                .local_map
+                .as_ref()
+                .is_some_and(|map| has_local_release(map, d.escape))
+        {
+            return Err(format!(
+                "--grab-input requires local Ctrl and Super modifiers and an unmodified {} key. Select another with --escape-key",
+                options.escape_key
+            ).into());
+        }
+        if !options.view_only
+            && let (Some(name), Some(pointer)) = (self.state.desktop_globals.cursors, &d.pointer)
+        {
+            let manager: Cursors = self.registry.bind(name, 1, &qh, ());
+            let cursor = manager.get_pointer(pointer, &qh, ());
+            manager.destroy();
+            self.state.desktop.as_mut().unwrap().cursor = Some(cursor);
+        }
+        Ok(())
+    }
+
+    fn desktop(&self) -> RemoteResult<&Desktop> {
+        self.state
+            .desktop
+            .as_deref()
+            .ok_or_else(|| "Wayland desktop is unavailable".into())
+    }
+
+    pub(in crate::remote) fn desktop_keymap(&self) -> RemoteResult<KeymapTable> {
+        Ok(self
+            .desktop()?
+            .local_map
+            .as_ref()
+            .map_or_else(KeymapTable::empty, |map| map.table.clone()))
+    }
+
+    pub(in crate::remote) fn desktop_clipboard(
+        &self,
+        display: Option<&str>,
+    ) -> RemoteResult<crate::backend::clipboard_x11::ClipboardTarget> {
+        self.desktop()?;
+        clipboard_target(display, &self.conn)
+    }
+
+    pub(in crate::remote) fn admit_desktop(
+        &mut self,
+        pointer: bool,
+        keyboard: bool,
+        keymap: &KeymapTable,
+        grab: bool,
+        seamless: Option<SeamlessInput>,
+    ) -> RemoteResult<()> {
+        self.keyboard_fence(Instant::now() + super::TIMEOUT)?;
+        let d = self
+            .state
+            .desktop
+            .as_mut()
+            .ok_or("Wayland desktop is unavailable")?;
+        if d.admitted
+            || (pointer && d.pointer.is_none())
+            || (grab
+                && !d
+                    .local_map
+                    .as_ref()
+                    .is_some_and(|map| has_local_release(map, d.escape)))
+            || (keyboard
+                && !d
+                    .local_map
+                    .as_ref()
+                    .is_some_and(|map| map.table.still_covers(keymap)))
+        {
+            return Err("Wayland seat cannot provide the negotiated control".into());
+        }
+        d.admitted = true;
+        d.negotiated = keyboard.then(|| keymap.clone());
+        d.pointer_enabled = pointer;
+        d.grab.requested = grab && (pointer || keyboard);
+        d.grab.seamless = seamless;
+        d.grab(&self.queue.handle(), false);
+        self.desktop_title();
+        Ok(())
+    }
+
+    pub(in crate::remote) fn desktop_grab(&self) -> Option<bool> {
+        let d = self.state.desktop.as_ref()?;
+        d.grab.requested.then(|| d.grab.ready())
+    }
+
+    pub(in crate::remote) fn desktop_release(
+        &mut self,
+        events: &mut Vec<ViewerEvent>,
+    ) -> RemoteResult<()> {
+        let d = self
+            .state
+            .desktop
+            .as_mut()
+            .filter(|d| d.grab.requested)
+            .ok_or("managed release requires an active desktop grab")?;
+        d.ungrab(true);
+        d.invalidate_events();
+        events.extend(d.events(false));
+        self.desktop_title();
+        self.prepare_wait()
+    }
+
+    pub(in crate::remote) fn desktop_user_released(&self) -> bool {
+        self.state
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.grab.user_released)
+    }
+
+    pub(in crate::remote) fn desktop_cycle(&mut self, enabled: bool) {
+        if let Some(d) = &mut self.state.desktop {
+            d.cycle = enabled;
+        }
+    }
+
+    pub(in crate::remote) fn desktop_toggle_shortcut(&mut self) -> RemoteResult<()> {
+        let d = self
+            .state
+            .desktop
+            .as_mut()
+            .ok_or("--toggle requires a desktop viewer")?;
+        d.toggle = true;
+        Ok(())
+    }
+
+    pub(in crate::remote) fn desktop_clipboard_scope(
+        &mut self,
+        enabled: bool,
+        policy: String,
+        notice: Option<&'static str>,
+    ) {
+        if let Some(d) = &mut self.state.desktop {
+            d.clipboard = enabled;
+            d.clipboard_status = notice.map_or(policy, str::to_owned);
+            if !enabled {
+                d.clipboard_activity = None;
+            }
+        }
+    }
+
+    pub(in crate::remote) fn desktop_clipboard_policy(&mut self, policy: String) {
+        if let Some(d) = &mut self.state.desktop {
+            d.clipboard_status = policy;
+        }
+    }
+
+    pub(in crate::remote) fn desktop_clipboard_activity(&mut self, activity: Option<String>) {
+        if let Some(d) = &mut self.state.desktop {
+            d.clipboard_activity = activity;
+        }
+    }
+
+    pub(super) fn desktop_title(&mut self) {
+        let Some(d) = &mut self.state.desktop else {
+            return;
+        };
+        d.grab(&self.queue.handle(), false);
+        d.update_cursor();
+        let control = match (d.pointer_enabled, d.negotiated.is_some()) {
+            (true, true) => "Control",
+            (true, false) => "Pointer only",
+            (false, true) => "Keyboard only",
+            (false, false) => "View only",
+        };
+        let mut title = format!("{} — {control}", self.base_title);
+        if d.presented.is_none() {
+            title.push_str(" · Waiting for frame");
+        } else if d.grab.requested {
+            if d.grab.ready() {
+                title.push_str(" · Grabbed · Release with Ctrl+Super+");
+                title.push_str(&d.escape_name);
+            } else if d.grab.seamless == Some(SeamlessInput::Hover) {
+                title.push_str(" · Enter image to control");
+            } else {
+                title.push_str(" · Click to control");
+            }
+        }
+        if !d.clipboard_status.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&d.clipboard_status);
+        }
+        if let Some(activity) = &d.clipboard_activity {
+            title.push_str(" · ");
+            title.push_str(activity);
+        }
+        if d.title.as_ref() != Some(&title) {
+            self.role.toplevel.set_title(title.clone());
+            d.title = Some(title);
+        }
+    }
+
+    pub(super) fn cleanup_desktop(&mut self) -> bool {
+        if let Some(d) = &mut self.state.desktop {
+            d.admitted = false;
+            d.pointer_enabled = false;
+            d.update_cursor();
+            d.negotiated = None;
+            d.ungrab(false);
+            d.invalidate();
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presented() -> Mapping {
+        Mapping {
+            sequence: 1,
+            source_epoch: 1,
+            geometry_epoch: 1,
+            generation: 1,
+            viewport: (160, 120),
+            buffer_scale: 2,
+            encoded: (160, 90),
+            source: (640, 360),
+        }
+    }
+
+    #[test]
+    fn native_desktop_uses_the_presented_content_and_releases_on_resize() {
+        let mut d = Desktop {
+            position: Some((80., 60.)),
+            pointer_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(d.point(), None);
+        d.presented(presented());
+        assert_eq!(d.point(), Some((320, 180)));
+        for y in [0., 14.9, 105., f64::NAN] {
+            d.position = Some((32., y));
+            assert_eq!(d.point(), None);
+        }
+        d.buttons.insert(1);
+        d.presented(Mapping {
+            sequence: 2,
+            ..presented()
+        });
+        assert!(!d.pending());
+        d.presented(Mapping {
+            generation: 2,
+            ..presented()
+        });
+        assert!(matches!(
+            d.events(false).as_slice(),
+            [ViewerEvent::ReleaseAll]
+        ));
+        assert!(d.buttons.is_empty());
+        // The down already crossed the wire and the up is still queued.
+        d.push(ViewerEvent::Key {
+            keycode: 38,
+            pressed: false,
+        });
+        d.invalidate();
+        assert!(matches!(
+            d.events(false).as_slice(),
+            [ViewerEvent::ReleaseAll]
+        ));
+    }
+
+    #[test]
+    fn native_desktop_close_always_releases_control_and_discards_queued_input() {
+        let mut d = Desktop {
+            pointer_enabled: true,
+            ..Default::default()
+        };
+        d.push(ViewerEvent::Pointer { x: 30, y: 40 });
+        assert_eq!(
+            d.events(true),
+            [ViewerEvent::ReleaseAll, ViewerEvent::Close]
+        );
+        assert_eq!(Desktop::default().events(true), [ViewerEvent::Close]);
+        for _ in 0..3 {
+            assert!(d.retry_discarded());
+        }
+        assert!(!d.retry_discarded());
+        d.presented(presented());
+        assert!(d.retry_discarded());
+    }
+
+    #[test]
+    fn native_desktop_high_resolution_scroll_uses_one_axis_representation() {
+        let mut d = Desktop {
+            pointer_enabled: true,
+            position: Some((80., 60.)),
+            presented: Some(presented()),
+            ..Default::default()
+        };
+        d.axes.v120 = [Some(40), Some(-30)];
+        d.axes.discrete = [Some(1), Some(-1)];
+        d.axes.continuous = [15., -15.];
+        d.scroll();
+        assert!(!d.pending());
+        d.axes.v120 = [Some(80), Some(-90)];
+        d.scroll();
+        assert!(matches!(
+            d.events(false).as_slice(),
+            [
+                ViewerEvent::Pointer { x: 320, y: 180 },
+                ViewerEvent::Button {
+                    button: 5,
+                    pressed: true
+                },
+                ViewerEvent::Button {
+                    button: 5,
+                    pressed: false
+                },
+                ViewerEvent::Pointer { x: 320, y: 180 },
+                ViewerEvent::Button {
+                    button: 6,
+                    pressed: true
+                },
+                ViewerEvent::Button {
+                    button: 6,
+                    pressed: false
+                },
+            ]
+        ));
+        d.axes.continuous = [1e8, f64::INFINITY];
+        assert_eq!(d.axes.finish(), [MAX_SCROLL, 0]);
+        assert_eq!(d.axes.remainder, [0., 0.]);
+        d.axes.continuous = [7.5, 0.];
+        d.scroll();
+        d.release();
+        d.axes.continuous = [7.5, 0.];
+        d.scroll();
+        assert!(!d.pending());
+    }
+
+    #[test]
+    fn native_desktop_focus_and_local_shortcuts_cannot_replay_held_keys() {
+        use xkbcommon::xkb;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(
+            &ctx,
+            "evdev",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let mut map =
+            KeymapTable::native(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1).as_bytes()).unwrap();
+        assert!(has_local_release(&map, xkb::keysyms::KEY_F12));
+        assert!(!has_local_release(&map, xkb::keysyms::KEY_F35));
+        let modifiers = map.modifiers.clone();
+        let width = modifiers.len() / 8;
+        map.modifiers[6 * width..7 * width].fill(0);
+        assert!(!has_local_release(&map, xkb::keysyms::KEY_F12));
+        map.modifiers = modifiers;
+        let mut d = Desktop {
+            negotiated: Some(map.table.clone()),
+            local_map: Some(map),
+            admitted: true,
+            focused: true,
+            presented: Some(presented()),
+            keys_on_enter: HashSet::from([37]),
+            escape: xkb::keysyms::KEY_F12,
+            grab: Grab {
+                requested: true,
+                active: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.key(38, true);
+        d.key(37, false);
+        d.key(38, false);
+        assert!(!d.pending());
+        for code in [38, 38, 37, 133, 96] {
+            d.key(code, true);
+        }
+        assert!(matches!(
+            d.events(false).as_slice(),
+            [
+                ViewerEvent::Key {
+                    keycode: 38,
+                    pressed: true
+                },
+                ViewerEvent::Key {
+                    keycode: 37,
+                    pressed: true
+                },
+                ViewerEvent::Key {
+                    keycode: 133,
+                    pressed: true
+                },
+                ViewerEvent::ReleaseAll,
+            ]
+        ));
+        assert!(d.grab.user_released);
+        for code in [96, 133, 37, 38] {
+            d.key(code, false);
+        }
+        d.key(54, true);
+        assert!(!d.pending());
+    }
+}

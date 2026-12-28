@@ -244,7 +244,9 @@ impl Presenter {
             match backend {
                 ViewerBackend::X11 => Self::open_x11(Path::new(&node), options.display.as_deref()),
                 #[cfg(feature = "remote-wayland")]
-                ViewerBackend::Wayland if options.view_only => {
+                ViewerBackend::Wayland | ViewerBackend::WaylandDesktop
+                    if options.view_only || backend == ViewerBackend::WaylandDesktop =>
+                {
                     Self::open_wayland(Path::new(&node), options.stats_json)
                 }
                 _ => Err("native Wayland video requires view-only mode".into()),
@@ -437,7 +439,9 @@ impl Presenter {
                     if drawn && !self.reported_active {
                         let renderer = match self.decode.backend {
                             ViewerBackend::X11 => "VA-API/EGL/DRI3",
-                            ViewerBackend::Wayland => "VA-API/EGL/Wayland DMA-BUF",
+                            ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => {
+                                "VA-API/EGL/Wayland DMA-BUF"
+                            }
                         };
                         eprintln!("jwm-remote: native H.264 {renderer} video rendering active");
                         self.reported_active = true;

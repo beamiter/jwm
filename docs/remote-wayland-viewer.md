@@ -1,5 +1,11 @@
 # Native Wayland viewer
 
+Use `--viewer-backend wayland-desktop` for a desktop connection with
+negotiated keyboard, mouse, clipboard and grab permissions. See
+[desktop sharing](remote-control.md#wayland-desktop-sharing).
+The rest of this document covers `--viewer-backend wayland` and its
+surface-scoped permissions.
+
 This backend displays the existing authenticated remote video stream in a
 native `xdg_toplevel`. It is separate from the native Wayland **source** described
 in [remote-wayland-source.md](remote-wayland-source.md). The default viewer remains
