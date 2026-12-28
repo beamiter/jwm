@@ -345,22 +345,40 @@ impl Library {
         Ok(())
     }
     pub fn remove_root(&mut self, root: &Path) -> Result<bool> {
+        self.remove_root_inner(root, true)
+    }
+
+    fn remove_root_inner(&mut self, root: &Path, allow_rebuild: bool) -> Result<bool> {
         // Keep removal possible after the original directory has disappeared.
         let root = absolute_path(root)?;
         let path = root.to_str().ok_or("Root must be UTF-8")?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM roots WHERE path=?1)",
-            [path],
-            |row| row.get(0),
-        )?;
-        if !exists {
+        let Some(id) = transaction
+            .query_row("SELECT id FROM roots WHERE path=?1", [path], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+        else {
             return Ok(false);
-        }
+        };
         ensure_queue_track_index(&transaction)?;
+        // A near-empty remainder is cheaper to index from scratch. The
+        // trigger, catalog, queue cascade and new FTS segments commit as one.
+        // Never disable foreign keys or expose an intermediate generation.
+        let rebuild = allow_rebuild && rebuild_after_removal(&transaction, id)?;
+        if rebuild {
+            transaction.execute_batch("DROP TRIGGER main.tracks_ad")?;
+        }
         let removed = transaction.execute("DELETE FROM roots WHERE path=?1", [path])? > 0;
+        if rebuild {
+            if !removed {
+                return Err("Music root was not removed".into());
+            }
+            transaction.execute_batch("INSERT INTO search(search) VALUES('rebuild')")?;
+            transaction.execute_batch(DELETE_TRIGGER)?;
+        }
         transaction.commit()?;
         Ok(removed)
     }
@@ -471,6 +489,16 @@ impl Library {
             file,
         })
     }
+    /// A periodic sample may be superseded on the next tick. Never park
+    /// transport and handover requests behind a busy catalog writer for it.
+    /// Final saves still use save_queue_playback with the full wait budget.
+    pub fn try_save_queue_playback(&mut self, playback: &QueuePlayback) -> Result<bool> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        let result = self.save_queue_playback(playback);
+        self.connection.busy_timeout(Duration::from_secs(5))?;
+        result
+    }
+
     pub fn save_queue_playback(&mut self, playback: &QueuePlayback) -> Result<bool> {
         if playback.position_us < 0
             || !matches!(playback.state.as_str(), "Playing" | "Paused" | "Stopped")
@@ -499,7 +527,22 @@ impl Library {
         } else {
             playback.position_us
         };
-        transaction.execute("INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch) VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET queue_id=excluded.queue_id,position_us=excluded.position_us,state=excluded.state,session_epoch=excluded.session_epoch",params![playback.queue_id,position,playback.state,playback.session_epoch])?;
+        // An identical paused/stopped heartbeat must not invalidate the
+        // query worker's data_version. Always revalidate the session and file.
+        transaction.execute(
+            "INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch)
+             VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET
+             queue_id=excluded.queue_id,position_us=excluded.position_us,
+             state=excluded.state,session_epoch=excluded.session_epoch
+             WHERE queue_id IS NOT excluded.queue_id OR position_us IS NOT excluded.position_us
+             OR state IS NOT excluded.state OR session_epoch IS NOT excluded.session_epoch",
+            params![
+                playback.queue_id,
+                position,
+                playback.state,
+                playback.session_epoch
+            ],
+        )?;
         transaction.commit()?;
         Ok(true)
     }
@@ -676,16 +719,25 @@ impl Library {
             root,
             cancelled,
             || {
-                if !Command::new("ffprobe")
+                let mut child = Command::new("ffprobe")
                     .arg("-version")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?
-                    .success()
-                {
-                    return Err("ffprobe is unavailable".into());
+                    .spawn()?;
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        if !status.success() {
+                            return Err("ffprobe is unavailable".into());
+                        }
+                        return Ok(());
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Music scan cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Ok(())
             },
             probe,
         )
@@ -790,7 +842,7 @@ impl Library {
         let staging = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let mut summary = {
+        let (mut summary, replaced) = {
             let mut scan = Scan {
                 prior_identity: staging.prepare("SELECT identity FROM scan_prior WHERE path=?1")?,
                 stage_unchanged: staging
@@ -803,9 +855,10 @@ impl Library {
                 device: root_metadata.dev(),
                 cancelled,
                 summary: ScanSummary::default(),
+                replaced: 0,
             };
             scan.visit(directory, &root, 0)?;
-            scan.summary
+            (scan.summary, scan.replaced)
         };
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
@@ -823,11 +876,11 @@ impl Library {
         // result describes that snapshot; all changed or removed tracks
         // still require the original immediate publication transaction.
         let unchanged = summary.indexed == 0 && summary.unchanged == original_tracks;
-        let transaction = self.connection.transaction_with_behavior(if unchanged {
-            TransactionBehavior::Deferred
+        let transaction = if unchanged {
+            self.connection.transaction()?
         } else {
-            TransactionBehavior::Immediate
-        })?;
+            begin_scan_write(&self.connection, cancelled)?
+        };
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -855,9 +908,10 @@ impl Library {
                 [root_id],
             )?;
         }
-        // Each unchanged path matched an original identity exactly once.
-        // The conflict check proved those originals still describe the catalog.
-        if summary.unchanged != original_tracks {
+        // Unique staged paths cover the prior set if every original was
+        // unchanged or successfully re-probed. New and rejected paths do
+        // not count. Avoid a full anti-join under the writer for tag edits.
+        if summary.unchanged + replaced != original_tracks {
             ensure_queue_track_index(&transaction)?;
             summary.removed = transaction.execute(
                 "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
@@ -871,6 +925,46 @@ impl Library {
         Ok(summary)
     }
 }
+// SQLite's VM progress hook cannot interrupt a busy-handler sleep. Only
+// retry BEGIN (no statements have run) and preserve shorter caller budgets.
+fn begin_scan_write<'a>(
+    db: &'a Connection,
+    cancelled: &AtomicBool,
+) -> Result<rusqlite::Transaction<'a>> {
+    let millis: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+    let budget = Duration::from_millis(millis);
+    let deadline = Instant::now() + budget;
+    let result = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break Err("Music scan cancelled".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = db.busy_timeout(remaining.min(Duration::from_millis(25))) {
+            break Err(error.into());
+        }
+        match rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate) {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline => {}
+            other => break other.map_err(Into::into),
+        }
+    };
+    db.busy_timeout(budget)?;
+    result
+}
+
+const DELETE_TRIGGER: &str = r#"CREATE TRIGGER tracks_ad AFTER DELETE ON tracks BEGIN
+INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path); END"#;
+
+fn rebuild_after_removal(tx: &rusqlite::Transaction<'_>, id: i64) -> rusqlite::Result<bool> {
+    let schema = include_str!("rebuild_schema.sql");
+    let stock: bool = tx.query_row(schema, [DELETE_TRIGGER], |r| r.get(0))?;
+    if !stock {
+        return Ok(false);
+    }
+    tx.query_row(include_str!("rebuild_budget.sql"), [id], |r| r.get(0))
+}
+
 // SQLite stores the historical trigger without IF NOT EXISTS or the final
 // semicolon. Only the exact shipped predecessor may be replaced.
 const LEGACY_SEARCH_UPDATE_TRIGGER: &str = r#"CREATE TRIGGER tracks_au AFTER UPDATE ON tracks BEGIN
@@ -945,6 +1039,7 @@ struct Scan<'a> {
     device: u64,
     cancelled: &'a AtomicBool,
     summary: ScanSummary,
+    replaced: usize,
 }
 impl Scan<'_> {
     fn visit(&mut self, directory: std::fs::File, display: &Path, depth: usize) -> Result<()> {
@@ -1032,6 +1127,7 @@ impl Scan<'_> {
                         track.duration_seconds
                     ])?;
                     self.summary.indexed += 1;
+                    self.replaced += usize::from(prior.is_some());
                 }
                 Err(error) => {
                     self.summary.rejected += 1;

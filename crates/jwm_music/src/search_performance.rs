@@ -525,6 +525,32 @@ fn scan_removal_upgrades_legacy_queue_index_and_keeps_live_other_track() {
         2
     );
     assert!(!queue_index_present(&lib.connection));
+    let other = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    let revision = other.search_revision().unwrap();
+    assert!(lib.try_save_queue_playback(&playback).unwrap());
+    assert_eq!(other.search_revision().unwrap(), revision);
+    other.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = lib.try_save_queue_playback(&playback).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    other.connection.execute_batch("ROLLBACK").unwrap();
+    let budget: i64 = lib
+        .connection
+        .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+        .unwrap();
+    assert_eq!(budget, 5000);
+    // A tag replacement covers a prior path and cannot need a delete.
+    fs::write(&remove, b"new identity").unwrap();
+    let result = lib
+        .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+        .unwrap();
+    assert_eq!((result.unchanged, result.indexed, result.removed), (1, 1, 0));
+    assert!(!queue_index_present(&lib.connection));
+    assert!(!lib.queue().unwrap()[0].unchanged);
     fs::remove_file(&remove).unwrap();
     let result = lib
         .scan_with_probe(&root, &cancelled, || Ok(()), extract)
@@ -552,8 +578,127 @@ fn scan_removal_upgrades_legacy_queue_index_and_keeps_live_other_track() {
 }
 
 #[test]
+fn near_empty_removal_keeps_wal_reader_and_rolls_back_trigger_on_abort() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("catalog.sqlite");
+    let mut library = Library::open(&path).unwrap();
+    seed(&mut library.connection, 8192);
+    library
+        .connection
+        .execute_batch(
+            "INSERT INTO roots VALUES(2,'/other');
+             INSERT INTO tracks VALUES(9000,2,'/other/a.wav','kept','Kept','a','b',1);
+             INSERT INTO queue_items(track_id,identity) VALUES(9000,'kept'),(1,'fixture'),(9000,'kept');
+             UPDATE queue_state SET cursor=2;
+             INSERT INTO queue_playback VALUES(1,2,1400000,'Paused',1);
+             UPDATE queue_session SET epoch=9223372036854775807;
+             UPDATE queue_playback SET session_epoch=9223372036854775807;",
+        )
+        .unwrap();
+    let eligible = |db: &mut Connection| {
+        let tx = db.transaction().unwrap();
+        rebuild_after_removal(&tx, 1).unwrap()
+    };
+    assert!(eligible(&mut library.connection));
+    let root = Path::new("/library");
+    // The real cursor trigger aborts after DROP TRIGGER in this transaction.
+    assert!(library.remove_root(root).is_err());
+    assert!(eligible(&mut library.connection));
+    assert_eq!(library.queue().unwrap().len(), 3);
+    assert!(library.queue().unwrap()[1].current);
+    assert_eq!(library.search("special", 1).unwrap().len(), 1);
+    let saved: (i64, i64) = library
+        .connection
+        .query_row("SELECT queue_id,position_us FROM queue_playback", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(saved, (2, 1400000));
+    library
+        .connection
+        .execute_batch(
+            "UPDATE queue_session SET epoch=1;
+             UPDATE queue_playback SET session_epoch=1;
+             CREATE TRIGGER custom AFTER DELETE ON tracks BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    assert!(!eligible(&mut library.connection));
+    library
+        .connection
+        .execute_batch("DROP TRIGGER custom")
+        .unwrap();
+
+    let reader = Library::open(&path).unwrap();
+    let snapshot = reader.connection.unchecked_transaction().unwrap();
+    let before = reader.search("special", 1).unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(library.remove_root(root).unwrap());
+    assert_eq!(reader.search("special", 1).unwrap(), before);
+    snapshot.commit().unwrap();
+    assert!(reader.search("special", 1).unwrap().is_empty());
+    assert_eq!(reader.search("kept", 1).unwrap().len(), 1);
+    let ids: Vec<_> = reader.queue().unwrap().iter().map(|row| row.id).collect();
+    assert_eq!(ids, [1, 3]);
+    assert!(reader.restore_queue_playback().unwrap().is_none());
+    let state: (Option<i64>, i64) = reader
+        .connection
+        .query_row(
+            "SELECT cursor,epoch FROM queue_state CROSS JOIN queue_session",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (None, 2));
+    // A subsequent ordinary removal must use the restored trigger.
+    assert!(library.remove_root(Path::new("/other")).unwrap());
+    assert!(reader.search("kept", 1).unwrap().is_empty());
+    library
+        .connection
+        .execute_batch("INSERT INTO search(search,rank) VALUES('integrity-check',1)")
+        .unwrap();
+}
+
+#[test]
+fn cancelled_scan_writer_restores_budget_and_leaves_connection_reusable() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("catalog.sqlite");
+    let library = Library::open(&path).unwrap();
+    let other = Library::open(&path).unwrap();
+    other.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        let result = begin_scan_write(&library.connection, &cancelled);
+        assert_eq!(result.err().unwrap().to_string(), "Music scan cancelled");
+    });
+    let budget: i64 = library
+        .connection
+        .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+        .unwrap();
+    assert_eq!(budget, 5000);
+    other.connection.execute_batch("ROLLBACK").unwrap();
+    begin_scan_write(&library.connection, &AtomicBool::new(false))
+        .unwrap()
+        .commit()
+        .unwrap();
+}
+
+#[test]
 #[ignore = "paired actual catalog removal on disposable SQLite databases"]
 fn compare_queue_cascade_index() {
+    compare_root_removals(false);
+}
+
+#[test]
+#[ignore = "paired indexed cascade vs bounded FTS rebuild on disposable WAL copies"]
+fn compare_indexed_root_fts() {
+    compare_root_removals(true);
+}
+
+fn compare_root_removals(fts: bool) {
     for (count, queued, retain_all) in [
         (1000, 512, false),
         (10000, 512, false),
@@ -586,6 +731,11 @@ fn compare_queue_cascade_index() {
             lib.connection.execute_batch("UPDATE queue_state SET cursor=2;
                 INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch) SELECT 1,2,1400000,'Paused',epoch FROM queue_session;").unwrap();
         }
+        if fts {
+            lib.connection
+                .execute_batch("CREATE INDEX queue_items_by_track ON queue_items(track_id)")
+                .unwrap();
+        }
         let expected_ids: Vec<i64> = lib
             .queue()
             .unwrap()
@@ -617,10 +767,20 @@ fn compare_queue_cascade_index() {
                     let file = fixture.0.join("arm.sqlite");
                     fs::copy(&source, &file).unwrap();
                     let mut lib = Library::open(&file).unwrap();
-                    assert!(!queue_index_present(&lib.connection));
+                    assert_eq!(queue_index_present(&lib.connection), fts);
                     let start = Instant::now();
-                    if candidate && !control {
-                        assert!(lib.remove_root(Path::new("/library")).unwrap());
+                    if fts {
+                        let root = Path::new("/library");
+                        let removed = if candidate && !control {
+                            lib.remove_root(root)
+                        } else {
+                            lib.remove_root_inner(root, false)
+                        };
+                        assert!(removed.unwrap());
+                    } else if candidate && !control {
+                        // Isolate the original FK index comparison even
+                        // after adding a separate FTS rebuild strategy.
+                        assert!(lib.remove_root_inner(Path::new("/library"), false).unwrap());
                     } else {
                         assert_eq!(
                             lib.connection
@@ -632,7 +792,7 @@ fn compare_queue_cascade_index() {
                     let ms = start.elapsed().as_secs_f64() * 1000.;
                     assert_eq!(
                         queue_index_present(&lib.connection),
-                        candidate && !control && queued > 0
+                        fts || (candidate && !control && queued > 0)
                     );
                     let rows = lib.queue().unwrap();
                     assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected_ids);
@@ -688,7 +848,8 @@ fn compare_queue_cascade_index() {
                     let b = arm(true);
                     (arm(false), b)
                 };
-                println!("CASCADE,{count},{queued},{retain_all},{control},{trial},{a:.6},{b:.6}");
+                let tag = if fts { "FTS" } else { "CASCADE" };
+                println!("{tag},{count},{queued},{retain_all},{control},{trial},{a:.6},{b:.6}");
             }
         }
     }

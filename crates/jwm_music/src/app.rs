@@ -510,20 +510,25 @@ impl Checkpoint {
         self,
         library: &mut Library,
         handover: Option<(u64, QueueToken)>,
+        closing: bool,
     ) -> Result<bool, String> {
         let Some(token) = self.session.resolve(handover) else {
             // Removed or superseded during handover. Discard the checkpoint
             // just as the library does for a stale cursor or epoch.
             return Ok(false);
         };
-        library
-            .save_queue_playback(&QueuePlayback {
-                queue_id: token.id,
-                session_epoch: token.epoch,
-                position_us: self.position_us,
-                state: self.state.into(),
-            })
-            .map_err(|error| error.to_string())
+        let playback = QueuePlayback {
+            queue_id: token.id,
+            session_epoch: token.epoch,
+            position_us: self.position_us,
+            state: self.state.into(),
+        };
+        if closing {
+            library.save_queue_playback(&playback)
+        } else {
+            library.try_save_queue_playback(&playback)
+        }
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -972,7 +977,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
         }
         if let PlaybackJob::Checkpoint(saved, closing) = job {
             let result = match library.as_mut() {
-                Ok(library) => saved.save(library, committed_handover),
+                Ok(library) => saved.save(library, committed_handover, closing),
                 Err(error) => Err(error.to_string()),
             };
             if events.send(Event::CheckpointDone(closing, result)).is_err() {
@@ -1909,6 +1914,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 status.set_text("Playback is busy. Try closing again.");
                 return gtk::glib::Propagation::Stop;
             }
+            scan_cancellations.borrow_mut().cancel_all();
             closing.set(true);
             layout.set_sensitive(false);
             let _ = engine.pause();
@@ -2621,7 +2627,7 @@ mod tests {
             state: "Paused",
             position_us: 1_500_000,
         };
-        assert_eq!(checkpoint.save(&mut library, None), Ok(false));
+        assert_eq!(checkpoint.save(&mut library, None, true), Ok(false));
         assert!(library.restore_queue_playback().unwrap().is_none());
     }
 
