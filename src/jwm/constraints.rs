@@ -238,25 +238,24 @@ impl Jwm {
         backend: &mut dyn Backend,
         client_key: ClientKey,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (previous_fixed, monitor) = self
-            .state
-            .clients
-            .get(client_key)
-            .map(|client| (client.state.is_fixed, client.mon))
-            .ok_or("Client not found")?;
         let client = self
             .state
             .clients
             .get_mut(client_key)
             .ok_or("Client not found")?;
+        let previous_fixed = client.state.is_fixed;
+        let monitor = client.mon;
         refresh_client_size_hints(client, |win| backend.property_ops().fetch_normal_hints(win))?;
-        let fixed = self
-            .state
-            .clients
-            .get(client_key)
-            .map(|client| client.state.is_fixed)
-            .unwrap_or(previous_fixed);
+        let fixed = client.state.is_fixed;
         if previous_fixed != fixed {
+            self.refresh_launcher_window_location(client_key);
+            self.expose_window_size_hints_changed(client_key);
+            if self.features.system_ui.tags_overview().is_some_and(|grid| {
+                grid.workspace_query()
+                    .is_some_and(|query| !query.trim().is_empty())
+            }) {
+                self.refresh_tags_overview();
+            }
             if let Some(mk) = monitor {
                 self.broadcast_monitor_bar_ipc(backend, mk);
             }

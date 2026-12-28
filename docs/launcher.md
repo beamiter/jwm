@@ -902,6 +902,8 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | `is:sticky`, `状态：粘滞` | Windows set to appear on every tag. |
 | `is:floating`, `状态：浮动` | Windows with floating placement, including floating modes such as picture in picture. |
 | `is:tiled`, `状态：平铺` | Windows with floating placement turned off. |
+| `is:fixed`, `状态：固定尺寸` | Windows whose size hints require a fixed width and height. |
+| `is:resizable`, `状态：可调整大小` | Windows without a fixed width and height requirement. Layout and other constraints still apply. |
 | `is:fullscreen`, `状态：全屏` | Fullscreen windows. |
 | `is:maximized`, `状态：最大化` | Windows currently maximized on at least one axis. |
 | `is:pip`, `状态：画中画` | Picture-in-picture windows. |
@@ -910,6 +912,9 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 For example, `/is:urgent -is:fullscreen` skips fullscreen windows.
 `窗口：屏幕：当前 工作区：３ 状态：浮动` finds floating windows on
 workspace 3 of the current screen.
+Use `/is:floating is:resizable` to find floating windows that allow resizing,
+or `/is:fixed` to find fixed-size dialogs and tools. These filters follow
+the latest size hints and work in Alt+Tab and both window grids as well.
 
 The launcher takes its window list when it opens. Existing rows update
 when a window changes title, class, instance, workspace, screen or visibility.

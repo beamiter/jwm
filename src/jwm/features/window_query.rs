@@ -156,6 +156,15 @@ pub(super) struct LiveFilter<'a> {
 }
 
 impl<'a> LiveFilter<'a> {
+    pub(super) fn depends_on_fixed_size(&self) -> bool {
+        self.filter.as_ref().is_some_and(|filter| {
+            filter
+                .conditions
+                .iter()
+                .any(Condition::depends_on_fixed_size)
+        })
+    }
+
     pub(super) fn parse(lowercase_query: &'a str) -> Self {
         let filter = window_terms(lowercase_query).and_then(|terms| {
             let mut filter = WindowFilter::default();
@@ -228,11 +237,16 @@ mod tests {
             ("is:m", "Try is:minimized   or is:maximized"),
             (
                 "title:notes -is:f",
-                "Try -is:floating   or -is:fullscreen   or -is:focused",
+                "Try -is:floating   or -is:fullscreen   or -is:focused   or -is:fixed",
             ),
             ("-is:urgent,fo", "Try -is:urgent,focused"),
             ("状态：紧急、聚", "Try 状态：紧急、聚焦"),
-            ("is:焦点,f", "Try is:焦点,floating   or is:焦点,fullscreen"),
+            (
+                "is:焦点,f",
+                "Try is:焦点,floating   or is:焦点,fullscreen   or is:焦点,fixed",
+            ),
+            ("is:r", "Try is:resizable"),
+            ("-状态：固定", "Try -状态：固定尺寸"),
             ("状态：最", "Try 状态：最小化   or 状态：最大化"),
             ("-状态：画", "Try -状态：画中画"),
             ("-屏幕：当", "Try -屏幕：当前"),

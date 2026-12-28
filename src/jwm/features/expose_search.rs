@@ -141,6 +141,26 @@ impl Jwm {
                 .any(|(id, key)| *id == window && live != Some(key));
     }
 
+    /// A fixed-size hint can add or remove an opening client from the
+    /// current search. Keep every held decision's hit targets until it ends.
+    /// Call only after the client's fixed-size state actually changed.
+    pub(crate) fn expose_window_size_hints_changed(&mut self, key: ClientKey) {
+        let Some(search) = &mut self.features.expose_client_keys.search else {
+            return;
+        };
+        if search.refresh_pending
+            || search.query.is_empty()
+            || !search.windows.iter().any(|&(window, opening)| {
+                opening == key && self.state.win_to_client.get(&window) == Some(&key)
+            })
+        {
+            return;
+        }
+        let query = super::search_terms::lowercase_key(&search.query);
+        search.refresh_pending =
+            super::window_query::LiveFilter::parse(&query).depends_on_fixed_size();
+    }
+
     /// Rebuilding the grid resets its gesture state. Wait for the original
     /// drag, click or key-up decision to settle before changing hit targets.
     pub(crate) fn flush_expose_application(&mut self, backend: &mut dyn Backend) {

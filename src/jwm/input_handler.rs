@@ -15992,6 +15992,111 @@ mod tests {
     }
 
     #[test]
+    fn expose_fixed_size_changes_restore_filtered_opening_windows_in_order() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].state.is_fixed = true;
+        enter_expose_query(&mut jwm, &mut backend, "is:resizable");
+        assert_eq!(backend.expose_windows, windows[1..]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+
+        // Missing WM_NORMAL_HINTS clears the fixed-size state through the
+        // property handler and the same updatesizehints callback as runtime.
+        jwm.handle_normal_hints_change(&mut backend, clients[0])
+            .unwrap();
+        assert!(!jwm.state.clients[clients[0]].state.is_fixed);
+        assert_eq!(backend.expose_windows, windows[1..]);
+        jwm.flush_expose_application(&mut backend);
+        assert_eq!(backend.expose_windows, windows);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+
+        jwm.state.clients[clients[1]].state.is_fixed = true;
+        jwm.expose_window_size_hints_changed(clients[1]);
+        jwm.flush_expose_application(&mut backend);
+        assert_eq!(backend.expose_windows, [windows[0], windows[2]]);
+        assert!(jwm.features.expose_active);
+    }
+
+    #[test]
+    fn expose_fixed_size_changes_leave_unrelated_search_geometry_intact() {
+        for query in [
+            "",
+            "title:fixed",
+            r#"title:"is:fixed""#,
+            "is:floating",
+            "is:resiz",
+            "-is:resizable,",
+        ] {
+            let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+            for &key in &clients {
+                jwm.state.clients[key].name = "fixed is:fixed".into();
+            }
+            enter_expose_query(&mut jwm, &mut backend, query);
+            let windows = backend.expose_windows.clone();
+            let shelf = jwm.features.expose_client_keys.shelf.clone().unwrap();
+            jwm.state.clients[clients[0]].state.is_fixed = true;
+            jwm.expose_window_size_hints_changed(clients[0]);
+            jwm.flush_expose_application(&mut backend);
+            assert_eq!(backend.expose_windows, windows, "{query}");
+            assert!(
+                std::sync::Arc::ptr_eq(
+                    &shelf,
+                    jwm.features.expose_client_keys.shelf.as_ref().unwrap(),
+                ),
+                "unrelated query rebuilt the hit targets: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn expose_fixed_size_refresh_waits_for_held_key_click_and_drag() {
+        for gesture in ["key", "click", "drag"] {
+            let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+            let windows = backend.expose_windows.clone();
+            let focus = jwm.get_selected_client_key();
+            enter_expose_query(&mut jwm, &mut backend, "-is:fixed");
+            if gesture == "key" {
+                let input = RepeatDispatchKeys::default();
+                input
+                    .release_needs_grab
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                backend.key_ops = Box::new(input);
+                assert!(jwm.defer_expose_key(&mut backend, 36, keys::KEY_Return, false));
+            } else {
+                assert!(jwm.start_expose_press(&mut backend, windows[0], [300., 250.]));
+                if gesture == "drag" {
+                    jwm.move_expose_pointer(&mut backend, [600., 400.]);
+                }
+            }
+            let shelf = jwm.features.expose_client_keys.shelf.clone().unwrap();
+            jwm.state.clients[clients[0]].state.is_fixed = true;
+            jwm.expose_window_size_hints_changed(clients[0]);
+            jwm.flush_expose_application(&mut backend);
+            assert_eq!(backend.expose_windows, windows, "{gesture}");
+            assert!(std::sync::Arc::ptr_eq(
+                &shelf,
+                jwm.features.expose_client_keys.shelf.as_ref().unwrap(),
+            ));
+            if gesture == "key" {
+                assert!(jwm.release_expose_key(&mut backend, 36));
+            } else if gesture == "click" {
+                backend.expose_click_hit = Some(windows[0]);
+                jwm.release_expose_press(&mut backend, [300., 250.])
+                    .unwrap();
+            } else {
+                backend.expose_click_hit = None;
+                jwm.release_expose_press(&mut backend, [600., 400.])
+                    .unwrap();
+            }
+            jwm.flush_expose_application(&mut backend);
+            assert_eq!(backend.expose_windows, [windows[1]], "{gesture}");
+            assert_eq!(jwm.get_selected_client_key(), focus, "{gesture}");
+            assert!(jwm.features.expose_active, "{gesture}");
+            assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn expose_actions_recheck_a_search_before_acting_on_a_renamed_window() {
         use crate::jwm::features::expose_plan;
 

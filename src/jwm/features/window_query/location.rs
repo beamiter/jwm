@@ -16,6 +16,7 @@ bitflags::bitflags! {
         // A minimized window can belong to the current view without being visible.
         const ON_ACTIVE_TAG = 1 << 5;
         const FOCUSED = 1 << 6;
+        const FIXED = 1 << 7;
     }
 }
 
@@ -27,6 +28,7 @@ impl WindowFlags {
         flags.set(Self::MAXIMIZED, state.is_maximize_realized());
         flags.set(Self::PIP, state.is_pip);
         flags.set(Self::URGENT, state.is_urgent || state.demands_attention);
+        flags.set(Self::FIXED, state.is_fixed);
         flags.set(
             Self::ON_ACTIVE_TAG,
             state.is_sticky || state.tags & active_tags != 0,
@@ -142,6 +144,8 @@ const STATES: &[(&str, &str, Choice)] = {
         ("focused", "聚焦", Flag(WindowFlags::FOCUSED, true)),
         ("pip", "画中画", Flag(WindowFlags::PIP, true)),
         ("sticky", "粘滞", Sticky),
+        ("fixed", "固定尺寸", Flag(WindowFlags::FIXED, true)),
+        ("resizable", "可调整大小", Flag(WindowFlags::FIXED, false)),
     ]
 };
 
@@ -309,6 +313,12 @@ impl Choice {
 }
 
 impl Condition {
+    pub(super) fn depends_on_fixed_size(&self) -> bool {
+        self.choices.iter().any(
+            |choice| matches!(choice, Choice::Flag(flag, _) if flag.contains(WindowFlags::FIXED)),
+        )
+    }
+
     pub(super) fn parse(term: WindowTerm<'_>) -> Option<Self> {
         let field = term.field?;
         let mut choices = smallvec::SmallVec::new();
@@ -351,5 +361,59 @@ impl Condition {
 
     pub(super) fn matches(&self, location: Location) -> bool {
         self.choices.iter().any(|choice| choice.matches(location)) == self.required
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jwm::features::window_query::{LiveFilter, WindowFilter};
+
+    #[test]
+    fn fixed_size_filters_follow_live_hints_independently_of_placement() {
+        let mut state = ClientState::default();
+        for fixed in [false, true, false] {
+            state.is_fixed = fixed;
+            for floating in [false, true] {
+                state.is_floating = floating;
+                let location = Location {
+                    flags: WindowFlags::for_view(&state, 1),
+                    ..Default::default()
+                };
+                for (query, expected) in [
+                    ("is:fixed", fixed),
+                    ("状态：固定尺寸", fixed),
+                    ("is:resizable", !fixed),
+                    ("状态：可调整大小", !fixed),
+                    ("-is:fixed", !fixed),
+                    ("-状态：可调整大小", fixed),
+                    ("is:fixed,resizable", true),
+                    ("is:fixed is:resizable", false),
+                    ("-is:fixed,resizable", false),
+                    ("is:fixed,floating", fixed || floating),
+                    ("is:resizable -is:floating", !fixed && !floating),
+                    ("is:fixed,unknown", false),
+                    ("-is:resizable,", false),
+                ] {
+                    let matches = |filter: &WindowFilter<'_>| {
+                        filter.matches(["Window", "App", ""], &mut [None, None, None], || {
+                            Some(location)
+                        })
+                    };
+                    let live = LiveFilter::parse(query);
+                    let ranked = WindowFilter::ranked(query);
+                    assert_eq!(
+                        live.filter.as_ref().is_some_and(matches),
+                        expected,
+                        "{query}, fixed={fixed}, floating={floating}"
+                    );
+                    assert_eq!(
+                        ranked.as_ref().is_some_and(|(_, filter)| matches(filter)),
+                        expected,
+                        "{query}, fixed={fixed}, floating={floating}"
+                    );
+                }
+            }
+        }
     }
 }

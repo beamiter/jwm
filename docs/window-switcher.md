@@ -175,6 +175,11 @@ any windows that need attention. The same filters work within the
 existing lists in Exposé, the workspace overview and the launcher
 (for example, `/-is:focused tag:current`).
 
+Use `is:fixed` or `状态：固定尺寸` to find fixed-size dialogs and tools.
+Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to find
+floating windows without a fixed-size hint. The current window mode or
+layout may still limit resizing.
+
 Use `tag:current is:minimized` or `工作区：当前 状态：最小化` to find
 minimized windows on active workspaces. Each window uses the active
 workspaces of **its own screen**. Add `screen:other` to find those windows

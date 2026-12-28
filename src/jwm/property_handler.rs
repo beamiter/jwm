@@ -666,6 +666,64 @@ mod tests {
     }
 
     #[test]
+    fn deleting_fixed_size_hints_refreshes_window_search_without_arming_a_replacement() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::features::monitor_lock::test_support::LockSpyBackend;
+        use crate::jwm::features::system_ui::SystemUiState;
+        use std::sync::Arc;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(monitor);
+        let mut keys = Vec::new();
+        for id in [41, 42] {
+            let mut client = WMClient::new(WindowId::from_raw(id));
+            client.mon = Some(monitor);
+            client.name = format!("Fixed {id}");
+            client.state.tags = 1;
+            client.state.is_fixed = true;
+            client.size_hints.hints_valid = true;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            keys.push(key);
+        }
+        jwm.features.system_ui = SystemUiState::open_launcher_with_scenes(
+            Arc::from([]),
+            jwm.launcher_window_snapshot(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        for ch in "/is:fixed".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let selected = jwm.features.system_ui.selected_window().unwrap();
+        let key = keys
+            .into_iter()
+            .find(|&key| jwm.state.clients[key].win.raw() == selected)
+            .unwrap();
+
+        // The dummy property service reports no WM_NORMAL_HINTS. Deletion
+        // must clear the old fixed-size constraint and its search match.
+        jwm.system_ui_dirty = false;
+        jwm.handle_normal_hints_change(&mut backend, key).unwrap();
+        assert!(!jwm.state.clients[key].state.is_fixed);
+        assert!(jwm.system_ui_dirty);
+        assert_eq!(jwm.features.system_ui.overlay_parts().items.len(), 1);
+        assert_eq!(jwm.features.system_ui.selected_window(), None);
+        jwm.features.system_ui.move_selection(1);
+        assert!(jwm.features.system_ui.selected_window().is_some());
+        assert_ne!(jwm.features.system_ui.selected_window(), Some(selected));
+
+        jwm.system_ui_dirty = false;
+        jwm.handle_normal_hints_change(&mut backend, key).unwrap();
+        assert!(!jwm.system_ui_dirty);
+    }
+
+    #[test]
     fn fixed_size_clients_do_not_advertise_maximize_or_resize() {
         assert_eq!(
             allowed_actions_for(false),
