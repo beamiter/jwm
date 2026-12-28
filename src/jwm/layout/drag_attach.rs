@@ -763,15 +763,6 @@ impl Jwm {
         Vec<LayoutClient<ClientKey>>,
         LayoutClient<ClientKey>,
     ) {
-        // Simulate without the dragged client: it is absent already when the
-        // drag floated it, and must be pulled out for a reorder drag where it
-        // is still tiled.
-        let tiled: Vec<(ClientKey, f32, i32)> = self
-            .collect_tileable_clients(mon_key)
-            .into_iter()
-            .filter(|&(key, _, _)| key != drag_key)
-            .collect();
-
         let (wx, wy, ww, wh, m_fact, n_master, _, _) = self.get_monitor_info(mon_key);
         let work_area = self
             .monitor_work_area(mon_key)
@@ -815,12 +806,15 @@ impl Jwm {
             .map(|c| c.state.client_fact)
             .unwrap_or(1.0);
 
-        let clients = tiled
-            .into_iter()
-            .map(|(key, factor, _)| LayoutClient {
-                key,
-                factor,
-                border_w: border_for(key),
+        // Simulate without the dragged client: it is absent already when the
+        // drag floated it, and must be pulled out for a reorder drag where it
+        // is still tiled.
+        let clients = self
+            .tileable_clients(mon_key)
+            .filter(|tile| tile.key != drag_key)
+            .map(|tile| LayoutClient {
+                border_w: border_for(tile.key),
+                ..tile
             })
             .collect();
         (
@@ -1002,11 +996,10 @@ impl Jwm {
                     // the tiled client currently holding the target index.
                     // The dragged client is skipped to mirror the plan's
                     // simulation (it is still tiled during a reorder drag).
-                    jwm.collect_tileable_clients(mon_key)
-                        .into_iter()
-                        .filter(|&(key, _, _)| key != drag_key)
+                    jwm.tileable_clients(mon_key)
+                        .filter(|tile| tile.key != drag_key)
                         .nth(tiled_index)
-                        .map(|(key, _, _)| key)
+                        .map(|tile| tile.key)
                 });
             }
             DragSnapPlan::AttachScrolling {
@@ -1940,11 +1933,7 @@ mod tests {
         shown_window(&mut jwm, 0x8b03, mon, Rect::new(900, 500, 900, 500), true);
         jwm.arrange(&mut backend, Some(mon));
         let scope = jwm.layout_resize_scope(mon).unwrap();
-        let topology = jwm
-            .collect_tileable_clients(mon)
-            .into_iter()
-            .map(|c| c.0)
-            .collect();
+        let topology = jwm.tileable_clients(mon).map(|c| c.key).collect();
         let context = ResizeContext {
             topology,
             intent: Some(ResizeIntent {

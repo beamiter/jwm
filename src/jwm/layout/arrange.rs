@@ -13,18 +13,14 @@ impl Jwm {
         }
         debug!("[arrangemon]");
 
-        let (layout_type, layout_symbol) = if let Some(monitor) = self.state.monitors.get(mon_key) {
-            let layout = &monitor.lt;
-            (layout.clone(), layout.symbol().to_string())
-        } else {
+        let Some(monitor) = self.state.monitors.get_mut(mon_key) else {
             warn!("Monitor {:?} not found", mon_key);
             return;
         };
-
-        if let Some(monitor) = self.state.monitors.get_mut(mon_key) {
-            monitor.lt_symbol = layout_symbol;
-            debug!("ltsymbol: {:?}", monitor.lt_symbol);
-        }
+        let layout_type = monitor.lt.clone();
+        monitor.lt_symbol.clear();
+        monitor.lt_symbol.push_str(layout_type.symbol());
+        debug!("ltsymbol: {:?}", monitor.lt_symbol);
 
         // Empty layouts return before prepare_layout_resize can synchronize
         // topology. Retire only an existing current-scope override here, or a
@@ -36,7 +32,7 @@ impl Jwm {
                 .monitors
                 .get(mon_key)
                 .is_some_and(|monitor| monitor.layout_resizes.contains_key(&scope))
-            && self.collect_tileable_clients(mon_key).is_empty()
+            && self.nexttiled(mon_key, None).is_none()
             && let Some(monitor) = self.state.monitors.get_mut(mon_key)
         {
             monitor.layout_resizes.remove(&scope);

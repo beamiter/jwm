@@ -1,6 +1,6 @@
 use crate::backend::common_define::WindowId;
 use crate::config::CONFIG;
-use crate::core::layout::LayoutEnum;
+use crate::core::layout::{LayoutClient, LayoutEnum};
 use crate::core::models::{ClientKey, MonitorKey, WMMonitor};
 use crate::core::types::Rect;
 use crate::jwm::Jwm;
@@ -160,16 +160,9 @@ impl Jwm {
             0
         };
 
-        for &client_key in &client_list[start_index..] {
-            if let Some(client) = self.state.clients.get(client_key) {
-                if !client.state.is_floating
-                    && self.is_client_visible_on_monitor(client_key, mon_key)
-                {
-                    return Some(client_key);
-                }
-            }
-        }
-        None
+        self.tileable_clients_from(mon_key, &client_list[start_index..])
+            .next()
+            .map(|c| c.key)
     }
 
     pub(crate) fn get_monitor_info(
@@ -201,7 +194,7 @@ impl Jwm {
     pub(crate) fn apply_smart_borders(
         &mut self,
         mon_key: MonitorKey,
-        clients: &[(ClientKey, f32, i32)],
+        clients: &mut [LayoutClient<ClientKey>],
     ) -> (i32, i32) {
         let cfg = CONFIG.load();
         let default_border = cfg.border_px() as i32;
@@ -213,36 +206,56 @@ impl Jwm {
             .unwrap_or_else(|| cfg.layout_gap());
         let effective_border = default_border;
         let effective_gap = monitor_gap;
-        for &(key, _, _) in clients {
-            if let Some(client) = self.state.clients.get_mut(key) {
+        for tile in clients {
+            if let Some(client) = self.state.clients.get_mut(tile.key) {
                 // A client-side frame owns the decoration permanently. The
                 // layout ring must never be added back onto a CSD client.
-                client.geometry.border_w =
+                tile.border_w =
                     tiled_client_border_width(effective_border, client.state.no_decorations);
+                client.geometry.border_w = tile.border_w;
             }
         }
         (effective_border, effective_gap)
     }
 
+    fn tileable_clients_from<'a>(
+        &'a self,
+        mon_key: MonitorKey,
+        keys: &'a [ClientKey],
+    ) -> impl Iterator<Item = LayoutClient<ClientKey>> + 'a {
+        keys.iter().filter_map(move |&key| {
+            let client = self.state.clients.get(key)?;
+            // A stale entry after a move must not resize a window on another
+            // output, even if the two monitors show the same tags.
+            (client.mon == Some(mon_key)
+                && !client.state.is_floating
+                && self.is_client_visible_on_monitor(key, mon_key))
+            .then_some(LayoutClient {
+                key,
+                factor: client.state.client_fact,
+                border_w: client.geometry.border_w,
+            })
+        })
+    }
+
+    pub(crate) fn tileable_clients(
+        &self,
+        mon_key: MonitorKey,
+    ) -> impl Iterator<Item = LayoutClient<ClientKey>> + '_ {
+        self.tileable_clients_from(mon_key, self.get_monitor_clients(mon_key))
+    }
+
     pub(crate) fn collect_tileable_clients(
         &self,
         mon_key: MonitorKey,
-    ) -> Vec<(ClientKey, f32, i32)> {
-        let client_list = self.get_monitor_clients(mon_key);
-        let mut clients = Vec::new();
-        for &client_key in client_list {
-            if let Some(client) = self.state.clients.get(client_key) {
-                if !client.state.is_floating
-                    && self.is_client_visible_on_monitor(client_key, mon_key)
-                {
-                    clients.push((
-                        client_key,
-                        client.state.client_fact,
-                        client.geometry.border_w,
-                    ));
-                }
-            }
-        }
+    ) -> Vec<LayoutClient<ClientKey>> {
+        let mut tiles = self.tileable_clients(mon_key);
+        let Some(first) = tiles.next() else {
+            return Vec::new();
+        };
+        let mut clients = Vec::with_capacity(self.get_monitor_clients(mon_key).len());
+        clients.push(first);
+        clients.extend(tiles);
         clients
     }
 

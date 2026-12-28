@@ -18056,11 +18056,7 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    let visible: Vec<_> = jwm
-                        .collect_tileable_clients(mon)
-                        .into_iter()
-                        .map(|(key, _, _)| key)
-                        .collect();
+                    let visible: Vec<_> = jwm.tileable_clients(mon).map(|tile| tile.key).collect();
                     let selected = visible[(rng as usize) % visible.len()];
                     jwm.focus(&mut backend, Some(selected)).unwrap();
                     jwm.arrange(&mut backend, Some(mon));

@@ -307,6 +307,21 @@ origin. They measure grid, centered master, three columns and scrolling with
 the last column focused. Each iteration includes allocating the layout result.
 The input columns and client lists are prepared before timing.
 
+To count allocations in the window manager's layout pass, run this test
+alone. The counter covers the entire process.
+
+```sh
+scripts/test.sh --no-default-features --features backend-x11rb,backend-xcb,alloc-counter \
+  --lib -- layout_reflow_allocation_profile --ignored --nocapture --test-threads=1
+```
+
+The fixture uses a simulated 1920×1080 output with 8, 32 or 128 weighted
+windows. It warms each layout four times and counts 32 calls to
+`arrangemon`. It includes collecting visible windows, applying borders,
+computing geometry and handing results to a test backend. Scrolling runs
+with both one and four windows per column. The counts measure heap
+allocations only. They do not measure frame time or display latency.
+
 The scrolling state cases use 16 or 256 one-window columns. `sync_visible`
 reconciles the same visible clients on every iteration, as happens during
 a focus change. `overview_strip` builds the normalized rectangles that

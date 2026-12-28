@@ -1,5 +1,6 @@
 // src/core/layout.rs
 use super::types::Rect;
+use std::borrow::Borrow;
 use std::sync::LazyLock;
 use xbar_core::LayoutId;
 use xbar_core::display::{
@@ -152,14 +153,20 @@ fn distribute_length(
 // A row and a column divide the same one-dimensional span. Borrowed
 // iterators also let alternating side columns skip clients without copying
 // either half into a temporary vector.
-fn factor_segments<'a, K: 'a>(
-    clients: impl ExactSizeIterator<Item = &'a LayoutClient<K>> + Clone,
+fn factor_segments<K>(
+    clients: impl ExactSizeIterator<Item = LayoutClient<K>> + Clone,
     extent: i32,
     gap: i32,
-) -> impl Iterator<Item = (&'a LayoutClient<K>, i32, i32)> {
+) -> impl Iterator<Item = (LayoutClient<K>, i32, i32)> {
     let count = clients.len() as i32;
     let gap = fitting_inner_gap(extent, clients.len(), gap);
-    let mut remaining_factor: f32 = clients.clone().map(|c| c.factor.max(0.0)).sum();
+    // A singleton always receives the entire span. Avoid resolving a live
+    // scrolling key twice in the common one-window-per-column case.
+    let mut remaining_factor: f32 = if count > 1 {
+        clients.clone().map(|c| c.factor.max(0.0)).sum()
+    } else {
+        0.0
+    };
     let mut used = 0;
     clients.enumerate().map(move |(i, c)| {
         let length = distribute_length(
@@ -189,7 +196,7 @@ fn push_factor_row<K: Copy>(
     h: i32,
     gap: i32,
 ) {
-    for (c, offset, cw) in factor_segments(clients.iter(), w, gap) {
+    for (c, offset, cw) in factor_segments(clients.iter().copied(), w, gap) {
         results.push(LayoutResult {
             key: c.key,
             rect: client_rect(x.saturating_add(offset), y, cw, h, c.border_w),
@@ -197,16 +204,17 @@ fn push_factor_row<K: Copy>(
     }
 }
 
-fn push_factor_column<'a, K: Copy + 'a>(
+fn push_factor_column<K: Copy, C: Borrow<LayoutClient<K>>>(
     results: &mut Vec<LayoutResult<K>>,
-    clients: impl IntoIterator<Item = &'a LayoutClient<K>, IntoIter: ExactSizeIterator + Clone>,
+    clients: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator + Clone>,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     gap: i32,
 ) {
-    for (c, offset, ch) in factor_segments(clients.into_iter(), h, gap) {
+    let clients = clients.into_iter().map(|c| *c.borrow());
+    for (c, offset, ch) in factor_segments(clients, h, gap) {
         results.push(LayoutResult {
             key: c.key,
             rect: client_rect(x, y.saturating_add(offset), w, ch, c.border_w),
@@ -1259,6 +1267,30 @@ pub fn calculate_scrolling<K: Copy>(
     columns: &[Vec<LayoutClient<K>>],
     focus_col: usize,
 ) -> (Vec<LayoutResult<K>>, f32) {
+    let layout = LayoutParams {
+        screen_area: params.screen_area,
+        m_fact: params.column_width_ratio,
+        n_master: 0,
+        gap: params.gap,
+    };
+    calculate_scrolling_by(
+        &layout,
+        &params.column_width_factors,
+        columns,
+        focus_col,
+        |c| *c,
+    )
+}
+
+/// Lay out a borrowed strip without materializing a second set of columns.
+/// The projection must be stable across the weight and placement passes.
+pub(crate) fn calculate_scrolling_by<T, K: Copy>(
+    params: &LayoutParams,
+    column_width_factors: &[f32],
+    columns: &[Vec<T>],
+    focus_col: usize,
+    project: impl Fn(&T) -> LayoutClient<K>,
+) -> (Vec<LayoutResult<K>>, f32) {
     if columns.is_empty() {
         return (Vec::new(), 0.0);
     }
@@ -1266,10 +1298,9 @@ pub fn calculate_scrolling<K: Copy>(
     let gap = bounded_gap(params.screen_area, params.gap);
     let screen = &params.screen_area;
     let area = usable_area(*screen, gap);
-    let base_col_w = ((screen.w as f32 * params.column_width_ratio) as i32).max(1);
+    let base_col_w = ((screen.w as f32 * params.m_fact) as i32).max(1);
     let column_width = |index: usize| {
-        let factor = params
-            .column_width_factors
+        let factor = column_width_factors
             .get(index)
             .copied()
             .unwrap_or(1.0)
@@ -1299,7 +1330,15 @@ pub fn calculate_scrolling<K: Copy>(
         let col_w = column_width(col_idx);
         let screen_x = (f64::from(strip_x) + viewport_shift)
             .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-        push_factor_column(&mut results, col, screen_x, area.y, col_w, area.h, gap);
+        push_factor_column(
+            &mut results,
+            col.iter().map(&project),
+            screen_x,
+            area.y,
+            col_w,
+            area.h,
+            gap,
+        );
         strip_x = strip_x.saturating_add(col_w).saturating_add(gap);
     }
 
@@ -2435,6 +2474,40 @@ mod tests {
     // -----------------------------------------------------------------------
     // calculate_scrolling
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn scrolling_projects_reordered_keys_with_live_weights_and_borders() {
+        use std::cell::Cell;
+        let layout = LayoutParams {
+            screen_area: Rect::new(-1000, 20, 1000, 600),
+            m_fact: 0.5,
+            gap: 10,
+            n_master: 1,
+        };
+        let columns = [vec![2], vec![1, 0]];
+        let reads = Cell::new(0);
+        let (windows, viewport) =
+            calculate_scrolling_by(&layout, &[0.5, 1.5], &columns, 1, |&key| {
+                if key == 2 {
+                    reads.set(reads.get() + 1);
+                }
+                LayoutClient {
+                    key,
+                    factor: if key == 1 { 2.0 } else { 1.0 },
+                    border_w: if key == 0 { 0 } else { 2 },
+                }
+            });
+        assert_eq!(reads.get(), 1);
+        assert_eq!(viewport, 135.0);
+        assert_eq!(
+            windows.iter().map(|w| (w.key, w.rect)).collect::<Vec<_>>(),
+            [
+                (2, Rect::new(-1135, 30, 246, 576)),
+                (1, Rect::new(-875, 30, 746, 376)),
+                (0, Rect::new(-875, 420, 750, 190)),
+            ],
+        );
+    }
 
     #[test]
     fn test_scrolling_column_uses_client_factors() {

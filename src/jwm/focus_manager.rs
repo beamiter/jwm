@@ -168,9 +168,9 @@ impl Jwm {
                     // visual rect here we can inject the correct "from" rect.
                     let pre_rects: HashMap<ClientKey, Rect> = {
                         let now = Instant::now();
-                        self.collect_tileable_clients(mk)
-                            .iter()
-                            .map(|&(k, _, _)| {
+                        self.tileable_clients(mk)
+                            .map(|tile| {
+                                let k = tile.key;
                                 let visual = self
                                     .animations
                                     .current_visual_rect(k, now)

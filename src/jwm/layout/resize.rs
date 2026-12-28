@@ -42,11 +42,10 @@ impl Jwm {
         if *m.lt == LayoutEnum::FLOAT {
             return false;
         }
-        let clients = self.collect_tileable_clients(mon);
-        let Some(index) = clients.iter().position(|&(k, _, _)| k == key) else {
+        let Some(index) = self.tileable_clients(mon).position(|tile| tile.key == key) else {
             return false;
         };
-        if clients.len() == 1 || m.layout.n_master == 0 {
+        if m.layout.n_master == 0 {
             return true;
         }
         match *m.lt {
@@ -117,11 +116,7 @@ impl Jwm {
         }
         // Vstack temporarily reorders compute input on focus. The logical tiled
         // order is the topology: focus alone must not reset a resize intention.
-        let topology = self
-            .collect_tileable_clients(mon)
-            .into_iter()
-            .map(|(k, _, _)| k)
-            .collect();
+        let topology = self.tileable_clients(mon).map(|tile| tile.key).collect();
         let frames: Vec<_> = results
             .iter()
             .map(|r| ResizeFrame {
@@ -373,11 +368,7 @@ impl Jwm {
         }
         // Keyboard/IPC axes resize the selected tile, including stack clients.
         // Pointer admission keeps its separate master-only compatibility rules.
-        if !self
-            .collect_tileable_clients(mon)
-            .iter()
-            .any(|&(candidate, _, _)| candidate == key)
-        {
+        if !self.tileable_clients(mon).any(|tile| tile.key == key) {
             return Ok(());
         }
         self.prime_layout_resize(backend, mon, scope);

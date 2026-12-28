@@ -4992,9 +4992,9 @@ mod tests {
         jwm.state.clients[csd].state.no_decorations = true;
         jwm.state.clients[csd].geometry.border_w = 0;
 
-        let tileable = jwm.collect_tileable_clients(monitor);
+        let mut tileable = jwm.collect_tileable_clients(monitor);
         assert_eq!(tileable.len(), 2);
-        let (effective_border, _) = jwm.apply_smart_borders(monitor, &tileable);
+        let (effective_border, _) = jwm.apply_smart_borders(monitor, &mut tileable);
         assert_eq!(jwm.state.clients[csd].geometry.border_w, 0);
         assert_eq!(jwm.state.clients[peer].geometry.border_w, effective_border);
 
@@ -5021,9 +5021,9 @@ mod tests {
         );
         jwm.state.clients[client].geometry.border_w = 0;
 
-        let tileable = jwm.collect_tileable_clients(monitor);
+        let mut tileable = jwm.collect_tileable_clients(monitor);
         assert_eq!(tileable.len(), 1);
-        let (effective_border, effective_gap) = jwm.apply_smart_borders(monitor, &tileable);
+        let (effective_border, effective_gap) = jwm.apply_smart_borders(monitor, &mut tileable);
         let configured = crate::config::CONFIG.load().border_px() as i32;
         let expected_gap = jwm.state.monitors[monitor].layout.gap;
         assert_eq!(effective_border, configured);
