@@ -69,6 +69,9 @@ pub(crate) enum TailOverlayClass {
     WorkspaceTransition,
     /// Snap preview highlight rectangle (border program, domain-aware).
     SnapPreview,
+    /// Tab bar: frosted glass samples the bound-target backdrop domain;
+    /// flat fills honor `u_scene_linear` like the border program.
+    TabBar,
     /// 3D overview: skydome/prism/title/strip bind their output domain
     /// explicitly, including the software-reentry path on fallback frames.
     Overview,
@@ -77,9 +80,6 @@ pub(crate) enum TailOverlayClass {
     Expose,
     /// Peek spotlight: dim scrim plus the focused window redrawn on top.
     Peek,
-    /// Tab bar: frosted glass samples the bound-target backdrop domain;
-    /// flat fills honor `u_scene_linear` like the border program.
-    TabBar,
     /// Particle effects (dedicated shader; common-linear-aware via
     /// `u_scene_linear` color ingress).
     Particles,
@@ -118,10 +118,10 @@ impl TailOverlayClass {
     pub(crate) const ALL: [Self; 17] = [
         Self::WorkspaceTransition,
         Self::SnapPreview,
+        Self::TabBar,
         Self::Overview,
         Self::Expose,
         Self::Peek,
-        Self::TabBar,
         Self::Particles,
         Self::EdgeGlow,
         Self::Postprocess,

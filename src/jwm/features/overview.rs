@@ -8,6 +8,9 @@ use crate::jwm::features::overview_plan::{ActivationPlan, plan_activation};
 pub struct OverviewState {
     /// Overview 模式是否激活
     pub active: bool,
+    /// X11 may already have a pointer grab. Keep keyboard navigation
+    /// available in that case and release only grabs we actually took.
+    pub(crate) pointer_grabbed: bool,
     /// 当前选中的窗口索引
     pub index: usize,
     /// 参与 overview 的客户端列表
@@ -41,6 +44,7 @@ impl OverviewState {
     /// 退出 overview 模式
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.pointer_grabbed = false;
         self.clients.clear();
         self.index = 0;
         self.slide_offset = 0;

@@ -1371,17 +1371,6 @@ impl XcbBackend {
         })
     }
 
-    fn resize_cursor_kind(edge: ResizeEdge) -> StdCursorKind {
-        match edge {
-            ResizeEdge::Top | ResizeEdge::Bottom => StdCursorKind::VDoubleArrow,
-            ResizeEdge::Left | ResizeEdge::Right => StdCursorKind::HDoubleArrow,
-            ResizeEdge::TopLeft => StdCursorKind::TopLeftCorner,
-            ResizeEdge::TopRight => StdCursorKind::TopRightCorner,
-            ResizeEdge::BottomLeft => StdCursorKind::BottomLeftCorner,
-            ResizeEdge::BottomRight => StdCursorKind::BottomRightCorner,
-        }
-    }
-
     fn debug_drag_enabled() -> bool {
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *CACHE.get_or_init(|| {
@@ -2950,7 +2939,7 @@ impl Backend for XcbBackend {
                 geom
             );
         }
-        let cursor_kind = Self::resize_cursor_kind(edge);
+        let cursor_kind = InteractionAction::Resize(edge).cursor_kind();
         let cursor = self.cursor_provider.get(cursor_kind)?.0;
         self.input_ops.set_cursor(cursor_kind)?;
         let mask = (EventMaskBits::BUTTON_RELEASE | EventMaskBits::POINTER_MOTION).bits();
@@ -2985,10 +2974,7 @@ impl Backend for XcbBackend {
                 ry
             );
         }
-        let cursor_kind = match intent {
-            InteractionAction::Resize(edge) => Self::resize_cursor_kind(edge),
-            _ => StdCursorKind::Hand,
-        };
+        let cursor_kind = intent.cursor_kind();
         let cursor = self.cursor_provider.get(cursor_kind)?.0;
         self.input_ops.set_cursor(cursor_kind)?;
         let mask = (EventMaskBits::BUTTON_RELEASE | EventMaskBits::POINTER_MOTION).bits();

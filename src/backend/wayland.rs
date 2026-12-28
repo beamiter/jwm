@@ -18,6 +18,12 @@ mod stack;
 #[path = "wayland_properties.rs"]
 pub(crate) mod properties;
 
+#[path = "wayland_input.rs"]
+pub(crate) mod input;
+
+#[path = "wayland_drag.rs"]
+pub(crate) mod drag;
+
 #[path = "wayland_cursor.rs"]
 pub(crate) mod cursor;
 

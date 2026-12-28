@@ -1,4 +1,4 @@
-//! Live Exposé scene for both nested Wayland hosts. The grid, navigation,
+//! Live preview grid for both nested Wayland hosts. The grid, navigation,
 //! transfer proxy and shelf use the same physical coordinates as the WM.
 //! Only glyphs and controls are cached. Client pixels stay on the live trees.
 use super::{
@@ -7,16 +7,22 @@ use super::{
     workspace_preview,
 };
 use crate::backend::{
-    api::{ExposeNavDirection, ExposeSearch},
+    api::{ExposeNavDirection, ExposeSearch, Geometry},
     common_define::WindowId,
     compositor_common::expose::{self, ExposeEntry, TransferCue, search::SearchBar, shelf::Shelf},
     compositor_font,
 };
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Expose,
+    WindowOverview,
+}
+
 #[derive(Default)]
 pub(crate) struct Overview {
-    active: bool,
+    mode: Option<Mode>,
     entries: Vec<ExposeEntry<WindowId>>,
     screen: [f32; 2],
     last_tick: Option<Instant>,
@@ -33,7 +39,33 @@ pub(crate) struct Overview {
 
 impl Overview {
     pub(crate) fn active(&self) -> bool {
-        self.active
+        self.mode.is_some()
+    }
+
+    pub(crate) fn window_overview(&self) -> bool {
+        self.mode == Some(Mode::WindowOverview)
+    }
+
+    /// The WM owns the visible subset and selected ID for Ctrl+Alt+Tab.
+    /// Its optional strip coordinates are ratios, so start each thumbnail
+    /// at the window's actual position as in Exposé.
+    pub(crate) fn set_window_overview(
+        &mut self,
+        windows: &[(WindowId, f32, f32, f32, f32, bool, String)],
+        geometry: &std::collections::HashMap<WindowId, Geometry>,
+        screen: [f32; 2],
+    ) {
+        let selected = windows.iter().find(|entry| entry.5).map(|entry| entry.0);
+        let tiles = windows
+            .iter()
+            .map(|(id, _, _, _, _, _, title)| {
+                let g = geometry.get(id).copied().unwrap_or_default();
+                (*id, g.x, g.y, g.w.max(1), g.h.max(1), title.clone())
+            })
+            .collect();
+        self.set(true, tiles, screen);
+        self.mode = Some(Mode::WindowOverview);
+        self.select(selected);
     }
 
     pub(crate) fn set_search(&mut self, next: Option<ExposeSearch>) -> bool {
@@ -43,11 +75,11 @@ impl Overview {
         self.search = next;
         // A click can begin editing without rebuilding the grid.
         self.field = None;
-        self.active
+        self.active()
     }
 
     pub(crate) fn hover(&mut self, x: f32, y: f32) -> bool {
-        self.active && self.cue.is_none() && self.select(self.hit(x, y))
+        self.mode == Some(Mode::Expose) && self.cue.is_none() && self.select(self.hit(x, y))
     }
 
     pub(crate) fn animating(&self) -> bool {
@@ -82,9 +114,9 @@ impl Overview {
         self.screen = screen;
         self.cue = None;
         self.shelf_art = None;
-        self.opacity = if !self.active && motion { 0. } else { 1. };
+        self.opacity = if !self.active() && motion { 0. } else { 1. };
         self.last_tick = motion.then(Instant::now);
-        self.active = true;
+        self.mode = Some(Mode::Expose);
         let font = config.system_ui_font();
         let px = compositor_font::ui_font_pixel_size(font);
         let ui = ui_theme::palette();
@@ -120,7 +152,7 @@ impl Overview {
     }
 
     pub(crate) fn transfer(&mut self, cue: Option<TransferCue>) -> bool {
-        if !self.active || self.cue == cue {
+        if self.mode != Some(Mode::Expose) || self.cue == cue {
             return false;
         }
         if self.cue.and_then(|c| c.target) != cue.and_then(|c| c.target) {
@@ -304,6 +336,51 @@ fn solid(b: &mut Builder<'_>, id: Id, [x, y, w, h]: Rect, [r, g, blue, a]: Rect)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_overview_follows_policy_across_subset_changes_and_ignores_hover() {
+        let mut grid = Overview::default();
+        let entries = |start, current| {
+            (start..start + 6)
+                .map(|id| {
+                    (
+                        WindowId::from_raw(id),
+                        0.,
+                        0.,
+                        0.,
+                        0.,
+                        id == current,
+                        id.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let geometry = (1..=7)
+            .map(|id| {
+                (
+                    WindowId::from_raw(id),
+                    Geometry {
+                        w: 320,
+                        h: 240,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        for (start, current) in [(1, 4), (2, 7)] {
+            grid.set_window_overview(&entries(start, current), &geometry, [1280., 720.]);
+            assert!(grid.window_overview());
+            assert_eq!(grid.selected(), Some(WindowId::from_raw(current)));
+            let item = &grid.entries[0];
+            assert!(!grid.hover(item.current_x + 1., item.current_y + 1.));
+            assert_eq!(grid.selected(), Some(WindowId::from_raw(current)));
+            assert!(grid.select(Some(WindowId::from_raw(start))));
+            assert_eq!(grid.selected(), Some(WindowId::from_raw(start)));
+        }
+        grid.set(false, vec![], [1280., 720.]);
+        assert!(!grid.active());
+        assert!(!grid.window_overview());
+    }
 
     #[test]
     fn keyboard_pointer_and_drag_share_the_displayed_cells() {

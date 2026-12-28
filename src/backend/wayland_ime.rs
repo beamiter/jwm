@@ -144,9 +144,8 @@ impl JwmWaylandState {
         submitted.extend(regions);
     }
 
-    /// Touch and a new, ungrabbed scroll use the same visible surface as a
-    /// pointer press without affecting the set of captured pointer buttons.
-    #[cfg(any(feature = "backend-wayland-udev", test))]
+    /// Touch, ungrabbed scroll and hover restoration use the same surface as
+    /// a pointer press without changing the set of captured pointer buttons.
     pub(crate) fn contact_focus(
         &self,
         location: Point<f64, Logical>,

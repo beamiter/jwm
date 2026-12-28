@@ -797,7 +797,7 @@ impl WMController for Jwm {
                 return;
             }
         }
-        if swallowed_capture_release {
+        if swallowed_capture_release || self.features.overview.active {
             return;
         }
         if self.features.expose_active {
@@ -1278,6 +1278,12 @@ impl WMController for Jwm {
         root_y: f64,
         time: u32,
     ) {
+        if self.features.overview.active {
+            // Moving to another output must not retarget the prism or
+            // focus a client underneath it before confirmation.
+            self.last_mouse_root = (root_x, root_y);
+            return;
+        }
         if self.features.pair_input.menu_open() {
             self.last_mouse_root = (root_x, root_y);
             self.pair_menu_motion(backend);
@@ -2084,6 +2090,11 @@ impl Jwm {
         detail: u8,
         time: u32,
     ) -> PointerPressDisposition {
+        // Only the two wheel axes navigate the prism. Do not start a drag,
+        // switch tabs or replay a click into an obscured client.
+        if self.features.overview.active && !matches!(detail, 4..=7) {
+            return PointerPressDisposition::Consumed;
+        }
         // The existing left-button grab owns this gesture until its own
         // release. Extra presses cannot start a tab/window/modal action.
         if self.features.pair_input.menu_open() {

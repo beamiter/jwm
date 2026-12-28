@@ -19,8 +19,8 @@ virtual terminals and zstd initramfs. The builder reads module dependencies with
 The tested setup used Linux 6.14, QEMU 8.2 with the D-Bus display module,
 SeaBIOS, seatd 0.8, wlr-randr 0.3, a static BusyBox, udev, Xwayland, xkbcomp,
 libinput, DejaVu fonts, Mesa EGL/GBM and the software DRI drivers. Host tools
-include Python 3.11+ with Pillow, Bash, cpio, zstd, kmod, dbus-daemon and
-gdbus. Use trusted builds and system libraries, as the initramfs builder
+include Python 3.10+ with Pillow, Bash, base64, cpio, zstd, kmod, dbus-daemon
+and gdbus. Use trusted builds and system libraries, as the initramfs builder
 resolves dynamic dependencies with `ldd`.
 
 ```sh
@@ -221,6 +221,13 @@ VRR disabled. Use the two-card fixtures for VT and power-cycle coverage.
 - Pointer motion followed by a workspace change must produce a fresh
   `wayland_pointer_to_render_end` sample. The check rejects missing samples,
   incorrect timing labels and invalid percentiles.
+- Both guests open the overview with Ctrl+Alt+Tab, click over the native
+  client, and cancel with Escape. Neither button edge may reach the client.
+  A guest-only F9 then A binding opens it again. QMP sends F9 and A in
+  one burst, then Return and B in another. The test checks the overview
+  state at each transition and the native client's actual key events.
+  Only X, the two pre-held modifiers and B should reach the client, each
+  with a matching release.
 - After the dual guest finishes the retained-buffer checks, virtual keyboard
   input drives the display layout panel. Swapping the heads, restoring their
   order and placing one below the other must update both WM and KMS geometry
@@ -242,7 +249,9 @@ VRR disabled. Use the two-card fixtures for VT and power-cycle coverage.
   host disconnects and reconnects the secondary via `SetUIInfo`. This
   exercises a kernel connector event. The primary must keep its generation
   and continue presenting. The secondary must leave both the output list
-  and the timing report, then return with a new generation at 1280×720.
+  and the timing report, then return with a new generation. With modesetting
+  enabled the [saved mode](../output-layout.md#connecting-and-disconnecting-displays)
+  of 1280×768 at 59.870 Hz must be back before the next layout request.
   Captures from both consoles verify the sizes and every pixel before and
   after restoring the original layout. A `perf kms` sample spanning the
   unplug must refuse the changed output set.
@@ -254,6 +263,16 @@ VRR disabled. Use the two-card fixtures for VT and power-cycle coverage.
   console and checks that all input devices are rediscovered before any
   further QMP input. The client must still cover the primary when returning
   to its tag. Both the client and compositor must exit cleanly.
+- After the VT switch both guests resize and move a floating window with
+  Alt+right and Alt+left. Each drag has just one motion. On the move Alt
+  is released first. The test checks the opposite resize edges, the saved
+  floating rectangle, the client's resized buffer and a subsequent normal
+  click. The two drags must produce no application button events.
+- With three native windows open and the pointer above a client, the test
+  confirms a wheel selection in Ctrl+Alt+Tab, holds Alt while the Alt+Tab
+  panel is visible, releases Alt to commit, then sends Alt+Shift+Tab in a
+  single burst. Forward must return to the previous focus. Reverse must
+  then select the third, least recently used window.
 - The dual guest enables DMA-BUF import and feedback in its own environment.
   The client rotates three immutable XRGB8888 buffers from the guest DRM
   node and reserves a fourth color for the final commit. Each stream pauses

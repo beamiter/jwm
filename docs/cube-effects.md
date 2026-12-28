@@ -72,8 +72,10 @@ Keyboard / pointer navigation matches the other overviews: `Tab` /
 `Shift+Tab` (and `Alt+J` / `Alt+K`) cycle faces, `Home` / `End` jump to the
 first / last face, `Page Up` / `Page Down` page by the visible prism window
 (≤6), and the vertical / horizontal wheel cycles like Tab (and Left/Right).
-`Enter` or a second
-`Alt+Ctrl+Tab` confirms; `Esc` cancels.
+`Enter` or a second `Alt+Ctrl+Tab` confirms and `Esc` cancels.
+The overview grabs mouse buttons so a click cannot reach a window behind
+the prism. On X11, if another client holds the pointer, the overview still
+accepts keyboard navigation.
 Confirming emits `monitor/bar` so occupancy subscribers see the new
 `selected_id` without polling.
 
@@ -81,6 +83,12 @@ The X11 switcher animates continuously (twinkling sky, sheening caps), so it
 asks for frames until it closes. Wayland's stars, light pool, caps and reflection
 are deterministic for the current angle; after opacity and rotation converge,
 only content damage requests another frame.
+
+On Wayland DRM/KMS the prism samples the live textures of windows on
+the overview monitor. For windows visible only on that monitor, JWM skips
+the ordinary window pass, including shadows and blur. Tab bars and hover
+tips draw beneath the prism. Windows crossing the output boundary stay
+in the desktop scene so their visible portions on other monitors remain.
 
 Wayland currently shares the solid's geometry, pitched framing and
 world-space face lighting. Selection is a bevel and inner accent rendered in

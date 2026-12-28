@@ -1922,19 +1922,8 @@ impl PointerConstraintsHandler for JwmWaylandState {
             self,
             crate::backend::wayland_udev::remote_pointer::SEAT,
         );
-        if self.session_locked {
-            return;
-        }
-        if let Some(win) = self.surface_to_window.get(&surface.id()).copied() {
-            if self.active_toplevel == Some(win) {
-                with_pointer_constraint(surface, pointer, |constraint| {
-                    if let Some(constraint) = constraint {
-                        if !constraint.is_active() {
-                            constraint.activate();
-                        }
-                    }
-                });
-            }
+        if pointer.current_focus().as_ref() == Some(surface) {
+            self.sync_stationary_constraint(surface, pointer);
         }
     }
 
@@ -1949,7 +1938,7 @@ impl PointerConstraintsHandler for JwmWaylandState {
     fn cursor_position_hint(
         &mut self,
         surface: &WlSurface,
-        _pointer: &PointerHandle<Self>,
+        pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
         crate::backend::wayland_udev::remote_popup::revoke(
@@ -1960,7 +1949,10 @@ impl PointerConstraintsHandler for JwmWaylandState {
             self,
             crate::backend::wayland_udev::remote_pointer::SEAT,
         );
-        if self.session_locked {
+        if self.session_locked
+            || pointer.current_focus().as_ref() != Some(surface)
+            || !with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()))
+        {
             return;
         }
         if let Some(win) = self.surface_to_window.get(&surface.id()).copied() {
@@ -4275,6 +4267,13 @@ impl JwmWaylandState {
         }
 
         self.active_toplevel = win;
+        // Keyboard navigation can change the active window without sending
+        // wl_pointer.leave. A background game must not keep the mouse locked.
+        if let Some(pointer) = self.seat.get_pointer()
+            && let Some(surface) = pointer.current_focus()
+        {
+            self.sync_stationary_constraint(&surface, &pointer);
+        }
         if let Some(new_win) = win {
             let size = self
                 .window_geometry
@@ -5288,46 +5287,97 @@ impl JwmWaylandState {
         Some((parent, surface, origin))
     }
 
+    fn constraint_owner_active(&self, surface: &WlSurface) -> bool {
+        !self.session_locked
+            && self
+                .surface_to_window
+                .get(&surface.id())
+                .is_some_and(|&win| self.active_toplevel == Some(win))
+    }
+
+    fn sync_stationary_constraint(&self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        let eligible = self.constraint_owner_active(surface);
+        let needs_enter = with_pointer_constraint(surface, pointer, |constraint| {
+            let Some(constraint) = constraint else {
+                return false;
+            };
+            if !eligible {
+                constraint.deactivate();
+                return false;
+            }
+            !constraint.is_active()
+        });
+        // As for confinement below, hit-test only after dropping the lock.
+        if needs_enter
+            && let Some((_, hit, origin)) = self.surface_under(self.pointer_location)
+            && hit == *surface
+        {
+            self.activate_focused_constraint(surface, pointer, self.pointer_location - origin);
+        }
+    }
+
+    /// Smithay deactivates constraints on leave. A persistent constraint
+    /// becomes eligible again when the pointer returns to the active client,
+    /// including a stationary return after a WM grab. One-shot constraints
+    /// have already been removed by Smithay at this point.
+    pub(crate) fn activate_focused_constraint(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        local: Point<f64, Logical>,
+    ) {
+        if !self.constraint_owner_active(surface) {
+            return;
+        }
+        with_pointer_constraint(surface, pointer, |constraint| {
+            if let Some(constraint) = constraint
+                && !constraint.is_active()
+                && constraint
+                    .region()
+                    .is_none_or(|r| r.contains(local.to_i32_floor()))
+            {
+                constraint.activate();
+            }
+        });
+    }
+
     pub fn constrain_pointer_location(
         &self,
         current: Point<f64, Logical>,
         proposed: Point<f64, Logical>,
         pointer: &PointerHandle<Self>,
     ) -> Point<f64, Logical> {
-        let Some((_win, surface, origin)) = self.surface_under(current) else {
+        let Some(surface) = pointer.current_focus() else {
             return proposed;
         };
-
+        // Smithay holds the surface state lock in with_pointer_constraint.
+        // Hit-testing the same tree there would acquire that lock again.
+        let locked = with_pointer_constraint(&surface, pointer, |constraint| {
+            constraint
+                .filter(|c| c.is_active())
+                .map(|c| matches!(&*c, PointerConstraint::Locked(_)))
+        });
+        match locked {
+            None => return proposed,
+            Some(true) => return current,
+            Some(false) => {}
+        }
+        // Confinement is the intersection of the requested region and
+        // the actual input region, including holes and subsurfaces.
+        let Some((_, hit, origin)) = self.surface_under(proposed) else {
+            return current;
+        };
+        if hit != surface {
+            return current;
+        }
         with_pointer_constraint(&surface, pointer, |constraint| {
-            let Some(constraint) = constraint else {
-                return proposed;
-            };
-            if !constraint.is_active() {
-                return proposed;
-            }
-
-            match &*constraint {
-                PointerConstraint::Locked(_) => current,
-                PointerConstraint::Confined(_) => {
-                    if let Some(region) = constraint.region() {
-                        let local: Point<i32, Logical> = (
-                            (proposed.x - origin.x).round() as i32,
-                            (proposed.y - origin.y).round() as i32,
-                        )
-                            .into();
-                        if region.contains(local) {
-                            proposed
-                        } else {
-                            current
-                        }
-                    } else if self.surface_under(proposed).is_some_and(
-                        |(_, proposed_surface, _)| proposed_surface.id() == surface.id(),
-                    ) {
-                        proposed
-                    } else {
-                        current
-                    }
-                }
+            if let Some(c) = constraint
+                && let Some(region) = c.region()
+                && !region.contains((proposed - origin).to_i32_floor())
+            {
+                current
+            } else {
+                proposed
             }
         })
     }
@@ -12084,15 +12134,15 @@ mod popup_input_authority_tests {
 
     #[test]
     fn all_three_real_backend_key_paths_record_delivery() {
-        for (source, count) in [
-            (include_str!("backend.rs"), 2),
-            (include_str!("../wayland_nested/input.rs"), 1),
+        assert!(include_str!("backend.rs").contains("input.borrow_mut().receive(state, event)"));
+        assert!(include_str!("libinput_dispatch.rs").contains("keyboard_input::key(state,"));
+        for source in [
+            include_str!("keyboard_input.rs"),
+            include_str!("../wayland_nested/input.rs"),
         ] {
-            assert_eq!(
-                source.matches("state.keyboard_input_for_popup(").count(),
-                count
-            );
+            assert!(source.contains("desktop_key("));
         }
+        assert!(include_str!("../wayland_key_ops.rs").contains("state.keyboard_input_for_popup("));
         for source in [
             include_str!("../wayland_winit/backend.rs"),
             include_str!("../wayland_x11/backend.rs"),

@@ -4216,6 +4216,33 @@ impl WaylandCompositor {
             self.force_full_damage_next = true;
         }
         let visible_scene = &scene_for_draw[first_visible..];
+        // As on X11, the skydome blends with the wallpaper. Keep the client
+        // textures for the live faces, but don't draw a second copy through
+        // the sky, shadows or blur. Only the visible part of a window counts:
+        // a client's minimum size can push its right/bottom edge off screen.
+        // Preserve clients with visible pixels on another output.
+        let other_outputs;
+        let visible_scene = if self.overview_active
+            && !self.overview_entries.is_empty()
+            && let Some(area) =
+                overview_monitor_scissor(self.overview_monitor, self.screen_w, self.screen_h)
+        {
+            if area == [0, 0, self.screen_w as i32, self.screen_h as i32] {
+                &[][..]
+            } else {
+                other_outputs = visible_scene
+                    .iter()
+                    .copied()
+                    .filter(|&(_, x, y, w, h)| {
+                        overview_monitor_scissor((x, y, w, h), self.screen_w, self.screen_h)
+                            .is_some_and(|rect| intersect_scissors(area, rect) != Some(rect))
+                    })
+                    .collect::<Vec<_>>();
+                other_outputs.as_slice()
+            }
+        } else {
+            visible_scene
+        };
         let terminal_clip = self.terminal_slide_clip.map(|(id, rect)| {
             let (x, y, w, h) = crate::backend::compositor_common::math::gl_scissor(
                 rect,
@@ -5401,6 +5428,19 @@ impl WaylandCompositor {
         }
 
         // =================================================================
+        // 13b. Window tabs are desktop chrome. Draw them below the window
+        // overviews, including their tooltips, as on the X11 compositors.
+        // The overview scissor leaves other outputs' strips undisturbed.
+        // =================================================================
+        if tabs_visible {
+            self.refresh_tab_titles(gl);
+            let protected_interior = presentation_drawn.map(|(_, interior)| interior);
+            if !self.render_tab_bar(gl, &projection, tail_draws_linear, protected_interior) {
+                presentation_drawn = None;
+            }
+        }
+
+        // =================================================================
         // 14. Overview overlay
         // =================================================================
         if self.overview_entries.is_empty() {
@@ -5474,17 +5514,6 @@ impl WaylandCompositor {
         // the expose overlay above.
         if self.peek_opacity > 0.0 {
             self.render_peek_mode(gl, &projection, focused, scene, tail_draws_linear);
-        }
-
-        // =================================================================
-        // 15c. Tab bar for window groups (common-linear-aware)
-        // =================================================================
-        if tabs_visible {
-            self.refresh_tab_titles(gl);
-            let protected_interior = presentation_drawn.map(|(_, interior)| interior);
-            if !self.render_tab_bar(gl, &projection, tail_draws_linear, protected_interior) {
-                presentation_drawn = None;
-            }
         }
 
         // =================================================================

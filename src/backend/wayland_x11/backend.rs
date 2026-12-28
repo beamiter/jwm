@@ -43,6 +43,7 @@ pub struct WaylandX11Backend {
     flush_pending: Arc<AtomicBool>,
 
     shared: Arc<Mutex<SharedState>>,
+    input_batch: Rc<RefCell<nested::InputBatch<smithay::backend::x11::X11Input>>>,
     exit_requested: Arc<AtomicBool>,
 
     output: Output,
@@ -82,6 +83,8 @@ impl WaylandX11Backend {
         let started = std::time::Instant::now();
         let mut remaining = budget;
         for _ in 0..4 {
+            self.state.get_mut().virtual_input_blocked =
+                self.shared.lock_safe().blocks_virtual_input();
             self.event_loop
                 .dispatch(Some(remaining), self.state.get_mut())
                 .map_err(|e| BackendError::Other(Box::new(e)))?;
@@ -329,7 +332,9 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
         );
 
         let exit_requested = Arc::new(AtomicBool::new(false));
+        let input_batch = Rc::new(RefCell::new(nested::InputBatch::new()));
         {
+            let input_batch = input_batch.clone();
             let exit_requested = exit_requested.clone();
             let shared = shared.clone();
             let output_clone = output.clone();
@@ -339,6 +344,9 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
                 .insert_source(x11_backend, move |event, _, state| {
                     match event {
                         X11Event::Focus { focused, .. } => {
+                            if !focused {
+                                input_batch.borrow_mut().pause();
+                            }
                             host.focus(state, &shared, focused);
                         }
                         X11Event::CloseRequested { .. } => {
@@ -360,10 +368,12 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
                         // a repaint would submit forever on an idle desktop.
                         X11Event::PresentCompleted { .. } => {}
                         X11Event::Input { event, .. } => {
-                            nested::process_input(event, state, &shared);
-
-                            // Input events can enqueue Wayland protocol messages; flush them promptly.
-                            state.request_client_flush();
+                            nested::process_input(
+                                event,
+                                state,
+                                &shared,
+                                &mut input_batch.borrow_mut(),
+                            );
                         }
                     }
                 })
@@ -381,6 +391,7 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
             _display: server.display,
             _display_handle: server.display_handle,
             shared,
+            input_batch,
             exit_requested,
             output: output.clone(),
             window,
@@ -617,6 +628,10 @@ impl RenderScheduler for WaylandX11Backend {
         true
     }
 
+    fn has_overview_renderer(&self) -> bool {
+        true
+    }
+
     fn has_system_ui_renderer(&self) -> bool {
         true
     }
@@ -739,8 +754,17 @@ impl Backend for WaylandX11Backend {
             self.dispatch_host(idle_wait)?;
             let frame_start = std::time::Instant::now();
 
-            while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
-                handler.handle_event(self, ev)?;
+            loop {
+                while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
+                    handler.handle_event(self, ev)?;
+                }
+                if !nested::resume_input(
+                    self.state.get_mut(),
+                    &self.shared,
+                    &mut self.input_batch.borrow_mut(),
+                ) {
+                    break;
+                }
             }
             // Policy has now seen every queued set/unset_maximized; answer the
             // ones it dropped so no xdg client waits on a missing configure.

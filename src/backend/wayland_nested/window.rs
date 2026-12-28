@@ -175,8 +175,8 @@ impl WindowOps for PolicyOps {
             .window_geometry
             .get(&win)
             .map(|geo| Geometry {
-                x: geo.x - geo.border as i32,
-                y: geo.y - geo.border as i32,
+                x: geo.x.saturating_sub(geo.border as i32),
+                y: geo.y.saturating_sub(geo.border as i32),
                 ..*geo
             })
             .unwrap_or_default())

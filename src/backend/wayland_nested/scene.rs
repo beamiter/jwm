@@ -3,7 +3,7 @@
 //! new IME hit region or releases the pending frame callbacks.
 
 use super::{NestedCursor, SharedState};
-use crate::backend::common_define::WindowId;
+use crate::backend::common_define::{StdCursorKind, WindowId};
 use crate::backend::wayland::ime::ImePointerRegion;
 use crate::backend::wayland::shape::{
     Mask,
@@ -62,6 +62,7 @@ pub(crate) struct Scene {
     pub(crate) eva_overlay: crate::backend::wayland::eva::EvaElement,
     pub(crate) companion_node: crate::backend::wayland::eva::CompanionElement,
     surfaces_on_output: HashSet<Weak<WlSurface>>,
+    pub(crate) drag_cursor: Option<StdCursorKind>,
     cursor: NestedCursor,
     background_id: Id,
 }
@@ -105,6 +106,7 @@ impl Scene {
             eva_overlay: Default::default(),
             companion_node: Default::default(),
             surfaces_on_output: HashSet::new(),
+            drag_cursor: None,
             cursor: NestedCursor::new(),
             background_id: Id::new(),
         }
@@ -146,7 +148,9 @@ impl Scene {
         self.cursor.append(
             renderer,
             state,
-            wm_grab,
+            wm_grab
+                .then_some(StdCursorKind::LeftPtr)
+                .or(self.drag_cursor),
             output,
             &mut frame.roots,
             &mut frame.visible,

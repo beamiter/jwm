@@ -1,11 +1,29 @@
 //! Transport-independent geometry for interactive moves and resizes.
 //!
-//! X11 and nested Wayland receive pointer deltas from their active grab. Keeping
+//! X11 and Wayland receive pointer deltas from their active grab. Keeping
 //! the edge calculation here prevents their move/resize loops from drifting
 //! apart, especially for the left and top edges whose opposite side must stay
 //! fixed while the window origin moves.
 
-use crate::backend::api::{Geometry, ResizeEdge};
+use crate::backend::api::{Geometry, InteractionAction, ResizeEdge};
+use crate::backend::common_define::StdCursorKind;
+
+impl InteractionAction {
+    /// The pointer already shows the intended operation before promotion.
+    pub(crate) fn cursor_kind(self) -> StdCursorKind {
+        match self {
+            Self::Move | Self::Track => StdCursorKind::Hand,
+            Self::Resize(edge) => match edge {
+                ResizeEdge::Top | ResizeEdge::Bottom => StdCursorKind::VDoubleArrow,
+                ResizeEdge::Left | ResizeEdge::Right => StdCursorKind::HDoubleArrow,
+                ResizeEdge::TopLeft => StdCursorKind::TopLeftCorner,
+                ResizeEdge::TopRight => StdCursorKind::TopRightCorner,
+                ResizeEdge::BottomLeft => StdCursorKind::BottomLeftCorner,
+                ResizeEdge::BottomRight => StdCursorKind::BottomRightCorner,
+            },
+        }
+    }
+}
 
 const MIN_SIZE: i64 = 1;
 const MAX_SIZE: i64 = u32::MAX as i64;

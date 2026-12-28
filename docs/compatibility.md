@@ -16,8 +16,12 @@ current development/testing contract, not a production-support promise.
 
 Both nested Wayland hosts render the control center, pickers, switcher and
 workspace previews using the desktop's shared panel layout and hit targets.
-They also run the same window-policy smoke scenario as the X11 hosts. For
-physical monitor changes with wlr-output-management, use DRM/KMS.
+Ctrl+Alt+Tab shows the selected group of up to six live windows in the
+nested preview grid. DRM/KMS and composited X11 use the [3D prism](cube-effects.md).
+Both views follow the same keyboard selection, paging, wheel, confirmation
+and cancellation rules. The nested hosts also run the same window-policy
+smoke scenario as the X11 hosts. For physical monitor changes with
+wlr-output-management, use DRM/KMS.
 
 The native Wayland session supports displays on multiple DRM cards. See
 [output layout](output-layout.md#connecting-and-disconnecting-displays)
@@ -99,6 +103,17 @@ texture and frame callbacks belong to that surface even if another client
 uses the same Wayland object number. See also
 [input method candidates](virtual-keyboard.md#candidate-windows).
 
+On Wayland a keyboard grab for a chord or the window overview takes effect
+before the next key, even when both arrive in the same input batch. The
+application never gets the release of a key that JWM consumed. A modifier
+held by the application before the grab can still complete its key pair.
+Both wheel axes navigate the overview even with a client under the cursor.
+The overview grabs mouse buttons to keep clicks out of the windows behind
+it. On X11, if the pointer is already grabbed, keyboard navigation still works.
+An ordinary chord prefix leaves application scrolling alone.
+The session lock, exclusive layers and shortcut inhibitors retain their
+input routing.
+
 On DRM/KMS, a configured `ClkClientWin` press belongs to JWM for the
 whole hold. By default Alt+left moves a window, Alt+right resizes it and
 Alt+middle toggles floating. Releasing Alt first or crossing another window
@@ -106,6 +121,13 @@ does not send an application click. A drag already started in the application
 stays there. Wheel bindings use X11 button numbers 4/5 for up/down and
 6/7 for left/right. Unbound axes and smooth touchpad scrolling stay with
 the application.
+
+Wayland move and resize use the original press position, including the
+motion that crosses the drag threshold. Resizing from the top or left
+keeps the opposite edge fixed at the minimum size. When JWM takes the
+pointer for a panel or a selection, application popups and pointer locks
+yield. On exit JWM restores pointer focus under the cursor even if the
+mouse has stayed still. An eligible persistent lock can activate again.
 
 Wayland layer-shell panels follow their output when the layout changes.
 Positive exclusive zones reserve the declared edge, including offsets

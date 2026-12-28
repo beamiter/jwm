@@ -34,7 +34,8 @@ systemd-udevd --daemon --resolve-names=never
 udevadm trigger --action=add --subsystem-match=drm
 udevadm trigger --action=add --subsystem-match=input
 udevadm settle --timeout=5
-seatd -l info >/seat.log 2>&1 &
+# Use the default log level. Older seatd versions have no -l option.
+seatd >/seat.log 2>&1 &
 
 recovery=false
 if grep -qw jwm_recovery /proc/cmdline; then recovery=true; fi
@@ -48,6 +49,15 @@ if grep -q '^\[desktop_shell\]$' "$config"; then
     sed -i '/^\[desktop_shell\]$/,/^\[/s/^enabled = true/enabled = false/' "$config"
 else
     printf '\n[desktop_shell]\nenabled = false\n' >> "$config"
+fi
+if ! $recovery; then
+    # A keyboard-only grab with no visible panel. The second key must
+    # reach policy even though it isn't a standalone desktop shortcut.
+    sed -i '/^\[keybindings\.chord\]$/,/^$/ {
+        s/^leader_key = ""/leader_key = "F9"/
+        s/^timeout_ms = 0/timeout_ms = 2500/
+        s/^bindings = \[\]$/bindings = [{modifier = [], key = "a", function = "toggle_overview", argument = 1}]/
+    }' "$config"
 fi
 if $dual; then
     export JWM_DMABUF=1 JWM_DMABUF_FEEDBACK=1
@@ -467,9 +477,29 @@ if $dual; then
 fi
 status before
 report empty jwm-tool perf kms --seconds 2
-native_shell_client --fullscreen --title JwmKms --color 2020ef --cursor-probe --async-hint >/client.log 2>&1 &
+JWM_TEST_EVENT_LOG=/input-events native_shell_client --fullscreen --title JwmKms --color 2020ef --cursor-probe --async-hint >/client.log 2>&1 &
 client=$!
 sleep 2
+step key_x
+step key_overview
+report overview_open jwm-tool msg get_effect_status
+step client_click
+step key_a
+step key_tab
+step key_esc
+report overview_cancelled jwm-tool msg get_effect_status
+step chord_open
+report chord_open jwm-tool msg get_effect_status
+step chord_commit
+report chord_confirmed jwm-tool msg get_effect_status
+i=0
+until grep -q ' 48 Value(Released)$' /input-events; do
+    i=$((i+1))
+    [ "$i" -lt 50 ] || exit 1
+    sleep .1
+done
+report keyboard_events awk '$3 == "key" || $3 == "button"' /input-events
+sleep .5
 step blue
 status mapped
 report idle jwm-tool perf kms --seconds 2
@@ -561,7 +591,58 @@ capture ""
 status after
 close_client
 status released
+
+# Exercise the default Alt+right and Alt+left bindings on a normal toplevel.
+JWM_TEST_EVENT_LOG=/drag-events native_shell_client --title JwmDrag --color 2020ef >/client.log 2>&1 &
+client=$!
+sleep 1.5
+jwm-tool msg togglefloating
+sleep .5
+report drag_before jwm-tool msg get_windows
+step drag_resize
+report drag_resized jwm-tool msg get_windows
+step drag_move
+report drag_moved jwm-tool msg get_windows
+step client_click
+report drag_events cat /drag-events
+close_client
+
+# With three clients, forward and reverse Alt+Tab have different targets.
+# The wheel must also reach the overview with a client under the cursor.
+native_shell_client --title Green --color 20ef20 >/green.log 2>&1 &
+green=$!
+sleep 1
+native_shell_client --title Red --color ef2020 >/red.log 2>&1 &
+red=$!
+sleep 1
+native_shell_client --title Blue --color 2020ef >/client.log 2>&1 &
+blue=$!
+sleep 1
+step move
+sleep .5
+report focus_before jwm-tool msg get_windows
+step key_overview
+step wheel_down
+step key_ret
+sleep .5
+report focus_wheel jwm-tool msg get_windows
+step switch_open
+report switch_open jwm-tool msg get_effect_status
+step switch_commit
+report focus_alt jwm-tool msg get_windows
+step switch_reverse
+report focus_reverse jwm-tool msg get_windows
+jwm-tool msg killclient
+sleep .5
+jwm-tool msg killclient
+sleep .5
+jwm-tool msg killclient
+wait "$green"
+wait "$red"
+wait "$blue"
+sleep .5
 if $dual; then
+    step back
     dma_stream composed 48 --keep-pointer
     close_client
     dma_stream dma 144

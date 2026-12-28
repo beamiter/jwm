@@ -228,6 +228,9 @@ pub fn child_env_overrides(
             "JWM_BACKEND".to_string(),
             kind.jwm_backend_value().to_string(),
         ),
+        // This XWayland client can otherwise appear halfway through a
+        // minimize/restore observation and change the sibling set.
+        ("JWM_DESKTOP_CLOCK".to_string(), "0".to_string()),
     ];
     set.extend(private_user_env_overrides(private_runtime_dir));
     let mut remove = Vec::new();
@@ -1390,11 +1393,38 @@ fn fill_not_run(steps: &mut Vec<StepReport>) {
     }
 }
 
+/// Use the same application-only desktop for each policy comparison.
+/// Installed panels and their hover sensors are managed windows on some
+/// backends. Starting those asynchronously races the measured client set.
+/// Keep the normal commands and snapshot comparison intact, including the
+/// togglebar stage, and write only inside this smoke run's private config.
+fn write_scenario_config(runtime: &Path, family: NestedFamily) -> io::Result<()> {
+    let name = match family {
+        NestedFamily::Wayland => "config_wayland.toml",
+        NestedFamily::X11 => "config_x11.toml",
+    };
+    let path = runtime.join("config/jwm").join(name);
+    jwm::config::Config::generate_template(&path).map_err(io::Error::other)?;
+    let mut config: jwm::config::TomlConfig =
+        toml::from_str(&fs::read_to_string(&path)?).map_err(io::Error::other)?;
+    config.desktop_shell.get_or_insert_default().enabled = false;
+    config.status_bar.show_bar = false;
+    config.status_bar.name.clear();
+    fs::write(
+        path,
+        toml::to_string_pretty(&config).map_err(io::Error::other)?,
+    )
+}
+
 fn prepare_run_context(
     kind: NestedBackendKind,
     options: &NestedSmokeOptions,
 ) -> io::Result<RunContext> {
     let runtime_dir = create_private_runtime_dir(kind)?;
+    if let Err(error) = write_scenario_config(&runtime_dir, kind.family()) {
+        let _ = fs::remove_dir_all(&runtime_dir);
+        return Err(error);
+    }
     let log_path = runtime_dir.join("jwm.log");
     let log_file = match fs::File::create(&log_path) {
         Ok(file) => file,
@@ -3764,6 +3794,7 @@ mod tests {
         let private = PathBuf::from("/tmp/private");
         let private_user_env = private_user_env_overrides(&private);
         let assert_private_user_dirs = |set: &[(String, String)]| {
+            assert!(set.contains(&("JWM_DESKTOP_CLOCK".to_string(), "0".to_string())));
             for (name, value) in &private_user_env {
                 assert!(
                     set.contains(&(name.clone(), value.clone())),
@@ -3817,6 +3848,26 @@ mod tests {
             assert!(set.contains(&("JWM_COMPOSITOR_API".to_string(), "glx".to_string())));
             assert_private_user_dirs(&set);
             assert!(remove.contains(&"WAYLAND_DISPLAY"));
+        }
+    }
+
+    #[test]
+    fn scenario_compares_only_test_clients_with_the_same_backend_defaults() {
+        let runtime = tempfile::tempdir().unwrap();
+        let dir = runtime.path().join("config/jwm");
+        fs::create_dir_all(&dir).unwrap();
+        for (family, name) in [
+            (NestedFamily::Wayland, "config_wayland.toml"),
+            (NestedFamily::X11, "config_x11.toml"),
+        ] {
+            write_scenario_config(runtime.path(), family).unwrap();
+            let path = dir.join(name);
+            let config: jwm::config::TomlConfig =
+                toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(!config.desktop_shell.unwrap().enabled);
+            assert!(!config.status_bar.show_bar && config.status_bar.name.is_empty());
+            assert!(!config.mouse_bindings.buttons.is_empty());
+            jwm::config::Config::validate_config_file(&path).unwrap();
         }
     }
 

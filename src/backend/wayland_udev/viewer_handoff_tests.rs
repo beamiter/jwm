@@ -19,7 +19,7 @@ struct Fixture {
     pointer: u32,
     keyboard: u32,
     prior_keyboard: u32,
-    suppressed: HashSet<u8>,
+    suppressed: HashSet<u32>,
 }
 impl Fixture {
     fn new() -> Self {

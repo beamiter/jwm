@@ -25,7 +25,8 @@ guest_dependency() {
 mkdir root
 mkdir -p root/{bin,sbin,etc,run,dev,sys,proc,tmp/.X11-unix,root,pics,lib64,lib/x86_64-linux-gnu,usr/{bin,share,lib/udev/rules.d}}
 chmod 1777 root/tmp{,/.X11-unix}
-cp -L "$(guest_dependency /usr/bin/busybox)" /usr/bin/udevadm "$binaries"/{jwm,jwm-tool} \
+# Ubuntu 22.04's static BusyBox omits the base64 applet used by capture.
+cp -L "$(guest_dependency /usr/bin/busybox)" /usr/bin/{udevadm,base64} "$binaries"/{jwm,jwm-tool} \
     "$prefix"/usr/sbin/seatd "$prefix"/usr/bin/wlr-randr root/bin/
 client_elf=()
 if [[ $client != - ]]; then
@@ -69,7 +70,7 @@ if [[ -f $lib/gbm/dri_gbm.so ]]; then cp -L --parents "$lib"/gbm/dri_gbm.so root
 for f in "$lib"/libgallium-*.so; do
     if [[ -f $f ]]; then cp -L --parents "$f" root/; fi
 done
-for elf in "${client_elf[@]}" root/bin/{jwm,jwm-tool,udevadm,seatd,wlr-randr} root/usr/bin/* root"$lib"/{*.so*,dri/*.so}; do
+for elf in "${client_elf[@]}" root/bin/{jwm,jwm-tool,udevadm,base64,seatd,wlr-randr} root/usr/bin/* root"$lib"/{*.so*,dri/*.so}; do
     ldd "$elf" | awk '{for(i=1;i<=NF;i++) if ($i ~ "^/") print $i}'
 done | sort -u > libraries
 # BusyBox is usually static. A dynamically linked distribution build

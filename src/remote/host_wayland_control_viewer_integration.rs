@@ -332,7 +332,7 @@ type RepairObservation = Arc<
 
 struct Harness {
     seamless: bool,
-    handoff_suppressed: std::collections::HashSet<u8>,
+    handoff_suppressed: std::collections::HashSet<u32>,
     identified_viewer: Option<WlSurface>,
     hold_visual_repair: bool,
     layout: FixtureLayout,

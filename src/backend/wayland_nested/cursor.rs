@@ -39,7 +39,7 @@ impl NestedCursor {
         &mut self,
         renderer: &mut GlesRenderer,
         state: &JwmWaylandState,
-        wm_grab: bool,
+        wm_cursor: Option<StdCursorKind>,
         output: &Output,
         frame_roots: &mut Vec<WlSurface>,
         visible: &mut HashSet<Weak<WlSurface>>,
@@ -54,7 +54,7 @@ impl NestedCursor {
             .pointer_location
             .to_physical(scale)
             .to_i32_round::<i32>();
-        let kind = match state.frame_cursor(wm_grab.then_some(StdCursorKind::LeftPtr)) {
+        let kind = match state.frame_cursor(wm_cursor) {
             FrameCursor::Hidden => return,
             FrameCursor::Named(kind) => kind,
             FrameCursor::Surface(client) => {

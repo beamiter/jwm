@@ -5494,6 +5494,11 @@ pub trait RenderScheduler: Send {
     fn has_expose_renderer(&self) -> bool {
         self.has_compositor()
     }
+    /// Can display the window overview and its policy-selected window.
+    /// Windowed Wayland hosts reuse their live preview grid.
+    fn has_overview_renderer(&self) -> bool {
+        self.has_compositor()
+    }
     fn has_snap_preview_renderer(&self) -> bool {
         self.has_compositor()
     }

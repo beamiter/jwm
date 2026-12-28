@@ -36,7 +36,7 @@ struct ApplicationSession {
     viewer_root: Option<WlSurface>,
     readback: Option<Readback>,
     presented: Vec<u8>,
-    suppressed: std::collections::HashSet<u8>,
+    suppressed: std::collections::HashSet<u32>,
     directory: PrivateDir,
 }
 

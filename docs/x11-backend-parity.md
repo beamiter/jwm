@@ -40,7 +40,10 @@ they never inject input into the active desktop and do not require `DISPLAY`.
 On a graphical host with Xephyr, `jwm-tool nested-smoke --backend all --json`
 also compares the shared [window policy](compatibility.md#platform-matrix)
 against each available nested Wayland host. The X11 differential still
-checks exact pixel geometry.
+checks exact pixel geometry. Each run uses a private configuration with the
+desktop shell, status bar and desktop clock disabled. This keeps panel
+sensors and late-starting clock windows out of the measured client set
+without filtering any windows from the comparison.
 
 ```sh
 cargo fmt --all -- --check

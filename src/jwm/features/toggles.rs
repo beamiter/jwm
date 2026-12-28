@@ -4191,9 +4191,7 @@ impl Jwm {
         self.cancel_touchpad_gesture(backend, false);
         let mut closed = self.close_pair_menu(backend);
         if self.features.overview.active {
-            self.features.overview.deactivate();
-            backend.compositor_set_overview_mode(false, &[]);
-            let _ = backend.key_ops().ungrab_keyboard();
+            self.close_overview(backend);
             closed = true;
         }
         if self.features.expose_active {
@@ -4224,9 +4222,8 @@ impl Jwm {
 
     /// The grab-holding mode already on screen, named for a refusal.
     ///
-    /// Overview, expose and annotation each take the keyboard (expose and
-    /// annotation the pointer too), and each one's exit hands its grabs back
-    /// unconditionally. Two of them up at once cannot end well: whichever
+    /// Overview, expose and annotation each take the keyboard and request
+    /// the pointer. Two of them up at once cannot end well: whichever
     /// exits first ungrabs input the other still needs, leaving it drawn
     /// with no way to reach its keys. Entering one while another is up is
     /// reachable — the expose and annotation key branches fall through to
@@ -4456,6 +4453,17 @@ impl Jwm {
         self.overview_window_visible(key) && self.state.clients[key].mon == self.state.sel_mon
     }
 
+    /// All exit paths (including a disappearing monitor, config reload and
+    /// the last window closing) must return both input devices together.
+    pub(crate) fn close_overview(&mut self, backend: &mut dyn Backend) {
+        if self.features.overview.pointer_grabbed {
+            let _ = backend.input_ops().ungrab_pointer();
+        }
+        self.features.overview.deactivate();
+        backend.compositor_set_overview_mode(false, &[]);
+        let _ = backend.key_ops().ungrab_keyboard();
+    }
+
     /// 切换 Overview 模式（3D 窗口切换器）
     pub fn toggle_overview(
         &mut self,
@@ -4468,7 +4476,7 @@ impl Jwm {
         ) {
             return Ok(());
         }
-        if !self.features.overview.active && !backend.has_compositor() {
+        if !self.features.overview.active && !backend.has_overview_renderer() {
             return Err("overview requires an active compositor".into());
         }
         if !self.features.overview.active
@@ -4490,18 +4498,22 @@ impl Jwm {
                 .get_selected_client()
                 .filter(|&client_key| self.prism_client_visible(client_key))
             {
-                if let Some(mon_key) = self.state.sel_mon {
+                let monitor = self.state.sel_mon;
+                if monitor.is_some() {
                     self.move_to_front(client_key);
-                    self.focus(backend, Some(client_key))?;
+                }
+                if let Err(error) = self.focus(backend, Some(client_key)) {
+                    // The target can disappear between selection and the
+                    // server's focus reply. Never leave a modal grab behind.
+                    self.close_overview(backend);
+                    return Err(error);
+                }
+                if let Some(mon_key) = monitor {
                     self.arrange(backend, Some(mon_key));
                     self.broadcast_monitor_bar_ipc(backend, mon_key);
-                } else {
-                    self.focus(backend, Some(client_key))?;
                 }
             }
-            self.features.overview.deactivate();
-            backend.compositor_set_overview_mode(false, &[]);
-            let _ = backend.key_ops().ungrab_keyboard();
+            self.close_overview(backend);
         } else {
             self.cancel_pointer_drag(backend);
             // Start overview: collect visible windows on current monitor
@@ -4569,11 +4581,23 @@ impl Jwm {
             for (index, entry) in layout.iter_mut().enumerate() {
                 entry.5 = index == plan.selected_in_window;
             }
-            if let Some(root) = backend.root_window()
-                && let Err(error) = backend.key_ops().grab_keyboard(root)
-            {
-                self.features.overview.deactivate();
-                return Err(error.into());
+            if let Some(root) = backend.root_window() {
+                if let Err(error) = backend.key_ops().grab_keyboard(root) {
+                    self.features.overview.deactivate();
+                    return Err(error.into());
+                }
+                // X11 sends wheel buttons to the window under the pointer.
+                // Like Alt+Tab, keep a keyboard-only fallback on a busy seat.
+                self.cancel_wallpaper_drag(backend);
+                let buttons = (EventMaskBits::BUTTON_PRESS | EventMaskBits::BUTTON_RELEASE).bits();
+                match backend.input_ops().grab_pointer(buttons, None) {
+                    Ok(held) => self.features.overview.pointer_grabbed = held,
+                    Err(error) => {
+                        self.features.overview.deactivate();
+                        let _ = backend.key_ops().ungrab_keyboard();
+                        return Err(error.into());
+                    }
+                }
             }
             self.features.deferred_grab = None;
             backend.compositor_set_overview_mode(true, &layout);
@@ -4760,9 +4784,7 @@ impl Jwm {
             .clients
             .retain(|_| keep.next().unwrap_or(false));
         let Some(index) = index else {
-            self.features.overview.deactivate();
-            backend.compositor_set_overview_mode(false, &[]);
-            let _ = backend.key_ops().ungrab_keyboard();
+            self.close_overview(backend);
             return true;
         };
         self.features.overview.index = index;
@@ -8440,6 +8462,7 @@ pub(crate) mod keyboard_grab_tests {
         toasts: Vec<ToastNotification>,
         overview_windows: Vec<Vec<WindowId>>,
         overview_selection: Option<WindowId>,
+        fail_focus: bool,
         expose_modes: Vec<bool>,
         audio_live: Vec<bool>,
         audio_statuses: Vec<crate::backend::api::AudioRecordingIndicator>,
@@ -8477,6 +8500,7 @@ pub(crate) mod keyboard_grab_tests {
                 toasts: Vec::new(),
                 overview_windows: Vec::new(),
                 overview_selection: None,
+                fail_focus: false,
                 expose_modes: Vec::new(),
                 audio_live: Vec::new(),
                 audio_statuses: Vec::new(),
@@ -8712,6 +8736,13 @@ pub(crate) mod keyboard_grab_tests {
     }
 
     impl Backend for GrabSpyBackend {
+        fn on_focused_client_changed(&mut self, _: Option<WindowId>) -> Result<(), BackendError> {
+            if self.fail_focus {
+                return Err(BackendError::Message("focus target gone".into()));
+            }
+            Ok(())
+        }
+
         fn capabilities(&self) -> Capabilities {
             Capabilities::default()
         }
@@ -9156,7 +9187,7 @@ pub(crate) mod keyboard_grab_tests {
     /// Shared with screenshot tests so the private selector entry is exercised
     /// without creating files or running its save/encoder path.
     pub(crate) fn assert_drag_handoff(
-        pointer: bool,
+        pointer_required: bool,
         enter: impl Fn(&mut Jwm, &mut dyn Backend) -> Result<bool, Box<dyn std::error::Error>>,
     ) {
         use crate::jwm::mouse_handler::DragMode;
@@ -9189,7 +9220,9 @@ pub(crate) mod keyboard_grab_tests {
                     .refuse
                     .store(failure == 3, Ordering::Relaxed);
                 let result = enter(&mut jwm, &mut backend);
-                let succeeds = failure == 0 || (!pointer && failure < 3);
+                // A busy pointer (1) is recoverable. A protocol error (2)
+                // or a failed keyboard grab (3) must unwind the entry.
+                let succeeds = failure == 0 || (!pointer_required && failure == 1);
                 if succeeds {
                     assert!(result.unwrap());
                 } else {
@@ -9200,7 +9233,9 @@ pub(crate) mod keyboard_grab_tests {
                 assert!(!jwm.state.clients[key].state.is_drag_floating);
                 let events = backend.input_ops.events.lock().unwrap().clone();
                 assert_eq!(events.first(), Some(&"ungrab"), "old owner must end first");
-                let pointer_attempted = pointer && failure != 3;
+                // Every modal tries the pointer after the keyboard. Overview
+                // can keep the keyboard alone if another client has the pointer.
+                let pointer_attempted = failure != 3;
                 assert_eq!(
                     events,
                     if pointer_attempted {
@@ -9209,10 +9244,7 @@ pub(crate) mod keyboard_grab_tests {
                         vec!["ungrab"]
                     }
                 );
-                assert_eq!(
-                    backend.input_ops.held.load(Ordering::Relaxed),
-                    pointer && succeeds
-                );
+                assert_eq!(backend.input_ops.held.load(Ordering::Relaxed), failure == 0);
                 assert_eq!(backend.keyboard_held(), succeeds);
                 if succeeds {
                     let events = backend.input_ops.events.lock().unwrap().clone();
@@ -9225,7 +9257,7 @@ pub(crate) mod keyboard_grab_tests {
                     // A stray client CANCEL does not own the modal's grab.
                     jwm.on_moveresize_request(&mut backend, WindowId::from_raw(0xb31), 11);
                     assert_eq!(*backend.input_ops.events.lock().unwrap(), events);
-                    assert_eq!(backend.input_ops.held.load(Ordering::Relaxed), pointer);
+                    assert_eq!(backend.input_ops.held.load(Ordering::Relaxed), failure == 0);
                     assert!(backend.keyboard_held());
                 }
             }
@@ -9308,10 +9340,7 @@ pub(crate) mod keyboard_grab_tests {
             open_modal_for_retry_test(&mut jwm, &mut backend, mode).unwrap();
             assert!(jwm.grab_holding_mode_on_screen().is_some(), "{mode}");
             assert!(backend.keyboard_held(), "{mode}");
-            assert_eq!(
-                backend.input_ops.held.load(Ordering::Relaxed),
-                mode != "overview"
-            );
+            assert!(backend.input_ops.held.load(Ordering::Relaxed), "{mode}");
             assert!(
                 jwm.features.deferred_grab.is_none(),
                 "{mode} must retire the old request as soon as it owns input"
@@ -9384,8 +9413,8 @@ pub(crate) mod keyboard_grab_tests {
             "recording",
         ] {
             for failure in 1..=3 {
-                // Overview only needs the keyboard.
-                if mode == "overview" && failure != 3 {
+                // A busy pointer still allows keyboard-only overview.
+                if mode == "overview" && failure == 1 {
                     continue;
                 }
                 let mut backend = GrabSpyBackend::new();
@@ -9574,6 +9603,88 @@ pub(crate) mod keyboard_grab_tests {
         assert!(!backend.keyboard_held());
         assert!(!backend.input_ops.held.load(Ordering::Relaxed));
         assert_eq!(backend.expose_modes, vec![true, false]);
+    }
+
+    #[test]
+    fn overview_returns_both_devices_even_if_confirming_focus_fails() {
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        overview_window(&mut jwm, 0xa31);
+        overview_window(&mut jwm, 0xa32);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert!(backend.keyboard_held());
+        assert!(backend.input_ops.held.load(Ordering::Relaxed));
+        backend.fail_focus = true;
+        let error = jwm.toggle_overview(&mut backend, &NO_ARG).unwrap_err();
+        assert!(error.to_string().contains("focus target gone"));
+        assert!(!jwm.features.overview.active);
+        assert!(!backend.keyboard_held());
+        assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+        assert_eq!(
+            *backend.input_ops.events.lock().unwrap(),
+            ["grab", "ungrab"]
+        );
+    }
+
+    #[test]
+    fn overview_keeps_keyboard_navigation_when_the_pointer_is_busy() {
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        overview_window(&mut jwm, 0xa01);
+        let other = overview_window(&mut jwm, 0xa02);
+        backend.input_ops.reply.store(1, Ordering::Relaxed);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert!(backend.keyboard_held());
+        assert!(!jwm.features.overview.pointer_grabbed);
+        jwm.jump_overview_edge(&mut backend, true).unwrap();
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(other));
+        jwm.close_overview(&mut backend);
+        assert!(!backend.keyboard_held());
+        assert_eq!(*backend.input_ops.events.lock().unwrap(), ["grab"]);
+    }
+
+    #[test]
+    fn overview_claims_both_scroll_axes_over_clients_and_the_desktop() {
+        use crate::backend::api::HitTarget;
+        use crate::backend::scroll::{PointerScroll, ScrollSource};
+        use crate::core::controller::WMController;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        let first = overview_window(&mut jwm, 0xa11);
+        let second = overview_window(&mut jwm, 0xa12);
+        overview_window(&mut jwm, 0xa13);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert!(backend.input_ops.held.load(Ordering::Relaxed));
+        jwm.jump_overview_edge(&mut backend, false).unwrap();
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(first));
+        for (target, delta, expected) in [
+            (
+                HitTarget::Surface(WindowId::from_raw(0xa11)),
+                (0., 120.),
+                second,
+            ),
+            (HitTarget::Background { output: None }, (-120., 0.), first),
+        ] {
+            let packet = PointerScroll {
+                device: "wheel".into(),
+                source: ScrollSource::Wheel,
+                v120: Some(delta),
+                delta: (delta.0 / 8., delta.1 / 8.),
+                owner_epoch: backend.compositor_scroll_epoch(),
+                ..Default::default()
+            };
+            jwm.on_pointer_scroll(&mut backend, target, 0, 30., 30., packet);
+            assert_eq!(jwm.features.overview.get_selected_client(), Some(expected));
+            assert!(jwm.features.overview.active);
+        }
+        let target = HitTarget::Surface(WindowId::from_raw(0xa12));
+        jwm.on_button_press(&mut backend, target, Mods::ALT.bits(), 1, 0);
+        assert!(jwm.drag_ctl.is_none());
+        jwm.on_button_release(&mut backend, target, 1, 1);
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(first));
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert!(!backend.keyboard_held());
+        assert!(!backend.input_ops.held.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -53,8 +53,11 @@ def save(path, data):
 
 
 def digest(path):
+    sha = hashlib.sha256()
     with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
 
 
 @contextlib.contextmanager
@@ -107,6 +110,33 @@ class Console:
             {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / PRIMARY[1])}},
         ])
 
+    @staticmethod
+    def key_event(key, down):
+        return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+
+    def button(self, name, down):
+        self.command("input-send-event", events=[
+            {"type": "btn", "data": {"down": down, "button": name}}])
+
+    def drag(self, button, start, end):
+        # Exactly one motion between the physical press and release. For a
+        # move, release Alt first to check that ownership survives that edge.
+        self.move(*start)
+        time.sleep(.15)
+        self.command("input-send-event", events=[self.key_event("alt", True)])
+        time.sleep(.12)
+        self.button(button, True)
+        time.sleep(.15)
+        self.move(*end)
+        time.sleep(.18)
+        if button == "right":
+            self.button(button, False)
+        self.command("input-send-event", events=[self.key_event("alt", False)])
+        if button == "left":
+            time.sleep(.12)
+            self.button(button, False)
+        time.sleep(.3)
+
     def capture(self, label, head):
         dest = self.out / (label + HEAD_SUFFIX[head] + ".ppm")
         device, index = (("gpu", "aux", "vga")[head], 0) if self.multi_gpu else ("gpu", head)
@@ -118,7 +148,43 @@ class Console:
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
                      "back": (230, 320), "hide": (600, 280)}
-        if label in ("layout_right", "layout_left", "layout_down", "layout_ret", "layout_esc"):
+        if label in ("chord_open", "chord_commit"):
+            # One QMP request, with no frame or IPC round trip between keys.
+            keys = ("f9", "a") if label == "chord_open" else ("ret", "b")
+            self.command("input-send-event", events=[
+                self.key_event(key, down) for key in keys for down in (True, False)])
+            time.sleep(.35)
+        elif label == "drag_resize":
+            self.drag("right", (220, 200), (358, 284))
+        elif label == "drag_move":
+            self.drag("left", (460, 338), (367, 273))
+        elif label == "client_click":
+            self.button("left", True)
+            time.sleep(.12)
+            self.button("left", False)
+            time.sleep(.2)
+        elif label == "wheel_down":
+            self.button("wheel-down", True)
+            self.button("wheel-down", False)
+            time.sleep(.4)
+        elif label in ("switch_open", "switch_commit", "switch_reverse"):
+            # Alt-up commits the selected window, including when a complete
+            # reverse switch arrives without a frame between the edges.
+            chord = ("alt", "shift", "tab") if label == "switch_reverse" else ("alt", "tab")
+            edges = [self.key_event(k, True) for k in chord]
+            edges.extend(self.key_event(k, False) for k in reversed(chord))
+            if label == "switch_open":
+                edges = edges[:-1]
+            elif label == "switch_commit":
+                edges = edges[-1:]
+            self.command("input-send-event", events=edges)
+            time.sleep(.55)
+        elif label.startswith("key_"):
+            chord = ("ctrl", "alt", "tab") if label == "key_overview" else (label[4:],)
+            self.command("send-key", keys=[{"type": "qcode", "data": key} for key in chord],
+                         **{"hold-time": 60})
+            time.sleep(.2 * len(chord))
+        elif label in ("layout_right", "layout_left", "layout_down", "layout_ret", "layout_esc"):
             key = label.removeprefix("layout_")
             self.command("send-key", keys=[{"type": "qcode", "data": key}], **{"hold-time": 60})
             time.sleep(.2)
@@ -171,7 +237,8 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False):
                     if key in ("png", "dma_png"):
                         dest = "compositor.png" if key == "png" else "dma_compositor.png"
                         (out / dest).write_bytes(base64.b64decode("".join(data), validate=True))
-                    elif key in ("composed_events", "dma_events", "recovery_events"):
+                    elif key in ("composed_events", "dma_events", "recovery_events",
+                                  "keyboard_events", "drag_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
                     elif key.startswith("prime_"):
@@ -279,6 +346,11 @@ def validate_hotplug(snapshots):
     require(len({ids[0] for ids in generations.values()}) == 1, "primary was replaced")
     require(generations["small"][1] != generations["plugged"][1], "reused a retired output")
     require(generations["plugged"][1] == generations["reset"][1], "reset reopened the secondary")
+    # The guest enabled modesets. Reconnecting the same display must
+    # restore its saved timing before wlr-randr makes another request.
+    secondary_rates = {head["refresh_mhz"] for label in ("small", "plugged", "reset")
+                       for head in snapshots[label]["outputs"] if head["name"] == "Virtual-2"}
+    require(len(secondary_rates) == 1, "replug lost the saved secondary refresh")
     require(all(b > a for a, b in zip(completions, completions[1:])), "primary stopped presenting")
     return {"generations": generations, "primary_completed": completions}
 
@@ -313,6 +385,84 @@ def validate_vt_inputs(read):
     require(devices and devices == sorted(d["identifier"] for d in after["devices"]),
             "input devices missing before first physical event")
     return len(devices)
+
+
+def validate_keyboard(read):
+    """Prove both the WM action and the key stream received by the application."""
+    for label, active in (("overview_open", True), ("overview_cancelled", False),
+                          ("chord_open", True), ("chord_confirmed", False)):
+        response = read(label)
+        require(response["success"] and response["data"]["overview"] is active,
+                f"{label} missing overview transition")
+    events = read("keyboard_events")
+    require(not any(e and e[0] == "button" for e in events), "client received a click through the overview")
+    require(all(len(e) == 5 and e[0] == "key" for e in events), "invalid keyboard trace")
+    keys = [(int(e[3]), e[4]) for e in events]
+    # The client gets X before the grab and B after it. Ctrl and Alt are
+    # already held when the opening Tab press transfers control to policy.
+    def pair(code):
+        return [(code, "Value(Pressed)"), (code, "Value(Released)")]
+
+    require(keys[:2] == pair(45) and keys[-2:] == pair(48), "missing before/after client keys")
+    middle = keys[2:-2]
+    require(len(middle) == 4 and all([row for row in middle if row[0] == code] == pair(code)
+                                    for code in (29, 56)),
+            f"unbalanced modifiers or leaked overview/chord key: {middle}")
+    return {"overview_cancelled": True, "chord_confirmed": True, "client_edges": len(keys)}
+
+
+def validate_switching(read):
+    """Confirm actual focus commits while the pointer is over a client."""
+    opened = read("switch_open")
+    require(opened["success"] and opened["data"]["window_switcher"] is True,
+            "Alt+Tab did not remain open while Alt was held")
+    baseline = None
+    focused = []
+    for label in ("focus_before", "focus_wheel", "focus_alt", "focus_reverse"):
+        reply = read(label)
+        rows = reply["data"]
+        ids = {w["id"] for w in rows}
+        selected = [w["id"] for w in rows if w["is_focused"]]
+        if baseline is None:
+            baseline = ids
+        require(reply["success"] and len(rows) == len(ids) == 3 and ids == baseline
+                and len(selected) == 1, f"{label} needs three live clients and one focus")
+        focused.append(selected[0])
+    # The wheel selects another window. Forward returns to the previous
+    # focus, then reverse must choose the untouched (oldest) third window.
+    require(focused[0] == focused[2] and len(set(focused)) == 3,
+            f"wheel, Alt release or reverse switch did not move focus: {focused}")
+    return {"focused_windows": focused}
+
+
+def validate_drag(read):
+    """Correlate single-motion grabs with committed policy and client state."""
+    def window(label):
+        reply = read(label)
+        rows = [w for w in reply["data"] if w["name"] == "JwmDrag"]
+        require(reply["success"] and len(rows) == 1, f"{label} missing drag target")
+        win = rows[0]
+        require(win["is_floating"] and win["is_focused"] and not win["is_drag_floating"]
+                and all(win[k] == win["float_rect"][k] for k in ("x", "y", "w", "h")),
+                f"{label} floating geometry was not committed")
+        return win
+
+    before, resized, moved = map(window, ("drag_before", "drag_resized", "drag_moved"))
+    require(before["id"] == resized["id"] == moved["id"], "different drag target")
+    for origin, size, shrink, shift in (("x", "w", 138, -93), ("y", "h", 84, -65)):
+        # Virtio tablet positions are quantized to 15 bits.
+        require(abs(resized[origin] - before[origin] - shrink) <= 1
+                and resized[origin] + resized[size] == before[origin] + before[size],
+                f"resize lost motion or displaced the opposite edge on {origin}")
+        require(abs(moved[origin] - resized[origin] - shift) <= 1 and moved[size] == resized[size],
+                f"move lost motion or changed the size on {origin}")
+    events = read("drag_events")
+    buttons = [(int(e[3]), e[4]) for e in events if e[0] == "button"]
+    require(buttons == [(272, "Value(Pressed)"), (272, "Value(Released)")],
+            f"drag buttons leaked or normal click lost: {buttons}")
+    require(["commit", str(resized["w"]), str(resized["h"])] in events,
+            "native client did not commit the resized buffer")
+    return {"resized": resized["float_rect"], "moved": moved["float_rect"]}
 
 
 def dma_feedback(events, count, direct, warmup):
@@ -1004,7 +1154,7 @@ def validate(out, dual):
             ("800x600", PRIMARY, (800, 600)), ("1360x768", PRIMARY, (1360, 768)),
             ("1280x768", PRIMARY, SECONDARY), ("small", (800, 600), SECONDARY),
             ("off", PRIMARY, None), ("on", PRIMARY, SECONDARY),
-            ("unplugged", (800, 600), None), ("plugged", (800, 600), (1280, 720)),
+            ("unplugged", (800, 600), None), ("plugged", (800, 600), SECONDARY),
             ("reset", PRIMARY, SECONDARY),
         ):
             layout(label, first, second)
@@ -1072,9 +1222,10 @@ def validate(out, dual):
             slot = recovery["direct"]["last_slot"] if label == "final" else recovery["warmup_slot"]
             solid("recovery_" + label, (BLUE[0], BLUE[1] ^ (slot * 32), BLUE[2]))
             if label != "unplugged":
-                size = (1280, 720) if label == "plugged" else SECONDARY
-                solid("recovery_" + label + "-second", BACKGROUND, size)
+                solid("recovery_" + label + "-second", BACKGROUND, SECONDARY)
     return {"refresh_mhz": refresh, "motion": read("motion")["outputs"],
+            "keyboard": validate_keyboard(read), "drag": validate_drag(read),
+            "switching": validate_switching(read),
             "pointer_timing": pointer, "panel_layout": validate_panel_layout(read, refresh) if dual else None,
             "hotplug": hotplug, "vt": vt, "dmabuf": dma, "retained_buffer": recovery, "passed": True}
 

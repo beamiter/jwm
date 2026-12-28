@@ -495,9 +495,7 @@ impl Jwm {
                 .iter()
                 .any(|&client| self.client_is_on_locked_monitor(client))
         {
-            self.features.overview.deactivate();
-            backend.compositor_set_overview_mode(false, &[]);
-            let _ = backend.key_ops().ungrab_keyboard();
+            self.close_overview(backend);
         }
         if self.features.expose_active
             && let Err(error) = self.apply_expose_action(

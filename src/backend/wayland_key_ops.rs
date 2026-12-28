@@ -1,10 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::backend::api::KeyOps;
 use crate::backend::common_define::{KeySym, Mods, WindowId};
 use crate::backend::error::BackendError;
+use crate::backend::wayland::state::JwmWaylandState;
 
-use smithay::input::keyboard::ModifiersState;
+use smithay::backend::input::{InputTime, KeyState};
+use smithay::input::keyboard::{FilterResult, Keycode, ModifiersState};
+use smithay::utils::Serial;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use xkbcommon::xkb;
 
 // JWM expects X11-like button numbers for shortcuts.
@@ -52,22 +56,130 @@ pub(crate) fn mods_from_smithay(mods: &ModifiersState) -> Mods {
     out
 }
 
-/// Keeps a nested backend's suppression snapshot in step with policy's grabs.
-/// Publish only a successful replacement; clearing grabs during a reload must
-/// not discard the last usable snapshot before the new bindings are installed.
+/// Only the press chooses an owner. A grab can end on the same press that
+/// confirms a selection, or start with application keys already down. Keep
+/// the full XKB code here, even for keys outside policy's 8-bit binding table.
+pub(crate) fn filter_key_edge(
+    suppressed: &mut HashSet<u32>,
+    keycode: u32,
+    pressed: bool,
+    claim: bool,
+) -> FilterResult<()> {
+    let intercept = if pressed {
+        if claim {
+            suppressed.insert(keycode);
+        }
+        claim
+    } else {
+        suppressed.remove(&keycode)
+    };
+    if intercept {
+        FilterResult::Intercept(())
+    } else {
+        FilterResult::Forward
+    }
+}
+
+/// Retire an up already read before a change of lock owner, without
+/// forwarding it to the new surface or leaving an old modifier latched.
+pub(crate) fn retire_key(state: &mut JwmWaylandState, keycode: Keycode, time: InputTime) -> u16 {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return 0;
+    };
+    let before = keyboard.modifier_state();
+    if keyboard
+        .input(
+            state,
+            keycode,
+            KeyState::Released,
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Intercept(()),
+        )
+        .is_some()
+    {
+        keyboard.retire_forwarded_keys(&[keycode]);
+    }
+    let after = keyboard.modifier_state();
+    if before != after {
+        keyboard.advertise_modifier_state(state);
+    }
+    mods_from_smithay(&after).bits()
+}
+
+/// Route a physical key after the session lock and any private seat handoff.
+/// A client with exclusive keyboard input or a shortcut inhibitor owns normal
+/// desktop input. A grab already taken by policy still has to be escapable.
+/// Return the post-event modifiers and whether policy should see this edge.
+pub(crate) fn desktop_key(
+    state: &mut JwmWaylandState,
+    key: Keycode,
+    edge: KeyState,
+    serial: Serial,
+    time: InputTime,
+    grabbed: bool,
+    filter: impl FnOnce(&ModifiersState) -> FilterResult<()>,
+) -> (u16, bool) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return (0, false);
+    };
+    let client_owns = if grabbed {
+        false
+    } else if let Some(surface) = state.exclusive_keyboard_layer() {
+        state.focus_keyboard_layer(surface, serial);
+        true
+    } else {
+        if keyboard.current_focus().is_none() {
+            state.focus_pointer_target(state.pointer_location, serial, false);
+        }
+        state.seat.keyboard_shortcuts_inhibited()
+    };
+
+    let before = keyboard.modifier_state();
+    let mut intercepted = None;
+    state.keyboard_input_for_popup(key, edge, serial, time, |_, modifiers, _| {
+        let result = if client_owns && edge == KeyState::Pressed {
+            FilterResult::Forward
+        } else {
+            filter(modifiers)
+        };
+        intercepted = Some(matches!(result, FilterResult::Intercept(())));
+        result
+    });
+    let after = keyboard.modifier_state();
+    // An enter during the grab may have advertised a held Shift/Alt. On its
+    // intercepted release update the modifier mask without fabricating a key
+    // event for a client that never received the press.
+    if edge == KeyState::Released && intercepted == Some(true) && before != after {
+        keyboard.advertise_modifier_state(state);
+    }
+    // Smithay absorbs a duplicate held by a second input source before the
+    // filter. Do not turn that into a second shortcut or repeat timer.
+    (
+        mods_from_smithay(&after).bits(),
+        !client_owns && intercepted.is_some(),
+    )
+}
+
+/// Keep the Wayland seat in step with policy's passive shortcut list and its
+/// independent, whole-keyboard grab. A chord can own the keyboard without
+/// displaying a panel or grabbing the pointer.
 pub struct BindingAwareKeyOps {
     inner: Box<dyn KeyOps>,
     bindings_changed: Box<dyn Fn(&[(Mods, KeySym)]) + Send>,
+    keyboard_grab_changed: Box<dyn Fn(bool) + Send>,
 }
 
 impl BindingAwareKeyOps {
     pub fn new(
         inner: Box<dyn KeyOps>,
         bindings_changed: impl Fn(&[(Mods, KeySym)]) + Send + 'static,
+        keyboard_grab_changed: impl Fn(bool) + Send + 'static,
     ) -> Self {
         Self {
             inner,
             bindings_changed: Box::new(bindings_changed),
+            keyboard_grab_changed: Box::new(keyboard_grab_changed),
         }
     }
 }
@@ -94,11 +206,15 @@ impl KeyOps for BindingAwareKeyOps {
     }
 
     fn grab_keyboard(&self, root: WindowId) -> Result<(), BackendError> {
-        self.inner.grab_keyboard(root)
+        self.inner.grab_keyboard(root)?;
+        (self.keyboard_grab_changed)(true);
+        Ok(())
     }
 
     fn ungrab_keyboard(&self) -> Result<(), BackendError> {
-        self.inner.ungrab_keyboard()
+        self.inner.ungrab_keyboard()?;
+        (self.keyboard_grab_changed)(false);
+        Ok(())
     }
 
     fn clean_mods(&self, raw_state: u16) -> Mods {
@@ -241,6 +357,12 @@ mod binding_observer_tests {
         fn clear_key_grabs(&self, _root: WindowId) -> Result<(), BackendError> {
             Ok(())
         }
+        fn grab_keyboard(&self, root: WindowId) -> Result<(), BackendError> {
+            self.grab_keys(root, &[])
+        }
+        fn ungrab_keyboard(&self) -> Result<(), BackendError> {
+            self.grab_keys(WindowId::from_raw(0), &[])
+        }
         fn clean_mods(&self, raw: u16) -> Mods {
             Mods::from_bits_truncate(raw)
         }
@@ -251,12 +373,39 @@ mod binding_observer_tests {
     }
 
     #[test]
+    fn whole_keyboard_grab_is_independent_of_shortcuts_and_only_tracks_success() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let held = Arc::new(AtomicBool::new(false));
+        let observed = held.clone();
+        let keys = BindingAwareKeyOps::new(
+            Box::new(TestKeyOps(fail.clone())),
+            |_| {},
+            move |active| observed.store(active, Ordering::Relaxed),
+        );
+        let root = WindowId::from_raw(0);
+        assert!(keys.grab_keyboard(root).is_err());
+        assert!(!held.load(Ordering::Relaxed));
+        fail.store(false, Ordering::Relaxed);
+        keys.grab_keyboard(root).unwrap();
+        keys.grab_keyboard(root).unwrap();
+        keys.replace_key_grabs(root, &[]).unwrap();
+        assert!(held.load(Ordering::Relaxed));
+        fail.store(true, Ordering::Relaxed);
+        assert!(keys.ungrab_keyboard().is_err());
+        assert!(held.load(Ordering::Relaxed));
+        fail.store(false, Ordering::Relaxed);
+        keys.ungrab_keyboard().unwrap();
+        assert!(!held.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn successful_regrabs_replace_added_and_removed_bindings() {
         let snapshot = Arc::new(Mutex::new(Vec::new()));
         let observed = snapshot.clone();
         let keys = BindingAwareKeyOps::new(
             Box::new(TestKeyOps(Arc::new(AtomicBool::new(false)))),
             move |bindings| *observed.lock().unwrap() = bindings.to_vec(),
+            |_| {},
         );
         let root = WindowId::from_raw(0);
         let old = [(Mods::ALT, 1)];
@@ -276,10 +425,11 @@ mod binding_observer_tests {
         let fail = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(Vec::new()));
         let observed = snapshot.clone();
-        let mut keys =
-            BindingAwareKeyOps::new(Box::new(TestKeyOps(fail.clone())), move |bindings| {
-                *observed.lock().unwrap() = bindings.to_vec()
-            });
+        let mut keys = BindingAwareKeyOps::new(
+            Box::new(TestKeyOps(fail.clone())),
+            move |bindings| *observed.lock().unwrap() = bindings.to_vec(),
+            |_| {},
+        );
         let root = WindowId::from_raw(0);
         let old = [(Mods::ALT, 1)];
         keys.grab_keys(root, &old).unwrap();
@@ -338,6 +488,7 @@ mod binding_observer_tests {
         let keys = BindingAwareKeyOps::new(
             Box::new(ReplacementOnlyKeyOps(TestKeyOps(fail.clone()))),
             move |bindings| *observed.lock().unwrap() = bindings.to_vec(),
+            |_| {},
         );
         let root = WindowId::from_raw(0);
         let old = [(Mods::ALT, 1)];

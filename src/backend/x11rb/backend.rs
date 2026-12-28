@@ -203,17 +203,6 @@ impl X11rbBackend {
         })
     }
 
-    fn resize_cursor_kind(edge: ResizeEdge) -> StdCursorKind {
-        match edge {
-            ResizeEdge::Top | ResizeEdge::Bottom => StdCursorKind::VDoubleArrow,
-            ResizeEdge::Left | ResizeEdge::Right => StdCursorKind::HDoubleArrow,
-            ResizeEdge::TopLeft => StdCursorKind::TopLeftCorner,
-            ResizeEdge::TopRight => StdCursorKind::TopRightCorner,
-            ResizeEdge::BottomLeft => StdCursorKind::BottomLeftCorner,
-            ResizeEdge::BottomRight => StdCursorKind::BottomRightCorner,
-        }
-    }
-
     fn debug_drag_enabled() -> bool {
         drag_trace_enabled()
     }
@@ -1813,10 +1802,7 @@ impl Backend for X11rbBackend {
             );
         }
 
-        let cursor_kind = match intent {
-            InteractionAction::Resize(edge) => Self::resize_cursor_kind(edge),
-            _ => StdCursorKind::Hand,
-        };
+        let cursor_kind = intent.cursor_kind();
         self.cursor_provider.get(cursor_kind)?; // 预加载
         self.input_ops.set_cursor(cursor_kind)?;
         let cursor_handle = self.cursor_provider.get(cursor_kind)?.0;
@@ -1857,7 +1843,7 @@ impl Backend for X11rbBackend {
         }
 
         // Do not warp pointer: resizemouse already picked an edge based on current cursor.
-        let cursor_kind = Self::resize_cursor_kind(edge);
+        let cursor_kind = InteractionAction::Resize(edge).cursor_kind();
 
         self.cursor_provider.get(cursor_kind)?; // 预加载
         self.input_ops.set_cursor(cursor_kind)?;

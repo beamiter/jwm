@@ -212,6 +212,8 @@ impl Jwm {
             "recording_region"
         } else if self.features.expose_active {
             "expose"
+        } else if self.features.overview.active {
+            "overview"
         } else if self.features.annotation_active {
             "annotation"
         } else if !self.features.system_ui.is_active() {
@@ -308,6 +310,7 @@ impl Jwm {
         };
         let precise = packet.source != ScrollSource::Wheel;
         let mut control = match owner.panel {
+            "overview" => Some(Control::Navigation),
             "client_button" if precise => return,
             "client_button" | "desktop" if !precise => {
                 Some(Control::ButtonBinding { target, modifiers })

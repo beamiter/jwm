@@ -81,10 +81,19 @@ pub(crate) fn motion(
     focus: Option<(WlSurface, Point<f64, Logical>)>,
     event: &MotionEvent,
 ) {
-    if !pointer.is_grabbed() {
+    let local = if pointer.is_grabbed() {
+        None
+    } else {
         prepare_focus_change(state, focus.as_ref().map(|(surface, _)| surface));
-    }
+        focus.as_ref().map(|(_, origin)| event.location - *origin)
+    };
     pointer.motion(state, focus, event);
+    // A region can begin inside the surface, after wl_pointer.enter.
+    if let Some(local) = local
+        && let Some(surface) = pointer.current_focus()
+    {
+        state.activate_focused_constraint(&surface, pointer, local);
+    }
 }
 
 pub(crate) fn set_mode(state: &mut JwmWaylandState, mode: ScrollMode) {

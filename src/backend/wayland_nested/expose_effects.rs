@@ -1,7 +1,37 @@
-//! Both windowed hosts own the same scene and seat. Exposé is a separate
-//! modal surface and must not imply support for unrelated desktop effects.
+//! Both windowed hosts use one grid for Exposé and Ctrl+Alt+Tab.
+//! Neither mode implies support for unrelated desktop effects.
 macro_rules! expose_effects {
     () => {
+        fn compositor_set_overview_mode(
+            &mut self,
+            active: bool,
+            windows: &[(WindowId, f32, f32, f32, f32, bool, String)],
+        ) {
+            if active {
+                if !self.scene.expose.window_overview() {
+                    nested::set_expose(self.state.get_mut(), &self.shared, true);
+                }
+                let size = self.compositor_expose_size().unwrap_or((1, 1));
+                self.scene.expose.set_window_overview(
+                    windows,
+                    &self.state.borrow().window_geometry,
+                    [size.0 as f32, size.1 as f32],
+                );
+            } else if self.scene.expose.window_overview() {
+                nested::set_expose(self.state.get_mut(), &self.shared, false);
+                self.scene.expose = Default::default();
+            } else {
+                return;
+            }
+            self.request_render();
+        }
+
+        fn compositor_set_overview_selection(&mut self, window: WindowId) {
+            if self.scene.expose.window_overview() && self.scene.expose.select(Some(window)) {
+                self.request_render();
+            }
+        }
+
         fn compositor_set_expose_search(
             &mut self,
             search: Option<crate::backend::api::ExposeSearch>,
@@ -32,6 +62,9 @@ macro_rules! expose_effects {
             active: bool,
             windows: Vec<(WindowId, i32, i32, u32, u32, String)>,
         ) {
+            if self.scene.expose.window_overview() {
+                return;
+            }
             if self.scene.expose.active() != active {
                 nested::set_expose(self.state.get_mut(), &self.shared, active);
             }

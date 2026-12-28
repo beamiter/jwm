@@ -1544,9 +1544,7 @@ impl Jwm {
         // or pointer grab after the compositor has correctly dropped its
         // corresponding visual state.
         if self.features.overview.active && !cfg.behavior().overview_enabled {
-            self.features.overview.deactivate();
-            backend.compositor_set_overview_mode(false, &[]);
-            let _ = backend.key_ops().ungrab_keyboard();
+            self.close_overview(backend);
             info!("[config] closed overview after overview_enabled=false");
         }
         if !cfg.behavior().snap_assist {

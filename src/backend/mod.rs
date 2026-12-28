@@ -31,7 +31,7 @@ pub mod ewmh_state;
 pub(crate) mod gesture_status;
 pub mod gesture_swipe;
 pub mod hdr_metadata;
-#[cfg(any(feature = "x11-backends", feature = "backend-wayland-nested"))]
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
 pub(crate) mod interactive_resize;
 #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
 mod normal_hints;

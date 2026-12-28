@@ -2,7 +2,8 @@
 
 mod cursor;
 mod drag;
-pub(crate) use drag::{Drag, drag_methods};
+pub(crate) use super::drag::Drag;
+pub(crate) use drag::drag_methods;
 mod expose_effects;
 pub(crate) use expose_effects::expose_effects;
 mod input;
@@ -11,8 +12,11 @@ mod scene;
 mod server;
 mod window;
 
+pub(crate) use super::input::InputBatch;
 pub(crate) use cursor::NestedCursor;
-pub(crate) use input::{input_ops, process_input, set_expose, set_pair_menu, set_system_ui};
+pub(crate) use input::{
+    input_ops, process_input, resume_input, set_expose, set_pair_menu, set_system_ui,
+};
 pub(crate) use output::Host;
 pub(crate) use scene::Scene;
 pub(crate) use scene::panel_state;
@@ -49,12 +53,13 @@ pub(crate) struct SharedState {
     pointer_buttons: u16,
     /// The WM owns the keyboard while an overlay is up, including releases.
     pub(crate) system_ui_grab_active: bool,
+    keyboard_grab_active: bool,
     expose_active: bool,
     panel_active: bool,
     pair_menu_active: bool,
     key_bindings: Vec<(Mods, KeySym)>,
     keysym_table: [KeySym; 256],
-    suppressed_keycodes: HashSet<u8>,
+    suppressed_keycodes: HashSet<u32>,
     output: Option<NestedOutput>,
 }
 
@@ -91,6 +96,7 @@ impl SharedState {
             mods_state: 0,
             pointer_buttons: 0,
             system_ui_grab_active: false,
+            keyboard_grab_active: false,
             expose_active: false,
             panel_active: false,
             pair_menu_active: false,

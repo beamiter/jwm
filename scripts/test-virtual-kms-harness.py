@@ -34,6 +34,66 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_switching_requires_the_same_clients_and_every_focus_commit(self):
+        data = dict(switch_open=dict(success=True, data=dict(window_switcher=True)))
+        for label, focus in (("focus_before", 2), ("focus_wheel", 1),
+                             ("focus_alt", 2), ("focus_reverse", 3)):
+            data[label] = dict(success=True, data=[dict(id=i, is_focused=i == focus) for i in (1, 2, 3)])
+        self.assertEqual(KMS.validate_switching(data.__getitem__)["focused_windows"], [2, 1, 2, 3])
+        for label in ("focus_wheel", "focus_alt", "focus_reverse"):
+            saved = data[label]
+            data[label] = data["focus_before"] if label == "focus_wheel" else data["focus_wheel"]
+            with self.assertRaisesRegex(RuntimeError, "did not move focus"):
+                KMS.validate_switching(data.__getitem__)
+            data[label] = saved
+        data["focus_alt"]["data"][0]["id"] = 4
+        with self.assertRaisesRegex(RuntimeError, "three live clients"):
+            KMS.validate_switching(data.__getitem__)
+
+    def test_keyboard_requires_visible_actions_and_balanced_client_delivery(self):
+        data = {label: dict(success=True, data=dict(overview=active)) for label, active in (
+            ("overview_open", True), ("overview_cancelled", False),
+            ("chord_open", True), ("chord_confirmed", False))}
+        edges = [45, -45, 29, 56, -56, -29, 48, -48]
+
+        def check(codes):
+            data["keyboard_events"] = [
+                ["key", str(i), str(i), str(abs(code)), "Value(Pressed)" if code > 0 else "Value(Released)"]
+                for i, code in enumerate(codes)]
+            return KMS.validate_keyboard(data.__getitem__)
+
+        self.assertEqual(check(edges)["client_edges"], 8)
+        data["keyboard_events"].append(["button", "11", "13", "272", "Value(Pressed)"])
+        with self.assertRaisesRegex(RuntimeError, "click through the overview"):
+            KMS.validate_keyboard(data.__getitem__)
+        for broken in (edges[:-2], edges[:4] + edges[5:], edges[:-2] + [-1] + edges[-2:],
+                       edges[:-2] + [30, -30] + edges[-2:]):
+            with self.assertRaises(RuntimeError):
+                check(broken)
+        data["chord_open"]["data"]["overview"] = False
+        with self.assertRaisesRegex(RuntimeError, "chord_open"):
+            check(edges)
+
+    def test_drag_requires_policy_client_and_button_evidence(self):
+        def window(x, y, w, h):
+            rect = dict(x=x, y=y, w=w, h=h)
+            return dict(success=True, data=[dict(id=1, name="JwmDrag", is_floating=True,
+                                                 is_focused=True, is_drag_floating=False,
+                                                 float_rect=rect, **rect)])
+
+        events = [["commit", "870", "668"],
+                  ["button", "2", "3", "272", "Value(Pressed)"],
+                  ["button", "3", "4", "272", "Value(Released)"]]
+        data = dict(drag_before=window(5, 5, 1008, 752), drag_resized=window(143, 89, 870, 668),
+                    drag_moved=window(50, 24, 870, 668), drag_events=events)
+        self.assertEqual(KMS.validate_drag(data.__getitem__)["moved"]["x"], 50)
+        for broken in (dict(drag_moved=data["drag_resized"]), dict(drag_events=events[:-1]),
+                       dict(drag_events=events[1:]), dict(drag_events=events + events[1:]),
+                       dict(drag_resized=window(143, 89, 880, 668)),
+                       dict(drag_moved=window(50, 24, 870, 681))):
+            with self.assertRaises(RuntimeError):
+                KMS.validate_drag(dict(data, **broken).__getitem__)
+
     def test_pointer_requires_a_fresh_sample_with_the_wayland_clock(self):
         before = dict(input_latency_measurement="wayland_pointer_to_render_end",
                       input_latency_samples=1)
@@ -98,6 +158,13 @@ class HotplugTests(unittest.TestCase):
     def test_refresh_must_agree_with_the_active_mode(self):
         self.data["plugged"]["outputs"][1]["refresh_mhz"] = 74998
         with self.assertRaisesRegex(RuntimeError, "mode timing"):
+            KMS.validate_hotplug(self.data)
+
+    def test_replug_restores_the_saved_mode_before_the_next_request(self):
+        plugged = self.data["plugged"]
+        plugged["outputs"][1]["refresh_mhz"] = 74998
+        plugged["presentation_timing"]["outputs"][1]["refresh_interval_ms"] = 1e6 / 74998
+        with self.assertRaisesRegex(RuntimeError, "saved secondary refresh"):
             KMS.validate_hotplug(self.data)
 
 

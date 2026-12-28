@@ -41,6 +41,7 @@ pub struct WaylandWinitBackend {
     flush_pending: Arc<AtomicBool>,
 
     shared: Arc<Mutex<SharedState>>,
+    input_batch: Rc<RefCell<nested::InputBatch<smithay::backend::winit::WinitInput>>>,
     exit_requested: Arc<AtomicBool>,
 
     output: Output,
@@ -184,7 +185,9 @@ impl WaylandWinitBackend {
         let output = host.create_output(server.state.get_mut(), &shared, (size.w, size.h));
 
         let exit_requested = Arc::new(AtomicBool::new(false));
+        let input_batch = Rc::new(RefCell::new(nested::InputBatch::new()));
         {
+            let input_batch = input_batch.clone();
             let exit_requested = exit_requested.clone();
             let shared = shared.clone();
             let output_clone = output.clone();
@@ -192,26 +195,24 @@ impl WaylandWinitBackend {
             server
                 .event_loop
                 .handle()
-                .insert_source(winit_event_loop, move |event, _, state| {
-                    match event {
-                        WinitEvent::Focus(focused) => {
-                            host.focus(state, &shared, focused);
+                .insert_source(winit_event_loop, move |event, _, state| match event {
+                    WinitEvent::Focus(focused) => {
+                        if !focused {
+                            input_batch.borrow_mut().pause();
                         }
-                        WinitEvent::CloseRequested => {
-                            exit_requested.store(true, Ordering::SeqCst);
-                        }
-                        WinitEvent::Resized { size, .. } => {
-                            host.resize_output(state, &shared, &output_clone, (size.w, size.h));
-                        }
-                        WinitEvent::Redraw => {
-                            state.needs_redraw = true;
-                        }
-                        WinitEvent::Input { 0: event } => {
-                            nested::process_input(event, state, &shared);
-
-                            // Input events can enqueue Wayland protocol messages; flush them promptly.
-                            state.request_client_flush();
-                        }
+                        host.focus(state, &shared, focused);
+                    }
+                    WinitEvent::CloseRequested => {
+                        exit_requested.store(true, Ordering::SeqCst);
+                    }
+                    WinitEvent::Resized { size, .. } => {
+                        host.resize_output(state, &shared, &output_clone, (size.w, size.h));
+                    }
+                    WinitEvent::Redraw => {
+                        state.needs_redraw = true;
+                    }
+                    WinitEvent::Input { 0: event } => {
+                        nested::process_input(event, state, &shared, &mut input_batch.borrow_mut());
                     }
                 })
                 .map_err(|e| {
@@ -228,6 +229,7 @@ impl WaylandWinitBackend {
             _display_handle: server.display_handle,
             flush_pending: server.flush_pending,
             shared,
+            input_batch,
             exit_requested,
 
             output: output.clone(),
@@ -488,6 +490,10 @@ impl RenderScheduler for WaylandWinitBackend {
         true
     }
 
+    fn has_overview_renderer(&self) -> bool {
+        true
+    }
+
     fn has_system_ui_renderer(&self) -> bool {
         true
     }
@@ -618,12 +624,23 @@ impl Backend for WaylandWinitBackend {
 
             // Ready input reaches policy before this tick's render and sleep,
             // rather than waiting through the remaining frame budget.
+            self.state.get_mut().virtual_input_blocked =
+                self.shared.lock_safe().blocks_virtual_input();
             self.event_loop
                 .dispatch(Some(Duration::ZERO), self.state.get_mut())
                 .map_err(|e| BackendError::Other(Box::new(e)))?;
 
-            while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
-                handler.handle_event(self, ev)?;
+            loop {
+                while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
+                    handler.handle_event(self, ev)?;
+                }
+                if !nested::resume_input(
+                    self.state.get_mut(),
+                    &self.shared,
+                    &mut self.input_batch.borrow_mut(),
+                ) {
+                    break;
+                }
             }
             // Policy has now seen every queued set/unset_maximized; answer the
             // ones it dropped so no xdg client waits on a missing configure.
@@ -741,6 +758,14 @@ mod nested_input_tests {
             .split_once("    fn run(&mut self, handler:")
             .unwrap()
             .0;
-        assert!(callbacks.contains("WinitEvent::CloseRequested => {\n                            exit_requested.store(true, Ordering::SeqCst);"));
+        let close = callbacks
+            .split_once("WinitEvent::CloseRequested => {")
+            .unwrap()
+            .1;
+        assert!(
+            close
+                .trim_start()
+                .starts_with("exit_requested.store(true, Ordering::SeqCst);")
+        );
     }
 }

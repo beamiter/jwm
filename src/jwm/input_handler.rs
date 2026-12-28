@@ -6286,9 +6286,7 @@ impl Jwm {
             }
             // Escape → cancel (close overview, no focus change)
             if keysym == keys::KEY_Escape {
-                self.features.overview.deactivate();
-                backend.compositor_set_overview_mode(false, &[]);
-                let _ = backend.key_ops().ungrab_keyboard();
+                self.close_overview(backend);
                 return Ok(());
             }
             // Consume all other keys while overview is active

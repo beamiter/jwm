@@ -3716,6 +3716,102 @@ fn wayland_overview_skydome_is_static_scene_linear_and_premultiplied() {
 }
 
 #[test]
+fn wayland_overview_keeps_the_live_face_above_tabs_and_leaves_the_other_output_alone() {
+    use crate::backend::compositor_common::window_tabs::{Tab, TabGroup};
+    use smithay::backend::renderer::gles::ffi;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        for linear in [false, true] {
+            let mut c = super::WaylandCompositor::new(&gl, 640, 240, false).unwrap();
+            c.scene_linear_requested = linear;
+            c.sync_scene_linear_target(&gl);
+            c.active_opacity = 1.;
+            c.inactive_opacity = 1.;
+            c.inactive_dim = 1.;
+            c.inactive_desaturate = 0.;
+            c.border_enabled = false;
+            c.shadow_enabled = false;
+            c.window_animation_enabled = false;
+            c.edge_glow_enabled = false;
+            c.blur_enabled = false;
+            c.overview_enabled = true;
+            c.window_tabs_enabled = true;
+            c.set_window_groups(
+                [0., 320.]
+                    .map(|x| TabGroup {
+                        bar: [x, 0., 320., 22.],
+                        tabs: vec![
+                            Tab {
+                                title: "One".into(),
+                                active: true,
+                                window: 1,
+                            },
+                            Tab {
+                                title: "Two".into(),
+                                active: false,
+                                window: 2,
+                            },
+                        ],
+                    })
+                    .to_vec(),
+            );
+            c.tab_appears
+                .advance(std::time::Instant::now(), &c.window_groups, false);
+            let colors = [[232, 0, 0, 255], [0, 0, 232, 255], [0, 232, 0, 255]];
+            let textures = colors.map(|color| create_element_texture(&gl, 1, 1, &color));
+            // Blue exceeds the right and bottom edges of the framebuffer
+            // (a minimum-sized tile), but is visible only on the right head.
+            // Green really spans two heads. Its left portion must survive.
+            let scene = [
+                (1, 0, 22, 320, 218),
+                (2, 320, 22, 360, 248),
+                (3, 296, 160, 64, 48),
+            ];
+            for ((id, _, _, w, h), texture) in scene.into_iter().zip(textures) {
+                insert_opaque_test_window(&mut c, id, texture, w, h);
+            }
+            let draw = |c: &mut super::WaylandCompositor| {
+                c.force_full_redraw();
+                assert!(c.render_frame(&gl, &scene, Some(2), linear, linear, false, None, true));
+                let frame = read_fbo_frame(&gl, c.capture_readback_fbo().unwrap(), 640, 240);
+                move |x, y| frame_pixel(&frame, 640, 240, x, y)
+            };
+            let desktop = draw(&mut c);
+            assert_pixel(desktop(610, 120), colors[1], 2, "ordinary desktop");
+            c.set_overview_monitor(320, 0, 320, 240);
+            c.set_overview_mode(true, &[(2, 0., 0., 1., 1., true, "Blue".into())]);
+            c.overview_opacity = 1.;
+            let overview = draw(&mut c);
+            assert!(!c.composited_window_bounds.contains_key(&2));
+            assert!(overview(480, 120)[2] > 128, "blue live face");
+            assert!(
+                overview(610, 120)[2] < 110,
+                "no second client behind the prism"
+            );
+            assert_ne!(overview(370, 11), desktop(370, 11), "tabs below skydome");
+            assert_pixel(overview(50, 11), desktop(50, 11), 1, "neighbor tabs");
+            assert_pixel(overview(90, 120), colors[0], 2, "neighbor client");
+            assert_pixel(overview(308, 184), colors[2], 2, "spanning client");
+            c.set_overview_monitor(0, 0, 640, 240);
+            let full = draw(&mut c);
+            assert!(!c.composited_window_bounds.contains_key(&2));
+            assert!(full(320, 120)[2] > 128, "full canvas live face");
+            assert!(full(610, 120)[2] < 110, "no offscreen tile behind sky");
+            c.set_overview_mode(false, &[]);
+            c.overview_opacity = 0.;
+            assert_pixel(draw(&mut c)(610, 120), colors[1], 2, "desktop restored");
+            c.windows.clear();
+            gl.DeleteTextures(3, textures.as_ptr());
+            c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+            assert_eq!(gl.GetError(), ffi::NO_ERROR);
+        }
+    }
+}
+
+#[test]
 fn wayland_minimized_thumbnail_program_links() {
     let Some(h) = HeadlessGl::new(GlApi::Gles3) else {
         eprintln!("headless GL unavailable - skipping minimized thumbnail link test");

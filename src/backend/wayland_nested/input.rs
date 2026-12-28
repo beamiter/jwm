@@ -1,17 +1,19 @@
 //! Host events enter here after winit or X11 has translated them to Smithay
 //! events. Both hosts use the last submitted IME hit regions.
 
-use super::{Host, NestedOutput, SharedState, binding_mods};
+use super::{Host, InputBatch, NestedOutput, SharedState, binding_mods};
 use crate::backend::api::{BackendEvent, HitTarget, KeyOps, SystemUiOverlay};
 use crate::backend::common_define::{Mods, OutputId, WindowId};
 use crate::backend::error::BackendError;
 use crate::backend::scroll::ScrollMode;
+use crate::backend::wayland::input::{clear_pointer_focus, restore_pointer_focus};
 use crate::backend::wayland::state::JwmWaylandState;
 use crate::backend::wayland_dummy_ops::{
     SharedInputOps, SharedInputSnapshot, mirrors_key_release_to_wm,
 };
 use crate::backend::wayland_key_ops::{
-    BindingAwareKeyOps, UdevKeyOps, mods_from_smithay, pointer_button_detail, pointer_button_mask,
+    BindingAwareKeyOps, UdevKeyOps, desktop_key, filter_key_edge, mods_from_smithay,
+    pointer_button_detail, pointer_button_mask,
 };
 use crate::backend::wayland_scroll;
 use crate::sync_ext::MutexExt;
@@ -20,10 +22,9 @@ use smithay::backend::input::{
     KeyboardKeyEvent, Keycode, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::keyboard::{FilterResult, ModifiersState};
-use smithay::input::pointer::{self, ButtonEvent, MotionEvent};
-use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
-use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn input_ops(
@@ -41,10 +42,17 @@ pub(crate) fn input_ops(
             }
         }
     });
-    let mut keys = BindingAwareKeyOps::new(Box::new(UdevKeyOps::new()?), {
-        let shared = shared.clone();
-        move |bindings| shared.lock_safe().replace_key_bindings(bindings)
-    });
+    let mut keys = BindingAwareKeyOps::new(
+        Box::new(UdevKeyOps::new()?),
+        {
+            let shared = shared.clone();
+            move |bindings| shared.lock_safe().replace_key_bindings(bindings)
+        },
+        {
+            let shared = shared.clone();
+            move |active| shared.lock_safe().keyboard_grab_active = active
+        },
+    );
     // Match policy's unmodified symbols, including non-Latin layouts.
     let mut s = shared.lock_safe();
     for keycode in u8::MIN..=u8::MAX {
@@ -174,6 +182,15 @@ impl Host {
 }
 
 impl SharedState {
+    fn wm_owns_keyboard(&self) -> bool {
+        self.keyboard_grab_active || self.system_ui_grab_active
+    }
+
+    /// Virtual keyboards dispatch directly to the seat inside calloop.
+    pub(crate) fn blocks_virtual_input(&self) -> bool {
+        self.wm_owns_keyboard() || !self.wm_pointer_buttons.is_empty()
+    }
+
     fn scroll_mode(&self, state: &JwmWaylandState) -> ScrollMode {
         if state.session_locked {
             ScrollMode::Locked(state.session_lock_epoch)
@@ -186,27 +203,17 @@ impl SharedState {
 
     fn filter_key(
         &mut self,
-        keycode: u8,
+        keycode: u32,
         pressed: bool,
         modifiers: &ModifiersState,
     ) -> FilterResult<()> {
         let mods = mods_from_smithay(modifiers);
         self.mods_state = mods.bits();
-        let suppressed = if !pressed {
-            self.suppressed_keycodes.remove(&keycode) || self.system_ui_grab_active
-        } else if self.system_ui_grab_active
-            || self.suppresses_key_binding(keycode, binding_mods(mods))
-        {
-            self.suppressed_keycodes.insert(keycode);
-            true
-        } else {
-            false
-        };
-        if suppressed {
-            FilterResult::Intercept(())
-        } else {
-            FilterResult::Forward
-        }
+        let claim = self.wm_owns_keyboard()
+            || (pressed
+                && u8::try_from(keycode)
+                    .is_ok_and(|code| self.suppresses_key_binding(code, binding_mods(mods))));
+        filter_key_edge(&mut self.suppressed_keycodes, keycode, pressed, claim)
     }
 }
 
@@ -261,10 +268,8 @@ fn set_modal(
             let held: Vec<_> = kbd.pressed_keys().into_iter().collect();
             let mut s = shared.lock_safe();
             s.keyboard_restore = kbd.current_focus().map(|focus| focus.downgrade());
-            s.suppressed_keycodes.extend(
-                held.iter()
-                    .filter_map(|code| u8::try_from(u32::from(*code)).ok()),
-            );
+            s.suppressed_keycodes
+                .extend(held.iter().copied().map(u32::from));
             drop(s);
             kbd.retire_forwarded_keys(&held);
             kbd.unset_grab(state);
@@ -290,95 +295,6 @@ fn set_modal(
     state.request_client_flush();
 }
 
-/// Clear a grab without restoring its previous pending focus. Smithay's
-/// public unset_grab restores that focus and can send an old client motion.
-/// A following None motion removes this synchronous fence without restoring focus.
-struct FocusFence(pointer::GrabStartData<JwmWaylandState>);
-
-macro_rules! fence_events {
-    ($($name:ident($event:ident);)*) => {$(
-        fn $name(&mut self, _: &mut JwmWaylandState, _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>, _: &pointer::$event) {}
-    )*};
-}
-
-impl pointer::PointerGrab<JwmWaylandState> for FocusFence {
-    fn motion(
-        &mut self,
-        state: &mut JwmWaylandState,
-        handle: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
-        _: Option<(WlSurface, Point<f64, Logical>)>,
-        event: &MotionEvent,
-    ) {
-        handle.motion(state, None, event);
-        handle.unset_grab(self, state, event.serial, event.time, false);
-    }
-    fn relative_motion(
-        &mut self,
-        _: &mut JwmWaylandState,
-        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
-        _: Option<(WlSurface, Point<f64, Logical>)>,
-        _: &pointer::RelativeMotionEvent,
-    ) {
-    }
-    fn axis(
-        &mut self,
-        _: &mut JwmWaylandState,
-        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
-        _: pointer::AxisFrame,
-    ) {
-    }
-    fn frame(
-        &mut self,
-        _: &mut JwmWaylandState,
-        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
-    ) {
-    }
-    fence_events! {
-        button(ButtonEvent);
-        gesture_swipe_begin(GestureSwipeBeginEvent);
-        gesture_swipe_update(GestureSwipeUpdateEvent);
-        gesture_swipe_end(GestureSwipeEndEvent);
-        gesture_pinch_begin(GesturePinchBeginEvent);
-        gesture_pinch_update(GesturePinchUpdateEvent);
-        gesture_pinch_end(GesturePinchEndEvent);
-        gesture_hold_begin(GestureHoldBeginEvent);
-        gesture_hold_end(GestureHoldEndEvent);
-    }
-    fn start_data(&self) -> &pointer::GrabStartData<JwmWaylandState> {
-        &self.0
-    }
-    fn unset(&mut self, _: &mut JwmWaylandState) {}
-}
-
-fn clear_pointer_focus(
-    state: &mut JwmWaylandState,
-    pointer: &pointer::PointerHandle<JwmWaylandState>,
-) {
-    let location = state.pointer_location;
-    let event = MotionEvent {
-        location,
-        serial: SERIAL_COUNTER.next_serial(),
-        time: InputTime::from_millis(0),
-    };
-    if !pointer.is_grabbed() {
-        wayland_scroll::motion(pointer, state, None, &event);
-        return;
-    }
-    pointer.set_grab(
-        state,
-        FocusFence(pointer::GrabStartData {
-            focus: None,
-            button: 0,
-            location,
-        }),
-        SERIAL_COUNTER.next_serial(),
-        pointer::Focus::Clear,
-    );
-    // Focus::Clear changes focus directly. Dispatch one motion through the
-    // temporary grab so it can remove itself without restoring that focus.
-    pointer.motion(state, None, &event);
-}
-
 /// Retire client holds before a modal or lock changes their owner. Physical
 /// releases remain suppressed until they arrive, even if the modal has closed.
 fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedState>) {
@@ -389,7 +305,16 @@ fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedSta
         s.pointer_lock_epoch = epoch;
         let modal = s.system_ui_grab_active && !state.session_locked;
         let opened = modal && !s.pointer_modal_active;
+        let closed = s.pointer_modal_active && !modal && s.focused;
         s.pointer_modal_active = modal;
+        if closed && !epoch_changed && !state.session_locked {
+            drop(s);
+            if let Some(pointer) = state.seat.get_pointer() {
+                restore_pointer_focus(state, &pointer);
+                pointer.frame(state);
+            }
+            return;
+        }
         if !opened && !epoch_changed {
             return;
         }
@@ -469,18 +394,14 @@ fn policy_pointer_event(
 fn pointer_event(
     state: &mut JwmWaylandState,
     shared: &Mutex<SharedState>,
-    location: Point<f64, Logical>,
-    output: Option<OutputId>,
+    mut location: Point<f64, Logical>,
+    mut output: Option<OutputId>,
     time: InputTime,
     button: Option<(u32, ButtonState)>,
     mods: u16,
 ) -> Option<BackendEvent> {
-    if button.is_none() {
-        state.pointer_location = location;
-        state.needs_redraw = true;
-    }
     reconcile_pointer_owner(state, shared);
-    let (modal, swallowed_release) = {
+    let (modal, swallowed_release, dragging) = {
         let mut s = shared.lock_safe();
         if let Some((code, button_state)) = button {
             match button_state {
@@ -502,8 +423,22 @@ fn pointer_event(
             Some((code, ButtonState::Released)) => s.modal_pressed_buttons.remove(&code),
             _ => false,
         };
-        (modal, swallowed)
+        (modal, swallowed, !s.wm_pointer_buttons.is_empty())
     };
+    if button.is_none() {
+        if !modal
+            && !dragging
+            && let Some(pointer) = state.seat.get_pointer()
+        {
+            location = state.constrain_pointer_location(state.pointer_location, location, &pointer);
+        }
+        let mut s = shared.lock_safe();
+        s.pointer_x = location.x;
+        s.pointer_y = location.y;
+        output = s.output_at(location.x as i32, location.y as i32);
+        state.pointer_location = location;
+        state.needs_redraw = true;
+    }
     if modal {
         return Some(policy_pointer_event(
             location, output, time, button, mods, None,
@@ -512,7 +447,9 @@ fn pointer_event(
     if swallowed_release {
         return None;
     }
-    state.update_popup_grab_for_pointer(location, button.map(|(_, state)| state));
+    if !dragging {
+        state.update_popup_grab_for_pointer(location, button.map(|(_, state)| state));
+    }
 
     let under = state.seat_hit(location);
     let hit = under.window;
@@ -521,7 +458,12 @@ fn pointer_event(
         if !state.session_locked
             && !state.point_in_monitor_shade(location)
             && state.popup_grab_toplevel.is_none()
-            && hit.is_some_and(|window| !state.layer_surfaces.contains_key(&window))
+            && !popup_hit
+            && hit.is_some_and(|window| {
+                !state.layer_surfaces.contains_key(&window)
+                    && !state.x11_surfaces.get(&window).is_some_and(|x| x.is_override_redirect())
+                    && !state.ime_pointer_target(location, Some(window), None).captured
+            })
             && state.seat.get_pointer().is_none_or(|pointer| !pointer.is_grabbed())
             && crate::config::CONFIG.load().claims_client_button(pointer_button_detail(code),mods));
     // The handle can span a compositor-drawn border with no surface under
@@ -548,6 +490,14 @@ fn pointer_event(
             && s.client_pressed_buttons.is_empty();
         if starting {
             s.wm_pointer_target = hit;
+        } else if !s.wm_pointer_buttons.is_empty()
+            && let Some((code, ButtonState::Pressed)) = button
+        {
+            // Releasing an extra button must not finish the original grab.
+            if !s.wm_pointer_buttons.contains(&code) {
+                s.modal_pressed_buttons.insert(code);
+            }
+            return None;
         }
         let target = (starting || !s.wm_pointer_buttons.is_empty()).then_some(s.wm_pointer_target);
         if target.is_some() {
@@ -568,7 +518,11 @@ fn pointer_event(
     };
     if let Some(window) = wm_target {
         if let Some(pointer) = state.seat.get_pointer() {
-            clear_pointer_focus(state, &pointer);
+            if matches!(button, Some((_, ButtonState::Released))) {
+                restore_pointer_focus(state, &pointer);
+            } else {
+                clear_pointer_focus(state, &pointer);
+            }
             pointer.frame(state);
         }
         return Some(policy_pointer_event(
@@ -644,47 +598,32 @@ fn keyboard_input(
         }
         return;
     }
-    let Some(kbd) = state.seat.get_keyboard() else {
-        return;
-    };
-    let mut client_owns_keyboard = false;
-    if !shared.lock_safe().system_ui_grab_active {
-        if let Some(surface) = state.exclusive_keyboard_layer() {
-            state.focus_keyboard_layer(surface, serial);
-            client_owns_keyboard = true;
-        } else {
-            if kbd.current_focus().is_none() {
-                state.focus_pointer_target(state.pointer_location, serial, false);
-            }
-            client_owns_keyboard = state.seat.keyboard_shortcuts_inhibited();
-        }
-    }
-
     let pressed = key_state == KeyState::Pressed;
-    let code = u8::try_from(u32::from(keycode)).unwrap_or(0);
-    state.keyboard_input_for_popup(
+    let grabbed = shared.lock_safe().wm_owns_keyboard();
+    let (mods, policy) = desktop_key(
+        state,
         keycode,
         key_state,
         serial,
         time,
-        |_, modifiers, _| match shared.lock() {
-            Ok(_) if client_owns_keyboard && pressed => FilterResult::Forward,
-            Ok(mut s) => s.filter_key(code, pressed, modifiers),
-            Err(_) => FilterResult::Forward,
+        grabbed,
+        |modifiers| {
+            shared
+                .lock_safe()
+                .filter_key(u32::from(keycode), pressed, modifiers)
         },
     );
-
-    shared.lock_safe().mods_state = mods_from_smithay(&kbd.modifier_state()).bits();
-    if client_owns_keyboard {
+    let mirror_releases = {
+        let mut s = shared.lock_safe();
+        s.mods_state = mods;
+        grabbed || !s.wm_pointer_buttons.is_empty()
+    };
+    let Ok(code) = u8::try_from(u32::from(keycode)) else {
+        return;
+    };
+    if !policy {
         return;
     }
-    let (system_ui_grab_active, mods) = {
-        let s = shared.lock_safe();
-        (
-            s.system_ui_grab_active || !s.wm_pointer_buttons.is_empty(),
-            s.mods_state,
-        )
-    };
     if pressed {
         state
             .pending_events
@@ -696,7 +635,7 @@ fn keyboard_input(
                 time: time.millis(),
                 repeat: false,
             });
-    } else if mirrors_key_release_to_wm(pressed, system_ui_grab_active) {
+    } else if mirrors_key_release_to_wm(pressed, mirror_releases) {
         state
             .pending_events
             .lock_safe()
@@ -712,6 +651,53 @@ pub(crate) fn process_input<B: InputBackend>(
     event: InputEvent<B>,
     state: &mut JwmWaylandState,
     shared: &Mutex<SharedState>,
+    batch: &mut InputBatch<B>,
+) {
+    if let Some(sample) = batch.receive(state, event) {
+        dispatch_input(sample.event, state, shared);
+        state.request_client_flush();
+    }
+}
+
+pub(crate) fn resume_input<B: InputBackend>(
+    state: &mut JwmWaylandState,
+    shared: &Mutex<SharedState>,
+    batch: &mut InputBatch<B>,
+) -> bool {
+    let Some(sample) = batch.resume() else {
+        return false;
+    };
+    if sample.stale(state) {
+        reconcile_pointer_owner(state, shared);
+        match sample.event {
+            InputEvent::Keyboard { event } if event.state() == KeyState::Released => {
+                let mods = crate::backend::wayland_key_ops::retire_key(
+                    state,
+                    event.key_code(),
+                    event.time(),
+                );
+                let mut s = shared.lock_safe();
+                s.mods_state = mods;
+                s.suppressed_keycodes.remove(&u32::from(event.key_code()));
+            }
+            InputEvent::PointerButton { event } if event.state() == ButtonState::Released => {
+                let mut s = shared.lock_safe();
+                s.pointer_buttons &= !pointer_button_mask(event.button_code());
+                s.modal_pressed_buttons.remove(&event.button_code());
+            }
+            _ => {}
+        }
+    } else {
+        dispatch_input(sample.event, state, shared);
+    }
+    state.request_client_flush();
+    true
+}
+
+fn dispatch_input<B: InputBackend>(
+    event: InputEvent<B>,
+    state: &mut JwmWaylandState,
+    shared: &Mutex<SharedState>,
 ) {
     crate::backend::wayland_udev::remote_keyboard::revoke(
         state,
@@ -721,29 +707,20 @@ pub(crate) fn process_input<B: InputBackend>(
         InputEvent::PointerMotion { event, .. } => {
             let delta = event.delta();
             let time = event.time();
-            let (location, output) = {
-                let mut s = shared.lock_safe();
-                s.pointer_x += delta.x;
-                s.pointer_y += delta.y;
-                let output = s.output_at(s.pointer_x as i32, s.pointer_y as i32);
-                ((s.pointer_x, s.pointer_y).into(), output)
+            let location = {
+                let s = shared.lock_safe();
+                (s.pointer_x + delta.x, s.pointer_y + delta.y).into()
             };
-            pointer_event(state, shared, location, output, time, None, 0)
+            pointer_event(state, shared, location, None, time, None, 0)
         }
         InputEvent::PointerMotionAbsolute { event, .. } => {
             let time = event.time();
-            let (location, output) = {
-                let mut s = shared.lock_safe();
-                let (size, output) = match s.output {
-                    Some(o) => ((o.width.max(1), o.height.max(1)), Some(NestedOutput::ID)),
-                    None => ((1280, 720), None),
-                };
-                let pos = event.position_transformed(size.into());
-                s.pointer_x = pos.x;
-                s.pointer_y = pos.y;
-                ((s.pointer_x, s.pointer_y).into(), output)
+            let size = match shared.lock_safe().output {
+                Some(o) => (o.width.max(1), o.height.max(1)),
+                None => (1280, 720),
             };
-            pointer_event(state, shared, location, output, time, None, 0)
+            let pos = event.position_transformed(size.into());
+            pointer_event(state, shared, (pos.x, pos.y).into(), None, time, None, 0)
         }
         InputEvent::PointerButton { event, .. } => {
             let time = event.time();
@@ -794,6 +771,7 @@ pub(crate) fn process_input<B: InputBackend>(
 mod nested_input_tests {
     use super::*;
     use crate::backend::common_define::{KeySym, Mods};
+    use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 
     struct ModalApp {
         app: crate::backend::wayland_udev::image_copy_capture::authority_tests::App,
@@ -843,6 +821,53 @@ mod nested_input_tests {
                 .map(|event| (event.sender, event.opcode, event.args))
                 .collect()
         }
+    }
+
+    #[test]
+    fn nested_pointer_lock_yields_only_while_the_panel_owns_motion() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        shared.lock_safe().focused = true;
+        let mut app = ModalApp::new(&mut server);
+        let motion = |state: &mut JwmWaylandState, x| {
+            pointer_event(
+                state,
+                &shared,
+                (x, 10.).into(),
+                None,
+                InputTime::now(),
+                None,
+                0,
+            )
+            .unwrap()
+        };
+        motion(&mut server.state, 10.);
+        let manager = app.app.client.bind("zwp_pointer_constraints_v1", 1);
+        let locked = app.app.client.new_id();
+        app.app
+            .client
+            .request(manager, 1, &[locked, app.app.surface, app.pointer, 0, 2]);
+        server.roundtrip();
+        let assert_position = |state: &JwmWaylandState, event, expected| {
+            assert!(
+                matches!(event, BackendEvent::MotionNotify { root_x, .. } if root_x == expected)
+            );
+            assert_eq!(state.pointer_location.x, expected);
+            assert_eq!(shared.lock_safe().pointer_x, expected);
+        };
+        let event = motion(&mut server.state, 25.);
+        assert_position(&server.state, event, 10.);
+        set_system_ui(
+            &mut server.state,
+            &shared,
+            Some(&SystemUiOverlay::default()),
+        );
+        let event = motion(&mut server.state, 40.);
+        assert_position(&server.state, event, 40.);
+        set_system_ui(&mut server.state, &shared, None);
+        let event = motion(&mut server.state, 60.);
+        assert_position(&server.state, event, 40.);
     }
 
     #[test]
@@ -911,6 +936,7 @@ mod nested_input_tests {
         assert!(
             matches!(pressed,BackendEvent::ButtonPress {target:HitTarget::Surface(win),..} if win==app.app.window)
         );
+        assert!(shared.lock_safe().blocks_virtual_input());
         let motion = pointer_event(
             &mut server.state,
             &shared,
@@ -940,6 +966,7 @@ mod nested_input_tests {
         assert!(app.input_events(&mut server).is_empty());
         assert!(shared.lock_safe().wm_pointer_buttons.is_empty());
         assert!(shared.lock_safe().wm_pointer_target.is_none());
+        assert!(!shared.lock_safe().blocks_virtual_input());
         for state in [ButtonState::Pressed, ButtonState::Released] {
             pointer_event(
                 &mut server.state,
@@ -970,8 +997,16 @@ mod nested_input_tests {
             let mut s = shared.lock_safe();
             s.wm_pointer_buttons.insert(272);
             s.wm_pointer_target = Some(app.app.window);
-            s.suppressed_keycodes.insert(50);
+            s.keyboard_grab_active = true;
         }
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(50),
+            KeyState::Pressed,
+            InputTime::from_millis(18),
+        );
+        shared.lock_safe().keyboard_grab_active = false;
         keyboard_input(
             &mut server.state,
             &shared,
@@ -1078,6 +1113,51 @@ mod nested_input_tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn keyboard_only_grab_pairs_unbound_keys_without_changing_pointer_or_client_focus() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        shared.lock_safe().focused = true;
+        let (_, keys) = input_ops(&shared).unwrap();
+        let root = WindowId::from_raw(0);
+        keys.replace_key_grabs(root, &[]).unwrap();
+        let mut app = ModalApp::new(&mut server);
+        let mut edge = |server: &mut Server, key, state| {
+            keyboard_input(
+                &mut server.state,
+                &shared,
+                Keycode::new(key),
+                state,
+                InputTime::now(),
+            );
+            app.input_events(server)
+                .into_iter()
+                .filter(|(id, opcode, _)| *id == app.keyboard && *opcode == 3)
+                .map(|(_, _, args)| (args[2], args[3]))
+                .collect::<Vec<_>>()
+        };
+        let keyboard = server.state.seat.get_keyboard().unwrap();
+        let original = keyboard.current_focus();
+        assert_eq!(edge(&mut server, 38, KeyState::Pressed), [(30, 1)]);
+        keys.grab_keyboard(root).unwrap();
+        assert!(shared.lock_safe().blocks_virtual_input());
+        assert_eq!(edge(&mut server, 38, KeyState::Released), [(30, 0)]);
+        assert!(!shared.lock_safe().system_ui_grab_active);
+        server.state.pending_events.lock_safe().clear();
+        assert!(edge(&mut server, 9, KeyState::Pressed).is_empty());
+        assert!(matches!(
+            server.state.pending_events.lock_safe().pop_front(),
+            Some(BackendEvent::KeyPress { keycode: 9, .. })
+        ));
+        keys.ungrab_keyboard().unwrap();
+        assert!(!shared.lock_safe().blocks_virtual_input());
+        assert!(edge(&mut server, 9, KeyState::Released).is_empty());
+        assert_eq!(keyboard.current_focus(), original);
+        assert_eq!(edge(&mut server, 9, KeyState::Pressed), [(1, 1)]);
+        assert_eq!(edge(&mut server, 9, KeyState::Released), [(1, 0)]);
     }
 
     #[test]

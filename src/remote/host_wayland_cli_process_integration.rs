@@ -153,7 +153,7 @@ struct CliFixture {
     readback_samples: [[u8; 4]; 3],
     presentations: u64,
     entered: bool,
-    suppressed: std::collections::HashSet<u8>,
+    suppressed: std::collections::HashSet<u32>,
     viewer_started: Option<Instant>,
     duration: Option<u16>,
     binary: PathBuf,
