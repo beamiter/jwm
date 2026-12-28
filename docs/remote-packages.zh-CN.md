@@ -24,7 +24,7 @@ python3 -I "$work/desktop/install-remote-desktop.py"
 ```
 
 - 新增一台被控电脑，控制端有空闲的手机自动连接入口时可以按 **Ctrl+J → Quick invite…**。新电脑复制邀请码，在主面板按 **Ctrl+V**。也可以在控制端按 **Ctrl+J → Invite a new desktop…**，在新电脑按 **Ctrl+J → Join as a desktop…**，先试 **Share one session…**。加密邀请和密码请分开传递。
-- 按 **Ctrl+D** 统一管理连接、手机浏览器权限和唤醒目标。使用电脑声音时，被控端需要 `parec`，桌面控制端需要 `paplay`。在 Ubuntu 上可从 `pulseaudio-utils` 安装。
+- 按 **Ctrl+D** 统一管理连接、手机浏览器权限和唤醒目标。使用电脑声音时，被控端需要 `pactl` 和 `parec`，桌面控制端需要 `paplay`。在 Ubuntu 上可从 `pulseaudio-utils` 安装。
 - 要换控制端，在旧机按 **Ctrl+B**，在新机按 **Ctrl+R**。只转移一台连接可选 **Ctrl+J → Back up one connection…**。
 - 手机控制电脑，在电脑按 **Ctrl+P → Test phone relay…**。检查通过后选择 **Internet relay**，核对权限，扫码后收藏手机浏览器的连接页面。已有配对用原方式启动一次后，可用 **Reopen**。
 - 按 **F5** 检查电脑状态，**F2** 诊断一台电脑，**Ctrl+Enter** 临时只读，**F1** 查看快捷键。

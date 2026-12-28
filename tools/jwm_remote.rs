@@ -437,7 +437,7 @@ enum Command {
         #[arg(long, requires = "relay", conflicts_with = "listen", value_name = "IP[:PORT]", value_parser = jwm::remote::lan::address)]
         lan_listen: Option<std::net::SocketAddrV4>,
 
-        /// Offer all system output (including calls) when the viewer requests audio. Requires parec.
+        /// Share the default output (including calls) on request. Requires pactl and parec.
         #[arg(long, conflicts_with_all = ["window", "wayland_select"])]
         allow_audio: bool,
 

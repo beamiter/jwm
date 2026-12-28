@@ -599,11 +599,9 @@ fn stream_audio(
     grant: &Services,
 ) -> RemoteResult<()> {
     let mut block = [0; audio::BLOCK];
-    let source = audio::Monitor::start().and_then(|mut source| {
-        source.read(
-            || grant.active() && !stream.sock.stop.load(Ordering::Acquire),
-            &mut block,
-        )?;
+    let active = || grant.active() && !stream.sock.stop.load(Ordering::Acquire);
+    let source = audio::Monitor::start_while(active).and_then(|mut source| {
+        source.read(active, &mut block)?;
         Ok(source)
     });
     let Ok(mut source) = source else {

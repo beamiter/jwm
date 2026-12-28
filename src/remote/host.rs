@@ -5355,8 +5355,10 @@ fn send_desktop_audio(
             if !active() {
                 return;
             }
-            let Ok(mut source) = super::audio::Monitor::start() else {
-                eprintln!("jwm-remote: desktop sound unavailable; check parec");
+            let Ok(mut source) = super::audio::Monitor::start_while(active) else {
+                if active() {
+                    eprintln!("jwm-remote: desktop sound unavailable; check the default output, pactl and parec");
+                }
                 return;
             };
             let mut block = [0; super::audio::BLOCK];

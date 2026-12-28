@@ -119,8 +119,13 @@ jwm-remote connect 127.0.0.1:48221 \
   给 `connect` 加 `--audio`。双方都开启后，首帧显示并确认才开始传送声音。
 
 两端需要 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务。被控端使用
-`parec`，控制端使用 `paplay`。看到 `desktop did not allow system sound`
-时，检查被控端本次共享是否允许声音。停止共享后再次连接需要重新授权。
+`pactl` 和 `parec`，桌面控制端使用 `paplay`。请在开始共享声音前选好默认输出。
+桌面和手机都使用启动收听时的输出。更换设备后，请重新开始声音会话。
+
+看到 `desktop did not allow system sound` 时，检查被控端本次共享是否允许声音。
+如果已允许但没有声音，在被控端检查 `pactl get-default-sink` 和
+`pactl --format=json list sinks`。默认输出应有对应的 `monitor_source`。
+无法确认时，声音保持关闭，画面可继续使用。重新共享需要再次授权。
 
 网络拥塞或查看器短时卡顿时，如果发送通道正忙，被控端会跳过尚未开始发送的
 20 毫秒音频块。声音可能短暂中断，恢复后继续发送新声音。已经开始发送的

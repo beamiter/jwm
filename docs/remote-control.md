@@ -624,8 +624,8 @@ flags with `phone --allow-input`.
   The limit is 64 MiB per file. Each session can publish up to 64 files
   and upload up to 256 MiB, including data sent before cancellation.
   Keep the transfer tab open. A name collision cannot overwrite a file.
-- **会话 → 电脑声音** requires `--allow-audio` and a PulseAudio-compatible
-  output monitor with `parec`. System output includes other apps and calls.
+- **会话 → 电脑声音** requires `--allow-audio`, `pactl`, `parec` and a
+  PulseAudio-compatible output monitor. System output includes other apps and calls.
   One listener at a time. Playback stops when the page is hidden.
 - **设备** can wake a registered computer on this desktop's LAN with
   `--allow-wake`. Use **Ctrl+D → Add a wake target…** or
@@ -833,8 +833,13 @@ jwm-remote host --relay office --lan-listen 192.168.1.50 --allow-audio
 jwm-remote connect --relay office --prefer-lan 192.168.1.50 --audio --reconnect-attempts 2
 ```
 
-Sound requires a desktop host with `parec` and a viewer
-with `paplay`. The output monitor includes sounds from other applications.
+Sound requires `pactl` and `parec` on the host and `paplay` on a desktop
+viewer. Before listening, select the desired default output on the host.
+It includes sounds from other applications and calls. Both desktop and
+phone sessions use `pactl get-default-sink` and `pactl --format=json list sinks`
+to identify that output's monitor when audio starts. If the lookup fails
+or the monitor is ambiguous, audio stays off. The desktop remains usable.
+Start a new sound session after changing outputs.
 The optional Hello flag 0x10 negotiates 20 ms blocks of 24 kHz mono
 signed 16-bit little-endian PCM (record kind 55) after first frame
 confirmation. With sound off the legacy Hello is unchanged. Older hosts

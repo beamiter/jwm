@@ -292,7 +292,7 @@
         next += buffer.duration;
       }
     } catch {
-      if (owner.audio === controller) stopSound(owner, "无法播放，请检查电脑的音频输出和 parec");
+      if (owner.audio === controller) stopSound(owner, "无法播放，请检查电脑的默认输出、pactl 和 parec");
     } finally {
       clearTimeout(timer);
     }

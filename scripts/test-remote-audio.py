@@ -89,6 +89,13 @@ def exercise(args, work):
             if allow and request:
                 wait_for('sound after frame confirmation', lambda: 'sending desktop sound' in log(host_name),
                          host, client, tone)
+                # Check the actual capture route before starting the independent
+                # playback verifier. Some servers map @DEFAULT_MONITOR@ to the
+                # first sink (the silent receiver) even after a default change.
+                monitors = [row.split()[0] for row in pactl('list', 'short', 'sources').splitlines()
+                            if row.split()[1] == 'jwm-private.monitor']
+                capture = [row.split()[1] for row in pactl('list', 'short', 'source-outputs').splitlines()]
+                assert len(monitors) == 1 and capture == monitors, (monitors, capture)
                 data = work / 'received.pcm'
                 with data.open('wb') as pcm:
                     record = spawn('record', 'parec', '--device=jwm-received.monitor', '--rate=24000',

@@ -127,7 +127,7 @@ jwm-remote ssh user@desktop --receive-clipboard
 | --- | --- | --- |
 | 同网段优先直连 | **LAN + relay**，选择私有 IPv4 地址 | **Network route → Prefer LAN…**，填入被控端刚选的地址。端口默认 TCP 48221 |
 | 复制文字、图片或文件 | **Clipboard…**，选择内容和传输方向 | **Clipboard…**，选择相应范围和方向。文件需两边都允许 |
-| 听电脑的系统输出 | 开启 **System sound**，需要 `parec` | **Connect with options… → Sound**，需要 `paplay`。声音可能包含其他应用和通话 |
+| 听电脑的系统输出 | 开启 **System sound**，需要 `pactl` 和 `parec` | **Connect with options… → Sound**，需要 `paplay`。声音可能包含其他应用和通话 |
 | 传输中断后自动重试 | 确认共享在断开后仍可使用 | **Connect with options… → Automatic recovery**，本次最多重试两次，也可以和声音一起选 |
 
 选择直连优先后，控制端仅在匹配的私有子网上尝试直连。无法建立 TCP 连接时自动改用中继。两条路径都要通过原有桌面密钥验证。验证失败不会换一条路径绕过。已连接时不主动切换，启用自动恢复后，允许重连的网络中断会重新选择路径并验证身份。单次共享结束后需重新发起。声音请求和自动重试只对本次连接有效，局域网偏好仅保存在当前控制端。
