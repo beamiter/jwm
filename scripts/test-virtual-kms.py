@@ -153,12 +153,18 @@ class Console:
     def capture(self, label, head):
         dest = self.out / (label + HEAD_SUFFIX[head] + ".ppm")
         device, index = (("gpu", "aux", "vga")[head], 0) if self.multi_gpu else ("gpu", head)
-        # Acknowledging the click can precede popup scanout or the end of
-        # the sharing notice's fade. Keep the last image even on timeout.
+        # The guest can report a click before the next cursor or popup
+        # reaches scanout. Keep the last image even on timeout.
         portrait = label == "remote_portrait_unplugged"
-        wait = portrait or label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
-                                     "pair_menu_edge", "pair_menu_back", "pair_dismissed",
-                                     "pair_zoom_125", "pair_zoom_200")
+        scaled_click = None
+        if label in ("remote_scaled_125_unplugged", "remote_scaled_200_unplugged"):
+            key = label.removesuffix("_unplugged")
+            scaled_click = desktop_click(
+                lambda name: json.loads((self.out / (name + ".json")).read_text()), key, list(PRIMARY))
+        overlay = label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
+                            "pair_menu_edge", "pair_menu_back", "pair_dismissed",
+                            "pair_zoom_125", "pair_zoom_200")
+        wait = portrait or scaled_click is not None or overlay
         until = time.monotonic() + 3
         while True:
             self.command("screendump", filename=str(dest), device=device, head=index)
@@ -167,6 +173,8 @@ class Console:
                     try:
                         if portrait:
                             validate_portrait_scanout(frame)
+                        elif scaled_click is not None:
+                            validate_scaled_scanout(frame, key, scaled_click)
                         else:
                             validate_pair_overlay(frame.convert("RGB"), label.removeprefix("pair_"))
                     except RuntimeError:
@@ -813,6 +821,13 @@ def validate_portrait_desktop(read, dest):
     return dict(source=[768, 1024], remote=point, cursor=True)
 
 
+def validate_scaled_scanout(frame, key, point):
+    require(frame.size == PRIMARY, f"wrong {key} scanout size {frame.size}")
+    x, y = map(round, point)
+    cursor = frame.convert("RGB").crop((x - 80, y - 80, x + 80, y + 80))
+    validate_cursor(cursor, key, (80, 80), background=BLUE)
+
+
 def validate_scaled_desktop(read, dest, ratio):
     key = f"remote_scaled_{ratio}"
     remote = desktop_click(read, key, list(PRIMARY))
@@ -822,10 +837,8 @@ def validate_scaled_desktop(read, dest, ratio):
     require(abs(local[0] - 704) < 1 and abs(local[1] - 576) < 1, f"{key} local reference {local}")
     require(max(abs(a - b) for a, b in zip(local, remote)) <= 1.5,
             f"{key} local {local} and remote {remote} point to different pixels")
-    x, y = map(round, remote)
     with Image.open(dest / (key + "_unplugged.png")) as frame:
-        cursor = frame.convert("RGB").crop((x - 80, y - 80, x + 80, y + 80))
-        validate_cursor(cursor, key, (80, 80), background=BLUE)
+        validate_scaled_scanout(frame, key, remote)
     return dict(scale_percent=ratio, source=list(PRIMARY), local=local, remote=remote, cursor=True)
 
 

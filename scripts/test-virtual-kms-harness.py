@@ -418,6 +418,43 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing cursor"):
                 check()
 
+    def test_scaled_capture_waits_for_click_scanout_and_preserves_a_stale_timeout(self):
+        before = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+        before.paste("white", (559, 379, 571, 400))
+        after = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+        after.paste("white", (704, 576, 716, 597))
+        for ratio in (125, 200):
+            for timeout in (False, True):
+                with self.subTest(ratio=ratio, timeout=timeout), tempfile.TemporaryDirectory() as tmp:
+                    console = object.__new__(KMS.Console)
+                    console.out = Path(tmp)
+                    console.multi_gpu = False
+                    key = f"remote_scaled_{ratio}"
+                    data = {
+                        key: KMS.BLUE,
+                        key + "_events": [["motion", "704", "576"]] + self.remote_edges("button", 272),
+                        key + "_frame": dict(source_dimensions=list(KMS.PRIMARY), drawn_acks=1),
+                        f"remote_local_{ratio}_events": [["motion", "704", "576"]],
+                    }
+                    for name, item in data.items():
+                        KMS.save(console.out / (name + ".json"), item)
+                    frames = iter((before, before if timeout else after))
+
+                    def command(name, filename, **kwargs):
+                        self.assertEqual(name, "screendump")
+                        next(frames).save(filename)
+
+                    console.command = command
+                    with mock.patch.object(KMS, "time") as clock:
+                        clock.monotonic.side_effect = (0, 0, 3 if timeout else .08)
+                        console.capture(key + "_unplugged", 0)
+                        clock.sleep.assert_called_once()
+                    if timeout:
+                        with self.assertRaisesRegex(RuntimeError, "missing cursor"):
+                            KMS.validate_scaled_desktop(data.__getitem__, console.out, ratio)
+                    else:
+                        self.assertTrue(KMS.validate_scaled_desktop(data.__getitem__, console.out, ratio)["cursor"])
+
     def test_combined_desktop_rejects_an_artificial_gap_and_an_edge_clamped_click(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
