@@ -77,6 +77,9 @@ impl Desktop {
         if areas.is_empty() || areas.len() > super::source_session::MAX_GRANTED_SOURCES {
             return Err("invalid Wayland desktop selection".into());
         }
+        // Choose one coordinate system before deriving any source, input,
+        // cursor or file-drop rectangles. Never change it during a grant.
+        wire.prepare_layout(areas);
         let plans = areas
             .iter()
             .map(|area| Plan::new(area.clone(), wire.monitors()))

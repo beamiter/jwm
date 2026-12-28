@@ -19,7 +19,7 @@ use super::super::{
 };
 use crate::remote_desktop_protocol::{
     CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT,
-    MAX_OUTPUTS, WATCH_VERSION,
+    MAX_OUTPUTS, PIXEL_LAYOUT_VERSION, WATCH_VERSION,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
@@ -66,6 +66,8 @@ struct State {
     shm: Option<wl_shm::WlShm>,
     manager: Option<ExtImageCopyCaptureManagerV1>,
     monitors: Vec<ActiveMonitor>,
+    pixel_sizes: Vec<(u16, u16)>,
+    pixel_layout: bool,
     catalog_done: bool,
     watching: bool,
     cursor: cursor::Cursor,
@@ -139,6 +141,15 @@ impl Wire {
         &self.state.monitors
     }
 
+    pub(super) fn prepare_layout(&mut self, areas: &[super::CaptureArea]) {
+        if let Some(monitors) =
+            super::layout::pixel_catalog(areas, &self.state.monitors, &self.state.pixel_sizes)
+        {
+            self.state.monitors = monitors;
+            self.state.pixel_layout = true;
+        }
+    }
+
     pub(super) fn authorize(
         &mut self,
         selected: &[usize],
@@ -158,7 +169,11 @@ impl Wire {
         for &i in selected {
             owner.include_output(self.state.monitors[i].name.clone());
         }
-        owner.share(flags);
+        if self.state.pixel_layout {
+            owner.share_pixels(flags);
+        } else {
+            owner.share(flags);
+        }
         if flags != 0 {
             eprintln!(
                 "jwm-remote: confirm desktop sharing on the host keyboard with {CONFIRM_KEY} within {CONFIRM_SECONDS}s. Esc declines."
@@ -205,6 +220,9 @@ impl Wire {
         for &i in selected {
             let out = &mut self.state.outputs[i];
             let size = out.size.ok_or("missing Wayland desktop dimensions")?;
+            if self.state.pixel_layout && size != self.state.monitors[i].size {
+                return Err("Wayland output size changed during desktop approval".into());
+            }
             pixels += u64::from(size.0) * u64::from(size.1);
             if pixels > super::super::frame::MAX_PIXELS {
                 return Err("shared Wayland displays exceed the total capture budget".into());
@@ -423,7 +441,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
 impl Dispatch<JwmRemoteDesktopV1, ()> for State {
     fn event(
         s: &mut Self,
-        _: &JwmRemoteDesktopV1,
+        owner: &JwmRemoteDesktopV1,
         event: desktop::Event,
         _: &(),
         _: &Connection,
@@ -465,7 +483,24 @@ impl Dispatch<JwmRemoteDesktopV1, ()> for State {
                     primary: s.monitors.is_empty(),
                 });
             }
-            desktop::Event::Done if !s.catalog_done => s.catalog_done = true,
+            desktop::Event::OutputPixels { width, height }
+                if !s.catalog_done
+                    && owner.version() >= PIXEL_LAYOUT_VERSION
+                    && s.pixel_sizes.len() + 1 == s.monitors.len() =>
+            {
+                match (u16::try_from(width), u16::try_from(height)) {
+                    (Ok(w), Ok(h)) if w > 0 && h > 0 => s.pixel_sizes.push((w, h)),
+                    _ => s.fail("invalid Wayland output pixel extent"),
+                }
+            }
+            desktop::Event::Done if !s.catalog_done => {
+                if owner.version() >= PIXEL_LAYOUT_VERSION
+                    && s.pixel_sizes.len() != s.monitors.len()
+                {
+                    s.fail("incomplete Wayland output pixel catalog");
+                }
+                s.catalog_done = true;
+            }
             desktop::Event::Keymap { fd, size } if !s.ready && s.keymap.is_none() => {
                 match read_keymap(fd, size).and_then(|bytes| KeymapTable::native(&bytes)) {
                     Ok(map) => s.keymap = Some(map),

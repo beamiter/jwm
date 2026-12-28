@@ -93,7 +93,13 @@ done
   recovered viewer on another workspace for 18 seconds, checks that no
   presentation is acknowledged while hidden and verifies the changed
   desktop pixels in the same window on return.
-- `remote-dual` checks both monitors, the combined view, cursor placement,
+- `remote-dual` starts with adjacent 125% and 100% monitors. The test
+  samples the part of the first monitor beyond its logical right edge.
+  A click near its bottom right must agree with the application's input
+  and the scanout cursor. The test changes the first output to 200%
+  and verifies both scales before cycling. Each switch waits for a frame
+  acknowledgement from the selected source before sampling Xvfb.
+  The fixture checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
   share with translated pointer coordinates. After unplugging the second
   output, it starts separate 125% and 200% shares. An off-center click in
@@ -135,8 +141,9 @@ done
   chooser, checks that only an overlapping sprite is hidden and verifies
   that the sprite returns before the local Escape key dismisses the menu.
   A separate fixed whole-desktop session tests native file delivery at a
-  point on a 125% display beside a 100% display. Both the accepting and
-  rejecting targets must receive the scaled position. A Wayland data device verifies
+  point near the right edge of a 125% display beside a 100% display.
+  Both the accepting and rejecting targets must receive the desktop
+  pixel position of the release. A Wayland data device verifies
   the staged contents. A second application rejects the same offer and
   must see cancellation without a drop.
 

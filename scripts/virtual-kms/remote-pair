@@ -149,10 +149,11 @@ if [ -n "$viewer_audio" ]; then audio_after_revoke; fi
 # Only a separate, fixed whole-desktop share can receive native file drops.
 # The first application reads the staged copy. The second declines the offer.
 if $dual; then
-    # The two outputs keep their physical origins. On the first, the logical
-    # release needs conversion to the seat position for the fullscreen target.
+    # The shared desktop spans both physical outputs. Check a drop near
+    # the right edge of the first panel, beyond its scaled logical width.
     wlr-randr --output Virtual-1 --scale 1.25
     sleep .5
+    report drop_outputs jwm-tool wayland-status --json
     JWM_TEST_EVENT_LOG=/drop-events native_shell_client --fullscreen --file-offer target \
         --title DropTarget --color 20ef20 >/client.log 2>&1 &
     probe=$!

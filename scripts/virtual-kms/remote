@@ -50,6 +50,7 @@ xvfb=$!
 jwm-remote keygen --output /root/test.key
 sleep 1
 start_share() {
+    : >/host.log
     jwm-remote host --wayland-desktop --monitor Virtual-1 --once \
         --key-file /root/test.key --listen 127.0.0.1:45266 --allow-input "$@" >/host.log 2>&1 &
     host=$!

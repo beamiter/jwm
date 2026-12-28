@@ -1,5 +1,6 @@
 //! Build a local, immutable layout. A network source ID may only select
-//! an existing plan. Areas and pointer positions use desktop logical pixels.
+//! an existing plan. Areas, pointer positions and cursor images use the
+//! same units for the duration of a grant.
 use super::super::{
     RemoteResult,
     x11_capture::{ActiveMonitor, CaptureArea},
@@ -152,6 +153,34 @@ impl Plan {
     }
 }
 
+/// The udev desktop places displays at physical pixel origins. Combining
+/// those origins with scaled logical widths introduces artificial holes
+/// between adjacent monitors. Preserve real gaps and signed positions.
+/// Old compositors and explicitly logical selections keep their catalog.
+pub(super) fn pixel_catalog(
+    areas: &[CaptureArea],
+    monitors: &[ActiveMonitor],
+    sizes: &[(u16, u16)],
+) -> Option<Vec<ActiveMonitor>> {
+    if monitors.len() < 2
+        || monitors.len() != sizes.len()
+        || !areas.contains(&CaptureArea::Root)
+        || !areas
+            .iter()
+            .all(|a| matches!(a, CaptureArea::Root | CaptureArea::Monitor(_)))
+        || monitors.iter().map(|m| m.size).eq(sizes.iter().copied())
+    {
+        return None;
+    }
+    let mut pixels = monitors.to_vec();
+    for (m, &size) in pixels.iter_mut().zip(sizes) {
+        m.size = size;
+    }
+    // A sparse or very large desktop may only fit the logical limits.
+    Plan::new(CaptureArea::Root, &pixels).ok()?;
+    Some(pixels)
+}
+
 /// A click in a blank part of a combined image must not fall through to
 /// an unshared output. Map the cursor to the nearest visible shared pixel.
 pub(in crate::remote) fn project(
@@ -179,6 +208,51 @@ pub(in crate::remote) fn project(
 mod tests {
     use super::*;
     use crate::remote::x11_capture::CaptureRegion;
+
+    #[test]
+    fn adjacent_mixed_scale_displays_use_pixels_only_for_a_complete_catalog() {
+        let monitors = [
+            ActiveMonitor {
+                name: "A".into(),
+                origin: (-64, 0),
+                size: (51, 38),
+                primary: true,
+            },
+            ActiveMonitor {
+                name: "B".into(),
+                origin: (0, 0),
+                size: (48, 64),
+                primary: false,
+            },
+        ];
+        let sizes = [(64, 48), (48, 64)];
+        let root = CaptureArea::Root;
+        let selected = CaptureArea::Monitor("A".into());
+        let areas = [selected.clone(), root.clone()];
+        let pixels = pixel_catalog(&areas, &monitors, &sizes).unwrap();
+        let plan = Plan::new(root.clone(), &pixels).unwrap();
+        assert_eq!(plan.rect.size(), (112, 64));
+        assert_eq!(plan.local_cursor(&pixels, (-1, 47)), Some((63, 47)));
+        assert_eq!(plan.local_cursor(&pixels, (0, 48)), Some((64, 48)));
+        assert_eq!(plan.local_cursor(&pixels, (-1, 48)), None);
+        assert_eq!(project(&pixels, plan.rect.input(), -1, 47), Some((-1, 47)));
+        assert_eq!(
+            Plan::new(selected.clone(), &pixels).unwrap().rect.size(),
+            (64, 48)
+        );
+        assert!(pixel_catalog(&[selected], &monitors, &sizes).is_none());
+        let crop = CaptureArea::Region(CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        assert!(pixel_catalog(&[root, crop], &monitors, &sizes).is_none());
+        assert!(pixel_catalog(&areas, &monitors, &[]).is_none());
+        assert!(pixel_catalog(&areas, &monitors, &[(64, 48)]).is_none());
+        assert!(pixel_catalog(&areas, &monitors, &[(51, 38), (48, 64)]).is_none());
+        assert!(pixel_catalog(&areas, &monitors, &[(64, 48), (u16::MAX, 64)]).is_none());
+    }
 
     #[test]
     fn logical_origin_crop_gaps_and_source_isolation() {

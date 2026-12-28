@@ -14,7 +14,7 @@ use crate::{
     backend::api::ToastNotification,
     remote_desktop_protocol::{
         AUDIO, CLIPBOARD, CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP,
-        FILE_SEND, INPUT, MAX_OUTPUTS,
+        FILE_SEND, INPUT, MAX_OUTPUTS, PIXEL_LAYOUT_VERSION,
         server::jwm_remote_desktop_v1::{JwmRemoteDesktopV1, Request},
     },
     sync_ext::MutexExt,
@@ -47,6 +47,8 @@ struct Screen {
     output: Output,
     mode: Mode,
     transform: Transform,
+    scale: f64,
+    /// Protocol coordinates. A pixel share uses one unit per seat pixel.
     rect: Rectangle<i32, Logical>,
 }
 
@@ -60,6 +62,7 @@ impl Screen {
             output: output.clone(),
             mode,
             transform,
+            scale,
             rect: Rectangle::new(output.current_location(), size),
         })
     }
@@ -67,15 +70,18 @@ impl Screen {
     fn current(&self, state: &JwmWaylandState) -> bool {
         state.outputs.contains(&self.output)
             && !state.soft_disabled_outputs.contains(&self.output.name())
-            && Self::snapshot(&self.output).as_ref() == Some(self)
+            && self.output.current_mode() == Some(self.mode)
+            && self.output.current_transform() == self.transform
+            && self.output.current_scale().fractional_scale() == self.scale
+            && self.output.current_location() == self.rect.loc
     }
 
     fn seat_size(&self) -> Size<i32, Physical> {
         self.transform.transform_size(self.mode.size)
     }
 
-    /// The protocol advertises logical extents, but the udev seat, hit
-    /// testing and scanout cursor use the physical OutputInfo layout.
+    /// A logical share needs projection onto the physical OutputInfo
+    /// layout. A whole-desktop pixel share uses the identity mapping.
     /// Preserve the output's signed origin and invert the cursor's floor
     /// mapping within it. A pixel on another screen is never a substitute.
     fn seat_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -365,10 +371,15 @@ pub(super) fn confirm(state: &mut JwmWaylandState) {
 fn start(
     state: &mut JwmWaylandState,
     owner: &JwmRemoteDesktopV1,
-    screens: Vec<Screen>,
+    mut screens: Vec<Screen>,
     flags: u32,
+    pixels: bool,
 ) {
     if flags & !(INPUT | CLIPBOARD | AUDIO | FILE_DROP | FILE_SEND | CONFIRM_VIEW) != 0
+        || (pixels
+            && (owner.version() < PIXEL_LAYOUT_VERSION
+                || screens.len() < 2
+                || !file_drop::whole_desktop(state, &screens)))
         || (flags & CONFIRM_VIEW != 0 && owner.version() < 5)
         || (flags & (FILE_DROP | FILE_SEND) != 0
             && (owner.version() < 2
@@ -389,6 +400,11 @@ fn start(
     {
         owner.stopped(DENIED);
         return;
+    }
+    if pixels {
+        for screen in &mut screens {
+            screen.rect.size = screen.seat_size().to_logical(1);
+        }
     }
     let share = Share {
         owner: owner.clone(),
@@ -450,6 +466,10 @@ impl GlobalDispatch<JwmRemoteDesktopV1, ()> for JwmWaylandState {
         for screen in screens {
             let r = screen.rect;
             owner.output(screen.output.name(), r.loc.x, r.loc.y, r.size.w, r.size.h);
+            if owner.version() >= PIXEL_LAYOUT_VERSION {
+                let size = screen.seat_size();
+                owner.output_pixels(size.w, size.h);
+            }
         }
         owner.done();
     }
@@ -559,9 +579,10 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
                 }
                 return;
             }
-            Request::Share { flags } if !owns => {
+            Request::Share { flags } | Request::SharePixels { flags } if !owns => {
                 if let Some(screens) = data.selected.lock_safe().take() {
-                    start(state, owner, screens, flags);
+                    let pixels = matches!(request, Request::SharePixels { .. });
+                    start(state, owner, screens, flags, pixels);
                 } else {
                     owner.stopped(INVALID);
                 }
@@ -645,6 +666,69 @@ mod change_tests {
             .filter(|e| e.sender == id)
             .map(|e| (e.opcode, e.args))
             .collect()
+    }
+
+    #[test]
+    fn pixel_share_uses_every_output_and_preserves_consent_and_revocation() {
+        let mut server = Server::new();
+        init(&server.display.handle());
+        let first = test_output("A");
+        first.change_current_state(
+            None,
+            Some(Transform::_90),
+            Some(smithay::output::Scale::Fractional(1.25)),
+            None,
+        );
+        let second = test_output("B");
+        second.change_current_state(None, None, None, Some((48, 0).into()));
+        server.state.outputs.extend([first.clone(), second]);
+        let name = |ch| [2, u32::from_ne_bytes([ch, 0, 0, 0])];
+        let mut c = server.connect();
+        let old = c.bind("jwm_remote_desktop_v1", WATCH_VERSION);
+        let catalog = events(&mut server, &mut c, old);
+        assert_eq!(catalog.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 0, 1]);
+        assert_eq!(&catalog[0].1[4..], &[38, 51]);
+        let part = c.bind("jwm_remote_desktop_v1", PIXEL_LAYOUT_VERSION);
+        let catalog = events(&mut server, &mut c, part);
+        assert_eq!(
+            catalog.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [0, 10, 0, 10, 1]
+        );
+        assert_eq!(catalog[1].1, [48, 64]);
+        assert_eq!(catalog[3].1, [64, 48]);
+        c.request(part, 1, &name(b'A'));
+        c.request(part, 16, &[0]);
+        assert_eq!(events(&mut server, &mut c, part), vec![(5, vec![DENIED])]);
+        assert!(!server.state.remote_desktop.engaged());
+
+        let all = c.bind("jwm_remote_desktop_v1", PIXEL_LAYOUT_VERSION);
+        events(&mut server, &mut c, all);
+        for ch in b"AB" {
+            c.request(all, 1, &name(*ch));
+        }
+        c.request(all, 16, &[CONFIRM_VIEW]);
+        assert!(events(&mut server, &mut c, all).is_empty());
+        assert!(server.state.remote_desktop.pending());
+        assert!(server.state.remote_desktop.notice.take().is_some());
+        confirm(&mut server.state);
+        assert_eq!(events(&mut server, &mut c, all), vec![(3, vec![])]);
+        let desktop = &server.state.remote_desktop;
+        assert_eq!(desktop.seat_point(47, 63), Some((47, 63)));
+        assert_eq!(desktop.seat_point(48, 47), Some((48, 47)));
+        assert_eq!(desktop.seat_point(48, 48), None);
+        assert!(!desktop.controls_seat());
+        first.change_current_state(
+            None,
+            None,
+            Some(smithay::output::Scale::Fractional(1.5)),
+            None,
+        );
+        check(&mut server.state);
+        assert_eq!(
+            events(&mut server, &mut c, all),
+            vec![(5, vec![LAYOUT_CHANGED])]
+        );
+        assert!(!server.state.remote_desktop.engaged());
     }
 
     #[test]

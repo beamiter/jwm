@@ -253,14 +253,22 @@ class DesktopTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 KMS.validate_remote((data | {key: bad}).__getitem__)
 
+    @staticmethod
+    def mixed_outputs(scale=1.25):
+        return dict(wayland_status=dict(outputs=[
+            dict(name="Virtual-1", scale=scale, geometry=dict(x=0, y=0, width=1024, height=768)),
+            dict(name="Virtual-2", scale=1, geometry=dict(x=1024, y=0, width=1280, height=768))]))
+
     def test_remote_dual_requires_both_sides_of_the_canvas_and_region_origin(self):
         dimmed = (35, 36, 188)
         data = dict(remote_first=KMS.BLUE, remote_second=KMS.BACKGROUND, remote_whole_left=dimmed,
+                    remote_cycle_outputs=self.mixed_outputs(2),
                     remote_whole_right=KMS.BACKGROUND, remote_return=dimmed, remote_region=KMS.BLUE)
         for name, x, y in [("return", 512, 384), ("region", 560, 380)]:
             data[f"remote_{name}_events"] = [["motion", str(x), str(y)]] + self.remote_edges("button", 272)
         self.assertTrue(KMS.validate_remote_dual(data.__getitem__, dimmed)["region"])
         for key, bad in [("remote_whole_right", dimmed), ("remote_whole_left", KMS.BACKGROUND),
+                         ("remote_cycle_outputs", self.mixed_outputs(1)),
                          ("remote_region_events", data["remote_return_events"]),
                          ("remote_return_events", data["remote_return_events"][:-1])]:
             with self.subTest(key=key), self.assertRaises(RuntimeError):
@@ -293,6 +301,25 @@ class DesktopTests(unittest.TestCase):
             KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE).save(path)
             with self.assertRaisesRegex(RuntimeError, "missing cursor"):
                 check()
+
+    def test_combined_desktop_rejects_an_artificial_gap_and_an_edge_clamped_click(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            first = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+            first.paste("magenta", (900, 672, 912, 693))
+            first.save(path / "remote_mixed_cursor.png")
+            KMS.Image.new("RGB", KMS.SECONDARY, KMS.BACKGROUND).save(path / "remote_mixed_cursor-second.png")
+            buttons = self.remote_edges("button", 272)
+            data = dict(remote_mixed=KMS.BLUE, remote_mixed_right=KMS.BACKGROUND,
+                        remote_mixed_outputs=self.mixed_outputs(),
+                        remote_mixed_frame=dict(source_dimensions=[2304, 768], drawn_acks=1),
+                        remote_mixed_events=[["motion", "900", "672"]] + buttons)
+            self.assertTrue(KMS.validate_mixed_desktop(data.__getitem__, path)["cursor"])
+            for bad in [dict(remote_mixed=[0, 0, 0]), dict(remote_mixed_right=KMS.BLUE),
+                        dict(remote_mixed_outputs=self.mixed_outputs(1)),
+                        dict(remote_mixed_events=[["motion", "1023", "767"]] + buttons)]:
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_mixed_desktop((data | bad).__getitem__, path)
 
     def test_portrait_share_requires_upright_fullscreen_pixels_and_bottom_row_input(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,7 +373,8 @@ class DesktopTests(unittest.TestCase):
             trace = path / "host/pair_events.json"
             KMS.save(trace, events)
             deliveries = path / "host/drop_events.json"
-            point = ["drop_at", "738", "496"]
+            KMS.save(path / "host/drop_outputs.json", self.mixed_outputs())
+            point = ["drop_at", "938", "396"]
             drops = [point, ["drop_received"], point, ["drop_cancelled"]]
             KMS.save(deliveries, drops)
             sent = path / "host/send_events.json"
@@ -410,8 +438,8 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_pair(path)
             KMS.save(received, returned)
             for bad in [drops[:-1], drops[:-1] + [["drop_received"]],
-                        [["drop_at", "590", "396"]] + drops[1:],
-                        drops[:2] + [["drop_at", "590", "396"]] + drops[3:],
+                        [["drop_at", "1023", "396"]] + drops[1:],
+                        drops[:2] + [["drop_at", "738", "496"]] + drops[3:],
                         [["drop_at", "23", "315"]] + drops[1:]]:
                 KMS.save(deliveries, bad)
                 with self.assertRaises(RuntimeError):

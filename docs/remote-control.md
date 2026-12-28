@@ -122,6 +122,13 @@ in the hub using the local clipboard.
   authorized outputs and the combined desktop. To pick a specific display,
   move to the viewer's top center and click **Displays**. Keyboard input follows the
   focused application. Cropping the image does not isolate keys or clipboard.
+- Desktop protocol v8 keeps adjacent monitors together at different scales.
+  Update both the compositor and helper on the host. A combined desktop
+  uses the pixel extents after rotation for the picture, cursor, input and
+  file drops. This also applies when cycling with `--share-all-monitors`.
+  A standalone monitor or region still uses logical coordinates. Older
+  versions and pixel layouts outside the supported frame bounds keep the
+  logical catalog.
 - Click the displayed frame to control it. **Ctrl+Super+F12** releases
   input. **Ctrl+Super+Alt+F12** successively disables files, images and
   text. The viewer's `--escape-key` changes F12 for these local shortcuts.

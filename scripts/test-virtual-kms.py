@@ -179,8 +179,11 @@ class Console:
             return w["x"] + w["border_w"] + w["w"] // 2, w["y"] + w["border_w"] + w["h"] // 2
 
         vx, vy = center(viewer)
-        if label in ("pair_drop_hover", "pair_send_hold"):
-            # The first of two horizontal displays fills the left part of the tile.
+        if label == "pair_drop_hover":
+            # Land inside the last 205 physical columns of a 125% panel.
+            # A logical-width hole would send this drop to the panel edge.
+            vx -= viewer["w"] // 10
+        elif label == "pair_send_hold":
             vx -= viewer["w"] // 4
         if label == "pair_send_hold":
             self.move(vx, vy)
@@ -349,7 +352,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                                   "remote_region_events", "remote_return_events", "pair_events", "drop_events",
                                   "remote_local_125_events", "remote_local_200_events",
                                   "remote_scaled_125_events", "remote_scaled_200_events",
-                                  "remote_portrait_events",
+                                  "remote_portrait_events", "remote_mixed_events",
                                   "send_events", "received_events", "x_drop_events", "ssh_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
@@ -507,6 +510,15 @@ def validate_remote_audio(dest):
     return {**active, "denied_silent_samples": extra}
 
 
+def validate_mixed_outputs(status, scale):
+    heads = sorted(status["wayland_status"]["outputs"], key=lambda head: head["name"])
+    layout = [(h["scale"], h["geometry"]) for h in heads]
+    expected = [(scale, dict(x=0, y=0, width=PRIMARY[0], height=PRIMARY[1])),
+                (1, dict(x=PRIMARY[0], y=0, width=SECONDARY[0], height=SECONDARY[1]))]
+    require(layout == expected, f"expected adjacent outputs at {scale} and 1, got {layout}")
+    return heads[0]["scale"]
+
+
 def validate_remote_pair(dest):
     stats = json.loads((dest / "viewer/pair_viewport.json").read_text())
     frame = stats.get("last_frame") or {}
@@ -521,10 +533,11 @@ def validate_remote_pair(dest):
     require([row[0] for row in drops] == ["drop_at", "drop_received", "drop_at", "drop_cancelled"],
             f"native applications must receive one copy and cancel the second drop: {drops}")
     positions = [(int(x), int(y)) for kind, x, y in (drops[0], drops[2])]
-    # Viewer releases around one quarter of the combined width and halfway
-    # down the taller output. The fullscreen target is on the 125% head.
-    scale = 1.25
-    require(all(abs(x / scale - (PRIMARY[0] + SECONDARY[0]) // 4) <= 24 and abs(y / scale - PRIMARY[1] // 2) <= 24
+    # The pointer is just to the right of 40% of the combined desktop.
+    # Both native applications must receive the actual release position
+    # in the primary panel's pixels, without applying its scale a second time.
+    scale = validate_mixed_outputs(json.loads((dest / "host/drop_outputs.json").read_text()), 1.25)
+    require(all(abs(x - (PRIMARY[0] + SECONDARY[0]) * 2 // 5) <= 24 and abs(y - PRIMARY[1] // 2) <= 24
                 for x, y in positions), f"wrong drop position on the shared desktop: {positions}")
     sent = json.loads((dest / "host/send_events.json").read_text())
     received = json.loads((dest / "viewer/received_events.json").read_text())
@@ -675,6 +688,25 @@ def desktop_click(read, key, logical):
     return last_motion(events[:clicks[0][0]], key)
 
 
+def validate_mixed_desktop(read, dest):
+    # A 2304x768 desktop in a 960x640 window starts at (0,160).
+    # The release at (375,440) belongs to the first panel, beyond both
+    # its *logical* right edge (819) and its logical bottom (614).
+    scale = validate_mixed_outputs(read("remote_mixed_outputs"), 1.25)
+    point = desktop_click(read, "remote_mixed", [2304, 768])
+    require(max(abs(x - y) for x, y in zip(point, (900, 672))) <= 2,
+            f"mixed desktop snapped to another pixel: {point}")
+    require(max(abs(x - y) for x, y in zip(read("remote_mixed_right"), BACKGROUND, strict=True)) < 20,
+            "second display moved in the mixed desktop")
+    with Image.open(dest / "remote_mixed_cursor.png") as frame:
+        require(frame.size == PRIMARY, "wrong primary mode")
+        validate_cursor(frame.convert("RGB"), "mixed scale", point, background=BLUE)
+    with Image.open(dest / "remote_mixed_cursor-second.png") as frame:
+        require(frame.size == SECONDARY, "wrong secondary mode")
+        validate_cursor(frame.convert("RGB"), "mixed scale secondary", None)
+    return dict(source=[2304, 768], scale=scale, remote=point, cursor=True)
+
+
 def validate_portrait_desktop(read, dest):
     key = "remote_portrait"
     windows = read(key + "_windows")["data"]
@@ -709,6 +741,7 @@ def validate_scaled_desktop(read, dest, ratio, logical):
 
 def validate_remote_dual(read, inactive):
     """Verify real X11 viewer pixels, a source round trip and cropped input."""
+    scale = validate_mixed_outputs(read("remote_cycle_outputs"), 2)
     colors = {}
     for key in ("first", "second", "whole_left", "whole_right", "return", "region"):
         rgb = read("remote_" + key)
@@ -723,7 +756,7 @@ def validate_remote_dual(read, inactive):
         require(buttons == ["Value(Pressed)", "Value(Released)"], f"{key} missing click")
         require(any(e[0] == "motion" and abs(float(e[1]) - x) < 4 and abs(float(e[2]) - y) < 4
                     for e in events), f"{key} missing translated motion at {x},{y}")
-    return dict(rgb=colors, sources=3, region=True, revoked_on_display_change=True)
+    return dict(rgb=colors, sources=3, cycle_scale=scale, region=True, revoked_on_display_change=True)
 
 
 def validate_portrait_viewer(frame, backend, encoded):
@@ -1938,6 +1971,7 @@ def main():
                     def read_dual(key):
                         return json.loads((dest / (key + ".json")).read_text())
                     summary[topology] = validate_remote_dual(read_dual, inactive)
+                    summary[topology]["mixed"] = validate_mixed_desktop(read_dual, dest)
                     summary[topology]["scaled"] = [
                         validate_scaled_desktop(read_dual, dest, 125, [819, 614]),
                         validate_scaled_desktop(read_dual, dest, 200, [512, 384])]
