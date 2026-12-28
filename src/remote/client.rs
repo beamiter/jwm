@@ -3214,16 +3214,11 @@ fn viewer_loop(
         {
             let popup = state.wayland_popup.lock().unwrap();
             if popup.enabled {
-                popup.check(Instant::now())?;
-                viewer.set_wayland_pointer_status(
-                    if popup.ready_sequence(Instant::now()).is_some() {
-                        "Popup pointer: Ready (one click)"
-                    } else {
-                        "Popup pointer: Waiting for presented frame"
-                    },
-                );
+                let now = Instant::now();
+                popup.check(now)?;
+                viewer.set_wayland_pointer_status(popup.pointer_status(now));
                 #[cfg(test)]
-                viewer.observe_pointer_ready(popup.ready_sequence(Instant::now()))?;
+                viewer.observe_pointer_ready(popup.ready_sequence(now))?;
             }
         }
         state.resize.lock().unwrap().check_timeout(Instant::now())?;

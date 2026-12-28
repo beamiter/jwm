@@ -63,6 +63,16 @@ pub(crate) fn with_popup_lifetime_observer<T>(
     let _restore = Restore(LIFETIME_OBSERVER.with(|slot| slot.replace(Some(observer))));
     run()
 }
+// Display only. Never queue a press for a future presentation. A click
+// awaiting its exact receipt must not be reported as missed on refresh.
+#[derive(Default, PartialEq, Eq)]
+enum ClickFeedback {
+    #[default]
+    None,
+    Pressed,
+    Undelivered,
+}
+
 #[derive(Default)]
 pub(super) struct ClientPopup {
     pub(super) enabled: bool,
@@ -80,6 +90,7 @@ pub(super) struct ClientPopup {
     ready: Option<Metadata>,
     candidate: Option<(Metadata, u16, u16, i16, i16, Instant)>,
     left_down: bool,
+    feedback: ClickFeedback,
     sequence: u32,
     pending: Option<(Click, Instant)>,
     pending_metadata: Option<Metadata>,
@@ -309,6 +320,7 @@ impl ClientPopup {
                 if let Some(observer) = &self.lifetime_observer {
                     observer.lock().unwrap().last_rejected = Some((pending.key, pending.sequence));
                 }
+                self.feedback = ClickFeedback::Undelivered;
                 self.rejection_floor = Some(
                     self.decoded
                         .ok_or_else(|| invalid_data("popup stale rejection without decoded proof"))?
@@ -385,6 +397,35 @@ impl ClientPopup {
             .then(|| self.ready.map(|m| m.key.wire_sequence))
             .flatten()
     }
+    pub(super) fn pointer_status(&self, now: Instant) -> &'static str {
+        if self.pending.is_some() {
+            return "Popup pointer: Waiting for click result";
+        }
+        if self.left_down && self.candidate.is_none() {
+            return "Popup pointer: Release left button";
+        }
+        match (
+            self.ready_sequence(now).is_some(),
+            self.feedback == ClickFeedback::Undelivered,
+        ) {
+            (true, false) => "Popup pointer: Ready (one click)",
+            (false, false) => "Popup pointer: Waiting for presented frame",
+            (true, true) => "Popup pointer: Ready (one click) · Last click not delivered",
+            (false, true) => "Popup pointer: Last click not delivered · Waiting for frame",
+        }
+    }
+
+    // A mapping change can generate a cancel even when the user did
+    // nothing. Only a release following a local press can show a miss.
+    fn button_state(&mut self, pressed: bool) {
+        if pressed && !self.left_down && self.pending.is_none() {
+            self.feedback = ClickFeedback::Pressed;
+        } else if !pressed && self.feedback == ClickFeedback::Pressed {
+            self.feedback = ClickFeedback::Undelivered;
+        }
+        self.left_down = pressed;
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         if !self.enabled || self.ended {
             return None;
@@ -471,7 +512,7 @@ impl ClientPopup {
         use super::super::x11_viewer::WaylandPointerEventKind as E;
         match event {
             ViewerEvent::WaylandPointerButtonCancel { pressed } => {
-                self.left_down = *pressed;
+                self.button_state(*pressed);
                 self.candidate = None;
                 return Ok(None);
             }
@@ -504,10 +545,10 @@ impl ClientPopup {
             if self.left_down {
                 return Err(invalid_data("duplicate popup button press").into());
             }
-            self.left_down = true;
+            self.button_state(true);
         }
         if kind == E::LeftUp {
-            self.left_down = false;
+            self.button_state(false);
         }
         let valid = self.ready.filter(|m| {
             self.pending.is_none()
@@ -558,6 +599,7 @@ impl ClientPopup {
                     x: u32::from(dx),
                     y: u32::from(dy),
                 };
+                self.feedback = ClickFeedback::None;
                 self.pending = Some((click, now));
                 self.pending_metadata = Some(meta);
                 self.ready = None;
@@ -682,14 +724,25 @@ mod tests {
         let now = Instant::now();
         let mut p = ready(now);
         assert!(p.event(&edge(1, E::LeftUp), now).unwrap().is_none());
+        let cancelled = ViewerEvent::WaylandPointerButtonCancel { pressed: false };
+        assert!(p.event(&cancelled, now).unwrap().is_none());
+        assert_eq!(p.pointer_status(now), "Popup pointer: Ready (one click)");
         p.event(&edge(1, E::LeftDown), now).unwrap();
         let click = p.event(&edge(1, E::LeftUp), now).unwrap().unwrap();
         assert_eq!(click.sequence, 1);
         assert!(p.ready_sequence(now).is_none());
         p.status(status(StatusKind::Waiting, 1, 1), now).unwrap();
         assert!(p.pending.is_some());
+        assert_eq!(
+            p.pointer_status(now),
+            "Popup pointer: Waiting for click result"
+        );
         assert!(p.status(status(StatusKind::Ready, 1, 1), now).is_err());
         p.status(status(StatusKind::Accepted, 1, 1), now).unwrap();
+        assert_eq!(
+            p.pointer_status(now),
+            "Popup pointer: Waiting for presented frame"
+        );
         assert!(p.status(status(StatusKind::Accepted, 1, 1), now).is_err());
         assert!(p.status(status(StatusKind::Ready, 1, 1), now).is_err());
     }
@@ -708,6 +761,15 @@ mod tests {
         assert!(p.event(&edge(1, E::LeftDown), now).unwrap().is_none());
         assert!(p.event(&edge(1, E::LeftUp), now).unwrap().is_none());
         assert_eq!(p.sequence, 1);
+        assert_eq!(
+            p.pointer_status(now),
+            "Popup pointer: Waiting for click result"
+        );
+        p.status(status(StatusKind::Accepted, 1, 1), now).unwrap();
+        assert_eq!(
+            p.pointer_status(now),
+            "Popup pointer: Waiting for presented frame"
+        );
     }
     #[test]
     fn popup_stale_rejection_needs_post_receipt_frame_and_new_click() {
@@ -734,12 +796,18 @@ mod tests {
         p.presented(3, now).unwrap();
         p.status(status(StatusKind::Ready, 3, 1), now).unwrap();
         assert!(p.event(&edge(3, E::LeftUp), now).unwrap().is_none());
+        assert!(p.pointer_status(now).contains("Last click not delivered"));
+        assert!(p.pointer_status(now).contains("Ready (one click)"));
         p.event(&edge(3, E::LeftDown), now).unwrap();
         assert_eq!(
             p.event(&edge(3, E::LeftUp), now).unwrap().unwrap().sequence,
             2
         );
         assert_eq!(p.deadline, original_deadline);
+        assert_eq!(
+            p.pointer_status(now),
+            "Popup pointer: Waiting for click result"
+        );
     }
     #[test]
     fn popup_stale_rejection_rejects_unknown_duplicate_and_altered_receipts() {
@@ -1119,7 +1187,15 @@ mod tests {
         decode(&mut p, 2, now);
         p.presented(2, now).unwrap();
         p.status(status(StatusKind::Ready, 2, 0), now).unwrap();
+        assert_eq!(p.pointer_status(now), "Popup pointer: Release left button");
         assert!(p.event(&edge(2, E::LeftUp), now).unwrap().is_none());
+        assert!(p.pointer_status(now).contains("Last click not delivered"));
+        p.event(&edge(2, E::LeftDown), now).unwrap();
+        p.status(status(StatusKind::Waiting, 2, 0), now).unwrap();
+        let cancelled = ViewerEvent::WaylandPointerButtonCancel { pressed: false };
+        assert!(p.event(&cancelled, now).unwrap().is_none());
+        assert!(p.pointer_status(now).contains("Last click not delivered"));
+        assert!(!p.pointer_status(now).contains("Ready"));
         assert_eq!(p.sequence, 0);
         assert!(p.event(&edge(2, E::ScrollDown), now).is_err());
     }

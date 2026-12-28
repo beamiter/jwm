@@ -379,7 +379,10 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
   更新后重新登录 JWM。整桌面共享不依赖这项弹窗控制能力。
 - 单窗口弹窗控制还需查看端显式指定 `--viewer-backend wayland --wayland-popup-pointer`。
   等标题显示 `Popup pointer: Ready (one click)` 后，在同一帧上按下并松开左键。
-  刷新打断的点击不会自动重放。若菜单关闭时提示 `popup click delivered to native recipient`，
+  若显示 `Release left button`，请先松开左键。显示 `Waiting for click result` 时，点击仍在
+  等待主机确认。显示 `Last click not delivered` 时，上次点击未送达，等再次就绪后看准目标
+  再点一次。刷新打断的点击不会自动重放。
+- 若菜单关闭时提示 `popup click delivered to native recipient`，
   点击已送达应用，授权已结束。即使查看端退出码为 1，也应先检查应用中的实际结果，
   以免重复操作。首帧显示过慢也可能导致会话结束，需要重新发起并授权。
 - `--wayland-select` 和 `--viewer-backend wayland` 继续使用各自的单窗口协议。
