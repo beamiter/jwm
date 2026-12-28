@@ -1817,8 +1817,8 @@ impl Backend for X11rbBackend {
     }
     // [实现] 开始移动
     fn begin_move(&mut self, win: WindowId) -> Result<(), BackendError> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&*self.conn, self.ids.x11(win)?, self.root_x11)?;
         if Self::debug_drag_enabled() {
             log::info!(
                 "[drag] begin_move win={:?} geom={:?} pointer=({:.1},{:.1})",
@@ -1862,8 +1862,8 @@ impl Backend for X11rbBackend {
         win: WindowId,
         intent: InteractionAction,
     ) -> Result<bool, BackendError> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&*self.conn, self.ids.x11(win)?, self.root_x11)?;
         if Self::debug_drag_enabled() {
             log::info!(
                 "[drag] begin_track win={:?} intent={:?} geom={:?} pointer=({:.1},{:.1})",
@@ -1903,8 +1903,8 @@ impl Backend for X11rbBackend {
 
     // [实现] 开始调整大小
     fn begin_resize(&mut self, win: WindowId, edge: ResizeEdge) -> Result<(), BackendError> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&*self.conn, self.ids.x11(win)?, self.root_x11)?;
 
         if Self::debug_drag_enabled() {
             log::info!(

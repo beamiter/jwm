@@ -4,6 +4,7 @@ pub mod compositor;
 pub mod edid;
 mod error_adapters;
 mod focus;
+mod interaction_start;
 mod shared_x11_adapters;
 pub mod systray;
 

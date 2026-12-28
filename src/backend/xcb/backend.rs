@@ -3005,8 +3005,8 @@ impl Backend for XcbBackend {
     }
 
     fn begin_move(&mut self, win: WindowId) -> XcbResult<()> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&self.conn, self.ids.window(win)?, self.root)?;
         if Self::debug_drag_enabled() {
             log::info!(
                 "[drag] begin_move win={:?} geom={:?} pointer=({:.1},{:.1})",
@@ -3038,8 +3038,8 @@ impl Backend for XcbBackend {
     }
 
     fn begin_resize(&mut self, win: WindowId, edge: ResizeEdge) -> XcbResult<()> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&self.conn, self.ids.window(win)?, self.root)?;
         if Self::debug_drag_enabled() {
             log::info!(
                 "[drag] begin_resize win={:?} edge={:?} geom={:?}",
@@ -3071,8 +3071,8 @@ impl Backend for XcbBackend {
     }
 
     fn begin_track(&mut self, win: WindowId, intent: InteractionAction) -> XcbResult<bool> {
-        let geom = self.window_ops.get_geometry(win)?;
-        let (rx, ry) = self.input_ops.get_pointer_position()?;
+        let (geom, (rx, ry)) =
+            super::interaction_start::query(&self.conn, self.ids.window(win)?, self.root)?;
         if Self::debug_drag_enabled() {
             log::info!(
                 "[drag] begin_track win={:?} intent={:?} geom={:?} pointer=({:.1},{:.1})",

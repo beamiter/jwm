@@ -13,6 +13,7 @@ must expose the same observable behavior through `backend::api`.
 | Native map notifications | Collapse an adjacent root/client delivery pair before compositor and WM dispatch | Both private Xvfb tests verify two native deliveries become one map, unmap/remap survives and synthetic SendEvent maps retain both deliveries |
 | Runtime compositor registration | Pipeline geometry, attributes and compositor metadata in bounded batches of 32 windows | Both transports preserve independent failures, absent properties, complete state-list checks and override-redirect metadata in private Xvfb regressions |
 | Live title refresh | Deliver the first native title update immediately and retain the last update in each bounded continuous burst | Both private Xvfb regressions verify 20 writes cause two title reads, with real native boundaries, ordering and fair continuation |
+| Drag-start reads | Pipeline live GetGeometry and QueryPointer before move, resize or tracking grabs | Shared private Xvfb cases compare sequential values after geometry and pointer changes, with invalid/destroyed-window recovery |
 | ICCCM focus negotiation | Read WM_HINTS and WM_PROTOCOLS together for every focus change | Private Xvfb covers all four input models, actual focus and WM_TAKE_FOCUS messages, live property changes and bounded protocol prefixes |
 | WM startup ownership | Root `SubstructureRedirect` must be accepted before publishing WM properties | X11RB now checks exclusive event-mask claims synchronously, matching XCB |
 | Pointer grabs and capture endpoints | Continuous motion, button press/release coordinates, shared capture policy | The X11RB capture-motion regression now runs automatically on a private Xvfb server |
@@ -60,6 +61,21 @@ legacy/modern title changes, idle boundaries and a 130-write backlog that
 must continue in later fair dispatches. This measures reduced refresh work,
 not end-to-end title latency. X11RB keeps its per-event lifecycle and ID cleanup
 order, including the pending lifecycle guard while a title tail is delivered.
+
+Starting a move, resize or tracking gesture queues `GetGeometry` and root
+`QueryPointer` together before awaiting either reply. Both transports previously
+waited for geometry before issuing the pointer read. Each gesture still reads
+live values and retains the original cursor and pointer-grab sequence. Both
+replies are consumed on failure, with the geometry error taking precedence.
+The public geometry and pointer getters keep their individual contracts.
+
+`native_interaction_start_snapshot_matches_sequential_reads` runs the same
+private Xvfb cases for both transports, including position, size and border
+changes, pointer positions, invalid targets, recovery after a failed pair and
+a destroyed window. The ignored `native_interaction_start_snapshot_roundtrip_benchmark`
+compares sequential and pipelined reads using each transport's own library and
+connection in alternating order. It measures the read pair, excluding cursor
+installation, the grab and compositor presentation.
 
 Every ordinary focus change reads `WM_HINTS` and `WM_PROTOCOLS` before
 waiting for either reply. This removes the second serial property wait from

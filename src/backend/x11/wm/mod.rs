@@ -18,6 +18,9 @@ pub(crate) mod focus;
 
 pub(crate) mod title_updates;
 
+#[cfg(test)]
+pub(crate) mod interaction_start;
+
 pub(crate) mod output_layout;
 
 /// Protocol-free flush-batching coordinator shared by both X11 transports.
