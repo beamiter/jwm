@@ -5,7 +5,7 @@ use super::{
     RemoteResult,
     canvas::{Canvas, Event, Layout, Role, Window},
     wayland_capture::PROTOCOL_TIMEOUT,
-    wayland_io::{allocate_xrgb, local_connection, pump_wayland, read_keymap},
+    wayland_io::{allocate_shm, buffer_layout, local_connection, pump_wayland, read_keymap},
 };
 use std::{
     collections::VecDeque,
@@ -28,6 +28,7 @@ use xkbcommon::xkb;
 use zeroize::Zeroizing;
 
 struct Buffer {
+    format: wl_shm::Format,
     file: File,
     object: wl_buffer::WlBuffer,
     busy: bool,
@@ -40,7 +41,7 @@ impl Drop for Buffer {
     }
 }
 
-/// Two bounded SHM slots, also used by the in-viewer display menu.
+/// Two bounded SHM slots per dialog or viewer overlay.
 /// Keep each buffer immutable until the compositor releases it.
 #[derive(Default)]
 pub(super) struct CanvasBuffers(Vec<Buffer>);
@@ -67,15 +68,42 @@ impl CanvasBuffers {
         D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
     {
         let size = (u16::try_from(canvas.width)?, u16::try_from(canvas.height)?);
-        self.0.retain(|slot| slot.busy || slot.size == size);
+        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
+        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
+            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
+        }
+        self.present_pixels(size, wl_shm::Format::Xrgb8888, &pixels, surface, shm, qh)
+    }
+
+    pub(super) fn present_pixels<D>(
+        &mut self,
+        size: (u16, u16),
+        format: wl_shm::Format,
+        pixels: &[u8],
+        surface: &wl_surface::WlSurface,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+    ) -> RemoteResult<()>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
+        let (_, len) = buffer_layout(u32::from(size.0), u32::from(size.1))?;
+        if !matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888)
+            || pixels.len() != len
+        {
+            return Err("invalid Wayland overlay pixels".into());
+        }
+        self.0
+            .retain(|slot| slot.busy || (slot.size == size && slot.format == format));
         let slot = if let Some(i) = self.0.iter().position(|slot| !slot.busy) {
             i
         } else {
             if self.0.len() >= 2 {
                 return Err("Wayland dialog buffers still busy".into());
             }
-            let (file, object) = allocate_xrgb(shm, qh, size)?;
+            let (file, object) = allocate_shm(shm, qh, size, format)?;
             self.0.push(Buffer {
+                format,
                 file,
                 object,
                 size,
@@ -84,11 +112,7 @@ impl CanvasBuffers {
             self.0.len() - 1
         };
         let buffer = &mut self.0[slot];
-        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
-        for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
-            pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
-        }
-        buffer.file.write_all_at(&pixels, 0)?;
+        buffer.file.write_all_at(pixels, 0)?;
         surface.attach(Some(&buffer.object), 0, 0);
         surface.damage_buffer(0, 0, size.0.into(), size.1.into());
         buffer.busy = true;

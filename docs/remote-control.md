@@ -1504,10 +1504,11 @@ it does not silently reinterpret v7 video or cursor selector semantics.
 Historically, the v19 hello prefix is the existing 8-byte magic, big-endian `u16` version,
 and capability flags. Both hellos append three one-byte selectors in order:
 codec `1` (JPEG tiles), cursor `1` (composited) or `2` (independent), input `1`
-(X11 keycodes). A viewer advertises independent cursor only after verifying local XRender
-ARGB32 support and also accepts composited fallback. A host with XFixes and exactly one X screen/root selects independent when
-requested; otherwise it
-acknowledges composited video. Cursor is independent of input permission, so
+(X11 keycodes). An X11 viewer checks local XRender ARGB32 support. A native
+Wayland desktop viewer checks for ARGB8888 shared memory and xdg-shell v3.
+Both accept composited fallback. An X11 host with XFixes and exactly one X
+screen/root can select independent when requested. Cursor display is
+independent of input permission, so
 view-only viewers also see host-local cursor movement.
 Version 9 appends a big-endian `u64` aggregate clipboard file-byte limit after
 the selectors in both hellos. The viewer offers its limit; the host acknowledges
@@ -2857,12 +2858,24 @@ The host polls authoritative XFixes shape and pointer position on a separate
 still delay a cursor poll; this is not a separate capture connection/thread.
 Cursor messages do not renew the receiver’s video idle budget. Cursor-only
 changes no longer invalidate video Damage gating or composite pixels into
-captured frames. The viewer caches an ARGB32 XRender Picture and queues OVER
+captured frames. The X11 viewer caches an ARGB32 XRender Picture and queues OVER
 onto its window
 after restoring the clean backing. Same-shape motion performs no GetImage,
 full-frame upload or synchronous reply wait. Shape changes perform a bounded
 upload. The old cursor rectangle is restored and Expose/resize repaints it.
 Host-local motion and view-only sessions use the same path.
+
+The native Wayland desktop viewer places an input-transparent, non-grabbing
+popup over the last presented video. Both viewers use the same hotspot,
+clipping and geometry checks. A reposition can be outstanding while new
+positions arrive. Only the newest pending position is retained. Integer
+motion reuses the sprite buffer and damages just the sprite, without a
+video commit or presentation acknowledgement. The viewer bounds the two
+ARGB buffers to 1024 × 1024 physical pixels each and hides a larger scaled
+sprite. The Displays menu temporarily takes priority. A discarded picture,
+source switch or disconnect removes the overlay. Scoped window viewers
+continue to use their existing cursor behavior.
+
 An oversized/unavailable cursor or recoverable XFixes failure sends a bounded
 transparent hidden sentinel, removing an earlier visible cursor safely. A cursor
 outside the selected sharing region also uses that sentinel and coordinates

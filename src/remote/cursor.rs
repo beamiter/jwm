@@ -124,6 +124,96 @@ impl CursorPosition {
     }
 }
 
+/// Physical pixels of the presented image. Display backends use the same
+/// clipping, fractional hotspot and generation checks before painting.
+pub(super) const XFIXED_ONE: i32 = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Letterbox {
+    pub(super) x: u16,
+    pub(super) y: u16,
+    pub(super) width: u16,
+    pub(super) height: u16,
+}
+
+#[derive(Debug)]
+pub(super) struct CursorPlacement {
+    pub(super) left: i64,
+    pub(super) top: i64,
+    pub(super) scale_x: i64,
+    pub(super) scale_y: i64,
+    pub(super) offset_x: i64,
+    pub(super) offset_y: i64,
+    pub(super) clip: Letterbox,
+}
+
+pub(super) fn cursor_placement(
+    position: &CursorPosition,
+    shape: &CursorShape,
+    epoch: u64,
+    source: (u16, u16),
+    geometry: Letterbox,
+) -> Option<CursorPlacement> {
+    if !position.visible
+        || position.shape_id != shape.id
+        || position.geometry_epoch != epoch
+        || (position.source_width, position.source_height) != source
+        || source.0 == 0
+        || source.1 == 0
+        || geometry.width == 0
+        || geometry.height == 0
+        || shape.width == 0
+        || shape.height == 0
+    {
+        return None;
+    }
+    let left = i64::from(geometry.x)
+        + ((i64::from(position.x) - i64::from(shape.hotspot_x)) * i64::from(geometry.width))
+            .div_euclid(i64::from(source.0));
+    let top = i64::from(geometry.y)
+        + ((i64::from(position.y) - i64::from(shape.hotspot_y)) * i64::from(geometry.height))
+            .div_euclid(i64::from(source.1));
+    let source_left = i64::from(position.x) - i64::from(shape.hotspot_x);
+    let source_top = i64::from(position.y) - i64::from(shape.hotspot_y);
+    let ceil_div = |n: i64, d: i64| -(-n).div_euclid(d);
+    let right = (i64::from(geometry.x)
+        + ceil_div(
+            (source_left + i64::from(shape.width)) * i64::from(geometry.width),
+            i64::from(source.0),
+        ))
+    .min(i64::from(geometry.x) + i64::from(geometry.width));
+    let bottom = (i64::from(geometry.y)
+        + ceil_div(
+            (source_top + i64::from(shape.height)) * i64::from(geometry.height),
+            i64::from(source.1),
+        ))
+    .min(i64::from(geometry.y) + i64::from(geometry.height));
+    let x = left.max(i64::from(geometry.x));
+    let y = top.max(i64::from(geometry.y));
+    // X11 destination coordinates are signed 16-bit.
+    if right <= x || bottom <= y || x > i64::from(i16::MAX) || y > i64::from(i16::MAX) {
+        return None;
+    }
+    Some(CursorPlacement {
+        left,
+        top,
+        scale_x: i64::from(source.0) * i64::from(XFIXED_ONE) / i64::from(geometry.width),
+        scale_y: i64::from(source.1) * i64::from(XFIXED_ONE) / i64::from(geometry.height),
+        offset_x: (x - i64::from(geometry.x)) * i64::from(source.0) * i64::from(XFIXED_ONE)
+            / i64::from(geometry.width)
+            - source_left * i64::from(XFIXED_ONE),
+        offset_y: (y - i64::from(geometry.y)) * i64::from(source.1) * i64::from(XFIXED_ONE)
+            / i64::from(geometry.height)
+            - source_top * i64::from(XFIXED_ONE),
+        clip: Letterbox {
+            x: x as u16,
+            y: y as u16,
+            width: (right - x) as u16,
+            height: (bottom - y) as u16,
+        },
+    })
+}
+
 /// At most the current shape plus one pending update; motion never queues.
 #[derive(Default)]
 pub(crate) struct CursorInbox {

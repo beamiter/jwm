@@ -669,6 +669,33 @@ def validate_remote_hub(dest):
     return dict(search=True, focus_restored=True, retired=True, phone_invitation=True)
 
 
+def validate_remote_cursor(dest):
+    """Track the visible remote sprite and absence of trails in real KMS output."""
+    intervals, video = json.loads((dest / "cursor_counts.json").read_text())
+    require(intervals >= 8 and intervals > video > 0,
+            f"motion stalled behind one-FPS video: {intervals} cursor intervals, {video} images")
+    samples = {"initial": (260, 194), "moved": (761, 570), "after": (620, 354), "shape": (506, 190)}
+    for name, expected in {**samples, "hidden": None, "return": samples["initial"]}.items():
+        with Image.open(dest / f"cursor_{name}.png") as frame:
+            rgb = frame.convert("RGB")
+            for point in samples.values():
+                x, y = point
+                # The controlled guest has a red root. Only the crosshair
+                # or the arrow can occupy these areas, away from local UI.
+                pixels = rgb.crop((x - 15, y - 15, x + 16, y + 16))
+                xs = [u for v in range(pixels.height) for u in range(pixels.width)
+                      if max(abs(a - b) for a, b in zip(pixels.getpixel((u, v)), (239, 32, 32))) > 65]
+                require(len(xs) >= 8 if point == expected else not xs,
+                        f"missing or stale cursor {name} at {point}: {len(xs)}")
+                if xs:
+                    # The X core font has a 10 px arrow and 16 px crosshair.
+                    span = max(xs) - min(xs) + 1
+                    require(5 <= span <= 11 if name == "shape" else 12 <= span <= 17,
+                            f"unexpected {name} cursor width {span}")
+    return dict(cursor_intervals=intervals, video_frames=video, motion=True, shape=True,
+                hidden_outside_region=True, resumed=True)
+
+
 def validate_remote_ssh(read):
     for mode in ("view", "control"):
         rgb = read(f"ssh_{mode}_pixel")
@@ -1680,6 +1707,7 @@ def main():
                                         f"native {launch} missing X11 root at {sample}: {red}")
                     summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["hub"] = validate_remote_hub(dest)
+                    summary[topology]["cursor"] = validate_remote_cursor(dest)
                     summary[topology]["recovery"] = validate_remote_recovery(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), dest)
                     summary[topology]["native_launch"] = dict(profile=True, ssh_loopback_fixture=True)

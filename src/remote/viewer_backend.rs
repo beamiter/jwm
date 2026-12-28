@@ -515,13 +515,19 @@ impl Viewer {
             Self::Wayland(viewer) => viewer.resume_disconnected_window(source),
         }
     }
+    pub(super) fn supports_desktop_cursor(&self) -> bool {
+        match self {
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => v.supports_desktop_cursor(),
+            Self::X11(_) => false,
+        }
+    }
+
     pub(super) fn enable_cursor_plane(&mut self) -> RemoteResult<()> {
         match self {
             Self::X11(v) => v.enable_cursor_plane(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                Err(std::io::Error::other("Wayland viewer cursor plane is unsupported").into())
-            }
+            Self::Wayland(v) => v.enable_cursor_plane(),
         }
     }
     pub(super) fn set_cursor_update(
@@ -532,10 +538,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.set_cursor_update(shape, position),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = (shape, position);
-                Err(std::io::Error::other("Wayland viewer cursor plane is unsupported").into())
-            }
+            Self::Wayland(v) => v.set_cursor_update(shape, position),
         }
     }
     pub(super) fn enable_wayland_pointer(

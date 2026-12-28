@@ -543,6 +543,63 @@ report ssh_events cat /ssh-events
 kill "$probe"
 wait_exit "$probe"
 echo "Wayland SSH host withdrawal, denial, approved viewing and control completed"
+# A one-FPS X11 root stays red. An input-free viewer must still paint
+# pointer motion over it through the independent cursor stream.
+DISPLAY=:92 xsetroot -solid '#ef2020'
+DISPLAY=:92 cursor-probe >/cursor.log 2>&1 &
+cursor_probe=$!
+wait_log /cursor.log 'cursor windows ready' "$cursor_probe"
+xctl mousemove 384 288
+DISPLAY=:92 jwm-remote host --once --key-file /root/test.key --listen 127.0.0.1:45269 \
+    --fps 1 --region=1024x768+128+96 --capture-source root >/host.log 2>&1 &
+host=$!
+wait_log /host.log 'listening on' "$host"
+jwm-remote connect 127.0.0.1:45269 --viewer-backend wayland-desktop \
+    --view-only --jpeg --stats-json --key-file /root/test.key >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'connected;' "$viewer"
+wait_title 'View only' 'View only'
+sleep .5
+step cursor_initial
+xctl mousemove 896 672
+sleep .35
+step cursor_moved
+i=1
+while [ "$i" -le 16 ]; do
+    xctl mousemove $((304+28*i)) 451
+    sleep .06
+    i=$((i+1))
+done
+sleep .4
+step cursor_after
+xctl mousemove 635 283
+sleep .45
+step cursor_shape
+# Outside the crop, no off-region sprite or position may remain visible.
+xctl mousemove 1277 958
+sleep .35
+step cursor_hidden
+xctl mousemove 384 288
+sleep .35
+step cursor_return
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait_exit "$host"
+wait "$viewer"
+kill "$cursor_probe"
+wait_exit "$cursor_probe"
+# Keep only the cursor interval count and video frame count. The final
+# window can be partial, so sum over all windows in the viewer process.
+cursor_counts() {
+    awk -F'"cursor_interval_ms":' '
+    /"type":"jwm_remote_viewer_stats"/ && NF==2 {
+        if (match($2, /"observations":[0-9]+/)) c += substr($2,RSTART+15,RLENGTH-15)
+        if (match($0, /"received":[0-9]+/)) v += substr($0,RSTART+11,RLENGTH-11)
+    }
+    END { printf "[%d,%d]\n", c,v }' /viewer.log
+}
+report cursor_counts cursor_counts
+echo "Independent cursor on one-FPS desktop completed"
 # A 16:9 region leaves visible black bars in this 4:3 guest. Exercise
 # real local pointer crossings and check exact input at the X11 recipient.
 xctl windowfocus "$root"

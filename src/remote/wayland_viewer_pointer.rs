@@ -22,7 +22,7 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    fn layout(self) -> Option<super::damage::Layout> {
+    pub(super) fn layout(self) -> Option<super::damage::Layout> {
         super::damage::Layout::new(
             self.encoded,
             (

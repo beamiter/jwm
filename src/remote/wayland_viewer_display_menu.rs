@@ -112,6 +112,11 @@ impl WaylandViewer {
             d.overlay = None;
             return Ok(());
         };
+        // The menu has priority. Never create sibling popup roles for a
+        // cursor and a chooser with competing dismissal lifetimes.
+        if let Some(cursor) = &mut d.remote_cursor {
+            cursor.hide();
+        }
         let rect = (left, canvas.width as i32, canvas.height as i32);
         let qh = self.queue.handle();
         // v1 has no reposition request. Replace the role on expansion,
@@ -211,8 +216,13 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let Some(layer) = s.desktop.as_mut().and_then(|d| d.overlay.as_mut()) {
-            layer.buffers.release(buffer);
+        if let Some(d) = s.desktop.as_mut() {
+            if let Some(layer) = &mut d.overlay {
+                layer.buffers.release(buffer);
+            }
+            if let Some(cursor) = &mut d.remote_cursor {
+                cursor.release(buffer);
+            }
         }
     }
 }

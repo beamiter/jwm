@@ -91,6 +91,44 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_hub(root)
                 path.write_bytes(before)
 
+    def test_independent_cursor_needs_motion_shapes_no_trails_and_fewer_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counts = root / "cursor_counts.json"
+            counts.write_text("[15,3]")
+            for name, point in (("initial", (260, 194)), ("moved", (761, 570)),
+                                ("after", (620, 354)), ("shape", (506, 190))):
+                img = KMS.Image.new("RGB", (1024, 768), (239, 32, 32))
+                x, y = point
+                width = 10 if name == "shape" else 15
+                img.paste("white", (x - 5, y, x - 5 + width, y + 4))
+                img.save(root / f"cursor_{name}.png")
+            hidden = root / "cursor_hidden.png"
+            KMS.Image.new("RGB", img.size, (239, 32, 32)).save(hidden)
+            (root / "cursor_return.png").write_bytes((root / "cursor_initial.png").read_bytes())
+            self.assertEqual(KMS.validate_remote_cursor(root)["cursor_intervals"], 15)
+            for bad in ("[15,16]", "[0,3]", "[12,0]"):
+                counts.write_text(bad)
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_cursor(root)
+            counts.write_text("[15,3]")
+            empty = hidden.read_bytes()
+            img.save(hidden)
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_cursor(root)
+            hidden.write_bytes(empty)
+            img.paste("white", (501, 190, 516, 194))
+            img.save(root / "cursor_shape.png")
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_cursor(root)
+            img.paste("white", (260, 194, 266, 200))
+            img.save(root / "cursor_shape.png")
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_cursor(root)
+            (root / "cursor_shape.png").write_bytes((root / "cursor_initial.png").read_bytes())
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_cursor(root)
+
     @staticmethod
     def remote_edges(kind, code):
         return [[kind, "1", "2", str(code), "Value(" + edge + ")"] for edge in ("Pressed", "Released")]

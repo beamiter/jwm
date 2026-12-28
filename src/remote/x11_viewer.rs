@@ -32,7 +32,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::x11_utils::{TryParseFd, X11Error};
 
-use super::cursor::{CursorPosition, CursorShape};
+use super::cursor::{
+    CursorPlacement, CursorPosition, CursorShape, Letterbox, XFIXED_ONE, cursor_placement,
+};
 use super::frame::{DamageRegions, DecodedFrame, FrameDamage, RecyclableDecodedFrame};
 use super::pacing::EventPollBudget;
 use super::scaling::{ScalingPolicy, nvidia_driver};
@@ -56,7 +58,6 @@ const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 const SHM_FD_VERSION: (u16, u16) = (1, 2);
 const RENDER_CLIENT_VERSION: (u32, u32) = (0, 11);
 const RENDER_MIN_VERSION: (u32, u32) = (0, 10);
-const XFIXED_ONE: i32 = 1 << 16;
 const RENDER_FILTER_BILINEAR: &[u8] = b"bilinear";
 const CPU_PREPARATION_MAX_AXIS: u32 = 4096;
 const CPU_PREPARATION_MAX_PIXELS: u32 = 4096 * 2160;
@@ -605,83 +606,6 @@ impl CursorPlane {
         self.position = Some(position);
         true
     }
-}
-
-#[derive(Debug)]
-struct CursorPlacement {
-    left: i64,
-    top: i64,
-    scale_x: i64,
-    scale_y: i64,
-    offset_x: i64,
-    offset_y: i64,
-    clip: Letterbox,
-}
-
-fn cursor_placement(
-    position: &CursorPosition,
-    shape: &CursorShape,
-    epoch: u64,
-    source: (u16, u16),
-    geometry: Letterbox,
-) -> Option<CursorPlacement> {
-    if !position.visible
-        || position.geometry_epoch != epoch
-        || (position.source_width, position.source_height) != source
-        || source.0 == 0
-        || source.1 == 0
-        || geometry.width == 0
-        || geometry.height == 0
-        || shape.width == 0
-        || shape.height == 0
-    {
-        return None;
-    }
-    let left = i64::from(geometry.x)
-        + ((i64::from(position.x) - i64::from(shape.hotspot_x)) * i64::from(geometry.width))
-            .div_euclid(i64::from(source.0));
-    let top = i64::from(geometry.y)
-        + ((i64::from(position.y) - i64::from(shape.hotspot_y)) * i64::from(geometry.height))
-            .div_euclid(i64::from(source.1));
-    let source_left = i64::from(position.x) - i64::from(shape.hotspot_x);
-    let source_top = i64::from(position.y) - i64::from(shape.hotspot_y);
-    let ceil_div = |n: i64, d: i64| -(-n).div_euclid(d);
-    let right = (i64::from(geometry.x)
-        + ceil_div(
-            (source_left + i64::from(shape.width)) * i64::from(geometry.width),
-            i64::from(source.0),
-        ))
-    .min(i64::from(geometry.x) + i64::from(geometry.width));
-    let bottom = (i64::from(geometry.y)
-        + ceil_div(
-            (source_top + i64::from(shape.height)) * i64::from(geometry.height),
-            i64::from(source.1),
-        ))
-    .min(i64::from(geometry.y) + i64::from(geometry.height));
-    let x = left.max(i64::from(geometry.x));
-    let y = top.max(i64::from(geometry.y));
-    // X11 destination coordinates are signed 16-bit.
-    if right <= x || bottom <= y || x > i64::from(i16::MAX) || y > i64::from(i16::MAX) {
-        return None;
-    }
-    Some(CursorPlacement {
-        left,
-        top,
-        scale_x: i64::from(source.0) * i64::from(XFIXED_ONE) / i64::from(geometry.width),
-        scale_y: i64::from(source.1) * i64::from(XFIXED_ONE) / i64::from(geometry.height),
-        offset_x: (x - i64::from(geometry.x)) * i64::from(source.0) * i64::from(XFIXED_ONE)
-            / i64::from(geometry.width)
-            - source_left * i64::from(XFIXED_ONE),
-        offset_y: (y - i64::from(geometry.y)) * i64::from(source.1) * i64::from(XFIXED_ONE)
-            / i64::from(geometry.height)
-            - source_top * i64::from(XFIXED_ONE),
-        clip: Letterbox {
-            x: x as u16,
-            y: y as u16,
-            width: (right - x) as u16,
-            height: (bottom - y) as u16,
-        },
-    })
 }
 
 fn cursor_transform(placement: &CursorPlacement) -> RemoteResult<Transform> {
@@ -5671,14 +5595,6 @@ fn write_bgrx32_pixels(rgb: &RgbImage, destination: &mut [u8]) -> RemoteResult<b
 }
 
 use jwm_remote_pixels::rgb_to_bgrx as pack_bgrx32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Letterbox {
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-}
 
 /// The CPU work for one full-frame upload using an observed X11 viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

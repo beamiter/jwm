@@ -188,7 +188,8 @@ pub(super) struct Desktop {
     pointer_serial: Option<u32>,
     cursor_hidden: bool,
     axes: Axes,
-    presented: Option<Mapping>,
+    pub(super) presented: Option<Mapping>,
+    pub(super) remote_cursor: Option<super::cursor::Plane>,
     discarded: u8,
     shown: bool,
     resizes_source: bool,
@@ -307,6 +308,9 @@ impl Desktop {
         self.invalidate_events();
         self.hide_menu();
         self.presented = None;
+        if let Some(plane) = &mut self.remote_cursor {
+            plane.hide();
+        }
     }
 
     fn may_retry(&self) -> bool {
@@ -335,6 +339,7 @@ impl Desktop {
     }
 
     fn freeze(&mut self) {
+        self.remote_cursor = None;
         self.shown = false;
         self.background = None;
         self.reconnecting = true;
@@ -348,6 +353,9 @@ impl Desktop {
     }
 
     pub(super) fn detach_surface(&mut self) {
+        if let Some(plane) = &mut self.remote_cursor {
+            plane.clear_source();
+        }
         self.shown = false;
         self.background = None;
         self.discarded = 0;
@@ -536,10 +544,13 @@ impl Desktop {
         else {
             return;
         };
-        // The desktop stream includes the host cursor. Hide our local
-        // cursor only while forwarding inside the painted image. If the
-        // compositor lacks the restore protocol, keep the local cursor.
+        // Keep the local pointer over bars and menus, or while waiting for
+        // the first independent cursor. Composited video includes its own.
         let hide = self.pointer_enabled
+            && self
+                .remote_cursor
+                .as_ref()
+                .is_none_or(|plane| plane.ready())
             && self.grab.ready()
             && self.point().is_some()
             && !self.menu_pointer();

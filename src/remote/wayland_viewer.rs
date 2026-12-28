@@ -22,6 +22,8 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "wayland_viewer_cursor.rs"]
+mod cursor;
 #[path = "wayland_viewer_damage.rs"]
 mod damage;
 #[path = "wayland_viewer_desktop.rs"]
@@ -473,6 +475,7 @@ struct State {
     presentation: Option<wp_presentation::WpPresentation>,
     globals: Vec<u32>,
     xrgb: bool,
+    argb: bool,
     configured: bool,
     width: u16,
     height: u16,
@@ -519,6 +522,7 @@ impl State {
             presentation: None,
             globals: Vec::new(),
             xrgb: false,
+            argb: false,
             configured: false,
             width,
             height,
@@ -1470,6 +1474,7 @@ impl WaylandViewer {
             desktop.expire_edge(now);
             desktop.poll_file_drop(now, self.state.closed);
             self.paint_display_menu();
+            self.paint_cursor_plane()?;
             self.desktop_title();
             // The transport loop writes ACKs after polling local events.
             // Keep this batch until the peer knows the newly drawn scope.
@@ -2331,10 +2336,11 @@ impl Dispatch<wl_shm::WlShm, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_shm::Event::Format {
-            format: WEnum::Value(wl_shm::Format::Xrgb8888),
+            format: WEnum::Value(format),
         } = event
         {
-            state.xrgb = true;
+            state.xrgb |= format == wl_shm::Format::Xrgb8888;
+            state.argb |= format == wl_shm::Format::Argb8888;
         }
     }
 }

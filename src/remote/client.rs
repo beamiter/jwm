@@ -1394,7 +1394,10 @@ fn run_client_session(
         ),
         ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => (
             super::viewer_backend::wayland_initial_size(options.window_size).dimensions(),
-            false,
+            desktop_viewer
+                .as_ref()
+                .or(restored)
+                .is_some_and(Viewer::supports_desktop_cursor),
         ),
     };
     let automatic_input_window = restored.is_none()

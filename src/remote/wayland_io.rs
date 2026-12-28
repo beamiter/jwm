@@ -65,6 +65,18 @@ pub(super) fn allocate_xrgb<D>(
 where
     D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
 {
+    allocate_shm(shm, qh, size, wl_shm::Format::Xrgb8888)
+}
+
+pub(super) fn allocate_shm<D>(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<D>,
+    size: (u16, u16),
+    format: wl_shm::Format,
+) -> RemoteResult<(File, wl_buffer::WlBuffer)>
+where
+    D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+{
     let (stride, bytes) = buffer_layout(u32::from(size.0), u32::from(size.1))?;
     let file = File::from(memfd_create("jwm-remote-wayland", MFdFlags::MFD_CLOEXEC)?);
     file.set_len(bytes as u64)?;
@@ -75,7 +87,7 @@ where
         i32::from(size.0),
         i32::from(size.1),
         stride,
-        wl_shm::Format::Xrgb8888,
+        format,
         qh,
         (),
     );

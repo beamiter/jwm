@@ -43,7 +43,8 @@ Use `--topology single` to skip the second boot.
 Build `jwm-remote` from the same checkout as the compositor, with default
 features. In addition to the dependencies above the desktop fixtures use
 `wl-copy` and `wl-paste`. The two mixed-backend fixtures need Xvfb, xdotool,
-xclip, xev, xwininfo, xsetroot, OpenSSL and curl. The separate
+xclip, xev, xwininfo, xsetroot, OpenSSL and curl. The `remote` cursor probe
+also needs a C compiler and the Xlib development headers. The separate
 `remote-resize` fixture uses Xvfb, xev, xwininfo and xcompmgr.
 
 ```sh
@@ -64,6 +65,10 @@ done
   in both directions and stopping on VT switch. An isolated Xvfb runs the
   X11 half of each test. The reverse direction checks the native viewer's
   grab, release, reacquisition, clipboard restrictions and toggle shortcuts.
+  On a stationary red desktop capped at one frame per second, the guest
+  compares cursor intervals with received frames. The runner checks the
+  crosshair, switching to an arrow over an input-only child, absence of
+  trails, hiding outside the shared crop and reappearance on return.
   A letterboxed region tests a shallow crossing, a timed edge release,
   dragging across a deep edge, and hover reentry with a local modifier
   held. The runner checks the resulting key and button order at the host.
