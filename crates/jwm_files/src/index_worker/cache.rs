@@ -391,7 +391,16 @@ mod tests {
         // The close alone must not invalidate cursors a second time.
         let scope = index.scope;
         drop(writer);
-        assert!(index.reconcile_once(&cancel).unwrap());
+        // IN_CLOSE_WRITE is delivered on the final close. A concurrent
+        // process launch can briefly retain the descriptor until exec.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !index.reconcile_once(&cancel).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "missing close-write notification"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(scope, index.scope);
         let past = UNIX_EPOCH + Duration::new(1_234_567_890, 123_456_789);
         for (path, key) in [(&file, b"sub/needle".as_slice()), (&folder, b"sub")] {

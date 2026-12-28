@@ -349,6 +349,13 @@ fn show_context(button: &gtk::Button, path: &Path, open_in_tab: &Navigate, keybo
     });
     menu_box.append(&open_tab_btn);
     menu_box.append(&copy_btn);
+    jwm_content_ui::menu::style_existing(
+        &popover,
+        &[
+            (&open_tab_btn, "tab-new-symbolic"),
+            (&copy_btn, "edit-copy-symbolic"),
+        ],
+    );
     popover.set_child(Some(&menu_box));
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();

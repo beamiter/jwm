@@ -320,6 +320,7 @@ pub(super) fn style(window: &(impl IsA<gtk::Window> + IsA<gtk::Widget>)) {
         );
         styled.set(Some(&display));
     });
+    jwm_content_ui::theme_bridge::sync_display_from_jwm(window);
 }
 
 pub(super) fn section_title(text: &str) -> gtk::Label {

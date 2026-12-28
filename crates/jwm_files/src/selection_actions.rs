@@ -1,4 +1,4 @@
-//! Selection commands for the primary view's committed rows.
+//! Shared selection commands for committed directory rows.
 use crate::{
     Shared, context_scope::Scope, find_in_folder::Finder, primary_list, row_model::FileRowModel,
 };
@@ -38,16 +38,16 @@ pub(crate) fn same_kind_positions(entries: &[FileEntry], anchor: usize) -> Vec<u
 }
 
 #[derive(Clone, Copy)]
-enum Change {
+pub(super) enum Change {
     All,
     Invert,
     Clear,
 }
 
-const COMMANDS: [Change; 3] = [Change::All, Change::Invert, Change::Clear];
+pub(super) const COMMANDS: [Change; 3] = [Change::All, Change::Invert, Change::Clear];
 
 impl Change {
-    fn action(self) -> &'static str {
+    pub(super) fn action(self) -> &'static str {
         match self {
             Self::All => "select-all",
             Self::Invert => "invert-selection",
@@ -55,7 +55,7 @@ impl Change {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::All => "全选（Ctrl+A）",
             Self::Invert => "反选（Ctrl+I）",
@@ -63,7 +63,7 @@ impl Change {
         }
     }
 
-    fn shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Self> {
+    pub(super) fn shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Self> {
         use gdk::{Key, ModifierType};
         let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
         let control = ModifierType::CONTROL_MASK;
@@ -77,7 +77,7 @@ impl Change {
         }
     }
 
-    fn apply(self, selection: &gtk::MultiSelection, count: u32) {
+    pub(super) fn apply(self, selection: &gtk::MultiSelection, count: u32) {
         let current = selection.selection();
         let all = gtk::Bitset::new_range(0, count);
         let target = match self {

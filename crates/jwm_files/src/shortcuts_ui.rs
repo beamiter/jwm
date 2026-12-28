@@ -1,6 +1,7 @@
 //! Categorized keyboard shortcuts reference for JWM Files.
 use crate::browser_chrome;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use std::{cell::Cell, rc::Rc};
 
 const TITLE: &str = "JWM Files · 快捷键一览";
 
@@ -17,7 +18,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Alt+↓", "打开目录历史菜单"),
             ("F5", "刷新当前目录"),
             ("Ctrl+1 / Ctrl+2", "切换列表 / 图标视图"),
-            ("Ctrl+= / - / 0", "放大 / 缩小 / 重置图标大小"),
+            ("Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 重置图标大小"),
             ("Ctrl+H", "切换显示隐藏文件"),
             ("F9", "显示或隐藏侧栏"),
             ("Alt+P", "显示或隐藏预览与详情侧栏（含颜色标签）"),
@@ -49,7 +50,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+T", "新建标签页"),
             ("Ctrl+W", "关闭当前标签页"),
             ("Ctrl+Shift+T", "恢复最近关闭的标签页"),
-            ("Ctrl+PageUp / PageDown", "切换到上一 / 下一标签页"),
+            ("Ctrl+PageUp / Ctrl+PageDown", "切换到上一 / 下一标签页"),
             (
                 "Alt+1 ~ Alt+9",
                 "快速跳转到第 1~9 个标签页（Alt+9 跳至末页）",
@@ -62,7 +63,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("双击标签栏空白处", "新建标签页"),
             ("Ctrl+N", "打开新窗口"),
-            ("Ctrl+Alt+S / R", "保存 / 恢复窗口标签页"),
+            ("Ctrl+Alt+S / Ctrl+Alt+R", "保存 / 恢复窗口标签页"),
         ],
     ),
     (
@@ -87,7 +88,18 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "拖拽空白区域 / Ctrl+拖拽",
                 "鼠标框选多个文件（点击空白处清除选区）",
             ),
-            ("直接键入字符", "按前缀快速定位文件（连按同字母循环跳转）"),
+            (
+                "两个窗格直接键入字符",
+                "按前缀快速定位\n无前缀匹配时查找名称子串",
+            ),
+            (
+                "连按同字母 / ↑ / ↓",
+                "在快速定位结果中循环跳转\n↑ 上一项，↓ 下一项",
+            ),
+            (
+                "定位时 Backspace / Esc",
+                "Backspace 删除末尾字符\nEsc 清除快速定位",
+            ),
             (
                 "拖拽到文件夹 / 标签页 / 路径 / 侧栏 / 书签 / 目录树",
                 "复制单个或多个所选项目到目标目录",
@@ -96,11 +108,23 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Shift+M", "选择与当前项同扩展名 / 同类型的全部项目"),
             (
                 "对照栏 Ctrl+F / 框选 / 拖拽 / 右键",
-                "实时筛选对照目录、框选多文件、双向拖放/一键批量复制与右键菜单",
+                "实时筛选、框选、双向复制\n右键打开所选项目菜单",
             ),
             (
-                "对照栏快捷键",
-                "Ctrl+A 全选、Ctrl+Shift+A 清选、Ctrl+Shift+M 选同类型、Ctrl+Shift+C 复制路径、Alt+←/→/↑ 导航、F5 刷新",
+                "对照栏 Enter / Esc",
+                "筛选后 Enter 返回文件列表\nEsc 退出筛选并清空条件",
+            ),
+            (
+                "对照栏 Ctrl+A / Ctrl+I / Ctrl+Shift+A",
+                "全选 / 反选 / 清除选区",
+            ),
+            (
+                "对照栏 Ctrl+Shift+M / Ctrl+Shift+C",
+                "选择同类型 / 复制完整路径",
+            ),
+            (
+                "对照栏 Alt+← / Alt+→ / Alt+↑ / F5",
+                "后退 / 前进 / 上一级 / 刷新",
             ),
             ("Shift+F10 / Menu", "打开上下文菜单"),
             ("F1", "打开快捷键一览"),
@@ -134,7 +158,119 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn build_card(title: &str, items: &[(&str, &str)]) -> gtk::Box {
+struct Shortcut {
+    keys: &'static str,
+    description: &'static str,
+    keywords: String,
+}
+
+struct Alternative {
+    row: usize,
+    description: &'static str,
+    keywords: String,
+    chord: Option<String>,
+}
+
+struct Catalog {
+    rows: Vec<Shortcut>,
+    alternatives: Vec<Alternative>,
+}
+
+fn keyboard_chord(label: &str) -> Option<String> {
+    let label = label.split_whitespace().last()?;
+    // Exclude the pointer and drag gestures printed alongside chords.
+    // The shared command matcher owns modifier parsing and canonicalization.
+    let key = label.rsplit('+').next()?;
+    let character = key.len() == 1 && key.as_bytes()[0].is_ascii_graphic();
+    let function_key = key
+        .strip_prefix('F')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number));
+    let named = matches!(
+        key,
+        "←" | "→"
+            | "↑"
+            | "↓"
+            | "Enter"
+            | "Return"
+            | "Backspace"
+            | "Space"
+            | "Delete"
+            | "Escape"
+            | "Esc"
+            | "Menu"
+            | "PageUp"
+            | "PageDown"
+            | "Home"
+            | "End"
+            | "Tab"
+    );
+    (character || function_key || named).then(|| jwm_content_core::commands::shortcut_label(label))
+}
+
+fn catalog() -> Catalog {
+    let rows: Vec<_> = SECTIONS
+        .iter()
+        .flat_map(|&(section, items)| {
+            items.iter().map(move |&(keys, description)| Shortcut {
+                keys,
+                description,
+                keywords: format!("{section} {keys}"),
+            })
+        })
+        .collect();
+    // Build the alternatives once. Mouse gestures stay searchable as text,
+    // and key:none can distinguish rows without a keyboard shortcut.
+    let mut alternatives = Vec::new();
+    for (row, item) in rows.iter().enumerate() {
+        let chords: Vec<_> = if item.keys == "Alt+1 ~ Alt+9" {
+            (1..=9).map(|number| format!("Alt+{number}")).collect()
+        } else {
+            item.keys.split(" / ").filter_map(keyboard_chord).collect()
+        };
+        if chords.is_empty() {
+            alternatives.push(Alternative {
+                row,
+                description: item.description,
+                keywords: item.keywords.clone(),
+                chord: None,
+            });
+        } else {
+            for chord in chords {
+                alternatives.push(Alternative {
+                    row,
+                    description: item.description,
+                    keywords: item.keywords.clone(),
+                    chord: Some(chord),
+                });
+            }
+        }
+    }
+    Catalog { rows, alternatives }
+}
+
+fn matching(catalog: &Catalog, query: &str) -> Vec<usize> {
+    let hits = jwm_content_core::commands::matching_fuzzy(&catalog.alternatives, query, |item| {
+        (
+            item.description,
+            item.keywords.as_str(),
+            item.chord.as_deref(),
+        )
+    });
+    let mut seen = vec![false; catalog.rows.len()];
+    hits.into_iter()
+        .filter_map(|index| {
+            let row = catalog.alternatives[index].row;
+            if std::mem::replace(&mut seen[row], true) {
+                None
+            } else {
+                Some(row)
+            }
+        })
+        .collect()
+}
+
+fn build_card(title: &str, items: &[(&str, &str)]) -> (gtk::Box, Vec<gtk::Box>) {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
     card.add_css_class("jwm-shortcuts-card");
     let heading = gtk::Label::new(Some(title));
@@ -143,6 +279,7 @@ fn build_card(title: &str, items: &[(&str, &str)]) -> gtk::Box {
     heading.set_margin_bottom(2);
     card.append(&heading);
 
+    let mut rows = Vec::with_capacity(items.len());
     for &(keys, description) in items {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.add_css_class("jwm-shortcut-row");
@@ -150,15 +287,20 @@ fn build_card(title: &str, items: &[(&str, &str)]) -> gtk::Box {
         desc.set_xalign(0.0);
         desc.set_hexpand(true);
         desc.set_wrap(true);
-        let badge = gtk::Label::new(Some(keys));
-        badge.add_css_class("jwm-keycap");
+        desc.set_max_width_chars(22);
+        let badge = jwm_content_ui::keycap(keys);
         badge.set_halign(gtk::Align::End);
-        badge.set_valign(gtk::Align::Center);
+        badge.set_wrap(true);
+        badge.set_max_width_chars(16);
+        badge.set_width_chars(10);
+        badge.set_selectable(true);
+        jwm_content_ui::accessibility::set_text(&badge, keys, Some(description));
         row.append(&desc);
         row.append(&badge);
         card.append(&row);
+        rows.push(row);
     }
-    card
+    (card, rows)
 }
 
 fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
@@ -179,27 +321,108 @@ fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
     root.set_margin_top(16);
     root.set_margin_bottom(14);
 
-    let grid = gtk::Grid::builder()
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("搜索操作、分区或快捷键，例如 重命名、知识库、Ctrl+Shift+C")
+        .hexpand(true)
+        .build();
+    search.set_widget_name("jwm-files-shortcuts-search");
+    jwm_content_ui::accessibility::set_text(
+        &search,
+        "搜索快捷键",
+        Some("按操作、分区或组合键筛选。Esc 清空搜索，再按一次关闭。Ctrl+F 聚焦搜索。"),
+    );
+    root.append(&search);
+
+    let flow = gtk::FlowBox::builder()
         .column_spacing(14)
         .row_spacing(14)
-        .column_homogeneous(true)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .homogeneous(true)
+        .selection_mode(gtk::SelectionMode::None)
+        .valign(gtk::Align::Start)
         .build();
-    for (index, &(title, items)) in SECTIONS.iter().enumerate() {
-        let card = build_card(title, items);
-        let col = (index % 2) as i32;
-        let row = (index / 2) as i32;
-        grid.attach(&card, col, row, 1, 1);
+    flow.set_widget_name("jwm-files-shortcuts-cards");
+    let mut cards = Vec::new();
+    for &(title, items) in SECTIONS {
+        let (card, rows) = build_card(title, items);
+        let child = gtk::FlowBoxChild::new();
+        child.set_child(Some(&card));
+        flow.insert(&child, -1);
+        cards.push((child, rows));
     }
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .hexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&grid)
+        .child(&flow)
         .build();
+    scroll.set_widget_name("jwm-files-shortcuts-results");
     root.append(&scroll);
 
+    let empty = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    empty.set_widget_name("jwm-files-shortcuts-empty");
+    empty.set_valign(gtk::Align::Center);
+    empty.set_vexpand(true);
+    empty.set_visible(false);
+    let message = gtk::Label::new(Some("没有匹配的快捷键，请缩短搜索或清空后查看全部操作。"));
+    message.set_wrap(true);
+    message.set_justify(gtk::Justification::Center);
+    empty.append(&message);
+    let clear = gtk::Button::with_label("清空搜索");
+    clear.set_widget_name("jwm-files-shortcuts-clear");
+    clear.set_halign(gtk::Align::Center);
+    clear.connect_clicked({
+        let search = search.downgrade();
+        move |_| {
+            if let Some(search) = search.upgrade() {
+                search.set_text("");
+                search.grab_focus();
+            }
+        }
+    });
+    empty.append(&clear);
+    root.append(&empty);
+
+    let count = gtk::Label::new(None);
+    count.set_widget_name("jwm-files-shortcuts-count");
+    count.add_css_class("dim-label");
+    count.set_xalign(0.0);
+    let catalog = catalog();
+    count.set_text(&format!("共 {} 项快捷键", catalog.rows.len()));
+    search.connect_changed({
+        let (scroll, empty, count) = (scroll.downgrade(), empty.downgrade(), count.downgrade());
+        move |search| {
+            let hits = matching(&catalog, search.text().as_str());
+            let mut visible = vec![false; catalog.rows.len()];
+            for &index in &hits {
+                visible[index] = true;
+            }
+            let mut index = 0;
+            for (card, rows) in &cards {
+                let mut any = false;
+                for row in rows {
+                    row.set_visible(visible[index]);
+                    any |= visible[index];
+                    index += 1;
+                }
+                card.set_visible(any);
+            }
+            if let Some(scroll) = scroll.upgrade() {
+                scroll.set_visible(!hits.is_empty());
+                scroll.vadjustment().set_value(0.0);
+            }
+            if let Some(empty) = empty.upgrade() {
+                empty.set_visible(hits.is_empty());
+            }
+            if let Some(count) = count.upgrade() {
+                count.set_text(&format!("{} / {} 项快捷键", hits.len(), catalog.rows.len()));
+            }
+        }
+    });
+
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let tip = gtk::Label::new(Some("按 Esc 关闭此窗口"));
+    let tip = gtk::Label::new(Some("Esc 清空搜索 / 关闭 · Ctrl+F 搜索"));
     tip.add_css_class("dim-label");
     tip.set_xalign(0.0);
     tip.set_hexpand(true);
@@ -212,6 +435,7 @@ fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
             }
         }
     });
+    footer.append(&count);
     footer.append(&tip);
     footer.append(&close);
     root.append(&footer);
@@ -219,13 +443,44 @@ fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let composing = Rc::new(Cell::new(false));
+    if let Some(text) = search.delegate().and_downcast::<gtk::Text>() {
+        text.set_max_length(256);
+        text.connect_preedit_changed({
+            let composing = composing.clone();
+            move |_, value| composing.set(!value.is_empty())
+        });
+    }
     keys.connect_key_pressed({
         let panel = panel.downgrade();
-        move |_, key, _, _| {
-            if key == gdk::Key::Escape
-                && let Some(panel) = panel.upgrade()
-            {
-                panel.close();
+        let search = search.downgrade();
+        move |_, key, _, modifiers| {
+            if composing.get() {
+                return glib::Propagation::Proceed;
+            }
+            let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+            let Some(search) = search.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if matches!(key, gdk::Key::f | gdk::Key::F) && mods == gdk::ModifierType::CONTROL_MASK {
+                search.grab_focus();
+                search.select_region(0, -1);
+                return glib::Propagation::Stop;
+            }
+            if matches!(key, gdk::Key::u | gdk::Key::U) && mods == gdk::ModifierType::CONTROL_MASK {
+                search.set_text("");
+                search.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::Escape && mods.is_empty() {
+                if search.text().is_empty() {
+                    if let Some(panel) = panel.upgrade() {
+                        panel.close();
+                    }
+                } else {
+                    search.set_text("");
+                    search.grab_focus();
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -233,6 +488,7 @@ fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
     });
     panel.add_controller(keys);
     panel.present();
+    search.grab_focus();
     panel
 }
 
@@ -254,4 +510,142 @@ pub(super) fn install(app: &gtk::Application, window: &gtk::ApplicationWindow) {
     });
     window.add_action(&action);
     app.set_accels_for_action("win.show-shortcuts", &["F1"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_search_matches_operations_sections_and_chords() {
+        let catalog = catalog();
+        let rename = matching(&catalog, "重命名");
+        assert!(rename.iter().any(|&index| catalog.rows[index].keys == "F2"));
+        let knowledge = matching(&catalog, "知识库工作区");
+        assert!(!knowledge.is_empty());
+        assert!(
+            knowledge
+                .iter()
+                .all(|&index| catalog.rows[index].keywords.starts_with("知识库工作区 "))
+        );
+        let chords = matching(&catalog, "key:Ctrl+Shift+C");
+        assert!(
+            chords
+                .iter()
+                .any(|&index| catalog.rows[index].keys == "Ctrl+Shift+C")
+        );
+        let alternatives = matching(&catalog, "key:Ctrl+I");
+        assert!(
+            alternatives
+                .iter()
+                .any(|&index| catalog.rows[index].keys.contains("Ctrl+I"))
+        );
+        let page_down = matching(&catalog, "key:Ctrl+PageDown");
+        assert!(
+            page_down
+                .iter()
+                .any(|&index| catalog.rows[index].keys == "Ctrl+PageUp / Ctrl+PageDown")
+        );
+        assert!(matching(&catalog, "key:Alt+Backspace").is_empty());
+        assert!(matching(&catalog, "key:Shift+Menu").is_empty());
+        assert!(matching(&catalog, "key:Ctrl+框选").is_empty());
+        assert!(!matching(&catalog, "key:Backspace").is_empty());
+        assert!(!matching(&catalog, "key:Menu").is_empty());
+        assert!(!matching(&catalog, "key:Alt+5").is_empty());
+        assert!(
+            matching(&catalog, "key:none")
+                .iter()
+                .any(|&index| { catalog.rows[index].keys == "双击标签栏空白处" })
+        );
+        assert!(
+            matching(&catalog, "key:any")
+                .iter()
+                .all(|&index| { catalog.rows[index].keys != "双击标签栏空白处" })
+        );
+        assert!(matching(&catalog, "definitely-unmatched-shortcut-xyz").is_empty());
+        assert_eq!(matching(&catalog, "").len(), catalog.rows.len());
+    }
+
+    fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if root.widget_name() == name {
+            return Some(root.clone());
+        }
+        let mut next = root.first_child();
+        while let Some(child) = next {
+            next = child.next_sibling();
+            if let Some(found) = named(&child, name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires a private native X11 or Wayland display; run in its own process"]
+    fn native_shortcut_help_filters_recovers_and_clears_before_closing() {
+        use glib::translate::IntoGlib;
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ShortcutHelpAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let panel = show(&parent);
+        let root = panel.upcast_ref::<gtk::Widget>();
+        let search = named(root, "jwm-files-shortcuts-search")
+            .unwrap()
+            .downcast::<gtk::SearchEntry>()
+            .unwrap();
+        let results = named(root, "jwm-files-shortcuts-results").unwrap();
+        let empty = named(root, "jwm-files-shortcuts-empty").unwrap();
+        let clear = named(root, "jwm-files-shortcuts-clear")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let count = named(root, "jwm-files-shortcuts-count")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        search.set_text("重命名");
+        assert!(results.is_visible());
+        assert!(!empty.is_visible());
+        assert!(count.text().starts_with("1 /"));
+        search.set_text("definitely-unmatched-shortcut-xyz");
+        assert!(!results.is_visible());
+        assert!(empty.is_visible());
+        clear.emit_clicked();
+        assert!(search.text().is_empty());
+        assert!(results.is_visible());
+        assert!(!empty.is_visible());
+        let controllers = panel.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .unwrap();
+        search.set_text("知识库");
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gdk::Key::Escape.into_glib(),
+                &0u32,
+                &gdk::ModifierType::empty(),
+            ]
+        ));
+        assert!(search.text().is_empty());
+        assert!(panel.is_visible());
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gdk::Key::Escape.into_glib(),
+                &0u32,
+                &gdk::ModifierType::empty(),
+            ]
+        ));
+        assert!(!panel.is_visible());
+        parent.destroy();
+    }
 }

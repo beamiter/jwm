@@ -1,6 +1,7 @@
 //! An independent local comparison view with an explicit copy destination.
 //! It does not share the main view's navigation history.
 use crate::selection::{self, PrimarySelectionExt};
+use crate::selection_actions::{COMMANDS, Change};
 use crate::{
     copy_ui::{CopyBuffer, notice, paste_into},
     navigation::{Destination, Navigation},
@@ -43,21 +44,18 @@ struct State {
 
 impl State {
     fn recompute_visible(&mut self) -> Arc<Vec<FileEntry>> {
-        let needle = self.filter.trim().to_lowercase();
-        let visible = if needle.is_empty() {
+        let visible = if self.filter.trim().is_empty() {
             Arc::clone(&self.entries)
-        } else {
+        } else if let Some(query) = jwm_file_core::NameQuery::parse(&self.filter) {
             Arc::new(
                 self.entries
                     .iter()
-                    .filter(|entry| {
-                        jwm_file_core::display_native_name(&entry.name)
-                            .to_lowercase()
-                            .contains(&needle)
-                    })
+                    .filter(|entry| query.matches_name(&entry.name))
                     .cloned()
                     .collect(),
             )
+        } else {
+            Arc::default()
         };
         self.visible = Arc::clone(&visible);
         visible
@@ -598,7 +596,7 @@ fn browse_widgets(
             if let Some(icon) = container.first_child().and_downcast::<gtk::Image>() {
                 shown.icon.apply(&icon);
                 if let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() {
-                    label.set_text(&shown.list_label());
+                    label.set_text(shown.list_label());
                     label.set_tooltip_text(Some(&shown.name));
                 }
             }
@@ -662,54 +660,36 @@ fn browse_widgets(
         middle.set_button(gtk::gdk::BUTTON_MIDDLE);
         middle.set_propagation_phase(gtk::PropagationPhase::Capture);
         let state_mid = state.clone();
+        let model = model.clone();
+        let row_targets = row_targets.clone();
         let listing_weak = listing.downgrade();
         middle.connect_pressed(move |gesture, _, x, y| {
             let Some(list_widget) = listing_weak.upgrade() else {
                 return;
             };
-            let Some(hit) = list_widget.pick(x, y, gtk::PickFlags::DEFAULT) else {
-                return;
-            };
-            let mut cursor = Some(hit);
-            let row_box = loop {
-                let Some(widget) = cursor else {
-                    break None;
-                };
-                if widget == *list_widget.upcast_ref::<gtk::Widget>() {
-                    break None;
-                }
-                if widget.has_css_class("jwm-file-row") {
-                    break Some(widget);
-                }
-                cursor = widget.parent();
-            };
-            let Some(row_box) = row_box else {
-                return;
-            };
-            let Some(icon) = row_box.first_child() else {
-                return;
-            };
-            let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
-                return;
-            };
-            let Some(name_tip) = label.tooltip_text() else {
+            let Some(item) = row_targets.at(list_widget.upcast_ref(), x, y) else {
                 return;
             };
             let folder_path = {
                 let Ok(state) = state_mid.try_borrow() else {
                     return;
                 };
-                if state.pending.is_some() {
+                if state.pending.is_some()
+                    || state.parent.is_none()
+                    || !model.represents(&state.visible)
+                    || item
+                        .item()
+                        .is_none_or(|object| Some(object) != model.item(item.position()))
+                {
                     return;
                 }
                 state
-                    .entries
-                    .iter()
-                    .find(|entry| {
-                        entry.kind == FileKind::Directory
-                            && jwm_file_core::display_native_name(&entry.name) == name_tip.as_str()
+                    .visible
+                    .get(item.position() as usize)
+                    .and_then(|entry| {
+                        let Location::Local(path) = &entry.location;
+                        (entry.kind == FileKind::Directory).then(|| path.clone())
                     })
-                    .map(|entry| state.path.join(&entry.name))
             };
             if let Some(path) = folder_path {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -727,7 +707,16 @@ fn browse_widgets(
         .vexpand(true)
         .child(&listing)
         .build();
-    pane.append(&scroll);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&scroll));
+    crate::type_ahead::install(
+        &overlay,
+        &[(listing.upcast_ref(), &row_targets)],
+        &selection,
+        &model,
+        "jwm-files-comparison-type-ahead",
+    );
+    pane.append(&overlay);
 
     // Filter toggle, Ctrl+F, and live name filtering inside comparison pane.
     {
@@ -748,14 +737,39 @@ fn browse_widgets(
                     let visible = st.recompute_visible();
                     (visible, st.status_text())
                 };
-                selection.unselect_all();
-                model.replace(visible);
+                replace_visible(&model, &selection, visible, true);
                 status.set_text(&summary);
             }
         });
         filter_entry.connect_search_changed({
             let apply_filter = apply_filter.clone();
             move |entry| apply_filter(entry.text().to_string())
+        });
+        filter_entry.connect_activate({
+            let apply_filter = apply_filter.clone();
+            let listing = listing.downgrade();
+            let selection = selection.clone();
+            let model = model.clone();
+            let row_targets = row_targets.clone();
+            move |entry| {
+                // SearchEntry delays search-changed, so commit the exact text
+                // before handing focus to the first visible match.
+                apply_filter(entry.text().to_string());
+                if selection.n_items() > 0
+                    && let Some(view) = listing.upgrade()
+                {
+                    if selection.selection().is_empty() {
+                        selection.select_item(0, true);
+                    }
+                    view.grab_focus();
+                    crate::type_ahead::focus_row(
+                        view.upcast_ref(),
+                        &row_targets,
+                        &model,
+                        selection.selection().minimum(),
+                    );
+                }
+            }
         });
         filter_toggle.connect_toggled({
             let (filter_entry, listing, apply_filter) = (
@@ -983,19 +997,21 @@ fn browse_widgets(
                 select_same_kind.clone(),
                 open_selected_folders_in_tabs.clone(),
             );
+            let filter_toggle = filter_toggle.downgrade();
             move |_, key, _, modifiers| {
                 use gtk::gdk::{Key, ModifierType};
                 let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+                if let Some(change) = Change::shortcut(key, mods) {
+                    change.apply(&selection, selection.n_items());
+                    return glib::Propagation::Stop;
+                }
                 match (key, mods) {
-                    (Key::a | Key::A, ModifierType::CONTROL_MASK) => {
-                        selection.select_all();
-                        glib::Propagation::Stop
-                    }
-                    (Key::a | Key::A, m)
-                        if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
-                    {
-                        selection.unselect_all();
-                        glib::Propagation::Stop
+                    (Key::Escape, m) if m.is_empty() => {
+                        if let Some(toggle) = filter_toggle.upgrade().filter(|t| t.is_active()) {
+                            toggle.set_active(false);
+                            return glib::Propagation::Stop;
+                        }
+                        glib::Propagation::Proceed
                     }
                     (Key::m | Key::M, m)
                         if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
@@ -1277,23 +1293,17 @@ fn browse_widgets(
                 }
 
                 let sel_sec = gio::Menu::new();
-                let act_all = gio::SimpleAction::new("select-all", None);
-                let sel_all = selection.clone();
-                act_all.connect_activate(move |_, _| {
-                    sel_all.select_all();
-                });
-                group.add_action(&act_all);
-                sel_sec.append(Some("全选（Ctrl+A）"), Some("comp.select-all"));
-                if count > 0 {
-                    let act_clear = gio::SimpleAction::new("clear-selection", None);
-                    let sel_clear = selection.clone();
-                    act_clear.connect_activate(move |_, _| {
-                        sel_clear.unselect_all();
-                    });
-                    group.add_action(&act_clear);
+                for change in COMMANDS {
+                    if count == 0 && matches!(change, Change::Clear) {
+                        continue;
+                    }
+                    let action = gio::SimpleAction::new(change.action(), None);
+                    let target = selection.clone();
+                    action.connect_activate(move |_, _| change.apply(&target, target.n_items()));
+                    group.add_action(&action);
                     sel_sec.append(
-                        Some("清除选择（Ctrl+Shift+A）"),
-                        Some("comp.clear-selection"),
+                        Some(change.label()),
+                        Some(&format!("comp.{}", change.action())),
                     );
                 }
                 menu.append_section(None, &sel_sec);
@@ -1301,7 +1311,7 @@ fn browse_widgets(
                 if let Some(old) = active_menu.borrow_mut().take() {
                     old.unparent();
                 }
-                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                let popover = jwm_content_ui::menu::from_model(Some(&menu));
                 popover.set_widget_name("jwm-files-comparison-menu");
                 popover.set_parent(&list_widget);
                 popover.set_has_arrow(false);
@@ -1524,6 +1534,14 @@ fn browse_widgets(
                             wake.signal();
                             continue;
                         }
+                        let same_directory = state.path == committed
+                            && state
+                                .parent
+                                .as_ref()
+                                .zip(snapshot.local_parent.as_ref())
+                                .is_some_and(|(previous, current)| {
+                                    previous.identity() == current.identity()
+                                });
                         commit.commit();
                         state.path = committed;
                         state.watched = Some(id);
@@ -1535,7 +1553,14 @@ fn browse_widgets(
                         let summary = state.status_text();
                         let can_back = state.navigation.back().is_some();
                         let can_forward = state.navigation.forward().is_some();
-                        Ok((state.path.clone(), visible, summary, can_back, can_forward))
+                        Ok((
+                            state.path.clone(),
+                            visible,
+                            summary,
+                            can_back,
+                            can_forward,
+                            same_directory,
+                        ))
                     }
                     Err(error) => {
                         if guarded_refresh {
@@ -1551,14 +1576,13 @@ fn browse_widgets(
                 }
             };
             match update {
-                Ok((committed, visible, summary, can_back, can_forward)) => {
+                Ok((committed, visible, summary, can_back, can_forward, same_directory)) => {
                     back.set_sensitive(can_back);
                     forward.set_sensitive(can_forward);
                     let text = jwm_file_core::display_native_name(committed.as_os_str());
                     path.set_text(&text);
                     path.set_tooltip_text(Some(&text));
-                    selection.unselect_all();
-                    model.replace(visible);
+                    replace_visible(&model, &selection, visible, same_directory);
                     status.set_text(&summary);
                     sync_copy_from_main();
                 }
@@ -1582,6 +1606,28 @@ fn browse_widgets(
             list: listing.downgrade(),
         },
     ))
+}
+
+fn replace_visible(
+    model: &FileRowModel,
+    selection: &gtk::MultiSelection,
+    visible: Arc<Vec<FileEntry>>,
+    same_directory: bool,
+) {
+    let previous = model.snapshot();
+    let restored = if same_directory {
+        selection::remap_sorted(&previous, &selection.selection(), &visible)
+    } else {
+        gtk::Bitset::new_empty()
+    };
+    selection.unselect_all();
+    if !model.represents(&previous) {
+        return;
+    }
+    model.replace_filtered(visible.clone());
+    if model.represents(&visible) && selection.model().as_ref() == Some(model.upcast_ref()) {
+        selection.set_selection(&restored, &gtk::Bitset::new_range(0, model.n_items()));
+    }
 }
 
 struct OpenPane {
@@ -1856,5 +1902,120 @@ fn dispatch_between_panes(
             target_path,
             items,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jwm_file_core::FileIdentity;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, time::SystemTime};
+
+    fn entry(name: &OsStr, inode: u64) -> FileEntry {
+        FileEntry {
+            location: Location::Local(Path::new("/comparison").join(name)),
+            name: name.to_owned(),
+            kind: FileKind::Regular,
+            identity: Some(FileIdentity { device: 1, inode }),
+            bytes: Some(12),
+            modified: Some(SystemTime::UNIX_EPOCH),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display for comparison selection"]
+    fn filtering_and_refresh_preserve_only_visible_native_witnesses() {
+        gtk::init().unwrap();
+        let raw = entry(OsStr::from_bytes(b"raw-\x80"), 2);
+        let ordinary = entry(OsStr::new("ordinary"), 1);
+        let original = Arc::new(vec![ordinary.clone(), raw.clone()]);
+        let model = FileRowModel::new();
+        let selected = gtk::MultiSelection::new(Some(model.clone()));
+        model.replace(original.clone());
+        selected.select_all();
+
+        let filtered = Arc::new(vec![raw.clone()]);
+        replace_visible(&model, &selected, filtered.clone(), true);
+        assert_eq!(
+            selection::positions(&selected.selection()).collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(
+            model.native_name_at(0).as_deref(),
+            Some(raw.name.as_os_str())
+        );
+
+        replace_visible(&model, &selected, original.clone(), true);
+        assert_eq!(
+            selection::positions(&selected.selection()).collect::<Vec<_>>(),
+            [1]
+        );
+
+        let replacement = entry(raw.name.as_os_str(), 99);
+        let refreshed = Arc::new(vec![ordinary.clone(), replacement]);
+        replace_visible(&model, &selected, refreshed.clone(), true);
+        assert!(
+            selected.selection().is_empty(),
+            "a replacement with the same native name stays unselected"
+        );
+
+        selected.select_item(0, true);
+        let mut changed = ordinary;
+        changed.bytes = Some(13);
+        replace_visible(&model, &selected, Arc::new(vec![changed]), true);
+        assert!(
+            selected.selection().is_empty(),
+            "changed metadata invalidates a selection witness"
+        );
+
+        selected.select_all();
+        replace_visible(&model, &selected, original, false);
+        assert!(
+            selected.selection().is_empty(),
+            "navigation starts with no selected files"
+        );
+
+        let many = (0..512)
+            .map(|i| entry(OsStr::new(&format!("file-{i:04}")), i))
+            .collect::<Vec<_>>();
+        model.replace(Arc::new(many.clone()));
+        selected.select_all();
+        let even = many.iter().step_by(2).cloned().collect();
+        replace_visible(&model, &selected, Arc::new(even), true);
+        assert_eq!(selected.selection().size(), 256);
+        replace_visible(&model, &selected, Arc::new(many), true);
+        assert!(selection::positions(&selected.selection()).eq((0..512).step_by(2)));
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display for comparison selection"]
+    fn invert_selection_uses_the_current_visible_model_only() {
+        gtk::init().unwrap();
+        let model = FileRowModel::new();
+        let selected = gtk::MultiSelection::new(Some(model.clone()));
+        model.replace(Arc::new(vec![
+            entry(OsStr::new("a"), 1),
+            entry(OsStr::new("b"), 2),
+            entry(OsStr::new("c"), 3),
+        ]));
+        selected.select_item(1, true);
+        Change::Invert.apply(&selected, selected.n_items());
+        assert_eq!(
+            selection::positions(&selected.selection()).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        Change::Invert.apply(&selected, selected.n_items());
+        assert_eq!(
+            selection::positions(&selected.selection()).collect::<Vec<_>>(),
+            [1]
+        );
+        selected.select_all();
+        Change::Invert.apply(&selected, selected.n_items());
+        assert!(selected.selection().is_empty());
+        Change::Invert.apply(&selected, selected.n_items());
+        assert_eq!(selected.selection().size(), 3);
+        model.replace(Arc::default());
+        Change::Invert.apply(&selected, selected.n_items());
+        assert!(selected.selection().is_empty());
     }
 }

@@ -245,6 +245,19 @@ jobs:
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               cargo test --locked "$test" -- --exact --ignored --nocapture
           done
+      - name: Verify Files quick navigation, comparison selection and shortcut help
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          for test in type_ahead_acceptance::native_type_ahead_list_grid_comparison_backspace_and_focus_isolation \
+                      type_ahead_acceptance::native_large_quick_jump_yields_and_cancels_on_snapshot_replacement \
+                      comparison::tests::filtering_and_refresh_preserve_only_visible_native_witnesses \
+                      comparison::tests::invert_selection_uses_the_current_visible_model_only \
+                      shortcuts_ui::tests::native_shortcut_help_filters_recovers_and_clears_before_closing; do
+            GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked --bin jwm-files "$test" -- --exact --ignored --nocapture
+          done
       - name: Verify ordinary X11 launches share the browser on the same display
         working-directory: crates/jwm_files
         timeout-minutes: 2

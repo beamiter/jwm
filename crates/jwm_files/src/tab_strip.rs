@@ -2,7 +2,6 @@ use crate::{
     remote_location::RemoteLocation,
     tabs::{TabId, Tabs},
 };
-use glib::translate::ToGlibPtr;
 use gtk::{glib, prelude::*};
 use gtk4 as gtk;
 use std::{
@@ -372,18 +371,9 @@ pub(super) fn tab_labels(paths: &[(TabId, PathBuf)]) -> Vec<String> {
     labels
 }
 
-// GTK's stable C API exposes this from 4.0. gtk4-rs's convenience
-// wrapper is gated at 4.10. Keep the existing library floor.
+#[cfg(test)]
 #[link(name = "gtk-4")]
 unsafe extern "C" {
-    fn gtk_accessible_update_state_value(
-        accessible: *mut gtk::ffi::GtkAccessible,
-        number: std::ffi::c_int,
-        states: *mut gtk::ffi::GtkAccessibleState,
-        values: *const glib::gobject_ffi::GValue,
-    );
-
-    #[cfg(test)]
     fn gtk_test_accessible_check_state(
         accessible: *mut gtk::ffi::GtkAccessible,
         state: gtk::ffi::GtkAccessibleState,
@@ -392,19 +382,7 @@ unsafe extern "C" {
 }
 
 fn set_selected(button: &gtk::Button, selected: bool) {
-    let mut state = gtk::ffi::GTK_ACCESSIBLE_STATE_SELECTED;
-    // GTK encodes optional booleans as gint: -1 undefined, 0 false, 1 true.
-    let value = i32::from(selected).to_value();
-    // SAFETY: button implements GtkAccessible and stays live. Both arrays
-    // have exactly one valid value; GTK borrows them for the call only.
-    unsafe {
-        gtk_accessible_update_state_value(
-            button.as_ptr().cast(),
-            1,
-            &mut state,
-            value.to_glib_none().0,
-        );
-    }
+    jwm_content_ui::accessibility::set_selected(button, selected);
 }
 
 fn install_wheel_scrolling(scroll: &gtk::ScrolledWindow) {

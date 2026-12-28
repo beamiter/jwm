@@ -536,7 +536,8 @@ fn append_hint(group: &gtk::Box, key: &str, action: &str) {
     group.append(&label);
 }
 
-fn keycap(key: &str) -> gtk::Label {
+/// Shared shortcut keycap badge styled across palettes, footers and cheat-sheets.
+pub fn keycap(key: &str) -> gtk::Label {
     let keycap = gtk::Label::new(Some(key));
     keycap.add_css_class("jwm-keycap");
     keycap.set_valign(gtk::Align::Center);

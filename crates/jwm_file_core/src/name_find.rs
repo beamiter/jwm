@@ -18,6 +18,13 @@ struct Condition {
     excluded: bool,
 }
 
+/// Position of the query's anchor in a matching display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameMatch {
+    Prefix,
+    Substring,
+}
+
 impl NameQuery {
     pub const MAX_BYTES: usize = 1024;
 
@@ -97,25 +104,45 @@ impl NameQuery {
     /// Match only the basename. The fast path avoids allocating a label
     /// per condition, and all conditions share the same escaped spelling.
     pub fn matches_name(&self, name: &OsStr) -> bool {
+        self.classify_name(name).is_some()
+    }
+
+    /// Prefer prefix matches in quick navigation while using exactly the
+    /// same display escapes and Unicode folding as a regular folder search.
+    pub fn classify_name(&self, name: &OsStr) -> Option<NameMatch> {
         let bytes = name.as_encoded_bytes();
         if self.requires_non_ascii {
             // Even escaped ASCII names only produce ASCII display text.
             if bytes.is_ascii() {
-                return false;
+                return None;
             }
         } else if is_plain_display_ascii(bytes) {
-            return ascii_contains(bytes, self.needle.as_bytes())
-                && self
-                    .conditions
-                    .iter()
-                    .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded);
+            let offset = bytes
+                .windows(self.needle.len())
+                .position(|candidate| candidate.eq_ignore_ascii_case(self.needle.as_bytes()))?;
+            return self
+                .conditions
+                .iter()
+                .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded)
+                .then_some(if offset == 0 {
+                    NameMatch::Prefix
+                } else {
+                    NameMatch::Substring
+                });
         }
         let label = fold_display_name(name);
-        display_contains(&label, &self.needle)
+        (display_contains(&label, &self.needle)
             && self
                 .conditions
                 .iter()
-                .all(|term| display_contains(&label, &term.needle) != term.excluded)
+                .all(|term| display_contains(&label, &term.needle) != term.excluded))
+        .then(|| {
+            if label.starts_with(&self.needle) {
+                NameMatch::Prefix
+            } else {
+                NameMatch::Substring
+            }
+        })
     }
 
     /// Returns indices in the same order as the snapshot. This never opens,
@@ -197,6 +224,31 @@ mod tests {
             bytes: None,
             modified: None,
         }
+    }
+
+    #[test]
+    fn prefix_and_substring_classification_preserves_display_escapes_and_conditions() {
+        use NameMatch::{Prefix, Substring};
+        use std::os::unix::ffi::OsStrExt;
+
+        for (text, name, expected) in [
+            ("cargo", "Cargo.toml", Some(Prefix)),
+            ("toml", "Cargo.toml", Some(Substring)),
+            ("K", "Kit", Some(Prefix)),
+            ("预算", "年度预算", Some(Substring)),
+            ("'", "'quoted'", Some(Prefix)),
+            (r"\x80", r"raw-\x80", None),
+            ("all:report -tmp", "report.tmp", None),
+            ("all:report .txt", "old-report.txt", Some(Substring)),
+        ] {
+            let (_, query) = NameQuery::parse_search(text).unwrap();
+            assert_eq!(query.classify_name(OsStr::new(name)), expected, "{text}");
+        }
+        let raw = NameQuery::parse(r"\x80").unwrap();
+        assert_eq!(
+            raw.classify_name(OsStr::from_bytes(b"raw-\x80")),
+            Some(Substring)
+        );
     }
 
     #[test]

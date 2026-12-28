@@ -128,6 +128,50 @@ impl SavedSelection {
     }
 }
 
+/// Restore a selection between two name-ascending views of the same folder.
+/// Large selections need no per-name copies or persistent operation records.
+pub(super) fn remap_sorted(
+    old: &[FileEntry],
+    selected: &gtk::Bitset,
+    new: &[FileEntry],
+) -> gtk::Bitset {
+    if selected.size() <= COPY_BATCH_LIMIT as u64 {
+        return SavedSelection::capture(old, selected).rows_for(new, DirectoryOrder::NameAscending);
+    }
+    let restored = gtk::Bitset::new_empty();
+    let mut next = 0;
+    for position in positions(selected) {
+        let Some(entry) = old.get(position as usize) else {
+            break;
+        };
+        while next < new.len()
+            && DirectoryOrder::NameAscending
+                .compare_keys((&new[next]).into(), entry.into())
+                .is_lt()
+        {
+            next += 1;
+        }
+        if next == new.len() {
+            break;
+        }
+        // Skip ambiguous names in a scan racing a directory change.
+        let unique = |rows: &[FileEntry], index: usize| {
+            (index == 0 || rows[index - 1].name != entry.name)
+                && rows
+                    .get(index + 1)
+                    .is_none_or(|after| after.name != entry.name)
+        };
+        if entry.identity.is_some()
+            && entry == &new[next]
+            && unique(old, position as usize)
+            && unique(new, next)
+        {
+            restored.add(next as u32);
+        }
+    }
+    restored
+}
+
 #[derive(Clone)]
 pub(crate) struct ObservedRow {
     pub(crate) name: OsString,

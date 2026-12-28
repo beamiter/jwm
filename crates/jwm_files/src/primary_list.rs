@@ -506,7 +506,6 @@ pub(crate) fn factory(
     reveal: &Rc<RevealWidget>,
     browser: &RowDragView,
     folder_targets: &Rc<FolderRowTargets>,
-    drag_enabled: bool,
     details: bool,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
@@ -574,9 +573,8 @@ pub(crate) fn factory(
             icon.set_margin_start(10);
             icon.set_can_target(false);
             child.prepend(&icon);
-            if drag_enabled {
-                folder_targets.setup(item, &child);
-            }
+            // Keyboard focus, context menus and drops all need the same live row.
+            folder_targets.setup(item, &child);
             if let Some(model) = model.upgrade() {
                 crate::row_context::install(child.upcast_ref(), item, &model, browser.clone());
             }
@@ -653,7 +651,7 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     }
     crate::row_model::bind_cut_visual(child, &row.path);
     row.icon.apply(&icon);
-    name.set_text(&row.list_label());
+    name.set_text(row.list_label());
     bind_details(
         &name,
         row.bytes.filter(|_| row.kind == FileKind::Regular),
@@ -663,9 +661,9 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
         && let Some(time) = size.next_sibling().and_downcast::<gtk::Label>()
         && let Some(kind_col) = time.next_sibling().and_downcast::<gtk::Label>()
     {
-        let kind_text = file_kind_label(row.kind, &row.path);
-        kind_col.set_text(&kind_text);
-        kind_col.set_tooltip_text(Some(&kind_text));
+        let kind = row.kind_label();
+        kind_col.set_text(kind);
+        kind_col.set_tooltip_text(Some(kind));
     }
     if let Some(tags) = child.last_child().and_downcast::<gtk::Box>()
         && tags.has_css_class("jwm-tag-dots")
@@ -686,15 +684,20 @@ pub(super) fn bind_details(
         let size_tip = regular_bytes.map(|bytes| format!("{bytes} 字节"));
         size.set_tooltip_text(size_tip.as_deref());
         if let Some(time) = size.next_sibling().and_downcast::<gtk::Label>() {
-            let compact = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M"));
-            let full_modified = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M:%S"));
+            let formatted = modified.and_then(local_datetime);
+            let compact = formatted
+                .as_ref()
+                .and_then(|dt| dt.format("%Y-%m-%d %H:%M").ok());
+            let full_modified = formatted
+                .as_ref()
+                .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S").ok());
             time.set_text(compact.as_deref().unwrap_or("—"));
             time.set_tooltip_text(full_modified.as_deref());
         }
     }
 }
 
-pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
+fn local_datetime(time: SystemTime) -> Option<glib::DateTime> {
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
         Err(error) => {
@@ -702,8 +705,9 @@ pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GS
             -i64::try_from(duration.as_secs()).ok()? - i64::from(duration.subsec_nanos() != 0)
         }
     };
-    glib::DateTime::from_unix_local(seconds)
-        .ok()?
-        .format(format)
-        .ok()
+    glib::DateTime::from_unix_local(seconds).ok()
+}
+
+pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
+    local_datetime(time)?.format(format).ok()
 }

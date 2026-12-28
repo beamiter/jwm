@@ -177,7 +177,7 @@ pub use move_intent::{
     MOVE_INTENT_LIMIT, MOVE_INTENT_SLOTS, MoveIntent, MoveIntentSlot, inventory_move_intents,
     prepare_move_intent, read_move_intent, review_move_intent_contents,
 };
-pub use name_find::NameQuery;
+pub use name_find::{NameMatch, NameQuery};
 #[cfg(target_os = "linux")]
 pub use namespace_reversal::{
     COPY_UNDO_VAULT, CopyUndoProof, NamespaceObservation, NamespaceReversalOutcome,

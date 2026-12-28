@@ -10,6 +10,12 @@ unsafe extern "C" {
         properties: *mut ffi::GtkAccessibleProperty,
         values: *const glib::gobject_ffi::GValue,
     );
+    fn gtk_accessible_update_state_value(
+        accessible: *mut ffi::GtkAccessible,
+        number: std::ffi::c_int,
+        states: *mut ffi::GtkAccessibleState,
+        values: *const glib::gobject_ffi::GValue,
+    );
     fn gtk_accessible_update_state(
         widget: *mut ffi::GtkAccessible,
         state: ffi::GtkAccessibleState,
@@ -72,5 +78,25 @@ pub fn set_text(widget: &impl IsA<gtk::Widget>, label: &str, description: Option
                 value.to_glib_none().0,
             );
         }
+    }
+}
+
+/// Mark a selectable control (such as an active tab button) as selected in
+/// GTK 4.0+ AT-SPI trees without requiring the GTK 4.10 wrapper API.
+pub fn set_selected(widget: &impl IsA<gtk::Widget>, selected: bool) {
+    use glib::translate::ToGlibPtr;
+
+    let mut state = ffi::GTK_ACCESSIBLE_STATE_SELECTED;
+    // GTK encodes optional booleans as gint: -1 undefined, 0 false, 1 true.
+    let value = i32::from(selected).to_value();
+    // SAFETY: widget implements GtkAccessible and stays live. Both arrays
+    // have exactly one valid value; GTK borrows them for the call only.
+    unsafe {
+        gtk_accessible_update_state_value(
+            widget.as_ref().as_ptr().cast(),
+            1,
+            &mut state,
+            value.to_glib_none().0,
+        );
     }
 }

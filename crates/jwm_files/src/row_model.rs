@@ -3,7 +3,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use jwm_file_core::{FileEntry, FileKind, Location, display_native_name};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -41,7 +41,7 @@ pub(crate) fn sync_cut_paths(paths: HashSet<PathBuf>) {
 pub(crate) fn bind_cut_visual(widget: &gtk4::Widget, path: &Path) {
     let key = widget.as_ptr() as usize;
     CUT_VISUALS.with_borrow_mut(|state| {
-        if state.paths.contains(path) {
+        if !state.paths.is_empty() && state.paths.contains(path) {
             widget.add_css_class("jwm-entry-cut");
         } else {
             widget.remove_css_class("jwm-entry-cut");
@@ -118,6 +118,8 @@ impl FileIcon {
 
 pub(crate) struct RowPresentation {
     pub(crate) name: String,
+    decorated_name: Option<String>,
+    kind_label: OnceCell<String>,
     pub(crate) path: PathBuf,
     pub(crate) hidden: bool,
     pub(crate) kind: FileKind,
@@ -127,13 +129,13 @@ pub(crate) struct RowPresentation {
 }
 
 impl RowPresentation {
-    pub(crate) fn list_label(&self) -> String {
-        let prefix = match self.kind {
-            FileKind::Directory => "▸ ",
-            FileKind::Symlink => "↪ ",
-            _ => "",
-        };
-        format!("{prefix}{}", self.name)
+    pub(crate) fn list_label(&self) -> &str {
+        self.decorated_name.as_deref().unwrap_or(&self.name)
+    }
+
+    pub(crate) fn kind_label(&self) -> &str {
+        self.kind_label
+            .get_or_init(|| crate::primary_list::file_kind_label(self.kind, &self.path))
     }
 }
 
@@ -183,8 +185,16 @@ mod imp {
             }
             let entry = state.entries.get(position as usize)?;
             let Location::Local(path) = &entry.location;
+            let name = display_native_name(&entry.name);
+            let decorated_name = match entry.kind {
+                FileKind::Directory => Some(format!("▸ {name}")),
+                FileKind::Symlink => Some(format!("↪ {name}")),
+                _ => None,
+            };
             let item = glib::BoxedAnyObject::new(RowPresentation {
-                name: display_native_name(&entry.name),
+                name,
+                decorated_name,
+                kind_label: OnceCell::new(),
                 path: path.clone(),
                 hidden: entry.name.as_encoded_bytes().starts_with(b"."),
                 kind: entry.kind,
@@ -219,6 +229,7 @@ impl FileRowModel {
         Arc::ptr_eq(&self.imp().state.borrow().entries, entries)
     }
 
+    #[cfg(test)]
     pub(crate) fn native_name_at(&self, position: u32) -> Option<std::ffi::OsString> {
         use glib::subclass::prelude::ObjectSubclassIsExt;
 
@@ -231,6 +242,26 @@ impl FileRowModel {
                 .name
                 .clone(),
         )
+    }
+
+    pub(crate) fn kind_at(&self, position: u32) -> Option<FileKind> {
+        use glib::subclass::prelude::ObjectSubclassIsExt;
+
+        Some(
+            self.imp()
+                .state
+                .borrow()
+                .entries
+                .get(position as usize)?
+                .kind,
+        )
+    }
+
+    /// Borrow the immutable directory data without constructing GTK row objects.
+    pub(crate) fn snapshot(&self) -> Arc<Vec<FileEntry>> {
+        use glib::subclass::prelude::ObjectSubclassIsExt;
+
+        Arc::clone(&self.imp().state.borrow().entries)
     }
 
     /// Filtered rows are new objects. On a combined remove/add GTK searches
@@ -434,7 +465,7 @@ mod tests {
                     model.native_name_at(index).as_ref(),
                     Some(&names[index as usize])
                 );
-                row.borrow::<RowPresentation>().list_label()
+                row.borrow::<RowPresentation>().list_label().to_owned()
             })
             .collect::<Vec<_>>();
         assert_eq!(labels, [r"raw-\x80.txt", "raw-�.txt", r"raw-\\x80.txt"]);

@@ -272,7 +272,7 @@ impl NameIndex {
     ) -> Result<Vec<Hit>, IndexError> {
         let query = |sql: &str, term: &str| {
             let sql = filtered_sql(sql, filter);
-            let mut stmt = self.connection.prepare(&sql)?;
+            let mut stmt = self.connection.prepare_cached(&sql)?;
             stmt.query_map(params![id, term, after, (PAGE_SIZE + 1) as i64], path_hit)?
                 .collect::<Result<Vec<_>, rusqlite::Error>>()
         };
@@ -300,7 +300,7 @@ impl NameIndex {
         }
         if escaped {
             let sql = filtered_sql(TRIGRAM_ESCAPE_PAGE_SQL, filter);
-            let mut stmt = self.connection.prepare(&sql)?;
+            let mut stmt = self.connection.prepare_cached(&sql)?;
             return Ok(stmt
                 .query_map(
                     params![id, phrase, after, (PAGE_SIZE + 1) as i64, folded],
@@ -338,7 +338,7 @@ impl NameIndex {
             metadata_predicate = filter.metadata_sql(),
         );
         let after = cursor.map_or(&[][..], |c| c.after.as_slice());
-        let mut stmt = self.connection.prepare(&sql)?;
+        let mut stmt = self.connection.prepare_cached(&sql)?;
         let rows = stmt.query_map(
             params![
                 id,

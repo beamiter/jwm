@@ -69,7 +69,15 @@ fn check_parent(config: &Path, parent: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn version(file: &File) -> io::Result<(u64, u64, u64, i64, i64, i64, i64)> {
+type FileVersion = (u64, u64, u64, i64, i64, i64, i64);
+
+#[derive(PartialEq, Eq)]
+struct Revision {
+    etag: String,
+    file: FileVersion,
+}
+
+fn version(file: &File) -> io::Result<FileVersion> {
     let m = file.metadata()?;
     if !m.is_file() || m.len() > LIMIT as u64 {
         return Err(refused("书签文件类型或大小不受支持。"));
@@ -85,7 +93,7 @@ fn version(file: &File) -> io::Result<(u64, u64, u64, i64, i64, i64, i64)> {
     ))
 }
 
-fn read(parent: &File) -> io::Result<Option<(Vec<u8>, String)>> {
+fn read(parent: &File) -> io::Result<Option<(Vec<u8>, Revision)>> {
     let path = leaf(parent);
     let mut file = match OpenOptions::new()
         .read(true)
@@ -118,7 +126,13 @@ fn read(parent: &File) -> io::Result<Option<(Vec<u8>, String)>> {
     if bytes.len() > LIMIT || version(&file)? != before || version(&current)? != before {
         return Err(refused("书签文件已变化，请重新操作。"));
     }
-    Ok(Some((bytes, etag.to_string())))
+    Ok(Some((
+        bytes,
+        Revision {
+            etag: etag.to_string(),
+            file: before,
+        },
+    )))
 }
 
 fn line_target(line: &[u8]) -> Option<BookmarkTarget> {
@@ -173,47 +187,10 @@ pub(super) fn apply(
     if desired.len() > LIMIT {
         return Err(refused("书签文件已满。"));
     }
-    let filename = leaf(&parent);
-    let destination = gio::File::for_path(&filename);
-    if let Some((before, etag)) = current {
-        let mode = fs::symlink_metadata(&filename)?.mode() & 0o777;
-        let output = destination
-            .replace(
-                Some(&etag),
-                false,
-                gio::FileCreateFlags::REPLACE_DESTINATION | gio::FileCreateFlags::PRIVATE,
-                gio::Cancellable::NONE,
-            )
-            .map_err(io::Error::other)?;
-        let result = (|| {
-            let held = output_file(&output)?;
-            held.set_permissions(fs::Permissions::from_mode(mode))?;
-            let (written, error) = output
-                .write_all(&desired, gio::Cancellable::NONE)
-                .map_err(io::Error::other)?;
-            if let Some(error) = error {
-                return Err(io::Error::other(error));
-            }
-            if written != desired.len() {
-                return Err(refused("书签保存不完整。"));
-            }
-            held.sync_all()?;
-            let latest = read(&parent)?.ok_or_else(|| refused("书签文件已变化，请重新操作。"))?;
-            if latest.0 != before || latest.1 != etag {
-                return Err(refused("书签文件已变化，请重新操作。"));
-            }
-            check_parent(config, &parent)?;
-            output
-                .close(gio::Cancellable::NONE)
-                .map_err(io::Error::other)
-        })();
-        if result.is_err() && !output.is_closed() {
-            let cancel = gio::Cancellable::new();
-            cancel.cancel();
-            let _ = output.close(Some(&cancel));
-        }
-        result?;
+    if let Some((before, revision)) = current {
+        replace_existing(config, &parent, &before, &revision, &desired)?;
     } else {
+        let filename = leaf(&parent);
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temporary =
@@ -236,6 +213,56 @@ pub(super) fn apply(
     }
     parent.sync_all()?;
     Ok(true)
+}
+
+// Local GIO etags can repeat when an external writer preserves the mtime.
+// Recheck the pinned file version and contents before committing the stream.
+fn replace_existing(
+    config: &Path,
+    parent: &File,
+    before: &[u8],
+    revision: &Revision,
+    desired: &[u8],
+) -> io::Result<()> {
+    let filename = leaf(parent);
+    let destination = gio::File::for_path(&filename);
+    let mode = fs::symlink_metadata(&filename)?.mode() & 0o777;
+    let output = destination
+        .replace(
+            Some(&revision.etag),
+            false,
+            gio::FileCreateFlags::REPLACE_DESTINATION | gio::FileCreateFlags::PRIVATE,
+            gio::Cancellable::NONE,
+        )
+        .map_err(io::Error::other)?;
+    let result = (|| {
+        let held = output_file(&output)?;
+        held.set_permissions(fs::Permissions::from_mode(mode))?;
+        let (written, error) = output
+            .write_all(desired, gio::Cancellable::NONE)
+            .map_err(io::Error::other)?;
+        if let Some(error) = error {
+            return Err(io::Error::other(error));
+        }
+        if written != desired.len() {
+            return Err(refused("书签保存不完整。"));
+        }
+        held.sync_all()?;
+        let latest = read(parent)?.ok_or_else(|| refused("书签文件已变化，请重新操作。"))?;
+        if latest.0 != before || &latest.1 != revision {
+            return Err(refused("书签文件已变化，请重新操作。"));
+        }
+        check_parent(config, parent)?;
+        output
+            .close(gio::Cancellable::NONE)
+            .map_err(io::Error::other)
+    })();
+    if result.is_err() && !output.is_closed() {
+        let cancel = gio::Cancellable::new();
+        cancel.cancel();
+        let _ = output.close(Some(&cancel));
+    }
+    result
 }
 
 fn output_file(output: &gio::FileOutputStream) -> io::Result<File> {
@@ -611,14 +638,37 @@ mod concurrent_tests {
         let target = BookmarkTarget::Native("/chosen".into());
         apply(&directory, &target, Change::Add).unwrap();
         let parent = pinned_parent(&directory, false).unwrap();
-        let (_, etag) = read(&parent).unwrap().unwrap();
         let file = leaf(&parent);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::open(&file).unwrap().set_modified(modified).unwrap();
+        let (before, revision) = read(&parent).unwrap().unwrap();
         let replacement = file.with_file_name("external-temp");
+        // First exercise the Files publication path with a different inode
+        // carrying identical bytes and the same modification timestamp.
+        fs::write(&replacement, &before).unwrap();
+        File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        let replaced = fs::metadata(&file).unwrap();
+        assert_ne!(revision.file.1, replaced.ino());
+        assert!(
+            replace_existing(&directory, &parent, &before, &revision, b"file:///stale\n").is_err()
+        );
+        assert_eq!(fs::metadata(&file).unwrap().ino(), replaced.ino());
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Also verify GIO's own stale-etag rejection with distinct mtimes.
         fs::write(&replacement, b"file:///chosen External writer\n").unwrap();
+        File::open(&replacement)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(10))
+            .unwrap();
         fs::rename(&replacement, &file).unwrap();
         let outcome = gio::File::for_path(&file).replace_contents(
             b"file:///chosen Stale writer\n",
-            Some(&etag),
+            Some(&revision.etag),
             false,
             gio::FileCreateFlags::REPLACE_DESTINATION,
             gio::Cancellable::NONE,

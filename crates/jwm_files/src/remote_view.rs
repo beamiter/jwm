@@ -834,7 +834,7 @@ impl RemoteView {
         if let Some(popup) = self.context.borrow().popup.as_ref() {
             return popup.clone();
         }
-        let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+        let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
         popup.set_widget_name("jwm-files-remote-context-menu");
         popup.set_parent(&self.pane);
         let weak = Rc::downgrade(self);

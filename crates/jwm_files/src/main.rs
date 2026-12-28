@@ -164,6 +164,8 @@ mod trash_undo_ui;
 mod tree;
 mod type_ahead;
 #[cfg(all(test, target_os = "linux"))]
+mod type_ahead_acceptance;
+#[cfg(all(test, target_os = "linux"))]
 mod ui_evolution_acceptance;
 #[cfg(all(test, target_os = "linux"))]
 mod ui_upgrade_acceptance;
@@ -1503,7 +1505,6 @@ fn open_window_for_tabs(
         &reveal_widget,
         &row_drag_view,
         &folder_drop_rows,
-        row_drag_enabled,
         false,
     );
     let detailed_factory = primary_list::factory(
@@ -1511,7 +1512,6 @@ fn open_window_for_tabs(
         &reveal_widget,
         &row_drag_view,
         &folder_drop_rows,
-        row_drag_enabled,
         true,
     );
     let list = gtk::ListView::new(
@@ -1536,6 +1536,23 @@ fn open_window_for_tabs(
     let initialize_grid = Rc::new(initialize_grid);
     grid.set_widget_name("jwm-files-grid");
     grid_zoom.install_actions(app, &window, &zoom_reset);
+    let views = gtk::Stack::builder()
+        .focusable(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let primary_overlay = gtk::Overlay::new();
+    primary_overlay.set_child(Some(&views));
+    type_ahead::install(
+        &primary_overlay,
+        &[
+            (list.upcast_ref(), &folder_drop_rows),
+            (grid.upcast_ref(), &grid_rows),
+        ],
+        &selection,
+        &model,
+        "jwm-files-type-ahead",
+    );
     for view in [list.upcast_ref::<gtk::Widget>(), grid.upcast_ref()] {
         let enter = gtk::EventControllerKey::new();
         enter.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1588,11 +1605,6 @@ fn open_window_for_tabs(
     }
 
     list.set_single_click_activate(false);
-    let views = gtk::Stack::builder()
-        .focusable(true)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
     let list_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let headings = primary_list::local_headings();
     list_panel.append(&headings.widget);
@@ -1701,9 +1713,6 @@ fn open_window_for_tabs(
     sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panes.set_start_child(Some(&sidebar));
     let comparison_split = gtk::Paned::new(gtk::Orientation::Horizontal);
-    let primary_overlay = gtk::Overlay::new();
-    primary_overlay.set_child(Some(&views));
-    type_ahead::install(&primary_overlay, &views, &list, &grid, &selection, &model);
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
     let remote_view = remote_view::RemoteView::new();
@@ -1914,24 +1923,12 @@ fn open_window_for_tabs(
                 };
                 let selected = sel.selection();
                 let count = selected.size();
-                let single_regular = count == 1
-                    && model
-                        .item(selected.minimum())
-                        .and_downcast::<glib::BoxedAnyObject>()
-                        .is_some_and(|item| {
-                            item.borrow::<row_model::RowPresentation>().kind == FileKind::Regular
-                        });
+                let single_regular =
+                    count == 1 && model.kind_at(selected.minimum()) == Some(FileKind::Regular);
                 let all_folders = count > 0
                     && count < crate::saved_session::MAX_TABS as u64
-                    && selection::positions(&selected).all(|pos| {
-                        model
-                            .item(pos)
-                            .and_downcast::<glib::BoxedAnyObject>()
-                            .is_some_and(|item| {
-                                item.borrow::<row_model::RowPresentation>().kind
-                                    == FileKind::Directory
-                            })
-                    });
+                    && selection::positions(&selected)
+                        .all(|pos| model.kind_at(pos) == Some(FileKind::Directory));
                 preview_btn.set_visible(single_regular);
                 open_tab_btn.set_visible(all_folders);
                 rename_btn.set_tooltip_text(Some(if count > 1 {
@@ -5203,7 +5200,11 @@ mod wayland_acceptance {
         model
             .item(0)
             .and_downcast::<glib::BoxedAnyObject>()
-            .map(|row| row.borrow::<row_model::RowPresentation>().list_label())
+            .map(|row| {
+                row.borrow::<row_model::RowPresentation>()
+                    .list_label()
+                    .to_owned()
+            })
     }
 
     #[test]

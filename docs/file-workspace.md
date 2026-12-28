@@ -293,7 +293,22 @@ The sidebar highlights the nearest matching place while you browse, lists
 available XDG user folders (Desktop, Documents, Downloads, Pictures, Music, and
 Videos), and provides a direct **回收站** shortcut. Use the toolbar's sidebar
 button, **视图 → 显示侧栏**, or **F9** to show or hide it. Press **F1** (or
-**操作 → 快捷键一览**) to open the categorized keyboard shortcut overview.
+**操作 → 快捷键一览**) to open the keyboard shortcut overview. Search by
+action, section or key combination. For example, enter **重命名** to find
+rename commands or **key:Ctrl+Shift+C** to match a shortcut. **Ctrl+F**
+focuses the search field and **Ctrl+U** clears it. **Esc** clears the query
+first and closes the window when the query is empty.
+
+In a local list, icon grid or comparison list, type to jump to a filename.
+Prefixes take priority over substrings across the entire visible directory.
+The corner indicator shows the position among matches. Press **↑** or **↓**
+to cycle, or repeat the same initial letter to move forward. **Backspace**
+edits the active query and **Esc** dismisses it. The indicator also clears
+after 1.2 seconds of inactivity, when focus leaves the view or when the
+listing changes. Large listings are searched in short batches. While a
+search is unfinished or has no matches, **Enter** cannot open a previous
+selection.
+
 At narrow widths the location bar keeps the current folder visible and groups its
 ancestors in a menu. Ctrl+L opens the path entry. Ctrl+F opens the filename
 search below the toolbar. In a folder with no visible items, you can create
@@ -2348,11 +2363,21 @@ keeps up to 16 closed tabs in memory. Reopening loads the directory afresh.
 folder. Use the right pane's directory rows and Back, Forward, Up, Refresh,
 **同步主栏**, or **隐藏项** controls to compare another directory without
 changing the left pane. The right pane has its own worker, watcher, file icons,
-and independent hidden-item toggle (off by default). To copy one regular file, select it in the main pane, press
+and independent hidden-item toggle (off by default). **F6** switches keyboard
+focus between panes. In the comparison pane, **Ctrl+F** filters filenames,
+**Enter** returns to matching rows, and **Esc** exits the filter. **Ctrl+A**,
+**Ctrl+I**, and **Ctrl+Shift+A** select all, invert or clear the visible
+selection. Filtering and same-folder refresh retain visible selections when
+their native names, identities, types, sizes and modification times still
+match. Clearing a filter leaves previously hidden rows unselected.
+
+To copy one regular file, select it in the main pane, press
 **Ctrl+C**, and click **粘贴副本到此** in the right pane. The button uses
 the confirmed folder, is disabled during navigation, and never replaces
-a same-name file. The right pane does not redirect the main pane's file
-shortcuts, rename, delete, or support drag-and-drop. F3 or its close button closes it.
+a same-name file. The two directional copy buttons and drag-and-drop also
+support groups of files. Middle-click a folder in the comparison list to
+open it in a new tab. Rename and delete stay unavailable in this pane.
+Press **F3** again or use the close button to close the pane.
 
 For a read-only content check, select one regular file in each pane and
 click **比较文件内容**. The result names both paths and distinguishes a

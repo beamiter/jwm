@@ -457,7 +457,9 @@ impl Thumbnails {
             image.add_css_class("jwm-has-thumbnail");
             image.set_paintable(Some(&texture));
         }
-        self.schedule();
+        if self.tiles.borrow().values().any(|tile| !tile.done) {
+            self.schedule();
+        }
     }
 }
 
