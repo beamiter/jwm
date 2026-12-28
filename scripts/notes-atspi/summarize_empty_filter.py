@@ -14,7 +14,9 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False):
+    if special_fold and not short:
+        raise ValueError("special fold requires short fixture")
     if (casefold or tagged or short or metadata) and not broad:
         raise ValueError("special fixture requires broad filter")
     if sum((casefold, tagged, short, metadata)) > 1:
@@ -36,6 +38,9 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         if receipt.get("short_fixture", False) is not short or (
                 short and receipt.get("late_casefold_witness") is not True):
             raise ValueError("mislabelled short fixture or missing late casefold witness")
+        if receipt.get("special_fold_fixture", False) is not special_fold or (
+                special_fold and receipt.get("cross_mapping_witness") is not True):
+            raise ValueError("mislabelled special fold fixture or missing cross-mapping witness")
         if receipt.get("tagged_fixture", False) is not tagged or (
                 tagged and receipt.get("code_decoy_excluded") is not True):
             raise ValueError("mislabelled tagged fixture or missing code-decoy witness")
@@ -70,6 +75,8 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         result["scope"] = "private X11 single paste to actionable ordered exact result after 128 metadata-only file updates; not physical scanout"
     if short:
         result.update(short_fixture=True, late_casefold_witness=True)
+    if special_fold:
+        result.update(special_fold_fixture=True, cross_mapping_witness=True)
     if tagged:
         result.update(tagged_fixture=True, code_decoy_excluded=True)
     return result
@@ -86,6 +93,7 @@ def main():
     special.add_argument("--casefold",action="store_true")
     special.add_argument("--tagged",action="store_true")
     special.add_argument("--short",action="store_true")
+    special.add_argument("--special-fold",action="store_true")
     special.add_argument("--metadata",action="store_true")
     args = p.parse_args()
     receipts=[]
@@ -94,7 +102,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short,metadata=args.metadata)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

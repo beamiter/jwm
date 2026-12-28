@@ -65,14 +65,51 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
                 // separate potential matches. The only non-ASCII Unicode
                 // lower mappings that can introduce ASCII are Kelvin sign
                 // (k) and dotted capital I (i + combining dot). If either
-                // can affect this needle, use the original Unicode path.
+                // can affect this needle, project those exact mappings.
                 // Contextual Greek sigma stays non-ASCII. The exhaustive
                 // scalar test below guards this against Unicode upgrades.
-                if (!needle.contains('k') || !text.contains('K'))
-                    && (!needle.contains('i') || !text.contains('İ'))
-                {
+                let kelvin = needle.contains('k') && text.contains('K');
+                let dotted = needle.contains('i') && text.contains('İ');
+                if !kelvin && !dotted {
                     return text.to_ascii_lowercase().contains(needle);
                 }
+                // For an ASCII needle, the other non-ASCII characters
+                // remain separators under Unicode lowercasing. Only these
+                // two mappings can contribute an ASCII byte. Preserve the
+                // combining dot after İ, and remove the Kelvin sign's
+                // multibyte encoding so an ASCII match can cross it.
+                let mut projected = String::with_capacity(text.len());
+                let mut start = 0;
+                let mut density_start = 0;
+                let mut density_count = 0;
+                let mut kelvins = text.match_indices('K').peekable();
+                let mut dotted_is = text.match_indices('İ').peekable();
+                loop {
+                    let next = match (kelvins.peek(), dotted_is.peek()) {
+                        (Some((k, _)), Some((i, _))) if k < i => kelvins.next(),
+                        (_, Some(_)) => dotted_is.next(),
+                        (Some(_), None) => kelvins.next(),
+                        (None, None) => break,
+                    };
+                    let (offset, special) = next.expect("a matching character was observed");
+                    // A highly concentrated run of mapping characters
+                    // favors the standard Unicode implementation. Stop
+                    // projecting before copying an entire dense run.
+                    if offset - density_start >= 4096 {
+                        density_start = offset;
+                        density_count = 0;
+                    }
+                    density_count += 1;
+                    if density_count > 512 {
+                        return text.to_lowercase().contains(needle);
+                    }
+                    projected.push_str(&text[start..offset]);
+                    projected.push_str(if special == "K" { "k" } else { "i\u{307}" });
+                    start = offset + special.len();
+                }
+                projected.push_str(&text[start..]);
+                projected.make_ascii_lowercase();
+                return projected.contains(needle);
             }
         }
     }
@@ -1389,6 +1426,68 @@ mod tests {
     }
 
     #[test]
+    fn special_ascii_projection_keeps_exact_substrings_across_mappings() {
+        let prefix = "中文 ΟΣ ".repeat(400);
+        for suffix in [
+            "Kİ",
+            "İK",
+            "aKB",
+            "aİB",
+            "KKİİ",
+            "xKİY",
+            "K\u{0307}İ",
+            "ＡＫＩ K and İ",
+            "ΩΣKİé",
+            "K\u{0307}I",
+            "Kİ\0",
+        ] {
+            let text = format!("{prefix}{suffix}");
+            let reference = text.to_lowercase();
+            for needle in [
+                "ki",
+                "ik",
+                "k",
+                "i",
+                "kk",
+                "ii",
+                "a",
+                "akb",
+                "aib",
+                "ai",
+                "kiy",
+                "xki",
+                "i y",
+                "k i",
+                "K",
+                "i\u{0307}",
+                "ς",
+                "σ",
+                "é",
+                "ki\0",
+                "missing",
+            ] {
+                assert_eq!(
+                    contains_folded_literal(&text, needle),
+                    reference.contains(needle),
+                    "{suffix:?} {needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concentrated_special_run_uses_exact_unicode_fallback() {
+        let text = "Kİ".repeat(5000);
+        let original = text.to_lowercase();
+        for needle in ["ki", "ik", "kk", "ii", "i k", "english", "i", "k"] {
+            assert_eq!(
+                contains_folded_literal(&text, needle),
+                original.contains(needle)
+            );
+        }
+    }
+
+    #[test]
     fn borrowed_sqlite_text_preserves_matching_and_typed_errors() {
         let db = Connection::open_in_memory().unwrap();
         for expression in [
@@ -1498,6 +1597,33 @@ mod tests {
                 assert!(result.versions.contains_key(&root.join(name)));
             }
             assert!(result.index_error.is_none());
+        }
+    }
+
+    #[test]
+    fn indexed_cross_mapping_ascii_query_preserves_order_and_versions() {
+        let fixture = Fixture::new("mixed-special-query");
+        let root = fixture.root();
+        let body = "中文 ΟΣ ".repeat(512);
+        for (name, suffix) in [
+            ("hit.md", "Kİ"),
+            ("reverse.md", "İK"),
+            ("separator.md", "K\u{0307}İ"),
+            ("ascii.md", "KI"),
+        ] {
+            fs::write(root.join(name), format!("中文\n{body}{suffix}")).unwrap();
+        }
+        let direct = direct(&root, "ki", &AtomicBool::new(false)).unwrap();
+        for _ in 0..2 {
+            let result = fixture.scan("ki");
+            assert!(!result.metrics.fts_used && result.index_error.is_none());
+            assert_eq!(result.rows, direct.rows);
+            assert_eq!(result.versions, direct.versions);
+            assert_eq!(result.rows.len(), 2);
+            assert!(result.versions.contains_key(&root.join("hit.md")));
+            assert!(result.versions.contains_key(&root.join("ascii.md")));
+            assert!(!result.versions.contains_key(&root.join("reverse.md")));
+            assert!(!result.versions.contains_key(&root.join("separator.md")));
         }
     }
 

@@ -116,6 +116,16 @@ class BroadFixtureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.write_long_notes_fixture(root, broad=True, short=True, casefold=True)
 
+    def test_special_fold_fixture_requires_cross_mapping_and_rejects_reverse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True, short=True, special_fold=True)
+            original = {p.name: p.read_bytes() for p in root.glob("*.txt")}
+            probe.verify_special_fold_fixture(original)
+            original["decoy.txt"] += "Kİ".encode()
+            with self.assertRaises(probe.ProbeError):
+                probe.verify_special_fold_fixture(original)
+
     def test_metadata_touch_preserves_bytes_identity_and_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -247,6 +257,19 @@ class BroadSummaryTests(unittest.TestCase):
         receipts[0]["late_casefold_witness"]=False
         with self.assertRaises(ValueError):
             summarize(receipts,"a"*40,"b"*40,broad=True,short=True)
+
+    def test_special_fold_receipts_are_not_ordinary_short_results(self):
+        receipts = self.fixture()
+        for receipt in receipts:
+            receipt.update(short_fixture=True, late_casefold_witness=True,
+                           special_fold_fixture=True, cross_mapping_witness=True)
+        self.assertTrue(summarize(receipts, "a"*40, "b"*40, broad=True,
+                                  short=True, special_fold=True)["special_fold_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, short=True)
+        receipts[0]["cross_mapping_witness"] = False
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, short=True, special_fold=True)
 
     def test_strict_abba(self):
         result = summarize(self.fixture(), "a"*40, "b"*40, broad=True)
