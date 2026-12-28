@@ -1826,12 +1826,17 @@ fn run_client_session(
     }
     if hello.stream.input == InputMode::X11FileDrag
         && let Some(outbox) = &clipboard_outbox
-        && let Viewer::X11(x11) = &mut viewer
     {
-        let control = outbox.control();
-        control.enable_drag(super::x11_drag::Session::viewer(options.display.clone()));
-        x11.enable_file_drag(control, hello.stream.clipboard_directions);
-        eprintln!("jwm-remote: native X11 file drag enabled");
+        match &mut viewer {
+            Viewer::X11(x11) => {
+                let control = outbox.control();
+                control.enable_drag(super::x11_drag::Session::viewer(options.display.clone()));
+                x11.enable_file_drag(control, hello.stream.clipboard_directions);
+                eprintln!("jwm-remote: native X11 file drag enabled");
+            }
+            #[cfg(feature = "remote-wayland")]
+            Viewer::Wayland(_) => {}
+        }
     }
     viewer.set_clipboard_scope(
         hello.clipboard_enabled,

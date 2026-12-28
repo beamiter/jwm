@@ -1687,6 +1687,7 @@ pub struct ClipboardOrder {
 }
 
 impl ClipboardOrder {
+    #[cfg(any(test, feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn action(self, direction: MoveDirection) -> Option<ClipboardAction> {
         direction.neighbor(self.index, self.count)?;
         Some(ClipboardAction::MoveMarked(self.id, direction))

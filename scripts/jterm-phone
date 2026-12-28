@@ -72,6 +72,7 @@ ask "请选择 [0]" choice 0
 case "$choice" in
     1|2)
         args=(serve)
+        machine=
         ask "本机名称，使用英文字母或数字 [local]" machine local
         args+=(--name "$machine")
         if [[ "$choice" == 1 ]]; then
@@ -109,11 +110,13 @@ case "$choice" in
         ask "目标机地址，例如 office@relay.example.org:48221" route
         args+=(--relay "$route")
         choose_key
+        out=
         ask "新邀请文件路径（只能交给这台目标机）" out
         args+=(--output "$out")
         ;;
     4)
         args=(host)
+        invitation=
         ask "本机收到的 .jterm 邀请文件路径" invitation
         args+=(--invite "$invitation")
         choose_apps all
