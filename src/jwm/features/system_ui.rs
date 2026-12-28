@@ -3662,7 +3662,7 @@ impl SystemUiState {
         match ClipboardQuery::with_scope(query, select) {
             Ok(next) if *query == next => return false,
             Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => {
-                query_history.set_scope(query, next)
+                query_history.replace(query, next)
             }
             Ok(_) => {
                 *message = "Shorten the search to switch filters.".into();
@@ -7358,12 +7358,26 @@ impl SystemUiState {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else if !matches.is_empty() && *selected >= matches.len() {
                         "↑/↓ select a result   Ctrl+Tab scope   Esc close".into()
-                    } else if let Some(QueryMode::Windows(ref needle)) = mode {
+                    } else if matches!(mode, Some(QueryMode::Windows(_))) {
                         if self.launcher_shortcuts_enabled() {
                             "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance:   tag:1,3 screen:0 is:floating".into()
                         } else {
-                            super::window_query::filter_hint(needle)
-                                .unwrap_or_else(|| r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into())
+                            self.launcher_filter_suggestions().map_or_else(
+                                || r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into(),
+                                |suggestions| {
+                                    let mut hint = suggestions.hint();
+                                    if self.search_cursor().is_none() {
+                                        let chars = query.chars().count();
+                                        if suggestions.fits(chars, false, MAX_SHELL_QUERY_CHARS) {
+                                            hint.push_str("   Tab complete first");
+                                        }
+                                        if suggestions.fits(chars, true, MAX_SHELL_QUERY_CHARS) {
+                                            hint.push_str("   Shift+Tab complete last");
+                                        }
+                                    }
+                                    hint
+                                },
+                            )
                         }
                     } else if matches!(mode, Some(QueryMode::Apps(_) | QueryMode::Pinned(_))) && matches.is_empty() {
                         "Try name:editor -beta   alias:photo   is:desktop or is:path   Ctrl+U clear".into()
@@ -15319,6 +15333,91 @@ Keywords=action-only;
         assert_eq!(state.selected_window(), None);
         state.move_selection(1);
         assert_eq!(state.selected_window(), Some(75));
+    }
+
+    fn complete_window_filter(state: &mut SystemUiState, last: bool) -> bool {
+        let Some(next) = state.launcher_filter_completion(last) else {
+            return false;
+        };
+        let expected = state.search_query().unwrap().to_owned();
+        state.complete_launcher_filter(&expected, next)
+    }
+
+    #[test]
+    fn launcher_filter_completion_is_one_undoable_edit_and_respects_the_caret() {
+        use super::query::{QueryMove, QueryRevision};
+        use crate::jwm::features::{ClipboardHistory, NotificationCenter};
+
+        let mut minimized = test_window("Notes", "Editor");
+        minimized.minimized = true;
+        let mut maximized = test_window("Report", "Editor");
+        maximized.id = 75;
+        maximized
+            .flags
+            .insert(super::super::window_query::WindowFlags::MAXIMIZED);
+        let mut state = launcher_with_windows(&[], &[minimized, maximized], "");
+        for ch in "  窗口：-title:draft is:m".chars() {
+            state.push_char(ch);
+        }
+        let original = state.search_query().unwrap().to_owned();
+        assert!(state.overlay_parts().hint.contains("Tab complete first"));
+        assert!(
+            state
+                .overlay_parts()
+                .hint
+                .contains("Shift+Tab complete last")
+        );
+        assert_eq!(state.selected_window(), None);
+        assert!(complete_window_filter(&mut state, false));
+        assert_eq!(
+            state.search_query(),
+            Some("  窗口：-title:draft is:minimized")
+        );
+        assert_eq!(state.selected_window(), Some(42));
+        assert!(!complete_window_filter(&mut state, true));
+
+        let clipboard = ClipboardHistory::new();
+        let notices = NotificationCenter::new();
+        assert!(state.revise_search_query(QueryRevision::Undo, &clipboard, &notices));
+        assert_eq!(state.search_query(), Some(original.as_str()));
+        assert_eq!(state.selected_window(), None);
+        assert!(complete_window_filter(&mut state, true));
+        assert_eq!(state.selected_window(), Some(75));
+        assert!(state.revise_search_query(QueryRevision::Undo, &clipboard, &notices));
+        assert!(state.move_search_cursor(QueryMove::Character, false, true, false));
+        assert!(state.launcher_filter_completion(false).is_none());
+        assert!(!complete_window_filter(&mut state, false));
+        assert!(state.revise_search_query(QueryRevision::Redo, &clipboard, &notices));
+        assert_eq!(state.selected_window(), Some(75));
+        assert!(state.revise_search_query(QueryRevision::Undo, &clipboard, &notices));
+        state.reset_search_cursor();
+        let candidate = state.launcher_filter_completion(false).unwrap();
+        state.push_char('x');
+        assert!(!state.complete_launcher_filter(&original, candidate));
+        assert_eq!(state.search_query(), Some(format!("{original}x").as_str()));
+    }
+
+    #[test]
+    fn launcher_filter_completion_keeps_overlong_queries_and_their_redo_branch() {
+        use super::query::QueryRevision;
+        use crate::jwm::features::{ClipboardHistory, NotificationCenter};
+
+        let mut state = launcher_with_windows(&[], &[], "");
+        for ch in format!("/{} is:r", "x".repeat(MAX_SHELL_QUERY_CHARS - 6)).chars() {
+            state.push_char(ch);
+        }
+        let original = state.search_query().unwrap().to_owned();
+        assert_eq!(original.chars().count(), MAX_SHELL_QUERY_CHARS);
+        assert!(!complete_window_filter(&mut state, false));
+        assert_eq!(state.search_query(), Some(original.as_str()));
+        assert!(!state.overlay_parts().hint.contains("Tab complete first"));
+        state.backspace();
+        let clipboard = ClipboardHistory::new();
+        let notices = NotificationCenter::new();
+        assert!(state.revise_search_query(QueryRevision::Undo, &clipboard, &notices));
+        assert!(!complete_window_filter(&mut state, false));
+        assert!(state.revise_search_query(QueryRevision::Redo, &clipboard, &notices));
+        assert_eq!(state.search_query(), Some(&original[..original.len() - 1]));
     }
 
     #[test]

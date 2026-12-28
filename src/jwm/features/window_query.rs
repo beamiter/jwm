@@ -65,33 +65,110 @@ pub(super) fn window_terms(input: &str) -> Option<Vec<WindowTerm<'_>>> {
     super::search_terms::parse(input, window_field)
 }
 
-/// Give an empty launcher list a useful example without guessing from a
-/// substring of a quoted title. A trailing colon is an unfinished value.
-pub(super) fn filter_hint(needle: &str) -> Option<String> {
-    let completed;
-    let input = if needle.ends_with([':', '：']) {
-        completed = format!("{needle}?");
-        &completed
-    } else {
-        needle
-    };
-    // Preserve the spelling of this field alone. A quoted title or
-    // another term in a different language must not change its examples.
-    let terms = super::search_terms::parse(input, |key| {
-        window_field(key).map(|field| (field, !key.is_ascii()))
-    })?;
-    terms.into_iter().find_map(|term| {
-        let (field, chinese) = term.field?;
-        location::hint(
-            WindowTerm {
-                field: Some(field),
-                value: term.value,
+/// Parse the first unfinished metadata condition once for its footer and
+/// keyboard action. Values retain the user's completed list prefix.
+pub(super) struct FilterSuggestions {
+    range: std::ops::Range<usize>,
+    removed_chars: usize,
+    label: &'static str,
+    excluded: bool,
+    values: Vec<String>,
+}
+
+impl FilterSuggestions {
+    pub(super) fn parse(needle: &str) -> Option<Self> {
+        let raw = needle.trim_end();
+        let completed;
+        let input = if raw.ends_with([':', '：']) {
+            completed = format!("{raw}?");
+            &completed
+        } else {
+            raw
+        };
+        let terms = super::search_terms::parse(input, |key| {
+            window_field(&super::search_terms::lowercase_key(key))
+                .map(|field| (field, !key.is_ascii()))
+        })?;
+        terms.into_iter().find_map(|term| {
+            let (field, chinese) = term.field?;
+            let label = match (field, chinese) {
+                (WindowField::State, false) => "is:",
+                (WindowField::State, true) => "状态：",
+                (WindowField::Screen, false) => "screen:",
+                (WindowField::Screen, true) => "屏幕：",
+                (WindowField::Tag, false) => "tag:",
+                (WindowField::Tag, true) => "工作区：",
+                _ => return None,
+            };
+            let values = location::completions(
+                WindowTerm {
+                    field: Some(field),
+                    value: term.value,
+                    excluded: term.excluded,
+                    quoted: term.quoted,
+                },
+                chinese,
+            )?;
+            // Values borrow input. Clamp away only the placeholder appended
+            // after an empty final field, before recording its source range.
+            let start = term.value.as_ptr() as usize - input.as_ptr() as usize;
+            let end = (start + term.value.len()).min(raw.len());
+            Some(Self {
+                range: start..end,
+                removed_chars: raw[start..end].chars().count(),
+                label,
                 excluded: term.excluded,
-                quoted: term.quoted,
-            },
-            chinese,
-        )
-    })
+                values,
+            })
+        })
+    }
+
+    /// The launcher parses its scope separately. Keep the replacement range
+    /// relative to the original query, including its untouched scope prefix.
+    pub(super) fn shift(&mut self, prefix_bytes: usize) {
+        self.range.start += prefix_bytes;
+        self.range.end += prefix_bytes;
+    }
+
+    fn value(&self, last: bool) -> &str {
+        &self.values[if last { self.values.len() - 1 } else { 0 }]
+    }
+
+    pub(super) fn fits(&self, query_chars: usize, last: bool, limit: usize) -> bool {
+        query_chars
+            .checked_sub(self.removed_chars)
+            .and_then(|kept| kept.checked_add(self.value(last).chars().count()))
+            .is_some_and(|length| length <= limit)
+    }
+
+    pub(super) fn hint(&self) -> String {
+        let sign = if self.excluded { "-" } else { "" };
+        let mut hint = String::new();
+        for value in &self.values {
+            hint.push_str(if hint.is_empty() { "Try " } else { "   or " });
+            hint.push_str(sign);
+            hint.push_str(self.label);
+            hint.push_str(value);
+        }
+        hint.push_str("   Ctrl+U clear");
+        hint
+    }
+
+    pub(super) fn complete(&self, query: &str, last: bool) -> String {
+        let mut next = query.to_owned();
+        next.replace_range(self.range.clone(), self.value(last));
+        next
+    }
+}
+
+#[cfg(test)]
+fn filter_hint(needle: &str) -> Option<String> {
+    Some(FilterSuggestions::parse(needle)?.hint())
+}
+
+#[cfg(test)]
+fn complete_filter(needle: &str, last: bool) -> Option<String> {
+    Some(FilterSuggestions::parse(needle)?.complete(needle, last))
 }
 
 /// Keep metadata separate from text so even a condition at the end of
@@ -294,6 +371,56 @@ mod tests {
             "https:",
         ] {
             assert_eq!(filter_hint(literal), None, "{literal}");
+        }
+    }
+
+    #[test]
+    fn filter_completion_accepts_the_displayed_order_without_rewriting_other_text() {
+        for (query, first, last) in [
+            ("is:m", "is:minimized", "is:maximized"),
+            ("-is:URGENT,fo", "-is:URGENT,focused", "-is:URGENT,focused"),
+            ("is:", "is:floating", "is:visible"),
+            ("IS:M  ", "IS:minimized  ", "IS:maximized  "),
+            ("－状态：最", "－状态：最小化", "－状态：最大化"),
+            ("tag:1-3,", "tag:1-3,4", "tag:1-3,5"),
+            ("工作区：１－３、", "工作区：１－３、4", "工作区：１－３、5"),
+            (
+                "屏幕：当前、其他、０、",
+                "屏幕：当前、其他、０",
+                "屏幕：当前、其他、０",
+            ),
+            (r#"is:"m""#, r#"is:"minimized""#, r#"is:"maximized""#),
+            (
+                "标题：İ Café is:m tag:3",
+                "标题：İ Café is:minimized tag:3",
+                "标题：İ Café is:maximized tag:3",
+            ),
+        ] {
+            assert_eq!(
+                complete_filter(query, false).as_deref(),
+                Some(first),
+                "{query}"
+            );
+            assert_eq!(
+                complete_filter(query, true).as_deref(),
+                Some(last),
+                "{query}"
+            );
+            assert!(filter_hint(query.trim_end()).is_some(), "{query}");
+            let normalized = super::super::search_terms::lowercase_key(first);
+            assert!(LiveFilter::parse(&normalized).filter.is_some(), "{first}");
+        }
+        for query in [
+            r#""is:m""#,
+            r#"title:"is:m""#,
+            "title:is:m",
+            "title:",
+            "is:minimized",
+            "-",
+            "is:m title: editor",
+            r#"title:"unfinished is:m"#,
+        ] {
+            assert_eq!(complete_filter(query, false), None, "{query}");
         }
     }
 

@@ -855,7 +855,18 @@ The Windows scope suggests completions for an unfinished state, screen or worksp
 filter. For example, `/is:m` offers `is:minimized` and `is:maximized`.
 `窗口：-状态：最` offers `-状态：最小化` and `-状态：最大化`.
 After `/tag:1,3-`, the hint offers `tag:1,3-5`. The suggestions leave
-the query and the selection unchanged.
+the query unchanged until you accept one. With no matching results, press
+`Tab` to accept the first displayed suggestion or `Shift+Tab` to accept the
+last one. For example, `/is:m` becomes `/is:minimized` with `Tab`, or
+`/is:maximized` with `Shift+Tab`. The footer lists candidates in that order.
+Press `Ctrl+Z` to undo the completion and try the other choice.
+
+Completion requires the caret at the end of the query with no text selected.
+It preserves the scope prefix, field spelling, exclusions, quotes and existing
+list entries. It never activates a window. Press `Enter` or choose a result
+to confirm. Once results exist, `Tab` and `Shift+Tab` navigate them as usual.
+Configured panel and screenshot shortcuts keep priority. A completion that
+would exceed the input limit leaves the query and undo history intact.
 
 ### Find a window by location or state
 

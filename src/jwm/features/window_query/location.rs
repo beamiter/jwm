@@ -160,18 +160,24 @@ const RELATIVE_TAGS: &[(&str, &str, Choice)] = &[
     ("other", "其他", Choice::OnActiveTag(false)),
 ];
 
-/// Keep valid choices and the sign when completing a list. Compare parsed
-/// choices so aliases and full-width digits do not suggest the same value.
-pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
+/// Both the footer and keyboard completion use the same ordered values.
+/// Preserve an already completed list prefix, including its case and digits.
+pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<String>> {
     let choose = |en, zh| if chinese { zh } else { en };
     let field = term.field?;
-    let label = match field {
-        WindowField::State => choose("is:", "状态："),
-        WindowField::Screen => choose("screen:", "屏幕："),
-        WindowField::Tag => choose("tag:", "工作区："),
-        _ => return None,
-    };
-    if Condition::parse(term).is_some() {
+    if !matches!(
+        field,
+        WindowField::State | WindowField::Screen | WindowField::Tag
+    ) {
+        return None;
+    }
+    let normalized = super::super::search_terms::lowercase_key(term.value);
+    if Condition::parse(WindowTerm {
+        value: &normalized,
+        ..term
+    })
+    .is_some()
+    {
         return None;
     }
     let mut complete = "";
@@ -179,7 +185,7 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
     let mut used = smallvec::SmallVec::new();
     if let Some((head, tail)) = term.value.rsplit_once(SEPARATORS)
         && let Some(parsed) = Condition::parse(WindowTerm {
-            value: head,
+            value: &super::super::search_terms::lowercase_key(head),
             ..term
         })
     {
@@ -187,14 +193,10 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
         partial = tail;
         used = parsed.choices;
     }
-    let sign = if term.excluded { "-" } else { "" };
-    let mut hint = String::new();
+    let normalized_partial = super::super::search_terms::lowercase_key(partial);
+    let mut suggestions = Vec::new();
     let mut suggest = |suffix: &str| {
-        hint.push_str(if hint.is_empty() { "Try " } else { "   or " });
-        hint.push_str(sign);
-        hint.push_str(label);
-        hint.push_str(complete);
-        hint.push_str(suffix);
+        suggestions.push(format!("{complete}{suffix}"));
     };
     if field == WindowField::Tag {
         if let Some(first) = partial.strip_suffix(RANGE_DASHES).and_then(tag_number) {
@@ -211,7 +213,7 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
                 .iter()
                 .filter(|(_, _, value)| !used.contains(value));
             let matches = |(en, zh, _): &(&str, &str, Choice)| {
-                en.starts_with(partial) || zh.starts_with(partial)
+                en.starts_with(&normalized_partial) || zh.starts_with(&normalized_partial)
             };
             if !partial.is_empty() && names.clone().any(matches) {
                 for &(en, zh, _) in names.filter(|&name| matches(name)) {
@@ -244,8 +246,11 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
             .iter()
             .filter(|(_, _, value)| !used.contains(value))
             .map(|&(en, zh, _)| choose(en, zh));
-        let prefix = if names.clone().any(|name| name.starts_with(partial)) {
-            partial
+        let prefix = if names
+            .clone()
+            .any(|name| name.starts_with(&normalized_partial))
+        {
+            normalized_partial.as_str()
         } else {
             ""
         };
@@ -253,12 +258,11 @@ pub(super) fn hint(term: WindowTerm<'_>, chinese: bool) -> Option<String> {
             suggest(name);
         }
     }
-    if hint.is_empty() {
+    if suggestions.is_empty() {
         // All available examples already appear in the valid prefix.
-        hint = format!("Try {sign}{label}{}", complete.trim_end_matches(SEPARATORS));
+        suggestions.push(complete.trim_end_matches(SEPARATORS).to_owned());
     }
-    hint.push_str("   Ctrl+U clear");
-    Some(hint)
+    Some(suggestions)
 }
 
 impl Choice {

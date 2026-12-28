@@ -278,9 +278,9 @@ impl QueryHistory {
         true
     }
 
-    /// Only accepted scope changes reach here. Refused changes and repeated
-    /// shortcuts at the length limit must leave the redo branch intact.
-    pub(super) fn set_scope(&mut self, query: &mut String, next: String) {
+    /// Only accepted scope changes and completions reach here. Refused changes
+    /// and shortcuts at the length limit must leave the redo branch intact.
+    pub(super) fn replace(&mut self, query: &mut String, next: String) {
         debug_assert!(next.chars().count() <= MAX_SHELL_QUERY_CHARS);
         let log = self.log();
         log.checkpoint(query);
@@ -643,7 +643,7 @@ mod tests {
         let mut history = QueryHistory::default();
         let mut query = String::new();
         for i in 1..=LIMIT * 2 {
-            history.set_scope(&mut query, format!("apps:{i}"));
+            history.replace(&mut query, format!("apps:{i}"));
         }
         for i in (LIMIT..LIMIT * 2).rev() {
             assert!(history.revise(&mut query, Undo));

@@ -882,8 +882,77 @@ impl SystemUiState {
             ..
         } = self
         {
-            query_history.set_scope(query, next);
+            query_history.replace(query, next);
         }
+        self.refresh_matches();
+        true
+    }
+
+    /// Footer and key dispatch share one parse of the original query. The
+    /// caller checks the caret separately so hints also work during editing.
+    pub(super) fn launcher_filter_suggestions(
+        &self,
+    ) -> Option<crate::jwm::features::window_query::FilterSuggestions> {
+        let Self::Launcher {
+            query,
+            matches,
+            inline: None,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !matches.is_empty() {
+            return None;
+        }
+        let (scope, rest) = crate::jwm::features::launcher::query_scope(query);
+        if scope != LauncherScope::Windows {
+            return None;
+        }
+        let mut suggestions = crate::jwm::features::window_query::FilterSuggestions::parse(rest)?;
+        suggestions.shift(query.len() - rest.len());
+        Some(suggestions)
+    }
+
+    /// Only an empty Windows result list at the end of its query can accept
+    /// a filter suggestion. Tab otherwise keeps its result-navigation role.
+    pub(crate) fn launcher_filter_completion(&self, last: bool) -> Option<String> {
+        if self.search_cursor().is_some() {
+            return None;
+        }
+        let suggestions = self.launcher_filter_suggestions()?;
+        let query = self.search_query()?;
+        suggestions
+            .fits(query.chars().count(), last, super::MAX_SHELL_QUERY_CHARS)
+            .then(|| suggestions.complete(query, last))
+    }
+
+    /// Apply the candidate prepared before configured bindings were checked.
+    /// An intervening edit, selection or result refresh cancels that candidate.
+    pub(crate) fn complete_launcher_filter(&mut self, expected: &str, next: String) -> bool {
+        if self.search_cursor().is_some()
+            || self.launcher_scope() != Some(LauncherScope::Windows)
+            || next.chars().count() > super::MAX_SHELL_QUERY_CHARS
+        {
+            return false;
+        }
+        let Self::Launcher {
+            query,
+            query_history,
+            matches,
+            inline: None,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if query.as_str() != expected || !matches.is_empty() {
+            return false;
+        }
+        query_history.replace(query, next);
+        self.resume_keyboard_viewport();
         self.refresh_matches();
         true
     }

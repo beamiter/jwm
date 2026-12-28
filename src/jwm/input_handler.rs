@@ -1500,6 +1500,19 @@ impl Jwm {
                         })
                 })
             };
+            if let Some(at) = parts.hint.find("   Tab complete first")
+                && (self.system_ui_query_replace || bound(keys::KEY_Tab, Mods::empty()))
+            {
+                parts.hint.replace_range(at..at + "   Tab complete first".len(), "");
+            }
+            if let Some(at) = parts.hint.find("   Shift+Tab complete last")
+                && (self.system_ui_query_replace
+                    || bound(keys::KEY_Tab, Mods::SHIFT)
+                    || bound(keys::KEY_ISO_Left_Tab, Mods::SHIFT)
+                    || bound(keys::KEY_ISO_Left_Tab, Mods::empty()))
+            {
+                parts.hint.replace_range(at..at + "   Shift+Tab complete last".len(), "");
+            }
             let pin_controls = self.features.system_ui.launcher_pin_moves().map(|moves| {
                 let shortcuts = [keys::KEY_Up, keys::KEY_Down].map(|key| !bound(key, Mods::CONTROL));
                 parts.hint.insert_str(0, crate::backend::api::MoveDirection::hint(shortcuts));
@@ -4864,8 +4877,27 @@ impl Jwm {
                 && self.features.system_ui.has_meeting();
             let workspace_action_key =
                 keysym == keys::KEY_F2 && self.features.system_ui.is_tags_overview();
+            let completion = if !self.system_ui_query_replace
+                && (clean_state - Mods::SHIFT).is_empty()
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+            {
+                self.features
+                    .system_ui
+                    .launcher_filter_completion(
+                        clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab,
+                    )
+                    .map(|next| {
+                        (
+                            self.features.system_ui.search_query().unwrap().to_owned(),
+                            next,
+                        )
+                    })
+            } else {
+                None
+            };
             if !locked
                 && (workspace_action_key
+                    || completion.is_some()
                     || clipboard_action_key
                     || notice_action_key
                     || meeting_action_key
@@ -5262,6 +5294,19 @@ impl Jwm {
                     let backward =
                         clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
                     self.select_launcher_scope(backend, scope.adjacent(backward));
+                }
+                return Ok(());
+            }
+            if let Some((expected, next)) = completion {
+                if !repeat
+                    && self
+                        .features
+                        .system_ui
+                        .complete_launcher_filter(&expected, next)
+                {
+                    self.system_ui_query_replace = false;
+                    self.cancel_pointer_scroll(backend);
+                    self.sync_system_ui(backend);
                 }
                 return Ok(());
             }
@@ -8490,6 +8535,7 @@ mod tests {
         /// Every toast pushed past the DND gate, in order (titles only).
         toast_log: std::sync::Arc<Mutex<Vec<String>>>,
         toast_click: Option<crate::backend::api::ToastClick>,
+        system_ui_hint: Option<String>,
         eva_frames: Vec<(bool, bool)>,
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
@@ -8521,6 +8567,7 @@ mod tests {
                 osd_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_click: None,
+                system_ui_hint: None,
                 eva_frames: Vec::new(),
                 expose_windows: Vec::new(),
                 expose_search: None,
@@ -8550,6 +8597,13 @@ mod tests {
         }
     }
     impl CompositorWorkspaceEffects for ConfigureReplyBackend {
+        fn compositor_set_system_ui(
+            &mut self,
+            overlay: Option<crate::backend::api::SystemUiOverlay>,
+        ) {
+            self.system_ui_hint = overlay.map(|overlay| overlay.hint);
+        }
+
         fn compositor_set_eva_overlay(&mut self, snapshot: serde_json::Value) {
             self.eva_frames.push((
                 snapshot["visible"] == true,
@@ -11802,6 +11856,202 @@ mod tests {
         ));
         dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn launcher_filter_completion_keys_accept_visible_suggestions_without_activation() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in "/is:m".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let focus = jwm.get_selected_client_key();
+        jwm.sync_system_ui(&mut backend);
+        let hint = backend.system_ui_hint.as_ref().unwrap();
+        assert!(hint.contains("is:minimized   or is:maximized"));
+        assert!(hint.contains("Tab complete first"));
+        assert!(hint.contains("Shift+Tab complete last"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::empty(),
+            true,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:m"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:minimized"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:m"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_ISO_Left_Tab,
+            Mods::SHIFT,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:maximized"));
+        assert_eq!(jwm.get_selected_client_key(), focus);
+        assert!(jwm.features.system_ui.is_launcher());
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Left,
+            Mods::empty(),
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:m"));
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Tab complete first")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_End,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_a,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:m"));
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Tab complete first")
+        );
+    }
+
+    #[test]
+    fn launcher_filter_completion_defers_to_configured_tabs_and_keeps_result_navigation() {
+        use crate::jwm::types::WMKey;
+
+        for (key, mods, omitted) in [
+            (keys::KEY_Tab, Mods::empty(), "Tab complete first"),
+            (keys::KEY_Tab, Mods::SHIFT, "Shift+Tab complete last"),
+            (
+                keys::KEY_ISO_Left_Tab,
+                Mods::SHIFT,
+                "Shift+Tab complete last",
+            ),
+            (
+                keys::KEY_ISO_Left_Tab,
+                Mods::empty(),
+                "Shift+Tab complete last",
+            ),
+        ] {
+            let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+            jwm.features.system_ui = repeat_test_launcher();
+            for ch in "/is:m".chars() {
+                jwm.features.system_ui.push_char(ch);
+            }
+            jwm.key_bindings.push(WMKey::new(
+                mods,
+                key,
+                Some(Jwm::app_launcher),
+                WMArgEnum::Int(0),
+            ));
+            jwm.sync_system_ui(&mut backend);
+            assert!(!backend.system_ui_hint.as_ref().unwrap().contains(omitted));
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            assert!(!jwm.features.system_ui.is_active());
+        }
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        for id in [41, 42] {
+            let key =
+                add_floating_configure_client(&mut jwm, WindowId::from_raw(id), monitor, 0, false);
+            jwm.state.clients[key].state.is_hidden = true;
+        }
+        let snapshot = jwm.launcher_window_snapshot();
+        jwm.features.system_ui = repeat_test_launcher();
+        if let crate::jwm::features::SystemUiState::Launcher { windows, .. } =
+            &mut jwm.features.system_ui
+        {
+            *windows = snapshot;
+        }
+        for ch in "/is:minimized".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        let first = jwm.features.system_ui.selected_window().unwrap();
+        let focus = jwm.get_selected_client_key();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::empty(),
+            false,
+        );
+        let second = jwm.features.system_ui.selected_window().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/is:minimized"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::SHIFT,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(first));
+        assert_eq!(jwm.get_selected_client_key(), focus);
     }
 
     #[test]
