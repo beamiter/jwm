@@ -98,6 +98,26 @@ final class MediaStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testStaleFeedbackIsNotAMonitorLayoutConflict() async throws {
+        let channel = ScriptedDesktop()
+        let image = try XCTUnwrap(UIImage(data: channel.jpeg().data))
+        let player = VideoPlayback(decoder: TestVideoDecoder(image: image))
+        let (packets, sink) = AsyncThrowingStream<MediaPacket, Error>.makeStream()
+        channel.onStream = { _, _ in
+            var parser = VideoParser()
+            try parser.append(self.record(1, 1, [7]), now: ProcessInfo.processInfo.systemUptime) {
+                sink.yield(.video($0))
+            }
+            return MediaStream(packets: packets) { sink.finish() }
+        }
+        channel.onFeedback = { _ in throw JWMError.http(409) }
+        do {
+            try await player.play(channel, checkLayout: true) { _, _ in }
+            XCTFail("Expected fallback after losing subscription")
+        } catch JWMError.invalidResponse {}
+    }
+
+    @MainActor
     func testFeedbackAcknowledgesDisplayedPictureAndHeartbeatTogether() async throws {
         let channel = ScriptedDesktop()
         let image = try XCTUnwrap(UIImage(data: channel.jpeg().data))
@@ -125,5 +145,72 @@ final class MediaStreamTests: XCTestCase {
             displayed = true
         }
         XCTAssertEqual(acknowledgements, [2])
+    }
+}
+
+/// Exercise URLSession's real task delegate and stream lifetime without
+/// opening a socket or involving a desktop, TLS certificate or microphone.
+private final class StreamProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, let client else { return }
+        let status = url.path == "/revoked" ? 401 : 200
+        let contentType = url.path == "/unexpected" ? "text/html" : "application/octet-stream"
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": contentType])!
+        client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client.urlProtocol(self, didLoad: Data([0x00, 0x80, 0xff]))
+        client.urlProtocol(self, didLoad: Data([0xff, 0x00, 0x00]))
+        client.urlProtocolDidFinishLoading(self)
+    }
+}
+
+final class StreamTransportTests: XCTestCase {
+    private func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StreamProtocol.self]
+        configuration.timeoutIntervalForResource = 3
+        return URLSession(configuration: configuration)
+    }
+
+    func testAudioSurvivesSplitURLSessionPacketsAndReportsDisconnect() async throws {
+        let connection = session()
+        defer { connection.invalidateAndCancel() }
+        let origin = try XCTUnwrap(URL(string: "https://desktop.invalid"))
+        let request = try JWMTransport.request(origin: origin, path: "/audio", token: "test")
+        let stream = StreamReply.start(connection.dataTask(with: request), kind: .audio)
+        defer { stream.cancel() }
+        var bytes = Data()
+        do {
+            for try await packet in stream.packets {
+                guard case .pcm(let chunk) = packet else { return XCTFail("Not audio") }
+                bytes.append(chunk)
+            }
+            XCTFail("Unsolicited EOF must stop playback")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        }
+        XCTAssertEqual(bytes, Data([0x00, 0x80, 0xff, 0xff, 0x00, 0x00]))
+    }
+
+    func testRevokedOrNonMediaResponsesNeverReachTheDecoder() async throws {
+        let connection = session()
+        defer { connection.invalidateAndCancel() }
+        for path in ["/revoked", "/unexpected"] {
+            let url = try XCTUnwrap(URL(string: "https://desktop.invalid" + path))
+            let stream = StreamReply.start(connection.dataTask(with: url), kind: .audio)
+            defer { stream.cancel() }
+            do {
+                for try await _ in stream.packets { XCTFail("Unexpected body") }
+                XCTFail("Expected invalid response")
+            } catch JWMError.http(401) {
+                XCTAssertEqual(path, "/revoked")
+            } catch JWMError.invalidResponse {
+                XCTAssertEqual(path, "/unexpected")
+            }
+        }
     }
 }

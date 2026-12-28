@@ -29,6 +29,7 @@ final class VideoPlayback {
     private var feedbackTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var pending: VideoReceipt?
+    private var feedbackDue: ContinuousClock.Instant?
     private var failure: Error?
     private var stopped = false
     private var painted = false
@@ -111,17 +112,26 @@ final class VideoPlayback {
     }
 
     private func scheduleFeedback(_ client: DesktopChannel) {
+        // Count the batching interval from the first new frame even while
+        // the previous POST is still in flight on a high-latency relay.
+        if feedbackDue == nil { feedbackDue = .now + .milliseconds(85) }
         guard feedbackTask == nil else { return }
         feedbackTask = Task {
             defer { feedbackTask = nil }
             // Allow the newest published picture or heartbeat to cover all
             // earlier records. Never queue concurrent feedback requests.
-            while pending != nil && !Task.isCancelled {
+            while let due = feedbackDue, !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .milliseconds(85))
+                    try await Task.sleep(until: due, clock: .continuous)
                     guard !stopped, let receipt = pending else { return }
                     pending = nil
+                    feedbackDue = nil
                     try await client.feedback(receipt)
+                } catch JWMError.http(409) {
+                    // On /feedback this means an expired receipt, not a
+                    // layout change. Preserve the monitor picker.
+                    abort(JWMError.invalidResponse)
+                    return
                 } catch {
                     if !Task.isCancelled { abort(error) }
                     return
