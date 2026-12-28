@@ -1518,6 +1518,22 @@ impl Jwm {
                 parts.hint.insert_str(0, crate::backend::api::MoveDirection::hint(shortcuts));
                 crate::backend::api::PinControls { moves, shortcuts }
             });
+            if self.features.system_ui.is_notification_center()
+                && self.features.system_ui.notice_clear_pending().is_none()
+                && !bound(keys::KEY_c, Mods::CONTROL)
+                && !backend.compositor_session_locked()
+                && !self.state.sel_mon.is_some_and(|key| self.monitor_key_is_locked(key))
+            {
+                let copy_hint = if self.features.system_ui
+                    .selected_search_text(self.system_ui_query_replace).is_some() {
+                    "Ctrl+C copy selection    "
+                } else if self.features.system_ui.selected_notification_cursor().is_some() {
+                    "Ctrl+C copy message    "
+                } else {
+                    ""
+                };
+                parts.hint.insert_str(0, copy_hint);
+            }
             if self.features.system_ui.has_meeting() {
                 let arrows = |mods| !bound(keys::KEY_Left, mods) && !bound(keys::KEY_Right, mods);
                 let pages = |mods| !bound(keys::KEY_Page_Up, mods) && !bound(keys::KEY_Page_Down, mods);
@@ -5090,6 +5106,15 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if self.features.system_ui.is_notification_center()
+                && keysym == keys::KEY_c
+                && clean_state == Mods::CONTROL
+            {
+                if !repeat {
+                    self.copy_selected_notification(backend);
+                }
+                return Ok(());
+            }
             if self.search_edit_shortcut(backend, keysym, clean_state, repeat) {
                 return Ok(());
             }
@@ -5365,6 +5390,11 @@ impl Jwm {
             }
             if self.features.system_ui.is_notification_center() {
                 use crate::backend::api::NoticeButton;
+                // Only the documented plain c clears history. A modified
+                // copy or application chord must never fall into that action.
+                if keysym == keys::KEY_c && !clean_state.is_empty() {
+                    return Ok(());
+                }
                 if !self.features.system_ui.searching_notifications() {
                     let selected = self
                         .features
@@ -8536,6 +8566,8 @@ mod tests {
         toast_log: std::sync::Arc<Mutex<Vec<String>>>,
         toast_click: Option<crate::backend::api::ToastClick>,
         system_ui_hint: Option<String>,
+        clipboard_text_attempts: Vec<String>,
+        accept_clipboard_text: bool,
         eva_frames: Vec<(bool, bool)>,
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
@@ -8568,6 +8600,8 @@ mod tests {
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_click: None,
                 system_ui_hint: None,
+                clipboard_text_attempts: Vec::new(),
+                accept_clipboard_text: false,
                 eva_frames: Vec::new(),
                 expose_windows: Vec::new(),
                 expose_search: None,
@@ -8698,6 +8732,11 @@ mod tests {
     }
 
     impl Backend for ConfigureReplyBackend {
+        fn set_clipboard_text(&mut self, text: &str) -> bool {
+            self.clipboard_text_attempts.push(text.to_owned());
+            self.accept_clipboard_text
+        }
+
         fn resolve_window_handoff_identity(
             &self,
             identity: crate::backend::api::WindowHandoffIdentity,
@@ -9107,6 +9146,40 @@ mod tests {
         (jwm, backend, input)
     }
 
+    fn notification_copy_fixture() -> (Jwm, ConfigureReplyBackend, RepeatDispatchKeys, u32) {
+        use crate::jwm::features::notifications::{NotificationAction, NotificationRequest};
+        use crate::jwm::features::{ClipboardHistory, NotificationCenter, SystemUiState};
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.notifications = NotificationCenter::new();
+        jwm.features.clipboard = ClipboardHistory::new();
+        backend.accept_clipboard_text = true;
+        let id = jwm.features.notifications.push(
+            &NotificationRequest {
+                app: "Builder".into(),
+                summary: "Build completed".into(),
+                body: "Saved output 42".into(),
+                actions: vec![
+                    NotificationAction {
+                        key: "default".into(),
+                        label: "Open".into(),
+                    },
+                    NotificationAction {
+                        key: "retry-private".into(),
+                        label: "Retry".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000);
+        jwm.sync_system_ui(&mut backend);
+        (jwm, backend, input, id)
+    }
+
     fn dispatch_shell_test_key(
         jwm: &mut Jwm,
         backend: &mut ConfigureReplyBackend,
@@ -9358,6 +9431,393 @@ mod tests {
             assert!(!jwm.do_not_disturb);
         }
         assert!(jwm.features.system_ui.is_notification_center());
+    }
+
+    #[test]
+    fn notification_copy_keeps_history_and_actions_and_modified_c_never_clears() {
+        let (mut jwm, mut backend, input, id) = notification_copy_fixture();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Right,
+            Mods::empty(),
+            false,
+        );
+        let selected = jwm.features.system_ui.selected_notification();
+        let record = jwm.features.notifications.get(id).unwrap().clone();
+        assert!(
+            backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+C copy message")
+        );
+        let ctrl = Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK;
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_c, ctrl, false);
+        assert_eq!(
+            backend.clipboard_text_attempts,
+            ["Builder\nBuild completed\nSaved output 42"]
+        );
+        assert_eq!(jwm.features.notifications.get(id), Some(&record));
+        assert_eq!(jwm.features.system_ui.selected_notification(), selected);
+        assert!(jwm.features.system_ui.is_notification_center());
+        assert!(
+            matches!(jwm.features.clipboard.get(0), Some(crate::jwm::features::ClipboardEntry::Text { text, .. }) if text == "Builder\nBuild completed\nSaved output 42")
+        );
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_c, ctrl, true);
+        for mods in [
+            Mods::CONTROL | Mods::SHIFT,
+            Mods::ALT,
+            Mods::SUPER,
+            Mods::SHIFT,
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_c, mods, false);
+        }
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
+        assert_eq!(jwm.features.notifications.get(id), Some(&record));
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::empty(),
+            false,
+        );
+        assert!(jwm.features.notifications.is_empty());
+    }
+
+    #[test]
+    fn notification_copy_preserves_original_query_selection_and_shifted_input() {
+        use crate::jwm::features::system_ui::NotificationEdit;
+
+        let (mut jwm, mut backend, input, id) = notification_copy_fixture();
+        jwm.features.system_ui.edit_notification_query(
+            &jwm.features.notifications,
+            NotificationEdit::Search("Build"),
+        );
+        jwm.sync_system_ui(&mut backend);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(
+            backend.clipboard_text_attempts.last().unwrap(),
+            "Builder\nBuild completed\nSaved output 42"
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("Build"));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_u,
+            Mods::CONTROL,
+            false,
+        );
+        let original = "Cafe\u{301}👩🏽‍💻";
+        for ch in original.chars() {
+            let key = if ch.is_ascii() {
+                ch.to_ascii_lowercase() as u32
+            } else {
+                0x0100_0000 | ch as u32
+            };
+            let mods = if ch.is_ascii_uppercase() {
+                Mods::SHIFT
+            } else {
+                Mods::empty()
+            };
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+        }
+        assert_eq!(jwm.features.system_ui.search_query(), Some(original));
+        assert_eq!(jwm.features.system_ui.selected_notification(), None);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_a,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(
+            backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+C copy selection")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts.last().unwrap(), original);
+        assert_eq!(jwm.features.system_ui.search_query(), Some(original));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_End,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Left,
+            Mods::SHIFT,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts.last().unwrap(), "👩🏽‍💻");
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_u,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::SHIFT,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("C"));
+        for mods in [Mods::CONTROL | Mods::SHIFT, Mods::ALT, Mods::SUPER] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_c, mods, false);
+            assert_eq!(jwm.features.system_ui.search_query(), Some("C"));
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.search_query(), Some("Cc"));
+        assert!(jwm.features.notifications.get(id).is_some());
+        assert_eq!(backend.clipboard_text_attempts.len(), 3);
+    }
+
+    #[test]
+    fn notification_copy_rejects_unseen_replacements_and_respects_bindings() {
+        use crate::jwm::features::notifications::NotificationRequest;
+        use crate::jwm::features::system_ui::NotificationEdit;
+        use crate::jwm::types::WMKey;
+
+        let (mut jwm, mut backend, input, id) = notification_copy_fixture();
+        jwm.features.system_ui.edit_notification_query(
+            &jwm.features.notifications,
+            NotificationEdit::Search("title:Build"),
+        );
+        jwm.sync_system_ui(&mut backend);
+        jwm.post_notification(
+            &mut backend,
+            &NotificationRequest {
+                replaces_id: id,
+                app: "Other".into(),
+                summary: "Changed".into(),
+                body: "New message".into(),
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert!(jwm.system_ui_dirty);
+        for _ in 0..2 {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_c,
+                Mods::CONTROL,
+                false,
+            );
+        }
+        assert!(backend.clipboard_text_attempts.is_empty());
+        assert_eq!(jwm.features.system_ui.selected_notification(), None);
+        assert!(jwm.features.notifications.get(id).is_some());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_u,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(
+            backend.clipboard_text_attempts,
+            ["Other\nChanged\nNew message"]
+        );
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_c,
+            Some(Jwm::notification_center),
+            WMArgEnum::Int(0),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+C copy")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
+        assert!(jwm.features.notifications.get(id).is_some());
+    }
+
+    #[test]
+    fn notification_copy_handles_backend_failure_and_locked_outputs() {
+        use crate::jwm::features::SystemUiState;
+
+        let (mut jwm, mut backend, input, id) = notification_copy_fixture();
+        backend.accept_clipboard_text = false;
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
+        assert!(jwm.features.clipboard.is_empty());
+        assert!(
+            matches!(&jwm.features.system_ui, SystemUiState::ListPanel { message, .. } if message == "Could not copy text")
+        );
+        assert!(jwm.features.notifications.get(id).is_some());
+        backend.session_locked = true;
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        backend.session_locked = false;
+        let number = jwm.state.monitors[jwm.state.sel_mon.unwrap()].num;
+        jwm.features.monitor_lock.lock(number, (0, 0, 800, 600));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        jwm.features.monitor_lock.unlock(number);
+        jwm.features.system_ui = SystemUiState::lock();
+        jwm.copy_selected_notification(&mut backend);
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
+        assert!(jwm.features.notifications.get(id).is_some());
+    }
+
+    #[test]
+    fn notification_copy_in_grouped_view_keeps_the_group_and_its_confirmation() {
+        use crate::jwm::features::notifications::NotificationRequest;
+
+        let (mut jwm, mut backend, input, id) = notification_copy_fixture();
+        let monitor = jwm.state.sel_mon.unwrap();
+        let geometry = &mut jwm.state.monitors[monitor].geometry;
+        geometry.m_w = 1280;
+        geometry.m_h = 800;
+        geometry.w_w = 1280;
+        geometry.w_h = 800;
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        jwm.features.notifications.push(
+            &NotificationRequest {
+                app: "Builder".into(),
+                summary: "Another message".into(),
+                ..Default::default()
+            },
+            2_000,
+            false,
+        );
+        jwm.features
+            .system_ui
+            .refresh_notification_center(&jwm.features.notifications, 2_000);
+        jwm.sync_system_ui(&mut backend);
+        jwm.features
+            .system_ui
+            .toggle_notice_groups(&jwm.features.notifications, None);
+        jwm.sync_system_ui(&mut backend);
+        assert!(jwm.features.system_ui.notifications_grouped());
+        assert_eq!(
+            jwm.features
+                .system_ui
+                .selected_notification_cursor()
+                .map(|(id, _)| id),
+            Some(id)
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(
+            backend.clipboard_text_attempts,
+            ["Builder\nBuild completed\nSaved output 42"]
+        );
+        assert_eq!(jwm.features.notifications.len(), 2);
+        assert!(jwm.features.system_ui.notifications_grouped());
+        jwm.features
+            .system_ui
+            .request_notice_clear(&jwm.features.notifications, id);
+        jwm.sync_system_ui(&mut backend);
+        assert_eq!(jwm.features.system_ui.notice_clear_pending(), Some(id));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
+        assert_eq!(jwm.features.notifications.len(), 2);
+        assert_eq!(jwm.features.system_ui.notice_clear_pending(), Some(id));
     }
 
     #[test]

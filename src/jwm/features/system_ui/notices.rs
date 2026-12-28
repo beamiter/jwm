@@ -105,6 +105,48 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn notification_copy_text(&self, center: &NotificationCenter) -> Option<String> {
+        if self.notice_clear_pending().is_some() {
+            return None;
+        }
+        let RowData::Notification {
+            id,
+            sender,
+            actions,
+            ..
+        } = &self.selected_notification_row()?.data
+        else {
+            return None;
+        };
+        let record = center.get(*id)?;
+        if sender
+            .as_ref()
+            .is_some_and(|sender| sender.sender_name() != record.app)
+            || self.notice_scope_app().is_some_and(|app| app != record.app)
+        {
+            return None;
+        }
+        let query = super::lowercase_key(self.search_query().unwrap_or(""));
+        let now = self
+            .notice_view()?
+            .age_snapshot_ms
+            .unwrap_or_else(notifications::now_unix_ms);
+        let filter = notifications::NotificationSearch::parse(&query, now)?;
+        if filter.visible_actions(record).as_ref() != Some(actions) {
+            return None;
+        }
+        record.copy_text()
+    }
+
+    pub(crate) fn set_notification_message(&mut self, text: &str) {
+        if self.is_notification_center()
+            && let Self::ListPanel { message, .. } = self
+        {
+            message.clear();
+            message.push_str(text);
+        }
+    }
+
     pub(crate) fn enter_notice_scope(&mut self, center: &NotificationCenter, id: u32) {
         if self.notice_sender_target() != Some(id) {
             return;

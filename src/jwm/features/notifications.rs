@@ -174,6 +174,23 @@ pub struct NotificationRecord {
     recording_artifact: Option<RecordingArtifact>,
 }
 
+impl NotificationRecord {
+    /// Copy only the text already retained in history. Keep action labels,
+    /// opaque keys, timestamps and presentation marks out of the payload.
+    pub(super) fn copy_text(&self) -> Option<String> {
+        let mut text = String::new();
+        for field in [&self.app, &self.summary, &self.body] {
+            if !field.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(field);
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 #[cfg(test)]
 impl NotificationRecord {
     pub(super) fn assert_recording(&self, body: &str, target: Option<&RecordingArtifact>) {
@@ -1548,6 +1565,54 @@ impl crate::jwm::Jwm {
         true
     }
 
+    /// Copy the visible selection without invoking an action or closing its
+    /// notification. Search text selected by the user keeps copy priority.
+    pub(crate) fn copy_selected_notification(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+    ) {
+        if !self.features.system_ui.is_notification_center()
+            || self.features.system_ui.is_locked()
+            || backend.compositor_session_locked()
+            || self
+                .state
+                .sel_mon
+                .is_some_and(|key| self.monitor_key_is_locked(key))
+            || self.features.system_ui.notice_clear_pending().is_some()
+        {
+            return;
+        }
+        if self.system_ui_dirty {
+            self.sync_system_ui(backend);
+            return;
+        }
+        let selected_text = self
+            .features
+            .system_ui
+            .selected_search_text(self.system_ui_query_replace)
+            .map(str::to_owned);
+        let selecting_text = selected_text.is_some();
+        let Some(text) = selected_text.or_else(|| {
+            self.features
+                .system_ui
+                .notification_copy_text(&self.features.notifications)
+        }) else {
+            return;
+        };
+        let success = backend.set_clipboard_text(&text);
+        if success {
+            self.record_clipboard(&text);
+        }
+        self.features
+            .system_ui
+            .set_notification_message(match (success, selecting_text) {
+                (true, true) => "Search text copied",
+                (true, false) => "Notification copied",
+                (false, _) => "Could not copy text",
+            });
+        self.sync_system_ui(backend);
+    }
+
     /// Drop one notification from the history and tell subscribers why, so the
     /// freedesktop bridge can emit `NotificationClosed` with the same reason.
     pub(crate) fn close_notification(&mut self, id: u32, reason: CloseReason) -> bool {
@@ -1821,6 +1886,56 @@ mod tests {
             replaces_id: 0,
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn notification_copy_formats_full_message_without_action_metadata() {
+        let mut center = NotificationCenter::new();
+        let id = center.push(
+            &NotificationRequest {
+                app: "Builder".into(),
+                summary: "Café 项目".into(),
+                body: "Open <log> to inspect the failure".into(),
+                actions: vec![action("private-action-key", "Retry job")],
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        let record = center.get(id).unwrap();
+        assert_eq!(
+            record.copy_text().as_deref(),
+            Some("Builder\nCafé 项目\nOpen <log> to inspect the failure")
+        );
+        for (app, summary, body, expected) in [
+            ("", "", "Body only", Some("Body only")),
+            ("Mail", "Ready", "", Some("Mail\nReady")),
+            ("", "", "", None),
+        ] {
+            let id = center.push(
+                &NotificationRequest {
+                    app: app.into(),
+                    summary: summary.into(),
+                    body: body.into(),
+                    ..Default::default()
+                },
+                1_000,
+                false,
+            );
+            assert_eq!(center.get(id).unwrap().copy_text().as_deref(), expected);
+        }
+        let id = center.push(
+            &NotificationRequest {
+                body: "界".repeat(MAX_TEXT_CHARS + 30),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        assert_eq!(
+            center.get(id).unwrap().copy_text(),
+            Some(format!("{}…", "界".repeat(MAX_TEXT_CHARS - 1)))
+        );
     }
 
     fn action(key: &str, label: &str) -> NotificationAction {

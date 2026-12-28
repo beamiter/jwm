@@ -385,6 +385,17 @@ impl SystemUiState {
         self.search_log()?.selection
     }
 
+    /// Read the user's original selected text. Search admission excludes
+    /// passwords and confirmation prompts before any selection is exposed.
+    pub(crate) fn selected_search_text(&self, all: bool) -> Option<&str> {
+        let query = self.search_query()?;
+        if all {
+            return (!query.is_empty()).then_some(query);
+        }
+        let text = query.get(selected(self.search_cursor()?))?;
+        (!text.is_empty()).then_some(text)
+    }
+
     // Only the query owns a drag. A fresh panel, prompt, catalog snapshot
     // or history revision must never inherit the held pointer.
     pub(crate) fn query_drag_anchor(&self) -> Option<usize> {
@@ -676,5 +687,24 @@ mod tests {
         panel = SystemUiState::clipboard_picker(&clipboard);
         assert!(!panel.revise_search_query(Undo, &clipboard, &notices));
         assert_eq!(panel.search_query(), Some(""));
+    }
+
+    #[test]
+    fn selected_search_text_preserves_original_graphemes_and_excludes_secrets() {
+        let clipboard = ClipboardHistory::new();
+        let mut panel = SystemUiState::clipboard_picker(&clipboard);
+        for ch in "Cafe\u{301}👩🏽‍💻".chars() {
+            panel.push_clipboard_query(ch, &clipboard);
+        }
+        assert_eq!(panel.selected_search_text(false), None);
+        assert_eq!(panel.selected_search_text(true), Some("Cafe\u{301}👩🏽‍💻"));
+        assert!(panel.move_search_cursor(QueryMove::Character, false, true, false));
+        assert_eq!(panel.selected_search_text(false), Some("👩🏽‍💻"));
+        assert!(panel.move_search_cursor(QueryMove::Character, false, true, false));
+        assert_eq!(panel.selected_search_text(false), Some("e\u{301}👩🏽‍💻"));
+        panel = SystemUiState::lock();
+        panel.push_char('x');
+        assert_eq!(panel.selected_search_text(true), None);
+        assert_eq!(panel.selected_search_text(false), None);
     }
 }

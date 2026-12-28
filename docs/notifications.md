@@ -96,6 +96,24 @@ it. Clicking the card body still invokes its selected action or dismisses
 a notification with no actions. The reading pane shows the message kept in
 history, subject to the same text limits as before.
 
+Press **Ctrl+C** to copy the highlighted message while keeping the center open.
+The copy contains its sender, title and body on separate lines, skipping empty
+fields. It uses the text retained in history, including any truncation already
+applied there. Action labels, action keys and timestamps stay out of the copy.
+This works in recent, grouped and search views and never runs a notification
+action or dismisses a message. In a collapsed group, it copies the highlighted
+message alone.
+
+If you select text in the search field, **Ctrl+C** copies that original text
+instead, preserving its case and Unicode spelling. Otherwise it copies the
+highlighted result. With no selection or matching result it does nothing.
+After an unseen history update, the first press refreshes the view. Choose a
+result again when its highlight has cleared. Copying waits while a clear-group
+question is open and is unavailable behind a session or monitor lock. A custom
+panel or screenshot shortcut for **Ctrl+C** keeps priority. Successful copies
+enter clipboard history only when that feature is enabled. The center reports
+a clipboard failure without closing or changing a notification.
+
 Choose **Group by app** or press `G` to collect notifications by exact sender
 name. Groups follow the newest message in each group. Unknown or truncated
 sender names stay separate. The count beside a sender includes the messages
@@ -228,11 +246,12 @@ Press `Esc` once to return to the full history and its shortcuts below.
 | `Left` / `Right` | move between the selected notification's buttons |
 | `1` - `6` | invoke that button directly |
 | `Enter` | invoke the button under the cursor, or dismiss when there is none |
+| `Ctrl+C` | copy selected search text, or the highlighted notification |
 | `d` / `Delete` / middle click | dismiss the selected (or pointed) notification |
 | `m` | mute the selected sender for one hour or unmute it early |
 | `F4` | see only the selected sender or return to the previous view |
 | `u` / `a` | start a search for `is:critical` / `has:actions` |
-| `c` | clear the whole history |
+| `c` | clear the whole history outside search. Modified `c` shortcuts do not clear it |
 | `Esc` or `Alt+F11` | close the panel — the key that opened it also dismisses it |
 | another panel key | hand the screen to that panel, closing this one |
 
