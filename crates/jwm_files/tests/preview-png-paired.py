@@ -24,9 +24,19 @@ ALPHA_COLORS = {"gray-alpha": (146, 146, 146)}
 RGBA_COLORS = {"rgba": (30, 68, 229)}
 FRACTIONAL_COLORS = {"rgb-fractional": (30, 68, 229)}
 FRACTIONAL_SIZE = (3839, 2159)
-ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS
+FRACTIONAL_RGBA_COLORS = {"rgba-fractional": (30, 68, 229)}
+FRACTIONAL_RGBA_SIZE = (8191, 1023)
+ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS
+ALL_ALPHA = ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_RGBA_COLORS
+RGBA_LAYOUTS = RGBA_COLORS | FRACTIONAL_RGBA_COLORS
 SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
 TRIALS = 3
+
+
+def source_size(layout):
+    if layout in FRACTIONAL_RGBA_COLORS:
+        return FRACTIONAL_RGBA_SIZE
+    return FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE
 
 
 def digest(path):
@@ -40,18 +50,18 @@ def fixture(root, layout):
     entries = []
     for index, (name, size, rgb) in enumerate(corpus.SPECS, 1):
         if index == 3:
-            name, size, rgb = ("03-large-alpha.png" if layout in ALPHA_COLORS | RGBA_COLORS else "03-large-opaque.png",
-                               FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE, ALL_COLORS[layout])
+            name, size, rgb = ("03-large-alpha.png" if layout in ALL_ALPHA else "03-large-opaque.png",
+                               source_size(layout), ALL_COLORS[layout])
         image = corpus.fixture_image(index, size, rgb)
         if index == 3 and layout == "gray":
             image = image.convert("L")
-        if index == 3 and layout in ALPHA_COLORS | RGBA_COLORS:
-            image = image.convert("RGBA" if layout == "rgba" else "LA")
+        if index == 3 and layout in ALL_ALPHA:
+            image = image.convert("RGBA" if layout in RGBA_LAYOUTS else "LA")
             draw = ImageDraw.Draw(image)
             for x, luma, alpha in pilot.ALPHA_PATCHES:
                 cx, cy = round(x * size[0]), round(pilot.ALPHA_Y * size[1])
                 dx, dy = size[0] // 40, size[1] // 40
-                draw.rectangle((cx-dx, cy-dy, cx+dx, cy+dy), fill=(luma, luma, luma, alpha) if layout == "rgba" else (luma, alpha))
+                draw.rectangle((cx-dx, cy-dy, cx+dx, cy+dy), fill=(luma, luma, luma, alpha) if layout in RGBA_LAYOUTS else (luma, alpha))
         path = images / name
         if path.suffix == ".png":
             image.save(path, compress_level=6)
@@ -62,12 +72,12 @@ def fixture(root, layout):
         with Image.open(path) as read:
             read.load()
             if index == 3:
-                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA", "rgb-fractional": "RGB"}[layout]
+                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA", "rgb-fractional": "RGB", "rgba-fractional": "RGBA"}[layout]
                 if read.mode != mode or "transparency" in read.info or read.size != size:
                     raise ValueError("wrong packed PNG layout")
-                if layout in ALPHA_COLORS | RGBA_COLORS and any(
+                if layout in ALL_ALPHA and any(
                         read.getpixel((round(x*size[0]), round(pilot.ALPHA_Y*size[1]))) !=
-                        ((luma,luma,luma,alpha) if layout == "rgba" else (luma,alpha))
+                        ((luma,luma,luma,alpha) if layout in RGBA_LAYOUTS else (luma,alpha))
                         for x, luma, alpha in pilot.ALPHA_PATCHES):
                     raise ValueError("alpha patch changed")
             rgb_sample = read.convert("RGB").getpixel((size[0] // 2, size[1] // 2))
@@ -77,7 +87,7 @@ def fixture(root, layout):
                             sha256=digest(path), center_rgb=list(rgb), bars=index))
         if index == 3 and layout == "gray-alpha":
             entries[-1]["gray_alpha"] = True
-        if index == 3 and layout == "rgba":
+        if index == 3 and layout in RGBA_LAYOUTS:
             entries[-1]["rgba_alpha"] = True
     (root / "manifest.json").write_text(json.dumps({
         "schema": "jwm-preview-task-fixture-1", "root": "images", "images": entries,
@@ -170,14 +180,14 @@ def receipt(report, manifest, binary_sha, layout):
     }.items()):
         raise ValueError("wrong measurement settings")
     expected = json.loads(manifest.read_text())["images"][2]
-    alpha = layout in ALPHA_COLORS | RGBA_COLORS
+    alpha = layout in ALL_ALPHA
     if (expected["name"] != ("03-large-alpha.png" if alpha else "03-large-opaque.png")
             or expected["center_rgb"] != list(ALL_COLORS[layout])
             or (expected.get("gray_alpha") is True) != (layout == "gray-alpha")
-            or (expected.get("rgba_alpha") is True) != (layout == "rgba")):
+            or (expected.get("rgba_alpha") is True) != (layout in RGBA_LAYOUTS)):
         raise ValueError("wrong fixture layout")
-    source = FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE
-    if layout in FRACTIONAL_COLORS and expected.get("size") != list(source):
+    source = source_size(layout)
+    if layout in FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS and expected.get("size") != list(source):
         raise ValueError("wrong fractional source geometry")
     samples = []
     for trial in range(1, TRIALS + 1):
@@ -205,12 +215,12 @@ def receipt(report, manifest, binary_sha, layout):
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in (FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
@@ -224,12 +234,13 @@ def summary(root, alpha=False, rgba=False, fractional=False):
             if (SIZE[0] % w or SIZE[1] % h or SIZE[0] // w != SIZE[1] // h
                     or SIZE[0] // w not in (2, 3, 4, 5, 6)):
                 raise ValueError("RGB/RGBA fixture did not exercise a fixed square reduction")
-        if layout in FRACTIONAL_COLORS:
+        if layout in FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS:
             w, h = next(iter(outputs))
-            sw, sh = FRACTIONAL_SIZE
-            if not (0 < w < sw and 0 < h < sh and sw // w >= 3
+            sw, sh = source_size(layout)
+            minimum = 8 if layout in FRACTIONAL_RGBA_COLORS else 3
+            if not (0 < w < sw and 0 < h < sh and sw // w >= minimum
                     and (sw % w or sh % h)):
-                raise ValueError("fractional RGB fixture did not exercise the weighted path")
+                raise ValueError("fractional fixture did not exercise the weighted path")
         result[layout] = {}
         for variant, samples in groups.items():
             times = sorted(row["ms"] for row in samples)
@@ -260,11 +271,12 @@ def main():
     layouts.add_argument("--alpha", action="store_true")
     layouts.add_argument("--rgba", action="store_true")
     layouts.add_argument("--fractional", action="store_true")
+    layouts.add_argument("--fractional-rgba", action="store_true")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba), indent=2))
 
 
 if __name__ == "__main__":

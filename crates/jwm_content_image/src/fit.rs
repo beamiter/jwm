@@ -87,6 +87,10 @@ fn resample<const OPAQUE: bool>(
         }
         return resample_integral::<OPAQUE>(image, width, height, cancel);
     }
+    // Smaller reductions showed mixed or worse tail latency in paired tests.
+    if !OPAQUE && image.width / width >= 8 {
+        return resample_weighted_rgba(image, width, height, cancel);
+    }
     resample_weighted::<OPAQUE>(image, width, height, cancel)
 }
 
@@ -151,6 +155,79 @@ fn resample_weighted<const OPAQUE: bool>(
             } else {
                 ((alpha + area / 2) / area) as u8
             });
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+// The horizontal footprint consists of two edges and equally weighted
+// interior samples. Accumulate premultiplied RGB and alpha before applying
+// vertical weights. Horizontal weighted sums are <= 8192 * 255 * 255;
+// only the final area-weighted sums need u64. No intermediate rounding.
+fn resample_weighted_rgba(
+    image: ImagePreview,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let left = x * image.width;
+            let right = left + image.width;
+            let first = left / width;
+            let last = (right - 1) / width;
+            debug_assert!(first < last);
+            (
+                first as usize * 4,
+                last as usize * 4,
+                (first + 1) * width - left,
+                right - last * width,
+            )
+        })
+        .collect();
+    let stride = image.width as usize * 4;
+    let area = u64::from(image.width) * u64::from(image.height);
+    let tall_footprint = image.height / height >= 32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        ensure_active(cancel)?;
+        let top = y * image.height;
+        let bottom = top + image.height;
+        for &(first, last, left_weight, right_weight) in &columns {
+            let mut sums = [0_u64; 4];
+            for sy in top / height..bottom.div_ceil(height) {
+                if tall_footprint && sy % 32 == 0 {
+                    ensure_active(cancel)?;
+                }
+                let wy = u64::from(bottom.min((sy + 1) * height) - top.max(sy * height));
+                let row = &image.rgba[sy as usize * stride..(sy as usize + 1) * stride];
+                let mut inner = [0_u32; 4];
+                for pixel in row[first + 4..last].as_chunks::<4>().0 {
+                    let a = u32::from(pixel[3]);
+                    inner[0] += a * u32::from(pixel[0]);
+                    inner[1] += a * u32::from(pixel[1]);
+                    inner[2] += a * u32::from(pixel[2]);
+                    inner[3] += a;
+                }
+                let left_alpha = u32::from(row[first + 3]) * left_weight;
+                let right_alpha = u32::from(row[last + 3]) * right_weight;
+                for channel in 0..3 {
+                    let horizontal = inner[channel] * width
+                        + left_alpha * u32::from(row[first + channel])
+                        + right_alpha * u32::from(row[last + channel]);
+                    sums[channel] += u64::from(horizontal) * wy;
+                }
+                sums[3] += u64::from(inner[3] * width + left_alpha + right_alpha) * wy;
+            }
+            let alpha = sums[3];
+            for sum in &sums[..3] {
+                rgba.push(((sum + alpha / 2).checked_div(alpha).unwrap_or(0)) as u8);
+            }
+            rgba.push(((alpha + area / 2) / area) as u8);
         }
     }
     Ok(ImagePreview {
@@ -761,6 +838,54 @@ mod tests {
     }
 
     #[test]
+    fn fractional_rgba_preserves_premultiplied_edges_and_cancel_counts() {
+        use std::cell::Cell;
+        for (w, h, width, height) in [
+            (8192, 1, 1, 1),
+            (8191, 1, 1023, 1),
+            (127, 91, 13, 9),
+            (127, 8192, 23, 3),
+            (257, 127, 61, 30),
+            (13, 9, 4, 2),
+            (7, 3, 2, 1),
+        ] {
+            for opacity in [0, 1, 128, 255, 256] {
+                let make = || ImagePreview {
+                    width: w,
+                    height: h,
+                    rgba: (0..w * h)
+                        .flat_map(|p| {
+                            [
+                                (p * 31) as u8,
+                                (p * 97) as u8,
+                                (p * 17) as u8,
+                                if opacity == 256 {
+                                    (p * 13) as u8
+                                } else {
+                                    opacity as u8
+                                },
+                            ]
+                        })
+                        .collect(),
+                };
+                for stop in [1, 2, 3, 5, 10, usize::MAX] {
+                    let a = Cell::new(0);
+                    let b = Cell::new(0);
+                    let check = |c: &Cell<usize>| {
+                        c.set(c.get() + 1);
+                        c.get() >= stop
+                    };
+                    assert_eq!(
+                        resample_weighted::<false>(make(), width, height, &|| check(&a)),
+                        resample_weighted_rgba(make(), width, height, &|| check(&b))
+                    );
+                    assert_eq!(a.get(), b.get());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fractional_rgb_preserves_weighted_edges_and_cancel_counts() {
         use std::cell::Cell;
         for (w, h, width, height) in [
@@ -932,6 +1057,79 @@ mod tests {
                     "FRACTIONAL_RGB_PAIR {w},{h},{trial},{:.6},{:.6},{:.6},{:.6}",
                     fit[0], fit[1], total[0], total[1]
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired fractional RGBA real PNG decode and Fit; not display latency"]
+    fn compare_fractional_rgba_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        let bytes = std::fs::read(std::env::var("JWM_PNG_RGBA_BENCH").unwrap()).unwrap();
+        let load = || {
+            into_rgba(
+                decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap(),
+                &|| false,
+            )
+            .unwrap()
+        };
+        let image = load();
+        assert_eq!((image.width, image.height), (3840, 2160));
+        for (w, h) in [(777, 437), (550, 309), (479, 269), (383, 215), (301, 169)] {
+            let size = PreviewSize::Fit {
+                width: w,
+                height: h,
+            };
+            let (w, h) = size.dimensions(image.width, image.height).unwrap();
+            let expected = resample_weighted::<false>(
+                ImagePreview {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba.clone(),
+                },
+                w,
+                h,
+                &|| false,
+            )
+            .unwrap();
+            for aa in [false, true] {
+                for trial in 0..if aa { 6 } else { 14 } {
+                    let mut fit = [0.; 2];
+                    let mut total = [0.; 2];
+                    for arm in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let input = ImagePreview {
+                            width: image.width,
+                            height: image.height,
+                            rgba: image.rgba.clone(),
+                        };
+                        let old = arm == 0 || aa;
+                        let start = Instant::now();
+                        let result = if old {
+                            resample_weighted::<false>(input, w, h, &|| false)
+                        } else {
+                            fit_image(input, w, h, &|| false)
+                        }
+                        .unwrap();
+                        fit[arm] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                        drop(result);
+                        let start = Instant::now();
+                        let result = if old {
+                            resample_weighted::<false>(load(), w, h, &|| false).unwrap()
+                        } else {
+                            decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                                .unwrap()
+                                .image
+                        };
+                        total[arm] = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, expected);
+                    }
+                    println!(
+                        "FRACTIONAL_RGBA_PAIR {w},{h},{aa},{trial},{:.6},{:.6},{:.6},{:.6}",
+                        fit[0], fit[1], total[0], total[1]
+                    );
+                }
             }
         }
     }
@@ -1125,8 +1323,7 @@ mod tests {
         profile.green_trc = profile.red_trc.clone();
         profile.blue_trc = profile.red_trc.clone();
         let profile = profile.encode().unwrap();
-        for scale in [2, 3, 4, 5, 6] {
-            let (w, h) = (7 * scale, 5 * scale);
+        for (w, h) in [(14, 10), (21, 15), (28, 20), (35, 25), (42, 30), (127, 90)] {
             let pixels: Vec<u8> = (0..w * h)
                 .flat_map(|p| {
                     [
@@ -1162,12 +1359,18 @@ mod tests {
                 if icc {
                     assert_ne!(normalized.bytes, pixels);
                 }
-                let expected = resample_integral::<false>(
-                    into_rgba(normalized, &|| false).unwrap(),
-                    7,
-                    5,
-                    &|| false,
-                )
+                let image = into_rgba(normalized, &|| false).unwrap();
+                let (width, height) = (PreviewSize::Fit {
+                    width: 7,
+                    height: 5,
+                })
+                .dimensions(w, h)
+                .unwrap();
+                let expected = if w % width == 0 && h % height == 0 {
+                    resample_integral::<false>(image, width, height, &|| false)
+                } else {
+                    resample_weighted::<false>(image, width, height, &|| false)
+                }
                 .unwrap();
                 assert_eq!(
                     decode_preview_image(

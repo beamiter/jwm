@@ -79,6 +79,35 @@ class PngPaired(unittest.TestCase):
                 with patch.object(paired, "receipt", return_value=wrong), self.assertRaises(ValueError):
                     paired.summary(root, fractional=True)
 
+    def test_fractional_rgba_fixture_and_strict_geometry(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paired.fixture(root / "rgba-fractional", "rgba-fractional")
+            images, entries = pilot.verified_fixture(root / "rgba-fractional")
+            item = entries[2]
+            self.assertEqual(item["size"], list(paired.FRACTIONAL_RGBA_SIZE))
+            self.assertIs(item["rgba_alpha"], True)
+            with Image.open(images / item["name"]) as image:
+                self.assertEqual(image.mode, "RGBA")
+                preview = image.resize((768,95), Image.Resampling.BOX)
+            surface = Image.new("RGB", (848,215), (25,27,30))
+            surface.paste(preview,(40,60),preview.getchannel("A"))
+            pixel = lambda x,y: surface.getpixel((x,y))
+            bounds = pilot.verify_large_marker(pixel,*surface.size,item["center_rgb"],3)
+            pilot.alpha_pixels(pixel,bounds)
+            source_trace = trace().replace("3840x2160","8191x1023").replace("640x360","768x95")
+            got = paired.first_decode(source_trace, paired.FRACTIONAL_RGBA_SIZE)
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            def sample(w,h):
+                return dict(got, output=[w,h], ms=50,
+                            **{f"observer_{name}_ns":12_500_000 for name in paired.OBSERVER})
+            with patch.object(paired,"receipt",return_value=[sample(768,95)]*3):
+                self.assertEqual(paired.summary(root,fractional_rgba=True)["rgba-fractional"]["baseline"]["n"],6)
+            with patch.object(paired,"receipt",return_value=[sample(1365,170)]*3), self.assertRaises(ValueError):
+                paired.summary(root,fractional_rgba=True)
+
     def test_gray_alpha_layout_and_composition(self):
         self.check_alpha_layout_and_composition("gray-alpha", "LA", "gray_alpha")
 
@@ -118,11 +147,16 @@ class PngPaired(unittest.TestCase):
     def test_rgba_receipt_requires_both_pixel_witnesses(self):
         self.check_alpha_receipt("rgba", "rgba_alpha", [30,68,229])
 
+    def test_fractional_rgba_receipt_requires_both_pixel_witnesses(self):
+        self.check_alpha_receipt("rgba-fractional", "rgba_alpha", [30,68,229])
+
     def check_alpha_receipt(self, layout, marker, rgb):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = root / "manifest.json"
             image = {"name": "03-large-alpha.png", "center_rgb": rgb, marker: True}
+            if layout == "rgba-fractional":
+                image["size"] = list(paired.FRACTIONAL_RGBA_SIZE)
             manifest.write_text(json.dumps({"images": [{}, {}, image]}))
             report = root / "report"
             report.mkdir()
@@ -142,7 +176,7 @@ class PngPaired(unittest.TestCase):
                                          input_ns=5_000_000, discovery_ns=15_000_000,
                                          ownership_ns=5_000_000, pixel_poll_ns=25_000_000))
                 rows.append(dict(event="verified_cache_hit", trial=i, body=image["name"]))
-                (report / f"trial-{i}.stderr").write_text(trace())
+                (report / f"trial-{i}.stderr").write_text(trace().replace("3840x2160", "8191x1023").replace("640x360", "768x95") if layout == "rgba-fractional" else trace())
             rows.append(dict(event="status", status="passed"))
             def write(records):
                 (report / "events.jsonl").write_text("\n".join(map(json.dumps, records)))
