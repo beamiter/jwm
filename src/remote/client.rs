@@ -1393,7 +1393,10 @@ fn run_client_session(
             super::x11_viewer::supports_cursor_plane(options.display.as_deref())?,
         ),
         ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => (
-            super::viewer_backend::wayland_initial_size(options.window_size).dimensions(),
+            super::viewer_backend::wayland_hello_viewport(
+                options.window_size,
+                desktop_viewer.as_ref().map(Viewer::viewport),
+            ),
             desktop_viewer
                 .as_ref()
                 .or(restored)
@@ -5307,6 +5310,7 @@ struct ClientTelemetryWindow {
     frame_authentication: super::telemetry::StageStats,
     decode_queue_records: usize,
     decode_queue_bytes: usize,
+    first_frame: Option<super::engine::ViewerFrameScope>,
     last_frame: Option<super::engine::ViewerFrameScope>,
     longest_presentation_gap: Option<PresentationGap>,
     last_viewport_revision: Option<u64>,
@@ -5619,14 +5623,17 @@ impl ClientTelemetry {
     fn record_frame_scope(&self, frame: &FrameLease, codec: FrameCodec) {
         if self.detailed {
             let info = frame.info();
-            self.lock_window().last_frame = Some(super::engine::ViewerFrameScope {
+            let scope = super::engine::ViewerFrameScope {
                 source_epoch: info.source_epoch,
                 geometry_epoch: info.geometry_epoch,
                 sequence: info.sequence,
                 codec: codec.name(),
                 source_dimensions: info.source_size,
                 encoded_dimensions: info.encoded_size,
-            });
+            };
+            let mut window = self.lock_window();
+            window.first_frame.get_or_insert(scope);
+            window.last_frame = Some(scope);
         }
     }
 
@@ -5904,7 +5911,8 @@ impl ClientTelemetryReport {
             "window_seconds": self.elapsed.as_secs_f64(),
             "final": final_report,
             "received": window.received, "decoded": window.decoded, "replaced": window.replaced,
-            "drawn": window.drawn, "acked": window.acked, "last_frame": window.last_frame,
+            "drawn": window.drawn, "acked": window.acked,
+            "first_frame": window.first_frame, "last_frame": window.last_frame,
             "presentation_waits": window.presentation_waits,
             "longest_presentation_gap": window.longest_presentation_gap.map(PresentationGap::json),
             "last_viewport_revision": window.last_viewport_revision,
@@ -11173,6 +11181,43 @@ pub(super) mod tests {
         assert_eq!((metrics.presented_frames, metrics.acked_frames), (0, 0));
         assert_eq!(report.json(context, false)["presentation_waits"], 1);
         assert!(telemetry.take_window().is_empty());
+    }
+
+    #[test]
+    fn viewer_stats_preserve_first_and_last_decode_in_each_window() {
+        let telemetry = ClientTelemetry {
+            detailed: true,
+            ..Default::default()
+        };
+        let context = ViewerTelemetryContext {
+            correlation_id: 1,
+            backend: ViewerBackend::WaylandDesktop,
+            negotiated_codec: FrameCodec::JpegTiles,
+            limits: Default::default(),
+            input_mode: "view-only",
+        };
+        for (start, end) in [(0, 2), (3, 3)] {
+            for sequence in start..=end {
+                telemetry
+                    .record_frame_scope(&queued_test_frame(sequence).frame, FrameCodec::JpegTiles);
+            }
+            let report = ClientTelemetryReport {
+                window: telemetry.take_window(),
+                elapsed: TELEMETRY_INTERVAL,
+            };
+            let stats = report.json(context, false);
+            assert_eq!(stats["first_frame"]["sequence"], start);
+            assert_eq!(stats["last_frame"]["sequence"], end);
+            assert_eq!(
+                report
+                    .snapshot(context, false)
+                    .last_decoded_frame
+                    .unwrap()
+                    .sequence,
+                end
+            );
+        }
+        assert!(telemetry.take_window().first_frame.is_none());
     }
 
     #[test]

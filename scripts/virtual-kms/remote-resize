@@ -82,6 +82,18 @@ for backend in x11rb xcb; do
     x11 jwm-tool msg togglefloating
     sleep .4
 
+    # The output is larger than the local viewer. The first decoded
+    # frame should already fit the configured tile, even at one fps.
+    x11 jwm-remote host --listen 127.0.0.1:45271 --key-file /root/test.key \
+        --once --fps 1 >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'listening on' "$host"
+    watch_window --viewer-backend wayland-desktop --stats-json
+    wait_log /viewer.log '"acked":[1-9]' "$viewer"
+    report "${backend}_auto" grep -m1 '"acked":[1-9]' /viewer.log
+    report "${backend}_auto_viewer" jwm-tool msg get_windows
+    close_viewer
+
     start_window_host --allow-window-resize
     watch_window --viewer-backend wayland-desktop --resize-source 612x422
     wait_log /viewer.log 'source resize Applied: 612x422' "$viewer"

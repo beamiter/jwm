@@ -42,6 +42,19 @@ pub(super) fn wayland_initial_size(
         height: 600,
     })
 }
+
+/// The desktop has already received its initial xdg_toplevel configure
+/// while binding the local seat. Use that box for the first automatic
+/// frame. Scoped viewers open later, and explicit sizes still take priority.
+pub(super) fn wayland_hello_viewport(
+    size: Option<super::window_size::WindowSize>,
+    desktop: Option<(u16, u16)>,
+) -> (u16, u16) {
+    size.map(|s| s.dimensions())
+        .or(desktop)
+        .unwrap_or_else(|| wayland_initial_size(None).dimensions())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewerBackend {
     #[default]
@@ -1015,12 +1028,18 @@ mod tests {
     }
 
     #[test]
-    fn wayland_initial_size_is_shared_by_hello_and_window() {
+    fn wayland_hello_uses_configured_desktop_except_for_explicit_size() {
         assert_eq!(wayland_initial_size(None).dimensions(), (800, 600));
         let explicit = super::super::window_size::WindowSize {
             width: 640,
             height: 480,
         };
         assert_eq!(wayland_initial_size(Some(explicit)), explicit);
+        let tiled = (1008, 752);
+        assert_eq!(wayland_hello_viewport(None, None), (800, 600));
+        assert_eq!(wayland_hello_viewport(None, Some(tiled)), tiled);
+        for desktop in [None, Some(tiled)] {
+            assert_eq!(wayland_hello_viewport(Some(explicit), desktop), (640, 480));
+        }
     }
 }

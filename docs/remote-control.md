@@ -95,6 +95,12 @@ With `--stats-json`, a presented upscaled SHM frame reports
 discards that path, the viewer repaints at full size and waits for new
 presentation feedback before acknowledging the frame.
 
+With automatic quality and no explicit `--window-size`, the native desktop
+viewer requests the first frame at the size already configured by the
+compositor. If the compositor leaves the initial size to the application,
+the viewer starts at 800×600. The host still fits the source aspect ratio
+within the requested box and respects its encoding limits.
+
 For read-only text or code, combine `host --wayland-desktop --once
 --allow-static-lossless` with `connect HOST --view-only --static-lossless`.
 Stable tiles receive bounded PNG repairs at the encoded resolution. This
@@ -3071,8 +3077,10 @@ content, keys or input events.
 `ssh --stats-json` enables both ends and relays the host records on the same
 stderr stream. Use the `session_id` and source epoch, geometry epoch and frame
 sequence to correlate records. Stage times use the recording process's
-monotonic clock. A host's `last_sent_frame` and a viewer's `last_frame` identify
-the last emitted and decoded frame in each window.
+monotonic clock. A host's `last_sent_frame` identifies the last emitted frame.
+A viewer's `first_frame` and `last_frame` identify the first and last decoded
+frames in each reporting window. Compare their `encoded_dimensions` to see
+whether the frame size changed during startup. Use `acked` for display confirmation.
 
 To investigate a long pause, inspect these optional schema-1 fields.
 Each stores at most one observation per window. An empty observation is

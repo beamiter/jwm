@@ -63,11 +63,22 @@ class DesktopTests(unittest.TestCase):
         for name in ("x11rb", "xcb"):
             data[name + "_explicit"] = [612, 422]
             data[name + "_denied"] = [612, 422]
+            frame = dict(sequence=0, geometry_epoch=2, encoded_dimensions=[1002, 752],
+                         source_dimensions=[1280, 960])
+            data[name + "_auto"] = dict(acked=1, first_frame=frame, last_frame=frame)
+            data[name + "_auto_viewer"] = dict(data=[dict(w=1008, h=752, name="View only")])
             for step, w, h in (("initial", 1008, 752), ("resized", 870, 668)):
                 data[f"{name}_{step}"] = [w, h]
                 data[f"{name}_{step}_viewer"] = {"data": [{"w": w, "h": h, "name": "View only"}]}
         self.assertEqual(set(KMS.validate_remote_resize(data.__getitem__)), {"x11rb", "xcb"})
         for name in ("x11rb", "xcb"):
+            auto = data[name + "_auto"]
+            first = auto["first_frame"]
+            for bad in [dict(first_frame=first | dict(encoded_dimensions=[800, 600])),
+                        dict(first_frame=first | dict(sequence=1)), dict(first_frame=None),
+                        dict(last_frame=first | dict(geometry_epoch=3)), dict(acked=0)]:
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(RuntimeError, "first frame"):
+                    KMS.validate_remote_resize((data | {name + "_auto": auto | bad}).__getitem__)
             for key in ("initial", "denied", "resized"):
                 with self.assertRaises(RuntimeError):
                     KMS.validate_remote_resize((data | {f"{name}_{key}": [301, 200]}).__getitem__)

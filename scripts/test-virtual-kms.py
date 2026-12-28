@@ -710,14 +710,28 @@ def validate_remote_resize(read):
         def values(step):
             return read(f"{backend}_{step}")
 
-        require(values("explicit") == [612, 422], f"{backend} one-shot request missed")
-        require(values("denied") == values("explicit"), f"{backend} resized without permission")
-        observed = {}
-        for step in ("initial", "resized"):
+        def viewer_size(step):
             windows = values(step + "_viewer")["data"]
             require(len(windows) == 1 and "View only" in windows[0]["name"],
                     f"{backend} did not have one read-only native viewer")
-            viewport = [windows[0]["w"], windows[0]["h"]]
+            return [windows[0]["w"], windows[0]["h"]]
+
+        stats = values("auto")
+        first = stats.get("first_frame") or {}
+        last = stats.get("last_frame") or {}
+        width, height = viewer_size("auto")
+        # The test Xvfb root is 1280x960. Fit, preserving aspect ratio.
+        expected = [min(width, height * 4 // 3), min(height, width * 3 // 4)]
+        require(stats.get("acked", 0) > 0 and first.get("sequence") == 0
+                and first.get("source_dimensions") == [1280, 960]
+                and first.get("encoded_dimensions") == last.get("encoded_dimensions") == expected
+                and first.get("geometry_epoch") == last.get("geometry_epoch"),
+                f"{backend} did not fit the first frame to {width}x{height}: {first}, {last}")
+        require(values("explicit") == [612, 422], f"{backend} one-shot request missed")
+        require(values("denied") == values("explicit"), f"{backend} resized without permission")
+        observed = dict(first_frame=expected)
+        for step in ("initial", "resized"):
+            viewport = viewer_size(step)
             require(values(step) == viewport, f"{backend} failed to follow {step} viewport {viewport}")
             observed[step] = viewport
         require(observed["initial"] != observed["resized"], f"{backend} drag had no effect")

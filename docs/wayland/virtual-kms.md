@@ -100,8 +100,10 @@ done
   the letterboxed X11 viewer must reach the same application pixel as the
   virtual tablet, within one logical pixel. The test also checks the actual
   scanout cursor and the dimensions of the acknowledged source frame.
-- `remote-resize` opens an X11 test window under x11rb and xcb in turn.
-  It checks one-shot sizing, refusal without resize permission and the
+- `remote-resize` connects to x11rb and xcb in turn. On a 1280×960 root
+  at one frame per second, it checks that the first frame fits the tile
+  assigned to the Wayland viewer. It then opens an X11 test window and
+  checks one-shot sizing, refusal without resize permission and the
   actual X window dimensions before and after a native viewer resize drag.
 - `remote-pair` runs **two** KVM guests. Allow about 6 GiB of free RAM and
   include virtio-net in the guest kernel. QEMU passes Ethernet frames over
