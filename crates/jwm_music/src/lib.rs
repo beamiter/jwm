@@ -131,6 +131,58 @@ impl SearchCache {
     }
 }
 
+/// UI-owned cancellation tokens for accepted or pending scan jobs.
+/// The worker owns each strong reference; starting a new scan cannot
+/// clear an older scan's cancellation, even when the bounded FIFO is full.
+#[derive(Default)]
+pub struct ScanCancellationSet {
+    scans: Vec<std::sync::Weak<AtomicBool>>,
+}
+
+impl ScanCancellationSet {
+    pub fn new_scan(&mut self) -> Arc<AtomicBool> {
+        self.scans.retain(|flag| flag.strong_count() != 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.scans.push(Arc::downgrade(&flag));
+        flag
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.scans.retain(|flag| {
+            if let Some(flag) = flag.upgrade() {
+                flag.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scan_cancellation_flags_are_independent_and_expired_requests_are_pruned() {
+    let mut scans = ScanCancellationSet::default();
+    let active = scans.new_scan();
+    let pending = scans.new_scan();
+    scans.cancel_all();
+    for _ in 0..1000 {
+        // A rejected request drops its only strong reference.
+        let rejected = scans.new_scan();
+        assert!(!rejected.load(Ordering::Relaxed));
+        assert_eq!(scans.scans.len(), 3);
+        assert!(active.load(Ordering::Relaxed));
+        assert!(pending.load(Ordering::Relaxed));
+    }
+    let next = scans.new_scan();
+    assert!(!next.load(Ordering::Relaxed));
+    drop(active);
+    drop(pending);
+    scans.cancel_all();
+    assert!(next.load(Ordering::Relaxed));
+    assert_eq!(scans.scans.len(), 1);
+}
+
 pub struct Library {
     connection: Connection,
     search_cache: RefCell<SearchCache>,
@@ -637,6 +689,54 @@ impl Library {
             },
             probe,
         )
+    }
+
+    /// Desktop worker scans can interrupt long SQLite statements, not just
+    /// observe cancellation between statements. Keep the borrowed API for
+    /// synchronous callers; the owned flag lives for the SQLite callback.
+    pub fn scan_cancellable(
+        &mut self,
+        root: &Path,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ScanSummary> {
+        self.with_scan_cancellation(cancelled, |library, flag| library.scan(root, flag))
+    }
+
+    fn with_scan_cancellation<T>(
+        &mut self,
+        cancelled: Arc<AtomicBool>,
+        scan: impl FnOnce(&mut Self, &AtomicBool) -> Result<T>,
+    ) -> Result<T> {
+        // The worker owns this connection, and scan starts its own
+        // transactions. Never install a callback inside a caller's transaction.
+        if !self.connection.is_autocommit() {
+            return Err("Music scan requires an independent transaction".into());
+        }
+        let flag = Arc::clone(&cancelled);
+        self.connection.progress_handler(
+            SEARCH_PROGRESS_OPS,
+            Some(move || flag.load(Ordering::Relaxed)),
+        )?;
+        let result = scan(self, &cancelled);
+        // SQLite may already have rolled back an interrupted write. Clear
+        // the callback before any remaining rollback or the next worker job.
+        self.connection.progress_handler(0, None::<fn() -> bool>)?;
+        if !self.connection.is_autocommit() {
+            self.connection.execute_batch("ROLLBACK")?;
+            return Err("Music scan left an unfinished transaction; rolled back".into());
+        }
+        match result {
+            Err(error)
+                if cancelled.load(Ordering::Relaxed)
+                    && error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code)
+                        == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                Err("Music scan cancelled".into())
+            }
+            other => other,
+        }
     }
 
     fn scan_with_probe(

@@ -868,3 +868,295 @@ fn compare_scan_delete_queue_writer() {
         }
     }
 }
+
+// Cancel from SQLite's update hook on the first actual deleted track.
+// This is a deterministic statement-level witness, not a timing race.
+fn cancellable_delete_arm(count: usize, candidate: bool) -> (usize, f64, f64) {
+    use rusqlite::hooks::Action;
+    use std::sync::atomic::AtomicUsize;
+    let fixture = Fixture::new();
+    let root = fixture.0.join("missing-tracks");
+    fs::create_dir(&root).unwrap();
+    let other_root = fixture.0.join("retained");
+    fs::create_dir(&other_root).unwrap();
+    let keep = other_root.join("keep.wav");
+    fs::write(&keep, b"retained file").unwrap();
+    let db = fixture.0.join("catalog.sqlite");
+    let mut scanner = Library::open(&db).unwrap();
+    scanner.add_root(&root).unwrap();
+    scanner.add_root(&other_root).unwrap();
+    scanner.connection.execute(
+        "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<?1)
+         INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration)
+         SELECT n,1,printf('%s/track-%07d.wav',?2,n),'missing','Removed song','artist','album',60 FROM i",
+        params![count as i64, root.to_str().unwrap()],
+    ).unwrap();
+    scanner.connection.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(2,?1,?2,'Kept','artist','album',60)",
+        params![keep.to_str().unwrap(),identity(&fs::metadata(&keep).unwrap())]).unwrap();
+    let current_id = scanner.enqueue(&keep).unwrap();
+    let source = scanner.open_queued_session(Some(current_id)).unwrap();
+    let checkpoint = QueuePlayback {
+        queue_id: current_id,
+        session_epoch: source.session_epoch,
+        position_us: 1400000,
+        state: "Paused".into(),
+    };
+    assert!(scanner.save_queue_playback(&checkpoint).unwrap());
+    scanner
+        .connection
+        .execute_batch(
+            "DROP INDEX queue_items_by_track;
+        INSERT INTO queue_items(track_id,identity) VALUES(1,'missing');
+        PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    let before = scanner.queue().unwrap();
+    let expected: Vec<_> = before
+        .iter()
+        .map(|r| (r.id, r.path.clone(), r.unchanged, r.current))
+        .collect();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let first = Arc::new(std::sync::Mutex::new(None));
+    let (flag, observed, first_delete) = (
+        Arc::clone(&cancelled),
+        Arc::clone(&deleted),
+        Arc::clone(&first),
+    );
+    scanner
+        .connection
+        .update_hook(Some(move |action: Action, _: &str, table: &str, _: i64| {
+            if action == Action::SQLITE_DELETE
+                && table == "tracks"
+                && observed.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                *first_delete.lock().unwrap() = Some(Instant::now());
+                flag.store(true, Ordering::Relaxed);
+            }
+        }))
+        .unwrap();
+    let start = Instant::now();
+    let result = if candidate {
+        scanner.scan_cancellable(&root, Arc::clone(&cancelled))
+    } else {
+        scanner.scan(&root, &cancelled)
+    };
+    let end = Instant::now();
+    let elapsed = end.duration_since(start).as_secs_f64() * 1000.;
+    let cancellation_ms = end
+        .duration_since(first.lock().unwrap().unwrap())
+        .as_secs_f64()
+        * 1000.;
+    assert_eq!(result.unwrap_err().to_string(), "Music scan cancelled");
+    assert!(scanner.connection.is_autocommit());
+    scanner
+        .connection
+        .update_hook(None::<fn(Action, &str, &str, i64)>)
+        .unwrap();
+    let observed = deleted.load(Ordering::Relaxed);
+    assert!(observed > 0);
+    if candidate {
+        assert!(observed < count, "statement must stop before full deletion");
+    } else {
+        assert_eq!(observed, count);
+    }
+    // The second connection must acquire the lock with no wait, see the
+    // original catalog and exact queue/checkpoint, and be able to write.
+    let mut foreground = Library::open(&db).unwrap();
+    foreground.connection.busy_timeout(Duration::ZERO).unwrap();
+    assert_eq!(
+        foreground
+            .connection
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        count as i64 + 1
+    );
+    assert!(!queue_index_present(&foreground.connection));
+    assert_eq!(
+        foreground
+            .queue()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.path, r.unchanged, r.current))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let (saved, path, _) = foreground.restore_queue_playback().unwrap().unwrap();
+    assert_eq!(
+        (
+            saved.queue_id,
+            saved.session_epoch,
+            saved.position_us,
+            saved.state,
+            path
+        ),
+        (
+            current_id,
+            checkpoint.session_epoch,
+            1400000,
+            "Paused".into(),
+            keep.clone()
+        )
+    );
+    assert!(foreground.save_queue_playback(&checkpoint).unwrap());
+    assert_eq!(foreground.search("Removed", 50).unwrap().len(), 50);
+    foreground
+        .connection
+        .execute(
+            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        foreground
+            .connection
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        0
+    );
+    // Deliberately leave old flag true; a subsequent ordinary query on
+    // the same scanner must not be interrupted by the retired callback.
+    assert_eq!(
+        scanner
+            .connection
+            .query_row("SELECT sum(id) FROM tracks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        ((count + 1) * (count + 2) / 2) as i64
+    );
+    cancelled.store(false, Ordering::Relaxed);
+    let summary = scanner
+        .scan_cancellable(&root, Arc::clone(&cancelled))
+        .unwrap();
+    assert_eq!(summary.removed, count);
+    assert!(queue_index_present(&scanner.connection));
+    assert!(scanner.search("Removed", 50).unwrap().is_empty());
+    let rows = scanner.queue().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, current_id);
+    assert!(rows[0].current && rows[0].unchanged);
+    assert!(scanner.save_queue_playback(&checkpoint).unwrap());
+    assert_eq!(fs::read(&keep).unwrap(), b"retained file");
+    (observed, elapsed, cancellation_ms)
+}
+
+#[test]
+fn scan_cancellation_interrupts_deletion_and_clears_hook() {
+    cancellable_delete_arm(10_000, true);
+}
+
+#[test]
+#[ignore = "paired cancellation latency from first SQLite track deletion"]
+fn compare_scan_cancellation_latency() {
+    for count in [10_000, 50_000] {
+        for control in [false, true] {
+            for trial in 0..8 {
+                let (a, b) = if trial % 2 == 0 {
+                    (
+                        cancellable_delete_arm(count, false),
+                        cancellable_delete_arm(count, !control),
+                    )
+                } else {
+                    let b = cancellable_delete_arm(count, !control);
+                    (cancellable_delete_arm(count, false), b)
+                };
+                println!(
+                    "CANCEL,{count},{control},{trial},{},{},{:.6},{:.6},{:.6},{:.6}",
+                    a.0, b.0, a.1, b.1, a.2, b.2
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scan_cancellation_rolls_back_new_tracks_and_reuses_connection() {
+    use rusqlite::hooks::Action;
+    use std::sync::atomic::AtomicUsize;
+    let fixture = Fixture::new();
+    let root = fixture.0.join("music");
+    fs::create_dir(&root).unwrap();
+    for i in 0..1024 {
+        fs::write(root.join(format!("{i:04}.wav")), b"stub audio").unwrap();
+    }
+    let db = fixture.0.join("catalog.sqlite");
+    let mut library = Library::open(&db).unwrap();
+    library.add_root(&root).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (flag, observed) = (Arc::clone(&cancelled), Arc::clone(&seen));
+    library
+        .connection
+        .update_hook(Some(move |action: Action, _: &str, table: &str, _: i64| {
+            if action == Action::SQLITE_INSERT && table == "tracks" {
+                observed.fetch_add(1, Ordering::Relaxed);
+                flag.store(true, Ordering::Relaxed);
+            }
+        }))
+        .unwrap();
+    let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+        Ok(Track {
+            path: path.to_str().unwrap().to_owned(),
+            title: "Staged song".into(),
+            artist: "artist".into(),
+            album: "album".into(),
+            duration_seconds: Some(1.0),
+        })
+    };
+    let error = library
+        .with_scan_cancellation(Arc::clone(&cancelled), |lib, flag| {
+            lib.scan_with_probe(&root, flag, || Ok(()), extract)
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Music scan cancelled");
+    let count = seen.load(Ordering::Relaxed);
+    assert!(count > 0 && count < 1024);
+    assert!(library.connection.is_autocommit());
+    library
+        .connection
+        .update_hook(None::<fn(Action, &str, &str, i64)>)
+        .unwrap();
+    let mut other = Library::open(&db).unwrap();
+    other.connection.busy_timeout(Duration::ZERO).unwrap();
+    assert!(other.search("Staged", 50).unwrap().is_empty());
+    assert_eq!(
+        other
+            .connection
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    other
+        .connection
+        .execute(
+            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+    other
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap()
+        .rollback()
+        .unwrap();
+    // Old cancellation flag remains set; the next job can use a fresh flag.
+    let fresh = Arc::new(AtomicBool::new(false));
+    let summary = library
+        .with_scan_cancellation(fresh, |lib, flag| {
+            lib.scan_with_probe(&root, flag, || Ok(()), extract)
+        })
+        .unwrap();
+    assert_eq!((summary.indexed, summary.removed), (1024, 0));
+    assert_eq!(
+        other
+            .connection
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1024
+    );
+    assert_eq!(other.search("Staged", 50).unwrap().len(), 50);
+    assert!(cancelled.load(Ordering::Relaxed));
+    assert!(fs::read(root.join("0000.wav")).unwrap() == b"stub audio");
+}

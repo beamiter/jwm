@@ -4,7 +4,9 @@ use jwm_music::gapless::{PreparedGapless, QueueToken};
 use jwm_music::lyrics::{
     self, Document as LyricsDocument, Reply as LyricsReply, Request as LyricsRequest,
 };
-use jwm_music::{Library, QueueEntry, QueuePlayback, SearchRevision, Track, audio::Engine};
+use jwm_music::{
+    Library, QueueEntry, QueuePlayback, ScanCancellationSet, SearchRevision, Track, audio::Engine,
+};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -469,7 +471,7 @@ impl QueryDispatch {
 
 enum Job {
     Add(PathBuf),
-    Scan(PathBuf),
+    Scan(PathBuf, Arc<AtomicBool>),
     Remove(PathBuf),
 }
 // A StreamStart is visible to the player before the worker returns the new
@@ -562,7 +564,7 @@ enum Event {
     NavigationProof(i64, Option<i64>, Option<i64>, Instant),
     PlaybackError(u64, String),
 }
-fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Arc<AtomicBool>) {
+fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>) {
     let mut library = match Library::open_default() {
         Ok(library) => Some(library),
         Err(error) => {
@@ -591,7 +593,7 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
             Job::Remove(path) => library
                 .remove_root(&path)
                 .map(|_| Event::Changed("Folder removed from the library".into())),
-            Job::Scan(path) => library.scan(&path, &cancel).map(|summary| {
+            Job::Scan(path, cancel) => library.scan_cancellable(&path, cancel).map(|summary| {
                 Event::Changed(format!(
                     "Indexed {}, unchanged {}, removed {}, rejected {}",
                     summary.indexed, summary.unchanged, summary.removed, summary.rejected
@@ -1236,8 +1238,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let (query_jobs, query_requests) = mpsc::sync_channel(1);
     let (play_jobs, playback_requests) = mpsc::sync_channel(8);
     let (events, replies) = mpsc::sync_channel(16);
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
+    let scan_cancellations = Rc::new(RefCell::new(ScanCancellationSet::default()));
     let playback_events = events.clone();
     let query_events = events.clone();
     let query_generation = Arc::new(AtomicU64::new(0));
@@ -1259,7 +1260,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         );
     });
     std::thread::spawn(move || playback_worker(playback_requests, playback_events));
-    std::thread::spawn(move || worker(requests, events, worker_cancelled));
+    std::thread::spawn(move || worker(requests, events));
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Music")
@@ -1602,7 +1603,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     }
     for (button, scanning) in [(&scan, true), (&remove, false)] {
         let jobs = jobs.clone();
-        let cancelled = Arc::clone(&cancelled);
+        let scan_cancellations = Rc::clone(&scan_cancellations);
         let paths = Rc::clone(&root_paths);
         let roots = roots.clone();
         let status = status.clone();
@@ -1611,11 +1612,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 status.set_text("Add and select a music folder first");
                 return;
             };
-            if scanning {
-                cancelled.store(false, Ordering::Relaxed);
-            }
             let job = if scanning {
-                Job::Scan(path)
+                Job::Scan(path, scan_cancellations.borrow_mut().new_scan())
             } else {
                 Job::Remove(path)
             };
@@ -1627,8 +1625,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         });
     }
     {
-        let cancelled = Arc::clone(&cancelled);
-        cancel.connect_clicked(move |_| cancelled.store(true, Ordering::Relaxed));
+        let scan_cancellations = Rc::clone(&scan_cancellations);
+        cancel.connect_clicked(move |_| scan_cancellations.borrow_mut().cancel_all());
     }
     {
         let jobs = play_jobs.clone();
@@ -1871,7 +1869,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         });
     }
     {
-        let cancelled = Arc::clone(&cancelled);
+        let scan_cancellations = Rc::clone(&scan_cancellations);
         let engine = Rc::clone(&engine);
         let active = Rc::clone(&queue_active);
         let current = Rc::clone(&current);
@@ -1892,7 +1890,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 .zip(source)
                 .filter(|_| !ready.get() && restore.get().is_none() && engine.settled())
             else {
-                cancelled.store(true, Ordering::Relaxed);
+                scan_cancellations.borrow_mut().cancel_all();
                 engine.stop();
                 return gtk::glib::Propagation::Proceed;
             };
