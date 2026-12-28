@@ -42,7 +42,7 @@ impl Panel {
             widget.set_sensitive(editable);
         }
         self.backend.set_sensitive(editable);
-        self.scaling.set_sensitive(editable);
+        self.scaling.set_sensitive(editable && self.viewer_backend().x11_compatible());
         self.control.set_sensitive(editable);
         let can_request_gestures = self.control.is_active()
             && Viewer::CHOICES.get(self.backend.selected() as usize) == Some(&Viewer::Wayland);
@@ -79,7 +79,7 @@ impl Panel {
     }
 
     fn refresh_clipboard_options(&self, editable: bool) {
-        let available = self.viewer_backend() == Viewer::X11;
+        let available = self.viewer_backend().desktop();
         self.clipboard.set_visible(available);
         self.clipboard.set_sensitive(editable && available);
         self.clipboard_options
@@ -108,7 +108,7 @@ impl Panel {
 
     fn start(&self) {
         let backend = self.viewer_backend();
-        let clipboard = (backend == Viewer::X11 && self.clipboard.is_active()).then(|| {
+        let clipboard = (backend.desktop() && self.clipboard.is_active()).then(|| {
             ClipboardOptions::new(
                 self.clipboard_mode(),
                 self.clipboard_direction(),
@@ -121,6 +121,7 @@ impl Panel {
             backend,
             scaling: Scaling::CHOICES
                 .get(self.scaling.selected() as usize)
+                .filter(|_| backend.x11_compatible())
                 .copied()
                 .unwrap_or_default(),
             control: self.control.is_active(),

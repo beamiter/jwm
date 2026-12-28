@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     num::NonZeroU32,
     process::{Command, Stdio},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -32,7 +32,9 @@ impl ConnectionOptions {
                 .backend
                 .allows_reconnect(self.control, self.clipboard.is_some())
         {
-            return Err("Automatic reconnect requires view-only X11 with clipboard sharing off.");
+            return Err(
+                "Automatic reconnect requires a view-only desktop with clipboard sharing off.",
+            );
         }
         Ok(())
     }
@@ -184,23 +186,36 @@ pub(crate) struct X11EmbedTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Viewer {
     #[default]
+    Auto,
     X11,
+    WaylandDesktop,
     Wayland,
 }
 
 impl Viewer {
-    pub(crate) const CHOICES: [Self; 2] = [Self::X11, Self::Wayland];
+    pub(crate) const CHOICES: [Self; 4] =
+        [Self::Auto, Self::X11, Self::WaylandDesktop, Self::Wayland];
+
+    pub(crate) fn desktop(self) -> bool {
+        self != Self::Wayland
+    }
+
+    pub(crate) fn x11_compatible(self) -> bool {
+        matches!(self, Self::Auto | Self::X11)
+    }
 
     pub(crate) fn allows_reconnect(self, control: bool, clipboard: bool) -> bool {
-        self == Self::X11 && !control && !clipboard
+        self.desktop() && !control && !clipboard
     }
 }
 
 impl std::fmt::Display for Viewer {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
+            Self::Auto => "Desktop (automatic)",
             Self::X11 => "X11",
-            Self::Wayland => "Wayland",
+            Self::WaylandDesktop => "Wayland desktop",
+            Self::Wayland => "Wayland windows (scoped)",
         })
     }
 }
@@ -387,13 +402,19 @@ impl Adapter {
 
 fn helper_command(options: &ConnectionOptions) -> Command {
     let mut command = Command::new("jwm-remote");
+    command.arg("session");
+    // Only the helper knows which compositor protocols are available.
+    // Pin embedding to the container's native server even in automatic mode.
+    let backend = match options.backend {
+        Viewer::Auto if options.x11_embed.is_none() => None,
+        Viewer::Auto | Viewer::X11 => Some("x11"),
+        Viewer::WaylandDesktop => Some("wayland-desktop"),
+        Viewer::Wayland => Some("wayland"),
+    };
+    if let Some(backend) = backend {
+        command.args(["--viewer-backend", backend]);
+    }
     command.args([
-        "session",
-        "--viewer-backend",
-        match options.backend {
-            Viewer::X11 => "x11",
-            Viewer::Wayland => "wayland",
-        },
         "--scaling",
         match options.scaling {
             Scaling::Auto => "auto",
@@ -706,8 +727,12 @@ impl RemoteDesktop {
                 "Gestures require the Wayland viewer and keyboard and pointer control.".into();
             return;
         }
-        if options.clipboard.is_some() && options.backend != Viewer::X11 {
-            self.feedback = "Clipboard sharing requires the X11 viewer.".into();
+        if options.x11_embed.is_some() && !options.backend.x11_compatible() {
+            self.feedback = "Embedding requires the X11 viewer.".into();
+            return;
+        }
+        if options.clipboard.is_some() && !options.backend.desktop() {
+            self.feedback = "Clipboard sharing requires a desktop viewer.".into();
             return;
         }
         if let Err(message) = options.validate_reconnect() {
@@ -938,7 +963,7 @@ fn format_metrics(metrics: Option<Metrics>, catalog: Option<&Catalog>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn argv(options: &ConnectionOptions) -> Vec<String> {
         helper_command(options)
@@ -948,20 +973,32 @@ mod tests {
     }
 
     #[test]
-    fn managed_reconnect_is_explicit_and_requires_view_only_x11() {
+    fn managed_reconnect_is_explicit_and_requires_a_view_only_desktop() {
         let mut options = ConnectionOptions {
             address: "127.0.0.1".into(),
             ..ConnectionOptions::default()
         };
-        assert!(!argv(&options)
-            .iter()
-            .any(|arg| arg == "--reconnect-attempts"));
+        assert!(
+            !argv(&options)
+                .iter()
+                .any(|arg| arg == "--reconnect-attempts")
+        );
+        assert!(!argv(&options).iter().any(|arg| arg == "--viewer-backend"));
         options.reconnect_automatically = true;
+        assert_eq!(options.validate_reconnect(), Ok(()));
+        options.backend = Viewer::WaylandDesktop;
+        assert_eq!(options.validate_reconnect(), Ok(()));
+        assert_eq!(
+            &argv(&options)[1..3],
+            ["--viewer-backend", "wayland-desktop"]
+        );
+        options.backend = Viewer::Auto;
         options.x11_embed = Some(X11EmbedTarget {
             display: ":9".into(),
             parent: NonZeroU32::new(42).unwrap(),
         });
         assert_eq!(options.validate_reconnect(), Ok(()));
+        assert_eq!(&argv(&options)[1..3], ["--viewer-backend", "x11"]);
         assert_eq!(
             &argv(&options)[5..],
             [
@@ -978,6 +1015,9 @@ mod tests {
         for (backend, control, clipboard) in [
             (Viewer::X11, true, false),
             (Viewer::X11, false, true),
+            (Viewer::WaylandDesktop, true, false),
+            (Viewer::WaylandDesktop, false, true),
+            (Viewer::Auto, true, false),
             (Viewer::Wayland, false, false),
         ] {
             let mut session = RemoteDesktop::default();
@@ -993,7 +1033,7 @@ mod tests {
             assert!(!session.active());
             assert_eq!(
                 session.feedback(),
-                "Automatic reconnect requires view-only X11 with clipboard sharing off."
+                "Automatic reconnect requires a view-only desktop with clipboard sharing off."
             );
         }
     }
@@ -1002,6 +1042,7 @@ mod tests {
     fn clipboard_cli_is_explicit_and_preserves_the_selected_byte_limit() {
         let mut options = ConnectionOptions {
             address: "127.0.0.1".into(),
+            backend: Viewer::X11,
             ..ConnectionOptions::default()
         };
         assert_eq!(
@@ -1041,6 +1082,11 @@ mod tests {
             ClipboardDirection::ToHost,
             CLIPBOARD_FILE_LIMIT_BYTES,
         ));
+        options.backend = Viewer::WaylandDesktop;
+        assert_eq!(
+            &argv(&options)[1..3],
+            ["--viewer-backend", "wayland-desktop"]
+        );
         assert_eq!(
             &argv(&options)[5..],
             [

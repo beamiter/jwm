@@ -74,7 +74,7 @@ For a trusted LAN, specify the host's local address with `--listen` and
 `--allow-lan`, and connect to that address. The same flags also work with an
 existing [relay](#internet-relay). The X11 viewer can use this host, and
 the native viewer can connect to either X11 backend. On a compatible JWM
-Wayland desktop, `connect`, `ssh`, `profile run`, the picker and local
+Wayland desktop, `connect`, `session`, `ssh`, `profile run`, the picker and local
 `doctor` select the native desktop viewer. Elsewhere the default is X11.
 An explicit backend takes precedence. X11 display, position and scaling
 overrides keep the X11 path. For a specific Wayland socket use both
@@ -3751,6 +3751,11 @@ override is for a single `connect` or `ssh` command. Saving a profile with
 
 Supported settings include the address/SSH alias, monitor selection for SSH,
 local display, input mode, grab-release keysym, clipboard consent and file limit.
+Save `--viewer-backend x11` or `--viewer-backend wayland-desktop` to pin a
+local desktop viewer. If omitted, the viewer follows the current desktop each
+time the profile runs. Existing profiles without a preference use the same
+automatic selection. A portable relay backup omits this local preference.
+Wayland socket names, scoped window leases and reconnect requests cannot be saved.
 SSH also accepts `--fps`, `--jpeg-quality`, and `--max-width`, with the same ranges
 as the host command, and persists these host quality settings. For example:
 

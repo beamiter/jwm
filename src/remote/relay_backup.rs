@@ -95,9 +95,12 @@ impl Backup {
             {
                 return Err(invalid("Conflicting profile names or desktop keys in backup.").into());
             }
-            if desktop.viewer.clipboard || desktop.viewer.display.is_some() {
+            if desktop.viewer.clipboard
+                || desktop.viewer.display.is_some()
+                || desktop.viewer.desktop_backend.is_some()
+            {
                 return Err(invalid(
-                    "Backups cannot grant clipboard access or select a local display.",
+                    "Backups cannot grant clipboard access or select a local display or backend.",
                 )
                 .into());
             }

@@ -49,9 +49,20 @@ pub enum Connection {
     },
 }
 
+/// A local window-system preference, never a scoped Wayland permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopBackend {
+    X11,
+    WaylandDesktop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Viewer {
+    /// Older profiles continue to follow the current desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_backend: Option<DesktopBackend>,
     #[serde(
         default,
         skip_serializing_if = "super::quality::StreamQuality::is_auto"
@@ -370,6 +381,7 @@ mod tests {
                 low_bandwidth: false,
             },
             viewer: Viewer {
+                desktop_backend: None,
                 quality: Default::default(),
                 window_position: None,
                 window_size: None,

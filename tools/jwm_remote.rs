@@ -13,7 +13,7 @@ use jwm::remote::clipboard_staging_budget::{self, Status as StagingBudgetStatus}
 use jwm::remote::host::{HostOptions, run_host_with_media};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
-use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
+use jwm::remote::profiles::{Connection, DesktopBackend, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
 use jwm::remote::relay::{Endpoint, check_relay_config, run_relay_configured};
 use jwm::remote::relay_setup::{
@@ -1142,6 +1142,27 @@ fn viewer_clipboard(
     }
 }
 
+fn saved_desktop_backend(
+    backend: Option<ViewerBackend>,
+    wayland_socket: Option<&str>,
+    x11_placement: bool,
+) -> RemoteResult<Option<DesktopBackend>> {
+    if wayland_socket.is_some() || backend == Some(ViewerBackend::Wayland) {
+        return Err(profile_error(
+            "profiles cannot store a Wayland socket or scoped window viewer",
+        )
+        .into());
+    }
+    match backend {
+        None => Ok(None),
+        Some(ViewerBackend::X11) => Ok(Some(DesktopBackend::X11)),
+        Some(ViewerBackend::WaylandDesktop) if !x11_placement => {
+            Ok(Some(DesktopBackend::WaylandDesktop))
+        }
+        _ => Err(profile_error("wayland-desktop cannot use an X11 display or position").into()),
+    }
+}
+
 fn profile_from_command(command: Command) -> RemoteResult<Profile> {
     let (connection, viewer) = match command {
         Command::Connect {
@@ -1222,14 +1243,11 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
-            if viewer_backend.unwrap_or_default() != ViewerBackend::X11
-                || viewer_wayland_display.is_some()
-            {
-                return Err(profile_error(
-                    "native Wayland viewer selection cannot be saved in a profile",
-                )
-                .into());
-            }
+            let desktop_backend = saved_desktop_backend(
+                viewer_backend,
+                viewer_wayland_display.as_deref(),
+                display.is_some() || window_position.is_some(),
+            )?;
             if wayland_keyboard
                 || wayland_pointer
                 || wayland_scroll
@@ -1285,6 +1303,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             (
                 connection,
                 Viewer {
+                    desktop_backend,
                     quality,
                     display,
                     window_size,
@@ -1332,14 +1351,11 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             ssh_options,
             scaling,
         } => {
-            if viewer_backend.unwrap_or_default() != ViewerBackend::X11
-                || viewer_wayland_display.is_some()
-            {
-                return Err(profile_error(
-                    "native Wayland viewer selection cannot be saved in a profile",
-                )
-                .into());
-            }
+            let desktop_backend = saved_desktop_backend(
+                viewer_backend,
+                viewer_wayland_display.as_deref(),
+                display.is_some() || window_position.is_some(),
+            )?;
             let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
                 clipboard,
                 clipboard_mode,
@@ -1378,6 +1394,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                     low_bandwidth,
                 },
                 Viewer {
+                    desktop_backend,
                     quality,
                     display,
                     window_size,
@@ -1488,6 +1505,13 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
         }
     }
     let viewer = &profile.viewer;
+    if let Some(backend) = viewer.desktop_backend {
+        let name = match backend {
+            DesktopBackend::X11 => "x11",
+            DesktopBackend::WaylandDesktop => "wayland-desktop",
+        };
+        args.extend(["--viewer-backend".to_owned(), name.to_owned()]);
+    }
     if !viewer.quality.is_auto() {
         args.extend([
             "--quality".into(),
@@ -3086,7 +3110,9 @@ mod tests {
                 "ssh",
                 "host",
                 "--viewer-backend",
-                "wayland-desktop"
+                "wayland-desktop",
+                "--viewer-wayland-display",
+                "wayland-owned"
             ]))
             .is_err()
         );
@@ -4314,6 +4340,64 @@ mod tests {
         assert!(
             Cli::try_parse_from(["jwm-remote", "profile", "run", "desk", "--clipboard"]).is_err()
         );
+    }
+
+    #[test]
+    fn saved_desktop_preference_survives_reload_without_persisting_a_socket_or_lease() {
+        for transport in ["connect", "ssh"] {
+            let parse = |extra: &[&str]| {
+                let base = ["jwm-remote", transport, "desk", "--view-only"];
+                Cli::try_parse_from(base.into_iter().chain(extra.iter().copied()))
+                    .unwrap()
+                    .command
+            };
+            let legacy = profile_from_command(parse(&[])).unwrap();
+            let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+            assert!(legacy_json["viewer"].get("desktop_backend").is_none());
+            legacy_json["viewer"]["desktop_backend"] = serde_json::json!("wayland");
+            assert!(Profile::decode(&serde_json::to_vec(&legacy_json).unwrap()).is_err());
+            for (name, expected) in [
+                ("x11", ViewerBackend::X11),
+                ("wayland-desktop", ViewerBackend::WaylandDesktop),
+            ] {
+                let saved = profile_from_command(parse(&["--viewer-backend", name])).unwrap();
+                let loaded = Profile::decode(&serde_json::to_vec(&saved).unwrap()).unwrap();
+                let validated = validated_profile(loaded).unwrap();
+                assert_eq!(validated, saved);
+                let mut command = command_from_profile(&validated).unwrap();
+                prefer_session_viewer(&mut command, || panic!("explicit choice must win"));
+                match command {
+                    Command::Connect {
+                        viewer_backend,
+                        view_only: true,
+                        clipboard: false,
+                        ..
+                    }
+                    | Command::Ssh {
+                        viewer_backend,
+                        view_only: true,
+                        clipboard: false,
+                        ..
+                    } => assert_eq!(viewer_backend, Some(expected)),
+                    _ => panic!("viewer permissions changed"),
+                }
+            }
+            for flags in [
+                ["--viewer-wayland-display", "wayland-owned"],
+                ["--display", ":4"],
+                ["--window-position", "10,20"],
+            ] {
+                assert!(
+                    profile_from_command(parse(&[
+                        "--viewer-backend",
+                        "wayland-desktop",
+                        flags[0],
+                        flags[1]
+                    ]))
+                    .is_err()
+                );
+            }
+        }
     }
 
     #[test]

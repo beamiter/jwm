@@ -75,6 +75,7 @@ fn collect(dir: &Path, address: &str, profiles: &[(String, Profile)]) -> RemoteR
         );
         let mut viewer = profile.viewer.clone();
         viewer.display = None;
+        viewer.desktop_backend = None;
         viewer.clipboard = false;
         backup.desktops.push(Desktop {
             name: name.clone(),
@@ -594,6 +595,10 @@ mod tests {
         backup.desktops[1].viewer.clipboard = true;
         assert!(backup.validate().is_err());
         backup.desktops[1].viewer.clipboard = false;
+        backup.desktops[1].viewer.desktop_backend =
+            Some(jwm::remote::profiles::DesktopBackend::WaylandDesktop);
+        assert!(backup.validate().is_err());
+        backup.desktops[1].viewer.desktop_backend = None;
         backup.desktops[1].key = backup.relay_key.clone();
         assert!(backup.validate().is_err());
     }

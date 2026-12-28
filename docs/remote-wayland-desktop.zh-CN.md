@@ -49,6 +49,9 @@ jwm-remote connect 127.0.0.1:48221 \
 ```
 
 可用 `--viewer-backend x11` 或 `--viewer-backend wayland-desktop` 显式选择。
+用 `profile save` 保存连接时也能加这两个参数中的一个，固定本机使用的窗口后端。
+省略时，每次打开都按当前桌面选择。中继备份不携带本机后端偏好。
+单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
 原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。使用 `jwm-remote ssh 主机名`
 时，远端仍需 X11 会话。重复打开同一连接时，已有窗口会请求桌面提醒或切入前台。
 
