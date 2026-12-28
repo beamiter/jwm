@@ -1,6 +1,7 @@
 //! One bounded child and a latest-request mailbox. GTK only handles snapshots.
 use super::*;
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     os::unix::{net::UnixDatagram, process::CommandExt},
     process::{Command, Stdio},
@@ -11,10 +12,12 @@ const WIDTH: u32 = 160;
 const HEIGHT: u32 = 90;
 const BYTES: usize = 160 * 90 * 4;
 const HEADER: usize = 24;
+// Exactly eight decoded 160×90 RGBA frames (460,800 pixel bytes).
+const CACHE_FRAMES: usize = 8;
 const MAGIC: &[u8; 8] = b"JWMTILE1";
 const VALID: &[u8; 8] = b"JWMVALID";
 const CHANGED: &[u8; 8] = b"JWMVFAIL";
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Thumbnail {
     pub source_id: u64,
     pub requested_seconds: f64,
@@ -36,6 +39,78 @@ struct Request {
     seconds: f64,
     validation: bool,
 }
+// Worker-local only: never persist previews or reuse across source or
+// executable generations. A hit still requires the bounded validation child.
+struct CacheSource {
+    id: u64,
+    path: PathBuf,
+    version: FileVersion,
+    stamp: Vec<u8>,
+    executable: FileVersion,
+}
+#[derive(Default)]
+struct FrameCache {
+    source: Option<CacheSource>,
+    frames: VecDeque<Thumbnail>,
+}
+impl FrameCache {
+    fn prepare(&mut self, selection: &Selection, executable: Option<FileVersion>) {
+        let same = self.source.as_ref().is_some_and(|source| {
+            Some(source.executable) == executable
+                && source.id == selection.id
+                && source.path.as_os_str() == selection.path.as_os_str()
+                && source.version == selection.version
+                && source.stamp == selection.stamp
+        });
+        if !same {
+            self.clear();
+            self.source = executable.map(|executable| CacheSource {
+                id: selection.id,
+                path: selection.path.clone(),
+                version: selection.version,
+                stamp: selection.stamp.clone(),
+                executable,
+            });
+        }
+    }
+
+    fn clear(&mut self) {
+        self.source = None;
+        self.frames.clear();
+    }
+
+    fn take(&mut self, seconds: f64) -> Option<Thumbnail> {
+        let index = self
+            .frames
+            .iter()
+            .position(|frame| frame.requested_seconds.to_bits() == seconds.to_bits())?;
+        self.frames.remove(index)
+    }
+
+    fn remember(&mut self, frame: &Thumbnail) {
+        if self
+            .source
+            .as_ref()
+            .is_none_or(|source| source.id != frame.source_id)
+            || frame.width != WIDTH
+            || frame.height != HEIGHT
+            || frame.rgba.len() != BYTES
+        {
+            return;
+        }
+        let _ = self.take(frame.requested_seconds);
+        if self.frames.len() == CACHE_FRAMES {
+            self.frames.pop_back();
+        }
+        self.frames.push_front(frame.clone());
+    }
+}
+
+fn executable_version(path: &Path) -> Option<FileVersion> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then(|| FileVersion::from(&metadata))
+}
+
 struct ResultFrame {
     epoch: u64,
     id: u64,
@@ -141,6 +216,7 @@ impl Thumbnailer {
         let thread = thread::Builder::new()
             .name("video-thumbnail".into())
             .spawn(move || {
+                let mut cache = FrameCache::default();
                 loop {
                     let request = {
                         let mut m = worker.mailbox.lock().unwrap();
@@ -152,18 +228,42 @@ impl Thumbnailer {
                         }
                         m.request.take().unwrap()
                     };
-                    let result = run_child(&executable, &request, &worker);
+                    let executable_before = executable_version(&executable);
+                    cache.prepare(&request.selection, executable_before);
                     if request.validation {
-                        if let Err(error) = result {
+                        if let Err(error) = run_child(&executable, &request, &worker, true) {
+                            cache.clear();
                             publish(&worker, &request, Err(error));
                         }
-                    } else {
-                        publish(
-                            &worker,
-                            &request,
-                            result.and_then(|bytes| decode_result(&request, bytes)),
-                        );
+                        continue;
                     }
+                    let result = if let Some(frame) = cache.take(request.seconds) {
+                        // Even a previously decoded frame is not actionable
+                        // until the original descriptor/path/version witness
+                        // is rechecked by the same bounded child protocol.
+                        run_child(&executable, &request, &worker, true).and_then(|_| {
+                            if executable_version(&executable) != executable_before {
+                                return Err("Preview worker changed; retry".into());
+                            }
+                            Ok(frame)
+                        })
+                    } else {
+                        run_child(&executable, &request, &worker, false)
+                            .and_then(|bytes| decode_result(&request, bytes))
+                    };
+                    if executable_version(&executable) != executable_before {
+                        cache.clear();
+                    }
+                    if let Ok(frame) = &result {
+                        if !worker.closed.load(Ordering::Acquire)
+                            && worker.epoch.load(Ordering::Acquire) == request.epoch
+                        {
+                            cache.remember(frame);
+                        }
+                    } else {
+                        cache.clear();
+                    }
+                    publish(&worker, &request, result);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -266,14 +366,19 @@ fn retire(mut child: std::process::Child) {
             let _ = child.wait();
         });
 }
-fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Vec<u8>, String> {
+fn run_child(
+    executable: &Path,
+    request: &Request,
+    shared: &Shared,
+    validation: bool,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new(executable);
-    command.arg(if request.validation {
+    command.arg(if validation {
         "--thumbnail-validate"
     } else {
         "--thumbnail-worker"
     });
-    if !request.validation {
+    if !validation {
         command.arg(request.seconds.to_string());
     }
     command
@@ -325,11 +430,7 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
             return Err("Cannot read preview worker".into());
         }
     }
-    let max = if request.validation {
-        8
-    } else {
-        HEADER + BYTES
-    };
+    let max = if validation { 8 } else { HEADER + BYTES };
     // A frame may exceed a kernel pipe reduced by the per-user soft limit.
     // Preserve the original wait cadence for validation and larger pipes.
     let pipe_capacity = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETPIPE_SZ) };
@@ -395,7 +496,7 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
     if bytes == CHANGED {
         return Err("Video changed; reopen it to preview".into());
     }
-    if !status.success() || bytes.len() != max || request.validation && bytes != VALID {
+    if !status.success() || bytes.len() != max || validation && bytes != VALID {
         return Err("Preview could not be decoded or validated".into());
     }
     Ok(bytes)
@@ -601,6 +702,69 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
 #[cfg(test)]
 mod result_wake_tests {
     use super::*;
+
+    #[test]
+    fn frame_cache_is_bounded_exact_and_invalidates_source_and_executable() {
+        let file = File::open("/dev/null").unwrap();
+        let version = FileVersion::from(&file.metadata().unwrap());
+        let mut selection = Selection {
+            id: 7,
+            path: PathBuf::from("/dev/null"),
+            version,
+            stamp: vec![1],
+            file,
+        };
+        let executable = executable_version(Path::new("/proc/self/exe")).unwrap();
+        let mut cache = FrameCache::default();
+        cache.prepare(&selection, Some(executable));
+        for index in 0..=CACHE_FRAMES {
+            let frame = Thumbnail {
+                source_id: 7,
+                requested_seconds: index as f64,
+                actual_seconds: index as f64,
+                width: WIDTH,
+                height: HEIGHT,
+                rgba: vec![index as u8; BYTES],
+            };
+            cache.remember(&frame);
+        }
+        assert_eq!(cache.frames.len(), CACHE_FRAMES);
+        assert!(cache.take(0.).is_none());
+        assert!(cache.take(1.000001).is_none());
+        let one = cache.take(1.).unwrap();
+        assert_eq!(one.rgba, vec![1; BYTES]);
+        cache.remember(&one);
+        cache.prepare(&selection, Some(executable));
+        assert_eq!(cache.take(1.).unwrap().actual_seconds, 1.);
+        cache.remember(&one);
+        selection.id += 1;
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        assert!(cache.frames.is_empty());
+        let mut one = one;
+        one.source_id = selection.id;
+        cache.remember(&one);
+        selection.version = executable;
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        selection.stamp.push(2);
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        selection.path.push("other");
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        cache.prepare(&selection, Some(version));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        cache.prepare(&selection, None);
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        assert!(cache.frames.is_empty());
+    }
 
     #[test]
     fn notification_tracks_mailbox_not_stale_epochs_or_closed_receiver() {

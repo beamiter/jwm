@@ -299,3 +299,151 @@ fn pinned_worker_real_tiles_latest_request_and_source_guard() {
     drop(engine);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires ffmpeg and real GStreamer decoding"]
+fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+    let root = std::env::temp_dir().join(format!("jwm-thumbnail-cache-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("timeline.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let engine = Engine::new(true).unwrap();
+    engine.set_software_decoding(true).unwrap();
+    engine.open(&path).unwrap();
+    until(&engine, || engine.decoded_frames() > 0);
+    engine.pause().unwrap();
+    until(&engine, || engine.is_paused());
+    let position = engine.position();
+    let source = engine.source_generation().unwrap();
+
+    // The private wrapper records the actual bounded child's requested
+    // mode, then execs the real product binary. No decoder or validator
+    // is replaced. Both arms use exactly the same executable and wake.
+    let modes = root.join("modes");
+    let wrapper = root.join("worker");
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {}\nexec {} \"$@\"\n",
+            quote(modes.to_str().unwrap()),
+            quote(env!("CARGO_BIN_EXE_jwm-video"))
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let create = || {
+        let (wake, receiver) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let worker = Thumbnailer::with_executable_and_wake(wrapper.clone(), Some(wake)).unwrap();
+        (worker, receiver)
+    };
+    let read_modes = || std::fs::read_to_string(&modes).unwrap_or_default();
+    let fetch = |worker: &Thumbnailer, receiver: &UnixDatagram, seconds: f64, mode: &str| {
+        let before = read_modes().lines().count();
+        let start = Instant::now();
+        worker.request(&engine, seconds).unwrap();
+        assert_eq!(receiver.recv(&mut [0u8]).unwrap(), 1);
+        let frame = worker.poll(&engine).expect("frame before wake").unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let observed = read_modes();
+        let observed: Vec<_> = observed.lines().skip(before).collect();
+        assert_eq!(observed, [mode]);
+        assert_eq!(frame.source_id, source);
+        assert_eq!(frame.requested_seconds.to_bits(), seconds.to_bits());
+        assert!((frame.actual_seconds - seconds).abs() < 0.04);
+        assert_eq!(
+            (frame.width, frame.height, frame.rgba.len()),
+            (160, 90, 57600)
+        );
+        (frame, ms)
+    };
+    let (mut cached, cached_rx) = create();
+    let (one, _) = fetch(&cached, &cached_rx, 1., "--thumbnail-worker");
+    let (three, _) = fetch(&cached, &cached_rx, 3., "--thumbnail-worker");
+    assert_ne!(one.rgba, three.rgba);
+    let mut pairs = Vec::new();
+    for trial in 0..14 {
+        let seconds = if trial % 2 == 0 { 1. } else { 3. };
+        let (mut fresh, fresh_rx) = create();
+        let (a, b) = if trial % 2 == 0 {
+            (
+                fetch(&fresh, &fresh_rx, seconds, "--thumbnail-worker"),
+                fetch(&cached, &cached_rx, seconds, "--thumbnail-validate"),
+            )
+        } else {
+            let b = fetch(&cached, &cached_rx, seconds, "--thumbnail-validate");
+            (fetch(&fresh, &fresh_rx, seconds, "--thumbnail-worker"), b)
+        };
+        assert_eq!(a.0.actual_seconds.to_bits(), b.0.actual_seconds.to_bits());
+        assert_eq!(a.0.rgba, b.0.rgba);
+        assert_eq!(
+            a.0.rgba,
+            if seconds == 1. {
+                &one.rgba
+            } else {
+                &three.rgba
+            }
+            .as_slice()
+        );
+        assert!(engine.is_paused());
+        assert!((engine.position() - position).abs() < 0.05);
+        pairs.push([a.1, b.1]);
+        fresh.shutdown();
+    }
+    // Distinct exact timestamps do not alias; the 8-frame cap evicts
+    // the earlier tiles. Every displayed hit still goes through validation.
+    for i in 0..8 {
+        let seconds = 0.125 + i as f64 * 0.25;
+        fetch(&cached, &cached_rx, seconds, "--thumbnail-worker");
+    }
+    fetch(&cached, &cached_rx, 3., "--thumbnail-worker");
+    fetch(&cached, &cached_rx, 3., "--thumbnail-validate");
+
+    let replacement = root.join("replacement.mp4");
+    movie(&replacement, "lime");
+    std::fs::rename(&replacement, &path).unwrap();
+    let before = read_modes().lines().count();
+    cached.request(&engine, 3.).unwrap();
+    assert_eq!(cached_rx.recv(&mut [0u8]).unwrap(), 1);
+    assert!(cached.poll(&engine).unwrap().is_err());
+    let observed = read_modes();
+    assert_eq!(
+        observed.lines().skip(before).collect::<Vec<_>>(),
+        ["--thumbnail-validate"]
+    );
+    cached.shutdown();
+    engine.shutdown().unwrap();
+    drop(engine);
+    println!("THUMBNAIL_CACHE pairs=14 exact_pixels=14 validation_hits=14 raw_ms={pairs:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}

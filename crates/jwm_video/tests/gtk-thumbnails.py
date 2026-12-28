@@ -37,6 +37,7 @@ def count_blue_red(pixels, width, height, stride, channels):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--observe-baseline", action="store_true", help="observe pre-coalescing binary without asserting in-motion success")
+parser.add_argument("--verify-revisit", action="store_true", help="verify a returned timeline bucket after leaving")
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.private_bus_child:
@@ -50,7 +51,8 @@ if not args.private_bus_child:
         try:
             result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
                 __file__, "--private-bus-child", "--binary", str(args.binary.resolve()),
-                *(["--observe-baseline"] if args.observe_baseline else [])],env=environment)
+                *(["--observe-baseline"] if args.observe_baseline else []),
+                *(["--verify-revisit"] if args.verify_revisit else [])],env=environment)
         finally:
             # Portal and GVfs services may leave disconnected FUSE mounts
             # after the private bus exits. Release only this test's mounts.
@@ -304,6 +306,23 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
             motion_stop.set()
             motion.join(timeout=2)
             assert not motion.is_alive(),"motion injector did not stop"
+        if args.verify_revisit:
+            # The same calibrated blue bucket is revisited after the previous
+            # popup and child have gone away. The backend test independently
+            # proves that this exact request uses the validation protocol.
+            clear_hover()
+            assert slider_point(.75,left[0])==left[1]
+            started=time.monotonic_ns()
+            move(.75,left[0])
+            wait(lambda:preview_caption()==endpoints[0])
+            caption_ready=time.monotonic_ns()
+            revisited=desktop_blue("hover-revisit")
+            assert revisited[0]-baseline[0]>10_000 and revisited[1]>50_000,(baseline,revisited)
+            assert preview_caption()==endpoints[0]
+            assert_unchanged("after exact bucket revisit")
+            print(f"TIMELINE_REVISIT caption_ms={(caption_ready-started)/1e6:.3f} "
+                  f"pixels_observed_ms={(time.monotonic_ns()-started)/1e6:.3f} "
+                  f"blue={revisited[0]-baseline[0]}",flush=True)
         assert not (root/"wrong-image").exists(),"worker followed the replaced launcher instead of the loaded executable"
         subprocess.run(["xdotool","mousemove","0","0"],check=True);wait(lambda:not children());time.sleep(.1);hidden=desktop_blue("leave");assert abs(hidden[0]-baseline[0])<500
         move(.25);wait(lambda:any(n.name.startswith("Preview 00:") and .7<float(n.name.split(":")[-1])<1.3 for n in nodes()));red=desktop_blue("hover-red");assert abs(red[0]-baseline[0])<500 and popup_red()>10_000

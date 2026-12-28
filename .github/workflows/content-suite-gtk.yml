@@ -156,7 +156,8 @@ jobs:
           GST_GL_PLATFORM=invalid dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test native_fallback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-fallback-pixels.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
-            --test thumbnails -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-thumbnail-worker.log
+            --test thumbnails -- --ignored --nocapture --test-threads=1 2>&1 | tee artifacts/content-suite/video-thumbnail-worker.log
+          grep -F 'THUMBNAIL_CACHE pairs=14 exact_pixels=14 validation_hits=14' artifacts/content-suite/video-thumbnail-worker.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test network_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-http-core.log
       - name: Exercise Music GTK controls
@@ -211,8 +212,9 @@ jobs:
           /usr/bin/python3 crates/jwm_video/tests/gtk-palette.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-commands.log
           JWM_VIDEO_THUMB_GUI_EVIDENCE="$GITHUB_WORKSPACE/artifacts/content-suite/video-thumbnail-pixels" \
-          /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
+          /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" --verify-revisit \
             2>&1 | tee artifacts/content-suite/video-thumbnail-gtk.log
+          grep -F 'TIMELINE_REVISIT caption_ms=' artifacts/content-suite/video-thumbnail-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-network.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-http-gtk.log
       - name: Check Video subtitle pixels independently
