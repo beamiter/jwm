@@ -693,3 +693,178 @@ fn compare_queue_cascade_index() {
         }
     }
 }
+
+#[test]
+#[ignore = "paired scan publication and actual queue writer on disposable WAL databases"]
+fn compare_scan_delete_queue_writer() {
+    // The fixture begins at the publication boundary, after a scan has
+    // staged its private snapshot. It is not a directory traversal benchmark.
+    for (count, retain_all) in [
+        (10_000, false),
+        (10_000, true),
+        (50_000, false),
+        (50_000, true),
+    ] {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source.sqlite");
+        let keep = fixture.0.join("keep.wav");
+        fs::write(&keep, b"retained audio fixture").unwrap();
+        let keep_identity = identity(&fs::metadata(&keep).unwrap());
+        let keep_text = keep.to_str().unwrap();
+        let mut lib = Library::open(&source).unwrap();
+        seed(&mut lib.connection, count);
+        lib.connection
+            .execute_batch(
+                "DROP INDEX queue_items_by_track; INSERT INTO roots VALUES(2,'/retained');",
+            )
+            .unwrap();
+        lib.connection.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(2,?1,?2,'Kept','artist','album',60)", params![keep_text, keep_identity]).unwrap();
+        for i in 0..511 {
+            let track = if retain_all || i % 32 == 0 {
+                count as i64 + 1
+            } else {
+                (i * count / 511) as i64 + 1
+            };
+            lib.connection.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=?1", [track]).unwrap();
+        }
+        let current = lib.open_queued_session(Some(1)).unwrap();
+        let epoch = current.session_epoch;
+        let playback = QueuePlayback {
+            queue_id: 1,
+            session_epoch: epoch,
+            position_us: 1400000,
+            state: "Paused".into(),
+        };
+        assert!(lib.save_queue_playback(&playback).unwrap());
+        let expected_ids: Vec<_> = lib
+            .queue()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == keep_text)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(expected_ids.len(), if retain_all { 511 } else { 16 });
+        lib.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(lib);
+        for control in [false, true] {
+            for trial in 0..8 {
+                let arm = |candidate: bool| {
+                    let file = fixture.0.join("arm.sqlite");
+                    fs::copy(&source, &file).unwrap();
+                    let mut scanner = Library::open(&file).unwrap();
+                    let mut foreground = Library::open(&file).unwrap();
+                    let mut witness = Connection::open(&file).unwrap();
+                    witness.busy_timeout(Duration::ZERO).unwrap();
+                    assert!(!queue_index_present(&scanner.connection));
+                    scanner.connection.execute_batch("CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL) WITHOUT ROWID;
+                        CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+                        INSERT INTO scan_prior SELECT path,identity FROM tracks WHERE root_id=1;").unwrap();
+                    let tx = scanner
+                        .connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .unwrap();
+                    // Independent connection verifies the lock is already held.
+                    let error = witness
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .unwrap_err();
+                    assert_eq!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
+                    drop(witness);
+                    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+                    let (publication_ms, writer_ms, id) = std::thread::scope(|scope| {
+                        let keep = &keep;
+                        let worker = scope.spawn(move || {
+                            let start = Instant::now();
+                            ready_tx.send(start).unwrap();
+                            let id = foreground.enqueue(keep).unwrap();
+                            (start, Instant::now(), id)
+                        });
+                        let writer_start = ready_rx.recv().unwrap();
+                        let publication_start = Instant::now();
+                        assert!(!scan_catalog_changed(&tx, 1).unwrap());
+                        if candidate && !control {
+                            ensure_queue_track_index(&tx).unwrap();
+                        }
+                        assert_eq!(tx.execute("DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)", [1]).unwrap(), count);
+                        // A writer may finish after SQLite releases the lock
+                        // but before the scanner thread records its return.
+                        // Compare against entry to commit, not its return.
+                        let commit_started = Instant::now();
+                        tx.commit().unwrap();
+                        let published = Instant::now();
+                        let (start, end, id) = worker.join().unwrap();
+                        assert_eq!(writer_start, start);
+                        assert!(start <= publication_start && end >= commit_started);
+                        (
+                            published.duration_since(publication_start).as_secs_f64() * 1000.,
+                            end.duration_since(start).as_secs_f64() * 1000.,
+                            id,
+                        )
+                    });
+                    assert_eq!(id, 512);
+                    assert_eq!(
+                        queue_index_present(&scanner.connection),
+                        candidate && !control
+                    );
+                    let rows = scanner.queue().unwrap();
+                    let mut ids = expected_ids.clone();
+                    ids.push(512);
+                    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+                    assert!(
+                        rows.iter().all(|r| r.path == keep_text
+                            && r.unchanged
+                            && r.current == (r.id == 1))
+                    );
+                    let (checkpoint, path, _) = scanner.restore_queue_playback().unwrap().unwrap();
+                    assert_eq!(
+                        (
+                            checkpoint.queue_id,
+                            checkpoint.session_epoch,
+                            checkpoint.position_us,
+                            checkpoint.state,
+                            path
+                        ),
+                        (1, epoch, 1400000, "Paused".into(), keep.clone())
+                    );
+                    assert!(scanner.search("catalog", 50).unwrap().is_empty());
+                    assert_eq!(scanner.search("", 50).unwrap().len(), 1);
+                    scanner
+                        .connection
+                        .execute(
+                            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                            [],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        scanner
+                            .connection
+                            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                                .get::<_, i64>(
+                                0
+                            ))
+                            .unwrap(),
+                        0
+                    );
+                    assert_eq!(fs::read(&keep).unwrap(), b"retained audio fixture");
+                    drop(scanner);
+                    fs::remove_file(file).unwrap();
+                    (publication_ms, writer_ms)
+                };
+                let (a, b) = if trial % 2 == 0 {
+                    (arm(false), arm(true))
+                } else {
+                    let b = arm(true);
+                    (arm(false), b)
+                };
+                println!(
+                    "WRITER,{count},{retain_all},{control},{trial},{:.6},{:.6},{:.6},{:.6}",
+                    a.0, b.0, a.1, b.1
+                );
+            }
+        }
+    }
+}
