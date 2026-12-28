@@ -876,6 +876,14 @@ and symbolic links. Open the destination and press **Ctrl+V**. Each item is
 processed separately. A same-name destination is skipped and its source is
 kept. **Ctrl+Shift+V** chooses a new sibling name for one regular file.
 
+Press **Ctrl+Shift+M** or choose **选择同类型/扩展名** to replace the
+selection with displayed items matching the first selected item's type.
+Regular files match their extension with ASCII letters compared without case.
+Non-UTF-8 extensions match their original bytes and stay separate from files
+without an extension or names displayed with a replacement character.
+Directories form one group, and symbolic links form another. The main list,
+icon view and comparison pane use the same matching rules.
+
 Press **Ctrl+M** to select displayed names by wildcard. Use `*` for any
 sequence and `?` for one character. Separate alternatives with commas or
 semicolons, for example `*.rs, *.py`. Matching ignores case unless **区分大小写**

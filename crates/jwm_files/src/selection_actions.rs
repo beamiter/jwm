@@ -6,21 +6,21 @@ use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::{FileEntry, FileKind};
 use std::{ffi::OsStr, path::Path, rc::Rc};
 
-fn normalized_ext(name: &OsStr) -> Option<String> {
+fn extension_bytes(name: &OsStr) -> Option<&[u8]> {
     Path::new(name)
         .extension()
-        .and_then(OsStr::to_str)
         .filter(|ext| !ext.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(OsStr::as_encoded_bytes)
 }
 
 /// Return every committed row position sharing the anchor entry's kind and,
-/// for regular files, its case-folded extension (including extensionless).
+/// for regular files, its ASCII-case-insensitive native extension (including
+/// extensionless). An undecodable suffix is still an extension of its own.
 pub(crate) fn same_kind_positions(entries: &[FileEntry], anchor: usize) -> Vec<u32> {
     let Some(target) = entries.get(anchor) else {
         return Vec::new();
     };
-    let target_ext = (target.kind == FileKind::Regular).then(|| normalized_ext(&target.name));
+    let target_ext = extension_bytes(&target.name);
     entries
         .iter()
         .enumerate()
@@ -28,9 +28,13 @@ pub(crate) fn same_kind_positions(entries: &[FileEntry], anchor: usize) -> Vec<u
             if entry.kind != target.kind {
                 return false;
             }
-            match &target_ext {
-                Some(ext) => normalized_ext(&entry.name) == *ext,
-                None => true,
+            if target.kind != FileKind::Regular {
+                return true;
+            }
+            match (target_ext, extension_bytes(&entry.name)) {
+                (Some(wanted), Some(actual)) => wanted.eq_ignore_ascii_case(actual),
+                (None, None) => true,
+                _ => false,
             }
         })
         .filter_map(|(idx, _)| u32::try_from(idx).ok())
@@ -262,6 +266,10 @@ mod tests {
     use jwm_file_core::Location;
 
     fn entry(name: &str, kind: FileKind) -> FileEntry {
+        native_entry(OsStr::new(name), kind)
+    }
+
+    fn native_entry(name: &OsStr, kind: FileKind) -> FileEntry {
         FileEntry {
             location: Location::Local(name.into()),
             name: name.into(),
@@ -291,5 +299,52 @@ mod tests {
         assert_eq!(same_kind_positions(&entries, 6), vec![6]);
         assert_eq!(same_kind_positions(&entries, 7), vec![7, 8]);
         assert!(same_kind_positions(&entries, 99).is_empty());
+    }
+
+    #[test]
+    fn same_kind_keeps_native_extensions_distinct_from_extensionless_and_lookalike_names() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let raw = [
+            b"a.\x80PNG".as_slice(),
+            b"b.\x80png".as_slice(),
+            b"c.\x81png".as_slice(),
+        ]
+        .map(|bytes| OsString::from_vec(bytes.to_vec()));
+        let entries = [
+            native_entry(&raw[0], FileKind::Regular),
+            native_entry(&raw[1], FileKind::Regular),
+            native_entry(&raw[2], FileKind::Regular),
+            entry("README", FileKind::Regular),
+            entry("trailing.", FileKind::Regular),
+            entry(".profile", FileKind::Regular),
+            entry("lookalike.�png", FileKind::Regular),
+            native_entry(&raw[0], FileKind::Directory),
+            native_entry(&raw[1], FileKind::Directory),
+            native_entry(&raw[0], FileKind::Symlink),
+            native_entry(&raw[2], FileKind::Symlink),
+        ];
+        assert_eq!(same_kind_positions(&entries, 0), [0, 1]);
+        assert_eq!(same_kind_positions(&entries, 1), [0, 1]);
+        assert_eq!(same_kind_positions(&entries, 2), [2]);
+        assert_eq!(same_kind_positions(&entries, 3), [3, 4, 5]);
+        assert_eq!(same_kind_positions(&entries, 6), [6]);
+        assert_eq!(same_kind_positions(&entries, 7), [7, 8]);
+        assert_eq!(same_kind_positions(&entries, 9), [9, 10]);
+    }
+
+    #[test]
+    fn same_kind_preserves_ascii_only_case_folding_for_unicode_extensions() {
+        let entries = [
+            entry("first.ÉXT", FileKind::Regular),
+            entry("second.Éxt", FileKind::Regular),
+            entry("third.éxt", FileKind::Regular),
+            entry("fourth.ǅ", FileKind::Regular),
+            entry("fifth.ǆ", FileKind::Regular),
+        ];
+        assert_eq!(same_kind_positions(&entries, 0), [0, 1]);
+        assert_eq!(same_kind_positions(&entries, 2), [2]);
+        assert_eq!(same_kind_positions(&entries, 3), [3]);
+        assert_eq!(same_kind_positions(&entries, 4), [4]);
     }
 }

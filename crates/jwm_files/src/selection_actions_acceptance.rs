@@ -370,6 +370,131 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
         selected().is_empty(),
         "late search intent cannot undo explicit clear of an already empty selection"
     );
+
+    // Same-kind selection must use native extension bytes. Invalid UTF-8
+    // suffixes remain separate from extensionless and replacement-char names.
+    let native_extensions = [
+        OsString::from_vec(b"first.\x80PNG".to_vec()),
+        OsString::from_vec(b"second.\x80png".to_vec()),
+        OsString::from_vec(b"different.\x81png".to_vec()),
+    ];
+    let upper = OsString::from("upper.ÉXT");
+    let upper_peer = OsString::from("upper-peer.Éxt");
+    let lower = OsString::from("lower.éxt");
+    let extensionless = OsString::from("README");
+    let lookalike = OsString::from("lookalike.�png");
+    for name in
+        native_extensions
+            .iter()
+            .chain([&upper, &upper_peer, &lower, &extensionless, &lookalike])
+    {
+        fs::write(source.join(name), b"native extension fixture").unwrap();
+    }
+    fs::create_dir(source.join(OsString::from_vec(b"folder.\x80png".to_vec()))).unwrap();
+    std::os::unix::fs::symlink(
+        &native_extensions[0],
+        source.join(OsString::from_vec(b"link.\x80png".to_vec())),
+    )
+    .unwrap();
+    action("win.refresh");
+    until(
+        || model.n_items() == 184 && ready(),
+        "native extension snapshot committed",
+    );
+    let expected_extensions =
+        HashSet::from([native_extensions[0].clone(), native_extensions[1].clone()]);
+    for mode in 0..3 {
+        action(if mode == 2 {
+            "win.show-grid"
+        } else {
+            "win.show-list"
+        });
+        if mode == 1 {
+            action("win.listing-details");
+        }
+        until(
+            || primary().is::<gtk::GridView>() == (mode == 2),
+            "native extension view mapped",
+        );
+        for (anchor, expected) in [
+            (&native_extensions[0], expected_extensions.clone()),
+            (
+                &native_extensions[2],
+                HashSet::from([native_extensions[2].clone()]),
+            ),
+            (&upper, HashSet::from([upper.clone(), upper_peer.clone()])),
+            (&lower, HashSet::from([lower.clone()])),
+            (&lookalike, HashSet::from([lookalike.clone()])),
+        ] {
+            selection.select_item(rank(anchor), true);
+            invoke("ctrl+shift+m", "win.select-same-kind");
+            until(
+                || selected() == expected,
+                "same-kind shortcut kept exact native extensions",
+            );
+        }
+        selection.select_item(rank(&extensionless), true);
+        invoke("ctrl+shift+m", "win.select-same-kind");
+        until(
+            || selected().len() == 174,
+            "extensionless rows excluded all native and Unicode suffixes",
+        );
+        assert!(selected().contains(&raw));
+        assert!(!selected().contains(&native_extensions[0]));
+        assert!(!selected().contains(&native_extensions[2]));
+    }
+    if x11 {
+        let primary_selection = selected();
+        action("win.comparison-pane");
+        let named = |name: &str| {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.widget_name() == name && widget.is_mapped())
+        };
+        until(
+            || named("jwm-files-comparison-list").is_some(),
+            "comparison extension view mapped",
+        );
+        named("jwm-files-comparison-edit-path")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let address = named("jwm-files-comparison-path-entry")
+            .unwrap()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        address.set_text(&crate::native_path::path_text(&source).0);
+        address.emit_activate();
+        let list = named("jwm-files-comparison-list")
+            .unwrap()
+            .downcast::<gtk::ListView>()
+            .unwrap();
+        let comparison = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let rows = comparison.model().and_downcast::<FileRowModel>().unwrap();
+        until(
+            || rows.n_items() == 184,
+            "comparison loaded the native extension fixture",
+        );
+        let index = (0..rows.n_items())
+            .find(|&index| rows.native_name_at(index).as_ref() == Some(&native_extensions[0]))
+            .unwrap();
+        comparison.select_item(index, true);
+        assert!(list.grab_focus());
+        key("ctrl+shift+m");
+        until(
+            || {
+                (0..rows.n_items())
+                    .filter(|&index| comparison.is_selected(index))
+                    .map(|index| rows.native_name_at(index).unwrap())
+                    .collect::<HashSet<_>>()
+                    == expected_extensions
+            },
+            "comparison shortcut shares the exact native extension grouping",
+        );
+        assert_eq!(selected(), primary_selection);
+        action("win.comparison-pane");
+    }
     action("win.location");
     let entry = descendants(window.upcast_ref())
         .into_iter()
@@ -392,6 +517,6 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
     assert!(selected().is_empty());
     window.close();
     println!(
-        "GTK4 selection actions: exact visible native sets across list/details/grid, hidden scope, native text keys and pending scan refusal"
+        "GTK4 selection actions: exact visible sets and native extensions across list/details/grid/comparison, hidden scope, native text keys and pending scan refusal"
     );
 }
