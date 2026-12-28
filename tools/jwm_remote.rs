@@ -1811,6 +1811,7 @@ fn run(command: Command) -> RemoteResult<()> {
 // permissions. Explicit placement and scoped input keep their own backends.
 fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> bool) {
     let selected = match command {
+        Command::Session(args) => return args.prefer_session_viewer(compatible),
         Command::Connect {
             viewer_backend,
             viewer_wayland_display: None,

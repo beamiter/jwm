@@ -454,7 +454,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.reconnect_allowed_after_cleanup(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Ok(false),
+            Self::Wayland(viewer) => viewer.reconnect_allowed_after_cleanup(),
         }
     }
 
@@ -470,7 +470,7 @@ impl Viewer {
         match self {
             Self::X11(viewer) => viewer.freeze_disconnected_window(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Err("retaining a disconnected window requires X11".into()),
+            Self::Wayland(viewer) => viewer.freeze_disconnected_window(),
         }
     }
 
@@ -478,7 +478,7 @@ impl Viewer {
         match self {
             Self::X11(viewer) => viewer.poll_disconnected_window(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Ok(false),
+            Self::Wayland(viewer) => viewer.poll_disconnected_window(),
         }
     }
 
@@ -486,7 +486,7 @@ impl Viewer {
         match self {
             Self::X11(viewer) => viewer.resume_disconnected_window(source),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => Ok(false),
+            Self::Wayland(viewer) => viewer.resume_disconnected_window(source),
         }
     }
     pub(super) fn enable_cursor_plane(&mut self) -> RemoteResult<()> {

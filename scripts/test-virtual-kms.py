@@ -528,6 +528,31 @@ def validate_remote_resize(read):
     return result
 
 
+def validate_remote_recovery(read, dest):
+    identity = None
+    for step in ("initial", "frozen", "resumed"):
+        windows = read("recovery_" + step)["data"]
+        require(len(windows) == 1, f"{step} recovery created or lost a window")
+        window = windows[0]
+        title = window["name"]
+        require(window["class"] == "jwm-remote-desktop" and "View only" in title
+                and "Clipboard off" in title and "Waiting for frame" not in title,
+                f"{step} is not a passive native viewer")
+        require(("Disconnected" in title) == (step == "frozen"), f"{step} stale viewer title")
+        current = tuple(window[k] for k in ("id", "x", "y", "w", "h"))
+        if identity is None:
+            identity = current
+        require(current == identity, f"{step} viewer identity or geometry changed")
+        expected = (32, 239, 32) if step == "resumed" else (239, 32, 32)
+        with Image.open(dest / f"remote_{step}.png") as frame:
+            rgb = frame.convert("RGB")
+            for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
+                pixel = rgb.getpixel(sample)
+                require(max(abs(a - b) for a, b in zip(pixel, expected)) < 18,
+                        f"{step} wrong recovery picture at {sample}: {pixel}")
+    return dict(same_window=True, fresh_session=True, last_frame=True, close_in_backoff=True)
+
+
 def validate_remote_hub(dest):
     """Only sample the empty hub, never a phone pairing or credentials."""
     def pixels(name):
@@ -1530,6 +1555,8 @@ def main():
                                         f"native {launch} missing X11 root at {sample}: {red}")
                     summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["hub"] = validate_remote_hub(dest)
+                    summary[topology]["recovery"] = validate_remote_recovery(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()), dest)
                     summary[topology]["native_launch"] = dict(profile=True, ssh_loopback_fixture=True)
                 elif triple:
                     validate_triple_pixels(dest)

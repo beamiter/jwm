@@ -313,6 +313,22 @@ pub struct ClientOptions {
     pub scaling: super::scaling::ScalingPolicy,
 }
 
+impl ClientOptions {
+    /// Retain only a passive desktop shell. A retry never renews a scoped
+    /// lease, shares clipboard contents, or resends a size request.
+    pub(super) fn can_keep_window(&self) -> bool {
+        matches!(
+            self.viewer_backend,
+            ViewerBackend::X11 | ViewerBackend::WaylandDesktop
+        ) && self.view_only
+            && !self.clipboard
+            && !self.grab_input
+            && self.seamless_input.is_none()
+            && self.resize_source.is_none()
+            && !self.follow_source_size
+    }
+}
+
 #[derive(Debug)]
 struct ClientFailure {
     stage: ClientStage,
@@ -758,7 +774,7 @@ pub(super) fn reconnect_client(
     attempts: u8,
     preferred: impl Into<ClientMedia>,
     toggle: Option<&ConnectToggle>,
-    retain_x11_window: bool,
+    retain_window: bool,
 ) -> RemoteResult<()> {
     let mut preferred = preferred.into();
     if (options.follow_source_size
@@ -782,10 +798,8 @@ pub(super) fn reconnect_client(
         .into());
     }
     let keep_window = attempts != 0
-        && options.viewer_backend == ViewerBackend::X11
-        && options.view_only
-        && !options.clipboard
-        && (retain_x11_window
+        && options.can_keep_window()
+        && (retain_window
             || std::env::var_os("JWM_REMOTE_KEEP_WINDOW").as_deref() == Some("1".as_ref()));
     let saved_window = std::cell::RefCell::new(None);
     let backoff_outcome = std::cell::RefCell::new(None);
@@ -868,7 +882,7 @@ fn wait_for_recovery_window(
     }
 }
 
-/// Keep the retained X11 shell on this thread while the existing socket
+/// Keep the retained desktop shell on this thread while the existing socket
 /// deadlines cover the authenticated setup work on a scoped worker.
 fn run_recovery_io<T: Send, S: Send>(
     viewer: Option<&mut Viewer>,
@@ -1339,7 +1353,17 @@ fn run_client_session(
         && !options.wayland_control
         && options.wayland_text.is_none()
         && !options.wayland_popup_pointer;
-    let desktop_viewer = Viewer::prepare_desktop(&options)?;
+    let restored = recovery_window.as_deref().and_then(Option::as_ref);
+    let desktop_viewer = if restored.is_some() {
+        // A retained viewer owns its wl_seat and xdg_toplevel across retries.
+        // Never bind a second seat or fall through to an X11 input offer.
+        if !options.can_keep_window() {
+            return Err(invalid_data("recovery window requires a passive desktop").into());
+        }
+        None
+    } else {
+        Viewer::prepare_desktop(&options)?
+    };
     let keymap = if request_input {
         match &desktop_viewer {
             Some(viewer) => viewer.desktop_keymap()?,
@@ -1373,7 +1397,6 @@ fn run_client_session(
             false,
         ),
     };
-    let restored = recovery_window.as_deref().and_then(Option::as_ref);
     let automatic_input_window = restored.is_none()
         && request_input
         && options.viewer_backend == ViewerBackend::X11
@@ -1779,17 +1802,22 @@ fn run_client_session(
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
-    let mut viewer = if let Some(mut viewer) = desktop_viewer {
-        viewer.admit_desktop(
-            &options,
-            hello.pointer_enabled,
-            hello.keyboard_enabled,
-            &keymap,
-        )?;
-        viewer
-    } else if let Some(mut viewer) = recovery_window.as_deref_mut().and_then(Option::take) {
+    let prepared = if let Some(mut viewer) = recovery_window.as_deref_mut().and_then(Option::take) {
         if !viewer.resume_disconnected_window(current_source_label(&state))? {
             return Ok(());
+        }
+        Some(viewer)
+    } else {
+        desktop_viewer
+    };
+    let mut viewer = if let Some(mut viewer) = prepared {
+        if options.viewer_backend == ViewerBackend::WaylandDesktop {
+            viewer.admit_desktop(
+                &options,
+                hello.pointer_enabled,
+                hello.keyboard_enabled,
+                &keymap,
+            )?;
         }
         viewer
     } else {

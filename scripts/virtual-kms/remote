@@ -421,6 +421,54 @@ wait_exit "$viewer"
 wait "$viewer"
 echo "Native profile and SSH viewer completed"
 kill "$xprobe"
+# Use a fresh read-only session for each connection. A forced exit of
+# this test-owned loopback server simulates transport loss, never an
+# orderly peer disconnect. The second server paints a different canvas.
+serve_root() {
+    DISPLAY=:92 jwm-remote host --once --capture-source root \
+        --key-file /root/test.key --listen 127.0.0.1:45269 >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'listening on' "$host"
+}
+cut_root() {
+    kill -KILL "$host"
+    wait "$host" 2>/dev/null || true
+}
+serve_root
+mkfifo /managed-input
+exec 8<>/managed-input
+jwm-remote session 127.0.0.1:45269 --key-file /root/test.key --jpeg \
+    --reconnect-attempts 2 <&8 8>&- >/snapshots 2>/viewer.log &
+viewer=$!
+wait_title 'View only' 'Clipboard off'
+wait_log /snapshots '"state":"viewing"' "$viewer"
+report recovery_initial jwm-tool msg get_windows
+step remote_initial
+cut_root
+DISPLAY=:92 xsetroot -solid '#20ef20'
+serve_root
+wait_log /snapshots '"state":"waiting_to_retry"' "$viewer"
+report recovery_frozen jwm-tool msg get_windows
+step remote_frozen
+wait_log /viewer.log 'reconnect attempt 1/2' "$viewer"
+wait_title 'View only' 'Clipboard off'
+i=0
+until [ "$(grep '"state":"viewing"' /snapshots | sed -n 's/.*"session_id":"\([0-9a-f]*\)".*/\1/p' | sort -u | wc -l)" -eq 2 ]; do
+    kill -0 "$viewer"
+    i=$((i+1))
+    [ "$i" -lt 120 ] || { echo "No fresh managed session"; exit 1; }
+    sleep .1
+done
+report recovery_resumed jwm-tool msg get_windows
+step remote_resumed
+cut_root
+wait_log /viewer.log 'reconnect attempt 2/2' "$viewer"
+jwm-tool msg killclient
+wait_exit "$viewer"
+wait "$viewer"
+grep -q '"state":"closed"' /snapshots
+exec 8>&-
+echo "Native session reauthenticated and closed during backoff"
 kill "$xvfb"
 start_share
 step remote_approve

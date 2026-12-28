@@ -164,6 +164,8 @@ pub(super) struct Desktop {
     events: Vec<ViewerEvent>,
     failure: Option<&'static str>,
     admitted: bool,
+    passive: bool,
+    reconnecting: bool,
     pointer_enabled: bool,
     cycle: bool,
     clipboard: bool,
@@ -251,6 +253,28 @@ impl Desktop {
         self.invalidate_events();
         self.hide_menu();
         self.presented = None;
+    }
+
+    fn may_retry(&self) -> bool {
+        self.passive
+            && !self.admitted
+            && !self.closing
+            && !self.pointer_enabled
+            && self.negotiated.is_none()
+            && !self.grab.requested
+            && !self.clipboard
+            && self.failure.is_none()
+    }
+
+    fn freeze(&mut self) {
+        self.reconnecting = true;
+        self.cycle = false;
+        self.menu = None;
+        self.overlay = None;
+        self.choice = None;
+        self.events.clear();
+        self.clipboard_activity = None;
+        self.discarded = 0;
     }
 
     pub(super) fn detach_surface(&mut self) {
@@ -970,6 +994,7 @@ impl WaylandViewer {
         let qh = self.queue.handle();
         let mut d = Desktop {
             identity: self.base_title.clone(),
+            passive: options.can_keep_window(),
             surface: Some(self.role.surface.clone()),
             activation: self
                 .state
@@ -1067,6 +1092,7 @@ impl WaylandViewer {
             .as_mut()
             .ok_or("Wayland desktop is unavailable")?;
         if d.admitted
+            || (d.passive && (keyboard || pointer || grab || seamless.is_some()))
             || (pointer && d.pointer.is_none())
             || (grab
                 && !d
@@ -1082,6 +1108,7 @@ impl WaylandViewer {
             return Err("Wayland seat cannot provide the negotiated control".into());
         }
         d.admitted = true;
+        d.reconnecting = false;
         d.negotiated = keyboard.then(|| keymap.clone());
         d.pointer_enabled = pointer;
         d.grab.requested = grab && (pointer || keyboard);
@@ -1182,7 +1209,9 @@ impl WaylandViewer {
         }
         title.push_str(" — ");
         title.push_str(control);
-        if d.presented.is_none() {
+        if d.reconnecting {
+            title.push_str(" · Disconnected · Reconnecting");
+        } else if d.presented.is_none() {
             title.push_str(" · Waiting for frame");
         } else if d.grab.requested {
             if d.grab.ready() {
@@ -1229,6 +1258,53 @@ impl WaylandViewer {
         }
         false
     }
+
+    pub(in crate::remote) fn reconnect_allowed_after_cleanup(&mut self) -> RemoteResult<bool> {
+        if !self
+            .state
+            .desktop
+            .as_deref()
+            .is_some_and(Desktop::may_retry)
+        {
+            return Ok(false);
+        }
+        self.pump()?;
+        Ok(!self.state.closed && self.state.source_change.is_none() && self.desktop()?.may_retry())
+    }
+
+    pub(in crate::remote) fn freeze_disconnected_window(&mut self) -> RemoteResult<()> {
+        if !self.desktop()?.may_retry() {
+            return Err("only a passive desktop window can be retained".into());
+        }
+        // Keep the compositor's last committed picture on the same role.
+        // No decoded frame, menu action or ACK crosses the stream boundary.
+        self.state.invalidate_viewport();
+        self.retire_stream()?;
+        self.state.desktop.as_mut().unwrap().freeze();
+        self.desktop_title();
+        self.prepare_wait()
+    }
+
+    pub(in crate::remote) fn poll_disconnected_window(&mut self) -> RemoteResult<bool> {
+        self.pump()?;
+        self.prepare_wait()?;
+        let d = self.desktop()?;
+        Ok(!self.state.closed && d.reconnecting && d.may_retry())
+    }
+
+    pub(in crate::remote) fn resume_disconnected_window(
+        &mut self,
+        source: String,
+    ) -> RemoteResult<bool> {
+        if !self.poll_disconnected_window()? {
+            return Ok(false);
+        }
+        // A local configure during backoff changed the logical viewport.
+        // It must never cause an upload of the previous stream's last frame.
+        self.state.viewport_redraw = None;
+        self.set_source_label(source);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -1246,6 +1322,71 @@ mod tests {
             encoded: (160, 90),
             source: (640, 360),
         }
+    }
+
+    #[test]
+    fn native_desktop_recovery_ignores_old_feedback_even_with_reused_frame_ids() {
+        let pending = |token, generation| super::super::Pending {
+            token,
+            sequence: 1,
+            source_epoch: 1,
+            geometry_epoch: 1,
+            generation,
+            mapping: Mapping {
+                generation,
+                ..presented()
+            },
+            acknowledge: true,
+            presented: false,
+            started: Instant::now(),
+        };
+        for was_visible in [true, false] {
+            let mut state = State::new(160, 120);
+            state.desktop = Some(Box::new(Desktop {
+                passive: true,
+                ..Default::default()
+            }));
+            state.scope = Some((1, 1));
+            state.pending = Some(pending(7, state.generation));
+            state.resize_viewport();
+            state.retire_presentation().unwrap();
+            assert!(state.viewport_redraw.is_none() && state.scope.is_none());
+            assert_eq!(state.obsolete_feedback.len(), 1);
+            state.scope = Some((1, 1));
+            state.pending = Some(pending(8, state.generation));
+            assert!(state.finish_feedback(7, was_visible).is_ok());
+            assert!(state.completed.is_empty());
+            assert!(state.desktop.as_ref().unwrap().presented.is_none());
+            assert!(!state.pending.as_ref().unwrap().presented);
+            assert!(state.finish_feedback(8, true).is_ok());
+            assert_eq!(state.completed, [1]);
+            state.retire_presentation().unwrap();
+            assert!(state.completed.is_empty() && state.obsolete_feedback.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_desktop_recovery_never_replays_a_selection_or_reopens_a_closed_window() {
+        let mut d = Desktop {
+            passive: true,
+            cycle: true,
+            choice: Some(SourceId(2)),
+            events: vec![ViewerEvent::CycleSource],
+            ..Default::default()
+        };
+        assert!(d.may_retry());
+        d.freeze();
+        assert!(d.reconnecting && d.may_retry());
+        assert!(!d.pending() && !d.cycle && d.choice.is_none());
+        d.admitted = true;
+        assert!(!d.may_retry());
+        d.admitted = false;
+        d.clipboard = true;
+        assert!(!d.may_retry());
+        d.clipboard = false;
+        d.closing = true;
+        assert!(!d.may_retry());
+        assert!(!Desktop::default().may_retry());
     }
 
     #[test]

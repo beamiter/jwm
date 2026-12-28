@@ -497,6 +497,51 @@ struct State {
     failure: Option<Failure>,
 }
 impl State {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            #[cfg(feature = "remote-h264")]
+            gpu: gpu::State::new(),
+            #[cfg(all(test, feature = "backend-wayland-udev"))]
+            popup_live: std::sync::Arc::new(popup_presentation::Live::default()),
+            control_mode: false,
+            managed_control_viewport: false,
+            managed_control_preparing: false,
+            managed_resize_pending: false,
+            control_events: Vec::new(),
+            handoff: handoff::Handoff::default(),
+            pointer: pointer::Pointer::default(),
+            keyboard: keyboard::Keyboard::default(),
+            desktop: None,
+            desktop_globals: desktop::Globals::default(),
+            compositor: None,
+            shm: None,
+            wm: None,
+            presentation: None,
+            globals: Vec::new(),
+            xrgb: false,
+            configured: false,
+            width,
+            height,
+            outputs: Vec::new(),
+            preferred_scale: None,
+            proposed: None,
+            role_id: 1,
+            source_change: None,
+            generation: 1,
+            scope: None,
+            pending: None,
+            obsolete_feedback: Vec::with_capacity(2),
+            viewport_redraw: None,
+            view_only_session: false,
+            slots: Vec::new(),
+            retirement: None,
+            blocked_since: None,
+            completed: Vec::new(),
+            closed: false,
+            failure: None,
+        }
+    }
+
     fn buffer_scale(&self) -> u16 {
         let preference = self.preferred_scale.unwrap_or_else(|| {
             self.outputs
@@ -722,6 +767,18 @@ impl State {
         Ok(())
     }
 
+    fn retire_presentation(&mut self) -> RemoteResult<()> {
+        self.scope = None;
+        self.completed.clear();
+        self.viewport_redraw = None;
+        if let Some(previous) = self.pending.take()
+            && !previous.presented
+        {
+            self.retire_feedback(previous);
+        }
+        self.check()
+    }
+
     fn retire_feedback(&mut self, pending: Pending) {
         self.obsolete_feedback.push(ObsoleteFeedback {
             token: pending.token,
@@ -818,48 +875,7 @@ impl WaylandViewer {
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         let registry = conn.display().get_registry(&qh, ());
-        let mut state = State {
-            #[cfg(feature = "remote-h264")]
-            gpu: gpu::State::new(),
-            #[cfg(all(test, feature = "backend-wayland-udev"))]
-            popup_live: std::sync::Arc::new(popup_presentation::Live::default()),
-            control_mode: false,
-            managed_control_viewport: false,
-            managed_control_preparing: false,
-            managed_resize_pending: false,
-            control_events: Vec::new(),
-            handoff: handoff::Handoff::default(),
-            pointer: pointer::Pointer::default(),
-            keyboard: keyboard::Keyboard::default(),
-            desktop: None,
-            desktop_globals: desktop::Globals::default(),
-            compositor: None,
-            shm: None,
-            wm: None,
-            presentation: None,
-            globals: Vec::new(),
-            xrgb: false,
-            configured: false,
-            width,
-            height,
-            outputs: Vec::new(),
-            preferred_scale: None,
-            proposed: None,
-            role_id: 1,
-            source_change: None,
-            generation: 1,
-            scope: None,
-            pending: None,
-            obsolete_feedback: Vec::with_capacity(2),
-            viewport_redraw: None,
-            view_only_session: false,
-            slots: Vec::new(),
-            retirement: None,
-            blocked_since: None,
-            completed: Vec::new(),
-            closed: false,
-            failure: None,
-        };
+        let mut state = State::new(width, height);
         let deadline = Instant::now() + TIMEOUT;
         // Bounded nonblocking pumping instead of an unbounded roundtrip.
         while state.compositor.is_none()
@@ -1917,6 +1933,18 @@ impl WaylandViewer {
         self.last_frame = Some(frame);
         result
     }
+    /// A new connection may reuse every numeric frame, geometry and source
+    /// identifier. Retire feedback by its local token and leave submitted
+    /// storage charged until the compositor actually releases it.
+    fn retire_stream(&mut self) -> RemoteResult<()> {
+        self.last_frame = None;
+        #[cfg(feature = "remote-h264")]
+        {
+            self.last_native = None;
+        }
+        self.state.retire_presentation()
+    }
+
     pub(super) fn begin_source_change(&mut self) -> RemoteResult<()> {
         if (!self.state.is_view_only_session() && self.state.desktop.is_none())
             || !self.state.configured
@@ -1943,16 +1971,7 @@ impl WaylandViewer {
         for output in &mut self.state.outputs {
             output.entered = false;
         }
-        self.state.scope = None;
-        self.state.completed.clear();
-        self.state.viewport_redraw = None;
-        self.last_frame = None;
-        if let Some(previous) = self.state.pending.take()
-            && !previous.presented
-        {
-            self.state.retire_feedback(previous);
-        }
-        self.state.check()?;
+        self.retire_stream()?;
         if let Some(d) = &mut self.state.desktop {
             // Withdraw constraints while the old surface is still valid.
             d.detach_surface();
@@ -1960,7 +1979,6 @@ impl WaylandViewer {
         self.role.destroy();
         #[cfg(feature = "remote-h264")]
         {
-            self.last_native = None;
             self.state.gpu.reset_role();
         }
         self.base_title = "jwm-remote — switching source".into();

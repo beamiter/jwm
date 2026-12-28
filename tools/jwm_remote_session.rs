@@ -75,20 +75,20 @@ pub(super) struct SessionArgs {
     /// Use JPEG for this session.
     #[arg(long)]
     jpeg: bool,
-    /// Additional transport retries in the same X11 view-only window with clipboard off.
+    /// Additional transport retries in the same view-only desktop window with clipboard off.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=5))]
     reconnect_attempts: u8,
     /// Write detailed viewer timing windows as JSON to stderr.
     #[arg(long)]
     stats_json: bool,
-    /// Native viewer backend.
-    #[arg(long, default_value_t = ViewerBackend::X11)]
-    viewer_backend: ViewerBackend,
+    /// Local viewer. Defaults to wayland-desktop on JWM Wayland and x11 otherwise.
+    #[arg(long)]
+    viewer_backend: Option<ViewerBackend>,
     /// X11 viewer display, defaulting to DISPLAY.
     #[arg(long)]
     display: Option<String>,
-    /// Native viewer Wayland socket.
-    #[arg(long)]
+    /// Native viewer Wayland socket for an explicit backend.
+    #[arg(long, requires = "viewer_backend")]
     viewer_wayland_display: Option<String>,
     /// Initial local viewer size.
     #[arg(long)]
@@ -99,6 +99,23 @@ pub(super) struct SessionArgs {
     /// Scaling preference.
     #[arg(long, default_value = "auto", value_parser = parse_scaling)]
     scaling: ScalingPolicy,
+}
+
+impl SessionArgs {
+    pub(super) fn prefer_session_viewer(&mut self, compatible: impl FnOnce() -> bool) {
+        if self.viewer_backend.is_none()
+            && self.display.is_none()
+            && self.viewer_wayland_display.is_none()
+            && self.x11_parent_window.is_none()
+            && self.scaling == ScalingPolicy::Auto
+            && !self.wayland_scroll
+            && !self.wayland_horizontal_scroll
+            && !self.wayland_gestures
+            && compatible()
+        {
+            self.viewer_backend = Some(ViewerBackend::WaylandDesktop);
+        }
+    }
 }
 
 fn parse_clipboard_file_limit(value: &str) -> Result<u64, String> {
@@ -385,16 +402,17 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         args.clipboard_direction,
         args.receive_clipboard,
     );
-    let wayland_control = args.control && args.viewer_backend == ViewerBackend::Wayland;
-    let desktop_control = args.control && args.viewer_backend != ViewerBackend::Wayland;
-    if args.x11_parent_window.is_some() && args.viewer_backend != ViewerBackend::X11 {
+    let viewer_backend = args.viewer_backend.unwrap_or_default();
+    let wayland_control = args.control && viewer_backend == ViewerBackend::Wayland;
+    let desktop_control = args.control && viewer_backend != ViewerBackend::Wayland;
+    if args.x11_parent_window.is_some() && viewer_backend != ViewerBackend::X11 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "XEmbed requires the X11 viewer",
         )
         .into());
     }
-    if clipboard && args.viewer_backend == ViewerBackend::Wayland {
+    if clipboard && viewer_backend == ViewerBackend::Wayland {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Clipboard sharing requires an X11 or Wayland desktop viewer",
@@ -402,11 +420,11 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         .into());
     }
     if args.reconnect_attempts != 0
-        && (args.viewer_backend != ViewerBackend::X11 || args.control || clipboard)
+        && (viewer_backend == ViewerBackend::Wayland || args.control || clipboard)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "managed reconnect requires an X11 view-only session with clipboard off",
+            "managed reconnect requires a view-only desktop with clipboard off",
         )
         .into());
     }
@@ -431,7 +449,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
     let options = ClientOptions {
         stats_json: args.stats_json,
         control_duration: Default::default(),
-        viewer_backend: args.viewer_backend,
+        viewer_backend,
         viewer_wayland_display: args.viewer_wayland_display,
         peer_label: address.label(),
         address,
@@ -473,7 +491,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
     let session = Arc::new(if args.reconnect_attempts == 0 {
         RemoteSession::connect(options, codec, 0)?
     } else {
-        RemoteSession::connect_retaining_x11_window(options, codec, args.reconnect_attempts)?
+        RemoteSession::connect_retaining_window(options, codec, args.reconnect_attempts)?
     });
     let (sender, receiver) = mpsc::sync_channel(8);
     let input_session = Arc::clone(&session);
@@ -498,6 +516,42 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_session_viewer_follows_the_local_desktop_without_overriding_user_choices() {
+        use clap::Parser;
+        let command = |flags: &[&str]| {
+            let base = ["jwm-remote", "session", "127.0.0.1:3053"];
+            crate::Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))
+                .unwrap()
+                .command
+        };
+        for flags in [
+            &[][..],
+            &["--control"],
+            &["--reconnect-attempts", "2"],
+            &["--clipboard"],
+        ] {
+            let mut cmd = command(flags);
+            crate::prefer_session_viewer(&mut cmd, || true);
+            let crate::Command::Session(args) = cmd else {
+                panic!()
+            };
+            assert_eq!(args.viewer_backend, Some(ViewerBackend::WaylandDesktop));
+        }
+        for flags in [
+            &["--viewer-backend", "x11"][..],
+            &["--viewer-backend", "wayland"],
+            &["--display", ":10"],
+            &["--x11-parent-window", "42"],
+            &["--scaling", "cpu"],
+            &["--control", "--wayland-scroll"],
+            &["--control", "--wayland-gestures"],
+        ] {
+            let mut cmd = command(flags);
+            crate::prefer_session_viewer(&mut cmd, || panic!("unexpected session probe"));
+        }
+    }
 
     #[test]
     fn managed_session_raw_stats_json_is_opt_in() {
@@ -557,7 +611,7 @@ mod tests {
             let error = run(args).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "managed reconnect requires an X11 view-only session with clipboard off"
+                "managed reconnect requires a view-only desktop with clipboard off"
             );
         }
     }

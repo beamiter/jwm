@@ -34,6 +34,29 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_remote_recovery_rejects_a_replacement_window_or_old_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = {"id": 7, "class": "jwm-remote-desktop", "x": 5, "y": 5,
+                    "w": 1008, "h": 752, "name": "View only · Clipboard off"}
+            data = {}
+            for step in ("initial", "frozen", "resumed"):
+                window = base.copy()
+                if step == "frozen":
+                    window["name"] += " · Disconnected"
+                data["recovery_" + step] = {"data": [window]}
+                color = "#20ef20" if step == "resumed" else "#ef2020"
+                KMS.Image.new("RGB", (1024, 768), color).save(root / f"remote_{step}.png")
+            self.assertTrue(KMS.validate_remote_recovery(data.__getitem__, root)["same_window"])
+            for step, key, value in (("frozen", "name", base["name"]), ("resumed", "id", 8),
+                                     ("resumed", "w", 502), ("resumed", "name", "Control")):
+                bad = {"data": [base | {key: value}]}
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_recovery((data | {"recovery_" + step: bad}).__getitem__, root)
+            KMS.Image.new("RGB", (1024, 768), "#ef2020").save(root / "remote_resumed.png")
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_recovery(data.__getitem__, root)
+
     def test_native_follow_checks_each_backend_and_native_window_size(self):
         data = {}
         for name in ("x11rb", "xcb"):

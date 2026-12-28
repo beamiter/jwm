@@ -39,7 +39,7 @@ jwm-remote host --wayland-desktop --once --listen 127.0.0.1:48221 \
 ```
 
 控制端运行下列命令。仅观看时改用 `--view-only`，去掉抓取和剪贴板参数。
-新版 JWM Wayland 会话中，`connect`、`profile run`、`ssh` 和设备列表会自动
+新版 JWM Wayland 会话中，`connect`、`session`、`profile run`、`ssh` 和设备列表会自动
 选择原生窗口。运行 `jwm-remote doctor` 可查看选择结果。显式指定后端优先，
 指定 X11 显示、窗口坐标或 X11 缩放策略时保留 X11 窗口。
 
@@ -86,6 +86,20 @@ jwm-remote connect 127.0.0.1:48221 \
 让这个窗口跟随本地窗口的逻辑尺寸，或改用 `--resize-source 800x600` 只调整一次。
 此操作会改变被控电脑上实际的应用窗口大小，退出后不自动还原。常规桌面共享
 不提供这个权限。详见[窗口尺寸跟随](remote-follow-source-size.md)。
+
+## 网络中断时保留只读窗口
+
+```sh
+JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempts 3
+```
+
+托管连接用 `jwm-remote session HOST --reconnect-attempts 3`，保持标准输入打开。
+网络意外中断、旧连接清理完毕后，窗口保留原位置和最后一帧，标题显示
+`Disconnected`。新连接需要重新认证，从主机的默认画面开始。等待时关窗可取消重试。
+
+默认不重试。原生桌面窗口只支持关闭剪贴板的只读重试，不能同时抓取输入或
+改变源窗口尺寸。单窗口授权、主动结束或撤销授权不会自动续期。一次性共享结束后，
+被控端必须重新启动共享并在本地批准。若重试时主机尚未就绪，请手动重新连接。
 
 ## 停止条件与排查
 

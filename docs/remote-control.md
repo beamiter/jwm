@@ -1373,8 +1373,13 @@ jwm-remote connect HOST --view-only --reconnect-attempts 3
 `--reconnect-attempts` accepts 0–5 additional sessions (default 0). It retries
 only an unexpected EOF/reset/abort observed by the authenticated session's
 network reader, after the old receiver, sender and clipboard workers have
-successfully stopped. Each retry opens a new window and repeats normal key
-loading, authentication and permission negotiation. The original command's
+successfully stopped. Each retry repeats normal key loading, authentication
+and permission negotiation. Direct connections usually open a new window.
+For a view-only X11 or Wayland desktop viewer with clipboard off, set
+`JWM_REMOTE_KEEP_WINDOW=1` to keep the window and last picture through backoff.
+Wayland desktop retries are restricted to those passive sessions. A scoped
+Wayland lease cannot be retried. The host must be available again when the
+viewer retries. A one-shot Wayland desktop share requires new local approval. The original command's
 permission flags remain unchanged. Delays are 1, 2, 4, 8 and 8 seconds; the
 budget never resets during the command. The new session starts at the host's
 default source. Ctrl+C stops the command, including while waiting between
@@ -1382,7 +1387,7 @@ attempts.
 
 This network-loss retry budget excludes startup/connect failures,
 authentication/protocol/decode failures observed by the viewer, frame-idle and
-socket timeouts, explicit host Close/SessionClose, local X11/clipboard errors,
+socket timeouts, explicit host Close/SessionClose, local display or clipboard errors,
 and any incomplete local cleanup. Sender-side failures also stop conservatively,
 even when the underlying cause might be network loss. Closing the viewer never
 retries. Using Ctrl+Super+F12 (or the configured escape shortcut) still only
@@ -3099,7 +3104,7 @@ includes the time to consume its event.
   ring uses the core X11 fallback. The viewer logs `direct RGB-to-MIT-SHM
   upload active` on its first matching completion event. Clear the variable
   to restore the intermediate XImage for these full uploads.
-- Set `JWM_REMOTE_KEEP_WINDOW=1` for direct X11 view-only sessions with
+- Set `JWM_REMOTE_KEEP_WINDOW=1` for direct X11 or Wayland desktop view-only sessions with
   `--reconnect-attempts` and clipboard off. After an eligible transport drop,
   the same window keeps the last picture and shows a disconnected title.
   Closing it during backoff cancels recovery. Closing during authentication
@@ -3208,7 +3213,9 @@ disconnect commands according to the session's capabilities.
 ### Managed terminal sessions
 
 Launch `jwm-remote session HOST[:PORT]` with piped standard input and output.
-It opens its native viewer in view-only mode. On X11, `--control` enables
+It opens its native viewer in view-only mode. On a compatible JWM Wayland
+desktop the default is `wayland-desktop`. An explicit X11 display or XEmbed
+parent selects X11. In either desktop viewer, `--control` enables
 click-to-grab input when the host grants permission. Moving outside the
 displayed image or using the viewer release shortcut releases the grab.
 With `--viewer-backend wayland --control`, JWM uses the host's one-shot
@@ -3219,7 +3226,7 @@ helper to acknowledge the confirmed-release input mode in the authenticated hell
 Update the host helper along with the viewer to use this mode.
 The standard key path applies unless `--key-file` is supplied.
 
-To enable clipboard sharing on X11, start the host with `--allow-clipboard`.
+To enable desktop clipboard sharing, start the host with `--allow-clipboard`.
 Pass `--receive-clipboard` on the viewer to receive new remote copies or
 `--clipboard` for two-way sharing. Consent applies independently of `--control`.
 With `--clipboard`, use `--clipboard-mode` and `--clipboard-direction`
@@ -3236,10 +3243,10 @@ The socket controls viewport dimensions and must remain alive through viewer
 shutdown. An invalid container fails the viewer startup. The managed X11
 input-grab rules also apply to an embedded viewer.
 
-For managed X11 viewing with clipboard off, enable **Reconnect automatically**
+For managed X11 or Wayland desktop viewing with clipboard off, enable **Reconnect automatically**
 in the terminal panel or pass `--reconnect-attempts 3` on the command line.
 The option accepts 0–5 additional attempts and defaults to 0. After an
-eligible transport loss and clean teardown, the same X11 window keeps its
+eligible transport loss and clean teardown, the same viewer window keeps its
 geometry and shows the last frame with a disconnected title. While waiting,
 the helper clears its active source catalog and timing snapshot. Each retry
 reauthenticates and presents the host's default source before publishing a

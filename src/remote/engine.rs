@@ -207,10 +207,26 @@ impl RemoteSession {
         codec: FrameCodec,
         reconnect_attempts: u8,
     ) -> io::Result<Self> {
-        if options.viewer_backend != ViewerBackend::X11 || !options.view_only || options.clipboard {
+        if options.viewer_backend != ViewerBackend::X11 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "managed reconnect requires an X11 view-only session with clipboard off",
+                "connect_retaining_x11_window requires an X11 viewer",
+            ));
+        }
+        Self::connect_retaining_window(options, codec, reconnect_attempts)
+    }
+
+    /// Keep the same read-only desktop window while reauthenticating a new
+    /// stream. Control, clipboard and scoped window leases are never resumed.
+    pub fn connect_retaining_window(
+        options: ClientOptions,
+        codec: FrameCodec,
+        reconnect_attempts: u8,
+    ) -> io::Result<Self> {
+        if !options.can_keep_window() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed reconnect requires a view-only desktop with clipboard and resizing off",
             ));
         }
         if !(1..=5).contains(&reconnect_attempts) {
@@ -226,7 +242,7 @@ impl RemoteSession {
         options: ClientOptions,
         codec: FrameCodec,
         reconnect_attempts: u8,
-        retain_x11_window: bool,
+        retain_window: bool,
     ) -> io::Result<Self> {
         let wayland = options.viewer_backend == ViewerBackend::Wayland;
         let wayland_control = wayland
@@ -260,7 +276,7 @@ impl RemoteSession {
                         reconnect_attempts,
                         codec,
                         Some(&toggle),
-                        retain_x11_window,
+                        retain_window,
                     )
                 }))
                 .unwrap_or_else(|_| Err(io::Error::other("remote session worker panicked").into()));
