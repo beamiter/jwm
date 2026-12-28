@@ -220,12 +220,12 @@ def receipt(report, manifest, binary_sha, layout):
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in ({"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
@@ -234,6 +234,9 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
         outputs = {tuple(row["output"]) for group in groups.values() for row in group}
         if len(outputs) != 1:
             raise ValueError("different fitted output geometry")
+        if square_gray:
+            if next(iter(outputs)) != (768, 432):
+                raise ValueError("gray/gray-alpha fixture did not exercise the 5x square reduction")
         if layout in ("rgb", "rgba"):
             w, h = next(iter(outputs))
             if (SIZE[0] % w or SIZE[1] % h or SIZE[0] // w != SIZE[1] // h
@@ -278,11 +281,12 @@ def main():
     layouts.add_argument("--fractional", action="store_true")
     layouts.add_argument("--fractional-rgba", action="store_true")
     layouts.add_argument("--fractional-gray", action="store_true")
+    layouts.add_argument("--square-gray", action="store_true")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray), indent=2))
 
 
 if __name__ == "__main__":

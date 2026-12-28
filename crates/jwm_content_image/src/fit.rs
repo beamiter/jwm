@@ -378,6 +378,16 @@ fn resample_packed<const CHANNELS: usize>(
     // one equal-weight source rectangle per output pixel instead of computing
     // the same horizontal and vertical weights for every sample.
     if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+        if (CHANNELS == 1 || CHANNELS == 2) && image.width / width == image.height / height {
+            match image.width / width {
+                2 => return resample_square_gray::<CHANNELS, 2>(image, width, height, cancel),
+                3 => return resample_square_gray::<CHANNELS, 3>(image, width, height, cancel),
+                4 => return resample_square_gray::<CHANNELS, 4>(image, width, height, cancel),
+                5 => return resample_square_gray::<CHANNELS, 5>(image, width, height, cancel),
+                6 => return resample_square_gray::<CHANNELS, 6>(image, width, height, cancel),
+                _ => {}
+            }
+        }
         if CHANNELS == 3 && image.width / width == image.height / height {
             match image.width / width {
                 2 => return resample_square_rgb::<2>(image, width, height, cancel),
@@ -674,6 +684,54 @@ fn resample_square_rgb<const SCALE: usize>(
     })
 }
 
+// Equal-weight packed gray footprints have at most 36 pixels here.
+// Both premultiplied luma and alpha fit in u32. Preserve the historical
+// per-output-row cancellation boundary and final integer rounding.
+fn resample_square_gray<const CHANNELS: usize, const SCALE: usize>(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let stride = image.width as usize * CHANNELS;
+    let span = SCALE * CHANNELS;
+    let area = (SCALE * SCALE) as u32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for rows in image.bytes.chunks_exact(stride * SCALE) {
+        ensure_active(cancel)?;
+        for x in 0..width as usize {
+            let start = x * span;
+            let mut luma = 0_u32;
+            let mut alpha = 0_u32;
+            for row in rows.chunks_exact(stride) {
+                for pixel in row[start..start + span].as_chunks::<CHANNELS>().0 {
+                    if CHANNELS == 2 {
+                        let a = u32::from(pixel[1]);
+                        alpha += a;
+                        luma += a * u32::from(pixel[0]);
+                    } else {
+                        luma += u32::from(pixel[0]);
+                    }
+                }
+            }
+            let (gray, opacity) = if CHANNELS == 2 {
+                (
+                    (luma + alpha / 2).checked_div(alpha).unwrap_or(0) as u8,
+                    ((alpha + area / 2) / area) as u8,
+                )
+            } else {
+                (((luma + area / 2) / area) as u8, 255)
+            };
+            rgba.extend_from_slice(&[gray, gray, gray, opacity]);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
 fn resample_integral_packed<const CHANNELS: usize>(
     image: Raster<'_>,
     width: u32,
@@ -779,6 +837,144 @@ mod tests {
                         fit_samples(make(), width, height, &|| check(&packed_calls)),
                     );
                     assert_eq!(reference_calls.get(), packed_calls.get());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_gray_preserves_integral_rounding_and_cancel() {
+        use std::cell::Cell;
+        fn check<const C: usize>() {
+            for scale in [2, 3, 4, 5, 6, 7, 8] {
+                for (dw, dh) in [(1, 1), (7, 5), (13, 9)] {
+                    let (w, h) = (dw * scale, dh * scale);
+                    for opacity in [0, 1, 128, 255] {
+                        let bytes: Vec<_> = (0..w * h)
+                            .flat_map(|p| {
+                                [
+                                    (p * 97 + p / 3) as u8,
+                                    if opacity == 1 {
+                                        (p * 31) as u8
+                                    } else {
+                                        opacity
+                                    },
+                                ]
+                                .into_iter()
+                                .take(C)
+                            })
+                            .collect();
+                        let raster = Raster {
+                            width: w,
+                            height: h,
+                            bytes: &bytes,
+                        };
+                        let expected =
+                            resample_integral_packed::<C>(raster, dw, dh, &|| false).unwrap();
+                        assert_eq!(
+                            resample_packed::<C>(raster, dw, dh, &|| false).unwrap(),
+                            expected
+                        );
+                        for stop in 1..=dh + 1 {
+                            let before = Cell::new(0);
+                            let after = Cell::new(0);
+                            let cancel = |n: &Cell<u32>| {
+                                n.set(n.get() + 1);
+                                n.get() >= stop
+                            };
+                            assert_eq!(
+                                resample_integral_packed::<C>(raster, dw, dh, &|| cancel(&before)),
+                                resample_packed::<C>(raster, dw, dh, &|| cancel(&after))
+                            );
+                            assert_eq!(before.get(), after.get());
+                        }
+                    }
+                }
+            }
+        }
+        check::<1>();
+        check::<2>();
+    }
+
+    #[test]
+    fn square_gray_png_matches_both_consumers_with_trns_and_icc() {
+        use crate::{
+            Consumer, PreviewFormat, decode_png_samples, decode_preview_image,
+            decode_viewer_thumbnail,
+        };
+        use moxcms::ColorProfile;
+        let profile = ColorProfile::new_gray_with_gamma(1.0).encode().unwrap();
+        for scale in [2, 3, 4, 5, 6] {
+            let (w, h) = (7 * scale, 5 * scale);
+            for (color, trns) in [
+                (png::ColorType::Grayscale, false),
+                (png::ColorType::Grayscale, true),
+                (png::ColorType::GrayscaleAlpha, false),
+            ] {
+                for embedded in [false, true] {
+                    let mut info = png::Info::with_size(w, h);
+                    info.color_type = color;
+                    if trns {
+                        info.trns = Some(vec![0, 17].into());
+                    }
+                    if embedded {
+                        info.icc_profile = Some(profile.clone().into());
+                    }
+                    let input: Vec<_> = (0..w * h)
+                        .flat_map(|p| {
+                            [(p * 17) as u8, (p * 31) as u8]
+                                .into_iter()
+                                .take(color.samples())
+                        })
+                        .collect();
+                    let mut bytes = Vec::new();
+                    png::Encoder::with_info(&mut bytes, info)
+                        .unwrap()
+                        .write_header()
+                        .unwrap()
+                        .write_image_data(&input)
+                        .unwrap();
+                    let normalized =
+                        decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+                    let raster = Raster {
+                        width: w,
+                        height: h,
+                        bytes: &normalized.bytes,
+                    };
+                    let expected = match normalized.layout {
+                        SampleLayout::Gray => {
+                            resample_integral_packed::<1>(raster, 7, 5, &|| false)
+                        }
+                        SampleLayout::GrayAlpha => {
+                            resample_integral_packed::<2>(raster, 7, 5, &|| false)
+                        }
+                        SampleLayout::Rgb => resample_integral_packed::<3>(raster, 7, 5, &|| false),
+                        SampleLayout::Rgba => resample_integral::<false>(
+                            into_rgba(normalized, &|| false).unwrap(),
+                            7,
+                            5,
+                            &|| false,
+                        ),
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        decode_preview_image(
+                            &bytes,
+                            PreviewFormat::Png,
+                            PreviewSize::Fit {
+                                width: 7,
+                                height: 5
+                            },
+                            &|| false
+                        )
+                        .unwrap()
+                        .image,
+                        expected
+                    );
+                    assert_eq!(
+                        decode_viewer_thumbnail(&bytes, PreviewFormat::Png, 7, &|| false).unwrap(),
+                        expected
+                    );
                 }
             }
         }
@@ -917,6 +1113,98 @@ mod tests {
                     decode_preview_image(&bytes, PreviewFormat::Png, size, &|| true).err(),
                     Some(ImageDecodeError::Cancelled)
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired real PNG fixed square gray/gray-alpha Fit, not display latency"]
+    fn compare_square_gray_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        fn run<const C: usize>(bytes: &[u8], label: &str) {
+            let samples = decode_png_samples(bytes, Consumer::Preview, &|| false).unwrap();
+            assert_eq!(samples.layout.channels(), C);
+            let raster = Raster {
+                width: samples.width,
+                height: samples.height,
+                bytes: &samples.bytes,
+            };
+            for (w, h) in [
+                (1920, 1080),
+                (1280, 720),
+                (960, 540),
+                (768, 432),
+                (640, 360),
+                (480, 270),
+            ] {
+                let size = PreviewSize::Fit {
+                    width: w,
+                    height: h,
+                };
+                let (w, h) = size.dimensions(raster.width, raster.height).unwrap();
+                let baseline = resample_integral_packed::<C>(raster, w, h, &|| false).unwrap();
+                for aa in [false, true] {
+                    for trial in 0..if aa { 6 } else { 14 } {
+                        let mut fit = [0.; 2];
+                        let mut total = [0.; 2];
+                        for arm in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                            let old = arm == 0 || aa;
+                            let start = Instant::now();
+                            let result = if old {
+                                resample_integral_packed::<C>(raster, w, h, &|| false)
+                            } else {
+                                resample_packed::<C>(raster, w, h, &|| false)
+                            }
+                            .unwrap();
+                            fit[arm] = start.elapsed().as_secs_f64() * 1000.;
+                            assert_eq!(result, baseline);
+                            drop(result);
+                            let start = Instant::now();
+                            let result = if old {
+                                let input = decode_png_samples(bytes, Consumer::Preview, &|| false)
+                                    .unwrap();
+                                resample_integral_packed::<C>(
+                                    Raster {
+                                        width: input.width,
+                                        height: input.height,
+                                        bytes: &input.bytes,
+                                    },
+                                    w,
+                                    h,
+                                    &|| false,
+                                )
+                                .unwrap()
+                            } else {
+                                decode_preview_image(bytes, PreviewFormat::Png, size, &|| false)
+                                    .unwrap()
+                                    .image
+                            };
+                            total[arm] = start.elapsed().as_secs_f64() * 1000.;
+                            assert_eq!(result, baseline);
+                        }
+                        println!(
+                            "SQUARE_GRAY_PAIR {label},{C},{w},{h},{aa},{trial},{:.6},{:.6},{:.6},{:.6}",
+                            fit[0], fit[1], total[0], total[1]
+                        );
+                    }
+                }
+            }
+        }
+        for label in ["bars", "texture"] {
+            for (layout, c) in [("gray", 1), ("la", 2)] {
+                let bytes = std::fs::read(format!(
+                    "{}/{}-{}.png",
+                    std::env::var("JWM_GRAY_BENCH_DIR").unwrap(),
+                    layout,
+                    label
+                ))
+                .unwrap();
+                if c == 1 {
+                    run::<1>(&bytes, label)
+                } else {
+                    run::<2>(&bytes, label)
+                }
             }
         }
     }

@@ -269,6 +269,25 @@ class PngPaired(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paired.first_decode(wrong)
 
+    def test_square_gray_summary_requires_exact_fivefold_work(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for v in paired.SEQUENCE:
+                (root / v).write_bytes(v.encode())
+            def sample(w, h):
+                return dict(paired.first_decode(trace()), output=[w, h], ms=50,
+                            **{f"observer_{name}_ns": 12_500_000 for name in paired.OBSERVER})
+            with patch.object(paired, "receipt", return_value=[sample(768, 432)]*3):
+                result = paired.summary(root, square_gray=True)
+                self.assertEqual(set(result), {"gray", "gray-alpha"})
+                for layout in result:
+                    self.assertEqual(result[layout]["candidate"]["n"], 6)
+            for invalid in ([sample(640, 360)]*3, [sample(768, 431)]*3,
+                            [sample(768, 432), sample(769, 432), sample(768, 432)]):
+                with patch.object(paired, "receipt", return_value=invalid), self.assertRaises(ValueError):
+                    paired.summary(root, square_gray=True)
+
     def test_summary_demands_same_supported_rgb_geometry_and_separate_stages(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
