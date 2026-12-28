@@ -2886,8 +2886,11 @@ positions arrive. Only the newest pending position is retained. Integer
 motion reuses the sprite buffer and damages just the sprite, without a
 video commit or presentation acknowledgement. The viewer bounds the two
 ARGB buffers to 1024 × 1024 physical pixels each and hides a larger scaled
-sprite. The Displays menu temporarily takes priority. A discarded picture,
-source switch or disconnect removes the overlay. Scoped window viewers
+sprite. The remote cursor remains visible beside the Displays menu. If
+any part of the sprite would cover the menu, the viewer hides it until it
+moves clear or the menu closes. The local pointer controls the menu.
+A discarded picture, source switch or disconnect removes the overlay.
+Scoped window viewers
 continue to use their existing cursor behavior.
 
 An oversized/unavailable cursor or recoverable XFixes failure sends a bounded

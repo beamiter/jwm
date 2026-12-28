@@ -31,6 +31,14 @@ struct Rect {
     height: i32,
 }
 
+impl Rect {
+    // The menu is anchored at y=0. Both rectangles are logical, including
+    // the outward rounding of a fractional cursor edge at high DPI.
+    fn overlaps_menu(self, (left, width, height): (i32, i32, i32)) -> bool {
+        self.x < left + width && self.x + self.width > left && self.y < height
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pixels {
     // The outer rectangle is aligned to logical pixels. Any partial
@@ -274,7 +282,7 @@ impl WaylandViewer {
         let Some(plane) = d.remote_cursor.as_mut() else {
             return Ok(());
         };
-        if self.state.closed || d.overlay.is_some() || plane.dismissed {
+        if self.state.closed || plane.dismissed {
             plane.hide();
             return Ok(());
         }
@@ -282,6 +290,15 @@ impl WaylandViewer {
             plane.hide();
             return Ok(());
         };
+        // Map sibling popups in order. Never let even a corner of a remote
+        // sprite cover local controls. Non-overlapping motion remains live.
+        if d.overlay
+            .as_ref()
+            .is_some_and(|menu| !menu.mapped || next.rect.overlaps_menu(menu.rect))
+        {
+            plane.hide();
+            return Ok(());
+        }
         let qh = self.queue.handle();
         let wm = self.state.wm.as_ref().unwrap();
         let Some(layer) = &mut plane.layer else {
@@ -412,6 +429,28 @@ impl Dispatch<XdgPopup, CursorRole> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_chooser_only_occludes_overlapping_logical_cursor_rectangles() {
+        let sprite = Rect {
+            x: 308,
+            y: 85,
+            width: 24,
+            height: 18,
+        };
+        let open = (332, 360, 186);
+        assert!(!sprite.overlaps_menu(open));
+        assert!(Rect { x: 309, ..sprite }.overlaps_menu(open));
+        assert!(!Rect { x: 692, ..sprite }.overlaps_menu(open));
+        let corner = Rect {
+            x: 691,
+            y: 185,
+            ..sprite
+        };
+        assert!(corner.overlaps_menu(open));
+        assert!(!corner.overlaps_menu((332, 360, 38)));
+        assert!(!Rect { y: 186, ..corner }.overlaps_menu(open));
+    }
 
     fn mapping() -> Mapping {
         Mapping {

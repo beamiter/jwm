@@ -165,6 +165,9 @@ impl BackgroundWait {
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) menu: Option<DisplayMenu>,
+    // Newer xdg_popup roles must be destroyed first, including on Drop.
+    // The cursor always sits above the local chooser.
+    pub(super) remote_cursor: Option<super::cursor::Plane>,
     pub(super) overlay: Option<super::display_menu::Overlay>,
     pub(super) choice: Option<SourceId>,
     device: Option<wl_seat::WlSeat>,
@@ -189,7 +192,6 @@ pub(super) struct Desktop {
     cursor_hidden: bool,
     axes: Axes,
     pub(super) presented: Option<Mapping>,
-    pub(super) remote_cursor: Option<super::cursor::Plane>,
     discarded: u8,
     shown: bool,
     resizes_source: bool,
@@ -338,14 +340,23 @@ impl Desktop {
             && self.failure.is_none()
     }
 
+    /// Unmap in reverse creation order. Keep the cursor sample so it can
+    /// reappear without waiting for another host motion or video frame.
+    pub(super) fn clear_overlays(&mut self) {
+        if let Some(plane) = &mut self.remote_cursor {
+            plane.hide();
+        }
+        self.overlay = None;
+    }
+
     fn freeze(&mut self) {
+        self.clear_overlays();
         self.remote_cursor = None;
         self.shown = false;
         self.background = None;
         self.reconnecting = true;
         self.cycle = false;
         self.menu = None;
-        self.overlay = None;
         self.choice = None;
         self.events.clear();
         self.clipboard_activity = None;
@@ -372,7 +383,7 @@ impl Desktop {
         self.pointer_serial = None;
         self.cursor_hidden = false;
         self.menu = None;
-        self.overlay = None;
+        self.clear_overlays();
         self.choice = None;
         self.surface = None;
         self.title = None;

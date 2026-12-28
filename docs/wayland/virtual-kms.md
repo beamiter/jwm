@@ -112,6 +112,9 @@ done
   picture and click-to-control mode must return when the cover closes.
   It selects non-adjacent displays by keyboard and mouse in the local
   chooser and checks that those events never reach the other guest.
+  It also moves the remote application cursor across the edge of the open
+  chooser, checks that only an overlapping sprite is hidden and verifies
+  that the sprite returns before the local Escape key dismisses the menu.
   A separate fixed whole-desktop session tests native file delivery at a
   scaled point on the first display. A real Wayland data device verifies
   the staged contents. A second application rejects the same offer and

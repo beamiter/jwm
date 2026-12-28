@@ -22,7 +22,8 @@ pub(super) struct Overlay {
     surface: WlSurface,
     xdg: XdgSurface,
     popup: XdgPopup,
-    rect: (i32, i32, i32),
+    pub(super) rect: (i32, i32, i32),
+    pub(super) mapped: bool,
     configured: bool,
     buffers: CanvasBuffers,
 }
@@ -54,6 +55,7 @@ impl Overlay {
             xdg,
             popup,
             rect,
+            mapped: false,
             configured: false,
             buffers: CanvasBuffers::default(),
         }
@@ -91,7 +93,7 @@ impl WaylandViewer {
             eprintln!("jwm-remote: display menu unavailable: {e}");
             if let Some(d) = self.state.desktop.as_mut() {
                 d.menu = None;
-                d.overlay = None;
+                d.clear_overlays();
             }
         }
     }
@@ -109,20 +111,17 @@ impl WaylandViewer {
             return Ok(());
         }
         let Some((left, canvas)) = menu.paint() else {
-            d.overlay = None;
+            if d.overlay.is_some() {
+                d.clear_overlays();
+            }
             return Ok(());
         };
-        // The menu has priority. Never create sibling popup roles for a
-        // cursor and a chooser with competing dismissal lifetimes.
-        if let Some(cursor) = &mut d.remote_cursor {
-            cursor.hide();
-        }
         let rect = (left, canvas.width as i32, canvas.height as i32);
         let qh = self.queue.handle();
         // v1 has no reposition request. Replace the role on expansion,
         // and submit only after its own configure has arrived.
         if d.overlay.as_ref().is_none_or(|p| p.rect != rect) {
-            d.overlay = None;
+            d.clear_overlays();
             d.overlay = Some(Overlay::new(
                 self.state.compositor.as_ref().unwrap(),
                 self.state.wm.as_ref().unwrap(),
@@ -146,7 +145,9 @@ impl WaylandViewer {
             &layer.surface,
             self.state.shm.as_ref().unwrap(),
             &qh,
-        )
+        )?;
+        layer.mapped = true;
+        Ok(())
     }
 }
 
@@ -199,7 +200,7 @@ impl Dispatch<XdgPopup, ()> for State {
             _ => false,
         };
         if dismiss {
-            d.overlay = None;
+            d.clear_overlays();
             if let Some(menu) = d.menu.as_mut() {
                 menu.hide();
             }

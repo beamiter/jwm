@@ -152,10 +152,23 @@ class Console:
     def capture(self, label, head):
         dest = self.out / (label + HEAD_SUFFIX[head] + ".ppm")
         device, index = (("gpu", "aux", "vga")[head], 0) if self.multi_gpu else ("gpu", head)
-        self.command("screendump", filename=str(dest), device=device, head=index)
-        with Image.open(dest) as frame:
-            frame.save(dest.with_suffix(".png"))
-        dest.unlink()
+        # The guest may acknowledge a click before its popup is configured,
+        # committed and scanned out. Keep the last image even on timeout.
+        wait = label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
+                         "pair_menu_edge", "pair_menu_back", "pair_dismissed")
+        until = time.monotonic() + 3
+        while True:
+            self.command("screendump", filename=str(dest), device=device, head=index)
+            with Image.open(dest) as frame:
+                if wait and time.monotonic() < until:
+                    try:
+                        validate_pair_overlay(frame.convert("RGB"), label.removeprefix("pair_"))
+                    except RuntimeError:
+                        time.sleep(.08)
+                        continue
+                frame.save(dest.with_suffix(".png"))
+            dest.unlink()
+            break
 
     def file_drag(self, label):
         windows = json.loads((self.out / "drop_windows.json").read_text())["data"]
@@ -206,7 +219,8 @@ class Console:
 
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
-                     "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66)}
+                     "back": (230, 320), "hide": (600, 280), "remote_first_row": (512, 66),
+                     "remote_menu_edge": (326, 85), "remote_header": (512, 10)}
         if label in ("chord_open", "chord_commit"):
             # One QMP request, with no frame or IPC round trip between keys.
             keys = ("f9", "a") if label == "chord_open" else ("ret", "b")
@@ -411,7 +425,7 @@ def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
     # Only the two guest NICs have access to the socketpair. The host
     # never forwards any packets or opens a listening network socket.
     dest.mkdir(mode=0o700)
-    stages = ("pair_listen", "pair_copies", "pair_switches",
+    stages = ("pair_listen", "pair_copies", "pair_menu_sync", "pair_switches",
               "pair_drop_listen", "pair_drop_reject", "pair_drop_done",
               "pair_send_ready", "pair_send_hover", "pair_send_release", "pair_send_done")
     barriers = {name: threading.Barrier(2) for name in stages}
@@ -434,6 +448,38 @@ def boot_remote_pair(qemu, firmware, kernel, env, work, dest, accel):
         b = pool.submit(run, "viewer", "remote", right)
         a.result()
         b.result()
+
+
+PAIR_CURSOR_BOXES = dict(
+    first=(177, 270, 201, 288), revealed=(173, 271, 197, 289),
+    header=(173, 271, 197, 289), menu_cursor=(173, 271, 197, 289),
+    menu_back=(226, 313, 250, 331), dismissed=(226, 313, 250, 331),
+    menu_edge=None, covered=None, second=None,
+)
+
+
+def validate_pair_overlay(rgb, label):
+    if label in PAIR_CURSOR_BOXES:
+        # The local pointer may overlap part of the remote sprite.
+        # Check its extent as well as its absence on a different head.
+        r, g, b = rgb.split()
+        magenta = ImageChops.darker(ImageChops.darker(r, b), ImageChops.invert(g))
+        box = magenta.point(lambda v: 255 if v > 185 else 0).getbbox()
+        if expected := PAIR_CURSOR_BOXES[label]:
+            require(box and all(abs(a - b) <= 3 for a, b in zip(box, expected)),
+                    f"native cursor missing or misplaced on {label}: {box}")
+        else:
+            require(not box, f"stale native cursor on {label}: {box}")
+    if label in ("header", "menu", "menu_cursor", "menu_edge", "menu_back", "dismissed"):
+        # The chooser must remain open during cursor-only motion.
+        # Allow for text and the local pointer.
+        area = rgb.crop((355, 16, 660, 38) if label == "header" else (355, 60, 660, 146))
+        painted = sum(count for count, color in area.getcolors(area.width * area.height)
+                      if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
+        if label == "dismissed":
+            require(painted < area.width * area.height * .05, "menu still open after Escape")
+        else:
+            require(painted > area.width * area.height * .75, "native display menu not drawn")
 
 
 def validate_remote_pair(dest):
@@ -468,26 +514,16 @@ def validate_remote_pair(dest):
     for code in ("30", "46"):
         edges = [e[4] for e in events if e[0] == "key" and e[3] == code]
         require(edges == ["Value(Pressed)", "Value(Released)"], f"native pair lost key {code}")
-    require(not any(e[0] == "key" and e[3] in ("88", "19", "107", "28", "48") for e in events),
+    require(not any(e[0] == "key" and e[3] in ("88", "19", "107", "28", "48", "1") for e in events),
             "display shortcut, local menu or background key forwarded")
     require(not any(e[0] == "motion" and 460 < float(e[1]) < 560 and float(e[2]) < 100 for e in events),
             "local menu pointer forwarded to host")
     require(any(e[0] == "axis" and "Vertical" in e[1] and float(e[2]) > 0 for e in events),
             "native pair lost scroll")
-    for label in ("first", "covered", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
+    for label in (*PAIR_CURSOR_BOXES, "whole", "return", "menu_whole", "menu_return", "menu"):
         with Image.open(dest / f"viewer/pair_{label}.png") as raw:
             rgb = raw.convert("RGB")
-            if label in ("covered", "revealed", "second"):
-                # The local pointer may overlap part of the remote sprite.
-                # Check its extent as well as its absence on a different head.
-                r, g, b = rgb.split()
-                magenta = ImageChops.darker(ImageChops.darker(r, b), ImageChops.invert(g))
-                box = magenta.point(lambda v: 255 if v > 185 else 0).getbbox()
-                if label == "revealed":
-                    require(box and all(abs(a - b) <= 3 for a, b in zip(box, (173, 271, 197, 289))),
-                            f"native cursor missing or misplaced after uncover: {box}")
-                else:
-                    require(not box, f"stale native cursor on {label}: {box}")
+            validate_pair_overlay(rgb, label)
             for x in (256, 768):
                 pixel = rgb.getpixel((x, 420))
                 if label == "covered":
@@ -497,15 +533,8 @@ def validate_remote_pair(dest):
                             f"missing second screen in {label}: {pixel}")
                 else:
                     require(pixel[2] > 150 and max(pixel[:2]) < 65, f"missing blue probe in {label}: {pixel}")
-    with Image.open(dest / "viewer/pair_menu.png") as frame:
-        # Rows fill the top center of the local window, with untouched
-        # blue video on either side. Ignore text, the cursor and the header.
-        area = frame.convert("RGB").crop((355, 60, 660, 146))
-        painted = sum(count for count, color in area.getcolors(area.width * area.height)
-                      if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
-        require(painted > area.width * area.height * .75, "native display menu not drawn")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
-                cursor_restored=True, previous_cursor_removed=True,
+                cursor_restored=True, previous_cursor_removed=True, cursor_menu_overlap_checked=True,
                 display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
                 file_drop=positions[0], rejected_drop=True, returned_file=returned,
                 private_drag_rejected=True, move_only_rejected=True, interrupted_drag_cancelled=True, partial_read_cancelled=True)

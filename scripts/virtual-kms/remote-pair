@@ -20,6 +20,7 @@ if $dual; then
         --color 2020ef >/client.log 2>&1 &
     probe=$!
     sleep .8
+    step move
     jwm-remote host --wayland-desktop --once --monitor Virtual-1 --share-all-monitors \
         --listen 192.0.2.1:45266 --allow-lan --key-file /root/test.key --allow-input --allow-clipboard \
         >/host.log 2>&1 &
@@ -33,6 +34,14 @@ if $dual; then
     wait_paste 'native-controller-测试'
     printf 'native-host-测试' | wl-copy -t text/plain
     step pair_copies
+    # Move the host cursor across the edge of the viewer's local chooser,
+    # then away from it without changing the application or its pixels.
+    step pair_menu_sync
+    step remote_menu_edge
+    step pair_menu_sync
+    step pair_menu_sync
+    step back
+    step pair_menu_sync
     step pair_switches
     wait_log /pair-events ' 46 Value(Released)' "$probe"
     report pair_events cat /pair-events
@@ -73,6 +82,18 @@ else
     wait_title Virtual-1 "Click to control"
     sleep 1
     step pair_revealed
+    step remote_header
+    step pair_header
+    step remote_menu
+    step pair_menu_cursor
+    step pair_menu_sync
+    step pair_menu_sync
+    step pair_menu_edge
+    step pair_menu_sync
+    step pair_menu_sync
+    step pair_menu_back
+    step key_esc
+    step pair_dismissed
     step remote_cycle
     wait_title Virtual-2 "Click to control"
     step pair_second

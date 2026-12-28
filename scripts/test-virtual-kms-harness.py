@@ -214,6 +214,26 @@ class DesktopTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 KMS.validate_remote_dual((data | {key: bad}).__getitem__, dimmed)
 
+    def test_pair_menu_capture_waits_for_the_popup_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            console = object.__new__(KMS.Console)
+            console.out = Path(tmp)
+            console.multi_gpu = False
+            header = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+            header.paste("white", (340, 8, 685, 45))
+            open_menu = header.copy()
+            open_menu.paste("white", (340, 8, 685, 185))
+            frames = iter((header, open_menu))
+
+            def command(name, filename, **kwargs):
+                self.assertEqual(name, "screendump")
+                next(frames).save(filename)
+
+            console.command = command
+            console.capture("pair_menu", 0)
+            with KMS.Image.open(console.out / "pair_menu.png") as frame:
+                KMS.validate_pair_overlay(frame, "menu")
+
     def test_native_pair_requires_new_pixels_and_reacquired_control(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -237,10 +257,17 @@ class DesktopTests(unittest.TestCase):
             KMS.save(received, returned)
             KMS.save(path / "viewer/drop_windows.json", dict(data=[dict(name="DragSource", w=551, h=724)]))
             KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(path / "viewer/pair_covered.png")
-            for label in ("first", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
+            for label in ("first", "revealed", "header", "menu_cursor", "menu_back", "menu_edge",
+                          "dismissed", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
-                if label == "revealed":
+                if label == "first":
+                    frame.paste("magenta", (177, 270, 201, 288))
+                if label in ("revealed", "header", "menu_cursor"):
                     frame.paste("magenta", (173, 271, 197, 289))
+                if label in ("menu_back", "dismissed"):
+                    frame.paste("magenta", (226, 313, 250, 331))
+                if label in ("header", "menu_cursor", "menu_back", "menu_edge"):
+                    frame.paste("white", (340, 8, 685, 45 if label == "header" else 185))
                 if label in ("second", "whole", "menu_whole"):
                     frame.paste(KMS.BACKGROUND, (0 if label == "second" else 512, 0, 1024, 768))
                 frame.save(path / f"viewer/pair_{label}.png")
@@ -248,12 +275,15 @@ class DesktopTests(unittest.TestCase):
             panel.paste("white", (340, 8, 685, 185))
             panel.save(path / "viewer/pair_menu.png")
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
-            for label in ("revealed", "second"):
+            for label in ("revealed", "header", "menu_cursor", "menu_edge", "menu_back", "second"):
                 image = path / f"viewer/pair_{label}.png"
                 before = image.read_bytes()
                 with KMS.Image.open(image) as source:
                     bad = source.copy()
-                bad.paste("magenta", (105, 171, 129, 189))
+                if label in ("header", "menu_cursor", "menu_back"):
+                    bad.paste(KMS.BLUE, (165, 260, 265, 355))
+                else:
+                    bad.paste("magenta", (105, 171, 129, 189))
                 bad.save(image)
                 with self.assertRaisesRegex(RuntimeError, "native cursor"):
                     KMS.validate_remote_pair(path)
@@ -275,6 +305,7 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_pair(path)
             KMS.save(deliveries, drops)
             for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88),
+                        events + self.remote_edges("key", 1),
                         events + self.remote_edges("key", 48),
                         events + self.remote_edges("key", 28), events + [["motion", "512", "15"]]]:
                 KMS.save(trace, bad)
