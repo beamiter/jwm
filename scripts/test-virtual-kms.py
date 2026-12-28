@@ -482,6 +482,21 @@ def validate_pair_overlay(rgb, label):
             require(painted > area.width * area.height * .75, "native display menu not drawn")
 
 
+def validate_remote_audio(dest):
+    active = json.loads((dest / "viewer/pair_audio.json").read_text())
+    denied = json.loads((dest / "viewer/pair_audio_denied.json").read_text())
+    # Allow underruns, but require at least two seconds of sample-exact
+    # playback including a block near the end of the authorized session.
+    require(active["exact_blocks"] >= 100 and active["since_last_block"] <= 7 * 24000,
+            f"missing or interrupted desktop audio: {active}")
+    require(active["trailing_silence"] >= 6000, f"audio still playing after revoke: {active}")
+    extra = denied["samples"] - active["samples"]
+    require(extra >= 24000 and denied["exact_blocks"] == active["exact_blocks"]
+            and denied["trailing_silence"] == active["trailing_silence"] + extra,
+            f"expected silence in the unapproved session: {active} -> {denied}")
+    return {**active, "denied_silent_samples": extra}
+
+
 def validate_remote_pair(dest):
     stats = json.loads((dest / "viewer/pair_viewport.json").read_text())
     frame = stats.get("last_frame") or {}
@@ -1702,7 +1717,11 @@ def main():
     parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime", "triple", "remote", "remote-dual", "remote-pair", "remote-resize"),
                         default="both")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
+    parser.add_argument("--remote-audio", action="store_true",
+                        help="test desktop sound with private PulseAudio null sinks in remote-pair")
     args = parser.parse_args()
+    if args.remote_audio and args.topology != "remote-pair":
+        parser.error("--remote-audio requires --topology remote-pair")
     prime = args.topology == "prime"
     triple = args.topology == "triple"
     multi_gpu = args.topology == "multi-gpu" or prime or triple
@@ -1736,7 +1755,7 @@ def main():
             build_env["PATH"] = f"{prefix}/usr/sbin:{prefix}/usr/bin:" + env["PATH"]
             build_env["LD_LIBRARY_PATH"] = str(prefix / "usr/lib/x86_64-linux-gnu")
         subprocess.run(["bash", GUEST / "build.sh", args.kernel_release, binaries, client, prefix, kernel_root,
-                        args.topology],
+                        args.topology, *(["--remote-audio"] if args.remote_audio else [])],
                        check=True, cwd=work, env=build_env)
         save(out / "inputs.json", {"kernel": args.kernel_release, "gpu": "virtio-gpu-pci", "accel": args.accel,
              "gpu_count": 3 if triple else 2 if multi_gpu else 1,
@@ -1744,6 +1763,8 @@ def main():
              **({"aux_gpu": "virtio-gpu-pci", "third_gpu": "cirrus-vga"} if triple else {}),
              "sha256": {p.name: digest(p) for p in (kernel, qemu, GUEST / "build.sh", GUEST / "init",
                         Path(__file__), *[work / "root/bin" / name for name in programs], cirrus_rom,
+                        *([GUEST / "remote-audio", GUEST / "remote-audio.c", work / "root/usr/bin/pulseaudio"]
+                          if args.remote_audio else []),
                         *([GUEST / "remote", GUEST / "remote-dual", GUEST / "remote-pair", GUEST / "remote-resize", work / "root/usr/bin/jwm-remote"]
                            if args.topology.startswith("remote") else [])) if p}})
         with child(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env) as bus:
@@ -1764,6 +1785,8 @@ def main():
                 if topology == "remote-pair":
                     boot_remote_pair(qemu, firmware, kernel, env, work, dest, args.accel)
                     summary[topology] = validate_remote_pair(dest)
+                    if args.remote_audio:
+                        summary[topology]["audio"] = validate_remote_audio(dest)
                     print(f"{topology} virtual KMS passed", flush=True)
                     continue
                 boot(qemu, firmware, kernel, env, work, dest, topology, args.accel, cirrus_rom)

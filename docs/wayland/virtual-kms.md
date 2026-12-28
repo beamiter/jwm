@@ -123,6 +123,16 @@ done
   the staged contents. A second application rejects the same offer and
   must see cancellation without a drop.
 
+Add `--remote-audio` to `--topology remote-pair` to include sound. Install
+`pulseaudio` and `pulseaudio-utils` in the build environment for this test.
+Each guest runs a private PulseAudio server with only a null sink and its
+monitor. The host plays a deterministic 24 kHz mono test pattern. The viewer
+must receive at least 100 matching 20 ms blocks, then silence after local
+revocation. In the next session the viewer requests sound again and the
+host does not grant it. The output must stay silent while file drops still
+work. The runner checks that neither JWM sound stream remains open and
+records the sample counts in `summary.json`. No host sound server is used.
+
 These tests provide software-rendered KMS evidence. They do not exercise
 a physical GPU, real Wi-Fi, the public relay or an actual phone browser.
 

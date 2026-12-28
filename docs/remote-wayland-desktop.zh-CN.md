@@ -75,6 +75,21 @@ jwm-remote connect 127.0.0.1:48221 \
 控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。
 桌面密钥和中继访问密钥必须分开。
 
+## 听到被控电脑的声音
+
+共享声音会传出默认输出设备上其他应用的声音，包括通话。即使只共享一块屏幕
+或一个区域，声音也来自整个默认输出。JWM 不会切换到麦克风录音。
+
+- 被控端在 **Customize…** 中开启 **System sound**，再用实体键盘确认。
+- 控制端选中直连或中继设备，按 **F2**，选 **Connect with options… → Sound**。
+  这次选择只在本次连接有效。
+- 用命令行时，在前面的桌面共享命令中给 `host` 加 `--allow-audio`，
+  给 `connect` 加 `--audio`。双方都开启后，首帧显示并确认才开始传送声音。
+
+两端需要 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务。被控端使用
+`parec`，控制端使用 `paplay`。看到 `desktop did not allow system sound`
+时，检查被控端本次共享是否允许声音。停止共享后再次连接需要重新授权。
+
 ## 通过 SSH 请求对方的 Wayland 桌面
 
 在添加连接时选 **SSH · Wayland**，或者使用以下命令。两端都要安装兼容的

@@ -1,12 +1,21 @@
 # Two private KMS guests share a single socketpair NIC. There is no
 # forwarding, host interface or default route on either side.
 [ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+: "${dual:?missing guest role}" "${wm:?missing compositor PID}"
 if $dual; then
     ip addr add 192.0.2.1/30 dev eth0
 else
     ip addr add 192.0.2.2/30 dev eth0
 fi
 ip link set eth0 up
+host_audio=
+viewer_audio=
+if [ -f /remote-audio ]; then
+    # shellcheck source=scripts/virtual-kms/remote-audio
+    . /remote-audio
+    host_audio=--allow-audio
+    viewer_audio=--audio
+fi
 wait_paste() {
     i=0
     until [ "$(timeout 2 wl-paste -n -t text/plain 2>/dev/null || true)" = "$1" ]; do
@@ -23,7 +32,7 @@ if $dual; then
     step move
     jwm-remote host --wayland-desktop --once --monitor Virtual-1 --share-all-monitors --max-width 512 \
         --listen 192.0.2.1:45266 --allow-lan --key-file /root/test.key --allow-input --allow-clipboard \
-        >/host.log 2>&1 &
+        $host_audio >/host.log 2>&1 &
     host=$!
     wait_log /host.log 'confirm desktop sharing' "$host"
     sleep .5
@@ -44,6 +53,7 @@ if $dual; then
     step pair_menu_sync
     step pair_switches
     wait_log /pair-events ' 46 Value(Released)' "$probe"
+    if [ -n "$host_audio" ]; then wait_log /host.log 'sending desktop sound' "$host"; fi
     report pair_events cat /pair-events
     step remote_revoke
     wait_exit "$host"
@@ -56,7 +66,8 @@ else
     jwm-remote doctor --key-file /root/test.key >/doctor.log
     grep -q 'selected viewer: wayland-desktop' /doctor.log
     JWM_REMOTE_READ_AHEAD=1 jwm-remote connect 192.0.2.1:45266 \
-        --stats-json --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
+        --stats-json --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key \
+        $viewer_audio >/viewer.log 2>&1 &
     viewer=$!
     wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
     wait_title Virtual-1 "Click to control"
@@ -134,6 +145,7 @@ else
     step pair_switches
     wait_exit "$viewer"
 fi
+if [ -n "$viewer_audio" ]; then audio_after_revoke; fi
 # Only a separate, fixed whole-desktop share can receive native file drops.
 # The first application reads the staged copy. The second declines the offer.
 if $dual; then
@@ -169,7 +181,7 @@ if $dual; then
 else
     step pair_drop_listen
     jwm-remote connect 192.0.2.1:45266 --scaling cpu --clipboard --grab-input --seamless-input=click \
-        --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
+        --key-file /root/test.key --jpeg $viewer_audio >/viewer.log 2>&1 &
     viewer=$!
     wait_title Control 'Drag files to host'
     printf 'Wayland drop fixture\n' >/root/native-drag.txt
@@ -194,6 +206,7 @@ else
     kill "$source_pid"
     wait_exit "$source_pid"
 fi
+if [ -n "$viewer_audio" ]; then audio_after_denial; fi
 # Return trip in the same session. Stop over a local native target before
 # releasing and prove the host never reads a private or move-only source.
 if $dual; then

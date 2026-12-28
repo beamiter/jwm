@@ -62,6 +62,15 @@ elif [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
 elif [[ ${6:-} == remote-pair ]]; then
     cp -L "$binaries/jwm-remote" "$(guest_dependency /usr/bin/wl-copy)" "$(guest_dependency /usr/bin/wl-paste)" root/usr/bin/
     install -m 644 "$(dirname "$0")/remote" "$(dirname "$0")/remote-pair" root/
+    if [[ ${7:-} == --remote-audio ]]; then
+        cp -L /usr/bin/{pacat,pactl,paplay,parec,pulseaudio} root/usr/bin/
+        cp -L --parents /usr/lib/pulse-*/modules/{module-native-protocol-unix,module-null-sink}.so \
+            /usr/lib/x86_64-linux-gnu/pulseaudio/*.so root/
+        client_elf+=(root/usr/lib/pulse-*/modules/*.so)
+        printf '000102030405060708090a0b0c0d0e0f\n' >root/etc/machine-id
+        cc -O2 -Wall "$(dirname "$0")/remote-audio.c" -o root/usr/bin/remote-audio
+        install -m 644 "$(dirname "$0")/remote-audio" root/
+    fi
     # Only these two guests receive this one-use key in the private initrd.
     root/usr/bin/jwm-remote keygen --output root/root/test.key
 fi

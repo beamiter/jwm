@@ -1,0 +1,62 @@
+# Sourced by remote-pair in two disposable guests only. Neither guest
+# has a sound card. Use only a null output and its monitor on a private bus.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+: "${dual:?missing guest role}"
+export PULSE_SERVER=unix:/run/user/0/pulse-test
+pulseaudio -n --realtime=no --high-priority=no --use-pid-file=no --exit-idle-time=-1 \
+    --daemonize=no --disable-shm=yes --log-target=stderr \
+    --load="module-null-sink sink_name=test format=s16le rate=24000 channels=1" \
+    --load="module-native-protocol-unix socket=/run/user/0/pulse-test" \
+    </dev/null >/pulse.log 2>&1 &
+audio_server=$!
+i=0
+until pactl info >/dev/null 2>&1; do
+    i=$((i+1))
+    if [ "$i" -gt 80 ] || ! kill -0 "$audio_server"; then
+        tail /pulse.log
+        exit 1
+    fi
+    sleep .1
+done
+if $dual; then
+    remote-audio generate >/signal
+    pacat --playback --device=test --raw --format=s16le --rate=24000 --channels=1 \
+        --latency-msec=80 </signal >/sender.log 2>&1 &
+    audio_stream=$!
+    audio_role=source-outputs
+else
+    parec --device=test.monitor --raw --format=s16le --rate=24000 --channels=1 \
+        --latency-msec=55 >/received 2>/receiver.log &
+    audio_stream=$!
+    audio_role=sink-inputs
+fi
+
+audio_stopped() {
+    # The generator and recorder use the opposite roles. A lingering
+    # JWM monitor on the host or player on the viewer is a failure.
+    kill -0 "$audio_stream"
+    pactl list short "$audio_role" >/streams
+    [ ! -s /streams ] || { cat /streams; exit 1; }
+}
+
+audio_after_revoke() {
+    sleep .8
+    audio_stopped
+    if ! $dual; then
+        # Keep monitoring for the next, denied session.
+        report pair_audio remote-audio measure </received
+    fi
+}
+
+audio_after_denial() {
+    audio_stopped
+    if ! $dual; then
+        grep -q 'desktop did not allow system sound' /viewer.log
+        report pair_audio_denied remote-audio measure </received
+    fi
+    kill "$audio_stream"
+    wait_exit "$audio_stream"
+    kill "$audio_server"
+    wait_exit "$audio_server"
+    unset PULSE_SERVER
+}
