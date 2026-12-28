@@ -14,7 +14,7 @@
 //! Only keys bound on both sides at negotiation can be injected. New bindings
 //! on spare keys do not enlarge this set. Losing a shared key or changing its
 //! meaning ends the session. Physical modifier assignments must agree, too.
-//! Two stock XKB PC maps differ only in their synthetic modifier keys.
+//! Known XKB PC conventions differ in their synthetic modifier assignments.
 
 use super::RemoteResult;
 use sha2::{Digest, Sha256};
@@ -22,7 +22,9 @@ use std::fmt;
 use std::io;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt as _;
-use xkbcommon::xkb::keysyms::{KEY_Alt_L, KEY_F35, KEY_ISO_Level5_Shift, KEY_Mode_switch};
+use xkbcommon::xkb::keysyms::{
+    KEY_Alt_L, KEY_F35, KEY_Hyper_L, KEY_ISO_Level5_Shift, KEY_Mode_switch,
+};
 
 const KEY_DOMAIN: &[u8] = b"jwm-remote/v2/x11-core-key";
 const MODIFIER_DOMAIN: &[u8] = b"jwm-remote/v2/x11-modifiers";
@@ -43,10 +45,11 @@ const MIN_SHARED_KEYCODES: usize = 32;
 const SHOWN_DIFFERING_KEYCODES: usize = 8;
 const UNBOUND: [u8; KEY_DIGEST_LEN] = [0; KEY_DIGEST_LEN];
 
-// XKB's pc symbols use two fake keys for virtual-to-real modifier mapping.
+// XKB's pc symbols use synthetic keys for virtual-to-real modifier mapping.
 // In xkeyboard-config 2.35, <MDSW> is in Mod5 and <ALT> is unassigned.
-// In 2.41, <LVL5> is in Mod3 and <ALT> in Mod1. Match the complete maps,
-// including both physical Alt keys. Never infer a layout from a keycode alone.
+// In 2.41, <LVL5> is in Mod3 and <ALT> in Mod1. In 2.46, <HYPR> is
+// still defined but no longer belongs to Mod4 by default. Match the
+// complete modifier map and check every physical key separately.
 const PC_VIRTUAL_KEYS: [u8; 2] = [203, 204];
 const MODE_SWITCH_MAP: [[u8; 4]; 8] = [
     [50, 62, 0, 0],
@@ -68,6 +71,31 @@ const LEVEL_FIVE_MAP: [[u8; 4]; 8] = [
     [133, 134, 206, 207],
     [92, 0, 0, 0],
 ];
+
+const SEPARATE_HYPER_MAP: [[u8; 4]; 8] = {
+    let mut map = LEVEL_FIVE_MAP;
+    map[6] = [133, 134, 206, 0];
+    map
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcMap {
+    ModeSwitch,
+    LevelFive,
+    SeparateHyper,
+}
+
+impl PcMap {
+    // Only the original pair has a cached alternate wire convention.
+    fn alternate(self) -> Option<[u8; MODIFIER_DIGEST_LEN]> {
+        let other = match self {
+            Self::ModeSwitch => LEVEL_FIVE_MAP,
+            Self::LevelFive => MODE_SWITCH_MAP,
+            Self::SeparateHyper => return None,
+        };
+        Some(modifier_digest(4, other.as_flattened()))
+    }
+}
 
 /// One side's keymap, as compared during negotiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,35 +347,51 @@ impl KeymapTable {
         })
     }
 
-    fn other_pc_modifiers(&self) -> Option<[u8; MODIFIER_DIGEST_LEN]> {
+    fn virtual_hyper(&self) -> bool {
+        self.key(207) == Some(key_digest(&[NO_SYMBOL, KEY_Hyper_L]))
+    }
+
+    fn pc_map(&self) -> Option<PcMap> {
         if self.key(204) != Some(key_digest(&[NO_SYMBOL, KEY_Alt_L])) {
             return None;
         }
-        let (expected, other) = match self.key(203)? {
-            key if key == key_digest(&[KEY_Mode_switch]) => (MODE_SWITCH_MAP, LEVEL_FIVE_MAP),
-            key if key == key_digest(&[KEY_ISO_Level5_Shift]) => (LEVEL_FIVE_MAP, MODE_SWITCH_MAP),
-            _ => return None,
-        };
-        (self.modifiers == modifier_digest(4, expected.as_flattened()))
-            .then(|| modifier_digest(4, other.as_flattened()))
+        let matches = |map: &[[u8; 4]; 8]| self.modifiers == modifier_digest(4, map.as_flattened());
+        let key = self.key(203)?;
+        if key == key_digest(&[KEY_Mode_switch]) && matches(&MODE_SWITCH_MAP) {
+            Some(PcMap::ModeSwitch)
+        } else if key == key_digest(&[KEY_ISO_Level5_Shift]) {
+            if matches(&LEVEL_FIVE_MAP) {
+                Some(PcMap::LevelFive)
+            } else if matches(&SEPARATE_HYPER_MAP) && self.virtual_hyper() {
+                Some(PcMap::SeparateHyper)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     }
 
     /// Older hosts require an exact modifier digest. Offer the same physical
     /// keys in their convention, excluding the two virtual slots entirely.
     /// Keep the original table for local MappingNotify checks.
     pub(super) fn alternate_pc_offer(&self) -> Option<Self> {
-        let modifiers = self.other_pc_modifiers()?;
+        let modifiers = self.pc_map()?.alternate()?;
         let mut offer = self.clone();
         offer.modifiers = modifiers;
         for code in PC_VIRTUAL_KEYS {
             offer.keys[usize::from(code - self.min_keycode)] = UNBOUND;
+        }
+        if self.virtual_hyper() {
+            offer.keys[usize::from(207 - self.min_keycode)] = UNBOUND;
         }
         Some(offer)
     }
 
     pub(super) fn forwards_key(&self, code: u8) -> bool {
         self.key(code).is_some()
-            && !(PC_VIRTUAL_KEYS.contains(&code) && self.other_pc_modifiers().is_some())
+            && !((PC_VIRTUAL_KEYS.contains(&code) || (code == 207 && self.virtual_hyper()))
+                && self.pc_map().is_some())
     }
 
     // A cached offer for an older host has no virtual symbols. After a host
@@ -373,14 +417,19 @@ impl KeymapTable {
     /// Freeze the shared keycodes in the host's own modifier convention.
     /// Filtering and subsequent local checks both use this exact snapshot.
     pub(super) fn negotiate_host(&self, host: &Self) -> Result<Self, KeymapMatch> {
-        let viewer_pc = self.other_pc_modifiers();
-        let host_pc = host.other_pc_modifiers();
+        let viewer_pc = self.pc_map();
+        let host_pc = host.pc_map();
         let different_modifiers = self.modifiers != host.modifiers;
-        if different_modifiers
-            && (host_pc != Some(self.modifiers)
-                || (viewer_pc != Some(host.modifiers) && !self.omits_pc_virtuals()))
-        {
-            return Err(KeymapMatch::ModifiersDiffer);
+        let both_hyper = self.virtual_hyper() && host.virtual_hyper();
+        if different_modifiers {
+            let hyper_changed = [viewer_pc, host_pc].contains(&Some(PcMap::SeparateHyper));
+            let known_pair =
+                viewer_pc.is_some() && host_pc.is_some() && (!hyper_changed || both_hyper);
+            let cached_offer = host_pc.and_then(PcMap::alternate) == Some(self.modifiers)
+                && self.omits_pc_virtuals();
+            if !known_pair && !cached_offer {
+                return Err(KeymapMatch::ModifiersDiffer);
+            }
         }
         let pc_map = viewer_pc.is_some() || host_pc.is_some();
         let mut verified = host.clone();
@@ -390,7 +439,8 @@ impl KeymapTable {
             if *key == UNBOUND {
                 continue;
             }
-            let virtual_key = pc_map && PC_VIRTUAL_KEYS.contains(&keycode);
+            let virtual_key =
+                pc_map && (PC_VIRTUAL_KEYS.contains(&keycode) || (keycode == 207 && both_hyper));
             match self.key(keycode) {
                 None => *key = UNBOUND,
                 Some(mine) if mine != *key && !(virtual_key && different_modifiers) => {
@@ -547,7 +597,10 @@ mod tests {
         for code in [9, 37, 38, 50, 64, 108, 133] {
             assert!(verified.forwards_key(code));
         }
-        assert!(!verified.forwards_key(203));
+        for code in [203, 204, 207] {
+            assert!(!verified.forwards_key(code));
+            assert!(!us.forwards_key(code));
+        }
         let de = map("de");
         assert_ne!(us.key(29), de.key(29)); // Y and Z are exchanged.
         assert_ne!(core.compare(&de), KeymapMatch::Compatible);
@@ -729,6 +782,45 @@ mod tests {
             &[NO_SYMBOL, KEY_Alt_L, NO_SYMBOL, KEY_Alt_L],
         );
         KeymapTable::from_core(8, 248, 7, &keys, 4, map.as_flattened())
+    }
+
+    #[test]
+    fn pc_hyper_outside_mod4_keeps_real_keys_strict_and_disables_all_three_virtuals() {
+        let mut recent = pc_table(true);
+        recent.modifiers = modifier_digest(4, SEPARATE_HYPER_MAP.as_flattened());
+        recent.keys[207 - 8] = key_digest(&[NO_SYMBOL, KEY_Hyper_L]);
+        assert!(recent.alternate_pc_offer().is_none());
+        for mut other in [recent.clone(), pc_table(true), pc_table(false)] {
+            other.keys[207 - 8] = recent.keys[207 - 8];
+            for (a, b) in [(&recent, &other), (&other, &recent)] {
+                let verified = a.negotiate_host(b).unwrap();
+                assert!(b.still_covers(&verified));
+                for code in [203, 204, 207] {
+                    assert!(!a.forwards_key(code));
+                    assert!(!verified.forwards_key(code));
+                }
+                for code in [38, 64, 108, 133] {
+                    assert!(verified.forwards_key(code));
+                }
+            }
+            other.keys[64 - 8] = key_digest(&[KEY_Alt_L]);
+            assert_eq!(recent.compare(&other), KeymapMatch::KeysDiffer(vec![64]));
+        }
+        for code in [203, 204, 207] {
+            let mut custom = recent.clone();
+            custom.keys[code - 8] = key_digest(&[SHIFT_L]);
+            assert!(custom.pc_map().is_none());
+            assert!(custom.forwards_key(code as u8));
+            assert_eq!(
+                recent.compare(&custom),
+                KeymapMatch::KeysDiffer(vec![code as u8])
+            );
+        }
+        let mut changed = recent.clone();
+        let mut physical = SEPARATE_HYPER_MAP;
+        physical[6][1] = 135;
+        changed.modifiers = modifier_digest(4, physical.as_flattened());
+        assert_eq!(recent.compare(&changed), KeymapMatch::ModifiersDiffer);
     }
 
     #[test]

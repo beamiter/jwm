@@ -1771,17 +1771,17 @@ The host records the keycodes bound on both machines when the session
 starts. It accepts input only for those keys. At least 32 shared keys
 must remain after excluding synthetic PC modifiers.
 
-Physical modifier assignments must match exactly. Two stock PC maps, as
-shipped in xkeyboard-config 2.35 and 2.41, differ in how XKB represents
-virtual modifiers at keycodes 203 and 204. JWM recognizes this pair by the
-complete modifier maps and the symbols in both slots. It never forwards
-those synthetic keys on these maps. Remapped letters or physical modifiers
-still disable the keyboard.
+Physical modifier assignments must match exactly. Stock PC maps in
+xkeyboard-config 2.35 and 2.41 differ at virtual keycodes 203 and 204.
+Version 2.46 also separates the synthetic Hyper key at 207 from Mod4.
+JWM checks the complete modifier map and the symbols in the virtual slots
+before excluding these keys from forwarding. Different real key bindings,
+including a change to a shifted Alt symbol, still disable the keyboard.
 
 An older host checks the original modifier map byte for byte. If the first
 connection is pointer-only, close the viewer and connect again. For a known
-PC map the viewer tries the other convention on that next connection, with
-both synthetic keys omitted. It remembers the choice per destination in
+PC map from the original pair the viewer tries the other convention on
+that next connection, with synthetic keys omitted. It remembers the choice per destination in
 `$XDG_STATE_HOME/jwm/remote-peers/x11-pc-compat.json` and clears it if that
 check also fails. The viewer updates this preference only after displaying
 the first frame. An eligible transport retry keeps the original choice
