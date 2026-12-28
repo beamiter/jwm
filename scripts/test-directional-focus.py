@@ -73,13 +73,18 @@ class DirectionalFocus(support.MonitorSwap):
         self.assertEqual([m['num'] for m in self.query('get_monitors') if m['focused']],
                          [self.left])
 
-    def direction(self, transport, direction, *, swap=False):
+    def direction(self, transport, direction, *, action='focus_direction'):
         if transport == 'keyboard':
-            prefix = 'Super_L+Shift_L+' if swap else 'Super_L+'
+            prefix = {
+                'focus_direction': 'Super_L+',
+                'swap_direction': 'Super_L+Shift_L+',
+                'focus_monitor_direction': 'Super_L+Control_L+',
+                'send_monitor_direction': 'Super_L+Control_L+Shift_L+',
+            }[action]
             self.xdo('key', '--clearmodifiers', prefix + direction.capitalize())
         else:
             reply = subprocess.run([
-                str(self.tool), 'msg', 'swap_direction' if swap else 'focus_direction', '--args',
+                str(self.tool), 'msg', action, '--args',
                 json.dumps({'direction': direction})], env=self.env,
                 capture_output=True, text=True, timeout=5)
             self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
@@ -97,6 +102,47 @@ class DirectionalFocus(support.MonitorSwap):
     def columns(self):
         return next(m['columns'] for m in self.query('get_scrolling')['monitors']
                     if m['monitor'] == self.left)
+
+    def test_physical_monitor_focus_and_send(self):
+        screens = sorted(self.query('get_monitors'), key=lambda m: m['x'])
+        self.left, right = [m['num'] for m in screens]
+
+        def active():
+            return next(m['num'] for m in self.query('get_monitors') if m['focused'])
+
+        # The pointer crossing can itself change focus. A physical Left
+        # request remains on the left monitor even if it arrived first.
+        self.xdo('mousemove', '0', '0')
+        self.command('focus_monitor_direction', {'direction': 'left'})
+        self.wait(lambda: active() == self.left)
+        self.command('view', {'tag': 1})
+        anchor = self.terminal('Monitor anchor')
+        moving = self.terminal('Monitor moving')
+        self.command('focusmon', {'value': 1})
+        self.command('view', {'tag': 4})
+        self.wait(lambda: next(m['active_tags'] for m in self.query('get_monitors')
+                               if m['num'] == right) == 4)
+
+        for transport in ['keyboard', 'ipc']:
+            # Start empty, then send the selected window without following it.
+            self.direction(transport, 'left', action='focus_monitor_direction')
+            self.wait(lambda: active() == self.left)
+            self.focus(moving)
+            self.direction(transport, 'left', action='send_monitor_direction')
+            self.assert_focus(moving)
+            self.direction(transport, 'right', action='send_monitor_direction')
+            self.wait(lambda: self.windows()[moving]['monitor'] == right)
+            self.assert_focus(anchor)
+            self.assertEqual(self.windows()[moving]['tags'], 4)
+            self.direction(transport, 'right', action='focus_monitor_direction')
+            self.wait(lambda: active() == right and self.focused_window() == moving)
+            self.direction(transport, 'right', action='focus_monitor_direction')
+            self.direction(transport, 'left', action='send_monitor_direction')
+            self.wait(lambda: self.windows()[moving]['monitor'] == self.left)
+            self.assertEqual(self.windows()[moving]['tags'], 1)
+            self.assertEqual(active(), right)
+            self.assertEqual([m['active_tags'] for m in sorted(
+                self.query('get_monitors'), key=lambda m: m['x'])], [1, 4])
 
     def test_grid_directions_boundaries_scope_and_existing_scrolling_navigation(self):
         monitors = sorted(self.query('get_monitors'), key=lambda m: m['x'])
@@ -141,13 +187,13 @@ class DirectionalFocus(support.MonitorSwap):
             for direction, peer, back in [('right', top_right, 'left'),
                                           ('down', bottom_left, 'up')]:
                 exchanged = {**geometry, top_left: geometry[peer], peer: geometry[top_left]}
-                self.direction(transport, direction, swap=True)
+                self.direction(transport, direction, action='swap_direction')
                 self.wait(lambda: {w: self.geometry(w) for w in windows} == exchanged)
                 self.assert_focus(top_left)
-                self.direction(transport, direction, swap=True)
+                self.direction(transport, direction, action='swap_direction')
                 self.assert_focus(top_left)
                 self.assertEqual({w: self.geometry(w) for w in windows}, exchanged)
-                self.direction(transport, back, swap=True)
+                self.direction(transport, back, action='swap_direction')
                 self.wait(lambda: {w: self.geometry(w) for w in windows} == geometry)
                 self.assert_focus(top_left)
         state = self.windows()
@@ -181,15 +227,15 @@ class DirectionalFocus(support.MonitorSwap):
         original = strip()
         for transport in ['keyboard', 'ipc']:
             self.focus(first)
-            self.direction(transport, 'down', swap=True)
+            self.direction(transport, 'down', action='swap_direction')
             self.wait(lambda: strip() == [[second, first], *original[1:]])
             self.assert_focus(first)
-            self.direction(transport, 'up', swap=True)
+            self.direction(transport, 'up', action='swap_direction')
             self.wait(lambda: strip() == original)
-            self.direction(transport, 'right', swap=True)
+            self.direction(transport, 'right', action='swap_direction')
             self.wait(lambda: strip() == [[original[1][0], second], [first], *original[2:]])
             self.assert_focus(first)
-            self.direction(transport, 'left', swap=True)
+            self.direction(transport, 'left', action='swap_direction')
             self.wait(lambda: strip() == original)
             self.assert_focus(first)
         self.cases([

@@ -208,6 +208,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "floating",
         "focus_direction",
         "focus_mon",
+        "focus_monitor_direction",
         "focus_none",
         "focus_stack",
         "focus_tab",
@@ -285,6 +286,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "scrolling_focus_window",
         "scrolling_move_column",
         "scrolling_toggle_attach_mode",
+        "send_monitor_direction",
         "session",
         "session_menu",
         "set_cfact",
@@ -1578,6 +1580,16 @@ pub struct TreeNode {
 // ---------------------------------------------------------------------------
 
 pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEnum), String> {
+    let directional = |action: WMFuncType| -> Result<_, String> {
+        if args.as_object().is_some_and(|fields| fields.len() != 1) {
+            return Err(format!("{name} requires exactly one direction"));
+        }
+        let direction = scalar_arg_value(args, &["direction", "value", "v"], "a direction")?
+            .and_then(Value::as_str)
+            .and_then(crate::core::directional_focus::Direction::parse)
+            .ok_or_else(|| format!("{name} requires left, right, up or down"))?;
+        Ok((action, WMArgEnum::StringVec(vec![direction.name().into()])))
+    };
     match name {
         "eva_toggle" => Ok((Jwm::eva_toggle as WMFuncType, WMArgEnum::Int(0))),
         "eva_wake_toggle" => Ok((Jwm::eva_wake_toggle as WMFuncType, WMArgEnum::Int(0))),
@@ -1585,23 +1597,10 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
         "focusstack" | "focus_stack" => {
             Ok((Jwm::focusstack as WMFuncType, parse_int_arg(args, 1)?))
         }
-        "focus_direction" | "swap_direction" => {
-            if args.as_object().is_some_and(|fields| fields.len() != 1) {
-                return Err(format!("{name} requires exactly one direction"));
-            }
-            let direction = scalar_arg_value(args, &["direction", "value", "v"], "a direction")?
-                .and_then(Value::as_str)
-                .and_then(crate::core::directional_focus::Direction::parse)
-                .ok_or_else(|| format!("{name} requires left, right, up or down"))?;
-            Ok((
-                if name == "focus_direction" {
-                    Jwm::focus_direction
-                } else {
-                    Jwm::swap_direction
-                },
-                WMArgEnum::StringVec(vec![direction.name().into()]),
-            ))
-        }
+        "focus_direction" => directional(Jwm::focus_direction),
+        "swap_direction" => directional(Jwm::swap_direction),
+        "focus_monitor_direction" => directional(Jwm::focus_monitor_direction),
+        "send_monitor_direction" => directional(Jwm::send_monitor_direction),
         "app_launcher" | "launcher" => Ok((Jwm::app_launcher as WMFuncType, WMArgEnum::Int(0))),
         "restore_preview" => Ok((Jwm::restore_preview as WMFuncType, WMArgEnum::Int(0))),
         "toggle_expose" => Ok((Jwm::toggle_expose as WMFuncType, WMArgEnum::Int(0))),
@@ -3315,24 +3314,33 @@ mod tests {
 
     #[test]
     fn directional_focus_requires_one_cardinal_direction() {
+        let actions = [
+            ("focus_direction", Jwm::focus_direction as WMFuncType),
+            ("swap_direction", Jwm::swap_direction as WMFuncType),
+            (
+                "focus_monitor_direction",
+                Jwm::focus_monitor_direction as WMFuncType,
+            ),
+            (
+                "send_monitor_direction",
+                Jwm::send_monitor_direction as WMFuncType,
+            ),
+        ];
+        let capabilities = ipc_capabilities();
+        for (name, _) in actions {
+            assert!(capabilities.commands.iter().any(|s| s == name));
+        }
         for (args, direction) in [
             (serde_json::json!("LEFT"), "left"),
             (serde_json::json!({"direction":"right"}), "right"),
             (serde_json::json!({"value":"Up"}), "up"),
             (serde_json::json!({"v":"down"}), "down"),
         ] {
-            let (action, arg) = dispatch_command("focus_direction", &args).unwrap();
-            assert!(std::ptr::fn_addr_eq(
-                action,
-                Jwm::focus_direction as WMFuncType
-            ));
-            assert_eq!(arg, WMArgEnum::StringVec(vec![direction.to_string()]));
-            let (swap, swap_arg) = dispatch_command("swap_direction", &args).unwrap();
-            assert!(std::ptr::fn_addr_eq(
-                swap,
-                Jwm::swap_direction as WMFuncType
-            ));
-            assert_eq!(swap_arg, arg);
+            for (name, expected) in actions {
+                let (action, arg) = dispatch_command(name, &args).unwrap();
+                assert!(std::ptr::fn_addr_eq(action, expected));
+                assert_eq!(arg, WMArgEnum::StringVec(vec![direction.to_string()]));
+            }
         }
         for invalid in [
             serde_json::json!(null),
@@ -3343,21 +3351,10 @@ mod tests {
             serde_json::json!(["left"]),
             serde_json::json!({"direction": "top-left"}),
         ] {
-            assert!(dispatch_command("focus_direction", &invalid).is_err());
-            assert!(dispatch_command("swap_direction", &invalid).is_err());
+            for (name, _) in actions {
+                assert!(dispatch_command(name, &invalid).is_err());
+            }
         }
-        assert!(
-            ipc_capabilities()
-                .commands
-                .iter()
-                .any(|name| name == "swap_direction")
-        );
-        assert!(
-            ipc_capabilities()
-                .commands
-                .iter()
-                .any(|name| name == "focus_direction")
-        );
     }
 
     #[test]

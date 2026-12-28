@@ -550,7 +550,7 @@ enum Commands {
                       togglesticky, togglepip, togglescratchpad, toggle_spawn_placement, movestack\n  \
                       布局: setmfact, setcfact, incnmaster, setlayout, cyclelayout, togglebar\n  \
                       标签: view, tag, toggleview, toggletag, loopview\n  \
-                      显示器: focusmon, tagmon\n  \
+                      显示器: focusmon, tagmon, focus_monitor_direction, send_monitor_direction\n  \
                       其他: spawn, quit, restart, reload_config, set_config, set_config_batch, command_batch\n  \
                       录屏: start_recording, set_recording_region, stop_recording, get_recording_status, toggle_recording, adjust_recording_region\n  \
                       录音: start_audio_recording, stop_audio_recording, get_audio_recording_status, toggle_audio_recording\n  \

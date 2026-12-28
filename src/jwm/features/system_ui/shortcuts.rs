@@ -25,6 +25,8 @@ impl ShortcutScope {
             | "tagmon_to_tag"
             | "focusmon"
             | "focusmon_tag"
+            | "focus_monitor_direction"
+            | "send_monitor_direction"
             | "swapmon"
             | "swap_monitors"
             | "loopview"
@@ -201,6 +203,14 @@ impl ShortcutRow {
             "swap_direction right" => "Swap with tile to the right".to_owned(),
             "swap_direction up" => "Swap with tile above".to_owned(),
             "swap_direction down" => "Swap with tile below".to_owned(),
+            "focus_monitor_direction left" => "Focus monitor to the left".to_owned(),
+            "focus_monitor_direction right" => "Focus monitor to the right".to_owned(),
+            "focus_monitor_direction up" => "Focus monitor above".to_owned(),
+            "focus_monitor_direction down" => "Focus monitor below".to_owned(),
+            "send_monitor_direction left" => "Send window to monitor on the left".to_owned(),
+            "send_monitor_direction right" => "Send window to monitor on the right".to_owned(),
+            "send_monitor_direction up" => "Send window to monitor above".to_owned(),
+            "send_monitor_direction down" => "Send window to monitor below".to_owned(),
             "loopview" => "Cycle workspaces".to_owned(),
             "setgaps" => "Adjust window gaps".to_owned(),
             "togglescratchpad" => "Toggle scratchpad".to_owned(),
@@ -302,6 +312,14 @@ fn aliases(action: &str) -> &'static str {
         "swap_direction right" => "swap right 向右交换平铺窗口",
         "swap_direction up" => "swap up 向上交换平铺窗口",
         "swap_direction down" => "swap down 向下交换平铺窗口",
+        "focus_monitor_direction left" => "focus screen left 切换到左侧显示器 左屏",
+        "focus_monitor_direction right" => "focus screen right 切换到右侧显示器 右屏",
+        "focus_monitor_direction up" => "focus screen up 切换到上方显示器 上屏",
+        "focus_monitor_direction down" => "focus screen down 切换到下方显示器 下屏",
+        "send_monitor_direction left" => "move screen left 移动窗口到左侧显示器 左屏",
+        "send_monitor_direction right" => "move screen right 移动窗口到右侧显示器 右屏",
+        "send_monitor_direction up" => "move screen up 移动窗口到上方显示器 上屏",
+        "send_monitor_direction down" => "move screen down 移动窗口到下方显示器 下屏",
         "toggle_tags_overview" => "工作区 桌面 查找窗口 聚焦窗口 find window focus",
         "toggle_expose" => "窗口 总览",
         "wallpaper_picker" => "壁纸",
@@ -506,6 +524,26 @@ mod tests {
             action: action.to_string(),
             scope: ShortcutScope::for_binding(action),
         }
+    }
+
+    #[test]
+    fn monitor_direction_actions_are_searchable_in_workspaces() {
+        let rows = [
+            row("Mod4+Control+Left", "focus_monitor_direction left"),
+            row("Mod4+Control+Shift+Right", "send_monitor_direction right"),
+        ];
+        for action in ["focus_monitor_direction", "send_monitor_direction"] {
+            assert_eq!(
+                ShortcutScope::for_binding(action),
+                ShortcutScope::Workspaces
+            );
+        }
+        assert_eq!(search(&rows, "切换到左侧显示器"), vec![0]);
+        assert_eq!(search(&rows, "移动窗口到右侧显示器"), vec![1]);
+        assert_eq!(
+            rows[1].display().action,
+            "Send window to monitor on the right"
+        );
     }
 
     #[test]

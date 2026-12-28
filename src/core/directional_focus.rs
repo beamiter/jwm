@@ -1,4 +1,4 @@
-//! One-pass directional navigation over visible window rectangles.
+//! One-pass directional navigation over visible windows and physical outputs.
 use super::types::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,15 +26,19 @@ impl Direction {
     }
 
     /// Rotate the requested direction onto the positive first axis. Clip
-    /// before measuring centers, so a parked or offscreen window cannot win.
-    fn project(self, frame: Rect, screen: Rect) -> Option<[i64; 4]> {
-        let axis = |a: i32, size: i32, origin: i32, extent: i32| {
-            let lo = i64::from(a.max(origin));
-            let hi = (i64::from(a) + i64::from(size)).min(i64::from(origin) + i64::from(extent));
+    /// windows before measuring centers. Outputs use full desktop coordinates.
+    fn project(self, frame: Rect, clip: Option<Rect>) -> Option<[i64; 4]> {
+        let axis = |a: i32, size: i32, limit: Option<(i32, i32)>| {
+            let mut lo = i64::from(a);
+            let mut hi = lo + i64::from(size);
+            if let Some((start, extent)) = limit {
+                lo = lo.max(i64::from(start));
+                hi = hi.min(i64::from(start) + i64::from(extent));
+            }
             (hi > lo).then_some((lo, hi))
         };
-        let (x, right) = axis(frame.x, frame.w, screen.x, screen.w)?;
-        let (y, bottom) = axis(frame.y, frame.h, screen.y, screen.h)?;
+        let (x, right) = axis(frame.x, frame.w, clip.map(|r| (r.x, r.w)))?;
+        let (y, bottom) = axis(frame.y, frame.h, clip.map(|r| (r.y, r.h)))?;
         Some(match self {
             Self::Right => [x, right, y, bottom],
             Self::Left => [-right, -x, y, bottom],
@@ -51,10 +55,33 @@ impl Direction {
         origin: Rect,
         candidates: impl Iterator<Item = (K, Rect)>,
     ) -> Option<K> {
-        let [near, far, low, high] = self.project(origin, screen)?;
+        self.nearest(Some(screen), origin, candidates)
+    }
+
+    pub(crate) fn monitor_neighbor<K>(
+        self,
+        origin: Rect,
+        candidates: impl Iterator<Item = (K, Rect)>,
+    ) -> Option<K> {
+        self.nearest(None, origin, candidates)
+    }
+
+    fn nearest<K>(
+        self,
+        clip: Option<Rect>,
+        origin: Rect,
+        candidates: impl Iterator<Item = (K, Rect)>,
+    ) -> Option<K> {
+        let [near, far, low, high] = self.project(origin, clip)?;
         candidates
             .filter_map(|(key, frame)| {
-                let [a, b, c, d] = self.project(frame, screen)?;
+                let [a, b, c, d] = self.project(frame, clip)?;
+                // A screen must lie beyond the requested edge. With mixed
+                // resolutions the screen to the right can also have a lower
+                // center, but it should never steal a Down key.
+                if clip.is_none() && a < far {
+                    return None;
+                }
                 // Doubled centers preserve half pixels. Ignore ties so that
                 // monocle windows at identical positions don't cycle.
                 let forward = a + b - near - far;
@@ -74,6 +101,43 @@ impl Direction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_directions_use_edges_and_skip_mirrors_and_invalid_extents() {
+        let origin = Rect::new(-1920, -100, 1920, 1080);
+        let outputs = [
+            (0, origin),
+            (1, Rect::new(0, 980, 1280, 720)),
+            (2, Rect::new(100, 0, 2560, 1440)),
+            (3, Rect::new(-3840, -120, 1920, 1080)),
+            (4, Rect::new(-1920, -1100, 1280, 1000)),
+            (5, Rect::new(-800, 1000, 800, 600)),
+            (6, Rect::new(0, 60, 0, 100)),
+        ];
+        for (direction, expected) in [
+            (Direction::Right, 2),
+            (Direction::Left, 3),
+            (Direction::Up, 4),
+            (Direction::Down, 5),
+        ] {
+            assert_eq!(
+                direction.monitor_neighbor(origin, outputs.into_iter()),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            Direction::Down.monitor_neighbor(origin, [outputs[2]].into_iter()),
+            None
+        );
+        assert_eq!(
+            Direction::Right.monitor_neighbor(origin, [outputs[1]].into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            Direction::Left.monitor_neighbor(outputs[3].1, outputs.into_iter()),
+            None
+        );
+    }
 
     #[test]
     fn aligned_windows_win_over_diagonals_and_never_wrap() {

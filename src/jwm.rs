@@ -1188,6 +1188,10 @@ impl Jwm {
             "focus_direction"
         } else if eq!(Jwm::swap_direction) {
             "swap_direction"
+        } else if eq!(Jwm::focus_monitor_direction) {
+            "focus_monitor_direction"
+        } else if eq!(Jwm::send_monitor_direction) {
+            "send_monitor_direction"
         } else if eq!(Jwm::focusmon) {
             "focusmon"
         } else if eq!(Jwm::focusmon_tag) {
@@ -3170,7 +3174,11 @@ fn keybinding_action_desc(function: &str, argument: &crate::config::ArgumentConf
             }
             _ => "setmfact".to_string(),
         },
-        "snap_window" | "focus_direction" | "swap_direction" => match argument {
+        "snap_window"
+        | "focus_direction"
+        | "swap_direction"
+        | "focus_monitor_direction"
+        | "send_monitor_direction" => match argument {
             crate::config::ArgumentConfig::String(direction)
                 if direction.len() <= 20
                     && direction

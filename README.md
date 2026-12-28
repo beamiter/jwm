@@ -770,6 +770,8 @@ The default modifier is Alt (`Mod1`). Useful built-in bindings include:
 | Alt+J / K | Next / previous window; within-column focus in scrolling |
 | Super+Left / Right / Up / Down | [Focus a window in that direction](docs/keyboard-shortcuts.md#directional-window-focus) on the same monitor |
 | Super+Shift+Left / Right / Up / Down | [Exchange the focused tile](docs/keyboard-shortcuts.md#exchange-two-tiles) with its neighbour and keep keyboard focus |
+| Super+Ctrl+Arrow | [Focus the monitor](docs/keyboard-shortcuts.md#navigate-between-monitors) in that physical direction |
+| Super+Ctrl+Shift+Arrow | Send the selected window to that monitor and keep focus on the source screen |
 | Alt+Left / Right | Focus the left / right column in scrolling (no-op in other layouts) |
 | Alt+Shift+Left / Alt+Shift+Right | Snap the focused floating window to that half of its monitor's work area |
 | Alt+Shift+Up | Toggle maximize of the focused floating window (fills the work area; press again to restore) |

@@ -81,6 +81,32 @@ example, the IPC equivalent of **Super+Shift+Down** is
 jwm-tool msg swap_direction --args '{"direction":"down"}'
 ```
 
+## Navigate between monitors
+
+Press **Super+Ctrl+Left**, **Right**, **Up** or **Down** to focus a
+neighbouring display. Hold **Shift** as well to send the selected window
+there and keep keyboard focus on the original display. The window takes
+the destination's active tags. Both displays keep their current views.
+Sticky windows stay where they are.
+
+The direction follows the live screen arrangement, including a display
+above the main screen or to its left. A candidate must start beyond the
+requested edge. JWM prefers screens that overlap the same row or column,
+then the shortest gap. It skips locked screens and stops at the edge.
+You can switch to or from an empty workspace. The existing `focusmon`
+and `tagmon` commands still cycle through monitors in their configured order.
+
+The IPC commands use the same four directions. For example, to send the
+selected window to the screen above you and then focus that screen, run
+
+```sh
+jwm-tool msg send_monitor_direction --args '{"direction":"up"}'
+jwm-tool msg focus_monitor_direction --args '{"direction":"up"}'
+```
+
+Custom keybindings and chord leaders take priority. Binding one of these
+actions yourself replaces just its group of four default shortcuts.
+
 ## Browse shortcut groups
 
 Click **Windows**, **Workspaces**, **Layouts**, **Apps**, **System** or

@@ -2834,6 +2834,15 @@ impl Config {
         Self::directional_keys("swap_direction", &["Mod4", "Shift"])
     }
 
+    fn monitor_direction_keys() -> impl Iterator<Item = KeyConfig> {
+        Self::directional_keys("focus_monitor_direction", &["Mod4", "Control"])
+            .into_iter()
+            .chain(Self::directional_keys(
+                "send_monitor_direction",
+                &["Mod4", "Control", "Shift"],
+            ))
+    }
+
     fn default_monitor_swap_keys() -> [KeyConfig; 2] {
         [("comma", -1), ("period", 1)].map(|(key, direction)| KeyConfig {
             modifier: vec!["Mod1".into(), "Control".into(), "Shift".into()],
@@ -3538,6 +3547,7 @@ impl Config {
         keys.extend(Self::default_monitor_swap_keys());
         keys.extend(Self::default_directional_focus_keys());
         keys.extend(Self::default_directional_swap_keys());
+        keys.extend(Self::monitor_direction_keys());
         keys.extend((1..=9).map(|tag| KeyConfig {
             modifier: vec!["Mod1".into(), "Shift".into()],
             key: format!("F{tag}"),
@@ -4453,6 +4463,7 @@ impl Config {
             .chain(self.monitor_swap_fallback_keys())
             .chain(self.available_fallback_keys(Self::default_directional_focus_keys()))
             .chain(self.available_fallback_keys(Self::default_directional_swap_keys()))
+            .chain(self.available_fallback_keys(Self::monitor_direction_keys()))
             .chain(self.eva_toggle_fallback_keys())
             .chain(self.eva_wake_toggle_fallback_keys())
             .chain(self.desktop_shell_mode_fallback_keys())
@@ -4594,6 +4605,8 @@ impl Config {
             "focusstack" => Some(Jwm::focusstack),
             "focus_direction" => Some(Jwm::focus_direction),
             "swap_direction" => Some(Jwm::swap_direction),
+            "focus_monitor_direction" => Some(Jwm::focus_monitor_direction),
+            "send_monitor_direction" => Some(Jwm::send_monitor_direction),
             "focusmon" => Some(Jwm::focusmon),
             "focusmon_tag" => Some(Jwm::focusmon_tag),
             "take_screenshot" => Some(Jwm::take_screenshot),
@@ -4848,7 +4861,10 @@ impl Config {
     fn binding_argument_type_is_valid(function: &str, argument: &ArgumentConfig) -> bool {
         match function {
             "incnmaster" | "focusstack" => matches!(argument, ArgumentConfig::Int(_)),
-            "focus_direction" | "swap_direction" => matches!(argument, ArgumentConfig::String(name)
+            "focus_direction"
+            | "swap_direction"
+            | "focus_monitor_direction"
+            | "send_monitor_direction" => matches!(argument, ArgumentConfig::String(name)
                 if crate::core::directional_focus::Direction::parse(name).is_some()),
             "setmfact" | "resize_horizontal" | "resize_vertical" => {
                 matches!(argument, ArgumentConfig::Float(_))
@@ -4866,7 +4882,10 @@ impl Config {
     /// the argument kind and an example value.
     pub(crate) fn binding_argument_expectation(function: &str) -> (&'static str, &'static str) {
         match function {
-            "focus_direction" | "swap_direction" => {
+            "focus_direction"
+            | "swap_direction"
+            | "focus_monitor_direction"
+            | "send_monitor_direction" => {
                 ("direction string (left, right, up or down)", "\"right\"")
             }
             "setmfact" | "resize_horizontal" | "resize_vertical" => ("floating-point", "0.05"),
@@ -11622,6 +11641,55 @@ argument = ["duplicate"]
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn monitor_direction_keys_are_nonrepeating_and_preserve_overrides() {
+        let mut cfg = Config::default();
+        let keys = cfg.get_keys();
+        for key in Config::monitor_direction_keys() {
+            let binding = cfg.convert_key_config(&key).unwrap();
+            let mask = if key.function == "send_monitor_direction" {
+                Mods::SUPER | Mods::CONTROL | Mods::SHIFT
+            } else {
+                Mods::SUPER | Mods::CONTROL
+            };
+            assert_eq!(binding.mask, mask);
+            let mut found = keys
+                .iter()
+                .filter(|k| k.mask == mask && k.key_sym == binding.key_sym);
+            let actual = found.next().unwrap();
+            assert!(!actual.repeatable);
+            assert!(std::ptr::fn_addr_eq(
+                actual.func_opt.unwrap(),
+                binding.func_opt.unwrap()
+            ));
+            assert!(found.next().is_none());
+        }
+        let is_monitor = |k: &KeyConfig| k.function.ends_with("_monitor_direction");
+        cfg.inner.keybindings.keys.retain(|k| !is_monitor(k));
+        assert_eq!(
+            cfg.effective_key_configs()
+                .iter()
+                .filter(|k| is_monitor(k))
+                .count(),
+            8
+        );
+        let mut defaults = Config::monitor_direction_keys();
+        let mut occupied = defaults.next().unwrap();
+        occupied.function = "minimize".into();
+        occupied.argument = ArgumentConfig::Int(0);
+        cfg.inner.keybindings.keys.push(occupied);
+        let mut send = defaults.nth(3).unwrap();
+        send.key = "F9".into();
+        cfg.inner.keybindings.keys.push(send);
+        let active: Vec<_> = cfg
+            .effective_key_configs()
+            .into_iter()
+            .filter(is_monitor)
+            .map(|k| k.key)
+            .collect();
+        assert_eq!(active, ["F9", "Right", "Up", "Down"]);
     }
 
     #[test]

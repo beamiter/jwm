@@ -158,13 +158,12 @@ impl Jwm {
         Ok(())
     }
 
-    /// Keyboard and IPC navigation use the same ownership and modal guards
-    /// before choosing a focus target or exchanging two layout slots.
-    pub(super) fn directional_request(
+    /// A monitor remains navigable when its active workspace is empty.
+    fn directional_context(
         &self,
         backend: &dyn Backend,
         arg: &WMArgEnum,
-    ) -> Result<Option<(MonitorKey, ClientKey, Direction)>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<(MonitorKey, Direction)>, Box<dyn std::error::Error>> {
         let WMArgEnum::StringVec(names) = arg else {
             return Err("directional action requires a direction".into());
         };
@@ -175,7 +174,8 @@ impl Jwm {
         let Some(mon) = self.state.sel_mon else {
             return Ok(None);
         };
-        if backend.compositor_session_locked()
+        if !self.state.monitors.contains_key(mon)
+            || backend.compositor_session_locked()
             || self.monitor_key_is_locked(mon)
             || self.features.system_ui.is_active()
             || self.features.screenshot.active
@@ -188,10 +188,70 @@ impl Jwm {
         {
             return Ok(None);
         }
-        let Some(current) = self.get_selected_client_key() else {
+        Ok(Some((mon, direction)))
+    }
+
+    pub(super) fn directional_request(
+        &self,
+        backend: &dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<Option<(MonitorKey, ClientKey, Direction)>, Box<dyn std::error::Error>> {
+        let Some((mon, direction)) = self.directional_context(backend, arg)? else {
             return Ok(None);
         };
-        Ok(Some((mon, current, direction)))
+        Ok(self.state.monitors[mon]
+            .sel
+            .map(|current| (mon, current, direction)))
+    }
+
+    fn neighboring_monitor(&self, source: MonitorKey, direction: Direction) -> Option<MonitorKey> {
+        let bounds = |key| {
+            let g = &self.state.monitors.get(key)?.geometry;
+            Some(Rect::new(g.m_x, g.m_y, g.m_w, g.m_h))
+        };
+        let candidates = self
+            .state
+            .monitor_order
+            .iter()
+            .copied()
+            .filter(|&key| key != source && !self.monitor_key_is_locked(key))
+            .filter_map(|key| bounds(key).map(|rect| (key, rect)));
+        direction.monitor_neighbor(bounds(source)?, candidates)
+    }
+
+    pub(crate) fn focus_monitor_direction(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some((source, direction)) = self.directional_context(backend, arg)?
+            && let Some(target) = self.neighboring_monitor(source, direction)
+        {
+            self.switch_to_monitor(backend, target)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_monitor_direction(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((source, key, direction)) = self.directional_request(backend, arg)? else {
+            return Ok(());
+        };
+        if !self.is_application_focus_eligible(key)
+            || !self.is_client_visible_on_monitor(key, source)
+            || self.state.clients[key].mon != Some(source)
+            || self.state.clients[key].state.is_sticky
+        {
+            return Ok(());
+        }
+        if let Some(target) = self.neighboring_monitor(source, direction) {
+            let tags = self.state.monitors[target].get_active_tags();
+            self.move_client_to_monitor_tag(backend, key, target, tags)?;
+        }
+        Ok(())
     }
 
     pub(super) fn directional_neighbor(
@@ -1901,6 +1961,78 @@ mod scratchpad_reveal_tests {
             .unwrap();
         assert!(capture < clear && clear < bar && bar < guard && guard < state);
         assert_eq!(body.matches("self.broadcast_window_state_ipc(").count(), 1);
+    }
+
+    #[test]
+    fn monitor_direction_follows_geometry_even_from_an_empty_workspace() {
+        let (mut jwm, first, _) = jwm_with_two_tiled_windows();
+        let mut backend = ScratchpadBackend::new();
+        let origin = jwm.state.sel_mon.unwrap();
+        // Enumeration order deliberately disagrees with placement.
+        jwm.add_monitor(output(2, 3120));
+        jwm.add_monitor(output(3, 1920));
+        let mut above = output(4, 1920);
+        above.y = -900;
+        jwm.add_monitor(above);
+        let far = jwm.state.monitor_order[1];
+        let right = jwm.state.monitor_order[2];
+        let upper = jwm.state.monitor_order[3];
+        jwm.view_on_monitor(&mut backend, right, 4).unwrap();
+        let go = |wm: &mut Jwm, backend: &mut ScratchpadBackend, name: &str| {
+            wm.focus_monitor_direction(backend, &WMArgEnum::StringVec(vec![name.into()]))
+                .unwrap();
+        };
+        for (name, expected) in [
+            ("left", origin),
+            ("right", right),
+            ("up", upper),
+            ("up", upper),
+            ("down", right),
+            ("left", origin),
+        ] {
+            go(&mut jwm, &mut backend, name);
+            assert_eq!(jwm.state.sel_mon, Some(expected));
+            assert_eq!(jwm.state.monitors[right].get_active_tags(), 4);
+            assert_eq!(jwm.state.clients[first].mon, Some(origin));
+        }
+        let num = jwm.state.monitors[right].num;
+        jwm.features.monitor_lock.lock(num, (1920, 0, 1200, 900));
+        go(&mut jwm, &mut backend, "right");
+        assert_eq!(jwm.state.sel_mon, Some(far));
+        go(&mut jwm, &mut backend, "right");
+        assert_eq!(jwm.state.sel_mon, Some(far));
+    }
+
+    #[test]
+    fn send_monitor_direction_uses_the_target_view_and_leaves_focus_at_source() {
+        let (mut jwm, first, other) = jwm_with_two_tiled_windows();
+        let mut backend = ScratchpadBackend::new();
+        let origin = jwm.state.sel_mon.unwrap();
+        jwm.add_monitor(output(2, 1920));
+        let right = jwm.state.monitor_order[1];
+        jwm.view_on_monitor(&mut backend, right, 6).unwrap();
+        let send = WMArgEnum::StringVec(vec!["right".into()]);
+        for i in 0..4 {
+            jwm.state.clients[first].state.is_sticky = i == 0;
+            jwm.state.clients[first].state.is_hidden = i == 1;
+            jwm.state.clients[first].state.tags = if i == 2 { 4 } else { 1 };
+            jwm.features.screenshot.active = i == 3;
+            jwm.send_monitor_direction(&mut backend, &send).unwrap();
+            assert_eq!(jwm.state.clients[first].mon, Some(origin));
+            assert_eq!(jwm.get_selected_client_key(), Some(first));
+        }
+        jwm.features.screenshot.active = false;
+        jwm.send_monitor_direction(&mut backend, &send).unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(origin));
+        assert_eq!(jwm.get_selected_client_key(), Some(other));
+        assert_eq!(jwm.state.clients[first].mon, Some(right));
+        assert_eq!(jwm.state.clients[first].state.tags, 6);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 6);
+        assert_eq!(jwm.state.monitors[origin].get_active_tags(), 1);
+        let num = jwm.state.monitors[right].num;
+        jwm.features.monitor_lock.lock(num, (1920, 0, 1200, 900));
+        jwm.send_monitor_direction(&mut backend, &send).unwrap();
+        assert_eq!(jwm.state.clients[other].mon, Some(origin));
     }
 
     #[test]
