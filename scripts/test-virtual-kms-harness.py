@@ -34,6 +34,25 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_control_retry_requires_fresh_window_pixels_and_click(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            window = dict(id=7, name="Control · Click to control", **{"class": "jwm-remote-desktop"})
+            data = dict(retry_initial=dict(data=[window]), retry_second=dict(data=[window | dict(id=8)]),
+                        retry_counts=[2, 1])
+            red = KMS.Image.new("RGB", KMS.PRIMARY, "#ef2020")
+            red.save(root / "retry_red.png")
+            KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(root / "retry_green.png")
+            self.assertTrue(KMS.validate_control_retry(data.__getitem__, root)["fresh_click"])
+            for bad in [dict(retry_counts=[1, 0]), dict(retry_counts=[3, 2]),
+                        dict(retry_second=data["retry_initial"]), dict(retry_second=dict(data=[])),
+                        dict(retry_second=dict(data=[window | dict(id=8, name="Control · Grabbed")]))]:
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_control_retry((data | bad).__getitem__, root)
+            red.save(root / "retry_green.png")
+            with self.assertRaises(RuntimeError):
+                KMS.validate_control_retry(data.__getitem__, root)
+
     def test_remote_recovery_rejects_a_replacement_window_or_old_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

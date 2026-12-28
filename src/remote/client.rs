@@ -2192,11 +2192,14 @@ fn run_client_session(
             .as_mut()
             .map_or(Ok(()), native_video::Presenter::close_prefetch),
     );
+    let transport_lost = result
+        .as_ref()
+        .is_err_and(|error| error.is::<CleanTransportDisconnect>());
     let result = finalize_retry_intent(result, || {
         if toggle.is_some_and(ConnectToggle::close_requested) {
             Ok(false)
         } else {
-            viewer.reconnect_allowed_after_cleanup()
+            viewer.reconnect_allowed_after_cleanup(transport_lost)
         }
     });
     if let Some(window) = recovery_window

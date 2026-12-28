@@ -853,6 +853,32 @@ def validate_remote_resize(read):
     return result
 
 
+def validate_recovery_picture(path, expected):
+    with Image.open(path) as frame:
+        rgb = frame.convert("RGB")
+        for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
+            pixel = rgb.getpixel(sample)
+            require(max(abs(a - b) for a, b in zip(pixel, expected)) < 18,
+                    f"{path.stem} wrong recovery picture at {sample}: {pixel}")
+
+
+def validate_control_retry(read, dest):
+    require(read("retry_counts") == [2, 1], "expected two connections with exactly one retry")
+    identities = []
+    for step, color, expected in (("initial", "red", (239, 32, 32)), ("second", "green", (32, 239, 32))):
+        windows = read("retry_" + step)["data"]
+        require(len(windows) == 1, f"{step} control retry left an extra window or no window")
+        window = windows[0]
+        title = window["name"]
+        require(window["class"] == "jwm-remote-desktop" and "Control" in title
+                and "Click to control" in title and "Waiting for frame" not in title,
+                f"{step} control session did not wait for a local click")
+        identities.append(window["id"])
+        validate_recovery_picture(dest / f"retry_{color}.png", expected)
+    require(identities[0] != identities[1], "interactive retry retained the old role")
+    return dict(new_window=True, fresh_click=True, connections=2, retries=1)
+
+
 def validate_remote_recovery(read, dest):
     identity = None
     for step in ("initial", "frozen", "resumed", "returned"):
@@ -869,12 +895,7 @@ def validate_remote_recovery(read, dest):
             identity = current
         require(current == identity, f"{step} viewer identity or geometry changed")
         expected = {"resumed": (32, 239, 32), "returned": BLUE}.get(step, (239, 32, 32))
-        with Image.open(dest / f"remote_{step}.png") as frame:
-            rgb = frame.convert("RGB")
-            for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
-                pixel = rgb.getpixel(sample)
-                require(max(abs(a - b) for a, b in zip(pixel, expected)) < 18,
-                        f"{step} wrong recovery picture at {sample}: {pixel}")
+        validate_recovery_picture(dest / f"remote_{step}.png", expected)
     with Image.open(dest / "remote_away.png") as frame:
         rgb = frame.convert("RGB")
         for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
@@ -2002,6 +2023,8 @@ def main():
                     summary[topology]["idle"] = validate_desktop_readback(
                         lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["recovery"] = validate_remote_recovery(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()), dest)
+                    summary[topology]["control_retry"] = validate_control_retry(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), dest)
                     summary[topology]["native_launch"] = dict(profile=True, ssh_loopback_fixture=True)
                 elif triple:

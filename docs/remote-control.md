@@ -1453,8 +1453,10 @@ successfully stopped. Each retry repeats normal key loading, authentication
 and permission negotiation. Direct connections usually open a new window.
 For a view-only X11 or Wayland desktop viewer with clipboard off, set
 `JWM_REMOTE_KEEP_WINDOW=1` to keep the window and last picture through backoff.
-Wayland desktop retries are restricted to those passive sessions. A scoped
-Wayland lease cannot be retried. The host must be available again when the
+An interactive Wayland desktop connection always opens a fresh window
+on retry. With `--grab-input --seamless-input=click` the new picture
+requires another click to control. A scoped Wayland lease cannot be
+retried. The host must be available again when the
 viewer retries. A one-shot Wayland desktop share requires new local approval. The original command's
 permission flags remain unchanged. Delays are 1, 2, 4, 8 and 8 seconds; the
 budget never resets during the command. The new session starts at the host's
@@ -1468,7 +1470,10 @@ and any incomplete local cleanup. Sender-side failures also stop conservatively,
 even when the underlying cause might be network loss. Closing the viewer never
 retries. Using Ctrl+Super+F12 (or the configured escape shortcut) still only
 releases the grab; it also disables reconnect for that session so a later drop
-cannot unexpectedly reopen a grabbed viewer. X11 cleanup releases local keyboard
+cannot unexpectedly reopen a grabbed viewer. Narrowing the clipboard
+also disables retry for that session, even while confirmation is pending.
+Wayland desktop cleanup also blocks retry for a pending grab or held
+remote key or button. Both desktop viewers release local keyboard
 and pointer grabs before waiting for network/clipboard workers, and the ending
 viewer cannot acquire input again. If a grab was still active when cleanup
 began, automatic retry is also disabled: subsequent Escape input goes back to

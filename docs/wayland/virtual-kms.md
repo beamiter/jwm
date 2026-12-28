@@ -86,6 +86,10 @@ done
   It also opens a saved profile in reduced-permission mode and checks
   the SSH launcher's viewer and duplicate handling with a test transport
   confined to guest loopback. This test makes no real SSH login.
+  An interactive connection loses the test server before a grab. Its
+  replacement window must show the new pixels and wait for a fresh
+  click before forwarding keys. Disconnects during a grab, after the
+  release shortcut or after a clipboard restriction must stop retries.
   A managed read-only connection loses its test server twice. The guest
   checks for two distinct authenticated session IDs and closes during the
   second backoff. The runner compares window identity, placement, title

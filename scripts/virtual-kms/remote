@@ -874,11 +874,11 @@ for scope in text off; do
     wait "$viewer"
 done
 echo "Native clipboard scope and denial titles verified"
-# Use a fresh read-only session for each connection. A forced exit of
-# this test-owned loopback server simulates transport loss, never an
-# orderly peer disconnect. The second server paints a different canvas.
+# This disposable loopback host is terminated only after the viewer
+# has presented the desktop and any requested local action has settled.
 serve_root() {
-    DISPLAY=:92 jwm-remote host --once --capture-source root \
+    : >/host.log
+    DISPLAY=:92 jwm-remote host --once --capture-source root "$@" \
         --key-file /root/test.key --listen 127.0.0.1:45269 >/host.log 2>&1 &
     host=$!
     wait_log /host.log 'listening on' "$host"
@@ -887,6 +887,66 @@ cut_root() {
     kill -KILL "$host"
     wait "$host" 2>/dev/null || true
 }
+start_control_retry() {
+    serve_root --allow-input --allow-clipboard
+    : >/viewer.log
+    jwm-remote connect 127.0.0.1:45269 --viewer-backend wayland-desktop \
+        --grab-input --seamless-input=click --clipboard --key-file /root/test.key \
+        --jpeg --reconnect-attempts 2 >/viewer.log 2>&1 &
+    viewer=$!
+    wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
+    wait_title Control 'Click to control'
+}
+stop_control_retry() {
+    cut_root
+    wait_exit "$viewer"
+    wait "$viewer" 2>/dev/null || true
+    grep -q 'connection closed without a goodbye' /viewer.log
+    [ "$(grep -c 'reconnect attempt' /viewer.log || true)" -eq "$1" ]
+}
+# A retry may create a new role only after a clean disconnect. Verify
+# fresh pixels and that the second session needs its own control click.
+DISPLAY=:92 xsetroot -solid '#ef2020'
+xctl windowfocus "$root"
+DISPLAY=:92 xev -root -event keyboard >/retry-keys 2>&1 &
+xprobe=$!
+start_control_retry
+report retry_initial jwm-tool msg get_windows
+step retry_red
+cut_root
+DISPLAY=:92 xsetroot -solid '#20ef20'
+serve_root --allow-input --allow-clipboard
+wait_log /viewer.log 'reconnect attempt 1/2' "$viewer"
+wait_title Control 'Click to control'
+report retry_second jwm-tool msg get_windows
+step retry_green
+step key_b
+step move
+step client_click
+wait_title Control Grabbed
+step key_c
+wait_log /retry-keys 'keysym 0x63, c' "$xprobe"
+! grep -q 'keysym 0x62, b' /retry-keys || exit 1
+report retry_counts printf '[%s, %s]\n' "$(grep -c 'connected; keyboard + pointer' /viewer.log)" \
+    "$(grep -c 'reconnect attempt' /viewer.log)"
+# An active grab, local escape or clipboard restriction must veto retry
+# even with an unused attempt. Do not replace the stopped host here.
+stop_control_retry 1
+kill "$xprobe"
+start_control_retry
+step move
+step client_click
+wait_title Control Grabbed
+step remote_release
+wait_title Control 'Click to control'
+stop_control_retry 0
+start_control_retry
+step remote_restrict
+wait_log /viewer.log 'clipboard restriction confirmed' "$viewer"
+stop_control_retry 0
+DISPLAY=:92 xsetroot -solid '#ef2020'
+echo "Native control retried once and respected local stops"
+# A passive session keeps its role and last picture during backoff.
 serve_root
 mkfifo /managed-input
 exec 8<>/managed-input

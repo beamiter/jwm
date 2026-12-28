@@ -13,6 +13,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A local stop or permission change wins even when it arrives while
+/// the old session is joining its workers. Never retry over unread intent.
+pub(super) fn local_retry_intent_allows(
+    events: &[ViewerEvent],
+    closed: bool,
+    released: bool,
+    restricted: bool,
+    backlog: bool,
+) -> bool {
+    !closed
+        && !released
+        && !restricted
+        && !backlog
+        && !events
+            .iter()
+            .any(|event| matches!(event, ViewerEvent::Close | ViewerEvent::NarrowClipboard))
+}
+
 // Distances are in logical viewer pixels. Each backend uses the actual
 // content bounds of its renderer and keeps ownership of the local grab.
 pub(super) const CLICK_EDGE_MARGIN: i32 = 24 - 1;
@@ -489,11 +507,16 @@ impl Viewer {
             Self::Wayland(v) => v.begin_local_cleanup(),
         }
     }
-    pub(super) fn reconnect_allowed_after_cleanup(&mut self) -> RemoteResult<bool> {
+    pub(super) fn reconnect_allowed_after_cleanup(
+        &mut self,
+        transport_lost: bool,
+    ) -> RemoteResult<bool> {
+        #[cfg(not(feature = "remote-wayland"))]
+        let _ = transport_lost;
         match self {
             Self::X11(v) => v.reconnect_allowed_after_cleanup(),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(viewer) => viewer.reconnect_allowed_after_cleanup(),
+            Self::Wayland(viewer) => viewer.reconnect_allowed_after_cleanup(transport_lost),
         }
     }
 

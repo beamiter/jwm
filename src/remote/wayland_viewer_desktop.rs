@@ -9,7 +9,9 @@ use crate::remote::{
     client::ClientOptions,
     display_menu::{Action as MenuAction, DisplayMenu, Input as MenuInput},
     source_session::SourceId,
-    viewer_backend::{CLICK_EDGE_MARGIN, SeamlessInput, retain_click_at_edge},
+    viewer_backend::{
+        CLICK_EDGE_MARGIN, SeamlessInput, local_retry_intent_allows, retain_click_at_edge,
+    },
     wayland_io::{clipboard_target, read_keymap},
     x11_keymap::{KeymapTable, NativeKeymap},
     x11_viewer::escape_keysym_from_name,
@@ -205,6 +207,8 @@ pub(super) struct Desktop {
     failure: Option<&'static str>,
     admitted: bool,
     passive: bool,
+    reopen_after_loss: bool,
+    user_restricted_clipboard: bool,
     reconnecting: bool,
     pointer_enabled: bool,
     cycle: bool,
@@ -337,7 +341,8 @@ impl Desktop {
         }
     }
 
-    fn may_retry(&self) -> bool {
+    // Only a passive viewer can keep a role, image or presentation state.
+    fn may_retain(&self) -> bool {
         self.passive
             && !self.admitted
             && !self.closing
@@ -346,6 +351,42 @@ impl Desktop {
             && !self.grab.requested
             && !self.clipboard
             && self.failure.is_none()
+    }
+
+    fn begin_cleanup(&mut self) {
+        // Remember both active and in-flight grabs before releasing the
+        // inhibitor. Later local release chords may go to another app.
+        self.reopen_after_loss = self.admitted
+            && !self.resizes_source
+            && !self.grab.active
+            && !self.grab.confined
+            && self.grab.inhibitor.is_none()
+            && self.grab.confinement.is_none()
+            && self.keys.is_empty()
+            && self.buttons.is_empty();
+        self.admitted = false;
+        self.disable_file_drop();
+        self.background = None;
+        self.pointer_enabled = false;
+        self.update_cursor();
+        self.negotiated = None;
+        self.ungrab(false);
+        self.invalidate();
+    }
+
+    fn retry_allowed(&self, transport_lost: bool, backlog: bool) -> bool {
+        // An interactive retry always opens a new connection and window.
+        // It must never authorize a decoder fallback or renew a resize.
+        (self.may_retain() || (transport_lost && self.reopen_after_loss))
+            && !self.admitted
+            && self.failure.is_none()
+            && local_retry_intent_allows(
+                &self.events,
+                self.closing,
+                self.grab.user_released,
+                self.user_restricted_clipboard,
+                backlog,
+            )
     }
 
     fn inactive(&self) -> bool {
@@ -830,6 +871,7 @@ impl Desktop {
                 self.push(ViewerEvent::CycleSource);
             }
             (false, true) if self.clipboard => {
+                self.user_restricted_clipboard = true;
                 self.hide_menu();
                 self.release();
                 self.push(ViewerEvent::NarrowClipboard);
@@ -1510,30 +1552,37 @@ impl WaylandViewer {
 
     pub(super) fn cleanup_desktop(&mut self) -> bool {
         if let Some(d) = &mut self.state.desktop {
-            d.admitted = false;
-            d.disable_file_drop();
-            d.background = None;
-            d.pointer_enabled = false;
-            d.update_cursor();
-            d.negotiated = None;
-            d.ungrab(false);
-            d.invalidate();
+            d.begin_cleanup();
             return true;
         }
         false
     }
 
-    pub(in crate::remote) fn reconnect_allowed_after_cleanup(&mut self) -> RemoteResult<bool> {
+    pub(in crate::remote) fn reconnect_allowed_after_cleanup(
+        &mut self,
+        transport_lost: bool,
+    ) -> RemoteResult<bool> {
         if !self
             .state
             .desktop
             .as_deref()
-            .is_some_and(Desktop::may_retry)
+            .is_some_and(|d| d.retry_allowed(transport_lost, false))
         {
             return Ok(false);
         }
-        self.pump()?;
-        Ok(!self.state.closed && self.state.source_change.is_none() && self.desktop()?.may_retry())
+        // Drain bounded, nonblocking batches of local intent after the
+        // workers stop. No keyboard, pointer or drag can be readmitted.
+        let mut backlog = true;
+        for _ in 0..8 {
+            backlog = self.pump()?;
+            if self.state.closed || self.state.source_change.is_some() {
+                return Ok(false);
+            }
+            if !backlog {
+                break;
+            }
+        }
+        Ok(self.desktop()?.retry_allowed(transport_lost, backlog))
     }
 
     /// An unfocused surface may receive no presentation feedback until it
@@ -1597,7 +1646,7 @@ impl WaylandViewer {
     }
 
     pub(in crate::remote) fn freeze_disconnected_window(&mut self) -> RemoteResult<()> {
-        if !self.desktop()?.may_retry() {
+        if !self.desktop()?.may_retain() {
             return Err("only a passive desktop window can be retained".into());
         }
         // Keep the compositor's last committed picture on the same role.
@@ -1613,7 +1662,7 @@ impl WaylandViewer {
         self.pump()?;
         self.prepare_wait()?;
         let d = self.desktop()?;
-        Ok(!self.state.closed && d.reconnecting && d.may_retry())
+        Ok(!self.state.closed && d.reconnecting && d.may_retain())
     }
 
     pub(in crate::remote) fn resume_disconnected_window(
@@ -1721,19 +1770,64 @@ mod tests {
             events: vec![ViewerEvent::CycleSource],
             ..Default::default()
         };
-        assert!(d.may_retry());
+        assert!(d.may_retain());
         d.freeze();
-        assert!(d.reconnecting && d.may_retry());
+        assert!(d.reconnecting && d.may_retain());
         assert!(!d.pending() && !d.cycle && d.choice.is_none());
         d.admitted = true;
-        assert!(!d.may_retry());
+        assert!(!d.may_retain());
         d.admitted = false;
         d.clipboard = true;
-        assert!(!d.may_retry());
+        assert!(!d.may_retain());
         d.clipboard = false;
         d.closing = true;
-        assert!(!d.may_retry());
-        assert!(!Desktop::default().may_retry());
+        assert!(!d.may_retain());
+        assert!(!Desktop::default().may_retain());
+    }
+
+    #[test]
+    fn desktop_transport_retry_never_retains_control_or_replays_local_input() {
+        let interactive = || Desktop {
+            admitted: true,
+            pointer_enabled: true,
+            negotiated: Some(KeymapTable::empty()),
+            clipboard: true,
+            presented: Some(presented()),
+            grab: Grab {
+                requested: true,
+                seamless: Some(SeamlessInput::Click),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut d = interactive();
+        assert!(!d.retry_allowed(true, false));
+        d.begin_cleanup();
+        assert!(d.retry_allowed(true, false));
+        assert!(!d.may_retain());
+        assert!(!d.pointer_enabled && d.negotiated.is_none() && d.presented.is_none());
+        assert!(!d.retry_allowed(false, false), "decoder fallback");
+        assert!(!d.retry_allowed(true, true), "unread local intent");
+        for event in [ViewerEvent::Close, ViewerEvent::NarrowClipboard] {
+            d.events = vec![event];
+            assert!(!d.retry_allowed(true, false));
+        }
+        for block in 0..8 {
+            let mut d = interactive();
+            match block {
+                0 => d.grab.active = true,
+                1 => d.grab.confined = true,
+                2 => d.resizes_source = true,
+                3 => d.keys.extend([38]),
+                4 => d.buttons.extend([1]),
+                5 => d.closing = true,
+                6 => d.grab.user_released = true,
+                _ => d.disconnected(),
+            }
+            d.begin_cleanup();
+            assert!(!d.retry_allowed(true, false), "case {block}");
+            assert!(!d.grab.active && !d.grab.confined);
+        }
     }
 
     #[test]
@@ -2053,5 +2147,26 @@ mod tests {
         }
         d.key(54, true);
         assert!(!d.pending());
+        d.key(54, false);
+        d.begin_cleanup();
+        assert!(!d.retry_allowed(true, false));
+
+        // A shortcut received during worker teardown remains terminal
+        // even after its event was consumed and no confirmation arrived.
+        let mut late = Desktop {
+            local_map: d.local_map.take(),
+            admitted: true,
+            focused: true,
+            escape: d.escape,
+            clipboard: true,
+            ..Default::default()
+        };
+        late.begin_cleanup();
+        assert!(late.retry_allowed(true, false));
+        for code in [37, 133, 64, 96] {
+            late.key(code, true);
+        }
+        assert_eq!(late.events(false), [ViewerEvent::NarrowClipboard]);
+        assert!(!late.retry_allowed(true, false));
     }
 }

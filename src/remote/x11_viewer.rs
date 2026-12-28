@@ -42,7 +42,9 @@ use super::scaling::{ScalingPolicy, nvidia_driver};
 use super::telemetry::{NativeStage, NativeStageTimes};
 use super::triangle_patch::TrianglePatch;
 use super::usability::viewer_title;
-use super::viewer_backend::{CLICK_EDGE_MARGIN, SeamlessInput, retain_click_at_edge};
+use super::viewer_backend::{
+    CLICK_EDGE_MARGIN, SeamlessInput, local_retry_intent_allows, retain_click_at_edge,
+};
 use super::{RemoteError, RemoteResult};
 
 #[path = "x11_display_menu.rs"]
@@ -727,22 +729,6 @@ pub struct Viewer {
     user_released_grab: bool,
     user_restricted_clipboard: bool,
     close_reported: bool,
-}
-
-fn local_retry_intent_allows(
-    events: &[ViewerEvent],
-    closed: bool,
-    released: bool,
-    restricted: bool,
-    backlog: bool,
-) -> bool {
-    !closed
-        && !released
-        && !restricted
-        && !backlog
-        && !events
-            .iter()
-            .any(|event| matches!(event, ViewerEvent::Close | ViewerEvent::NarrowClipboard))
 }
 
 /// Bound viewer resources independently of negotiated capture/startup budgets.
