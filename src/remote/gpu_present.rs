@@ -1,7 +1,7 @@
 //! Same-device H.264 VA-API NV12 rendering to a displayable DMA-BUF.
 
 use super::RemoteResult;
-use super::gpu_import::{self, EGL_NONE, GR88, Handle, R8, XRGB8888};
+use super::gpu_import::{self, EGL_NONE, Handle};
 use super::telemetry::{NativeStage, NativeStageTimes};
 use ffmpeg_next::{chroma, color, ffi, frame::Video};
 use gbm::{BufferObjectFlags, Device, Format, Modifier};
@@ -201,14 +201,24 @@ pub(super) fn vaapi_handle(frame: &Video) -> RemoteResult<(Handle, u32)> {
     }
 }
 
-pub(super) struct Renderer {
+#[cfg(feature = "remote-wayland")]
+#[path = "gpu_host_gles.rs"]
+mod host_gles;
+#[cfg(feature = "remote-wayland")]
+pub(super) use host_gles::GlesConverter;
+
+struct Pipeline {
     gl: glow::Context,
     egl: EglContext,
-    va: VaSync,
-    allocator: RgbAllocator,
     target_texture: ImageTargetTexture,
     program: glow::Program,
     vao: glow::VertexArray,
+}
+
+pub(super) struct Renderer {
+    pipeline: Pipeline,
+    va: VaSync,
+    allocator: RgbAllocator,
     ambiguous_completion: bool,
     // If GLES cannot certify that it stopped sampling, never return the
     // surface to a live decoder pool. This is dropped after the EGL context.
@@ -312,10 +322,8 @@ impl Yuv {
     }
 }
 
-impl Renderer {
-    pub(super) fn new(node: &Path) -> RemoteResult<Self> {
-        let va = VaSync::new()?;
-        let allocator = RgbAllocator::open(node)?;
+impl Pipeline {
+    fn new(node: &Path, fragment: &str) -> RemoteResult<Self> {
         let egl = EglContext::new(node)?;
         // Every function comes from the library that owns the live display.
         let (gl, target_texture, program, vao) = unsafe {
@@ -329,18 +337,28 @@ impl Renderer {
                 c"glEGLImageTargetTexture2DOES",
                 ImageTargetTexture
             );
-            let program = create_program(&gl)?;
+            let program = create_program(&gl, fragment)?;
             let vao = gl.create_vertex_array()?;
             (gl, target, program, vao)
         };
         Ok(Self {
             gl,
             egl,
-            va,
-            allocator,
             target_texture,
             program,
             vao,
+        })
+    }
+}
+
+impl Renderer {
+    pub(super) fn new(node: &Path) -> RemoteResult<Self> {
+        let va = VaSync::new()?;
+        let allocator = RgbAllocator::open(node)?;
+        Ok(Self {
+            pipeline: Pipeline::new(node, FRAGMENT)?,
+            va,
+            allocator,
             ambiguous_completion: false,
             retired: None,
         })
@@ -369,7 +387,7 @@ impl Renderer {
         if self.ambiguous_completion {
             return Err("GPU renderer has an unresolved draw".into());
         }
-        let _current = self.egl.activate()?;
+        let _current = self.pipeline.egl.activate()?;
         let width = i32::try_from(frame.width())?;
         let height = i32::try_from(frame.height())?;
         if unsafe { (*frame.as_ptr()).format } != ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32
@@ -398,29 +416,8 @@ impl Renderer {
                 .map(|timings| timings.start(NativeStage::VaFrameExport));
             gpu_import::GpuFrameLease::map(frame)?
         };
-        let descriptor = lease.descriptor()?;
-        let objects = descriptor
-            .objects
-            .get(..usize::try_from(descriptor.nb_objects)?)
-            .ok_or("invalid DRM object count")?;
-        if descriptor.nb_layers != 2
-            || descriptor.layers[0].format != R8
-            || descriptor.layers[1].format != GR88
-        {
-            return Err("native viewer requires separate VA-API NV12 R8 and GR88 layers".into());
-        }
-        let y_attributes = gpu_import::attributes(
-            &descriptor.layers[0],
-            objects,
-            (width, height),
-            self.egl.display.modifiers,
-        )?;
-        let uv_attributes = gpu_import::attributes(
-            &descriptor.layers[1],
-            objects,
-            (width / 2, height / 2),
-            self.egl.display.modifiers,
-        )?;
+        let [y_attributes, uv_attributes] =
+            lease.nv12_attributes((width, height), self.pipeline.egl.display.modifiers)?;
         // A released Wayland target owns its exported DMA-BUF FD. Keep a fresh
         // target's GBM object alive through submission as on the unpooled path.
         #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
@@ -443,25 +440,20 @@ impl Renderer {
         let submit_timer = timings
             .as_deref_mut()
             .map(|timings| timings.start(NativeStage::EglPrepareAndSubmit));
-        let destination = rgb_attributes(
-            target.fd.as_raw_fd(),
-            target.stride,
-            size,
-            self.egl.display.modifiers,
-        )?;
-        let y = self.egl.display.import(&y_attributes)?;
-        let uv = self.egl.display.import(&uv_attributes)?;
-        let rgb = self.egl.display.import(&destination)?;
+        let destination = target.egl_attributes(self.pipeline.egl.display.modifiers)?;
+        let y = self.pipeline.egl.display.import(&y_attributes)?;
+        let uv = self.pipeline.egl.display.import(&uv_attributes)?;
+        let rgb = self.pipeline.egl.display.import(&destination)?;
 
-        let gl = &self.gl;
+        let gl = &self.pipeline.gl;
         // Allocate and bind the objects only while this thread owns the
         // context. Driver objects retain their EGL images through submission.
         unsafe {
             let mut drawing = DrawObjects::new(gl);
             for (index, image) in [y.handle, uv.handle, rgb.handle].into_iter().enumerate() {
-                drawing.attach(index, image, self.target_texture)?;
+                drawing.attach(index, image, self.pipeline.target_texture)?;
             }
-            drawing.bind_output()?;
+            drawing.bind_output(2)?;
             if content != (0, 0, size.0, size.1) {
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
@@ -472,9 +464,9 @@ impl Renderer {
                 i32::from(content.2),
                 i32::from(content.3),
             );
-            gl.use_program(Some(self.program));
-            gl.bind_vertex_array(Some(self.vao));
-            colors.set_uniforms(gl, self.program, visible);
+            gl.use_program(Some(self.pipeline.program));
+            gl.bind_vertex_array(Some(self.pipeline.vao));
+            colors.set_uniforms(gl, self.pipeline.program, visible);
             if gl.get_error() != glow::NO_ERROR {
                 return Err("GLES could not prepare the imported RGB draw".into());
             }
@@ -490,8 +482,13 @@ impl Renderer {
             };
             gl.delete_sync(fence);
             #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
-            let status =
-                fence_test::observe_status(status, frame, self.egl.context, &target, reused);
+            let status = fence_test::observe_status(
+                status,
+                frame,
+                self.pipeline.egl.context,
+                &target,
+                reused,
+            );
             match status {
                 glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {}
                 glow::TIMEOUT_EXPIRED => {
@@ -534,7 +531,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         fence_test::renderer_teardown(
-            self.egl.context,
+            self.pipeline.egl.context,
             self.retired.as_ref(),
             self.ambiguous_completion,
         );
@@ -703,34 +700,6 @@ pub(super) mod fence_test {
     }
 }
 
-fn rgb_attributes(
-    fd: i32,
-    stride: u16,
-    size: (u16, u16),
-    modifiers: bool,
-) -> RemoteResult<Vec<i32>> {
-    let layer = ffi::AVDRMLayerDescriptor {
-        format: XRGB8888,
-        nb_planes: 1,
-        planes: [ffi::AVDRMPlaneDescriptor {
-            object_index: 0,
-            offset: 0,
-            pitch: stride as isize,
-        }; 4],
-    };
-    let object = ffi::AVDRMObjectDescriptor {
-        fd,
-        size: usize::from(stride) * usize::from(size.1),
-        format_modifier: 0,
-    };
-    gpu_import::attributes(
-        &layer,
-        &[object],
-        (i32::from(size.0), i32::from(size.1)),
-        modifiers,
-    )
-}
-
 struct DrawObjects<'a> {
     gl: &'a glow::Context,
     textures: [Option<glow::Texture>; 3],
@@ -746,22 +715,23 @@ impl<'a> DrawObjects<'a> {
         }
     }
 
-    // Texture two must be the RGB target in the current context.
-    unsafe fn bind_output(&mut self) -> RemoteResult<()> {
+    // The indexed texture must be attached in the current context.
+    unsafe fn bind_output(&mut self, index: usize) -> RemoteResult<()> {
         let gl = self.gl;
         unsafe {
-            let framebuffer = gl.create_framebuffer()?;
-            self.framebuffer = Some(framebuffer);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            if self.framebuffer.is_none() {
+                self.framebuffer = Some(gl.create_framebuffer()?);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, self.framebuffer);
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
                 glow::TEXTURE_2D,
-                self.textures[2],
+                self.textures[index],
                 0,
             );
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                return Err("imported XRGB8888 storage is not renderable".into());
+                return Err("imported DMA-BUF storage is not renderable".into());
             }
         }
         Ok(())
@@ -865,13 +835,13 @@ void main() {
 }
 "#;
 
-unsafe fn create_program(gl: &glow::Context) -> RemoteResult<glow::Program> {
+unsafe fn create_program(gl: &glow::Context, fragment: &str) -> RemoteResult<glow::Program> {
     // On initialization failure the caller drops the entire private context.
     unsafe {
         let program = gl.create_program()?;
         for (kind, source) in [
             (glow::VERTEX_SHADER, VERTEX),
-            (glow::FRAGMENT_SHADER, FRAGMENT),
+            (glow::FRAGMENT_SHADER, fragment),
         ] {
             let shader = gl.create_shader(kind)?;
             gl.shader_source(shader, source);
@@ -980,6 +950,17 @@ impl RgbBuffer {
         }
     }
 
+    fn egl_attributes(&self, modifiers: bool) -> RemoteResult<Vec<i32>> {
+        gpu_import::linear_xrgb_attributes(
+            self.fd.as_raw_fd(),
+            u32::from(self.stride),
+            0,
+            usize::from(self.stride) * usize::from(self.dimensions.1),
+            self.dimensions,
+            modifiers,
+        )
+    }
+
     pub(super) fn dimensions(&self) -> (u16, u16) {
         self.dimensions
     }
@@ -1066,6 +1047,69 @@ pub(super) fn probe(render_node: &Path, display: Option<&str>) -> RemoteResult<S
     ))
 }
 
+// Match the linear RGB buffer layout of a Wayland capture without connecting
+// to the compositor. Only this private test allocation is filled by the CPU.
+#[cfg(feature = "remote-wayland")]
+pub(super) fn probe_capture(render_node: &Path) -> RemoteResult<String> {
+    use super::gpu_host_video::{CaptureDevice, Frame, Pixels};
+    let node = wayland_device(render_node)?;
+    let storage = (512, 512);
+    let source = (509, 501);
+    let encoded = (256, 256);
+    let colors: [[u8; 3]; 4] = [[224, 32, 32], [32, 224, 32], [32, 32, 224], [230, 207, 56]];
+    let (mut object, target) = RgbAllocator::open(&node)?.allocate(storage)?;
+    object.map_mut(0, 0, 512, 512, |map| -> RemoteResult<()> {
+        let stride = usize::try_from(map.stride())?;
+        if stride < 512 * 4 {
+            return Err("short mapped XRGB probe stride".into());
+        }
+        for (y, row) in map.buffer_mut().chunks_exact_mut(stride).enumerate() {
+            for (x, pixel) in row[..512 * 4].chunks_exact_mut(4).enumerate() {
+                let [r, g, b] = colors[2 * usize::from(y >= 250) + usize::from(x >= 254)];
+                pixel.copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        Ok(())
+    })??;
+    let frame = Frame {
+        pixels: Pixels::from_xrgb(
+            File::from(target.fd),
+            source,
+            storage,
+            u32::from(target.stride),
+            0,
+            0,
+        )?,
+        geometry_epoch: 1,
+        source,
+        encoded,
+    };
+    let mut packet = Vec::new();
+    let device = CaptureDevice::probe_wayland(node.clone(), 30, &frame, &mut packet)?;
+    let name = CString::new(node.as_os_str().as_bytes())?;
+    let decoded = super::h264::vaapi_probe_rgb(&name, &packet)?;
+    for ((x, y), expected) in [(16, 16), (240, 16), (16, 240), (240, 240)]
+        .into_iter()
+        .zip(colors)
+    {
+        let offset = (y * 256 + x) * 3;
+        let actual = decoded
+            .get(offset..offset + 3)
+            .ok_or("short decoded capture probe")?;
+        if actual.iter().zip(expected).any(|(a, b)| a.abs_diff(b) > 12) {
+            return Err(format!(
+                "capture probe at ({x},{y}) decoded {actual:?}, expected {expected:?}"
+            )
+            .into());
+        }
+    }
+    let converter = if device.gles() { "GLES" } else { "VA-API VPP" };
+    Ok(format!(
+        "synthetic XRGB8888 DMA-BUF converted to NV12 by {converter} and encoded with h264_vaapi on {} (509x501 to 256x256, four colors matched)",
+        node.display()
+    ))
+}
+
 // Read only the synthetic target, after the same GLES fence as a live viewer.
 // A fresh import checks the exported layout without adding any readback to
 // ordinary video frames or asking the compositor for desktop pixels.
@@ -1078,19 +1122,14 @@ pub(super) fn wayland_probe_buffer(node: &Path) -> RemoteResult<RgbBuffer> {
     let target = super::h264::with_vaapi_probe_surface(&name, PROBE_SOURCE, |frame| {
         renderer.render_to(frame, PROBE_SIZE, size, (0, 0, size.0, size.1), None, None)
     })?;
-    let _current = renderer.egl.activate()?;
-    let attributes = rgb_attributes(
-        target.fd.as_raw_fd(),
-        target.stride,
-        size,
-        renderer.egl.display.modifiers,
-    )?;
-    let rgb = renderer.egl.display.import(&attributes)?;
-    let gl = &renderer.gl;
+    let _current = renderer.pipeline.egl.activate()?;
+    let attributes = target.egl_attributes(renderer.pipeline.egl.display.modifiers)?;
+    let rgb = renderer.pipeline.egl.display.import(&attributes)?;
+    let gl = &renderer.pipeline.gl;
     unsafe {
         let mut drawing = DrawObjects::new(gl);
-        drawing.attach(2, rgb.handle, renderer.target_texture)?;
-        drawing.bind_output()?;
+        drawing.attach(2, rgb.handle, renderer.pipeline.target_texture)?;
+        drawing.bind_output(2)?;
         verify_probe_colors("Wayland", &cpu, |x, y| {
             let mut pixel = [0; 4];
             gl.read_pixels(
@@ -1116,29 +1155,15 @@ mod tests {
     use super::*;
     use crate::backend::wayland_udev::compositor::headless_render::HeadlessSmithayGles;
 
-    fn read_nv12(
-        gl: &glow::Context,
-        color: &Video,
-        visible: (u16, u16),
-        y: &[u8; 16],
-        uv: &[u8; 8],
-    ) -> Vec<u8> {
-        let w = i32::from(visible.0);
-        let h = i32::from(visible.1);
-        let mut rgba = vec![0; usize::from(visible.0) * usize::from(visible.1) * 4];
-        // Use the production shader and uniforms with ordinary GL textures in
-        // place of imported DMA-BUFs. Row zero occupies the first texture row.
+    type TestPlane<'a> = (i32, i32, u32, u32, Option<&'a [u8]>);
+
+    unsafe fn test_textures<'a>(
+        gl: &'a glow::Context,
+        planes: [TestPlane<'_>; 3],
+    ) -> DrawObjects<'a> {
+        let mut drawing = DrawObjects::new(gl);
         unsafe {
-            let program = create_program(gl).unwrap();
-            let vao = gl.create_vertex_array().unwrap();
-            let mut drawing = DrawObjects::new(gl);
-            for (index, (width, height, internal, format, pixels)) in [
-                (4, 4, glow::R8, glow::RED, Some(y.as_slice())),
-                (2, 2, glow::RG8, glow::RG, Some(uv.as_slice())),
-                (w, h, glow::RGBA8, glow::RGBA, None),
-            ]
-            .into_iter()
-            .enumerate()
+            for (index, (width, height, internal, format, pixels)) in planes.into_iter().enumerate()
             {
                 let texture = gl.create_texture().unwrap();
                 drawing.textures[index] = Some(texture);
@@ -1162,20 +1187,102 @@ mod tests {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
                 }
             }
-            let framebuffer = gl.create_framebuffer().unwrap();
-            drawing.framebuffer = Some(framebuffer);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                drawing.textures[2],
-                0,
+        }
+        drawing
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    #[test]
+    fn wayland_capture_shader_writes_limited_bt709_and_averages_chroma() {
+        let Some(mut context) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        context
+            .renderer
+            .with_context(|_| unsafe {
+                let gl = glow::Context::from_loader_function(|name| {
+                    egl::get_proc_address(name) as *const c_void
+                });
+                let program = create_program(&gl, host_gles::CONVERT).unwrap();
+                let vao = gl.create_vertex_array().unwrap();
+                let r = [255u8, 0, 0, 255];
+                let g = [0, 255, 0, 255];
+                let b = [0, 0, 255, 255];
+                let w = [255; 4];
+                // Mixed first block has neutral chroma. The other three identify
+                // UV order, the conversion matrix and the direction of each axis.
+                let rgb = [r, g, r, r, b, w, r, r, g, g, b, b, g, g, b, b].concat();
+                let mut buffers = test_textures(
+                    &gl,
+                    [
+                        (4, 4, glow::RGBA8, glow::RGBA, Some(&rgb)),
+                        (4, 4, glow::R8, glow::RED, None),
+                        (2, 2, glow::RG8, glow::RG, None),
+                    ],
+                );
+                host_gles::draw_planes(&mut buffers, program, vao, 4, 4).unwrap();
+                let mut read = |index, size| {
+                    buffers.bind_output(index).unwrap();
+                    let mut rgba = vec![0u8; (size * size * 4) as usize];
+                    gl.read_pixels(
+                        0,
+                        0,
+                        size,
+                        size,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut rgba)),
+                    );
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                    rgba
+                };
+                let y = read(1, 4);
+                let uv = read(2, 2);
+                for (actual, expected) in y.chunks_exact(4).zip([
+                    63, 173, 63, 63, 32, 235, 63, 63, 173, 173, 32, 32, 173, 173, 32, 32,
+                ]) {
+                    assert!(actual[0].abs_diff(expected) <= 1, "luma {y:?}");
+                }
+                for (actual, [u, v]) in
+                    uv.chunks_exact(4)
+                        .zip([[128, 128], [102, 240], [42, 26], [240, 118]])
+                {
+                    assert!(
+                        actual[0].abs_diff(u) <= 1 && actual[1].abs_diff(v) <= 1,
+                        "chroma {uv:?}"
+                    );
+                }
+                gl.delete_vertex_array(vao);
+                gl.use_program(None);
+                gl.delete_program(program);
+            })
+            .unwrap();
+    }
+
+    fn read_nv12(
+        gl: &glow::Context,
+        color: &Video,
+        visible: (u16, u16),
+        y: &[u8; 16],
+        uv: &[u8; 8],
+    ) -> Vec<u8> {
+        let w = i32::from(visible.0);
+        let h = i32::from(visible.1);
+        let mut rgba = vec![0; usize::from(visible.0) * usize::from(visible.1) * 4];
+        // Use the production shader and uniforms with ordinary GL textures in
+        // place of imported DMA-BUFs. Row zero occupies the first texture row.
+        unsafe {
+            let program = create_program(gl, FRAGMENT).unwrap();
+            let vao = gl.create_vertex_array().unwrap();
+            let mut drawing = test_textures(
+                gl,
+                [
+                    (4, 4, glow::R8, glow::RED, Some(y.as_slice())),
+                    (2, 2, glow::RG8, glow::RG, Some(uv.as_slice())),
+                    (w, h, glow::RGBA8, glow::RGBA, None),
+                ],
             );
-            assert_eq!(
-                gl.check_framebuffer_status(glow::FRAMEBUFFER),
-                glow::FRAMEBUFFER_COMPLETE
-            );
+            drawing.bind_output(2).unwrap();
             gl.viewport(0, 0, w, h);
             gl.use_program(Some(program));
             gl.bind_vertex_array(Some(vao));

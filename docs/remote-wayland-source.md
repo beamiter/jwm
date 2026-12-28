@@ -65,8 +65,9 @@ disabled. X11 selection and source flags are rejected.
 The client uses one in-flight capture at a time and accepts bounded XRGB8888
 buffers with a normal transform. SHM is the default. A fixed, view-only session
 can opt into linear XRGB8888 DMA-BUF capture on the compositor's DRM device
-with `remote-h264`, `JWM_REMOTE_GPU_CAPTURE` and `--allow-h264`. VA-API reads the
-authorized extent and sends H.264. If GPU capture fails during a session, the
+with `remote-h264`, `JWM_REMOTE_GPU_CAPTURE` and `--allow-h264`. VA-API video
+processing or GLES converts the authorized extent for the VA-API H.264
+encoder. If GPU capture fails during a session, the
 host captures the same window again through SHM and sends JPEG.
 [GPU setup and diagnostics](remote-control.md#experimental-scheduling-controls)
 

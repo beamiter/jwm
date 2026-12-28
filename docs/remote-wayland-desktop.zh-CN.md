@@ -177,6 +177,16 @@ Wayland 被控端需确认 **Send files by drag**，也可确认 **Send and rece
 协商硬件视频。只想启用 H.264 时，被控端加 `--allow-h264`。需要固定使用
 JPEG 时，控制端加 `--jpeg`。
 
+在被控端先检查本机能否把采集缓冲区转成硬件编码器需要的格式。
+
+```sh
+jwm-remote doctor --viewer-backend wayland-desktop --probe-gpu-capture /dev/dri/renderD128
+```
+
+这一步用自建的测试图验证缩放、颜色转换和 H.264 编码，再用同一设备的
+VA-API 解码器核对四种颜色。它只检查 Wayland 套接字的元数据，不连接合成器
+或申请桌面共享。实际共享还需要合成器在该设备上支持相应的缓冲区。
+
 连接前可以在控制端检查本机的硬件解码、缩放和合成器导入能力。
 
 ```sh
@@ -202,18 +212,20 @@ JWM_REMOTE_GPU_PRESENT=/dev/dri/renderD128 jwm-remote connect 127.0.0.1 \
     --viewer-backend wayland-desktop --grab-input --stats-json
 ```
 
-被控端仍需在实体键盘上确认输入。两边的 GPU 选项可单独使用。采集成功时，
-被控端统计的 `mode` 包含 `vaapi-resize/wayland-dmabuf`。控制端通过 GPU
-显示时，`last_presentation_path` 为 `wayland-vaapi-dmabuf`。
+被控端仍需在实体键盘上确认输入。两边的 GPU 选项可单独使用。被控端的
+`mode` 包含 `vaapi-resize/wayland-dmabuf` 时，VA-API 视频处理器负责将
+XRGB 转成 NV12。如果驱动无法创建视频处理配置或上下文，JWM 会尝试用
+GLES 完成转换。成功后显示 `gles-resize/wayland-dmabuf`。两种方式都用
+VA-API 编码。控制端通过 GPU 显示时，`last_presentation_path` 为
+`wayland-vaapi-dmabuf`。
 
 区域、跨屏拼接、可切屏共享和显式 CPU 缩放继续使用普通采集路径。渲染节点
 不匹配或不支持线性 XRGB8888 缓冲区时，启动时会回退。传输过程中若 GPU
 采集失败，会从同一块获准的屏幕重新采集并切换到 JPEG。锁屏、撤销授权或
 显示器布局变化仍会结束共享。
 
-若日志出现 `creating the VA-API conversion context`，请检查驱动能否把
-XRGB 缓冲区转换成 NV12。单独的 H.264 编码测试无法覆盖这一步。可以先取消
-`JWM_REMOTE_GPU_CAPTURE` 继续使用普通采集，保留查看端已启用的硬件呈现。
+若两种转换都不可用，可以取消 `JWM_REMOTE_GPU_CAPTURE` 继续使用普通采集，
+保留控制端已启用的硬件呈现。
 
 ## 让已授权的 X11 窗口跟随控制端大小
 

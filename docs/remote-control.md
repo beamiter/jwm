@@ -1246,6 +1246,13 @@ requests a real DMA-BUF import. It creates no window and captures no desktop
 pixels. Check `--stats-json` during a session to verify actual presentation.
 [EGL DMA-BUF import specification](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import.txt)
 
+On the Wayland host, use
+`doctor --viewer-backend wayland-desktop --probe-gpu-capture /dev/dri/renderD128`
+to test synthetic XRGB8888 DMA-BUF conversion and H.264 encoding. The test
+also requires VA-API decoding to verify the colors. It checks Wayland socket
+metadata without connecting. Live capture still requires matching device
+and buffer support from the compositor.
+
 ### Capture and viewer capabilities
 
 | Path | Build feature | Video | Input and session limits |
@@ -3278,6 +3285,11 @@ includes the time to consume its event.
   CPU capture of the same authorized source. JSON reports
   `vaapi-resize/dri3-dmabuf` in `mode` and the
   `hardware_encode_stages.native_dmabuf_import_ms` timing.
+- Both Wayland capture modes below try VA-API video processing for the
+  conversion to NV12. If the driver cannot create the processing config
+  or context, the host tries GLES before falling back to ordinary capture.
+  Check `mode` in `--stats-json` for `vaapi-resize/wayland-dmabuf` or
+  `gles-resize/wayland-dmabuf`. Both use VA-API H.264 encoding.
 - On a JWM Wayland desktop host, set `JWM_REMOTE_GPU_CAPTURE` to the local
   compositor's render node and use `host --wayland-desktop --once --allow-h264`.
   Choose a single full output with `--monitor NAME` or use a single-output
@@ -3298,7 +3310,6 @@ includes the time to consume its event.
   preflights capture and H.264 on that source, then submits GPU buffers
   to VA-API without reading the pixels into CPU memory. A rejected
   import or render uses SHM and JPEG on the same authorized window.
-  JSON reports `vaapi-resize/wayland-dmabuf` when this path is active.
   Scoped Wayland window control and proof modes still use JPEG.
   For an isolated GPU test, run
   `scripts/test-remote-wayland-cli.sh --gpu-capture /dev/dri/renderD128`

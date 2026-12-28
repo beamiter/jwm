@@ -351,11 +351,13 @@ impl HostCapture {
         &mut self,
         node: &std::path::Path,
         fps: u16,
-    ) -> RemoteResult<std::path::PathBuf> {
+    ) -> RemoteResult<super::gpu_host_video::CaptureDevice> {
         match self {
             #[cfg(feature = "remote-wayland")]
             Self::WaylandDesktop(c) => c.probe_gpu_capture(node, fps),
-            Self::Desktop(capture) => capture.probe_gpu_capture(node, fps),
+            Self::Desktop(capture) => capture
+                .probe_gpu_capture(node, fps)
+                .map(super::gpu_host_video::CaptureDevice::vpp),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.probe_gpu_capture(node, fps),
             Self::Window(_) => Err("this capture source does not support GPU export".into()),

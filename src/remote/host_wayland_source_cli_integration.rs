@@ -135,7 +135,7 @@ fn wait_transport_phase(
 fn native_host_capture(host: &Value) -> bool {
     let capture = &host["wayland_capture"];
     let encode = &host["hardware_encode_stages"];
-    host["mode"].as_str().is_some_and(|mode| mode.contains("vaapi-resize/wayland-dmabuf"))
+    host["mode"].as_str().is_some_and(|mode| mode.contains("vaapi-resize/wayland-dmabuf") || mode.contains("gles-resize/wayland-dmabuf"))
         && host["last_sent_frame"]["codec"] == "H.264"
         && host["h264_frames"].as_u64().unwrap_or(0) > 0
         && host["drawn_acks"].as_u64().unwrap_or(0) > 0

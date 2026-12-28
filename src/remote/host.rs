@@ -4404,7 +4404,7 @@ fn serve_authenticated_with_video_policy(
         && capture.enable_cursor_plane()?;
     negotiated_stream.cursor = hello.stream.cursor.negotiate(can_separate);
     #[cfg(feature = "remote-h264")]
-    let native_node = if allow_h264
+    let native_capture = if allow_h264
         && offered.is_hardware()
         && !negotiated_stream.static_lossless
         && let Some(path) = std::env::var_os("JWM_REMOTE_GPU_CAPTURE")
@@ -4429,7 +4429,7 @@ fn serve_authenticated_with_video_policy(
         None
     };
     #[cfg(feature = "remote-h264")]
-    let native = native_node.is_some();
+    let native = native_capture.is_some();
     #[cfg(not(feature = "remote-h264"))]
     let native = false;
     let lossless_session = hevc444_lossless && offered == FrameCodec::Hevc444;
@@ -4670,7 +4670,7 @@ fn serve_authenticated_with_video_policy(
                     codec: negotiated_stream.codec,
                     limits: frame_limits,
                     fps,
-                    native_node,
+                    native_capture,
                     hevc444_lossless: lossless_session,
                     policy,
                     adapt_resolution,
@@ -5816,7 +5816,12 @@ fn stream_frames(
     #[cfg(feature = "remote-h264")]
     let profile = sources.hardware_video.get();
     #[cfg(feature = "remote-h264")]
-    let mut using_gpu_capture = profile.is_some_and(|profile| profile.native_node.is_some());
+    let mut gpu_mode = profile.and_then(|profile| {
+        profile
+            .native_capture
+            .as_ref()
+            .map(super::gpu_host_video::CaptureDevice::capture_mode)
+    });
     #[cfg(feature = "remote-h264")]
     let mut adaptive = profile.and_then(|profile| {
         profile
@@ -6007,22 +6012,22 @@ fn stream_frames(
             control::process(sources, capture, &writer, &mut bundle_control, source_size)?;
             process_pointer(sources, capture, &writer, &mut pointer, source_size)?;
             #[cfg(feature = "remote-h264")]
-            if using_gpu_capture
+            if gpu_mode.is_some()
                 && profile.is_some_and(|profile| !profile.active.load(Ordering::Acquire))
             {
-                using_gpu_capture = false;
+                gpu_mode = None;
                 capture.prepare_cpu_fallback();
             }
             let mode = capture.mode();
             #[cfg(feature = "remote-h264")]
-            let mode = if using_gpu_capture {
+            let mode = if let Some(export) = gpu_mode {
                 // Wayland desktop change notifications describe the scene,
                 // independently of whether the target is SHM or DMA-BUF.
                 let mut removed = CaptureMode::SHM | CaptureMode::XRENDER;
                 if !mode.contains(CaptureMode::DESKTOP_OUTPUT) {
                     removed |= CaptureMode::DAMAGE;
                 }
-                (mode - removed) | CaptureMode::GPU_EXPORT
+                (mode - removed) | export
             } else {
                 mode
             };
@@ -6187,7 +6192,7 @@ fn stream_frames(
             };
             let capture_started = Instant::now();
             #[cfg(feature = "remote-h264")]
-            let gpu_frame = if using_gpu_capture {
+            let gpu_frame = if gpu_mode.is_some() {
                 match capture.frame_gpu() {
                     Ok(Some(frame)) => Some(CapturedPixels::DmaBuf(frame)),
                     Ok(None) => {
@@ -6199,7 +6204,7 @@ fn stream_frames(
                             "jwm-remote: GPU capture failed, switching to JPEG on the same source: {error}"
                         );
                         profile.unwrap().active.store(false, Ordering::Release);
-                        using_gpu_capture = false;
+                        gpu_mode = None;
                         capture.prepare_cpu_fallback();
                         None
                     }
@@ -6533,7 +6538,7 @@ struct HardwareVideoConfig {
     codec: FrameCodec,
     limits: super::messages::FrameLimits,
     fps: u16,
-    native_node: Option<std::path::PathBuf>,
+    native_capture: Option<super::gpu_host_video::CaptureDevice>,
     hevc444_lossless: bool,
     policy: Option<super::adaptive_video::Policy>,
     adapt_resolution: bool,
@@ -6688,7 +6693,7 @@ impl HardwareVideoSender {
         sequence: u64,
         source_version: SourceVersion,
         frame: &super::gpu_host_video::Frame,
-        node: &std::path::Path,
+        node: &super::gpu_host_video::CaptureDevice,
         telemetry: Option<&HostTelemetry>,
     ) -> RemoteResult<Option<bool>> {
         use super::h264_wire::{HardwareFrameHeader, encode_hardware_frame, hardware_has_idr};
@@ -6879,9 +6884,9 @@ fn send_frames_with_encoder_scoped<W: std::io::Write + SetWriteTimeout>(
         }
         let planned_at = Instant::now();
         #[cfg(feature = "remote-h264")]
-        let native_node = profile.and_then(|config| config.native_node.as_deref());
+        let native_capture = profile.and_then(|config| config.native_capture.as_ref());
         #[cfg(feature = "remote-h264")]
-        if native_node.is_some()
+        if native_capture.is_some()
             && profile.is_some_and(|config| !config.active.load(Ordering::Acquire))
         {
             hardware = None;
@@ -6890,7 +6895,7 @@ fn send_frames_with_encoder_scoped<W: std::io::Write + SetWriteTimeout>(
         let hardware_frame = if let Some(codec) = hardware.as_mut() {
             let started = Instant::now();
             let stats = telemetry.stats_json.then_some(telemetry);
-            let encoded = match (&pending.frame, native_node) {
+            let encoded = match (&pending.frame, native_capture) {
                 (CapturedPixels::DmaBuf(frame), Some(node)) => codec.encode_native(
                     &mut payload,
                     sequence,
@@ -6917,7 +6922,7 @@ fn send_frames_with_encoder_scoped<W: std::io::Write + SetWriteTimeout>(
                         eprintln!(
                             "jwm-remote: hardware {} encoding active ({})",
                             codec.codec.name(),
-                            if native_node.is_some() {
+                            if native_capture.is_some() {
                                 "VA-API DMA-BUF"
                             } else if codec.hevc444_lossless {
                                 "NVENC, lossless constant QP 0"

@@ -224,13 +224,25 @@ pub(super) struct GpuFrameLease {
 
 impl GpuFrameLease {
     pub(super) fn map(decoded: &Video) -> RemoteResult<Self> {
+        Self::export(decoded, ffi::AV_HWFRAME_MAP_READ as i32)
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn map_output(target: &mut Video) -> RemoteResult<Self> {
+        Self::export(
+            target,
+            ffi::AV_HWFRAME_MAP_WRITE as i32 | ffi::AV_HWFRAME_MAP_OVERWRITE as i32,
+        )
+    }
+
+    fn export(frame: &Video, access: i32) -> RemoteResult<Self> {
         let mut mapped = Video::empty();
         mapped.set_format(Pixel::DRM_PRIME);
         let result = unsafe {
             ffi::av_hwframe_map(
                 mapped.as_mut_ptr(),
-                decoded.as_ptr(),
-                ffi::AV_HWFRAME_MAP_READ as i32 | ffi::AV_HWFRAME_MAP_DIRECT as i32,
+                frame.as_ptr(),
+                access | ffi::AV_HWFRAME_MAP_DIRECT as i32,
             )
         };
         if result < 0 {
@@ -241,6 +253,35 @@ impl GpuFrameLease {
             .into());
         }
         Ok(Self { mapped })
+    }
+
+    pub(super) fn nv12_attributes(
+        &self,
+        (width, height): (i32, i32),
+        modifiers: bool,
+    ) -> RemoteResult<[Vec<i32>; 2]> {
+        if width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err("invalid native NV12 dimensions".into());
+        }
+        let descriptor = self.descriptor()?;
+        let objects = descriptor
+            .objects
+            .get(..usize::try_from(descriptor.nb_objects)?)
+            .ok_or("invalid DRM object count")?;
+        if descriptor.nb_layers != 2
+            || descriptor.layers[0].format != R8
+            || descriptor.layers[1].format != GR88
+        {
+            return Err("native video requires separate VA-API NV12 R8 and GR88 layers".into());
+        }
+        let y_attributes = attributes(&descriptor.layers[0], objects, (width, height), modifiers)?;
+        let uv_attributes = attributes(
+            &descriptor.layers[1],
+            objects,
+            (width / 2, height / 2),
+            modifiers,
+        )?;
+        Ok([y_attributes, uv_attributes])
     }
 
     pub(super) fn descriptor(&self) -> RemoteResult<&ffi::AVDRMFrameDescriptor> {
@@ -255,6 +296,36 @@ impl GpuFrameLease {
         }
         Ok(unsafe { &*ptr })
     }
+}
+
+pub(super) fn linear_xrgb_attributes(
+    fd: i32,
+    stride: u32,
+    offset: u32,
+    bytes: usize,
+    size: (u16, u16),
+    modifiers: bool,
+) -> RemoteResult<Vec<i32>> {
+    let layer = ffi::AVDRMLayerDescriptor {
+        format: XRGB8888,
+        nb_planes: 1,
+        planes: [ffi::AVDRMPlaneDescriptor {
+            object_index: 0,
+            offset: isize::try_from(offset)?,
+            pitch: isize::try_from(stride)?,
+        }; 4],
+    };
+    let object = ffi::AVDRMObjectDescriptor {
+        fd,
+        size: bytes,
+        format_modifier: 0,
+    };
+    attributes(
+        &layer,
+        &[object],
+        (i32::from(size.0), i32::from(size.1)),
+        modifiers,
+    )
 }
 
 pub(super) fn attributes(

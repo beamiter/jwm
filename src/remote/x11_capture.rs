@@ -89,8 +89,10 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 8;
         /// A locally selected native desktop output or composite.
         const DESKTOP_OUTPUT = 1 << 10;
-        /// X11 server copy and DRI3 export followed by VA-API scaling.
+        /// A native DMA-BUF export for hardware encoding.
         const GPU_EXPORT = 1 << 9;
+        /// GLES is resizing RGB and writing the encoder's NV12 planes.
+        const GPU_GLES = 1 << 11;
         /// Downscaling in the X server instead of on the CPU.
         const XRENDER = 1 << 1;
         /// Reading back through MIT-SHM rather than core `GetImage`.
@@ -123,7 +125,9 @@ impl CaptureMode {
         } else {
             "root"
         });
-        parts.push(if self.contains(Self::GPU_EXPORT) {
+        parts.push(if self.contains(Self::GPU_EXPORT | Self::GPU_GLES) {
+            "gles-resize"
+        } else if self.contains(Self::GPU_EXPORT) {
             "vaapi-resize"
         } else if self.contains(Self::XRENDER) {
             "xrender"

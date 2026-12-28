@@ -61,6 +61,36 @@ impl Probe {
 #[test]
 #[ignore = "requires a selected render node, VA-API encoder and the actual CLI"]
 fn native_cli_desktop_gpu_capture_and_fresh_shm_fallback() {
+    // The capture probe runs without a desktop grant. A listening socket
+    // lets doctor check its path while proving it never even connects.
+    let binary = cli_binary();
+    let directory = PrivateDir::new();
+    let key = generate_key(&binary, &directory);
+    let listener = UnixListener::bind(directory.0.join("metadata.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let result = cli(&binary, &directory.0)
+        .args([
+            "doctor",
+            "--viewer-backend",
+            "wayland-desktop",
+            "--viewer-wayland-display",
+            "metadata.sock",
+            "--key-file",
+        ])
+        .arg(key)
+        .arg("--probe-gpu-capture")
+        .arg(std::env::var_os("JWM_TEST_WAYLAND_GPU_CAPTURE_NODE").unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains("509x501 to 256x256, four colors matched"));
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
     run(Failure::WithdrawGlobal);
     run(Failure::RejectFrame);
 }
@@ -124,6 +154,7 @@ fn run(failure: Failure) {
                 && native_host_capture(&host)
                 && host["mode"].as_str().is_some_and(|mode| {
                     mode.starts_with("wayland-desktop/vaapi-resize/wayland-dmabuf/damage/")
+                        || mode.starts_with("wayland-desktop/gles-resize/wayland-dmabuf/damage/")
                 })
                 && host["damage_skipped"].as_u64().is_some_and(|n| n > 0)
                 && f.last_dmabuf == Some(true)

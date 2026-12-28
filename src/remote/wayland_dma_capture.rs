@@ -2,11 +2,10 @@
 //! A source chooses its own authorization, extent, and capture lifetime.
 use super::{
     RemoteResult,
-    gpu_host_video::{Encoder, Frame, Pixels},
+    gpu_host_video::{CaptureDevice, Frame, Pixels},
     gpu_import::XRGB8888,
     gpu_present::same_drm_device,
-    h264_wire::{h264_padded_dimensions, hardware_has_idr},
-    messages::FrameCodec,
+    h264_wire::h264_padded_dimensions,
 };
 use gbm::{BufferObjectFlags, Device, Format, Modifier};
 use std::{
@@ -130,16 +129,10 @@ impl Gpu {
         path: PathBuf,
         fps: u16,
         frame: Option<Frame>,
-    ) -> RemoteResult<PathBuf> {
+    ) -> RemoteResult<CaptureDevice> {
         // Discard the real authorized frame and private IDR before transport starts.
         let frame = frame.ok_or("Wayland source ended during GPU preflight")?;
-        let mut encoder = Encoder::new(&path, frame.encoded, fps)?;
-        let mut packet = Vec::new();
-        encoder.encode(&frame.pixels, 0, true, &mut packet)?;
-        if !hardware_has_idr(FrameCodec::H264, &packet) {
-            return Err("Wayland VA-API capture preflight did not produce an IDR".into());
-        }
-        Ok(path)
+        CaptureDevice::probe_wayland(path, fps, &frame, &mut Vec::new())
     }
 
     pub(super) fn allocate(

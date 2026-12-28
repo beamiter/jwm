@@ -126,6 +126,9 @@ struct DoctorProbeArgs {
     /// Test same-device NV12 DMA-BUF import into the VA-API H.264 encoder.
     #[arg(long, value_name = "RENDER_NODE")]
     probe_gpu_encode: Option<PathBuf>,
+    /// Test Wayland XRGB DMA-BUF conversion, resize and H.264 encoding with synthetic pixels.
+    #[arg(long, value_name = "RENDER_NODE")]
+    probe_gpu_capture: Option<PathBuf>,
 }
 
 /// Decoded-frame safety limits, independent of the viewport width policy.
@@ -390,7 +393,7 @@ enum Command {
         relay_check: Option<Option<RelayRoute>>,
         /// Test this ID's public phone port and TLS 1.3 without sharing a desktop.
         /// Temporarily uses the route. Stop any existing phone share first.
-        #[arg(long, requires = "relay_check", conflicts_with_all = ["key_file", "display", "viewer_backend", "viewer_wayland_display", "probe_video", "probe_gpu_import", "probe_gpu_present", "probe_gpu_encode"])]
+        #[arg(long, requires = "relay_check", conflicts_with_all = ["key_file", "display", "viewer_backend", "viewer_wayland_display", "probe_video", "probe_gpu_import", "probe_gpu_present", "probe_gpu_encode", "probe_gpu_capture"])]
         phone: bool,
         /// Public phone DNS name or IPv4, if different from the relay host.
         #[arg(long, requires = "phone", value_name = "HOST", value_parser = phone::public_host)]
@@ -2468,6 +2471,10 @@ fn run_doctor(
                     }
                     if capabilities::HARDWARE_VIDEO && backend == ViewerBackend::WaylandDesktop {
                         println!(
+                            "Try --probe-gpu-capture RENDER_NODE on the host and \
+                             --probe-gpu-present RENDER_NODE on the viewer with synthetic pixels."
+                        );
+                        println!(
                             "For H.264 capture of one full output, set JWM_REMOTE_GPU_CAPTURE \
                              to the compositor's render node and use host --wayland-desktop \
                              --once --allow-h264. Crops and switchable shares use SHM."
@@ -2529,6 +2536,9 @@ fn run_doctor(
             "GPU encode import: {}",
             capabilities::probe_gpu_encode(&node)?
         );
+    }
+    if let Some(node) = probes.probe_gpu_capture {
+        println!("GPU capture: {}", capabilities::probe_gpu_capture(&node)?);
     }
     println!("Key path: {:?}", key_file);
     let key_ok = match key_metadata(&key_file, unsafe { libc::geteuid() }) {
@@ -2668,6 +2678,7 @@ mod tests {
             "--relay pc --phone --allow-input",
             "--relay pc --phone --display :0",
             "--relay pc --phone --probe-video",
+            "--relay pc --phone --probe-gpu-capture /dev/dri/renderD128",
         ] {
             assert!(
                 parse(&invalid.split_whitespace().collect::<Vec<_>>()).is_err(),

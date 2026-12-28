@@ -1,7 +1,7 @@
 //! Same-device DMA-BUF capture for an explicitly selected Wayland window.
 use super::*;
 use crate::remote::{
-    gpu_host_video::Frame,
+    gpu_host_video::{CaptureDevice, Frame},
     wayland_dma_capture::{Buffer, Gpu},
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -12,7 +12,7 @@ impl WaylandCapture {
         &mut self,
         path: &Path,
         fps: u16,
-    ) -> RemoteResult<PathBuf> {
+    ) -> RemoteResult<CaptureDevice> {
         if self.state.resize_follow
             || self.state.popups
             || self.state.interactive_popup.enabled

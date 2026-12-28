@@ -3,13 +3,10 @@
 use super::super::{Desktop, PROTOCOL_TIMEOUT, Plan, Rect, RemoteResult};
 use super::{Gpu, State};
 use crate::remote::{
-    gpu_host_video::Frame,
+    gpu_host_video::{CaptureDevice, Frame},
     x11_capture::{ActiveMonitor, CaptureArea},
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{path::Path, time::Instant};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
@@ -44,7 +41,7 @@ impl Desktop {
         &mut self,
         path: &Path,
         fps: u16,
-    ) -> RemoteResult<PathBuf> {
+    ) -> RemoteResult<CaptureDevice> {
         let i = self.gpu_output()?;
         let state = &mut self.wire.state;
         let path = state.gpu.activate(&state.outputs[i].formats, path)?;

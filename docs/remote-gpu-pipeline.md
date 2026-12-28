@@ -55,13 +55,25 @@ DMA-BUF import, conversion, submit and output stages.
 
 ## Native Wayland host path
 
-A fixed read-only Wayland window can use linear XRGB8888 DMA-BUF capture
-and H.264 encoding on the compositor's DRM device. The host waits for
-capture completion and owns a fresh buffer until VA-API finishes the GPU
-conversion to NV12. The import uses aligned storage and processes only
-the visible source rectangle. A failed capture import or render triggers a
-fresh SHM capture of the same authorized window. The native Wayland viewer
-can hardware decode H.264 and use SHM or opt-in DMA-BUF presentation.
+A fixed read-only Wayland window or a single full desktop output with
+matching logical and capture dimensions can use linear XRGB8888 DMA-BUFs.
+The host waits for capture completion and owns a fresh buffer through GPU
+conversion to NV12 on the compositor's DRM device. Only the visible source
+rectangle contributes pixels, even if storage includes alignment padding.
+
+The preflight tries VA-API video processing first. If configuration or
+context creation fails before submission, it can retry using GLES on the
+same device. Two draws write limited-range BT.709 luma and averaged 2×2
+chroma to the encoder surface's R8 and GR88 planes. The host waits for a
+GPU fence before submitting to `h264_vaapi`. A live import or render failure
+triggers a fresh SHM capture and JPEG on the same authorized source.
+
+Run `jwm-remote doctor --viewer-backend wayland-desktop --probe-gpu-capture /dev/dri/renderD128`
+to check conversion independently of a live capture. The host generates its
+own 509×501 test image in 512×512 storage, encodes a 256×256 keyframe and
+checks four colors after VA-API decoding. The device test does not connect
+to the compositor. Run `scripts/test-remote-wayland-cli.sh --gpu-desktop /dev/dri/renderD128`
+to exercise compositor capture and fallback on a private output.
 [Host configuration](remote-control.md#experimental-scheduling-controls) ·
 [Native Wayland capture test evidence](benchmarks/remote-upgrade-2026-11-20/README.md#native-wayland-host-capture-and-encode)
 

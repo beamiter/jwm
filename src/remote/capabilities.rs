@@ -102,3 +102,15 @@ pub fn probe_gpu_encode(render_node: &Path) -> RemoteResult<String> {
         Err("GPU encode import probe requires the remote-h264 build feature".into())
     }
 }
+
+pub fn probe_gpu_capture(render_node: &Path) -> RemoteResult<String> {
+    #[cfg(all(feature = "remote-wayland", feature = "remote-h264"))]
+    {
+        super::gpu_present::probe_capture(render_node)
+    }
+    #[cfg(not(all(feature = "remote-wayland", feature = "remote-h264")))]
+    {
+        let _ = render_node;
+        Err("Wayland GPU capture probe requires remote-wayland and remote-h264".into())
+    }
+}

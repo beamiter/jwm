@@ -14,7 +14,7 @@ use std::{
     fs::File,
     io::{self, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
-    path::Path,
+    path::{Path, PathBuf},
     ptr::null_mut,
     time::{Duration, Instant},
 };
@@ -90,6 +90,21 @@ impl Pixels {
             offset,
             modifier,
         })
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(in crate::remote) fn egl_attributes(&self, modifiers: bool) -> RemoteResult<Vec<i32>> {
+        if self.modifier != 0 {
+            return Err("Wayland GLES capture requires a linear RGB source".into());
+        }
+        crate::remote::gpu_import::linear_xrgb_attributes(
+            self.memory.as_raw_fd(),
+            self.pitch,
+            self.offset,
+            usize::try_from(self.size)?,
+            self.visible,
+            modifiers,
+        )
     }
 
     #[cfg(feature = "remote-wayland")]
@@ -236,7 +251,7 @@ pub(in crate::remote) fn probe(
     let size = (256, 256);
     let source = Staging::new(conn, root, size, 0xda6c31)?;
     let pixels = copy_x11(conn, root, source.pixmap, (0, 0), size)?;
-    let mut encoder = Encoder::new(node, size, fps)?;
+    let mut encoder = Encoder::new(&CaptureDevice::vpp(node.to_owned()), size, fps)?;
     let mut encoded = Vec::new();
     encoder.encode(&pixels, 0, true, &mut encoded)?;
     if !crate::remote::h264_wire::hardware_has_idr(
@@ -442,11 +457,107 @@ impl Drop for ImportedRgb<'_> {
     }
 }
 
-pub(in crate::remote) struct Encoder {
-    encoder: codec::encoder::video::Encoder,
+// Preserve the preflight result across the capture and encoding threads.
+// Only the immutable node and conversion choice cross that boundary.
+#[derive(Debug, Clone)]
+pub(in crate::remote) struct CaptureDevice {
+    node: PathBuf,
+    #[cfg(feature = "remote-wayland")]
+    gles: bool,
+}
+
+impl CaptureDevice {
+    pub(in crate::remote) fn vpp(node: PathBuf) -> Self {
+        Self {
+            node,
+            #[cfg(feature = "remote-wayland")]
+            gles: false,
+        }
+    }
+
+    pub(in crate::remote) fn capture_mode(&self) -> crate::remote::x11_capture::CaptureMode {
+        use crate::remote::x11_capture::CaptureMode;
+        #[cfg(feature = "remote-wayland")]
+        if self.gles {
+            return CaptureMode::GPU_EXPORT | CaptureMode::GPU_GLES;
+        }
+        CaptureMode::GPU_EXPORT
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(in crate::remote) fn gles(&self) -> bool {
+        self.gles
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(in crate::remote) fn probe_wayland(
+        node: PathBuf,
+        fps: u16,
+        frame: &Frame,
+        packet: &mut Vec<u8>,
+    ) -> RemoteResult<Self> {
+        let mut selected = Self::vpp(node);
+        let attempt = |selected: &Self, packet: &mut Vec<u8>| {
+            let mut encoder = Encoder::new(selected, frame.encoded, fps)?;
+            encoder.encode(&frame.pixels, 0, true, packet)
+        };
+        match attempt(&selected, packet) {
+            Ok(_) => {}
+            // Only setup failed. No VA conversion was submitted and the same
+            // immutable, authorized frame can be read safely on a new device context.
+            Err(error) if error.is::<VppUnavailable>() => {
+                selected.gles = true;
+                attempt(&selected, packet).map_err(|other| {
+                    format!("{error}, GLES capture conversion unavailable: {other}")
+                })?;
+                eprintln!("jwm-remote: using GLES for Wayland capture conversion ({error})");
+            }
+            Err(error) => return Err(error),
+        }
+        if !crate::remote::h264_wire::hardware_has_idr(
+            crate::remote::messages::FrameCodec::H264,
+            packet,
+        ) {
+            return Err("Wayland VA-API capture preflight did not produce an IDR".into());
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Debug)]
+struct VppUnavailable(&'static str, i32);
+
+impl std::fmt::Display for VppUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: VA-API status 0x{:x}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for VppUnavailable {}
+
+fn vpp_setup(operation: &'static str, status: i32) -> RemoteResult<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(VppUnavailable(operation, status).into())
+    }
+}
+
+struct VideoProcessor {
     config: VaId,
     sync: VaSync,
     api: VaApi,
+}
+
+enum Converter {
+    Va(VideoProcessor),
+    #[cfg(feature = "remote-wayland")]
+    Gles(Box<crate::remote::gpu_present::GlesConverter>),
+}
+
+pub(in crate::remote) struct Encoder {
+    encoder: codec::encoder::video::Encoder,
+    converter: Converter,
     frames: FramesContext,
     size: (u16, u16),
 }
@@ -459,11 +570,13 @@ pub(in crate::remote) struct Timings {
 }
 
 impl Encoder {
-    pub(in crate::remote) fn new(node: &Path, size: (u16, u16), fps: u16) -> RemoteResult<Self> {
+    pub(in crate::remote) fn new(
+        selected: &CaptureDevice,
+        size: (u16, u16),
+        fps: u16,
+    ) -> RemoteResult<Self> {
         ffmpeg::init()?;
-        let node = CString::new(node.as_os_str().as_bytes())?;
-        let api = VaApi::open()?;
-        let sync = VaSync::new()?;
+        let node = CString::new(selected.node.as_os_str().as_bytes())?;
         let mut device = FramesContext(null_mut());
         let (frames, display) = unsafe {
             check(
@@ -497,21 +610,7 @@ impl Encoder {
             )?;
             (frames, display)
         };
-        let mut config = VaId {
-            id: VA_INVALID_ID,
-            display,
-            destroy: api.destroy_config,
-        };
-        va_check("creating the VA-API video processing config", unsafe {
-            (api.create_config)(
-                display,
-                -1,
-                VA_VIDEO_PROC,
-                std::ptr::null(),
-                0,
-                &mut config.id,
-            )
-        })?;
+        let converter = Converter::new(selected, display)?;
         let codec =
             ffmpeg::encoder::find_by_name("h264_vaapi").ok_or("FFmpeg h264_vaapi unavailable")?;
         let mut encoder = codec::Context::new_with_codec(codec).encoder().video()?;
@@ -531,9 +630,7 @@ impl Encoder {
         let encoder = encoder.open_as_with(codec, options)?;
         Ok(Self {
             encoder,
-            config,
-            sync,
-            api,
+            converter,
             frames,
             size,
         })
@@ -547,15 +644,22 @@ impl Encoder {
         output: &mut Vec<u8>,
     ) -> RemoteResult<Timings> {
         let started = Instant::now();
-        let display = self.config.display;
-        let source = ImportedRgb::open(&self.api, display, pixels)?;
-        let imported = Instant::now();
         let mut frame = Video::empty();
         check("acquiring an NV12 encode surface", unsafe {
             ffi::av_hwframe_get_buffer(self.frames.0, frame.as_mut_ptr(), 0)
         })?;
-        let target = super::vaapi_handle(&frame)?.1;
-        self.convert(source.id, target, pixels.visible, &frame)?;
+        let import = match &mut self.converter {
+            Converter::Va(processor) => {
+                let importing = Instant::now();
+                let source = ImportedRgb::open(&processor.api, processor.config.display, pixels)?;
+                let import = importing.elapsed();
+                let target = super::vaapi_handle(&frame)?.1;
+                processor.convert(source.id, target, pixels.visible, self.size, &frame)?;
+                import
+            }
+            #[cfg(feature = "remote-wayland")]
+            Converter::Gles(converter) => converter.convert(pixels, &mut frame, self.size)?,
+        };
         let converted = Instant::now();
         let pts = i64::try_from(sequence)?;
         frame.set_pts(Some(pts));
@@ -572,18 +676,49 @@ impl Encoder {
         output.clear();
         output.extend_from_slice(packet.data().ok_or("VA-API returned an empty packet")?);
         Ok(Timings {
-            import: imported - started,
-            conversion: converted - imported,
+            import,
+            conversion: (converted - started).saturating_sub(import),
             submit: submitted - converted,
             output: submitted.elapsed(),
         })
     }
+}
 
+impl Converter {
+    fn new(_selected: &CaptureDevice, display: Handle) -> RemoteResult<Self> {
+        #[cfg(feature = "remote-wayland")]
+        if _selected.gles() {
+            let gl = crate::remote::gpu_present::GlesConverter::new(&_selected.node)?;
+            return Ok(Self::Gles(Box::new(gl)));
+        }
+        let api = VaApi::open()?;
+        let sync = VaSync::new()?;
+        let mut config = VaId {
+            id: VA_INVALID_ID,
+            display,
+            destroy: api.destroy_config,
+        };
+        vpp_setup("creating the VA-API video processing config", unsafe {
+            (api.create_config)(
+                display,
+                -1,
+                VA_VIDEO_PROC,
+                std::ptr::null(),
+                0,
+                &mut config.id,
+            )
+        })?;
+        Ok(Self::Va(VideoProcessor { config, sync, api }))
+    }
+}
+
+impl VideoProcessor {
     fn convert(
         &self,
         source: u32,
         mut target: u32,
         size: (u16, u16),
+        output_size: (u16, u16),
         frame: &Video,
     ) -> RemoteResult<()> {
         let api = &self.api;
@@ -600,7 +735,7 @@ impl Encoder {
             height,
         };
         let input = rect(size);
-        let output = rect(self.size);
+        let output = rect(output_size);
         // Unused pointers, enums and reserved fields are zero per the libva
         // ABI. The VA buffer copies this struct, borrowing the two rectangles
         // until rendering has been submitted.
@@ -616,13 +751,13 @@ impl Encoder {
             destroy: api.destroy_buffer,
         };
         unsafe {
-            va_check(
+            vpp_setup(
                 "creating the VA-API conversion context",
                 (api.create_context)(
                     display,
                     self.config.id,
-                    i32::from(self.size.0),
-                    i32::from(self.size.1),
+                    i32::from(output_size.0),
+                    i32::from(output_size.1),
                     VA_PROGRESSIVE,
                     &mut target,
                     1,
