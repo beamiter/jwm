@@ -17,6 +17,18 @@ pub struct CursorShape {
     pub rgba: Vec<u8>,
 }
 impl CursorShape {
+    /// An invisible position still references a known, non-private shape.
+    pub(super) fn hidden() -> Self {
+        Self {
+            id: u64::MAX,
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![0; 4],
+        }
+    }
+
     pub fn validate(&self) -> RemoteResult<()> {
         if self.id == 0
             || self.width == 0

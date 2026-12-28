@@ -16,7 +16,7 @@ wait_paste() {
     done
 }
 if $dual; then
-    JWM_TEST_EVENT_LOG=/pair-events native_shell_client --fullscreen --title RemoteProbe \
+    JWM_TEST_EVENT_LOG=/pair-events native_shell_client --fullscreen --cursor-probe --title RemoteProbe \
         --color 2020ef >/client.log 2>&1 &
     probe=$!
     sleep .8

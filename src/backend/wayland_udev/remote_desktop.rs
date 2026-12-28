@@ -1,5 +1,7 @@
 //! Local authorization for a foreground desktop share. A selected window
 //! cannot be promoted to this scope. Only physical input can approve a share.
+#[path = "remote_desktop_cursor.rs"]
+pub(crate) mod cursor;
 #[path = "remote_desktop_drop.rs"]
 pub(super) mod file_drop;
 pub(crate) use file_drop::drag;
@@ -82,6 +84,7 @@ struct Share {
     keymap: Option<KeymapFileId>,
     /// Strong ownership never leaves the grant, including during readback.
     frame_ready: Arc<AtomicBool>,
+    cursor: Option<Box<cursor::Channel>>,
 }
 
 impl Share {
@@ -134,6 +137,7 @@ pub(super) enum SeatEvent {
 #[derive(Default)]
 pub(crate) struct Desktop {
     share: Option<Share>,
+    cursor_available: bool,
     file_drop: Option<Box<file_drop::Pending>>,
     viewer_press: Option<file_drop::ViewerPress>,
     pub(super) outgoing: drag::Outgoing,
@@ -326,6 +330,7 @@ fn start(
         deadline: Some(Instant::now() + Duration::from_secs(CONFIRM_SECONDS)),
         keymap: None,
         frame_ready: Arc::default(),
+        cursor: None,
     };
     let displays = if share.screens.len() == 1 {
         share.screens[0].output.name()
@@ -398,6 +403,16 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
     ) {
         let owns = state.remote_desktop.owned_by(owner);
         let event = match request {
+            Request::SeparateCursor => {
+                check(state);
+                cursor::negotiate(state, owner);
+                return;
+            }
+            Request::NextCursor => {
+                check(state);
+                cursor::request(state, owner);
+                return;
+            }
             Request::ReleaseFileDrag { id } => {
                 let object = init.init(id, ());
                 if !owns

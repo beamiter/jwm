@@ -91,6 +91,23 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_hub(root)
                 path.write_bytes(before)
 
+    def test_native_desktop_cursor_checks_timing_hotspot_and_restored_background(self):
+        data = {"native_cursor_counts": [60, 4]}
+        for name, hot in (("start", [0]), ("back", [1]), ("hide", []),
+                          ("to_lower", [3, 5, 7]), ("motion", [4])):
+            data["view_" + name] = [(255, 0, 255) if i in hot else KMS.BLUE for i in range(9)]
+        self.assertTrue(KMS.validate_host_cursor(data.__getitem__)["offset"])
+        for key, i in (("back", 0), ("hide", 1), ("to_lower", 6), ("to_lower", 7), ("motion", 4)):
+            colors = data["view_" + key]
+            before = colors[i]
+            colors[i] = KMS.BLUE if before != KMS.BLUE else (255, 0, 255)
+            with self.assertRaises(RuntimeError):
+                KMS.validate_host_cursor(data.__getitem__)
+            colors[i] = before
+        data["native_cursor_counts"] = [0, 3]
+        with self.assertRaises(RuntimeError):
+            KMS.validate_host_cursor(data.__getitem__)
+
     def test_independent_cursor_needs_motion_shapes_no_trails_and_fewer_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -208,6 +225,8 @@ class DesktopTests(unittest.TestCase):
             KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(path / "viewer/pair_covered.png")
             for label in ("first", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+                if label == "revealed":
+                    frame.paste("magenta", (173, 271, 197, 289))
                 if label in ("second", "whole", "menu_whole"):
                     frame.paste(KMS.BACKGROUND, (0 if label == "second" else 512, 0, 1024, 768))
                 frame.save(path / f"viewer/pair_{label}.png")
@@ -215,6 +234,16 @@ class DesktopTests(unittest.TestCase):
             panel.paste("white", (340, 8, 685, 185))
             panel.save(path / "viewer/pair_menu.png")
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
+            for label in ("revealed", "second"):
+                image = path / f"viewer/pair_{label}.png"
+                before = image.read_bytes()
+                with KMS.Image.open(image) as source:
+                    bad = source.copy()
+                bad.paste("magenta", (105, 171, 129, 189))
+                bad.save(image)
+                with self.assertRaisesRegex(RuntimeError, "native cursor"):
+                    KMS.validate_remote_pair(path)
+                image.write_bytes(before)
             for bad in [attempts[:-1], [["drag_requested"]] + attempts, attempts[2:]]:
                 KMS.save(sent, bad)
                 with self.assertRaises(RuntimeError):

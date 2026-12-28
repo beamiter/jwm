@@ -1507,7 +1507,9 @@ codec `1` (JPEG tiles), cursor `1` (composited) or `2` (independent), input `1`
 (X11 keycodes). An X11 viewer checks local XRender ARGB32 support. A native
 Wayland desktop viewer checks for ARGB8888 shared memory and xdg-shell v3.
 Both accept composited fallback. An X11 host with XFixes and exactly one X
-screen/root can select independent when requested. Cursor display is
+screen/root can select independent when requested. A JWM desktop host
+can do the same with local desktop protocol v6 or later and a compositor
+route that keeps the cursor separate from the output texture. Cursor display is
 independent of input permission, so
 view-only viewers also see host-local cursor movement.
 Version 9 appends a big-endian `u64` aggregate clipboard file-byte limit after
@@ -2853,7 +2855,7 @@ retained but hidden until matching video geometry arrives; old cursor state
 cannot overlay a new same-size source. Source monitor changes that previously
 required reconnect still require reconnect; epochs do not expand input scope.
 
-The host polls authoritative XFixes shape and pointer position on a separate
+The X11 host polls authoritative XFixes shape and pointer position on a separate
 16 ms deadline before video-FPS pacing and credit checks. Video readback can
 still delay a cursor poll; this is not a separate capture connection/thread.
 Cursor messages do not renew the receiver’s video idle budget. Cursor-only
@@ -2885,6 +2887,23 @@ Multi-X-screen servers explicitly negotiate composited fallback: XFixes cursor
 images have no root identity, so a pointer crossing roots between replies
 cannot be safely admitted. Ordinary multiple monitors on one RandR root
 remain supported by the independent plane.
+
+On JWM Wayland, only the approved helper may request separate pixels.
+The compositor waits for the first successful output readback, then
+answers one outstanding request with the latest cursor. It renders the
+named or application-provided cursor alone into a transparent target when
+its contents, size or hotspot change. The pixels travel locally in a
+sealed file. Position-only updates reuse that image. A hidden cursor,
+an oversized image or a pointer outside the approved outputs clears it.
+The helper also checks the selected monitor, crop and gaps before assigning
+a network shape ID. The cursor uses the same connection and revocation
+conditions as the display share. `JWM_REMOTE_CURSOR_WORKER` applies only
+to X11 sources.
+
+Other screen captures on the same output keep their own pixels. Older
+compositors and scene-linear output paths use the cursor-in-video mode.
+If an active separated share changes to a rendering path that bakes in
+the cursor, the helper must start a fresh share.
 
 Live X11 behavior and end-to-end latency still require validation on a real
 server: this cloud environment cannot create the Unix socket Xvfb needs.

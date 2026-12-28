@@ -4401,7 +4401,7 @@ fn serve_authenticated_with_video_policy(
         capture.disable_native_resize();
     }
     let can_separate = hello.stream.cursor == super::messages::CursorMode::Independent
-        && capture.enable_cursor_plane();
+        && capture.enable_cursor_plane()?;
     negotiated_stream.cursor = hello.stream.cursor.negotiate(can_separate);
     #[cfg(feature = "remote-h264")]
     let native_node = if allow_h264
@@ -5835,7 +5835,9 @@ fn stream_frames(
     let mut cursor_sender = CursorSender::default();
     let mut next_cursor_poll = Instant::now();
     let mut previous_cursor_poll = None;
-    let cursor_worker = if capture.cursor_plane_enabled()
+    // The optional worker owns an X11 connection. Native desktop samples
+    // arrive on the approved capture connection, even with this flag set.
+    let cursor_worker = if capture.cursor_capture_scope().is_some()
         && std::env::var_os("JWM_REMOTE_CURSOR_WORKER").as_deref() == Some("1".as_ref())
     {
         match IndependentCursor::start(

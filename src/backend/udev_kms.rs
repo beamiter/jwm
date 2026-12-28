@@ -1,4 +1,5 @@
 use super::fbo_presentation::OutputRoute;
+use crate::backend::wayland_udev::remote_desktop::cursor as desktop_cursor;
 use crate::backend::wayland_udev::{capture_popup_snapshot, xwayland_feedback::XWaylandFeedback};
 
 #[path = "kms_cards.rs"]
@@ -9360,9 +9361,8 @@ impl KmsState {
 
     /// Fulfill pending ext-image-copy-capture-v1 frames for `output`. Mirrors
     /// `fulfill_screencopy_frames` (render to offscreen, read back, copy into the
-    /// client SHM buffer) but sends the ext protocol completion events. Output
-    /// sources are serviced; toplevel sources are failed (not yet supported) so
-    /// clients do not wait forever.
+    /// client SHM buffer) but sends the ext protocol completion events.
+    /// Never remove the cursor from an unrelated screencast of the same output.
     fn fulfill_image_capture_frames(
         renderer: &mut GlesRenderer,
         offscreen_cache: &mut Option<(i32, i32, GlesRenderbuffer)>,
@@ -9370,6 +9370,7 @@ impl KmsState {
         width: i32,
         height: i32,
         elements: &[KmsRenderElement],
+        separate_prefix: usize,
         pending: &crate::backend::wayland_udev::image_copy_capture::PendingImageCaptureQueue,
         counters: Option<
             &std::sync::Arc<std::sync::Mutex<crate::backend::wayland::state::CaptureCounters>>,
@@ -9377,20 +9378,21 @@ impl KmsState {
     ) {
         use crate::backend::wayland_udev::image_copy_capture::CaptureSource;
         use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
-        use smithay::reexports::wayland_server::protocol::wl_output;
-        use smithay::wayland::shm::with_buffer_contents_mut;
 
-        let frames = {
+        let (frames, clean) = {
             let mut queue = pending.lock_safe();
             let mut matching = Vec::new();
+            let mut clean = Vec::new();
             let mut remaining = Vec::new();
             for f in queue.drain(..) {
                 match &f.source {
-                    CaptureSource::Output(o, _) if o == output => {
-                        if f.output_grant_live() {
-                            matching.push(f);
-                        } else {
+                    CaptureSource::Output(o, grant) if o == output => {
+                        if !f.output_grant_live() {
                             f.frame.failed(FailureReason::Stopped);
+                        } else if grant.is_some() && separate_prefix > 0 {
+                            clean.push(f);
+                        } else {
+                            matching.push(f);
                         }
                     }
                     // Toplevel frames are output-independent; leave them queued for
@@ -9400,12 +9402,37 @@ impl KmsState {
                 }
             }
             *queue = remaining;
-            matching
+            (matching, clean)
         };
-
-        if frames.is_empty() {
-            return;
+        for (batch, scene) in [(frames, elements), (clean, &elements[separate_prefix..])] {
+            if !batch.is_empty() {
+                Self::render_image_capture_batch(
+                    renderer,
+                    offscreen_cache,
+                    width,
+                    height,
+                    scene,
+                    batch,
+                    counters,
+                );
+            }
         }
+    }
+
+    fn render_image_capture_batch(
+        renderer: &mut GlesRenderer,
+        offscreen_cache: &mut Option<(i32, i32, GlesRenderbuffer)>,
+        width: i32,
+        height: i32,
+        elements: &[KmsRenderElement],
+        frames: Vec<crate::backend::wayland_udev::image_copy_capture::PendingImageCapture>,
+        counters: Option<
+            &std::sync::Arc<std::sync::Mutex<crate::backend::wayland::state::CaptureCounters>>,
+        >,
+    ) {
+        use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
+        use smithay::reexports::wayland_server::protocol::wl_output;
+        use smithay::wayland::shm::with_buffer_contents_mut;
 
         // Render dmabuf-backed frames directly into the client buffer (no readback).
         let mut shm_frames = Vec::with_capacity(frames.len());
@@ -11328,6 +11355,10 @@ impl KmsState {
         // Output management can change the layout after the input loop.
         // Retire the previous grant before a queued output readback runs.
         crate::backend::wayland_udev::remote_desktop::check(state);
+        desktop_cursor::available(
+            state,
+            !compositor.is_some_and(|c| c.scene_linear_color_path_active()),
+        );
         // Ahead of the early return: a capture of a dark or replaced output
         // must be answered even when nothing on screen needs a frame.
         self.fail_unservable_output_captures(&state.soft_disabled_outputs);
@@ -11379,6 +11410,23 @@ impl KmsState {
                 compositor.output_texture_id(),
                 compositor.output_texture_generation(),
             );
+        }
+
+        let separate_cursor = desktop_cursor::enabled(state);
+        if separate_cursor {
+            let output = self
+                .outputs
+                .iter()
+                .enumerate()
+                .find(|(i, _)| {
+                    external_plan.output(*i).is_some_and(|o| {
+                        o.participating
+                            && o.cursor_position.is_some()
+                            && o.assembles(ExternalElementClass::Cursor)
+                    })
+                })
+                .map(|(_, o)| &o.output);
+            desktop_cursor::begin(state, output);
         }
 
         // One lock per frame, not one per output: the render body has an
@@ -11633,6 +11681,26 @@ impl KmsState {
                     );
                 }
             }
+
+            // The desktop share includes client-provided cursors as well as
+            // named ones. Keep this separate from the trusted prefix used
+            // for presentation. No drag icons, popups or windows enter it.
+            let separate_prefix = if separate_cursor {
+                if let Some((x, y)) = external_output.cursor_position
+                    && external_output.assembles(ExternalElementClass::Cursor)
+                {
+                    desktop_cursor::observe(
+                        state,
+                        &out.output,
+                        &mut self.renderer,
+                        (x.saturating_sub(ox), y.saturating_sub(oy)),
+                        &elements,
+                    );
+                }
+                elements.len()
+            } else {
+                0
+            };
 
             if state.session_locked {
                 if external_output.assembles(ExternalElementClass::SessionLock)
@@ -12576,6 +12644,7 @@ impl KmsState {
                     out_w,
                     out_h,
                     &elements,
+                    separate_prefix,
                     pending_queue,
                     self.capture_counters.as_ref(),
                 );
@@ -13110,6 +13179,10 @@ impl KmsState {
                     break;
                 }
             }
+        }
+
+        if separate_cursor {
+            desktop_cursor::flush(state);
         }
 
         // ── ext-image-copy-capture toplevel (single-window) fulfillment ──

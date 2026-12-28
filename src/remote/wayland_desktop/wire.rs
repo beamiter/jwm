@@ -1,5 +1,7 @@
 //! One bounded connection for the immutable catalog, local authorization,
 //! capture buffers and the control handle. Never resolve a replacement by name.
+#[path = "cursor.rs"]
+mod cursor;
 #[path = "file_drop.rs"]
 pub(super) mod file_drop;
 
@@ -55,6 +57,7 @@ struct State {
     manager: Option<ExtImageCopyCaptureManagerV1>,
     monitors: Vec<ActiveMonitor>,
     catalog_done: bool,
+    cursor: cursor::Cursor,
     file_flags: u32,
     keymap: Option<NativeKeymap>,
     input_result: Option<u32>,
@@ -413,6 +416,30 @@ impl Dispatch<JwmRemoteDesktopV1, ()> for State {
                 }
             }
             desktop::Event::Ready if s.catalog_done && !s.ready => s.ready = true,
+            desktop::Event::CursorMode { enabled }
+                if s.ready && s.cursor.mode.is_none() && enabled <= 1 =>
+            {
+                s.cursor.mode = Some(enabled == 1);
+            }
+            desktop::Event::CursorShape {
+                pixels,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                if s.cursor
+                    .shape(File::from(pixels), width, height, hotspot_x, hotspot_y)
+                    .is_err()
+                {
+                    s.fail("invalid Wayland desktop cursor image");
+                }
+            }
+            desktop::Event::CursorPosition { visible, x, y } => {
+                if !s.cursor.position(visible, x, y) {
+                    s.fail("invalid Wayland desktop cursor position");
+                }
+            }
             desktop::Event::InputResult { status } if s.ready && s.input_result.is_none() => {
                 s.input_result = Some(status)
             }

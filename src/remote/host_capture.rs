@@ -511,20 +511,20 @@ impl HostCapture {
             },
         }
     }
-    pub(super) fn enable_cursor_plane(&mut self) -> bool {
-        match self {
+    pub(super) fn enable_cursor_plane(&mut self) -> RemoteResult<bool> {
+        Ok(match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => false,
+            Self::WaylandDesktop(c) => c.enable_cursor_plane()?,
             Self::Desktop(c) => c.enable_cursor_plane(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => false,
             Self::Window(_) => false,
-        }
+        })
     }
     pub(super) fn cursor_plane_enabled(&self) -> bool {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => false,
+            Self::WaylandDesktop(c) => c.cursor_plane_enabled(),
             Self::Desktop(c) => c.cursor_plane_enabled(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => false,
@@ -534,7 +534,7 @@ impl HostCapture {
     pub(super) fn poll_cursor_plane(&mut self) -> RemoteResult<Option<CursorSample>> {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => Ok(None),
+            Self::WaylandDesktop(c) => c.poll_cursor_plane(),
             Self::Desktop(c) => c.poll_cursor_plane(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(_) => Ok(None),

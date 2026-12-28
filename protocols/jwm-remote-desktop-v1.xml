@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="5">
+  <interface name="jwm_remote_desktop_v1" version="6">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -94,6 +94,35 @@
       </description>
       <arg name="id" type="new_id" interface="jwm_remote_file_drag_v1"/>
     </request>
+    <request name="separate_cursor" since="6">
+      <description summary="Request clean video and a separate desktop cursor">
+        Available to the ready owner only. The cursor_mode reply applies
+        to subsequent output captures made through this grant, overriding
+        PaintCursors only when enabled. Does not grant seat access.
+      </description>
+    </request>
+    <event name="cursor_mode" since="6">
+      <arg name="enabled" type="uint" summary="0 composited, 1 separate"/>
+    </event>
+    <request name="next_cursor" since="6">
+      <description summary="Wait for the next changed cursor snapshot">
+        One outstanding request. Published after a successful output capture
+        and only for the approved outputs. A visible cursor's shape precedes
+        the first position that uses it. A hidden position retires that shape.
+      </description>
+    </request>
+    <event name="cursor_shape" since="6">
+      <arg name="pixels" type="fd" summary="sealed, tightly packed premultiplied RGBA, top row first"/>
+      <arg name="width" type="uint" summary="1 to 256 desktop logical pixels"/>
+      <arg name="height" type="uint" summary="1 to 256 desktop logical pixels"/>
+      <arg name="hotspot_x" type="uint"/>
+      <arg name="hotspot_y" type="uint"/>
+    </event>
+    <event name="cursor_position" since="6">
+      <arg name="visible" type="uint" summary="0 hidden, 1 visible"/>
+      <arg name="x" type="int" summary="desktop logical x, zero when hidden"/>
+      <arg name="y" type="int" summary="desktop logical y, zero when hidden"/>
+    </event>
   </interface>
   <interface name="jwm_remote_file_drop_v1" version="1">
     <description summary="A single copy of a locally staged file selection">

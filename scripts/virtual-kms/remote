@@ -331,6 +331,81 @@ wait_exit "$host"
 kill "$probe" "$target"
 wait_exit "$probe"
 wait_exit "$target"
+# Keep only the cursor interval count and video frame count. The final
+# window can be partial, so sum over all windows in the viewer process.
+cursor_counts() {
+    awk -F'"cursor_interval_ms":' '
+    /"type":"jwm_remote_viewer_stats"/ && NF==2 {
+        if (match($2, /"observations":[0-9]+/)) c += substr($2,RSTART+15,RLENGTH-15)
+        if (match($0, /"received":[0-9]+/)) v += substr($0,RSTART+11,RLENGTH-11)
+    }
+    END { printf "[%d,%d]\n", c,v }' /viewer.log
+}
+# A Wayland client supplies its own 24x18 magenta sprite. The X11 viewer
+# must track it even with one-FPS video and the optional X11 worker flag.
+JWM_TEST_EVENT_LOG=/native-cursor-events native_shell_client --fullscreen --cursor-probe \
+    --title CursorProbe --color 2020ef >/client.log 2>&1 &
+probe=$!
+sleep .8
+step move
+sleep .3
+JWM_REMOTE_CURSOR_WORKER=1 start_share --fps 1
+step remote_approve
+wait_log /host.log 'listening on' "$host"
+DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --viewer-backend x11 --jpeg --view-only \
+    --stats-json --window-size 1024x768 --key-file /root/test.key >/viewer.log 2>&1 &
+viewer=$!
+wait_log /viewer.log 'connected;' "$viewer"
+sleep .5
+window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+test -n "$window"
+geometry=$(xctl getwindowgeometry --shell "$window")
+[ "$(field WIDTH)" = 1024 ]
+[ "$(field HEIGHT)" = 768 ]
+stride=$(be32 48)
+base=$(( $(be32 0) + 12 * $(be32 76) + $(field Y) * stride + $(field X) * 4 ))
+cursor_pixel() {
+    pos=$((base + $2 * stride + $1 * 4 ))
+    set -- $(od -An -tu1 -N3 -j"$pos" /fb/Xvfb_screen0)
+    printf '[%d,%d,%d]' "$3" "$2" "$1"
+}
+view_sprite() {
+    printf '['
+    cursor_pixel 180 276
+    printf ','
+    cursor_pixel 230 320
+    printf ','
+    cursor_pixel 600 280
+    printf ','
+    cursor_pixel 900 620
+    printf ','
+    cursor_pixel 322 226
+    printf ','
+    # Phase two offsets the client cursor by (3, -2). Check the
+    # inside, outside and far corner of its shifted rectangle.
+    cursor_pixel 897 614
+    printf ','
+    cursor_pixel 894 616
+    printf ','
+    cursor_pixel 918 629
+    printf ','
+    cursor_pixel 600 500
+    printf ']\n'
+}
+report view_start view_sprite
+for action in back hide to_lower motion;do
+    step "$action"
+    sleep .3
+    report "view_$action" view_sprite
+done
+step remote_revoke
+wait_exit "$host"
+wait_exit "$viewer"
+report native_cursor_counts cursor_counts
+! grep -q 'X11 cursor sampler' /host.log || exit 1
+kill "$probe"
+wait_exit "$probe"
+echo "Wayland application cursor, offset, hide and motion completed"
 # Reverse direction. The native Wayland viewer has no DISPLAY. Observe
 # real server-side X events, including the local escape and reacquisition.
 DISPLAY=:92 xsetroot -solid '#ef2020'
@@ -588,16 +663,6 @@ wait_exit "$host"
 wait "$viewer"
 kill "$cursor_probe"
 wait_exit "$cursor_probe"
-# Keep only the cursor interval count and video frame count. The final
-# window can be partial, so sum over all windows in the viewer process.
-cursor_counts() {
-    awk -F'"cursor_interval_ms":' '
-    /"type":"jwm_remote_viewer_stats"/ && NF==2 {
-        if (match($2, /"observations":[0-9]+/)) c += substr($2,RSTART+15,RLENGTH-15)
-        if (match($0, /"received":[0-9]+/)) v += substr($0,RSTART+11,RLENGTH-11)
-    }
-    END { printf "[%d,%d]\n", c,v }' /viewer.log
-}
 report cursor_counts cursor_counts
 echo "Independent cursor on one-FPS desktop completed"
 # A 16:9 region leaves visible black bars in this 4:3 guest. Exercise

@@ -69,6 +69,9 @@ done
   compares cursor intervals with received frames. The runner checks the
   crosshair, switching to an arrow over an input-only child, absence of
   trails, hiding outside the shared crop and reappearance on return.
+  In the other direction a Wayland application supplies a magenta cursor,
+  hides it and offsets its surface. The test samples the X11 viewer at
+  the old position, the hotspot and both sides of the changed bounds.
   A letterboxed region tests a shallow crossing, a timed edge release,
   dragging across a deep edge, and hover reentry with a local modifier
   held. The runner checks the resulting key and button order at the host.

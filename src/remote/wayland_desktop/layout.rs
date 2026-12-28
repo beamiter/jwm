@@ -79,6 +79,23 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn local_cursor(
+        &self,
+        outputs: &[ActiveMonitor],
+        point: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let local = |rect: Rect| {
+            let x = point.0.checked_sub(rect.x)?;
+            let y = point.1.checked_sub(rect.y)?;
+            ((0..rect.w).contains(&x) && (0..rect.h).contains(&y)).then_some((x, y))
+        };
+        let p = local(self.rect)?;
+        self.monitors
+            .iter()
+            .any(|&i| local(Rect::monitor(&outputs[i])).is_some())
+            .then_some(p)
+    }
+
     pub(super) fn paint(&self, canvas: &mut [u8], monitor: &ActiveMonitor, image: &RgbImage) {
         self.rect.paint(canvas, Rect::monitor(monitor), image);
     }

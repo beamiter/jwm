@@ -477,6 +477,17 @@ def validate_remote_pair(dest):
     for label in ("first", "covered", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
         with Image.open(dest / f"viewer/pair_{label}.png") as raw:
             rgb = raw.convert("RGB")
+            if label in ("covered", "revealed", "second"):
+                # The local pointer may overlap part of the remote sprite.
+                # Check its extent as well as its absence on a different head.
+                r, g, b = rgb.split()
+                magenta = ImageChops.darker(ImageChops.darker(r, b), ImageChops.invert(g))
+                box = magenta.point(lambda v: 255 if v > 185 else 0).getbbox()
+                if label == "revealed":
+                    require(box and all(abs(a - b) <= 3 for a, b in zip(box, (173, 271, 197, 289))),
+                            f"native cursor missing or misplaced after uncover: {box}")
+                else:
+                    require(not box, f"stale native cursor on {label}: {box}")
             for x in (256, 768):
                 pixel = rgb.getpixel((x, 420))
                 if label == "covered":
@@ -494,6 +505,7 @@ def validate_remote_pair(dest):
                       if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
         require(painted > area.width * area.height * .75, "native display menu not drawn")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
+                cursor_restored=True, previous_cursor_removed=True,
                 display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
                 file_drop=positions[0], rejected_drop=True, returned_file=returned,
                 private_drag_rejected=True, move_only_rejected=True, interrupted_drag_cancelled=True, partial_read_cancelled=True)
@@ -667,6 +679,23 @@ def validate_remote_hub(dest):
     require(changed and changed[2] - changed[0] > 400 and changed[3] - changed[1] > 140,
             "typing did not filter the native device list")
     return dict(search=True, focus_restored=True, retired=True, phone_invitation=True)
+
+
+def validate_host_cursor(read):
+    """Wayland cursor-only changes must reach the X11 viewer over a static image."""
+    intervals, frames = read("native_cursor_counts")
+    require(intervals >= 8 and intervals > frames > 0,
+            f"Wayland cursor waited for video: {intervals} intervals, {frames} images")
+    for name, magenta in (("start", {0}), ("back", {1}), ("hide", set()),
+                          ("to_lower", {3, 5, 7}), ("motion", {4})):
+        colors = read(f"view_{name}")
+        require(len(colors) == 9, f"missing samples for {name}")
+        for i, pixel in enumerate(colors):
+            expected = (255, 0, 255) if i in magenta else BLUE
+            require(len(pixel) == 3 and max(abs(a - b) for a, b in zip(pixel, expected)) < 20,
+                    f"wrong Wayland cursor or stale pixels at {name}[{i}]: {pixel}")
+    return dict(cursor_intervals=intervals, video_frames=frames, motion=True,
+                application_shape=True, offset=True, hidden=True)
 
 
 def validate_remote_cursor(dest):
@@ -1708,6 +1737,8 @@ def main():
                     summary[topology] = validate_remote(lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["hub"] = validate_remote_hub(dest)
                     summary[topology]["cursor"] = validate_remote_cursor(dest)
+                    summary[topology]["host_cursor"] = validate_host_cursor(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["recovery"] = validate_remote_recovery(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), dest)
                     summary[topology]["native_launch"] = dict(profile=True, ssh_loopback_fixture=True)

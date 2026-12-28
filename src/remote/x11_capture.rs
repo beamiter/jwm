@@ -3184,17 +3184,7 @@ fn export_cursor_plane_shape(shape: Option<&CursorShape>) -> super::cursor::Curs
             hotspot_y: shape.yhot,
             rgba: shape.image.as_raw().clone(),
         },
-        // Even invisible positions must refer to a known shape. Publish a
-        // transparent sentinel after recoverable XFixes failures or while a
-        // shape is unavailable, so the viewer can clear an earlier cursor.
-        None => super::cursor::CursorShape {
-            id,
-            width: 1,
-            height: 1,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            rgba: vec![0; 4],
-        },
+        None => super::cursor::CursorShape::hidden(),
     }
 }
 
