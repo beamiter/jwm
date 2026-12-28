@@ -23,7 +23,7 @@ use std::{
 };
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
-    protocol::{wl_keyboard as kb, wl_pointer as ptr, wl_seat, wl_surface::WlSurface},
+    protocol::{wl_callback, wl_keyboard as kb, wl_pointer as ptr, wl_seat, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::{
     cursor_shape::v1::client::{
@@ -120,6 +120,7 @@ struct BackgroundWait {
     since: Instant,
     checked: Instant,
     retry_after: Option<Instant>,
+    probe: Option<(wl_callback::WlCallback, Instant)>,
 }
 
 impl BackgroundWait {
@@ -128,6 +129,95 @@ impl BackgroundWait {
             since,
             checked: since,
             retry_after: None,
+            probe: None,
+        }
+    }
+}
+
+struct BackgroundSync;
+
+impl Dispatch<wl_callback::WlCallback, BackgroundSync> for State {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &BackgroundSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.confirm_background_sync(callback, Instant::now());
+        }
+    }
+}
+
+impl State {
+    fn waiting_in_background(&self) -> bool {
+        !self.closed
+            && self.source_change.is_none()
+            && self.desktop.as_deref().is_some_and(Desktop::inactive)
+            && (self.pending.as_ref().is_some_and(|p| !p.presented)
+                || self.viewport_redraw.is_some())
+    }
+
+    fn poll_background_wait(
+        &mut self,
+        now: Instant,
+        sync: impl FnOnce() -> wl_callback::WlCallback,
+    ) -> RemoteResult<bool> {
+        if !self.waiting_in_background() {
+            return Ok(false);
+        }
+        let feedback = self.feedback_deadline();
+        let since = self.pending.as_ref().map_or(now, |p| p.started);
+        let desktop = self.desktop.as_mut().unwrap();
+        let wait = desktop
+            .background
+            .get_or_insert_with(|| BackgroundWait::new(since));
+        // A stream of discarded redraws must not buy an unresponsive
+        // compositor a fresh deadline. Keep one outstanding round trip.
+        let limit = wait.checked + super::TIMEOUT;
+        let (deadline, reason) = feedback
+            .filter(|(at, _)| *at <= limit)
+            .unwrap_or((limit, super::PresentationTimeout::Current));
+        if now >= deadline {
+            return Err(reason.into());
+        }
+        if wait.probe.is_some() {
+            return Ok(false);
+        }
+        if deadline - now <= Duration::from_secs(1) {
+            wait.probe = Some((sync(), deadline));
+            return Ok(false);
+        }
+        // Legacy peers see ordinary heartbeats until the original foreground
+        // deadline. A local sync is never a presentation or a wire ACK.
+        Ok(wait.checked > wait.since && now.duration_since(wait.since) >= super::TIMEOUT)
+    }
+
+    fn confirm_background_sync(&mut self, callback: &wl_callback::WlCallback, now: Instant) {
+        if !self.waiting_in_background() {
+            return;
+        }
+        let desktop = self.desktop.as_mut().unwrap();
+        let Some(wait) = &mut desktop.background else {
+            return;
+        };
+        // Focus, presentation or a new source can end the interval before
+        // this callback runs. A late reply must never revive expired feedback.
+        if let Some((object, deadline)) = &wait.probe
+            && object == callback
+            && now < *deadline
+        {
+            wait.probe = None;
+            wait.checked = now;
+            if let Some(pending) = &mut self.pending {
+                pending.started = now;
+            }
+            for old in &mut self.obsolete_feedback {
+                old.started = now;
+            }
+            desktop.invalidate();
         }
     }
 }
@@ -217,6 +307,10 @@ impl Desktop {
             return Err(reason.into());
         }
         Ok(())
+    }
+
+    pub(super) fn background_deadline(&self) -> Option<Instant> {
+        self.background.as_ref()?.probe.as_ref().map(|(_, at)| *at)
     }
 
     fn push(&mut self, event: ViewerEvent) {
@@ -1549,59 +1643,14 @@ impl WaylandViewer {
     /// connection before extending any local deadline. We retain at most the
     /// same two feedback objects and never change the SHM release rules.
     pub(in crate::remote) fn background_wait(&mut self) -> RemoteResult<bool> {
-        let eligible = |s: &State| {
-            !s.closed
-                && s.source_change.is_none()
-                && s.desktop.as_deref().is_some_and(Desktop::inactive)
-                && (s.pending.as_ref().is_some_and(|p| !p.presented) || s.viewport_redraw.is_some())
-        };
-        if !eligible(&self.state) {
-            return Ok(false);
-        }
-        let due = super::TIMEOUT - Duration::from_secs(1);
-        let since = self
-            .state
-            .pending
-            .as_ref()
-            .map_or_else(Instant::now, |p| p.started);
-        let desktop = self.state.desktop.as_mut().unwrap();
-        let wait = desktop
-            .background
-            .get_or_insert_with(|| BackgroundWait::new(since));
-        if wait.checked.elapsed() >= due
-            || self
-                .state
-                .obsolete_feedback
-                .iter()
-                .any(|f| f.started.elapsed() >= due)
-        {
-            self.keyboard_fence(Instant::now() + Duration::from_millis(300))?;
-            if !eligible(&self.state) {
-                return Ok(false);
-            }
-            let desktop = self.state.desktop.as_mut().unwrap();
-            // The round trip can deliver focus, a presentation or a new
-            // configure. Never reuse the old interval after a reset.
-            let Some(wait) = &mut desktop.background else {
-                return Ok(false);
-            };
-            let now = Instant::now();
-            wait.checked = now;
-            if let Some(pending) = &mut self.state.pending {
-                pending.started = now;
-            }
-            for old in &mut self.state.obsolete_feedback {
-                old.started = now;
-            }
-            desktop.invalidate();
-        }
-        // Legacy peers see the ordinary transport through the full
-        // foreground presentation deadline.
-        Ok(self
-            .desktop()?
-            .background
-            .as_ref()
-            .is_some_and(|b| b.checked > b.since && b.since.elapsed() >= super::TIMEOUT))
+        // The normal event loop flushes the sync request and dispatches
+        // its reply. Keep sending heartbeats and processing host revocation
+        // while the compositor is busy.
+        self.state.poll_background_wait(Instant::now(), || {
+            self.conn
+                .display()
+                .sync(&self.queue.handle(), BackgroundSync)
+        })
     }
 
     pub(in crate::remote) fn freeze_disconnected_window(&mut self) -> RemoteResult<()> {
@@ -1678,9 +1727,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_desktop_recovery_ignores_old_feedback_even_with_reused_frame_ids() {
-        let pending = |token, generation| super::super::Pending {
+    fn pending(token: u64, generation: u64) -> super::super::Pending {
+        super::super::Pending {
             upscaled: false,
             token,
             sequence: 1,
@@ -1694,7 +1742,11 @@ mod tests {
             acknowledge: true,
             presented: false,
             started: Instant::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn native_desktop_recovery_ignores_old_feedback_even_with_reused_frame_ids() {
         for was_visible in [true, false] {
             let mut state = State::new(160, 120);
             state.desktop = Some(Box::new(Desktop {
@@ -1828,6 +1880,163 @@ mod tests {
             d.events(false).as_slice(),
             [ViewerEvent::ReleaseAll]
         ));
+    }
+
+    fn hidden(start: Instant) -> State {
+        let mut state = State::new(160, 120);
+        state.desktop = Some(Box::new(Desktop {
+            admitted: true,
+            shown: true,
+            ..Default::default()
+        }));
+        state.pending = Some(super::super::Pending {
+            started: start,
+            ..pending(7, state.generation)
+        });
+        state
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn background_sync_dispatch_ignores_a_reply_from_the_previous_window() {
+        use crate::backend::wayland::state::JwmClientState;
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        let mut server = Server::new();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        server
+            .display
+            .handle()
+            .insert_client(peer, Arc::new(JwmClientState::default()))
+            .unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let mut queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        let sync = || conn.display().sync(&qh, BackgroundSync);
+        let start = Instant::now() - Duration::from_millis(100);
+        let due = start + super::super::TIMEOUT - Duration::from_secs(1);
+        let mut state = hidden(start);
+        assert!(!state.poll_background_wait(due, sync).unwrap());
+        conn.flush().unwrap();
+        server.roundtrip();
+        // Replace the window while the old reply is queued on the same
+        // connection. Only the new callback may refresh this interval.
+        state.desktop.as_mut().unwrap().detach_surface();
+        state = hidden(start);
+        assert!(!state.poll_background_wait(due, sync).unwrap());
+        state.pump(&conn, &mut queue).unwrap();
+        assert_eq!(state.pending.as_ref().unwrap().started, start);
+        assert!(
+            state
+                .desktop
+                .as_ref()
+                .unwrap()
+                .background_deadline()
+                .is_some()
+        );
+        server.roundtrip();
+        state.pump(&conn, &mut queue).unwrap();
+        assert!(state.pending.as_ref().unwrap().started > start);
+        assert!(
+            state
+                .desktop
+                .as_ref()
+                .unwrap()
+                .background_deadline()
+                .is_none()
+        );
+        assert!(state.completed.is_empty());
+    }
+
+    #[test]
+    fn background_sync_keeps_polling_during_a_slow_reply_without_acknowledging() {
+        let (stream, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let queue = conn.new_event_queue::<State>();
+        let sync = || conn.display().sync(&queue.handle(), BackgroundSync);
+        let start = Instant::now();
+        let mut state = hidden(start);
+        let deadline = start + super::super::TIMEOUT;
+        let due = deadline - Duration::from_secs(1);
+        let probe = sync();
+        assert!(!state.poll_background_wait(due, || probe.clone()).unwrap());
+        // A slow dispatch must leave the event loop free for heartbeats,
+        // focus changes, revocation and close. Never queue a second sync.
+        let reply = due + Duration::from_millis(850);
+        assert!(
+            !state
+                .poll_background_wait(reply, || panic!("duplicate probe"))
+                .unwrap()
+        );
+        assert_eq!(state.feedback_deadline().map(|(at, _)| at), Some(deadline));
+        state.confirm_background_sync(&sync(), reply);
+        assert_eq!(state.pending.as_ref().unwrap().started, start);
+        state.confirm_background_sync(&probe, reply);
+        assert_eq!(state.pending.as_ref().unwrap().started, reply);
+        assert!(
+            state
+                .desktop
+                .as_ref()
+                .unwrap()
+                .background_deadline()
+                .is_none()
+        );
+        assert!(state.poll_background_wait(deadline, || panic!()).unwrap());
+        assert!(state.completed.is_empty() && !state.pending.as_ref().unwrap().presented);
+        assert!(state.desktop.as_ref().unwrap().presented.is_none());
+        state.confirm_background_sync(&probe, deadline);
+        assert_eq!(state.pending.as_ref().unwrap().started, reply);
+    }
+
+    #[test]
+    fn background_sync_cannot_rescue_late_feedback_or_cross_a_focus_change() {
+        let (stream, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let queue = conn.new_event_queue::<State>();
+        let probe = conn.display().sync(&queue.handle(), BackgroundSync);
+        let start = Instant::now();
+        let deadline = start + super::super::TIMEOUT;
+        let mut state = hidden(start + Duration::from_secs(2));
+        state
+            .obsolete_feedback
+            .push(super::super::ObsoleteFeedback {
+                token: 6,
+                started: start,
+            });
+        let due = deadline - Duration::from_secs(1);
+        assert!(!state.poll_background_wait(due, || probe.clone()).unwrap());
+        state.confirm_background_sync(&probe, deadline);
+        assert_eq!(state.obsolete_feedback[0].started, start);
+        let error = state
+            .poll_background_wait(deadline, || panic!())
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::super::PresentationTimeout>(),
+            Some(super::super::PresentationTimeout::Obsolete)
+        ));
+        // A redraw or a discarded obsolete commit must not move the
+        // deadline of an outstanding sync that depended on it.
+        state.obsolete_feedback.clear();
+        state.pending = None;
+        state.viewport_redraw = Some(super::super::ViewportRedraw::AlreadyAcked);
+        assert_eq!(state.feedback_deadline().unwrap().0, deadline);
+        assert!(state.poll_background_wait(deadline, || panic!()).is_err());
+        let mut state = hidden(start);
+        assert!(!state.poll_background_wait(due, || probe.clone()).unwrap());
+        state.desktop.as_mut().unwrap().focused = true;
+        state.confirm_background_sync(&probe, due);
+        assert_eq!(state.pending.as_ref().unwrap().started, start);
+        assert!(!state.poll_background_wait(deadline, || panic!()).unwrap());
+        state.desktop.as_mut().unwrap().detach_surface();
+        assert!(
+            state
+                .desktop
+                .as_ref()
+                .unwrap()
+                .background_deadline()
+                .is_none()
+        );
     }
 
     #[test]

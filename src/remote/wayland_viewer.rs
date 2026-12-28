@@ -602,6 +602,24 @@ impl State {
         Ok(work)
     }
 
+    fn feedback_deadline(&self) -> Option<(Instant, PresentationTimeout)> {
+        self.pending
+            .iter()
+            .map(|p| (p.started + TIMEOUT, PresentationTimeout::Current))
+            .chain(
+                self.obsolete_feedback
+                    .iter()
+                    .map(|f| (f.started + TIMEOUT, PresentationTimeout::Obsolete)),
+            )
+            .chain(
+                self.desktop
+                    .as_ref()
+                    .and_then(|d| d.background_deadline())
+                    .map(|at| (at, PresentationTimeout::Current)),
+            )
+            .min_by_key(|(at, _)| *at)
+    }
+
     fn check(&mut self) -> RemoteResult<()> {
         if let Some(d) = &self.desktop {
             d.check()?;
@@ -625,19 +643,10 @@ impl State {
                 return Err("Wayland retiring SHM exceeds 128 MiB".into());
             }
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.started.elapsed() >= TIMEOUT)
+        if let Some((at, reason)) = self.feedback_deadline()
+            && Instant::now() >= at
         {
-            return Err(PresentationTimeout::Current.into());
-        }
-        if self
-            .obsolete_feedback
-            .iter()
-            .any(|feedback| feedback.started.elapsed() >= TIMEOUT)
-        {
-            return Err(PresentationTimeout::Obsolete.into());
+            return Err(reason.into());
         }
         if self
             .source_change
@@ -1952,16 +1961,9 @@ impl WaylandViewer {
     pub(super) fn next_event_deadline(&self) -> Option<Instant> {
         let pending = self
             .state
-            .pending
-            .as_ref()
-            .map(|p| p.started + TIMEOUT)
+            .feedback_deadline()
+            .map(|(at, _)| at)
             .into_iter()
-            .chain(
-                self.state
-                    .obsolete_feedback
-                    .iter()
-                    .map(|feedback| feedback.started + TIMEOUT),
-            )
             .chain(
                 self.state
                     .source_change

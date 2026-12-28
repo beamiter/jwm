@@ -3477,8 +3477,11 @@ cancel the retry. See [eligible retry conditions](#recover-deliberately).
 
 For a covered native desktop window, `metrics.presentation_waits` counts
 confirmed waits in this reporting interval. Only actual presentations
-contribute to `presented_frames` and `acked_frames`. A host disconnect or
-revocation still ends the old session while the window is hidden.
+contribute to `presented_frames` and `acked_frames`. The Wayland viewer
+checks that its local compositor is responsive asynchronously, so it can
+keep sending heartbeats and process a host disconnect or revocation while
+the window is hidden. The reply must arrive before the existing five-second
+presentation deadline. Returning to the window cancels the background check.
 
 Standard output emits version 1 JSON Lines with `event` set to `snapshot`
 or `command_result`. Snapshots describe the current state, active source
