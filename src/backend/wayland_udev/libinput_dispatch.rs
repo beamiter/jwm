@@ -211,6 +211,8 @@ impl PhysicalInput {
                 }
             }
             InputEvent::PointerButton { event, .. } => {
+                use crate::backend::wayland_udev::remote_desktop::file_drop;
+                let release = file_drop::before_button(state, event.button_code(), event.state());
                 if let Some(event) = pointer_input::button(
                     state,
                     shared,
@@ -221,6 +223,9 @@ impl PhysicalInput {
                     event.time(),
                 ) {
                     state.pending_events.lock_safe().push_back(event);
+                }
+                if let Some(release) = release {
+                    file_drop::released(state, release);
                 }
             }
             InputEvent::Keyboard { event, .. } => {

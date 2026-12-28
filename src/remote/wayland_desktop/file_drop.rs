@@ -64,7 +64,9 @@ impl DropSender {
             return None;
         }
         let (tx, rx) = mpsc::sync_channel(2);
-        let object = self.desktop.prepare_file_drop(x, y, &self.queue, tx);
+        let object = self
+            .desktop
+            .prepare_file_drop(x, y, &self.queue, DropPipe(tx));
         let site = DropSite {
             object,
             conn: self.conn.clone(),
@@ -90,16 +92,24 @@ impl Drop for DropSite {
     }
 }
 
-impl Dispatch<Object, SyncSender<Option<OwnedFd>>> for State {
+pub(in crate::remote) struct DropPipe(SyncSender<Option<OwnedFd>>);
+
+impl Dispatch<Object, DropPipe> for State {
     fn event(
         _: &mut Self,
         _: &Object,
         event: Event,
-        tx: &SyncSender<Option<OwnedFd>>,
+        pipe: &DropPipe,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let _ = tx.try_send(match event {
+        pipe.handle(event);
+    }
+}
+
+impl DropPipe {
+    pub(in crate::remote) fn handle(&self, event: Event) {
+        let _ = self.0.try_send(match event {
             Event::Send { fd } => Some(fd),
             Event::Stopped => None,
         });
@@ -107,6 +117,30 @@ impl Dispatch<Object, SyncSender<Option<OwnedFd>>> for State {
 }
 
 impl DropSite {
+    pub(in crate::remote) fn watch<D: Dispatch<Object, DropPipe> + 'static>(
+        desktop: &JwmRemoteDesktopV1,
+        conn: &Connection,
+        qh: &QueueHandle<D>,
+        serial: u32,
+    ) -> Option<Self> {
+        if !desktop.is_alive() || desktop.version() < 3 {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(2);
+        let object = desktop.watch_viewer_drop(serial, qh, DropPipe(tx));
+        let site = Self {
+            conn: conn.clone(),
+            object,
+            rx,
+        };
+        conn.flush().ok()?;
+        Some(site)
+    }
+
+    pub(in crate::remote) fn pending(&self) -> bool {
+        self.object.is_alive() && matches!(self.rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+
     pub(in crate::remote) fn deliver(self, paths: &[PathBuf], allowed: impl Fn() -> bool) -> bool {
         if paths.is_empty() || !allowed() || !self.object.is_alive() {
             return false;

@@ -1460,8 +1460,7 @@ fn run_client_session(
         ViewerBackend::X11 => true,
         #[cfg(feature = "remote-wayland")]
         ViewerBackend::WaylandDesktop => {
-            options.clipboard_direction.mask() & ClipboardDirection::ToHost.mask() != 0
-                && matches!(&desktop_viewer, Some(Viewer::Wayland(native)) if native.supports_file_drop())
+            matches!(&desktop_viewer, Some(Viewer::Wayland(native)) if native.supports_file_drop(options.clipboard_direction.mask()))
         }
         _ => false,
     };
@@ -1929,9 +1928,7 @@ fn run_client_session(
             }
             #[cfg(feature = "remote-wayland")]
             Viewer::Wayland(native) => {
-                if hello.stream.clipboard_directions & ClipboardDirection::ToHost.mask() != 0 {
-                    native.enable_file_drop(outbox.control());
-                }
+                native.enable_file_drop(outbox.control(), hello.stream.clipboard_directions);
             }
         }
     }

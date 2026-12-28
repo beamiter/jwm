@@ -3,7 +3,7 @@
 //! Window grants, including their proof and revocation rules, stay separate.
 mod layout;
 mod wire;
-pub(super) use wire::file_drop::{DropSender, DropSite};
+pub(super) use wire::file_drop::{DropPipe, DropSender, DropSite};
 
 use super::{
     RemoteResult,

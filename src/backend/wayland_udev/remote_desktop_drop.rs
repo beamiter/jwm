@@ -1,5 +1,10 @@
 //! COPY a staged selection into the native application under the release.
 //! This is independent of pointer focus and never installs a seat grab.
+#[path = "remote_desktop_drop_viewer.rs"]
+mod viewer;
+pub(super) use viewer::{ViewerPress, revoke_viewer, watch};
+pub(in crate::backend::wayland_udev) use viewer::{before_button, released};
+
 use super::{CLIPBOARD, FILE_DROP, INPUT, JwmRemoteDesktopV1, JwmWaylandState, Screen};
 use crate::{
     backend::{clipboard_offer::URI_LIST_MIME, common_define::WindowId},
@@ -49,13 +54,7 @@ struct Site {
 
 impl Site {
     fn at(state: &JwmWaylandState, at: Point<i32, Logical>) -> Option<Self> {
-        let share = state.remote_desktop.share.as_ref()?;
-        if share.flags & REQUIRED != REQUIRED
-            || share.deadline.is_some()
-            || !share.frame_ready.load(Ordering::Acquire)
-            || !share.live(state)
-            || !whole_desktop(state, &share.screens)
-            || !state.remote_desktop.includes(at.x, at.y)
+        if super::blocked(state)
             || state.popup_grab_toplevel.is_some()
             || state.seat.get_pointer()?.is_grabbed()
             || state.seat.get_touch().is_some_and(|t| t.is_grabbed())
@@ -63,6 +62,10 @@ impl Site {
         {
             return None;
         }
+        Self::application(state, at)
+    }
+
+    fn application(state: &JwmWaylandState, at: Point<i32, Logical>) -> Option<Self> {
         // Only a real application hit. Layer, popup, border and XWayland
         // hits must never turn into a drop on the surface behind them.
         let hit = state.seat_hit(at.to_f64());
@@ -114,19 +117,40 @@ impl Choice {
     }
 }
 
+enum Grant {
+    Desktop(Weak<AtomicBool>),
+    Viewer(viewer::Origin),
+}
+
+impl Grant {
+    fn authorized(&self, state: &JwmWaylandState, at: Point<i32, Logical>) -> bool {
+        match self {
+            Self::Desktop(_) => state.remote_desktop.share.as_ref().is_some_and(|share| {
+                share.flags & REQUIRED == REQUIRED
+                    && share.deadline.is_none()
+                    && share.frame_ready.load(Ordering::Acquire)
+                    && share.live(state)
+                    && whole_desktop(state, &share.screens)
+                    && state.remote_desktop.includes(at.x, at.y)
+            }),
+            Self::Viewer(origin) => origin.current(state) && origin.outside(at),
+        }
+    }
+}
+
 struct Staged {
     object: Object,
-    grant: Weak<AtomicBool>,
+    grant: Grant,
     choice: Mutex<Choice>,
 }
 
 impl IsAlive for Staged {
     fn alive(&self) -> bool {
         self.object.is_alive()
-            && self
-                .grant
-                .upgrade()
-                .is_some_and(|g| g.load(Ordering::Acquire))
+            && match &self.grant {
+                Grant::Desktop(grant) => grant.upgrade().is_some_and(|g| g.load(Ordering::Acquire)),
+                Grant::Viewer(origin) => origin.alive(),
+            }
             && !self.choice.lock_safe().stopped
     }
 }
@@ -188,6 +212,7 @@ impl Pending {
     fn current(&self, state: &JwmWaylandState) -> bool {
         self.source.alive()
             && Instant::now() < self.deadline
+            && self.source.grant.authorized(state, self.at)
             && Site::at(state, self.at).as_ref() == Some(&self.site)
     }
 
@@ -233,13 +258,21 @@ pub(super) fn prepare(
     y: i32,
 ) {
     let at = Point::from((x, y));
-    let Some((site, grant)) = state
+    let Some(grant) = state
         .remote_desktop
         .share
         .as_ref()
         .filter(|share| share.owner == *owner)
-        .and_then(|share| Some((Site::at(state, at)?, Arc::downgrade(&share.frame_ready))))
+        .map(|share| Grant::Desktop(Arc::downgrade(&share.frame_ready)))
     else {
+        object.stopped();
+        return;
+    };
+    pin(state, object, grant, at);
+}
+
+fn pin(state: &mut JwmWaylandState, object: Object, grant: Grant, at: Point<i32, Logical>) {
+    let Some(site) = Site::at(state, at).filter(|_| grant.authorized(state, at)) else {
         object.stopped();
         return;
     };
@@ -260,6 +293,7 @@ pub(super) fn prepare(
 }
 
 pub(super) fn check(state: &mut JwmWaylandState) {
+    viewer::expire(state);
     let Some(mut pending) = state.remote_desktop.file_drop.take() else {
         return;
     };
@@ -316,6 +350,14 @@ impl Dispatch<Object, ()> for JwmWaylandState {
     }
 
     fn destroyed(state: &mut Self, _: ClientId, object: &Object, _: &()) {
+        if state
+            .remote_desktop
+            .viewer_press
+            .as_ref()
+            .is_some_and(|p| &p.object == object)
+        {
+            state.remote_desktop.viewer_press = None;
+        }
         if state
             .remote_desktop
             .file_drop

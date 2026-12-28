@@ -5,8 +5,14 @@ use super::{Desktop, DisplayMenu, Mapping, State, WaylandViewer, map_point};
 use crate::{
     backend::clipboard_offer::{MAX_TEXT_BYTES, URI_LIST_MIME, is_secret, parse_file_list},
     remote::{
+        clipboard_policy::ClipboardDirection,
         clipboard_sync::{ClipboardControl, Destination},
+        wayland_desktop::{DropPipe, DropSite},
         x11_drag::Session,
+    },
+    remote_desktop_protocol::client::{
+        jwm_remote_desktop_v1::JwmRemoteDesktopV1,
+        jwm_remote_file_drop_v1::{Event as DropEvent, JwmRemoteFileDropV1 as DropObject},
     },
 };
 use std::{
@@ -273,7 +279,85 @@ impl Target {
     }
 }
 
+// The viewer binds only the release watcher. No share or input request
+// is made on its own desktop. The peer gets no local coordinates.
+pub(super) struct Reverse {
+    desktop: JwmRemoteDesktopV1,
+    control: ClipboardControl,
+    pressed: Option<DropSite>,
+}
+
+impl Drop for Reverse {
+    fn drop(&mut self) {
+        self.pressed = None;
+        if self.desktop.is_alive() {
+            self.desktop.destroy();
+        }
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore JwmRemoteDesktopV1);
+
+impl Dispatch<DropObject, DropPipe> for State {
+    fn event(
+        _: &mut Self,
+        _: &DropObject,
+        event: DropEvent,
+        pipe: &DropPipe,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        pipe.handle(event);
+    }
+}
+
+fn outside_window(map: Mapping, (x, y): (f64, f64)) -> bool {
+    // Logical surface coordinates include the black bars around the image.
+    x.is_finite()
+        && y.is_finite()
+        && (x < 0. || y < 0. || x >= f64::from(map.viewport.0) || y >= f64::from(map.viewport.1))
+}
+
 impl Desktop {
+    pub(super) fn watch_viewer_press(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<State>,
+        serial: u32,
+    ) {
+        if let Some(r) = &mut self.reverse_drop
+            && self.local_buttons.len() == 1
+            && self.buttons.len() == 1
+            && self.grab.confinement.is_none()
+            && r.control.drag_active()
+        {
+            r.pressed = DropSite::watch(&r.desktop, conn, qh, serial);
+        }
+    }
+
+    pub(super) fn dragging_out(&self) -> bool {
+        self.reverse_drop
+            .as_ref()
+            .is_some_and(|r| r.pressed.is_some() && r.control.drag_active())
+    }
+
+    pub(super) fn cancel_viewer_press(&mut self) {
+        if let Some(r) = &mut self.reverse_drop {
+            r.pressed = None;
+        }
+    }
+
+    pub(super) fn take_outside_release(&mut self) -> Option<u32> {
+        let site = self.reverse_drop.as_mut()?.pressed.take()?;
+        if !self.local_buttons.is_empty()
+            || !outside_window(self.drop_picture()?, self.position?)
+            || !site.pending()
+        {
+            return None;
+        }
+        self.reverse_drop.as_ref()?.control.release_native(site)
+    }
+
     fn allows_drop(&self) -> bool {
         self.admitted
             && !self.closing
@@ -289,15 +373,31 @@ impl Desktop {
         self.presented.filter(|_| self.allows_drop())
     }
 
-    pub(in crate::remote::wayland_viewer) fn disable_file_drop(&mut self) {
+    pub(in crate::remote::wayland_viewer) fn disable_forward_drop(&mut self) {
         self.file_drop = None;
     }
 
+    pub(in crate::remote::wayland_viewer) fn disable_reverse_drop(&mut self) {
+        self.reverse_drop = None;
+    }
+
+    pub(super) fn disable_file_drop(&mut self) {
+        self.disable_forward_drop();
+        self.disable_reverse_drop();
+    }
+
     pub(in crate::remote::wayland_viewer) fn poll_file_drop(&mut self, now: Instant, closed: bool) {
+        if self
+            .reverse_drop
+            .as_ref()
+            .is_some_and(|r| closed || !r.control.drag_active())
+        {
+            self.disable_reverse_drop();
+        }
         let allowed = self.allows_drop();
         if let Some(target) = &mut self.file_drop {
             if closed || !target.control.drag_active() {
-                self.disable_file_drop();
+                self.disable_forward_drop();
             } else if !allowed {
                 target.cancel();
             } else {
@@ -306,22 +406,36 @@ impl Desktop {
             }
         }
     }
+
+    fn drag_directions(&self, globals: &super::Globals) -> u8 {
+        if self.device.is_none() || self.pointer.is_none() {
+            return 0;
+        }
+        let mut mask = 0;
+        if globals.data_device.is_some() {
+            mask |= ClipboardDirection::ToHost.mask();
+        }
+        // Respect a requested pointer confinement for the entire session.
+        if globals.viewer_drop.is_some() && self.grab.constraints.is_none() {
+            mask |= ClipboardDirection::FromHost.mask();
+        }
+        mask
+    }
 }
 
 impl WaylandViewer {
-    pub(in crate::remote) fn supports_file_drop(&self) -> bool {
-        self.state.desktop_globals.data_device.is_some()
-            && self
-                .state
-                .desktop
-                .as_ref()
-                .is_some_and(|d| d.device.is_some() && d.pointer.is_some())
+    pub(in crate::remote) fn supports_file_drop(&self, directions: u8) -> bool {
+        self.state
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.drag_directions(&self.state.desktop_globals) & directions != 0)
     }
 
-    pub(in crate::remote) fn enable_file_drop(&mut self, control: ClipboardControl) {
-        let Some(name) = self.state.desktop_globals.data_device else {
-            return;
-        };
+    pub(in crate::remote) fn enable_file_drop(
+        &mut self,
+        control: ClipboardControl,
+        directions: u8,
+    ) {
         let Some(d) = self
             .state
             .desktop
@@ -332,9 +446,29 @@ impl WaylandViewer {
         };
         let Some(seat) = &d.device else { return };
         let qh = self.queue.handle();
+        let globals = &self.state.desktop_globals;
+        let directions = directions & d.drag_directions(globals);
+        if directions == 0 {
+            return;
+        }
+        if let Some(name) = globals.viewer_drop
+            && directions & ClipboardDirection::FromHost.mask() != 0
+        {
+            d.reverse_drop = Some(Box::new(Reverse {
+                desktop: self.registry.bind(name, 3, &qh, ()),
+                control: control.clone(),
+                pressed: None,
+            }));
+        }
+        control.enable_drag(Session::native_viewer(d.reverse_drop.is_some()));
+        let Some(name) = globals
+            .data_device
+            .filter(|_| directions & ClipboardDirection::ToHost.mask() != 0)
+        else {
+            return;
+        };
         let manager: Manager = self.registry.bind(name, 3, &qh, ());
         let device = manager.get_data_device(seat, &qh, ());
-        control.enable_drag(Session::native_viewer());
         d.file_drop = Some(Box::new(Target {
             device,
             control,
@@ -491,6 +625,22 @@ mod tests {
             buffer_scale: 2,
             encoded: (160, 90),
             source: (640, 360),
+        }
+    }
+
+    #[test]
+    fn drag_out_requires_release_outside_the_logical_surface_including_bars() {
+        for p in [
+            (0., 0.),
+            (159.99, 119.99),
+            (45., 3.),
+            (f64::NAN, -1.),
+            (-1., f64::INFINITY),
+        ] {
+            assert!(!outside_window(picture(), p));
+        }
+        for p in [(-0.01, 60.), (80., -1.), (160., 60.), (80., 120.)] {
+            assert!(outside_window(picture(), p));
         }
     }
 

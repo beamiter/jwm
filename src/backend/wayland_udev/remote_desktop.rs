@@ -1,7 +1,7 @@
 //! Local authorization for a foreground desktop share. A selected window
 //! cannot be promoted to this scope. Only physical input can approve a share.
 #[path = "remote_desktop_drop.rs"]
-mod file_drop;
+pub(super) mod file_drop;
 
 use super::{
     image_copy_capture::{CaptureSource, ImageCaptureSourceData},
@@ -129,6 +129,7 @@ pub(super) enum SeatEvent {
 pub(crate) struct Desktop {
     share: Option<Share>,
     file_drop: Option<Box<file_drop::Pending>>,
+    viewer_press: Option<file_drop::ViewerPress>,
     queue: VecDeque<SeatEvent>,
     pub(super) notice: Option<ToastNotification>,
     pub(super) notice_slot: Option<u64>,
@@ -212,6 +213,7 @@ fn stop(state: &mut JwmWaylandState, reason: u32) {
 }
 
 pub(crate) fn revoke(state: &mut JwmWaylandState) {
+    file_drop::revoke_viewer(state);
     stop(state, REVOKED);
 }
 
@@ -331,7 +333,7 @@ fn start(
 }
 
 pub(crate) fn init(dh: &DisplayHandle) {
-    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(2, ());
+    dh.create_global::<JwmWaylandState, JwmRemoteDesktopV1, _>(3, ());
 }
 
 impl GlobalDispatch<JwmRemoteDesktopV1, ()> for JwmWaylandState {
@@ -381,6 +383,11 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
     ) {
         let owns = state.remote_desktop.owned_by(owner);
         let event = match request {
+            Request::WatchViewerDrop { id, serial } => {
+                let object = init.init(id, ());
+                file_drop::watch(state, owner, object, serial.into());
+                return;
+            }
             Request::PrepareFileDrop { id, x, y } => {
                 let object = init.init(id, ());
                 file_drop::prepare(state, owner, object, x, y);

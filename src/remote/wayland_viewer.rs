@@ -2174,6 +2174,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.desktop_globals.cursors = Some(name);
                         return;
                     }
+                    "jwm_remote_desktop_v1" if version >= 3 => {
+                        state.desktop_globals.viewer_drop = Some(name);
+                        return;
+                    }
                     "wl_data_device_manager" if version >= 3 => {
                         state.desktop_globals.data_device = Some(name);
                         return;
@@ -2243,10 +2247,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 if state.desktop_globals.cursors == Some(name) {
                     state.desktop_globals.cursors = None;
                 }
+                if state.desktop_globals.viewer_drop == Some(name) {
+                    state.desktop_globals.viewer_drop = None;
+                    if let Some(d) = &mut state.desktop {
+                        d.disable_reverse_drop();
+                    }
+                }
                 if state.desktop_globals.data_device == Some(name) {
                     state.desktop_globals.data_device = None;
                     if let Some(d) = &mut state.desktop {
-                        d.disable_file_drop();
+                        d.disable_forward_drop();
                     }
                 }
                 if state.desktop_globals.activation == Some(name) {

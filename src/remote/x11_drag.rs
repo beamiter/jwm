@@ -55,13 +55,17 @@ enum Target {
     Wayland(wayland_desktop::DropSender),
 }
 
+enum Local {
+    X11,
+    #[cfg(feature = "remote-wayland")]
+    Wayland,
+}
+
 enum Role {
     Host(Target, Box<dyn Fn(u64) -> bool + Send + Sync>),
-    Viewer(Mutex<Option<(u32, Delivery)>>),
-    /// Receives a local Wayland drop for the host. There is no local
-    /// X11 display or outstanding reverse delivery token.
+    Viewer(Local, Mutex<Option<(u32, Delivery)>>),
     #[cfg(feature = "remote-wayland")]
-    NativeViewer,
+    ToHostOnly,
 }
 
 pub(super) struct Session {
@@ -88,12 +92,19 @@ impl Session {
     }
 
     pub(super) fn viewer(display: Option<String>) -> Arc<Self> {
-        Self::new(display, Role::Viewer(Mutex::new(None)))
+        Self::new(display, Role::Viewer(Local::X11, Mutex::new(None)))
     }
 
     #[cfg(feature = "remote-wayland")]
-    pub(super) fn native_viewer() -> Arc<Self> {
-        Self::new(None, Role::NativeViewer)
+    pub(super) fn native_viewer(reverse: bool) -> Arc<Self> {
+        Self::new(
+            None,
+            if reverse {
+                Role::Viewer(Local::Wayland, Mutex::new(None))
+            } else {
+                Role::ToHostOnly
+            },
+        )
     }
 
     fn new(display: Option<String>, role: Role) -> Arc<Self> {
@@ -107,7 +118,7 @@ impl Session {
 
     pub(super) fn close(&self) {
         self.active.store(false, Ordering::Release);
-        if let Role::Viewer(pending) = &self.role {
+        if let Role::Viewer(_, pending) = &self.role {
             pending.lock().unwrap_or_else(|p| p.into_inner()).take();
         }
     }
@@ -134,7 +145,7 @@ impl Session {
         matches!(
             (&self.role, dest),
             (Role::Host(..), Destination::Host { .. })
-                | (Role::Viewer(_), Destination::Viewer { .. })
+                | (Role::Viewer(..), Destination::Viewer { .. })
         )
     }
 
@@ -142,9 +153,33 @@ impl Session {
     /// the previous target before probing, with no X calls under the lock.
     /// Even an unrecognized target can receive the usual clipboard copy.
     pub(super) fn release_outside(&self, x: i16, y: i16) -> Option<u32> {
-        let Role::Viewer(pending) = &self.role else {
+        let Role::Viewer(Local::X11, pending) = &self.role else {
             return None;
         };
+        self.pin(pending, || {
+            Delivery::probe(self.display.as_deref(), x, y, None)
+        })
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn release_native(&self, site: wayland_desktop::DropSite) -> Option<u32> {
+        let Role::Viewer(Local::Wayland, pending) = &self.role else {
+            return None;
+        };
+        self.pin(pending, || {
+            Some(Delivery {
+                site: Site::Wayland(site),
+                deadline: Instant::now() + DROP_LIFETIME,
+                geometry: None,
+            })
+        })
+    }
+
+    fn pin(
+        &self,
+        pending: &Mutex<Option<(u32, Delivery)>>,
+        probe: impl FnOnce() -> Option<Delivery>,
+    ) -> Option<u32> {
         if !self.active() {
             return None;
         }
@@ -153,7 +188,7 @@ impl Session {
         if previous.is_some_and(|(old, _)| old == token) {
             token = token.wrapping_add(1).max(1);
         }
-        let delivery = Delivery::probe(self.display.as_deref(), x, y, None);
+        let delivery = probe();
         let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
         if !self.active() {
             return None;
@@ -180,7 +215,7 @@ impl Session {
                     }),
                 }
             }
-            (Role::Viewer(pending), Destination::Viewer { token }) => {
+            (Role::Viewer(_, pending), Destination::Viewer { token }) => {
                 let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
                 let (_, delivery) = pending.take_if(|(expected, _)| *expected == token)?;
                 (Instant::now() < delivery.deadline).then_some(delivery)
@@ -194,7 +229,7 @@ impl Session {
             && Instant::now() < deadline
             && match (&self.role, geometry) {
                 (Role::Host(_, current), Some(epoch)) => current(epoch),
-                (Role::Viewer(_), None) => true,
+                (Role::Viewer(..), None) => true,
                 _ => false,
             }
     }
@@ -239,8 +274,8 @@ mod tests {
 
     #[cfg(feature = "remote-wayland")]
     #[test]
-    fn native_viewer_has_no_reverse_drop_target_or_token() {
-        let viewer = Session::native_viewer();
+    fn one_way_native_viewer_has_no_reverse_drop_target_or_token() {
+        let viewer = Session::native_viewer(false);
         assert!(viewer.active());
         assert!(viewer.host_area().is_none());
         assert!(viewer.x11_host_display().is_none());
@@ -258,6 +293,21 @@ mod tests {
         }
         viewer.close();
         assert!(!viewer.active());
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    #[test]
+    fn native_viewer_never_probes_an_x11_target_or_accepts_an_unsolicited_drop() {
+        let viewer = Session::native_viewer(true);
+        assert!(viewer.release_outside(30, 40).is_none());
+        let local = Destination::Viewer { token: 1 };
+        assert!(viewer.accepts(local));
+        assert!(viewer.destination(local).is_none());
+        assert!(!viewer.accepts(Destination::Host {
+            x: 0,
+            y: 0,
+            geometry: 1
+        }));
     }
 
     #[test]

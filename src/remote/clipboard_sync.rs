@@ -822,6 +822,14 @@ impl ClipboardControl {
                 .is_ok()
     }
 
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn release_native(&self, site: super::wayland_desktop::DropSite) -> Option<u32> {
+        if !self.drag_active() {
+            return None;
+        }
+        self.drag.get()?.release_native(site)
+    }
+
     pub(super) fn release_outside(&self, x: i16, y: i16) -> Option<u32> {
         if !self.drag_active() {
             return None;

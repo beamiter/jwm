@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="2">
+  <interface name="jwm_remote_desktop_v1" version="3">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -68,6 +68,16 @@
       <arg name="id" type="new_id" interface="jwm_remote_file_drop_v1"/>
       <arg name="x" type="int" summary="desktop logical x"/>
       <arg name="y" type="int" summary="desktop logical y"/>
+    </request>
+    <request name="watch_viewer_drop" since="3">
+      <description summary="Pin only the target of a local primary release outside the viewer">
+        The serial must belong to this client's current implicit pointer
+        grab. Only the physical release can choose a destination. No
+        position or recipient is supplied by the viewer or network peer.
+        This request grants no desktop capture, clipboard or input access.
+      </description>
+      <arg name="id" type="new_id" interface="jwm_remote_file_drop_v1"/>
+      <arg name="serial" type="uint" summary="primary press on this client's surface"/>
     </request>
   </interface>
   <interface name="jwm_remote_file_drop_v1" version="1">

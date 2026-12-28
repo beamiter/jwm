@@ -552,6 +552,7 @@ jwm-remote connect 127.0.0.1:45269 --receive-clipboard=all --grab-input --seamle
     --key-file /root/test.key --jpeg >/viewer.log 2>&1 &
 viewer=$!
 wait_title Control 'files, from host'
+wait_title Control 'Drag files out'
 ! jwm-tool msg get_windows | grep -qF 'Drag files to host' || exit 1
 jwm-tool msg killclient
 wait_exit "$viewer"

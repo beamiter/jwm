@@ -56,6 +56,7 @@ pub(super) struct Globals {
     pub(super) constraints: Option<u32>,
     pub(super) cursors: Option<u32>,
     pub(super) data_device: Option<u32>,
+    pub(super) viewer_drop: Option<u32>,
 }
 
 pub(super) struct Device;
@@ -193,6 +194,7 @@ pub(super) struct Desktop {
     resizes_source: bool,
     background: Option<BackgroundWait>,
     file_drop: Option<Box<file_drop::Target>>,
+    reverse_drop: Option<Box<file_drop::Reverse>>,
     events: Vec<ViewerEvent>,
     failure: Option<&'static str>,
     admitted: bool,
@@ -234,6 +236,7 @@ impl Desktop {
     }
 
     fn release(&mut self) {
+        self.cancel_viewer_press();
         if !self.keys.is_empty() || !self.buttons.is_empty() {
             self.push(ViewerEvent::ReleaseAll);
         }
@@ -465,6 +468,9 @@ impl Desktop {
                     self.ungrab(false);
                 }
             }
+            // The implicit grab keeps reporting the release over the local
+            // target. Preserve the remote button until that edge arrives.
+            Some(SeamlessInput::Hover) if self.dragging_out() => {}
             Some(SeamlessInput::Hover) => {
                 self.ungrab(false);
                 // Crossing a black bar counts as leaving the image. A
@@ -598,7 +604,14 @@ impl Desktop {
         }
     }
 
-    fn button(&mut self, button: u8, pressed: bool, qh: &QueueHandle<State>) {
+    fn button(
+        &mut self,
+        button: u8,
+        pressed: bool,
+        qh: &QueueHandle<State>,
+        conn: &Connection,
+        serial: u32,
+    ) {
         if pressed {
             self.local_buttons.insert(button);
         } else {
@@ -640,10 +653,33 @@ impl Desktop {
                 return;
             }
             self.push(ViewerEvent::Pointer { x, y });
+            if button == 1 {
+                self.watch_viewer_press(conn, qh, serial);
+            } else {
+                self.cancel_viewer_press();
+            }
         } else if !self.buttons.remove(&button) {
             return;
         } else if let Some((x, y)) = self.point() {
             self.push(ViewerEvent::Pointer { x, y });
+        }
+        if !pressed
+            && button == 1
+            && let Some(token) = self.take_outside_release()
+        {
+            self.push(ViewerEvent::DropOutside { token });
+            if self.grab.seamless.is_some() {
+                self.grab.release();
+                // ReleaseAll would also discard the drop from the outgoing batch.
+                for keycode in std::mem::take(&mut self.keys) {
+                    self.push(ViewerEvent::Key {
+                        keycode,
+                        pressed: false,
+                    });
+                }
+                self.axes = Axes::default();
+            }
+            return;
         }
         self.push(ViewerEvent::Button { button, pressed });
         if !pressed && self.point().is_none() {
@@ -938,7 +974,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
         _: &ptr::WlPointer,
         event: ptr::Event,
         _: &Device,
-        _: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         let Some(d) = &mut s.desktop else {
@@ -982,6 +1018,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 ..
             } if d.position.is_some() => d.motion(surface_x, surface_y, qh),
             ptr::Event::Button {
+                serial,
                 button,
                 state: WEnum::Value(edge),
                 ..
@@ -994,7 +1031,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                     276 => 9,
                     _ => return,
                 };
-                d.button(button, edge == ptr::ButtonState::Pressed, qh);
+                d.button(button, edge == ptr::ButtonState::Pressed, qh, conn, serial);
             }
             ptr::Event::Axis { axis, value, .. } => {
                 if let Some(i) = axis_index(axis) {
@@ -1395,6 +1432,9 @@ impl WaylandViewer {
         }
         if d.file_drop.is_some() {
             title.push_str(" · Drag files to host");
+        }
+        if d.reverse_drop.is_some() {
+            title.push_str(" · Drag files out");
         }
         if let Some(activity) = &d.clipboard_activity {
             title.push_str(" · ");

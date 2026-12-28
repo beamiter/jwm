@@ -2609,10 +2609,16 @@ then hold the primary button and drag it into a folder in the remote image.
 In the native Wayland desktop viewer, look for **Drag files to host** in the
 title. The viewer requires `wl_data_device_manager` version 3 and a source
 offering COPY. Hovering, dropping on a black bar or offering a private item
-does not request the file list. For the reverse direction use copy and paste.
-With X11 at both ends you can also select inside the viewer and release outside
-its window over the local folder. X11 targets receive an XDND offer for
-`text/uri-list` with the COPY action.
+does not request the file list.
+
+To drag a file from an X11 host, select it inside the viewer and release
+outside the entire window over the local folder. X11 targets receive an
+XDND offer for `text/uri-list` with the COPY action. A native JWM Wayland
+viewer shows **Drag files out** when receiving is available. Use seamless
+click or hover mode so the pointer can leave. Version 3 of the local
+`jwm_remote_desktop_v1` protocol checks the press on the viewer surface
+and pins the native target at the physical button release. The peer receives
+only a single-use token. A release in the letterbox stays inside the viewer.
 
 On a JWM Wayland host, start `host --wayland-desktop --once` with input
 and file clipboard permissions. Confirm **Receive files by drag** on the
