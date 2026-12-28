@@ -41,7 +41,10 @@ int main(int argc, char **argv) {
     auto *canvas = new Canvas(&root);
     canvas->setGeometry(0, 48, 320, 192);
     auto *button = new QToolButton(&root);
-    button->setGeometry(0, 0, 320, 48);
+    // Arming enters the root at (0, 0). Keep that point off the button so
+    // a hover repaint cannot invalidate the next frame before its click.
+    // The real click at (160, 24) still hits the center of the button.
+    button->setGeometry(16, 0, 288, 48);
     button->setText(QStringLiteral("Open owned menu"));
     button->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(button);
