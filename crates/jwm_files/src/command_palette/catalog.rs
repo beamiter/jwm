@@ -227,6 +227,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.copy-item-name",
     },
     StaticCommand {
+        title: "复制为终端参数",
+        english: "Copy as terminal arguments",
+        category: "文件",
+        icon: "edit-copy-symbolic",
+        shortcut: Some("Ctrl+Alt+Shift+C"),
+        keywords: "copy shell terminal bash zsh arguments escaped path clipboard 终端 参数 转义 路径 剪贴板",
+        action: "win.copy-terminal-arguments",
+    },
+    StaticCommand {
         title: "移到回收站",
         english: "Move to trash",
         category: "文件",

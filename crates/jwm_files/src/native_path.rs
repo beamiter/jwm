@@ -33,6 +33,44 @@ pub(super) fn path_text(path: &Path) -> (String, bool) {
     (gio::File::for_path(path).uri().to_string(), true)
 }
 
+/// Arguments for Bash and Zsh, without a command or a trailing newline.
+/// Printable UTF-8 stays readable. Native bytes and control characters use
+/// ANSI-C quotes so neither shell expansion nor line splitting changes them.
+pub(super) fn shell_quoted_paths(paths: &[PathBuf]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for path in paths {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if let Some(text) = path.to_str()
+            && !text.chars().any(char::is_control)
+        {
+            out.push('\'');
+            for ch in text.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str("$'");
+            for &byte in path.as_os_str().as_encoded_bytes() {
+                match byte {
+                    b'\'' => out.push_str("\\'"),
+                    b'\\' => out.push_str("\\\\"),
+                    0x20..=0x7e => out.push(char::from(byte)),
+                    _ => write!(out, "\\x{byte:02x}").expect("write to string"),
+                }
+            }
+        }
+        out.push('\'');
+    }
+    out
+}
+
 pub(super) fn resolve_location(
     input: &str,
     current: &Path,
@@ -92,5 +130,53 @@ mod tests {
         ] {
             assert!(resolve_location(bad, current, home).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn terminal_arguments_keep_printable_paths_readable_and_escape_native_bytes() {
+        let paths = [
+            PathBuf::from("/tmp/资料/a b'c"),
+            PathBuf::from(OsStr::from_bytes(b"/tmp/raw-\x80\n'\\.txt")),
+        ];
+        assert_eq!(
+            shell_quoted_paths(&paths),
+            "'/tmp/资料/a b'\\''c' $'/tmp/raw-\\x80\\x0a\\'\\\\.txt'"
+        );
+        assert!(shell_quoted_paths(&[]).is_empty());
+    }
+
+    #[test]
+    fn terminal_arguments_roundtrip_through_bash_without_expanding_file_names() {
+        let paths = [
+            PathBuf::from("/tmp/a b'\"; printf unexpected #"),
+            PathBuf::from("/tmp/$(printf expanded)`printf expanded`*?[x]$HOME"),
+            PathBuf::from("/tmp/资料/文字.txt"),
+            PathBuf::from(OsStr::from_bytes(b"/tmp/raw-\x80\xff\n\r\t'\\.txt")),
+            PathBuf::from("/tmp/literal\\x80.txt"),
+        ];
+        let exported = shell_quoted_paths(&paths);
+        assert!(!exported.contains(['\n', '\r', '\t']));
+        let output = std::process::Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("printf '%s\\0' {exported}"),
+            ])
+            .env("BASH_ENV", "/dev/null")
+            .output()
+            .expect("bash is required to verify terminal arguments");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let expected: Vec<_> = paths
+            .iter()
+            .flat_map(|path| {
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .copied()
+                    .chain([0])
+            })
+            .collect();
+        assert_eq!(output.stdout, expected);
     }
 }

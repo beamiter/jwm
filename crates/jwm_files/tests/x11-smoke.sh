@@ -795,11 +795,12 @@ mkdir -m700 "$root/dnd"
   ' files-dnd "$root/dnd"
 )
 
-# Exercise both sides of the same icon boundary. GTK reserves a larger cell
-# around the tile, where a left drag selects and a right click opens the folder.
+# Check selection, folder actions and copying the exact selected paths.
+# Each test owns a private display and a new Files process.
 (
   cd "$(dirname "$0")/.."
   for test in \
+    pointer_evolution_acceptance::native_terminal_arguments_copy_keeps_exact_bytes_across_views_and_text_focus \
     pointer_evolution_acceptance::native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead \
     pointer_evolution_acceptance::native_files_round3_comparison_rubberband_filter_bidirectional_copy_and_same_kind_select \
     pointer_evolution_acceptance::native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names \

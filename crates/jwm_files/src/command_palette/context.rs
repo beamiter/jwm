@@ -43,6 +43,7 @@ impl Scope {
             | "win.toggle-pane-focus"
             | "win.select-same-kind"
             | "win.copy-item-name"
+            | "win.copy-terminal-arguments"
             | "win.open-folder-in-tab"
             | "win.folder-terminal"
             | "win.new-symlink"

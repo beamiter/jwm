@@ -41,6 +41,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Shift+D", "在当前目录创建副本"),
             ("Ctrl+Shift+C", "复制完整路径（多选时逐行复制全部路径）"),
             ("Ctrl+Alt+C", "复制名称（多选时逐行复制全部文件名）"),
+            (
+                "Ctrl+Alt+Shift+C",
+                "复制为 Bash/Zsh 终端参数（保留原始文件名字节）",
+            ),
             ("Delete", "移到回收站"),
         ],
     ),
@@ -122,6 +126,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "对照栏 Ctrl+Shift+M / Ctrl+Shift+C",
                 "选择同类型 / 复制完整路径",
             ),
+            ("对照栏 Ctrl+Alt+Shift+C", "复制为 Bash/Zsh 终端参数"),
             (
                 "对照栏 Alt+← / Alt+→ / Alt+↑ / F5",
                 "后退 / 前进 / 上一级 / 刷新",

@@ -831,18 +831,23 @@ fn browse_widgets(
 
         // Helpers shared by comparison keyboard shortcuts and right-click context menu.
         let copy_selected_paths = Rc::new({
-            let (state, selection, copy_status, listing_weak) = (
+            let (state, selection, copy_status, listing_weak, model) = (
                 state.clone(),
                 selection.clone(),
                 copy_status.clone(),
                 listing.downgrade(),
+                model.clone(),
             );
-            move || {
+            move |format| {
                 let Some(list_widget) = listing_weak.upgrade() else {
                     return;
                 };
                 let selected = selection.selection();
                 let count = selected.size();
+                if count == 0 && matches!(format, crate::copy_ui::PathCopyFormat::Terminal) {
+                    notice(&copy_status, "请选择要复制路径的项目。");
+                    return;
+                }
                 if count > COPY_BATCH_LIMIT as u64 {
                     notice(
                         &copy_status,
@@ -852,7 +857,12 @@ fn browse_widgets(
                 }
                 let paths: Vec<PathBuf> = {
                     let st = state.borrow();
-                    if st.pending.is_some() {
+                    if st.pending.is_some()
+                        || (matches!(format, crate::copy_ui::PathCopyFormat::Terminal)
+                            && (st.parent.is_none()
+                                || !model.represents(&st.visible)
+                                || selection.model().as_ref() != Some(model.upcast_ref())))
+                    {
                         return;
                     }
                     if count == 0 {
@@ -867,7 +877,7 @@ fn browse_widgets(
                             .collect()
                     }
                 };
-                crate::copy_ui::copy_paths_to_clipboard(&list_widget, &paths, &copy_status);
+                crate::copy_ui::copy_paths_in_format(&list_widget, &paths, &copy_status, format);
             }
         });
         let copy_selected_names = Rc::new({
@@ -1020,9 +1030,17 @@ fn browse_widgets(
                         glib::Propagation::Stop
                     }
                     (Key::c | Key::C, m)
+                        if m == (ModifierType::CONTROL_MASK
+                            | ModifierType::ALT_MASK
+                            | ModifierType::SHIFT_MASK) =>
+                    {
+                        copy_paths(crate::copy_ui::PathCopyFormat::Terminal);
+                        glib::Propagation::Stop
+                    }
+                    (Key::c | Key::C, m)
                         if m == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK) =>
                     {
-                        copy_paths();
+                        copy_paths(crate::copy_ui::PathCopyFormat::Plain);
                         glib::Propagation::Stop
                     }
                     (Key::c | Key::C, m)
@@ -1216,7 +1234,9 @@ fn browse_widgets(
                     if count <= COPY_BATCH_LIMIT as u64 {
                         let act_path = gio::SimpleAction::new("copy-path", None);
                         let cp = copy_paths.clone();
-                        act_path.connect_activate(move |_, _| cp());
+                        act_path.connect_activate(move |_, _| {
+                            cp(crate::copy_ui::PathCopyFormat::Plain)
+                        });
                         group.add_action(&act_path);
                         copy_sec.append(Some("复制完整路径"), Some("comp.copy-path"));
 
@@ -1225,6 +1245,15 @@ fn browse_widgets(
                         act_name.connect_activate(move |_, _| cn());
                         group.add_action(&act_name);
                         copy_sec.append(Some("复制名称"), Some("comp.copy-name"));
+
+                        let act_terminal = gio::SimpleAction::new("copy-terminal-arguments", None);
+                        let cp = copy_paths.clone();
+                        act_terminal.connect_activate(move |_, _| {
+                            cp(crate::copy_ui::PathCopyFormat::Terminal)
+                        });
+                        group.add_action(&act_terminal);
+                        copy_sec
+                            .append(Some("复制为终端参数"), Some("comp.copy-terminal-arguments"));
                     }
                     if count == 1 {
                         let act_same = gio::SimpleAction::new("select-same-kind", None);

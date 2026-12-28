@@ -296,6 +296,31 @@ fn pending_cut(buffer: &CopyBuffer) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PathCopyFormat {
+    Plain,
+    Terminal,
+}
+
+pub(crate) fn copy_paths_in_format(
+    widget: &impl IsA<gtk::Widget>,
+    paths: &[PathBuf],
+    status: &gtk::Label,
+    format: PathCopyFormat,
+) {
+    if matches!(format, PathCopyFormat::Plain) {
+        copy_paths_to_clipboard(widget, paths, status);
+    } else if !paths.is_empty() && paths.len() <= jwm_file_core::COPY_BATCH_LIMIT {
+        gtk::prelude::WidgetExt::display(widget)
+            .clipboard()
+            .set_text(&crate::native_path::shell_quoted_paths(paths));
+        notice(
+            status,
+            &format!("已复制 {} 个终端参数（Bash/Zsh）。", paths.len()),
+        );
+    }
+}
+
 pub(crate) fn copy_paths_to_clipboard(
     widget: &impl IsA<gtk::Widget>,
     paths: &[PathBuf],
@@ -346,6 +371,7 @@ fn copy_path(
     state: &Shared,
     selection: &gtk::MultiSelection,
     status: &gtk::Label,
+    format: PathCopyFormat,
 ) {
     if crate::comparison::has_focus(window) {
         return;
@@ -368,6 +394,14 @@ fn copy_path(
         if browser.pending.is_some() || browser.dialog_open || browser.parent.is_none() {
             return;
         }
+        if matches!(format, PathCopyFormat::Terminal)
+            && selection
+                .model()
+                .and_downcast::<FileRowModel>()
+                .is_none_or(|model| Scope::observe(&browser, &model).is_none())
+        {
+            return;
+        }
         selection::positions(&selected)
             .filter_map(|pos| {
                 browser
@@ -377,7 +411,7 @@ fn copy_path(
             })
             .collect()
     };
-    copy_paths_to_clipboard(window, &paths, status);
+    copy_paths_in_format(window, &paths, status, format);
 }
 
 fn copy_name(
@@ -3146,6 +3180,10 @@ pub(super) fn install(
         ("cut-file", "剪切选中项目（Ctrl+X）"),
         ("copy-item-path", "复制完整路径（Ctrl+Shift+C）"),
         ("copy-item-name", "复制名称（Ctrl+Alt+C）"),
+        (
+            "copy-terminal-arguments",
+            "复制为终端参数（Ctrl+Alt+Shift+C）",
+        ),
         ("paste-file", "粘贴到当前目录（Ctrl+V）"),
         ("paste-as-copy", "粘贴为副本（Ctrl+Shift+V）"),
         ("paste-with-record", "粘贴并保留复制记录"),
@@ -3197,9 +3235,19 @@ pub(super) fn install(
                 "copy-item-path" if remote.location().is_some() => {
                     remote.copy_address(&window.clipboard());
                 }
-                "copy-item-path" => copy_path(&window, &state, &selection, &status),
+                "copy-item-path" => {
+                    copy_path(&window, &state, &selection, &status, PathCopyFormat::Plain)
+                }
                 "copy-item-name" if remote.location().is_some() => {}
                 "copy-item-name" => copy_name(&window, &state, &selection, &status),
+                "copy-terminal-arguments" if remote.location().is_some() => {}
+                "copy-terminal-arguments" => copy_path(
+                    &window,
+                    &state,
+                    &selection,
+                    &status,
+                    PathCopyFormat::Terminal,
+                ),
                 "paste-file" => paste_files(
                     &window,
                     &state,
@@ -3290,8 +3338,12 @@ pub(super) fn install(
         let copy_name_key = matches!(key, Key::c | Key::C)
             && modifiers.contains(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK)
             && !modifiers.intersects(ModifierType::SHIFT_MASK | ModifierType::SUPER_MASK);
+        let terminal_arguments_key = matches!(key, Key::c | Key::C)
+            && (modifiers & gtk::accelerator_get_default_mod_mask())
+                == (ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SHIFT_MASK);
         if !delete
             && !copy_name_key
+            && !terminal_arguments_key
             && (!modifiers.contains(ModifierType::CONTROL_MASK)
                 || modifiers.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK))
         {
@@ -3300,6 +3352,7 @@ pub(super) fn install(
         let shifted = modifiers.contains(ModifierType::SHIFT_MASK);
         let action = match (key, shifted) {
             (Key::Delete | Key::KP_Delete, false) if delete => "win.move-to-home-trash",
+            (Key::c | Key::C, true) if terminal_arguments_key => "win.copy-terminal-arguments",
             (Key::c | Key::C, false) if copy_name_key => "win.copy-item-name",
             (Key::c | Key::C, true) => "win.copy-item-path",
             (Key::d | Key::D, true) => "win.duplicate-file",
@@ -3318,6 +3371,7 @@ pub(super) fn install(
             return glib::Propagation::Proceed;
         }
         let needs_primary = delete
+            || terminal_arguments_key
             || matches!(action, "win.cut-file" | "win.undo" | "win.redo")
             || (action == "win.paste-file" && {
                 let clipboard = gtk::prelude::WidgetExt::display(&window).clipboard();

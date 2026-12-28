@@ -1702,6 +1702,213 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
 
 #[test]
 #[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_terminal_arguments_copy_keeps_exact_bytes_across_views_and_text_focus() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("terminal arguments");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir(&state_dir).unwrap();
+    let names = [
+        OsString::from("plain.txt"),
+        OsString::from("quote ' dollar $(printf expanded).txt"),
+        OsString::from("line\nbreak.txt"),
+        OsString::from_vec(b"native-\x80\n'\\.txt".to_vec()),
+    ];
+    for name in &names {
+        fs::write(workspace.join(name), b"synthetic filename fixture").unwrap();
+    }
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(
+        view_preferences::is_idle,
+        "terminal argument preferences loaded",
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.TerminalArgumentsAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app.windows()[0]
+        .clone()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let grid: gtk::GridView = named(window.upcast_ref(), "jwm-files-grid");
+    let selected = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selected.model().and_downcast::<FileRowModel>().unwrap();
+    let status: gtk::Label = named(window.upcast_ref(), "jwm-files-operation-status");
+    until(
+        || window.is_mapped() && rows.n_items() == 4,
+        "terminal argument fixture committed",
+    );
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*terminal arguments",
+    ]);
+    let xid = xid.lines().next().unwrap();
+    xd(&["windowfocus", "--sync", xid]);
+    let display = WidgetExt::display(&window);
+    let plain = (0..rows.n_items())
+        .find(|&index| rows.native_name_at(index).as_ref() == Some(&names[0]))
+        .unwrap();
+    selected.select_item(plain, true);
+    WidgetExt::activate_action(&window, "win.copy-file", None).unwrap();
+    until(
+        || !copy_ui::clipboard_source_paths(&buffer).is_empty(),
+        "file clipboard captured before text export",
+    );
+    let file_clipboard = copy_ui::clipboard_source_paths(&buffer);
+    let verify_arguments = |model: &FileRowModel, selection: &gtk::MultiSelection| {
+        let text = read_clipboard_text(&display);
+        assert!(!text.contains(['\n', '\r', '\t']));
+        let expected: Vec<_> = selection::positions(&selection.selection())
+            .flat_map(|index| {
+                let path = workspace.join(model.native_name_at(index).unwrap());
+                let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                bytes.push(0);
+                bytes
+            })
+            .collect();
+        let output = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("printf '%s\\0' {text}"),
+            ])
+            .env("BASH_ENV", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout, expected,
+            "clipboard exports shell words with exact native bytes"
+        );
+        assert_eq!(copy_ui::clipboard_source_paths(&buffer), file_clipboard);
+    };
+    for icons in [false, true] {
+        WidgetExt::activate_action(
+            &window,
+            if icons {
+                "win.show-grid"
+            } else {
+                "win.show-list"
+            },
+            None,
+        )
+        .unwrap();
+        until(
+            || {
+                if icons {
+                    grid.is_mapped()
+                } else {
+                    list.is_mapped()
+                }
+            },
+            "terminal export view mapped",
+        );
+        selected.select_all();
+        assert!(if icons {
+            grid.grab_focus()
+        } else {
+            list.grab_focus()
+        });
+        display.clipboard().set_text("terminal export sentinel");
+        status.set_text("waiting for terminal export");
+        xd(&["key", "--clearmodifiers", "ctrl+alt+shift+c"]);
+        until(
+            || status.text().as_str() == "已复制 4 个终端参数（Bash/Zsh）。",
+            "physical terminal export shortcut",
+        );
+        verify_arguments(&rows, &selected);
+    }
+    display.clipboard().set_text("text editor sentinel");
+    WidgetExt::activate_action(&window, "win.location", None).unwrap();
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text("editable address");
+    assert!(address.grab_focus());
+    xd(&["key", "--clearmodifiers", "ctrl+alt+shift+c"]);
+    pump_for(100);
+    assert_eq!(address.text(), "editable address");
+    assert_eq!(read_clipboard_text(&display), "text editor sentinel");
+    xd(&["key", "Escape"]);
+    pump_for(100);
+
+    WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || {
+            descendants(window.upcast_ref()).into_iter().any(|widget| {
+                widget.widget_name() == "jwm-files-comparison-list" && widget.is_mapped()
+            })
+        },
+        "comparison terminal export view mapped",
+    );
+    let comparison: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
+    let comparison_selection = comparison
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    let comparison_rows = comparison_selection
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+    let edit: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-edit-path");
+    edit.emit_clicked();
+    let address: gtk::Entry = named(window.upcast_ref(), "jwm-files-comparison-path-entry");
+    address.set_text(&workspace.to_string_lossy());
+    address.emit_activate();
+    until(
+        || comparison.is_mapped() && comparison_rows.n_items() == 4,
+        "comparison export fixture ready",
+    );
+    comparison_selection.select_all();
+    assert!(comparison.grab_focus());
+    display.clipboard().set_text("comparison export sentinel");
+    status.set_text("waiting for comparison export");
+    xd(&["key", "--clearmodifiers", "ctrl+alt+shift+c"]);
+    until(
+        || status.text().as_str() == "已复制 4 个终端参数（Bash/Zsh）。",
+        "comparison terminal export shortcut",
+    );
+    verify_arguments(&comparison_rows, &comparison_selection);
+    WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+
+    for index in 0..129 {
+        fs::write(
+            workspace.join(format!("limit-{index:03}.txt")),
+            b"limit fixture",
+        )
+        .unwrap();
+    }
+    WidgetExt::activate_action(&window, "win.refresh", None).unwrap();
+    until(|| rows.n_items() == 133, "over-limit directory committed");
+    selected.select_all();
+    assert!(grid.grab_focus());
+    display.clipboard().set_text("limit sentinel");
+    xd(&["key", "--clearmodifiers", "ctrl+alt+shift+c"]);
+    until(
+        || status.text().contains("128"),
+        "terminal export retains the batch limit",
+    );
+    assert_eq!(read_clipboard_text(&display), "limit sentinel");
+    assert_eq!(copy_ui::clipboard_source_paths(&buffer), file_clipboard);
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
 fn native_grid_modified_marquee_preserves_original_selection_and_exact_tile_bounds() {
     gtk::init().unwrap();
     let fixture = Fixture::new();

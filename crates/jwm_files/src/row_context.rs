@@ -210,6 +210,8 @@ fn show_anchored(
         item.append(Some("复制完整路径"), Some("row.copy-item-path"));
         names.push("copy-item-name");
         item.append(Some("复制名称"), Some("row.copy-item-name"));
+        names.push("copy-terminal-arguments");
+        item.append(Some("复制为终端参数"), Some("row.copy-terminal-arguments"));
     }
     if can_duplicate {
         names.push("duplicate-file");

@@ -780,12 +780,23 @@ mount aliases stay out of the list.
 
 ### Copy full path
 
-**Ctrl+Shift+C** or **复制完整路径** copies the selected item’s absolute
-path as text. If the filename is not valid UTF-8 or includes a control
+**Ctrl+Shift+C** or **复制完整路径** copies the selected items' absolute
+paths as text, one per line. If a filename is not valid UTF-8 or includes a control
 character, the clipboard gets a single-line local file URI that preserves
 the original bytes. This does not open the item, change the directory,
-or replace the separate file-copy selection. The shortcut does not
-intercept text editing or act on the read-only comparison pane.
+or replace the separate file-copy selection. **Ctrl+Alt+C** or **复制名称**
+copies the displayed names, also one per line. Both shortcuts work in the
+main list, icon view and focused comparison list, and leave text editing alone.
+
+Use **复制为终端参数** or **Ctrl+Alt+Shift+C** to copy up to 128 selected
+absolute paths as quoted arguments on one line. Paste them after a command
+in **Bash or Zsh**. Spaces, single quotes, dollar signs and wildcard characters
+stay part of each path. Non-UTF-8 bytes and control characters, including
+newlines, use ANSI-C quoting such as `$'...\x80\x0a...'` instead of file URIs.
+This action is available in the main action menu, item context menus and the
+command palette. It only copies text and keeps the separate file-copy
+selection intact. Its shortcut runs when a file list owns focus, including
+the comparison list, and leaves address and search editors alone.
 
 Paste a local file URI into **Ctrl+L** to revisit the exact directory,
 including native names that cannot be shown as UTF-8. Explicit local URIs
