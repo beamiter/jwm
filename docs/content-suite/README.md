@@ -40,6 +40,11 @@ Files 和 Knowledge 保留中英文模糊搜索、标签页、位置和资料跳
 Music 和 Video 只提供当前可用的操作，执行前再次检查控件状态。
 Notes 和 Image Viewer 的 [Cairo 命令面板](../native-apps.md) 也支持相同的快捷键筛选、短语和排除词。
 
+共享检索在每次搜索期间缓存每条候选的快捷键拆分结果，供筛选、正向词和排除词复用。
+缓存随该候选的评分结束而释放，下一次搜索仍读取当前快捷键。`key:any` 和 `key:none` 只检查是否绑定，无需解析组合键。
+可在同一构建主机上比较修改前后的普通词、快捷键组合和中英文查询开销，运行 `cargo run --locked --release --manifest-path crates/jwm_content_core/Cargo.toml --example command_search -- 300`。
+该基准为两种排序器分别校验完整结果顺序并报告每次搜索耗时，覆盖 3,072 条候选。
+
 ## 表单和设置
 
 Files、Knowledge、Music 和 Video 共用 [GTK 表单与反馈组件](../../crates/jwm_content_ui/src/forms.rs)。

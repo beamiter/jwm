@@ -2,8 +2,8 @@
 
 mod shortcut;
 mod terms;
-use shortcut::Shortcut;
 pub use shortcut::shortcut_label;
+use shortcut::{Shortcut, ShortcutLabel};
 use std::{borrow::Cow, cmp::Reverse};
 use terms::{Terms, Word};
 
@@ -21,7 +21,7 @@ fn ranked<T, Rank: Ord>(
     catalog: &[T],
     query: &str,
     shortcut: impl Fn(&T) -> Option<&str>,
-    mut score: impl FnMut(&T, &str, &[Word], &[Word], bool) -> Option<Rank>,
+    mut score: impl FnMut(&T, &str, &[Word], &[Word], bool, &ShortcutLabel<'_>) -> Option<Rank>,
 ) -> Vec<usize> {
     let query = query.trim();
     // Never turn an overlong query into a different, actionable prefix.
@@ -41,7 +41,7 @@ fn ranked<T, Rank: Ord>(
             return catalog
                 .iter()
                 .enumerate()
-                .filter_map(|(index, item)| filter.rank(shortcut(item)).map(|_| index))
+                .filter_map(|(index, item)| filter.filter_matches(shortcut(item)).then_some(index))
                 .collect();
         }
         (Some(filter), raw)
@@ -58,9 +58,17 @@ fn ranked<T, Rank: Ord>(
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            let exact = selector.rank(shortcut(item))?;
+            let shortcut = ShortcutLabel::new(shortcut(item));
+            let exact = selector.rank(&shortcut)?;
             Some((
-                score(item, &text, words, excluded, exact && !words.is_empty())?,
+                score(
+                    item,
+                    &text,
+                    words,
+                    excluded,
+                    exact && !words.is_empty(),
+                    &shortcut,
+                )?,
                 index,
             ))
         })
@@ -105,7 +113,7 @@ fn excluded<'a>(
     terms: &[Word],
     title: &str,
     mut aliases: impl Iterator<Item = &'a str>,
-    shortcut: Option<&'a str>,
+    shortcut: &ShortcutLabel<'_>,
 ) -> bool {
     let matches = |label: &str| terms.iter().any(|term| label.contains(term.text));
     let mut scratch = [0; LABEL_BYTES];
@@ -129,15 +137,10 @@ pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
         commands,
         query,
         |command| command.shortcut,
-        |command, text, words, omit, exact| {
+        |command, text, words, omit, exact, shortcut| {
             let title = folded(command.title, &mut title_buf);
             if !omit.is_empty()
-                && excluded(
-                    omit,
-                    &title,
-                    command.keywords.iter().copied(),
-                    command.shortcut,
-                )
+                && excluded(omit, &title, command.keywords.iter().copied(), shortcut)
             {
                 return None;
             }
@@ -160,11 +163,11 @@ pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
                 } else {
                     word_cost(&title, word)
                 };
-                if best.is_none_or(|cost| cost > 1) && term.matches_shortcut(command.shortcut) {
+                if best.is_none_or(|cost| cost > 1) && term.matches_shortcut(shortcut) {
                     best = Some(1);
                 }
-                let shortcut = command.shortcut.filter(|_| term.literal.is_none());
-                for field in command.keywords.iter().copied().chain(shortcut) {
+                let shortcut_text = shortcut.raw.filter(|_| term.literal.is_none());
+                for field in command.keywords.iter().copied().chain(shortcut_text) {
                     let can_improve = best.is_none_or(|cost| cost > 1);
                     if index != 0 && !can_improve {
                         break;
@@ -220,11 +223,11 @@ pub fn matching_fuzzy<T>(
         catalog,
         query,
         |item| fields(item).2,
-        |item, _, words, omit, exact| {
+        |item, _, words, omit, exact, shortcut| {
             if exact && omit.is_empty() {
                 return Some(Reverse(u32::MAX));
             }
-            let (title, keywords, shortcut) = fields(item);
+            let (title, keywords, _) = fields(item);
             score_terms(words, title, keywords, shortcut, omit, exact).map(Reverse)
         },
     )
@@ -234,7 +237,7 @@ fn score_terms(
     terms: &[Word],
     title: &str,
     keywords: &str,
-    shortcut: Option<&str>,
+    shortcut: &ShortcutLabel<'_>,
     omit: &[Word],
     exact: bool,
 ) -> Option<u32> {
@@ -722,7 +725,14 @@ mod tests {
                 literal: None,
             })
             .collect::<Vec<_>>();
-        score_terms(&terms, title, keywords, None, &[], false)
+        score_terms(
+            &terms,
+            title,
+            keywords,
+            &ShortcutLabel::new(None),
+            &[],
+            false,
+        )
     }
 
     #[test]

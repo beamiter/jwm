@@ -1,5 +1,5 @@
 //! Match shortcut labels, never change or install application accelerators.
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::OnceCell};
 
 const MODIFIERS: [&str; 6] = ["Ctrl", "Shift", "Alt", "Super", "Meta", "Hyper"];
 
@@ -75,6 +75,30 @@ fn key_name(key: &str) -> &str {
         s if s.eq_ignore_ascii_case("del") => "Delete",
         s if s.eq_ignore_ascii_case("esc") => "Escape",
         other => other,
+    }
+}
+
+/// One candidate's displayed label. Filters and query terms share its parsed
+/// modifiers and key without changing literal searches of the original text.
+pub(super) struct ShortcutLabel<'a> {
+    pub(super) raw: Option<&'a str>,
+    parsed: OnceCell<(u8, &'a str)>,
+}
+
+impl<'a> ShortcutLabel<'a> {
+    pub(super) fn new(raw: Option<&'a str>) -> Self {
+        Self {
+            raw,
+            parsed: OnceCell::new(),
+        }
+    }
+
+    fn parts(&self) -> Option<(u8, &'a str)> {
+        let raw = self.raw?;
+        Some(*self.parsed.get_or_init(|| {
+            let (mask, key) = parts(raw);
+            (mask, key_name(key))
+        }))
     }
 }
 
@@ -170,34 +194,109 @@ impl Shortcut {
         }
     }
 
-    pub(super) fn matches_literal(&self, label: &str, text: &str) -> bool {
+    pub(super) fn matches_literal(&self, label: &ShortcutLabel<'_>, text: &str) -> bool {
         // Only plain text can be a substring. A chord such as Ctrl+S must
         // never match the first characters of Ctrl+Shift+S.
         match self {
             Self::Prefer(..) => {
-                self.rank(Some(label)) == Some(true)
-                    || super::folded(label, &mut [0; super::LABEL_BYTES]).contains(text)
+                self.rank(label) == Some(true)
+                    || label.raw.is_some_and(|raw| {
+                        super::folded(raw, &mut [0; super::LABEL_BYTES]).contains(text)
+                    })
             }
-            _ => self.rank(Some(label)).is_some(),
+            _ => self.rank(label).is_some(),
+        }
+    }
+
+    /// A standalone availability filter does not need a candidate cache.
+    pub(super) fn filter_matches(&self, raw: Option<&str>) -> bool {
+        match self {
+            Self::Bound(required) => raw.is_some_and(|label| !label.trim().is_empty()) == *required,
+            _ => self.rank(&ShortcutLabel::new(raw)).is_some(),
         }
     }
 
     /// None hides the item. True gives an unqualified exact match priority.
-    pub(super) fn rank(&self, shortcut: Option<&str>) -> Option<bool> {
-        let exact = |label: &str, wanted, name: &str| {
-            let (actual, key) = parts(label);
-            actual == wanted && key_name(key).eq_ignore_ascii_case(name)
+    pub(super) fn rank(&self, shortcut: &ShortcutLabel<'_>) -> Option<bool> {
+        let exact = |wanted, name: &str| {
+            shortcut
+                .parts()
+                .is_some_and(|(actual, key)| actual == wanted && key.eq_ignore_ascii_case(name))
         };
         match self {
-            Self::Prefer(mask, name) => {
-                Some(shortcut.is_some_and(|label| exact(label, *mask, name)))
-            }
-            Self::Require(mask, name) => exact(shortcut?, *mask, name).then_some(false),
-            Self::Modifiers(mask) => (parts(shortcut?).0 & mask == *mask).then_some(false),
+            // A modified label necessarily contains '+'. A query with no
+            // modifiers and no plus can compare the untouched label directly,
+            // including Return/Enter aliases, without parsing or caching it.
+            Self::Prefer(0, name) if !name.contains('+') => Some(
+                shortcut
+                    .raw
+                    .is_some_and(|label| key_name(label.trim()).eq_ignore_ascii_case(name)),
+            ),
+            Self::Prefer(mask, name) => Some(exact(*mask, name)),
+            Self::Require(mask, name) => exact(*mask, name).then_some(false),
+            Self::Modifiers(mask) => (shortcut.parts()?.0 & mask == *mask).then_some(false),
             Self::Bound(required) => {
-                let bound = shortcut.is_some_and(|label| !label.trim().is_empty());
+                let bound = shortcut.raw.is_some_and(|label| !label.trim().is_empty());
                 (bound == *required).then_some(false)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_and_terms_reuse_the_candidate_label_and_keep_literal_spelling() {
+        let label = ShortcutLabel::new(Some(" Control + Shift + Return "));
+        assert!(label.parsed.get().is_none());
+        assert_eq!(Shortcut::Bound(true).rank(&label), Some(false));
+        assert!(
+            label.parsed.get().is_none(),
+            "availability needs no key parsing"
+        );
+        let (filter, _) = Shortcut::filter("ctrl").unwrap();
+        assert_eq!(filter.rank(&label), Some(false));
+        assert_eq!(label.parsed.get(), Some(&(3, "Enter")));
+        for text in ["ctrl", "shift", "ctrl+shift+enter", "control+shift+return"] {
+            assert!(
+                Shortcut::literal(text).matches_literal(&label, text),
+                "{text}"
+            );
+            assert_eq!(label.parsed.get(), Some(&(3, "Enter")));
+        }
+        assert!(Shortcut::literal("return").matches_literal(&label, "return"));
+        assert!(!Shortcut::literal("ctrl+enter").matches_literal(&label, "ctrl+enter"));
+        assert!(
+            !Shortcut::literal("ctrl+shift+enter")
+                .matches_literal(&ShortcutLabel::new(None), "ctrl+shift+enter")
+        );
+    }
+
+    #[test]
+    fn plain_keys_and_availability_keep_the_label_unparsed() {
+        for (raw, query, expected) in [
+            (Some(" Space "), "space", true),
+            (Some(" Return "), "enter", true),
+            (Some("Enter"), "return", true),
+            (Some("回车"), "enter", true),
+            (Some("Ctrl+Enter"), "enter", false),
+            (Some("Ctrl++"), "track", false),
+            (Some("C++"), "track", false),
+            (None, "track", false),
+        ] {
+            let label = ShortcutLabel::new(raw);
+            assert_eq!(Shortcut::prefer(query).rank(&label), Some(expected));
+            assert!(label.parsed.get().is_none(), "{raw:?}, {query}");
+            let bound = raw.is_some_and(|raw| !raw.trim().is_empty());
+            assert_eq!(Shortcut::Bound(true).filter_matches(raw), bound);
+            assert_eq!(Shortcut::Bound(false).filter_matches(raw), !bound);
+        }
+        for raw in ["Ctrl++", "C++", "+"] {
+            let label = ShortcutLabel::new(Some(raw));
+            assert_eq!(Shortcut::prefer(raw).rank(&label), Some(true));
+            assert!(label.parsed.get().is_some());
         }
     }
 }

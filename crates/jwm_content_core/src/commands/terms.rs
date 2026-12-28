@@ -1,6 +1,6 @@
 //! Only a token boundary introduces syntax. Ctrl+-, ssh://host/a-b and
 //! quotes inside a path stay intact.
-use super::Shortcut;
+use super::{Shortcut, ShortcutLabel};
 use std::borrow::Cow;
 
 pub(super) struct Word<'a> {
@@ -11,11 +11,11 @@ pub(super) struct Word<'a> {
 }
 
 impl Word<'_> {
-    pub fn matches_shortcut(&self, shortcut: Option<&str>) -> bool {
-        let (Some(wanted), Some(label)) = (&self.literal, shortcut) else {
+    pub fn matches_shortcut(&self, shortcut: &ShortcutLabel<'_>) -> bool {
+        let Some(wanted) = &self.literal else {
             return false;
         };
-        wanted.matches_literal(label, self.text)
+        wanted.matches_literal(shortcut, self.text)
     }
 }
 
