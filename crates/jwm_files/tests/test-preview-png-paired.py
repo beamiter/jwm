@@ -62,16 +62,6 @@ class PngPaired(unittest.TestCase):
         with self.assertRaises(ValueError):
             paired.allocation_receipt(required.replace("phase=after_paint", "phase=stale"))
 
-    def test_expedited_admission_requires_actual_same_request_dispatch(self):
-        base = trace() + "\nJWM preview trace id=1 phase=fit_ready elapsed_us=60 width=640 height=384"
-        base += "\nJWM preview trace id=1 phase=worker_admitted elapsed_us=70 "
-        event = "\nJWM preview trace id=1 phase=layout_idle_dispatch elapsed_us=59 expedited=true"
-        self.assertEqual(paired.allocation_receipt(base + event, expedited=True)["expedited_dispatch_us"], 59)
-        for wrong in ("", event.replace("true", "false"), event.replace("id=1", "id=2"),
-                      event.replace("elapsed_us=59", "elapsed_us=61"), event+event):
-            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
-                paired.allocation_receipt(base + wrong, expedited=True)
-
     def test_paired_admission_summary_requires_candidate_only(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:

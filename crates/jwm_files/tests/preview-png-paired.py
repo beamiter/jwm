@@ -151,7 +151,7 @@ def first_decode(trace, source=SIZE):
             "decode_resize_us": decode + resize, **intervals}
 
 
-def allocation_receipt(trace, source=SIZE, expedited=False):
+def allocation_receipt(trace, source=SIZE):
     """Admission diagnostics for the same successful cold request.
 
     A viewport notice is not proof of final allocation; the actual admitted
@@ -197,12 +197,6 @@ def allocation_receipt(trace, source=SIZE, expedited=False):
         raise ValueError("decoded raster does not match the admitted allocation")
     result = {"ready_bucket": list(ready), "queue_to_ready_us": r-q,
               "ready_to_admitted_us": a-r, "admitted_to_worker_us": w-a}
-    if expedited:
-        dispatch = [(us, detail) for phase, us, detail in scoped if phase == "layout_idle_dispatch"]
-        if (len(dispatch) != 1 or dispatch[0][1] != "expedited=true"
-                or not q <= dispatch[0][0] <= r):
-            raise ValueError("cold PNG did not exercise the expedited layout idle")
-        result["expedited_dispatch_us"] = dispatch[0][0] - q
     for name in ("fit_wait", "fit_notice"):
         if name not in selected:
             result[name] = None
@@ -236,7 +230,7 @@ def observer_receipt(portion, sample, cold):
     return {f"observer_{name}_ns": value for name, value in zip(OBSERVER, values)}
 
 
-def receipt(report, manifest, binary_sha, layout, allocation=False, expedited=False):
+def receipt(report, manifest, binary_sha, layout, allocation=False):
     rows = [json.loads(line) for line in (report / "events.jsonl").read_text().splitlines()]
     if not rows or rows[-1] != {"event": "status", "status": "passed"}:
         raise ValueError("incomplete native trial")
@@ -284,12 +278,12 @@ def receipt(report, manifest, binary_sha, layout, allocation=False, expedited=Fa
         sample = {"ms": cold, **first_decode(trace, source),
                   **observer_receipt(portion, measured[0], cold)}
         if allocation:
-            sample["allocation"] = allocation_receipt(trace, source, expedited=expedited)
+            sample["allocation"] = allocation_receipt(trace, source)
         samples.append(sample)
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, expedited=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
@@ -299,10 +293,7 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
             args = (root / f"{layout}-{index}", manifest, hashes[variant], layout)
-            if expedited:
-                samples = receipt(*args, allocation=True, expedited=variant == "candidate")
-            else:
-                samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
+            samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
             groups[variant].extend(samples)
         # Different geometry is not a same-work comparison.
         outputs = {tuple(row["output"]) for group in groups.values() for row in group}
@@ -342,7 +333,7 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
                     "p50": statistics.median(values),
                     "p95": values[math.ceil(.95 * len(values)) - 1],
                 }
-            if expedited or (allocation and variant == "candidate"):
+            if allocation and variant == "candidate":
                 admissions = [row["allocation"] for row in samples]
                 report = result[layout][variant]["allocation_ms"] = {}
                 for field in ("queue_to_ready_us", "ready_to_admitted_us", "admitted_to_worker_us"):
@@ -372,12 +363,11 @@ def main():
     layouts.add_argument("--fractional-gray", action="store_true")
     layouts.add_argument("--square-gray", action="store_true")
     p.add_argument("--allocation", action="store_true", help="require candidate admission receipts")
-    p.add_argument("--expedited", action="store_true", help="require both admissions and candidate priority dispatch")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, expedited=args.expedited), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation), indent=2))
 
 
 if __name__ == "__main__":
