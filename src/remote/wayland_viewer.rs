@@ -868,6 +868,11 @@ impl ViewerSurface {
         if let Some(viewport) = self.viewport.take() {
             viewport.destroy();
         }
+        // Supersede the last picture even on compositors that defer discarding
+        // feedback until the final reference to the old surface goes away.
+        // Only an actual feedback event can retire the old presentation token.
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
         self.toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();

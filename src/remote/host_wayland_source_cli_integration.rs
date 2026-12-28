@@ -605,7 +605,30 @@ fn native_cli_wayland_gpu_viewer_presents_and_recovers_from_import_rejection() {
     );
     assert_eq!(session.fixture.surface, first_role);
     let resized_samples = session.fixture.readback_samples;
+    // Switch while a real commit is still waiting in the old surface's
+    // presentation cache. Keep the handle alive until after the new source
+    // has run for a full reporting interval. Do not take or fake its feedback.
+    let retiring = first_role.as_ref().unwrap();
+    session.fixture.hold_feedback = true;
+    session
+        .fixture
+        .wait(&mut gl, "old DMA-BUF waiting for presentation", |_| {
+            with_states(retiring, |states| {
+                !states
+                    .cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .current()
+                    .callbacks
+                    .is_empty()
+            })
+        });
     session.select(&first, 2, 1);
+    session
+        .fixture
+        .wait(&mut gl, "old DMA-BUF role destroyed", |_| {
+            !retiring.is_alive()
+        });
+    session.fixture.hold_feedback = false;
     let second = session.presented(&mut gl, "2", 2, true);
     assert_eq!(first["session_id"], second["session_id"]);
     assert_ne!(session.fixture.surface, first_role);

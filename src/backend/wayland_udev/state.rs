@@ -203,7 +203,7 @@ use smithay::wayland::idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState
 use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::presentation::PresentationState;
+use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState};
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::content_type::ContentTypeState;
@@ -6315,6 +6315,17 @@ impl CompositorHandler for JwmWaylandState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        // A scene snapshot can keep a dead WlSurface alive long after the
+        // client has switched roles. Discard unclaimed feedback now, including
+        // pending requests and commits queued behind a synchronized parent.
+        // Page-flip tracking owns callbacks it has already taken.
+        let feedback = with_states(surface, |states| {
+            let cache = &states.cached_state;
+            cache
+                .has::<PresentationFeedbackCachedState>()
+                .then(|| std::mem::take(&mut *cache.get::<PresentationFeedbackCachedState>()))
+        });
+        drop(feedback);
         self.idle_frame_callbacks.pending.remove(&surface.id());
         self.forget_idle_inhibiting_surface(&surface.id());
         use smithay::input::pointer::CursorImageStatus;

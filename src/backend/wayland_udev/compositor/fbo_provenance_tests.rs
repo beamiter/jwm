@@ -636,6 +636,56 @@ mod native {
     }
 
     #[test]
+    fn fbo_provenance_destroy_discards_unclaimed_feedback_with_retained_surfaces() {
+        use smithay::wayland::compositor::get_children;
+        let (mut server, mut app) = setup();
+        let root = server.state.toplevels[&app.window].wl_surface().clone();
+        let committed = commit(&mut server, &mut app, [0, 0, 255, 255], 1);
+        let c = &mut app.client;
+        let presentation = c.bind("wp_presentation", 1);
+        let compositor = c.bind("wl_compositor", 6);
+        let subcompositor = c.bind("wl_subcompositor", 1);
+        let child = c.new_id();
+        c.request(compositor, 0, &[child]);
+        let sub = c.new_id();
+        c.request(subcompositor, 1, &[sub, child, app.surface]);
+        // Leave the synchronized child waiting for a parent commit. Request
+        // another callback on the root without committing it.
+        let cached = c.new_id();
+        c.request(presentation, 1, &[child, cached]);
+        c.request(child, 6, &[]);
+        let pending = c.new_id();
+        c.request(presentation, 1, &[app.surface, pending]);
+        server.roundtrip();
+        let retained_child = get_children(&root).pop().unwrap();
+        let callbacks = [committed, cached, pending];
+        assert!(c.events().iter().all(|e| !callbacks.contains(&e.sender)));
+
+        c.request(sub, 0, &[]);
+        c.request(child, 0, &[]);
+        c.request(app.toplevel, 0, &[]);
+        c.request(app.xdg, 0, &[]);
+        c.request(app.surface, 0, &[]);
+        server.roundtrip();
+        let events = c.events();
+        assert!(!events.iter().any(|e| e.sender == 1 && e.opcode == 0));
+        for id in callbacks {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.sender == id)
+                    .map(|e| e.opcode)
+                    .collect::<Vec<_>>(),
+                [2],
+                "discard callback {id} exactly once at protocol destruction"
+            );
+        }
+        drop((root, retained_child));
+        server.roundtrip();
+        assert!(c.events().iter().all(|e| !callbacks.contains(&e.sender)));
+    }
+
+    #[test]
     fn scanout_root_damage_never_consumes_other_scene_damage() {
         let (mut server, mut app) = setup();
         server.state.needs_redraw = false;
