@@ -683,6 +683,81 @@ fn queue_selected_index(entries: &[QueueEntry], selected: Option<i64>) -> Option
         .and_then(|index| i32::try_from(index).ok())
 }
 
+fn queue_label(entry: &QueueEntry) -> gtk::Label {
+    let label = gtk::Label::new(Some(&queue_row_text(entry)));
+    label.set_xalign(0.);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_tooltip_text(Some(&entry.path));
+    label
+}
+
+// The queue is append-only at enqueue time (ORDER BY q.id). Preserve every
+// old row only when the incoming snapshot proves the exact existing ID prefix.
+// A disappearing selection, unexpected widget, or reordered prefix must
+// still use the established rebuild path.
+fn queue_append_updates(before: &[QueueEntry], after: &[QueueEntry]) -> Option<Vec<usize>> {
+    if before.is_empty() || after.len() <= before.len() || after.len() > 512 {
+        return None;
+    }
+    if !after.windows(2).all(|pair| pair[0].id < pair[1].id) {
+        return None;
+    }
+    queue_row_updates(before, &after[..before.len()])
+}
+
+fn try_append_queue_rows(
+    list: &gtk::ListBox,
+    before: &[QueueEntry],
+    after: &[QueueEntry],
+    selected: Option<i64>,
+) -> bool {
+    let Some(updates) = queue_append_updates(before, after) else {
+        return false;
+    };
+    // Keep the exact selected row and its index, or the original empty
+    // selection. If the established selection policy would change it,
+    // use the rebuild path.
+    let index = queue_selected_index(before, selected);
+    if selected.is_some() && index.is_none()
+        || list.selected_row().map(|row| row.index()) != index
+        || queue_selected_index(after, selected) != index
+        || list.row_at_index(before.len() as i32).is_some()
+    {
+        return false;
+    }
+    // Validate all existing rows before any mutation. This also protects a
+    // duplicate title/path: IDs come from the model, not from label text.
+    let mut labels = Vec::with_capacity(updates.len());
+    let mut pending = updates.into_iter().peekable();
+    for (index, entry) in before.iter().enumerate() {
+        let Some(label) = list
+            .row_at_index(index as i32)
+            .and_then(|row| row.child())
+            .and_then(|child| child.downcast::<gtk::Label>().ok())
+        else {
+            return false;
+        };
+        if label.tooltip_text().as_deref() != Some(entry.path.as_str())
+            || label.text().as_str() != queue_row_text(entry)
+        {
+            return false;
+        }
+        if pending.peek() == Some(&index) {
+            pending.next();
+            labels.push((index, label));
+        }
+    }
+    for (index, label) in labels {
+        let entry = &after[index];
+        label.set_label(&queue_row_text(entry));
+        label.set_tooltip_text(Some(&entry.path));
+    }
+    for entry in &after[before.len()..] {
+        list.append(&queue_label(entry));
+    }
+    true
+}
+
 fn refresh_queue_rows(
     list: &gtk::ListBox,
     entries: &[QueueEntry],
@@ -719,11 +794,7 @@ fn refresh_queue_rows(
             list.remove(&child);
         }
         for entry in entries {
-            let label = gtk::Label::new(Some(&queue_row_text(entry)));
-            label.set_xalign(0.);
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_tooltip_text(Some(&entry.path));
-            list.append(&label);
+            list.append(&queue_label(entry));
         }
     }
     let desired = queue_selected_index(entries, selected);
@@ -2030,14 +2101,23 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     next_proof.set(None);
                     previous_proof.set(None);
                     last_probe = Instant::now() - Duration::from_secs(1);
-                    let (selected, updates) = {
+                    let (selected, updates, appended) = {
                         let before = queue_entries.borrow();
                         let selected = queue_list
                             .selected_row()
                             .and_then(|row| before.get(row.index() as usize).map(|entry| entry.id));
-                        (selected, queue_row_updates(&before, &entries))
+                        let appended =
+                            try_append_queue_rows(&queue_list, &before, &entries, selected);
+                        let updates = if appended {
+                            None
+                        } else {
+                            queue_row_updates(&before, &entries)
+                        };
+                        (selected, updates, appended)
                     };
-                    refresh_queue_rows(&queue_list, &entries, updates, selected);
+                    if !appended {
+                        refresh_queue_rows(&queue_list, &entries, updates, selected);
+                    }
                     *queue_entries.borrow_mut() = entries;
                     if !message.is_empty() {
                         status.set_text(&message);
@@ -2643,6 +2723,211 @@ mod tests {
         assert_eq!(queue_row_updates(&before, &after), None);
         after.pop();
         assert_eq!(queue_row_updates(&before, &after), None);
+    }
+
+    #[test]
+    fn queue_append_plan_requires_exact_increasing_id_prefix() {
+        let before = queue_fixture(511, 1, None);
+        let mut after = queue_fixture(512, 510, Some(470));
+        assert_eq!(
+            queue_append_updates(&before, &after),
+            Some(vec![1, 470, 510])
+        );
+        after[511].path = after[0].path.clone();
+        after[511].title = after[0].title.clone();
+        assert_eq!(
+            queue_append_updates(&before, &after),
+            Some(vec![1, 470, 510])
+        );
+        after[511].id = after[510].id;
+        assert_eq!(queue_append_updates(&before, &after), None);
+        after[511].id = 512;
+        after.swap(0, 1);
+        assert_eq!(queue_append_updates(&before, &after), None);
+        assert_eq!(queue_append_updates(&[], &after), None);
+        assert_eq!(queue_append_updates(&before, &before), None);
+        assert_eq!(
+            queue_append_updates(&before, &queue_fixture(513, 1, None)),
+            None
+        );
+        assert_eq!(queue_append_updates(&before, &before[..510]), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn native_queue_append_retains_widgets_and_selected_identity() {
+        gtk::init().expect("GTK display");
+        const COUNT: usize = 512;
+        let before = queue_fixture(COUNT - 1, 1, None);
+        let mut after = queue_fixture(COUNT, 510, Some(470));
+        // Duplicate path/title is legal: queue ID, not the label, is the
+        // identity of an enqueued occurrence.
+        after[COUNT - 1].path = after[0].path.clone();
+        after[COUNT - 1].title = after[0].title.clone();
+        let selected = Some(471);
+        let list = gtk::ListBox::new();
+        let reference = gtk::ListBox::new();
+        let mut results = Vec::new();
+        let verify = |list: &gtk::ListBox, entries: &[QueueEntry]| {
+            assert!(list.row_at_index(entries.len() as i32).is_none());
+            assert_eq!(list.selected_row().unwrap().index(), 470);
+            for (i, entry) in entries.iter().enumerate() {
+                let label = list
+                    .row_at_index(i as i32)
+                    .unwrap()
+                    .child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(label.text().as_str(), queue_row_text(entry));
+                assert_eq!(label.tooltip_text().as_deref(), Some(entry.path.as_str()));
+            }
+        };
+        for trial in 0..14 {
+            refresh_queue_rows(&list, &before, None, selected);
+            refresh_queue_rows(&reference, &before, None, selected);
+            let original: Vec<_> = (0..COUNT - 1)
+                .map(|i| list.row_at_index(i as i32).unwrap())
+                .collect();
+            let mut times = [0.; 2];
+            for which in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                if which == 0 {
+                    assert!(!refresh_queue_rows(&reference, &after, None, selected));
+                } else {
+                    assert!(try_append_queue_rows(&list, &before, &after, selected));
+                }
+                times[which] = start.elapsed().as_secs_f64() * 1000.;
+            }
+            verify(&list, &after);
+            verify(&reference, &after);
+            for (index, row) in original.iter().enumerate() {
+                assert_eq!(list.row_at_index(index as i32).as_ref(), Some(row));
+            }
+            results.push(times);
+        }
+        // An unexpected widget or selection must leave the old list
+        // untouched before the ordinary rebuild.
+        refresh_queue_rows(&list, &before, None, selected);
+        let label = list
+            .row_at_index(1)
+            .unwrap()
+            .child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        label.set_tooltip_text(Some("wrong"));
+        assert!(!try_append_queue_rows(&list, &before, &after, selected));
+        assert!(list.row_at_index(511).is_none());
+        assert_eq!(label.tooltip_text().as_deref(), Some("wrong"));
+        refresh_queue_rows(&list, &before, None, selected);
+        assert!(!try_append_queue_rows(&list, &before, &after, Some(9999)));
+        assert!(!try_append_queue_rows(&list, &before, &after, None));
+        assert!(list.row_at_index(511).is_none());
+
+        // An unselected queue, as when adding from the Library before
+        // playback starts, must keep its empty selection.
+        let no_current = queue_fixture(COUNT - 1, usize::MAX, None);
+        let no_current_after = queue_fixture(COUNT, usize::MAX, None);
+        refresh_queue_rows(&list, &no_current, None, None);
+        assert!(list.selected_row().is_none());
+        assert!(try_append_queue_rows(
+            &list,
+            &no_current,
+            &no_current_after,
+            None
+        ));
+        assert!(list.selected_row().is_none());
+
+        // Mapped real GTK row geometry and activation witness. Append at
+        // the end while the user is reading a lower portion of the queue.
+        refresh_queue_rows(&list, &before, None, selected);
+        let scroll = gtk::ScrolledWindow::builder()
+            .min_content_height(100)
+            .max_content_height(180)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Always)
+            .child(&list)
+            .build();
+        let window = gtk::Window::builder()
+            .default_width(480)
+            .default_height(180)
+            .child(&scroll)
+            .build();
+        let context = gtk::glib::MainContext::default();
+        let row = list.selected_row().unwrap();
+        let wait = |description: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                for _ in 0..32 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                if condition() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "append fixture timed out: {description}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        window.present();
+        let adjust = scroll.vadjustment();
+        wait("map", &|| {
+            window.is_mapped() && row.height() > 0 && adjust.upper() > adjust.page_size()
+        });
+        let clock = window.frame_clock().unwrap();
+        let paints = Rc::new(Cell::new(0u64));
+        let seen = paints.clone();
+        let handler = clock.connect_after_paint(move |_| seen.set(seen.get() + 1));
+        let bounds = row.compute_bounds(&list).unwrap();
+        let target = f64::from(bounds.y() + bounds.height() / 2.) - adjust.page_size() / 2.;
+        adjust.set_value(target);
+        let visible = || {
+            row.compute_bounds(&scroll)
+                .filter(|r| r.y() >= 0. && r.y() + r.height() <= scroll.height() as f32)
+        };
+        let phase = paints.get();
+        window.queue_draw();
+        wait("scroll", &|| {
+            paints.get() > phase && (adjust.value() - target).abs() <= 1. && visible().is_some()
+        });
+        let offset = adjust.value();
+        let geometry = visible().unwrap();
+        let phase = paints.get();
+        let start = Instant::now();
+        assert!(try_append_queue_rows(&list, &before, &after, selected));
+        window.queue_draw();
+        wait("append paint", &|| {
+            paints.get() > phase
+                && list.selected_row().as_ref() == Some(&row)
+                && (adjust.value() - offset).abs() <= 1.
+                && visible().is_some_and(|r| {
+                    (r.y() - geometry.y()).abs() <= 1.
+                        && (r.height() - geometry.height()).abs() <= 1.
+                })
+        });
+        let mapped_ms = start.elapsed().as_secs_f64() * 1000.;
+        verify(&list, &after);
+        let model = Rc::new(after);
+        let activated = Rc::new(Cell::new(None));
+        let observer = activated.clone();
+        list.connect_row_activated(move |_, row| {
+            observer.set(model.get(row.index() as usize).map(|entry| entry.id));
+        });
+        list.emit_by_name::<()>("row-activated", &[&row]);
+        assert_eq!(activated.get(), selected);
+        list.emit_by_name::<()>("row-activated", &[&list.row_at_index(511).unwrap()]);
+        assert_eq!(activated.get(), Some(512));
+        clock.disconnect(handler);
+        window.close();
+        eprintln!(
+            "MUSIC_QUEUE_APPEND rows=512 pairs=14 raw_ms={results:?} mapped_ms={mapped_ms:.6}"
+        );
     }
 
     #[test]
