@@ -808,6 +808,9 @@ mod tests {
         for (query, result) in [
             ("start of year noon tokyo to utc", "2025-01-01 03:00"),
             ("start of year noon london to utc", "2024-01-01 12:00"),
+            ("last fri of month noon tokyo to utc", "2025-01-31 03:00"),
+            ("last fri of month noon london to utc", "2024-12-27 12:00"),
+            ("本月第二个星期二 下午5点 东京到伦敦", "2025-01-14 08:00"),
             ("本月末 下午5点 东京到伦敦", "2025-01-31 08:00"),
             (
                 "end of month 2024-02-14 +1 business day 5pm london to tokyo",
@@ -827,7 +830,17 @@ mod tests {
             parse_for_panel("时间：２０２４－０２－１４月末 下午５点 北京到东京、伦敦"),
             parse_for_panel("time: 2024-02-29 17:00 Beijing to Tokyo, London")
         );
+        assert_eq!(
+            parse_for_panel(
+                "时间：２０２４－０２－１４本月最后一个周五加１个工作日 下午５点 北京到东京、伦敦"
+            ),
+            parse_for_panel("time: 2024-02-26 17:00 Beijing to Tokyo, London")
+        );
         for query in [
+            "time: 5th fri of month 2024-02-01 5pm London to Tokyo",
+            "time: 2nd sun of month 2025-03-01 02:30 New York to UTC",
+            "time: 1st sun of month 2025-11-01 01:30 New York to UTC, Tokyo",
+            "time: 3th sun of month 2025-03-01 5pm London to Tokyo",
             "time: end of week 2025-03-06 02:30 New York to UTC",
             "time: end of week 2025-10-29 01:30 New York to UTC, Tokyo",
             "time: end of month 2024-02-31 09:00 UTC to Tokyo",

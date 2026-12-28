@@ -146,6 +146,11 @@ fn read_weekday(text: &str) -> Option<(Anchor, &str)> {
         '本' | '这' => (0, chars.as_str()),
         _ => (0, text),
     };
+    let (day, tail) = chinese_weekday(rest)?;
+    Some((Anchor::Weekday { week, day }, tail))
+}
+
+fn chinese_weekday(rest: &str) -> Option<(Weekday, &str)> {
     let rest = rest
         .strip_prefix('周')
         .or_else(|| rest.strip_prefix("星期"))?;
@@ -160,7 +165,7 @@ fn read_weekday(text: &str) -> Option<(Anchor, &str)> {
         '日' | '天' => Weekday::Sun,
         _ => return None,
     };
-    Some((Anchor::Weekday { week, day }, chars.as_str()))
+    Some((day, chars.as_str()))
 }
 
 fn read_anchor(text: &str) -> Result<(Anchor, &str), &'static str> {
@@ -212,14 +217,18 @@ enum Period {
 }
 
 #[derive(Clone, Copy)]
-struct Boundary {
-    period: Period,
-    end: bool,
+enum Boundary {
+    Edge { period: Period, end: bool },
+    // None selects the last occurrence, which may be the fourth or fifth.
+    MonthWeekday { day: Weekday, nth: Option<u8> },
 }
 
 impl Boundary {
     fn read(text: &str) -> Option<(Self, &str)> {
         use Period::*;
+        if let Some(monthly) = Self::read_month_weekday(text) {
+            return Some(monthly);
+        }
         if let Some((which @ ("start" | "end"), rest)) = text.split_once(char::is_whitespace) {
             let rest = rest
                 .trim_start()
@@ -241,7 +250,7 @@ impl Boundary {
                 return None;
             }
             return Some((
-                Self {
+                Self::Edge {
                     period,
                     end: which == "end",
                 },
@@ -267,13 +276,77 @@ impl Boundary {
             '底' if matches!(period, Month | Year) => true,
             _ => return None,
         };
-        Some((Self { period, end }, chars.as_str()))
+        Some((Self::Edge { period, end }, chars.as_str()))
+    }
+
+    fn read_month_weekday(text: &str) -> Option<(Self, &str)> {
+        if text.starts_with(['本', '这', '第', '最']) {
+            let rest = text
+                .strip_prefix("本月")
+                .or_else(|| text.strip_prefix("这个月"))
+                .unwrap_or(text)
+                .trim_start();
+            let (ordinal, rest) = rest.split_once('个')?;
+            let nth = match ordinal {
+                "第一" | "第1" => Some(1),
+                "第二" | "第2" => Some(2),
+                "第三" | "第3" => Some(3),
+                "第四" | "第4" => Some(4),
+                "第五" | "第5" => Some(5),
+                "最后一" | "最后1" => None,
+                _ => return None,
+            };
+            let (day, tail) = chinese_weekday(rest.trim_start())?;
+            return Some((Self::MonthWeekday { day, nth }, tail));
+        }
+        let (ordinal, rest) = text.split_once(char::is_whitespace)?;
+        let nth = match ordinal {
+            "1st" | "first" => Some(1),
+            "2nd" | "second" => Some(2),
+            "3rd" | "third" => Some(3),
+            "4th" | "fourth" => Some(4),
+            "5th" | "fifth" => Some(5),
+            "last" => None,
+            _ => return None,
+        };
+        // Require the complete suffix. Bare "last Fri" means last week's Friday.
+        let (day, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+        let day = day.parse().ok()?;
+        let rest = rest
+            .trim_start()
+            .strip_prefix("of")?
+            .strip_prefix(char::is_whitespace)?
+            .trim_start();
+        let tail = rest
+            .strip_prefix("the ")
+            .unwrap_or(rest)
+            .trim_start()
+            .strip_prefix("month")?;
+        if !tail.is_empty()
+            && !tail.starts_with(char::is_whitespace)
+            && !tail.starts_with(['+', '-'])
+        {
+            return None;
+        }
+        Some((Self::MonthWeekday { day, nth }, tail))
     }
 
     fn apply(self, date: NaiveDate) -> Result<NaiveDate, &'static str> {
-        let (month, months) = match self.period {
+        let (period, end) = match self {
+            Self::Edge { period, end } => (period, end),
+            Self::MonthWeekday { day, nth } => {
+                let find =
+                    |n| NaiveDate::from_weekday_of_month_opt(date.year(), date.month(), day, n);
+                return match nth {
+                    Some(n) => find(n),
+                    None => find(5).or_else(|| find(4)),
+                }
+                .ok_or("No such weekday occurrence in this month");
+            }
+        };
+        let (month, months) = match period {
             Period::Week => {
-                let target = if self.end { 6 } else { 0 };
+                let target = if end { 6 } else { 0 };
                 return shift(
                     date,
                     target - i64::from(date.weekday().num_days_from_monday()),
@@ -284,7 +357,7 @@ impl Boundary {
             Period::Year => (1, 12),
         };
         let start = NaiveDate::from_ymd_opt(date.year(), month, 1).ok_or(RANGE_HINT)?;
-        if !self.end {
+        if !end {
             return Ok(start);
         }
         // Only the result must be in range. January 1 of year 10000
@@ -297,8 +370,15 @@ impl Boundary {
     }
 
     fn label(self) -> String {
-        let edge = if self.end { "End" } else { "Start" };
-        let period = match self.period {
+        let (period, end) = match self {
+            Self::Edge { period, end } => (period, end),
+            Self::MonthWeekday { day, nth } => {
+                let ordinal = ["Last", "First", "Second", "Third", "Fourth", "Fifth"];
+                return format!("{} {day} of month", ordinal[usize::from(nth.unwrap_or(0))]);
+            }
+        };
+        let edge = if end { "End" } else { "Start" };
+        let period = match period {
             Period::Week => "week",
             Period::Month => "month",
             Period::Quarter => "quarter",
@@ -329,7 +409,7 @@ pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
             steps.push(offset);
             tail = remaining;
         } else if !has_boundary
-            && (rest.len() < tail.len() || !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+            && (rest.len() < tail.len() || !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
             && let Some((boundary, remaining)) = Boundary::read(rest)
         {
             steps.push(Offset::Boundary(boundary));
@@ -410,8 +490,9 @@ fn read_offset(text: &str) -> Result<(Offset, &str), &'static str> {
     // Spaces can introduce a meeting clock. Keep "business days" together.
     let unit = unit.trim_start();
     let last_word = unit.strip_prefix("business ").unwrap_or(unit);
-    let tail = last_word
-        .trim_start_matches(|c: char| !c.is_whitespace() && !matches!(c, '+' | '-' | '加' | '减'));
+    let tail = last_word.trim_start_matches(|c: char| {
+        !c.is_whitespace() && !matches!(c, '+' | '-' | '加' | '减' | '本' | '这' | '第' | '最')
+    });
     let offset = match &unit[..unit.len() - tail.len()] {
         "day" | "days" | "d" | "天" | "日" => Offset::Days(n),
         "week" | "weeks" | "w" | "周" | "星期" | "个星期" => Offset::Days(n * 7),
@@ -865,6 +946,52 @@ mod tests {
     }
 
     #[test]
+    fn monthly_weekdays_resolve_in_the_anchor_month_before_later_shifts() {
+        for (query, expected) in [
+            ("date: last Fri of month 2024-02-14", "2024-02-23"),
+            ("date: 2nd Tuesday of month 2024-02-01", "2024-02-13"),
+            ("日期：２０２４－０２－０１本月最后一个周五", "2024-02-23"),
+            ("日期：２０２４－０２－０１第５个星期四", "2024-02-29"),
+            (
+                "ＤＡＴＥ：２０２４－０２－０１　５ＴＨ　ＴＨＵ　ＯＦ　ＭＯＮＴＨ",
+                "2024-02-29",
+            ),
+            (
+                "date: 2024-01-31 +1mo fifth Thu of the month +1wd",
+                "2024-03-01",
+            ),
+            (
+                "日期：２０２４－０１－３１加１个月本月第二个星期二",
+                "2024-02-13",
+            ),
+            ("date: 2020-W53-5 first Monday of month", "2021-01-04"),
+            ("date: 0001-01-01 1st Mon of month", "0001-01-01"),
+            ("date: 9999-12-01 last Friday of month", "9999-12-31"),
+        ] {
+            assert_eq!(parse_query(query), date(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, date(expected), "{query}");
+        }
+        let today = NaiveDate::from_ymd_opt(2024, 2, 14).unwrap();
+        for (text, expected) in [
+            ("last fri", date("2024-02-09")),
+            ("last fri of month", date("2024-02-23")),
+            ("这个月第三个周日", date("2024-02-18")),
+            (
+                "first fri of month to last fri of month",
+                QueryMode::DateSpan(21),
+            ),
+            (
+                "工作日本月第一个周五至本月最后一个周五",
+                QueryMode::WeekdaySpan(15),
+            ),
+        ] {
+            assert_eq!(evaluate(text, today, false), Ok((expected, None)), "{text}");
+        }
+        let (_, pane) = evaluate("3rd sat of month", today, true).unwrap();
+        assert_eq!(pane.unwrap().lines[3], "Third Sat of month");
+    }
+
+    #[test]
     fn implicit_boundaries_and_ranges_share_today() {
         let today = NaiveDate::from_ymd_opt(2024, 2, 28).unwrap();
         for (text, expected) in [
@@ -890,6 +1017,21 @@ mod tests {
         for text in [
             "",
             "tom",
+            "5th fri of month 2024-02-14",
+            "２０２４－０２－０１本月第五个周五",
+            "2024-02-01第五个周五加1天",
+            "last fri of month 2024-02-30",
+            "last fri of",
+            "1th sat of month",
+            "2st tue of month",
+            "0th thu of month",
+            "6th sun of month",
+            "3rd fri of months",
+            "3rd fri of month2024-01-01",
+            "2024-01-013rd fri of month",
+            "2024-01-01 first mon of month end of month",
+            "本月第六个星期天",
+            "最后一个周",
             "today +",
             "start of",
             "end of month 2024-02-30",
