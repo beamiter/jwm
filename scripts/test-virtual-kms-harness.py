@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("virtual_kms", Path(__file__).with_name("test-virtual-kms.py"))
 KMS = importlib.util.module_from_spec(SPEC)
@@ -457,6 +458,34 @@ class DesktopTests(unittest.TestCase):
             frame.save(image)
             with self.assertRaisesRegex(RuntimeError, "missing cursor"):
                 KMS.validate_portrait_desktop(data.__getitem__, path)
+
+    def test_portrait_capture_waits_for_notice_and_keeps_timeout_evidence(self):
+        clean = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+        clean.paste("magenta", (896, 116, 917, 128))
+        notice = clean.copy()
+        notice.paste("white", (12, 248, 112, 520))
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as tmp:
+                console = object.__new__(KMS.Console)
+                console.out = Path(tmp)
+                console.multi_gpu = False
+                frames = iter((notice, notice if timeout else clean))
+
+                def command(name, filename, **kwargs):
+                    self.assertEqual(name, "screendump")
+                    next(frames).save(filename)
+
+                console.command = command
+                with mock.patch.object(KMS, "time") as clock:
+                    clock.monotonic.side_effect = (0, 0, 3 if timeout else .08)
+                    console.capture("remote_portrait_unplugged", 0)
+                    clock.sleep.assert_called_once()
+                with KMS.Image.open(console.out / "remote_portrait_unplugged.png") as frame:
+                    if timeout:
+                        with self.assertRaisesRegex(RuntimeError, "missing cursor"):
+                            KMS.validate_portrait_scanout(frame)
+                    else:
+                        KMS.validate_portrait_scanout(frame)
 
     def test_pair_menu_capture_waits_for_the_popup_commit(self):
         with tempfile.TemporaryDirectory() as tmp:

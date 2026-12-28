@@ -153,18 +153,22 @@ class Console:
     def capture(self, label, head):
         dest = self.out / (label + HEAD_SUFFIX[head] + ".ppm")
         device, index = (("gpu", "aux", "vga")[head], 0) if self.multi_gpu else ("gpu", head)
-        # The guest may acknowledge a click before its popup is configured,
-        # committed and scanned out. Keep the last image even on timeout.
-        wait = label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
-                         "pair_menu_edge", "pair_menu_back", "pair_dismissed",
-                         "pair_zoom_125", "pair_zoom_200")
+        # Acknowledging the click can precede popup scanout or the end of
+        # the sharing notice's fade. Keep the last image even on timeout.
+        portrait = label == "remote_portrait_unplugged"
+        wait = portrait or label in ("pair_first", "pair_header", "pair_menu", "pair_menu_cursor",
+                                     "pair_menu_edge", "pair_menu_back", "pair_dismissed",
+                                     "pair_zoom_125", "pair_zoom_200")
         until = time.monotonic() + 3
         while True:
             self.command("screendump", filename=str(dest), device=device, head=index)
             with Image.open(dest) as frame:
                 if wait and time.monotonic() < until:
                     try:
-                        validate_pair_overlay(frame.convert("RGB"), label.removeprefix("pair_"))
+                        if portrait:
+                            validate_portrait_scanout(frame)
+                        else:
+                            validate_pair_overlay(frame.convert("RGB"), label.removeprefix("pair_"))
                     except RuntimeError:
                         time.sleep(.08)
                         continue
@@ -789,6 +793,14 @@ def validate_mixed_damage(read):
                 periodic_copies=refreshed - idle)
 
 
+def validate_portrait_scanout(frame):
+    # Undo the hardware orientation. Check the entire desktop, including
+    # pixels near the bottom that an unrotated FBO would leave black.
+    require(frame.size == PRIMARY, f"wrong physical scanout size {frame.size}")
+    upright = frame.convert("RGB").transpose(getattr(Image, "Transpose", Image).ROTATE_270)
+    validate_cursor(upright, "remote_portrait", (640, 896), background=BLUE)
+
+
 def validate_portrait_desktop(read, dest):
     key = "remote_portrait"
     windows = read(key + "_windows")["data"]
@@ -796,12 +808,8 @@ def validate_portrait_desktop(read, dest):
             "fullscreen application did not rotate with the shared desktop")
     point = desktop_click(read, key, [768, 1024])
     require(abs(point[0] - 640) <= 1 and abs(point[1] - 896) <= 1, f"misplaced portrait click {point}")
-    # Undo the hardware orientation. Check the entire desktop, including
-    # pixels near the bottom that an unrotated FBO would leave black.
     with Image.open(dest / (key + "_unplugged.png")) as frame:
-        require(frame.size == PRIMARY, f"wrong physical scanout size {frame.size}")
-        upright = frame.convert("RGB").transpose(getattr(Image, "Transpose", Image).ROTATE_270)
-        validate_cursor(upright, key, (640, 896), background=BLUE)
+        validate_portrait_scanout(frame)
     return dict(source=[768, 1024], remote=point, cursor=True)
 
 
@@ -1737,7 +1745,7 @@ def validate_cursor(pixels, name, position, *, background=BACKGROUND):
     x, y = position
     require(box and abs(box[0] - x) <= 1 and abs(box[1] - y) <= 1
             and 4 <= box[2] - box[0] <= 48 and 4 <= box[3] - box[1] <= 48,
-            f"{name} missing cursor at {x},{y}")
+            f"{name} missing cursor at {x},{y}, non-background bounds {box}")
 
 
 def validate_recovery_pixels(out, multi_gpu=False, *, prime=False):
