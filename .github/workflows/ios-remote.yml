@@ -46,6 +46,8 @@ jobs:
                           sys.exit(0)
           sys.exit("No available iPhone simulator")
           ')"
+          # Boot the simulator while Xcode compiles the app and tests.
+          xcrun simctl bootstatus "$device" -b > "$RUNNER_TEMP/ios-boot.log" &
           xcodebuild test -project JWMRemote.xcodeproj -scheme JWMRemote \
-            -destination "platform=iOS Simulator,id=$device" \
+            -destination "platform=iOS Simulator,id=$device,arch=arm64" \
             -parallel-testing-enabled NO

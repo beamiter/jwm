@@ -54,15 +54,17 @@ struct DesktopViewport {
 
 /// Buttons act once on the live crosshair. Rebuilding a SwiftUI view for the
 /// next frame can never repeat a click or carry it over to another screen.
-@MainActor
 final class TrackpadController: ObservableObject {
     enum Command { case left, double, right, scrollUp, scrollDown, drag }
 
-    fileprivate weak var canvas: DesktopCanvas?
+    let objectWillChange = ObservableObjectPublisher()
+    @MainActor fileprivate weak var canvas: DesktopCanvas?
+}
+
+@MainActor
+extension TrackpadController {
     var dragArmed: Bool { canvas?.dragArmed == true }
     func perform(_ command: Command) { canvas?.perform(command) }
-
-    let objectWillChange = ObservableObjectPublisher()
 
     fileprivate func refresh() {
         // Layout and updateUIView can also cancel an armed drag. Publish

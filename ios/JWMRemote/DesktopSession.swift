@@ -230,7 +230,9 @@ final class DesktopSession: ObservableObject {
             // A confirmed input should not have to wait for a static-screen
             // timer. Only interrupt the sleep, never a request in flight.
             if delay >= 70 && ready {
-                let timer = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(delay)) }
+                let timer = Task<Void, Never> { [delay] in
+                    try? await Task.sleep(for: .milliseconds(delay))
+                }
                 idleWait = timer
                 await timer.value
                 guard !Task.isCancelled else { return }
