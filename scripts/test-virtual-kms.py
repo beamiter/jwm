@@ -380,18 +380,20 @@ def validate_remote_pair(dest):
     for code in ("30", "46"):
         edges = [e[4] for e in events if e[0] == "key" and e[3] == code]
         require(edges == ["Value(Pressed)", "Value(Released)"], f"native pair lost key {code}")
-    require(not any(e[0] == "key" and e[3] in ("88", "19", "107", "28") for e in events),
-            "display shortcut or local menu key forwarded")
+    require(not any(e[0] == "key" and e[3] in ("88", "19", "107", "28", "48") for e in events),
+            "display shortcut, local menu or background key forwarded")
     require(not any(e[0] == "motion" and 460 < float(e[1]) < 560 and float(e[2]) < 100 for e in events),
             "local menu pointer forwarded to host")
     require(any(e[0] == "axis" and "Vertical" in e[1] and float(e[2]) > 0 for e in events),
             "native pair lost scroll")
-    for label in ("first", "second", "whole", "return", "menu_whole", "menu_return"):
+    for label in ("first", "covered", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
         with Image.open(dest / f"viewer/pair_{label}.png") as raw:
             rgb = raw.convert("RGB")
             for x in (256, 768):
                 pixel = rgb.getpixel((x, 420))
-                if label == "second" or (label in ("whole", "menu_whole") and x > 512):
+                if label == "covered":
+                    require(pixel[1] > 200 and max(pixel[0], pixel[2]) < 65, "missing green cover")
+                elif label == "second" or (label in ("whole", "menu_whole") and x > 512):
                     require(max(abs(a - b) for a, b in zip(pixel, BACKGROUND)) < 18,
                             f"missing second screen in {label}: {pixel}")
                 else:
@@ -404,7 +406,7 @@ def validate_remote_pair(dest):
                       if max(abs(a - b) for a, b in zip(color, BLUE)) > 40)
         require(painted > area.width * area.height * .75, "native display menu not drawn")
     return dict(keyboard=True, mouse=True, vertical_scroll=True, clipboard_text=True, switches=5,
-                display_menu=dict(keyboard=True, pointer=True), revoked=True)
+                display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True)
 
 
 def delivered_rows(status, label, names, disabled_rates=None):
@@ -530,7 +532,7 @@ def validate_remote_resize(read):
 
 def validate_remote_recovery(read, dest):
     identity = None
-    for step in ("initial", "frozen", "resumed"):
+    for step in ("initial", "frozen", "resumed", "returned"):
         windows = read("recovery_" + step)["data"]
         require(len(windows) == 1, f"{step} recovery created or lost a window")
         window = windows[0]
@@ -543,14 +545,19 @@ def validate_remote_recovery(read, dest):
         if identity is None:
             identity = current
         require(current == identity, f"{step} viewer identity or geometry changed")
-        expected = (32, 239, 32) if step == "resumed" else (239, 32, 32)
+        expected = {"resumed": (32, 239, 32), "returned": BLUE}.get(step, (239, 32, 32))
         with Image.open(dest / f"remote_{step}.png") as frame:
             rgb = frame.convert("RGB")
             for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
                 pixel = rgb.getpixel(sample)
                 require(max(abs(a - b) for a, b in zip(pixel, expected)) < 18,
                         f"{step} wrong recovery picture at {sample}: {pixel}")
-    return dict(same_window=True, fresh_session=True, last_frame=True, close_in_backoff=True)
+    with Image.open(dest / "remote_away.png") as frame:
+        rgb = frame.convert("RGB")
+        for sample in ((220, 315), (700, 200), (435, 455), (750, 580)):
+            require(rgb.getpixel(sample) == BACKGROUND, f"remote picture still visible at {sample}")
+    return dict(same_window=True, fresh_session=True, last_frame=True, close_in_backoff=True,
+                off_workspace_resume=True)
 
 
 def validate_remote_hub(dest):

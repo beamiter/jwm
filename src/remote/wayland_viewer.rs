@@ -743,7 +743,11 @@ impl State {
             return Err("stale or duplicate Wayland presentation feedback".into());
         }
         if !presented {
-            if self.desktop.as_mut().is_some_and(|d| d.retry_discarded()) {
+            if self
+                .desktop
+                .as_mut()
+                .is_some_and(|d| d.retry_discarded(pending.started, Instant::now()))
+            {
                 // A desktop may be temporarily covered. Invalidate input,
                 // repaint our retained image and wait for the replacement
                 // commit's own feedback. Window leases stay terminal.
@@ -1498,6 +1502,11 @@ impl WaylandViewer {
         }
         !self.state.closed
             && self.state.configured
+            && !self
+                .state
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.retry_pending(Instant::now()))
             && self.state.obsolete_feedback.len()
                 + usize::from(self.state.pending.as_ref().is_some_and(|p| !p.presented))
                 < 2

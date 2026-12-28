@@ -14,7 +14,10 @@ use crate::remote::{
     x11_keymap::{KeymapTable, NativeKeymap},
     x11_viewer::escape_keysym_from_name,
 };
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
     protocol::{wl_keyboard as kb, wl_pointer as ptr, wl_seat, wl_surface::WlSurface},
@@ -134,6 +137,24 @@ fn has_local_release(map: &NativeKeymap, escape: u32) -> bool {
             .any(|row| row[0] == escape)
 }
 
+// This interval belongs to a continuous absence of presentation, not to
+// a single commit. Some compositors periodically discard occluded frames.
+struct BackgroundWait {
+    since: Instant,
+    checked: Instant,
+    retry_after: Option<Instant>,
+}
+
+impl BackgroundWait {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            checked: since,
+            retry_after: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) menu: Option<DisplayMenu>,
@@ -161,6 +182,9 @@ pub(super) struct Desktop {
     axes: Axes,
     presented: Option<Mapping>,
     discarded: u8,
+    shown: bool,
+    resizes_source: bool,
+    background: Option<BackgroundWait>,
     events: Vec<ViewerEvent>,
     failure: Option<&'static str>,
     admitted: bool,
@@ -266,7 +290,23 @@ impl Desktop {
             && self.failure.is_none()
     }
 
+    fn inactive(&self) -> bool {
+        self.admitted
+            && self.shown
+            && !self.resizes_source
+            && !self.focused
+            && !self.closing
+            && !self.reconnecting
+            && !self.grab.active
+            && !self.grab.confined
+            && self.keys.is_empty()
+            && self.buttons.is_empty()
+            && self.failure.is_none()
+    }
+
     fn freeze(&mut self) {
+        self.shown = false;
+        self.background = None;
         self.reconnecting = true;
         self.cycle = false;
         self.menu = None;
@@ -278,6 +318,9 @@ impl Desktop {
     }
 
     pub(super) fn detach_surface(&mut self) {
+        self.shown = false;
+        self.background = None;
+        self.discarded = 0;
         self.invalidate();
         if let Some(token) = self.pending_activation.take() {
             token.destroy();
@@ -305,14 +348,33 @@ impl Desktop {
         }
     }
 
-    pub(super) fn retry_discarded(&mut self) -> bool {
-        // Do not spin on an occluded window, or lend the old feedback
-        // any display credit. A fresh commit must be independently proven.
+    pub(super) fn retry_pending(&self, now: Instant) -> bool {
+        self.inactive()
+            && self
+                .background
+                .as_ref()
+                .and_then(|b| b.retry_after)
+                .is_some_and(|t| now < t)
+    }
+
+    pub(super) fn retry_discarded(&mut self, started: Instant, now: Instant) -> bool {
+        if self.inactive() {
+            // Limit replay even if the compositor immediately discards every
+            // commit. Focus and a successful presentation cancel the delay.
+            let wait = self
+                .background
+                .get_or_insert_with(|| BackgroundWait::new(started));
+            wait.retry_after = Some(now + Duration::from_millis(500));
+            return true;
+        }
+        // First frames and active windows retain their bounded retry count.
         self.discarded = self.discarded.saturating_add(1);
         self.discarded <= 3
     }
 
     pub(super) fn presented(&mut self, mapping: Mapping) {
+        self.shown = true;
+        self.background = None;
         self.discarded = 0;
         if self.presented.is_some_and(|old| {
             (
@@ -741,6 +803,7 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
             kb::Event::Keymap { .. } => d.disconnected(),
             kb::Event::Enter { surface, keys, .. } if d.surface.as_ref() == Some(&surface) => {
                 d.focused = true;
+                d.background = None;
                 d.keys_on_enter = keys
                     .chunks_exact(4)
                     .filter_map(|bytes| {
@@ -995,6 +1058,7 @@ impl WaylandViewer {
         let mut d = Desktop {
             identity: self.base_title.clone(),
             passive: options.can_keep_window(),
+            resizes_source: options.resize_source.is_some() || options.follow_source_size,
             surface: Some(self.role.surface.clone()),
             activation: self
                 .state
@@ -1249,6 +1313,7 @@ impl WaylandViewer {
     pub(super) fn cleanup_desktop(&mut self) -> bool {
         if let Some(d) = &mut self.state.desktop {
             d.admitted = false;
+            d.background = None;
             d.pointer_enabled = false;
             d.update_cursor();
             d.negotiated = None;
@@ -1270,6 +1335,66 @@ impl WaylandViewer {
         }
         self.pump()?;
         Ok(!self.state.closed && self.state.source_change.is_none() && self.desktop()?.may_retry())
+    }
+
+    /// An unfocused surface may receive no presentation feedback until it
+    /// becomes visible again. Require a responsive compositor on this very
+    /// connection before extending any local deadline. We retain at most the
+    /// same two feedback objects and never change the SHM release rules.
+    pub(in crate::remote) fn background_wait(&mut self) -> RemoteResult<bool> {
+        let eligible = |s: &State| {
+            !s.closed
+                && s.source_change.is_none()
+                && s.desktop.as_deref().is_some_and(Desktop::inactive)
+                && (s.pending.as_ref().is_some_and(|p| !p.presented) || s.viewport_redraw.is_some())
+        };
+        if !eligible(&self.state) {
+            return Ok(false);
+        }
+        let due = super::TIMEOUT - Duration::from_secs(1);
+        let since = self
+            .state
+            .pending
+            .as_ref()
+            .map_or_else(Instant::now, |p| p.started);
+        let desktop = self.state.desktop.as_mut().unwrap();
+        let wait = desktop
+            .background
+            .get_or_insert_with(|| BackgroundWait::new(since));
+        if wait.checked.elapsed() >= due
+            || self
+                .state
+                .obsolete_feedback
+                .iter()
+                .any(|f| f.started.elapsed() >= due)
+        {
+            self.keyboard_fence(Instant::now() + Duration::from_millis(300))?;
+            if !eligible(&self.state) {
+                return Ok(false);
+            }
+            let desktop = self.state.desktop.as_mut().unwrap();
+            // The round trip can deliver focus, a presentation or a new
+            // configure. Never reuse the old interval after a reset.
+            let Some(wait) = &mut desktop.background else {
+                return Ok(false);
+            };
+            let now = Instant::now();
+            wait.checked = now;
+            if let Some(pending) = &mut self.state.pending {
+                pending.started = now;
+            }
+            for old in &mut self.state.obsolete_feedback {
+                old.started = now;
+            }
+            desktop.invalidate();
+        }
+        // Legacy peers see the ordinary transport through the full
+        // foreground presentation deadline.
+        Ok(self
+            .desktop()?
+            .background
+            .as_ref()
+            .is_some_and(|b| b.checked > b.since && b.since.elapsed() >= super::TIMEOUT))
     }
 
     pub(in crate::remote) fn freeze_disconnected_window(&mut self) -> RemoteResult<()> {
@@ -1431,6 +1556,64 @@ mod tests {
     }
 
     #[test]
+    fn presentation_wait_spans_inactive_discards_and_stops_on_presentation_or_source_change() {
+        let start = Instant::now();
+        let mut d = Desktop {
+            admitted: true,
+            ..Default::default()
+        };
+        assert!(!d.inactive(), "the first frame cannot wait");
+        d.presented(presented());
+        assert!(d.inactive());
+        for i in 0..8 {
+            let commit = start + Duration::from_secs(i);
+            let discarded = commit + Duration::from_millis(100);
+            assert!(d.retry_discarded(commit, discarded));
+            d.invalidate();
+            assert!(d.retry_pending(discarded));
+            assert!(!d.retry_pending(discarded + Duration::from_millis(500)));
+            assert_eq!(d.background.as_ref().unwrap().since, start);
+            assert!(d.presented.is_none());
+        }
+        d.presented(presented());
+        assert!(d.background.is_none());
+        assert!(d.retry_discarded(start, start));
+        d.detach_surface();
+        assert!(d.background.is_none() && !d.inactive());
+        d.presented(presented());
+        assert!(d.retry_discarded(start, start));
+        d.freeze();
+        assert!(d.background.is_none() && !d.inactive());
+    }
+
+    #[test]
+    fn presentation_wait_excludes_active_input_and_resize_requests() {
+        let mut d = Desktop {
+            admitted: true,
+            ..Default::default()
+        };
+        d.presented(presented());
+        d.focused = true;
+        assert!(!d.inactive());
+        d.focused = false;
+        d.buttons.insert(1);
+        assert!(!d.inactive());
+        d.buttons.clear();
+        d.keys.insert(38);
+        assert!(!d.inactive());
+        d.keys.clear();
+        d.grab.active = true;
+        assert!(!d.inactive());
+        d.grab.active = false;
+        d.grab.confined = true;
+        assert!(!d.inactive());
+        d.grab.confined = false;
+        assert!(d.inactive());
+        d.resizes_source = true;
+        assert!(!d.inactive());
+    }
+
+    #[test]
     fn native_desktop_close_always_releases_control_and_discards_queued_input() {
         let mut d = Desktop {
             pointer_enabled: true,
@@ -1443,11 +1626,11 @@ mod tests {
         );
         assert_eq!(Desktop::default().events(true), [ViewerEvent::Close]);
         for _ in 0..3 {
-            assert!(d.retry_discarded());
+            assert!(d.retry_discarded(Instant::now(), Instant::now()));
         }
-        assert!(!d.retry_discarded());
+        assert!(!d.retry_discarded(Instant::now(), Instant::now()));
         d.presented(presented());
-        assert!(d.retry_discarded());
+        assert!(d.retry_discarded(Instant::now(), Instant::now()));
     }
 
     #[test]

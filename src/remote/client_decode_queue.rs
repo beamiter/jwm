@@ -116,7 +116,9 @@ impl DecodeQueue {
         if let Some(reason) = state.expire(authenticated_at) {
             return Err(reason.error());
         }
-        if kind == MessageKind::Frame {
+        // The ordered consumer verifies the exact response before updating
+        // its own media deadline. The queue's per-record age is unchanged.
+        if matches!(kind, MessageKind::Frame | MessageKind::PresentationWait) {
             state.video_deadline = Some(authenticated_at + video_timeout);
             self.ready.notify_all();
         }
@@ -360,7 +362,37 @@ mod tests {
     }
 
     #[test]
-    fn media_idle_can_precede_queue_age_and_only_video_renews_it() {
+    fn presentation_wait_refreshes_video_idle_but_cannot_extend_decode_queue_age() {
+        let now = Instant::now();
+        let queue = DecodeQueue::with_video_deadline(now + Duration::from_secs(1));
+        let video = Duration::from_secs(8);
+        queue
+            .record_authenticated(MessageKind::PresentationWait, now, video)
+            .unwrap();
+        assert_eq!(
+            queue.state.lock().unwrap().deadline(),
+            Some((now + video, ReceiveDeadline::VideoIdle))
+        );
+        queue
+            .push(MessageKind::Frame, &mut vec![1], now, || false)
+            .unwrap();
+        queue
+            .record_authenticated(
+                MessageKind::PresentationWait,
+                now + Duration::from_millis(100),
+                video,
+            )
+            .unwrap();
+        let mut state = queue.state.lock().unwrap();
+        assert_eq!(
+            state.deadline(),
+            Some((now + MAX_AGE, ReceiveDeadline::QueueAge))
+        );
+        assert_eq!(state.expire(now + MAX_AGE), Some(ReceiveDeadline::QueueAge));
+    }
+
+    #[test]
+    fn media_idle_can_precede_queue_age_and_cursor_activity_never_renews_it() {
         let now = Instant::now();
         let timeout = Duration::from_millis(500);
         let queue = DecodeQueue::with_video_deadline(now + timeout);

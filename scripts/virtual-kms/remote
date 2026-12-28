@@ -461,6 +461,26 @@ until [ "$(grep '"state":"viewing"' /snapshots | sed -n 's/.*"session_id":"\([0-
 done
 report recovery_resumed jwm-tool msg get_windows
 step remote_resumed
+# Leave the viewer off the current workspace longer than both endpoint
+# deadlines. New pixels must wait for a real presentation on return.
+jwm-tool msg view --args '{"value":2}'
+sleep 1.2
+DISPLAY=:92 xsetroot -solid '#2020ef'
+sleep 10
+mark=$(wc -l </snapshots)
+sleep 8
+kill -0 "$viewer"
+kill -0 "$host"
+step remote_away
+tail -n +"$((mark+1))" /snapshots >/background
+grep -q '"acked_frames":0' /background
+grep -q '"presentation_waits":[1-9]' /background
+if grep -q '"acked_frames":[1-9]' /background; then exit 1; fi
+jwm-tool msg view --args '{"value":1}'
+wait_title 'View only' 'Clipboard off'
+sleep 1
+step remote_returned
+report recovery_returned jwm-tool msg get_windows
 cut_root
 wait_log /viewer.log 'reconnect attempt 2/2' "$viewer"
 jwm-tool msg killclient

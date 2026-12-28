@@ -70,6 +70,7 @@ pub mod peer_probe;
 pub mod phone_desktop;
 mod pointer_repair_phase;
 mod pointer_repair_wire;
+mod presentation_wait;
 pub mod profiles;
 pub mod protocol;
 pub mod quality;

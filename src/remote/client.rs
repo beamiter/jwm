@@ -3062,6 +3062,13 @@ fn viewer_loop(
     let mut deferred_selection = None;
     let mut current_wayland_grant = super::source_session::SourceId(1);
     let mut last_presented = None;
+    // A covered desktop surface may withhold presentation indefinitely.
+    // A final queued picture must not keep a revoked session alive.
+    let native_desktop = match &*viewer {
+        Viewer::X11(_) => false,
+        #[cfg(feature = "remote-wayland")]
+        Viewer::Wayland(native) => native.is_desktop_viewer(),
+    };
     let mut rearm: Option<(Instant, bool)> = None;
     #[allow(unused_labels)] // Native control cancellation rejoins the close path.
     'viewer: loop {
@@ -4015,6 +4022,42 @@ fn viewer_loop(
             }
         }
         if Instant::now() >= next_heartbeat {
+            #[cfg(feature = "remote-wayland")]
+            if source_ready
+                && !switching
+                && requested_source.is_none()
+                && state.alive.load(Ordering::Acquire)
+                && let Viewer::Wayland(native) = viewer
+                && native.background_wait()?
+            {
+                // A redraw of an already acknowledged image might block the
+                // first fresh frame in the mailbox. Name a wire frame only,
+                // never the old local image or a frame from another source.
+                let sequence = pending_presentations
+                    .back()
+                    .filter(|p| p.source_epoch == source_epoch)
+                    .map(|p| p.sequence)
+                    .or_else(|| {
+                        state
+                            .latest
+                            .lock()
+                            .unwrap()
+                            .latest
+                            .as_ref()
+                            .filter(|p| p.frame.source_epoch() == source_epoch)
+                            .map(|p| p.frame.sequence())
+                    });
+                if let Some(sequence) = sequence {
+                    let request = state.presentation_wait.lock().unwrap().request(
+                        source_epoch,
+                        sequence,
+                        Instant::now(),
+                    )?;
+                    if let Some(bytes) = request {
+                        writer.write_message(MessageKind::PresentationWait, &bytes)?;
+                    }
+                }
+            }
             writer.write_message(MessageKind::Heartbeat, &[])?;
             wrote = true;
             next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
@@ -4413,7 +4456,9 @@ fn viewer_loop(
         {
             continue;
         }
-        if !state.alive.load(Ordering::Acquire) && state.latest.lock().unwrap().is_none() {
+        if !state.alive.load(Ordering::Acquire)
+            && (native_desktop || state.latest.lock().unwrap().is_none())
+        {
             let error = state
                 .error
                 .lock()
@@ -5223,6 +5268,7 @@ struct ClientTelemetryWindow {
     replaced: u64,
     drawn: u64,
     acked: u64,
+    presentation_waits: u64,
     decode_elapsed: Duration,
     queue_elapsed: Duration,
     draw_elapsed: Duration,
@@ -5432,6 +5478,7 @@ impl ClientTelemetryWindow {
             && self.replaced == 0
             && self.drawn == 0
             && self.acked == 0
+            && self.presentation_waits == 0
             && self.cursor_interval.observations == 0
             && self.frame_authentication.observations == 0
             && self.x11_cpu_preparation == X11PreparationStats::default()
@@ -5722,6 +5769,11 @@ impl ClientTelemetry {
         window.acked = window.acked.saturating_add(1);
     }
 
+    fn record_presentation_wait(&self) {
+        let mut window = self.lock_window();
+        window.presentation_waits = window.presentation_waits.saturating_add(1);
+    }
+
     fn record_send(&self, kind: MessageKind, timing: super::sender::SendTiming) {
         self.lock_window().sender.record(kind, timing);
     }
@@ -5805,6 +5857,7 @@ impl ClientTelemetryReport {
             last_decoded_frame: window.last_frame,
             presented_frames: window.drawn,
             acked_frames: window.acked,
+            presentation_waits: window.presentation_waits,
             native_presented_frames: window.native_presented,
             last_presentation_path: window.last_presentation_path,
             decode: window.decode_samples.snapshot(),
@@ -5838,6 +5891,7 @@ impl ClientTelemetryReport {
             "final": final_report,
             "received": window.received, "decoded": window.decoded, "replaced": window.replaced,
             "drawn": window.drawn, "acked": window.acked, "last_frame": window.last_frame,
+            "presentation_waits": window.presentation_waits,
             "longest_presentation_gap": window.longest_presentation_gap.map(PresentationGap::json),
             "last_viewport_revision": window.last_viewport_revision,
             "last_presentation_path": window.last_presentation_path,
@@ -6950,6 +7004,7 @@ pub(crate) fn with_resumable_control_ack_barrier<T>(
 }
 
 struct ReceiveState {
+    presentation_wait: Mutex<super::presentation_wait::ViewerWait>,
     audio: Option<Mutex<Option<super::audio::Player>>>,
     #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
     resumable_ack_barrier: Option<ResumableAckBarrier>,
@@ -7024,6 +7079,7 @@ impl ReceiveState {
 
     fn new() -> Self {
         Self {
+            presentation_wait: Mutex::default(),
             audio: None,
             #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
             resumable_test_driver: RESUMABLE_TEST_DRIVER.with(|slot| slot.borrow().clone()),
@@ -7733,7 +7789,8 @@ fn receive_frame_records(
     let mut payload_retention = PayloadBufferRetention::default();
     let mut last_video_at = Instant::now();
     let result: RemoteResult<()> = (|| loop {
-        // Independent cursor/clipboard activity must not keep dead video alive.
+        // Only real video and the exact reply to a pending presentation
+        // wait count here. Cursor, audio and clipboard activity never do.
         let remaining = VIDEO_FRAME_IDLE_TIMEOUT
             .checked_sub(last_video_at.elapsed())
             .filter(|remaining| !remaining.is_zero())
@@ -8090,6 +8147,11 @@ fn receive_frame_records(
                     return Err(invalid_data("clipboard sharing was not negotiated").into());
                 }
             },
+            MessageKind::PresentationWait => {
+                state.presentation_wait.lock().unwrap().confirm(&payload)?;
+                state.telemetry.record_presentation_wait();
+                last_video_at = Instant::now();
+            }
             MessageKind::Heartbeat => {
                 return Err(invalid_data("host sent an unexpected heartbeat").into());
             }
@@ -11074,6 +11136,29 @@ pub(super) mod tests {
         undetailed.read_record(&mut reader, &mut payload).unwrap();
         undetailed.read_record(&mut reader, &mut payload).unwrap();
         assert!(undetailed.take_window().is_empty());
+    }
+
+    #[test]
+    fn presentation_wait_is_reported_separately_from_real_frame_acknowledgements() {
+        let telemetry = ClientTelemetry::default();
+        telemetry.record_presentation_wait();
+        let report = ClientTelemetryReport {
+            window: telemetry.take_window(),
+            elapsed: TELEMETRY_INTERVAL,
+        };
+        let context = ViewerTelemetryContext {
+            correlation_id: 1,
+            backend: ViewerBackend::WaylandDesktop,
+            negotiated_codec: FrameCodec::JpegTiles,
+            limits: Default::default(),
+            input_mode: "view-only",
+        };
+        assert!(!report.window.is_empty());
+        let metrics = report.snapshot(context, false);
+        assert_eq!(metrics.presentation_waits, 1);
+        assert_eq!((metrics.presented_frames, metrics.acked_frames), (0, 0));
+        assert_eq!(report.json(context, false)["presentation_waits"], 1);
+        assert!(telemetry.take_window().is_empty());
     }
 
     #[test]

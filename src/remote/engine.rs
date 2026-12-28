@@ -61,6 +61,8 @@ pub struct MetricsSnapshot {
     pub last_decoded_frame: Option<ViewerFrameScope>,
     pub presented_frames: u64,
     pub acked_frames: u64,
+    /// Host-confirmed presentation waits, counted separately from displayed frames.
+    pub presentation_waits: u64,
     pub native_presented_frames: u64,
     pub last_presentation_path: Option<&'static str>,
     pub decode: StageTiming,

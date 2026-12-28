@@ -93,10 +93,9 @@ const MAX_OUTSTANDING_FRAMES: u64 = 2;
 const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
 /// Largest record the host ever legitimately receives.
 ///
-/// The client sends only a hello, empty heartbeats, eight-byte frame
-/// acknowledgements and input batches; the largest of those is a padded
-/// 641-byte batch. Declaring that here stops an unauthenticated length field
-/// from making the host reserve up to the global 32 MiB frame limit.
+/// After the hello, control traffic (including scoped frame acknowledgements,
+/// presentation waits and padded input batches) fits in this bound. Refuse
+/// large declared lengths before reserving a frame-sized input buffer.
 const MAX_INBOUND_PAYLOAD_LEN: usize = 1024;
 /// Inbound ceiling once clipboard sharing is enabled.
 ///
@@ -1901,8 +1900,23 @@ struct FrameCreditState {
     last_sent: Option<u64>,
     last_acked: Option<u64>,
     last_acked_epoch: Option<u64>,
+    presentation_wait: Option<(super::presentation_wait::Request, Instant)>,
     in_flight: VecDeque<InFlightFrame>,
     closed: bool,
+}
+
+impl FrameCreditState {
+    fn has_wait_target(&self, request: super::presentation_wait::Request) -> bool {
+        self.in_flight
+            .iter()
+            .any(|frame| (frame.source_epoch, frame.sequence) == (request.epoch, request.sequence))
+    }
+
+    fn wait_since(&self, started: Instant) -> Instant {
+        self.presentation_wait
+            .filter(|(request, _)| self.has_wait_target(*request))
+            .map_or(started, |(_, at)| started.max(at))
+    }
 }
 
 /// Cumulative display acknowledgements bound video work beyond the frame the
@@ -1919,11 +1933,37 @@ impl FrameCredits {
                 last_sent: None,
                 last_acked: None,
                 last_acked_epoch: None,
+                presentation_wait: None,
                 in_flight: VecDeque::with_capacity(MAX_OUTSTANDING_FRAMES as usize),
                 closed: false,
             }),
             available: Condvar::new(),
         }
+    }
+
+    /// Keep the outstanding queue intact. A wait can only extend the time
+    /// spent on that exact queue, never admission to a new source or input.
+    fn presentation_wait(
+        &self,
+        request: super::presentation_wait::Request,
+        now: Instant,
+    ) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("remote frame credit lock was poisoned"))?;
+        let previous = state.presentation_wait.map_or(0, |(r, _)| r.serial);
+        if state.closed
+            || previous.checked_add(1) != Some(request.serial)
+            || state.last_acked_epoch != Some(request.epoch)
+            || !state.has_wait_target(request)
+        {
+            return Err(invalid_data(
+                "presentation wait does not name an outstanding desktop frame",
+            ));
+        }
+        state.presentation_wait = Some((request, now));
+        Ok(())
     }
 
     fn wait_for_credit(
@@ -1943,28 +1983,21 @@ impl FrameCredits {
             if outstanding_frames(&state) < MAX_OUTSTANDING_FRAMES {
                 return Ok(Some(started.elapsed()));
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
+            // A wait is valid only while the referenced picture is still
+            // outstanding. Recheck after each wake, including a timeout.
+            let since = state.wait_since(started);
+            let remaining = timeout.saturating_sub(since.elapsed());
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "remote viewer stopped acknowledging displayed frames",
                 ));
             }
-            let (next_state, wait) = self
+            let (next_state, _) = self
                 .available
                 .wait_timeout(state, remaining)
                 .map_err(|_| io::Error::other("remote frame credit lock was poisoned"))?;
             state = next_state;
-            if wait.timed_out()
-                && !state.closed
-                && running.load(Ordering::Acquire)
-                && outstanding_frames(&state) >= MAX_OUTSTANDING_FRAMES
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "remote viewer stopped acknowledging displayed frames",
-                ));
-            }
         }
     }
 
@@ -4774,6 +4807,7 @@ fn serve_authenticated_with_video_policy(
                     clipboard_inbox.as_ref(),
                     Some(&input_sources),
                     direct_peer,
+                    (desktop && !negotiated_stream.window_resize).then_some(&input_writer),
                 )
                 .report(|close| say_session_close(&input_writer, close))
             })?;
@@ -7936,6 +7970,7 @@ fn receive_input_scoped(
     clipboard: Option<&ClipboardInbox>,
     sources: Option<&SourceControl>,
     mut direct_peer: Option<IpAddr>,
+    desktop_wait_writer: Option<&SharedWriter>,
 ) -> InputExit {
     let mut payload = Vec::new();
     let mut input_geometry =
@@ -8076,6 +8111,21 @@ fn receive_input_scoped(
                     .into());
                 }
                 MessageKind::Close => break,
+                MessageKind::PresentationWait => {
+                    let writer = desktop_wait_writer
+                        .filter(|_| !injector.as_ref().is_some_and(DesktopInput::has_pressed))
+                        .ok_or_else(|| {
+                            invalid_data("presentation wait requires an idle desktop")
+                        })?;
+                    let request = super::presentation_wait::Request::decode(&payload)?;
+                    credits.presentation_wait(request, Instant::now())?;
+                    write_session_record(
+                        &mut lock_writer(writer),
+                        MessageKind::PresentationWait,
+                        &payload,
+                        FRAME_WRITE_DEADLINE,
+                    )?;
+                }
                 MessageKind::Heartbeat if payload.is_empty() => {
                     if keyboard_enabled && let Some(injector) = injector.as_mut() {
                         verify_injector_keymap(injector, verified_keymap.as_ref())?;
@@ -13239,6 +13289,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .report(|_| panic!("invalid client records cannot report backend loss"))
         .unwrap_err();
@@ -14601,6 +14652,64 @@ mod tests {
 
         first_stop.record_thread_panic();
         assert_eq!(first_stop.cause(), StopCause::ThreadPanic);
+    }
+
+    #[test]
+    fn presentation_wait_never_advances_credit_or_survives_the_named_frame() {
+        use crate::remote::presentation_wait::Request;
+        let c = FrameCredits::new();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(4);
+        let request = Request {
+            epoch: 1,
+            sequence: 1,
+            serial: 1,
+        };
+        c.mark_sent(0, start, start, 100, 70, 0).unwrap();
+        c.mark_sent(1, start, start, 100, 70, 0).unwrap();
+        assert!(c.presentation_wait(request, later).is_err());
+        c.acknowledge(0).unwrap();
+        c.mark_sent(2, start, start, 100, 70, 0).unwrap();
+        for wrong in [
+            Request {
+                sequence: 0,
+                ..request
+            },
+            Request {
+                sequence: 3,
+                ..request
+            },
+            Request {
+                epoch: 2,
+                ..request
+            },
+            Request {
+                serial: 2,
+                ..request
+            },
+        ] {
+            assert!(c.presentation_wait(wrong, later).is_err());
+        }
+        c.presentation_wait(request, later).unwrap();
+        assert!(c.presentation_wait(request, later).is_err());
+        assert_eq!(c.state.lock().unwrap().wait_since(start), later);
+        assert_eq!(c.outstanding(), MAX_OUTSTANDING_FRAMES);
+        assert!(c.mark_sent(3, later, later, 100, 70, 0).is_err());
+        let receipt = c.acknowledge(1).unwrap().unwrap();
+        assert_eq!(receipt.retired, 1);
+        assert_eq!(c.state.lock().unwrap().wait_since(start), start);
+        let next = Request {
+            sequence: 2,
+            serial: 2,
+            ..request
+        };
+        c.presentation_wait(next, later).unwrap();
+        c.abandon_source();
+        assert_eq!(c.state.lock().unwrap().wait_since(start), start);
+        assert!(
+            c.presentation_wait(Request { serial: 3, ..next }, later)
+                .is_err()
+        );
     }
 
     #[test]
@@ -16155,6 +16264,7 @@ mod tests {
                 &receiver_telemetry,
                 &receiver_jpeg_quality,
                 &ViewportRequest::new(),
+                None,
                 None,
                 None,
                 None,

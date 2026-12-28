@@ -190,6 +190,7 @@ impl Queue {
         }
         let expected = match kind {
             MessageKind::Heartbeat => Some(0),
+            MessageKind::PresentationWait => Some(super::presentation_wait::Request::LEN),
             MessageKind::Viewport => Some(4),
             MessageKind::WindowResizeRequest => Some(28),
             MessageKind::WaylandKeyboardRequest => Some(56),
@@ -281,7 +282,15 @@ impl Queue {
         if matches!(
             kind,
             MessageKind::FrameAck | MessageKind::Viewport | MessageKind::Heartbeat
-        ) && let Some(record) = self.control.iter_mut().find(|r| r.kind == kind)
+        ) && let Some(record) = self
+            .control
+            .iter_mut()
+            .rev()
+            // Never move a later display ACK before a wait for that frame.
+            .take_while(|r| {
+                kind != MessageKind::FrameAck || r.kind != MessageKind::PresentationWait
+            })
+            .find(|r| r.kind == kind)
         {
             let new_bytes = self.control_bytes - record.payload.len() + payload.len();
             if new_bytes > CONTROL_BYTES {
@@ -773,6 +782,22 @@ impl Drop for Sender {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_wait_fences_cumulative_ack_replacement() {
+        use super::MessageKind::{FrameAck, PresentationWait};
+        let mut q = super::Queue::default();
+        q.push(FrameAck, &[1; 16]).unwrap();
+        assert!(q.push(PresentationWait, &[0; 16]).is_err());
+        q.push(PresentationWait, &[2; 24]).unwrap();
+        q.push(FrameAck, &[3; 16]).unwrap();
+        q.push(FrameAck, &[4; 16]).unwrap();
+        for (kind, byte) in [(FrameAck, 1), (PresentationWait, 2), (FrameAck, 4)] {
+            let record = q.pop().unwrap();
+            assert_eq!((record.kind, record.payload[0]), (kind, byte));
+        }
+        assert!(q.pop().is_none());
+    }
+
     #[test]
     fn scoped_control_revoke_clears_pending_request_and_actions() {
         let mut queue = super::Queue::default();

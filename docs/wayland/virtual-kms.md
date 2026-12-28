@@ -70,7 +70,10 @@ done
   A managed read-only connection loses its test server twice. The guest
   checks for two distinct authenticated session IDs and closes during the
   second backoff. The runner compares window identity, placement, title
-  and sampled pixels before, during and after recovery.
+  and sampled pixels before, during and after recovery. It also leaves the
+  recovered viewer on another workspace for 18 seconds, checks that no
+  presentation is acknowledged while hidden and verifies the changed
+  desktop pixels in the same window on return.
 - `remote-dual` checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
   share with translated pointer coordinates.
@@ -85,6 +88,9 @@ done
   `DISPLAY`. The runner checks automatic desktop selection in `doctor`
   and `connect`, actual viewer pixels, input edges before
   and after five source changes, clipboard delivery and local revocation.
+  A fullscreen application covers the viewer during a prolonged wait
+  with read-ahead enabled. Its keystroke must stay local. The remote
+  picture and click-to-control mode must return when the cover closes.
   It selects non-adjacent displays by keyboard and mouse in the local
   chooser and checks that those events never reach the other guest.
 

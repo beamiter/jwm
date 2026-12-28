@@ -236,6 +236,7 @@ fn snapshot_event(snapshot: &SessionSnapshot) -> Value {
             "last_decoded_frame": metrics.last_decoded_frame,
             "presented_frames": metrics.presented_frames,
             "acked_frames": metrics.acked_frames,
+            "presentation_waits": metrics.presentation_waits,
             "native_presented_frames": metrics.native_presented_frames,
             "last_presentation_path": metrics.last_presentation_path,
             "decode_ms": metrics.decode,

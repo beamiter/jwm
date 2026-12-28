@@ -40,12 +40,13 @@ class DesktopTests(unittest.TestCase):
             base = {"id": 7, "class": "jwm-remote-desktop", "x": 5, "y": 5,
                     "w": 1008, "h": 752, "name": "View only · Clipboard off"}
             data = {}
-            for step in ("initial", "frozen", "resumed"):
+            KMS.Image.new("RGB", KMS.PRIMARY, KMS.BACKGROUND).save(root / "remote_away.png")
+            for step in ("initial", "frozen", "resumed", "returned"):
                 window = base.copy()
                 if step == "frozen":
                     window["name"] += " · Disconnected"
                 data["recovery_" + step] = {"data": [window]}
-                color = "#20ef20" if step == "resumed" else "#ef2020"
+                color = {"resumed": "#20ef20", "returned": KMS.BLUE}.get(step, "#ef2020")
                 KMS.Image.new("RGB", (1024, 768), color).save(root / f"remote_{step}.png")
             self.assertTrue(KMS.validate_remote_recovery(data.__getitem__, root)["same_window"])
             for step, key, value in (("frozen", "name", base["name"]), ("resumed", "id", 8),
@@ -135,7 +136,8 @@ class DesktopTests(unittest.TestCase):
             events += self.remote_edges("key", 30) + self.remote_edges("key", 46)
             trace = path / "host/pair_events.json"
             KMS.save(trace, events)
-            for label in ("first", "second", "whole", "return", "menu_whole", "menu_return"):
+            KMS.Image.new("RGB", KMS.PRIMARY, "#20ef20").save(path / "viewer/pair_covered.png")
+            for label in ("first", "revealed", "second", "whole", "return", "menu_whole", "menu_return"):
                 frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
                 if label in ("second", "whole", "menu_whole"):
                     frame.paste(KMS.BACKGROUND, (0 if label == "second" else 512, 0, 1024, 768))
@@ -145,6 +147,7 @@ class DesktopTests(unittest.TestCase):
             panel.save(path / "viewer/pair_menu.png")
             self.assertEqual(KMS.validate_remote_pair(path)["switches"], 5)
             for bad in [events[:-2], events[1:], events + self.remote_edges("key", 88),
+                        events + self.remote_edges("key", 48),
                         events + self.remote_edges("key", 28), events + [["motion", "512", "15"]]]:
                 KMS.save(trace, bad)
                 with self.assertRaises(RuntimeError):

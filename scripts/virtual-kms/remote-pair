@@ -45,7 +45,7 @@ else
     # the same native window. There is no Xwayland in either guest.
     jwm-remote doctor --key-file /root/test.key >/doctor.log
     grep -q 'selected viewer: wayland-desktop' /doctor.log
-    jwm-remote connect 192.0.2.1:45266 \
+    JWM_REMOTE_READ_AHEAD=1 jwm-remote connect 192.0.2.1:45266 \
         --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key >/viewer.log 2>&1 &
     viewer=$!
     wait_log /viewer.log 'connected; keyboard + pointer' "$viewer"
@@ -59,6 +59,19 @@ else
     printf 'native-controller-测试' | wl-copy -t text/plain
     wait_paste 'native-host-测试'
     step pair_copies
+    # The inactive viewer releases its grab. The other application takes
+    # the keyboard and its input must stay local while the picture waits.
+    native_shell_client --fullscreen --title RemoteCover --color 20ef20 >/cover.log 2>&1 &
+    cover=$!
+    sleep 1
+    step key_b
+    sleep 9
+    kill -0 "$viewer"
+    step pair_covered
+    kill "$cover"
+    wait_title Virtual-1 "Click to control"
+    sleep 1
+    step pair_revealed
     step remote_cycle
     wait_title Virtual-2 "Click to control"
     step pair_second

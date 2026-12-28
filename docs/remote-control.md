@@ -105,6 +105,14 @@ in the hub using the local clipboard.
   Grab mode requires shortcut inhibition, plus pointer constraints for
   exclusive grabs. Clipboard sharing uses `ext-data-control-v1` and the
   same content, direction, staging and file limits as X11.
+- You can leave an established native desktop viewer on another workspace
+  or behind a local fullscreen application. Losing focus releases its grab.
+  When the compositor withholds presentation feedback, an inactive viewer
+  can ask the host to wait on a specific outstanding frame. The reply keeps
+  the connection alive without acknowledging pixels, granting input or
+  freeing a video slot. Both peers need this support for long waits.
+  Initial presentation, source changes, window resizing on the host and
+  scoped Wayland window sessions keep their usual deadlines.
 - Native desktop sharing runs for one foreground session. Login services,
   remote lock-screen access and XEmbed still require their X11 paths.
   Use `--wayland-select` for an individual window.
@@ -3253,6 +3261,11 @@ reauthenticates and presents the host's default source before publishing a
 new catalog. Select a source from that catalog to continue. Disconnect,
 closing the viewer or its XEmbed container, and closing the helper's stdin
 cancel the retry. See [eligible retry conditions](#recover-deliberately).
+
+For a covered native desktop window, `metrics.presentation_waits` counts
+confirmed waits in this reporting interval. Only actual presentations
+contribute to `presented_frames` and `acked_frames`. A host disconnect or
+revocation still ends the old session while the window is hidden.
 
 Standard output emits version 1 JSON Lines with `event` set to `snapshot`
 or `command_result`. Snapshots describe the current state, active source
