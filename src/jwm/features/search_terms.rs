@@ -10,6 +10,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const NFC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfc();
 
+/// Unknown and future timestamps must fail even an excluded age test.
+pub(super) fn age_seconds(snapshot_ms: u64, timestamp_ms: u64) -> Option<u64> {
+    if timestamp_ms == 0 {
+        return None;
+    }
+    Some(snapshot_ms.checked_sub(timestamp_ms)? / 1_000)
+}
+
 /// Canonical composition only. Preserve compatibility distinctions such
 /// as full-width punctuation. Never use a search key as command input,
 /// a path, an identifier or a clipboard payload.

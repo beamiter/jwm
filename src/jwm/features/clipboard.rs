@@ -19,7 +19,9 @@ mod link;
 mod measure;
 mod multiline;
 mod selection;
-use super::search_terms::{Comparison, NFC, directional_control, lowercase_key, pop_grapheme};
+use super::search_terms::{
+    Comparison, NFC, age_seconds, directional_control, lowercase_key, pop_grapheme,
+};
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 use measure::Metric;
@@ -778,6 +780,7 @@ enum ClipboardField {
     Pinned(bool),
     Image(bool),
     Marked(bool),
+    Age(Comparison),
     Measure(Metric, Comparison),
     Color,
     Link,
@@ -829,6 +832,9 @@ impl ClipboardCondition {
             {
                 ClipboardField::Invalid
             }
+            ("age" | "距今" | "时间", value) => {
+                Comparison::age(value).map_or(ClipboardField::Invalid, ClipboardField::Age)
+            }
             ("type" | "类型", "image" | "图片") => Image(true),
             ("type" | "类型", "text" | "文本") => Image(false),
             ("type" | "类型", "color" | "颜色") => Color,
@@ -852,7 +858,13 @@ impl ClipboardCondition {
         })
     }
 
-    fn matches(&self, copy: &StoredCopy, index: usize, marks: Option<&ClipboardSelection>) -> bool {
+    fn matches(
+        &self,
+        copy: &StoredCopy,
+        index: usize,
+        marks: Option<&ClipboardSelection>,
+        age: Option<u64>,
+    ) -> bool {
         let found = match self.field {
             // An unfinished exclusion must not select every copy.
             ClipboardField::Invalid => return false,
@@ -862,6 +874,10 @@ impl ClipboardCondition {
             }
             ClipboardField::Marked(value) => {
                 value == marks.is_some_and(|selection| selection.number(copy.id).is_some())
+            }
+            ClipboardField::Age(test) => {
+                let Some(seconds) = age else { return false };
+                test.matches(seconds)
             }
             ClipboardField::Measure(metric, test) => metric
                 .value(copy, index)
@@ -901,6 +917,7 @@ fn web_link(text: &str) -> bool {
 /// Parse once per edit. A metadata mismatch skips both the full-text scan
 /// and any thumbnail work. Unknown fields remain part of the original phrase.
 pub(super) struct ClipboardQuery {
+    pub(super) age_snapshot_ms: Option<u64>,
     fields: Vec<ClipboardCondition>,
     phrase: String,
     decomposed: Option<String>,
@@ -930,6 +947,7 @@ impl ClipboardQuery {
             Some(Multiline) => (ClipboardScope::Multiline, rest),
             Some(
                 ClipboardField::Marked(_)
+                | ClipboardField::Age(_)
                 | ClipboardField::Measure(..)
                 | ClipboardField::Duplicates
                 | ClipboardField::Host(_)
@@ -975,6 +993,10 @@ impl ClipboardQuery {
     }
 
     pub(super) fn parse(query: &str) -> Self {
+        Self::parse_at(query, None)
+    }
+
+    pub(super) fn parse_at(query: &str, snapshot: Option<u64>) -> Self {
         let phrase = normalize_query(query);
         let mut fields = Vec::new();
         if let Some(("literal" | "原文", value)) = phrase.split_once([':', '：']) {
@@ -1002,12 +1024,21 @@ impl ClipboardQuery {
             _ => left.cmp(right),
         });
         fields.dedup();
-        Self::from_parts(fields, words.join(" "))
+        let mut filter = Self::from_parts(fields, words.join(" "));
+        if filter
+            .fields
+            .iter()
+            .any(|term| matches!(term.field, ClipboardField::Age(_)))
+        {
+            filter.age_snapshot_ms = Some(snapshot.unwrap_or_else(now_unix_ms));
+        }
+        filter
     }
 
     fn from_parts(fields: Vec<ClipboardCondition>, phrase: String) -> Self {
         let decomposed = decomposed_phrase(&phrase);
         Self {
+            age_snapshot_ms: None,
             fields,
             phrase,
             decomposed,
@@ -1028,6 +1059,9 @@ impl ClipboardQuery {
     ) -> Option<ClipboardRow> {
         let entry = &copy.payload;
         let pinned = copy.pinned;
+        let age = self
+            .age_snapshot_ms
+            .and_then(|now| age_seconds(now, entry.captured_unix_ms()));
         let search = match entry {
             ClipboardEntry::Text { text, .. } => Some(SearchText::new(&copy.search, text)),
             ClipboardEntry::Png { .. } => None,
@@ -1044,7 +1078,7 @@ impl ClipboardQuery {
                 if !condition.excluded && text_hit.is_none() {
                     text_hit = hit.map(|at| (at, needle.as_str()));
                 }
-            } else if !condition.matches(copy, index, marks) {
+            } else if !condition.matches(copy, index, marks, age) {
                 return None;
             }
         }
@@ -1096,10 +1130,20 @@ impl ClipboardQuery {
         let marker = if pinned { "Pinned  ·  " } else { "" };
         // Filter before hashing a screenshot or building the displayed label.
         let info = copy.row_info();
+        let mut details = format!("{marker}{}  ·  {}", index + 1, info.shape);
+        if let (Some(now), Some(seconds)) = (self.age_snapshot_ms, age) {
+            let label = if seconds < 60 {
+                format!("{seconds}s")
+            } else {
+                super::notifications::format_age(now, entry.captured_unix_ms())
+            };
+            details.push_str("  ·  ");
+            details.push_str(&label);
+        }
         Some(ClipboardRow {
             detail_start,
             text,
-            details: format!("{marker}{}  ·  {}", index + 1, info.shape),
+            details,
             icon: info.icon.clone(),
         })
     }
@@ -1418,24 +1462,32 @@ impl crate::jwm::Jwm {
     /// this: the backends drop them before reading the payload, so a password
     /// is not copied into the compositor's memory only to be discarded.
     pub(crate) fn record_clipboard(&mut self, text: &str) -> bool {
-        if !CONFIG.load().behavior().clipboard_history {
-            return false;
-        }
-        let changed = self.features.clipboard.record(text, now_unix_ms());
-        if changed {
-            self.on_clipboard_history_changed();
-        }
-        changed
+        self.capture_clipboard(|history, now| history.record(text, now))
     }
 
     /// Record a PNG the backend captured or that a screenshot published.
     pub(crate) fn record_clipboard_png(&mut self, bytes: &[u8]) -> bool {
+        self.capture_clipboard(|history, now| history.record_png(bytes, now))
+    }
+
+    fn capture_clipboard(
+        &mut self,
+        record: impl FnOnce(&mut ClipboardHistory, u64) -> bool,
+    ) -> bool {
         if !CONFIG.load().behavior().clipboard_history {
             return false;
         }
-        let changed = self.features.clipboard.record_png(bytes, now_unix_ms());
+        let history = &mut self.features.clipboard;
+        let newest = history.get(0).map(ClipboardEntry::captured_unix_ms);
+        let changed = record(history, now_unix_ms());
         if changed {
             self.on_clipboard_history_changed();
+        } else if newest != history.get(0).map(ClipboardEntry::captured_unix_ms)
+            && self.features.system_ui.clipboard_age_snapshot().is_some()
+        {
+            // Recapturing the newest copy changes only its timestamp. Keep
+            // the original IPC deduplication contract for both text and PNG.
+            self.refresh_open_clipboard_picker();
         }
         changed
     }
@@ -2640,6 +2692,86 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_age_uses_whole_seconds_and_rejects_invalid_or_unknown_times() {
+        const NOW: u64 = 200_000_000;
+        let matches = |query: &str, captured_unix_ms| {
+            let entry = ClipboardEntry::Text {
+                text: "Age:1h".into(),
+                captured_unix_ms,
+            };
+            ClipboardQuery::parse_at(query, Some(NOW)).matches(&entry, false)
+        };
+        assert!(matches("age:0s", NOW - 999));
+        assert!(matches("AGE:<15m", NOW - 899_999));
+        assert!(!matches("age:<15m", NOW - 900_000));
+        assert!(matches("age:1h-2d", NOW - 3_600_000));
+        assert!(matches("age:1h-2d", NOW - 172_800_999));
+        assert!(!matches("age:1h-2d", NOW - 172_801_000));
+        assert!(matches("距今：１－３小时 －时间：≥２小时", NOW - 3_600_000));
+        assert!(matches("age:１．．３Ｈ -age:>1h", NOW - 3_600_999));
+        assert!(matches("literal:age:1h", 0));
+        assert!(matches("text:age:1h", NOW + 1));
+        for query in ["age:<1h", "-age:<1h", "-age:>=1h"] {
+            assert!(!matches(query, 0));
+            assert!(!matches(query, NOW + 1));
+        }
+        for bad in [
+            "",
+            "1",
+            "1hr",
+            "1h-",
+            "2h-1h",
+            "1m..2",
+            "1.5h",
+            "4294967296s",
+            "49711d",
+            "≥1-3h",
+        ] {
+            for field in ["age:", "-age:", "－距今："] {
+                let query = format!("{field}{bad}");
+                assert!(!matches(&query, NOW - 60_000), "{query}");
+                assert_eq!(ClipboardQuery::scope(&query), None);
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_age_uses_capture_time_across_pins_images_and_recopies() {
+        const NOW: u64 = 10_000_000;
+        let mut history = ClipboardHistory::new();
+        let png = sample_png(480, 320, 0);
+        history.record("error report", NOW - 3_600_000);
+        history.record_png(&png, NOW - 900_000);
+        history.record("fresh", NOW - 1_999);
+        assert!(history.toggle_pin(2).unwrap());
+        let rows = |history: &ClipboardHistory, query| {
+            history
+                .filtered_rows(ClipboardQuery::parse_at(query, Some(NOW)), None)
+                .map(|(index, _, row)| (index, row.details))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ClipboardQuery::scope("type:text age:<1d"), None);
+        assert!(rows(&history, "age:<15m type:image").is_empty());
+        assert!(history.entries[1].row_info.get().is_none());
+        let old = rows(&history, "age:>=15m");
+        assert_eq!(old.iter().map(|row| row.0).collect::<Vec<_>>(), [2, 1]);
+        assert!(old[0].1.ends_with("1h"));
+        assert!(old[1].1.ends_with("15m"));
+        assert_eq!(
+            rows(&history, "age:1-3h is:pinned pos:3 text:error").len(),
+            1
+        );
+        assert_eq!(rows(&history, "类型：图片 宽度：480 时间：15分钟").len(), 1);
+        assert!(history.record_png(&png, NOW));
+        assert!(rows(&history, "age:>=1s type:image").is_empty());
+        assert!(history.record("error report", NOW - 1000));
+        assert_eq!(rows(&history, "age:1s is:pinned")[0].0, 0);
+        assert!(!history.record("error report", NOW));
+        assert!(rows(&history, "age:1s is:pinned").is_empty());
+        assert_eq!(rows(&history, "age:0s is:pinned").len(), 1);
+    }
+
+    #[test]
     fn clipboard_position_uses_recency_across_pins_bulk_selection_and_new_copies() {
         use crate::jwm::features::SystemUiState;
         let mut history = ClipboardHistory::new();
@@ -2682,6 +2814,35 @@ mod tests {
             panel.clipboard_marks().unwrap().joined(&history).unwrap(),
             "four\nthree"
         );
+    }
+
+    #[test]
+    fn clipboard_age_keeps_mark_snapshot_and_never_retargets_a_recopied_row() {
+        use crate::jwm::features::SystemUiState;
+        let mut history = ClipboardHistory::new();
+        history.record("older", 1);
+        history.record("newer", 2);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for ch in "age:>=1h is:unmarked".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        let snapshot = panel.clipboard_age_snapshot().unwrap();
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        panel.toggle_clipboard_mark(&history);
+        assert_eq!(panel.clipboard_age_snapshot(), Some(snapshot));
+        assert!(panel.selected_clipboard().is_none());
+        assert!(panel.cancel_clipboard_marks(&history));
+        assert_eq!(panel.clipboard_age_snapshot(), Some(snapshot));
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        assert!(!history.record("newer", now_unix_ms()));
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_target().is_none());
+        history.record("arrival", now_unix_ms());
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_target().is_none());
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(2));
     }
 
     #[test]

@@ -313,6 +313,8 @@ Combine any of these fields with a phrase. Every field must match.
 
 | Filter | Chinese equivalent | Matches |
 | --- | --- | --- |
+| `age:<15m` | `距今：＜１５分钟` | [Copied less than 15 minutes ago](#find-copies-by-age) |
+| `age:1h-2d` | `时间：１小时－２天` | Copied between one hour and two days ago, inclusive |
 | `is:pinned` | `状态：置顶` | Pinned copies |
 | `is:unpinned` | `状态：未置顶` | Copies without a pin |
 | `is:marked` | `状态：已标记` | Text [marked for a combined copy](#review-marked-copies) |
@@ -363,6 +365,33 @@ words `is:pinned` themselves, use `literal:is:pinned` or `原文：is:pinned`.
 If a pin change or removal takes the highlighted copy out of the results,
 choose another row with the arrows or edit the query. Until then, Enter,
 Delete and Ctrl+P leave the remaining copies alone.
+
+### Find copies by age
+
+Try `age:<15m text:error pos:<=10` for text containing “error” among the
+ten most recent copies from the past 15 minutes. Use `type:image -age:<1h`
+for screenshots at least an hour old. Recopying text or an image resets
+its age even if it was already the newest entry. Pinning keeps its original
+capture time.
+
+Use whole numbers with `s`, `m`, `h` or `d` for seconds, minutes, hours or
+24-hour days. The [notification search](notifications.md) units work here too,
+including `秒`, `分`, `分钟`, `时`, `小时`, `日` and `天`. Compare with `<`,
+`<=`, `=`, `>=` or `>`, their full-width forms, `≤` or `≥`. Ranges include
+both endpoints. A trailing unit applies to both numbers, so `age:1..3h`
+and `距今：１－３小时` are equivalent. If the first number has a unit,
+the second needs one too.
+
+Age counts whole seconds. For example, `age:1m` matches exactly 60 elapsed
+seconds. The row shows a compact age when space allows. Results and labels
+stay fixed while browsing or marking rows. Editing the search or updating
+history refreshes all ages together. If a background update removes the
+highlighted copy from the results, use an arrow key to choose another.
+**Enter** still copies any marked text in full, including hidden marks.
+
+An incomplete or reversed range or a value above 4,294,967,295 seconds
+leaves no matching rows. Age filters skip unknown and future timestamps
+even in exclusions. Use `literal:age:1h` to search for the field itself.
 
 ### Find links by site
 

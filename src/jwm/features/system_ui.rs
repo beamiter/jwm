@@ -3207,7 +3207,11 @@ impl SystemUiState {
         if reason == ClipboardRefresh::Marks && !query.contains([':', '：']) {
             return;
         }
-        let filter = ClipboardQuery::parse(query);
+        // A mark toggle changes membership within the existing age snapshot.
+        let snapshot = self
+            .clipboard_age_snapshot()
+            .filter(|_| reason == ClipboardRefresh::Marks);
+        let filter = ClipboardQuery::parse_at(query, snapshot);
         if reason == ClipboardRefresh::Marks && !filter.uses_marks() {
             return;
         }
@@ -3224,6 +3228,9 @@ impl SystemUiState {
         else {
             return;
         };
+        if let Some(selection) = clipboard_selection {
+            selection.age_snapshot_ms = filter.age_snapshot_ms;
+        }
         let previous = rows.get(*selected).map(|row| row.key.clone());
         // A pin or mark change can hide the highlighted copy.
         // Never redirect Enter, Delete or Ctrl+P to its former neighbour.
@@ -3630,6 +3637,17 @@ impl SystemUiState {
         (*kind == ListKind::Clipboard).then_some(query.as_str())
     }
 
+    pub(super) fn clipboard_age_snapshot(&self) -> Option<u64> {
+        let Self::ListPanel {
+            clipboard_selection: Some(selection),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        selection.age_snapshot_ms
+    }
+
     pub(crate) fn clipboard_scope(&self) -> Option<ClipboardScope> {
         let Self::ListPanel {
             kind: ListKind::Clipboard,
@@ -3762,7 +3780,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard · type:link text:api · pos:<=5 lines:1",
+            } => "Search clipboard · type:link text:api · pos:<=5 lines:1 · age:<15m",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
                 ..

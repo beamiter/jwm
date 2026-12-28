@@ -10,6 +10,8 @@ const LIMIT: &str = "Selection too large · 256 KiB maximum";
 pub struct ClipboardSelection {
     ids: Vec<u64>,
     revision: u64,
+    // One clock per picker result set, including when the marks hide every row.
+    pub(in crate::jwm::features) age_snapshot_ms: Option<u64>,
     separator: ClipboardSeparator,
 }
 

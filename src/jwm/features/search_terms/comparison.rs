@@ -11,6 +11,16 @@ pub(in crate::jwm::features) enum Comparison {
 }
 
 impl Comparison {
+    pub(in crate::jwm::features) fn age(raw: &str) -> Option<Self> {
+        Self::parse(raw, |unit| match unit {
+            "s" | "ｓ" | "秒" => Some(1),
+            "m" | "ｍ" | "分" | "分钟" => Some(60),
+            "h" | "ｈ" | "时" | "小时" => Some(3_600),
+            "d" | "ｄ" | "天" | "日" => Some(86_400),
+            _ => None,
+        })
+    }
+
     /// Interpret a trailing unit as applying to both ends of a range.
     /// Each field decides whether an empty unit is valid.
     pub(in crate::jwm::features) fn parse(

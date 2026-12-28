@@ -60,16 +60,6 @@ impl Flags {
     }
 }
 
-fn age_unit(unit: &str) -> Option<u32> {
-    match unit {
-        "s" | "ｓ" | "秒" => Some(1),
-        "m" | "ｍ" | "分" | "分钟" => Some(60),
-        "h" | "ｈ" | "时" | "小时" => Some(3_600),
-        "d" | "ｄ" | "天" | "日" => Some(86_400),
-        _ => None,
-    }
-}
-
 #[derive(Default)]
 pub(in crate::jwm::features) struct NotificationSearch<'a> {
     now_unix_ms: u64,
@@ -104,7 +94,7 @@ impl<'a> NotificationSearch<'a> {
                     .push((Flags::choices(field, term.value)?, !term.excluded)),
                 Some(Age) => filter
                     .ages
-                    .push((Comparison::parse(term.value, age_unit)?, !term.excluded)),
+                    .push((Comparison::age(term.value)?, !term.excluded)),
                 Some(Action) => filter.buttons.push(TextTerm::new(term)),
                 _ => filter.text.push(TextTerm::new(term)),
             }
@@ -120,11 +110,10 @@ impl<'a> NotificationSearch<'a> {
         if !self.ages.is_empty() {
             // Use the same snapshot as the visible labels. An unknown or
             // future timestamp cannot satisfy even an excluded age.
-            let posted = record.posted_unix_ms;
-            if posted == 0 || posted > self.now_unix_ms {
+            let Some(seconds) = search_terms::age_seconds(self.now_unix_ms, record.posted_unix_ms)
+            else {
                 return false;
-            }
-            let seconds = (self.now_unix_ms - posted) / 1_000;
+            };
             if self
                 .ages
                 .iter()
