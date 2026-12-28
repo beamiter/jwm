@@ -8,6 +8,41 @@ use std::{
 };
 
 type PreviewTarget = (u64, u64);
+const HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
+
+// Only one quantized target owns a deadline. Keep the existing periodic
+// tick as the source/range/revalidation and retry fallback.
+#[derive(Default)]
+struct HoverDeadline {
+    pending: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+impl HoverDeadline {
+    fn cancel(&self) {
+        if let Some(source) = self.pending.take() {
+            source.remove();
+        }
+    }
+
+    fn arm(&self, run: impl FnOnce() + 'static) {
+        self.cancel();
+        let pending = Rc::downgrade(&self.pending);
+        let source = glib::timeout_add_local_once(HOVER_DEBOUNCE, move || {
+            if let Some(pending) = pending.upgrade() {
+                // Retire the handle before invoking code that may rearm.
+                pending.take();
+                run();
+            }
+        });
+        self.pending.replace(Some(source));
+    }
+}
+
+impl Drop for HoverDeadline {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 fn preview_target(
     source: Option<u64>,
@@ -36,6 +71,7 @@ pub struct Timeline {
     label: gtk::Label,
     hover: Cell<Option<f64>>,
     moved: Cell<Instant>,
+    deadline: HoverDeadline,
     target: Cell<Option<PreviewTarget>>,
     requested: Cell<Option<PreviewTarget>>,
     retry_on_motion: Cell<bool>,
@@ -84,6 +120,7 @@ impl Timeline {
             label,
             hover: Cell::new(None),
             moved: Cell::new(Instant::now()),
+            deadline: HoverDeadline::default(),
             target: Cell::new(None),
             requested: Cell::new(None),
             retry_on_motion: Cell::new(false),
@@ -156,19 +193,30 @@ impl Timeline {
         )
     }
 
-    fn sync_target(&self, next: Option<PreviewTarget>) {
+    fn sync_target(self: &Rc<Self>, scale: &gtk::Scale, next: Option<PreviewTarget>) {
         if self.target.replace(next) == next {
             return;
         }
+        self.deadline.cancel();
         self.worker.borrow().cancel();
         self.requested.set(None);
         self.retry_on_motion.set(false);
         self.moved.set(Instant::now());
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
         self.label.set_text("Preview…");
+        if next.is_some() {
+            let weak = Rc::downgrade(self);
+            let scale = scale.downgrade();
+            self.deadline.arm(move || {
+                if let (Some(state), Some(scale)) = (weak.upgrade(), scale.upgrade()) {
+                    // Same admission, ownership and source checks as the tick.
+                    state.tick(&scale);
+                }
+            });
+        }
     }
 
-    fn motion(&self, scale: &gtk::Scale, x: f64) {
+    fn motion(self: &Rc<Self>, scale: &gtk::Scale, x: f64) {
         if !self.engine.is_local_source() {
             self.hide();
             return;
@@ -182,12 +230,13 @@ impl Timeline {
             // retrying continuously when the pointer is still.
             self.target.set(None);
         }
-        self.sync_target(target);
+        self.sync_target(scale, target);
         self.popover
             .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, 0, 1, 1)));
         self.popover.popup();
     }
     fn hide(&self) {
+        self.deadline.cancel();
         self.hover.set(None);
         self.target.set(None);
         self.requested.set(None);
@@ -206,14 +255,14 @@ impl Timeline {
         // Recompute even without motion: source, range ownership, duration
         // and slider geometry can change independently of the pointer.
         let target = self.target_at(scale, x);
-        self.sync_target(target);
+        self.sync_target(scale, target);
         if self.picture.paintable().is_some()
             && self.validated.get().elapsed() > Duration::from_millis(300)
         {
             self.validated.set(Instant::now());
             let _ = self.worker.borrow().revalidate(&self.engine);
         }
-        if self.moved.get().elapsed() >= Duration::from_millis(120)
+        if self.moved.get().elapsed() >= HOVER_DEBOUNCE
             && self.requested.get().is_none()
             && let Some((_, seconds)) = target
         {
@@ -222,10 +271,14 @@ impl Timeline {
                 .borrow()
                 .request(&self.engine, f64::from_bits(seconds))
             {
-                Ok(_) => self.requested.set(target),
+                Ok(_) => {
+                    self.deadline.cancel();
+                    self.requested.set(target);
+                }
                 Err(error) => {
                     self.label.set_text(&error);
                     if !error.starts_with("Wait for a displayed video") {
+                        self.deadline.cancel();
                         self.requested.set(target);
                         self.retry_on_motion.set(true);
                     }
@@ -245,7 +298,7 @@ impl Timeline {
         // ownership and geometry just as the periodic path does, without
         // changing the debounce or validation timers.
         let target = self.target_at(scale, x);
-        self.sync_target(target);
+        self.sync_target(scale, target);
         self.consume_result(target);
     }
 
@@ -414,6 +467,7 @@ mod tests {
     #[ignore = "wall-clock paired GLib result-delivery diagnostic, not full preview latency"]
     fn compare_result_delivery_latency() {
         use std::sync::{Arc, Mutex};
+        let _serial = crate::DEFAULT_CONTEXT_TEST_LOCK.lock().unwrap();
         let context = glib::MainContext::default();
         let _guard = context.acquire().expect("own test GLib context");
         let measure = |phase: u64, active: bool| {
@@ -482,6 +536,111 @@ mod tests {
                     let a = measure(phase, false);
                     let b = measure(phase, false);
                     println!("VIDEO_RESULT_WAKE_AA rep={rep} phase={phase} a={a:.6} b={b:.6}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_deadline_replaces_cancels_and_rearms() {
+        let _serial = crate::DEFAULT_CONTEXT_TEST_LOCK.lock().unwrap();
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let deadline = Rc::new(HoverDeadline::default());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let sink = calls.clone();
+        deadline.arm(move || sink.borrow_mut().push(1));
+        let sink = calls.clone();
+        let start = Instant::now();
+        let rearm = deadline.clone();
+        deadline.arm(move || {
+            assert!(start.elapsed() >= HOVER_DEBOUNCE);
+            sink.borrow_mut().push(2);
+            let next = sink.clone();
+            rearm.arm(move || next.borrow_mut().push(3));
+        });
+        let limit = Instant::now() + Duration::from_secs(3);
+        while calls.borrow().len() != 2 {
+            assert!(Instant::now() < limit);
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*calls.borrow(), [2, 3]);
+        assert!(deadline.pending.borrow().is_none());
+        deadline.arm(|| panic!("cancelled deadline ran"));
+        deadline.cancel();
+        deadline.arm(|| panic!("dropped deadline ran"));
+        drop(deadline);
+        let limit = Instant::now() + HOVER_DEBOUNCE + Duration::from_millis(20);
+        while Instant::now() < limit {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired GLib request-admission stage only, not visible preview latency"]
+    fn compare_hover_admission_latency() {
+        let _serial = crate::DEFAULT_CONTEXT_TEST_LOCK.lock().unwrap();
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let measure = |phase: u64, active: bool| {
+            let start = Rc::new(Cell::new(None::<Instant>));
+            let result = Rc::new(Cell::new(None::<Duration>));
+            let deadline = Rc::new(HoverDeadline::default());
+            let check = {
+                let start = start.clone();
+                let result = result.clone();
+                Rc::new(move || {
+                    if let Some(start) = start.get()
+                        && start.elapsed() >= HOVER_DEBOUNCE
+                        && result.get().is_none()
+                    {
+                        result.set(Some(start.elapsed()));
+                    }
+                })
+            };
+            let periodic = {
+                let check = check.clone();
+                glib::timeout_add_local(Duration::from_millis(40), move || {
+                    check();
+                    glib::ControlFlow::Continue
+                })
+            };
+            let began = start.clone();
+            let one_shot = deadline.clone();
+            let check_once = check.clone();
+            glib::timeout_add_local_once(Duration::from_millis(phase), move || {
+                began.set(Some(Instant::now()));
+                if active {
+                    one_shot.arm(move || check_once());
+                }
+            });
+            let limit = Instant::now() + Duration::from_secs(2);
+            while result.get().is_none() {
+                assert!(Instant::now() < limit);
+                context.iteration(true);
+            }
+            deadline.cancel();
+            periodic.remove();
+            result.get().unwrap().as_secs_f64() * 1000.
+        };
+        for rep in 0..14 {
+            for phase in [3, 12, 21, 30, 37] {
+                let (baseline, candidate) = if rep % 2 == 0 {
+                    (measure(phase, false), measure(phase, true))
+                } else {
+                    let candidate = measure(phase, true);
+                    (measure(phase, false), candidate)
+                };
+                assert!(baseline >= 120. && candidate >= 120.);
+                println!(
+                    "VIDEO_HOVER_ADMISSION rep={rep} phase={phase} baseline={baseline:.6} candidate={candidate:.6}"
+                );
+                if rep < 6 {
+                    let a = measure(phase, false);
+                    let b = measure(phase, false);
+                    println!("VIDEO_HOVER_ADMISSION_AA rep={rep} phase={phase} a={a:.6} b={b:.6}");
                 }
             }
         }

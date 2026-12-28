@@ -158,6 +158,7 @@ mod tests {
 
     #[test]
     fn glib_source_coalesces_actual_main_context_callbacks() {
+        let _serial = crate::DEFAULT_CONTEXT_TEST_LOCK.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own test GLib context");
         let state = Rc::new(SeekDispatch::default());
@@ -194,6 +195,7 @@ mod tests {
     #[test]
     #[ignore = "paired wall-clock GLib admission diagnostic, not end-to-end playback"]
     fn compare_idle_admission_latency() {
+        let _serial = crate::DEFAULT_CONTEXT_TEST_LOCK.lock().unwrap();
         let context = gtk::glib::MainContext::default();
         let _guard = context.acquire().expect("own benchmark GLib context");
 

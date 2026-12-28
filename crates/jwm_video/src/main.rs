@@ -1300,6 +1300,10 @@ fn open_window(
     window.present();
 }
 
+// These tests attach local callbacks to GLib's process-global default context.
+#[cfg(test)]
+static DEFAULT_CONTEXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
