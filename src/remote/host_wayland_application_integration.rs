@@ -93,6 +93,9 @@ impl ApplicationSession {
             ));
         let mut command = cli(executable, root);
         command
+            // Firefox still creates ~/.mozilla and ~/Downloads with an
+            // explicit profile. Keep application state inside this session.
+            .env("HOME", root)
             .env("GDK_BACKEND", "wayland")
             .env("GTK_THEME", "Adwaita")
             .env("GSETTINGS_BACKEND", "memory")
