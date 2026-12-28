@@ -577,35 +577,54 @@
                 inset 0 0 0 1px @jwm_accent_ring;
 }
 
-/* Spatial Grid Cards */
+/* The grid owns a uniform slot. Only the centered file content is a target. */
 .jwm-browser #jwm-files-grid {
     background-color: @jwm_canvas;
-    padding: 12px;
+    padding: 8px;
 }
 .jwm-browser #jwm-files-grid > child {
-    border-radius: 14px;
-    padding: 6px 4px;
-    margin: 4px;
+    padding: 0;
+    margin: 6px 8px;
+    background: transparent;
+    box-shadow: none;
+    outline: none;
+    color: @theme_text_color;
+}
+.jwm-browser #jwm-files-grid .jwm-file-tile {
+    margin: 0;
+    border-spacing: 0;
+    border-radius: 10px;
+    padding: 6px;
     background-color: transparent;
     box-shadow: inset 0 0 0 1px transparent;
     transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1),
                 box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
 }
-.jwm-browser #jwm-files-grid > child:hover {
+.jwm-browser #jwm-files-grid .jwm-file-tile > label,
+.jwm-browser #jwm-files-grid .jwm-tile-meta-row,
+.jwm-browser #jwm-files-grid .jwm-tag-dots {
+    margin: 0;
+    padding: 0;
+}
+.jwm-browser #jwm-files-grid .jwm-file-tile:hover {
     background-color: alpha(@theme_fg_color, 0.048);
     box-shadow: inset 0 0 0 1px @jwm_hairline,
                 0 2px 6px alpha(black, 0.05);
 }
-.jwm-browser #jwm-files-grid > child:selected {
+.jwm-browser #jwm-files-grid > child:selected .jwm-file-tile {
     background-color: @jwm_accent_soft;
     color: @theme_text_color;
     box-shadow: inset 0 0 0 1.5px @jwm_accent_ring,
                 0 2px 8px alpha(@theme_selected_bg_color, 0.14);
 }
-.jwm-browser #jwm-files-grid > child:selected:focus {
+.jwm-browser #jwm-files-grid > child:selected:focus .jwm-file-tile {
     background-color: @jwm_accent_med;
     box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
                 0 3px 10px alpha(@theme_selected_bg_color, 0.2);
+}
+.jwm-browser #jwm-files-grid > child:focus-visible .jwm-file-tile {
+    outline: 2px solid @jwm_accent_strong;
+    outline-offset: -2px;
 }
 
 /* Tactile Icon Squircle Badges & Gallery Thumbnail Frames */
@@ -771,9 +790,11 @@
     border-radius: 12px;
 }
 .jwm-browser.jwm-density-spacious #jwm-files-grid > child {
-    padding: 10px 8px;
-    margin: 6px;
-    border-radius: 16px;
+    margin: 9px 11px;
+}
+.jwm-browser.jwm-density-spacious #jwm-files-grid .jwm-file-tile {
+    padding: 8px;
+    border-radius: 12px;
 }
 .jwm-browser.jwm-density-spacious .jwm-sidebar .navigation-sidebar row {
     min-height: 36px;
@@ -957,7 +978,7 @@
     color: @theme_text_color;
 }
 .jwm-browser .jwm-file-row:drop(active),
-.jwm-browser .jwm-file-tile:drop(active) {
+.jwm-browser #jwm-files-grid > child .jwm-file-tile:drop(active) {
     background-color: @jwm_accent_med;
     box-shadow: inset 0 0 0 2px @jwm_accent;
     border-radius: 10px;

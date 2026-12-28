@@ -6286,7 +6286,13 @@ mod wayland_acceptance {
             if icons {
                 let reflow_source = OsStr::new("reflow-source.txt");
                 fs::write(source.join(reflow_source), b"geometry witness").unwrap();
-                for name in ["00a-reflow", "00b-reflow", "00c-reflow"] {
+                for name in [
+                    "00a-reflow",
+                    "00b-reflow",
+                    "00c-reflow",
+                    "00d-reflow",
+                    "00e-reflow",
+                ] {
                     fs::create_dir(target.join(name)).unwrap();
                 }
                 let bound_at = |position| {
@@ -6294,19 +6300,22 @@ mod wayland_acceptance {
                     let label = folder_label(name.to_str()?)?;
                     Some((name, label, to_model.item(position)?))
                 };
-                to_grid.set_max_columns(2);
-                to_grid.set_min_columns(2);
+                // Overlap the actual painted tiles after reflow. With two
+                // columns the old label center lands in the new gutter.
+                let (a_pos, b_pos) = (3, 4);
+                to_grid.set_max_columns(a_pos);
+                to_grid.set_min_columns(a_pos);
                 until(
                     || {
                         model_position(reflow_source).is_some()
-                            && folder_label("00c-reflow").is_some()
-                            && bound_at(2).is_some()
-                            && bound_at(3).is_some()
+                            && folder_label("00e-reflow").is_some()
+                            && bound_at(a_pos).is_some()
+                            && bound_at(b_pos).is_some()
                     },
-                    "the two-column grid realizes both reflow folders",
+                    "the three-column grid realizes both reflow folders",
                 );
-                let (a, a_label, a_object) = bound_at(2).unwrap();
-                let (b, b_label, b_object) = bound_at(3).unwrap();
+                let (a, a_label, a_object) = bound_at(a_pos).unwrap();
+                let (b, b_label, b_object) = bound_at(b_pos).unwrap();
                 let a_tile = highlight(&a_label);
                 let b_tile = highlight(&b_label);
                 let (x, y) = widget_center(&to, &a_label);
@@ -6328,12 +6337,12 @@ mod wayland_acceptance {
                 selection.set_selected(model_position(reflow_source).unwrap());
                 hover_folder(&a_label);
                 assert!(!selects_b());
-                to_grid.set_max_columns(3);
-                to_grid.set_min_columns(3);
+                to_grid.set_max_columns(b_pos);
+                to_grid.set_min_columns(b_pos);
                 until(
                     || {
-                        to_model.item(2).as_ref() == Some(&a_object)
-                            && to_model.item(3).as_ref() == Some(&b_object)
+                        to_model.item(a_pos).as_ref() == Some(&a_object)
+                            && to_model.item(b_pos).as_ref() == Some(&b_object)
                             && a_label.parent().as_ref() == Some(&a_tile)
                             && b_label.parent().as_ref() == Some(&b_tile)
                             && selects_b()

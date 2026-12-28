@@ -2472,9 +2472,14 @@ measure filesystem latency or the time to present a frame.
 
 Use the **视图** menu or Ctrl+1 (list) and Ctrl+2 (icons). Ctrl+H toggles hidden files.
 Use **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or the **视图** popover's zoom controls
-to switch icon grid density between 75%, 100%, and 150%. Both
+to switch icon grid density between 75%, 100%, 150% and 200%. Both
 views share the selection and exact action paths. **视图 → 显示大小和修改时间**
 adds details columns to the list. File size is shown for regular files.
+
+In icon view, press the left mouse button in the space between tiles or
+below the last row and drag in either direction. Release to select the
+tiles the rectangle touches. A plain click in the gap clears the selection.
+To drag the selected files instead, start on a selected icon or filename.
 
 The icon view loads thumbnails for visible regular PNG and JPEG files on
 a background worker. Each result is checked against the current row before

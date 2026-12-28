@@ -1,3 +1,5 @@
+mod marquee;
+
 use crate::{
     drop_copy_ui::{FolderRowTargets, RowDragView},
     grid_thumbnails::{EDGE, Thumbnails},
@@ -277,6 +279,7 @@ impl GridInitializer {
         *self.thumbnails.borrow_mut() = Rc::downgrade(&thumbnails);
         crate::row_context::install_grid(&view, &model, pending.browser, pending.rows.clone());
         crate::grid_tooltips::install(&view, pending.rows.clone());
+        marquee::install(&view, &model, pending.rows.clone());
         let factory = row_factory(
             pending.reveal,
             pending.rows,
@@ -300,7 +303,7 @@ pub(crate) fn new(
     let view = gtk::GridView::builder()
         .model(selection)
         .min_columns(1)
-        .max_columns(12)
+        .max_columns(24)
         .single_click_activate(false)
         .enable_rubberband(true)
         .build();
@@ -363,10 +366,12 @@ fn row_factory(
             let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
-            let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 4);
             tile.add_css_class("jwm-file-tile");
-            tile.set_margin_top(6);
-            tile.set_margin_bottom(6);
+            // Only the painted tile is registered as a file drag source.
+            // The rest of GTK's equal-sized cell is canvas for a marquee.
+            tile.set_halign(gtk::Align::Center);
+            tile.set_valign(gtk::Align::Start);
             let image = gtk::Image::new();
             image.set_widget_name("jwm-files-grid-icon");
             image.set_halign(gtk::Align::Center);

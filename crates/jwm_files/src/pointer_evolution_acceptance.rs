@@ -367,40 +367,150 @@ fn native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead()
     xd(&["key", "Escape"]);
     until(|| !pill.is_visible(), "Escape dismissed type-ahead pill");
 
-    // 5. GridView rubber-band selection + empty-space click clear.
+    // 5. Exercise the real grid hit regions. Five columns keep the directory
+    // and four named files in one row, with untouched neighbours on both sides.
     WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    grid.set_max_columns(5);
+    grid.set_min_columns(5);
     until(
-        || grid.is_mapped() && visible_label(grid.upcast_ref(), "alpha.txt").is_some(),
-        "GridView mapped",
+        || grid.is_mapped() && visible_label(grid.upcast_ref(), "gamma.txt").is_some(),
+        "five-column GridView mapped",
     );
-    selection.unselect_all();
-    pump_for(80);
-    let (g_start_x, g_start_y) = window_point(&window, &grid, 0.88, 0.72);
-    let g_alpha = visible_label(grid.upcast_ref(), "alpha.txt").unwrap();
-    let (g_end_x, g_end_y) = window_point(&window, &g_alpha, 0.5, 0.5);
-    move_to(g_start_x, g_start_y);
+    pump_for(150);
+    let grid_drag = {
+        let controllers = grid.observe_controllers();
+        (0..controllers.n_items())
+            .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
+            .expect("DragSource on grid")
+    };
+    let tile = |name| {
+        let label = visible_label(grid.upcast_ref(), name).expect("mapped grid filename");
+        let tile = label.parent().expect("filename tile");
+        assert!(tile.has_css_class("jwm-file-tile"));
+        tile
+    };
+    let click_file = |name| {
+        let label = visible_label(grid.upcast_ref(), name).unwrap();
+        let (x, y) = window_point(&window, &label, 0.5, 0.5);
+        move_to(x, y);
+        pump_for(50);
+        xd(&["click", "1"]);
+        until(
+            || selected_names(&selection, &model) == [name],
+            "a normal grid filename click selects exactly that file",
+        );
+    };
+    let blank_point = |from_delta: bool, below_row: bool| {
+        let beta = tile("beta.txt");
+        let delta = tile("delta.txt");
+        let (beta_right, beta_top) = window_point(&window, &beta, 1.0, 0.0);
+        let (delta_left, delta_top) = window_point(&window, &delta, 0.0, 0.0);
+        let (_, beta_bottom) = window_point(&window, &beta, 1.0, 1.0);
+        let (_, grid_bottom) = window_point(&window, &grid, 1.0, 1.0);
+        assert_eq!(beta_top, delta_top, "fixture files must share one grid row");
+        assert!(
+            delta_left - beta_right > 12,
+            "tiles need an actual blank gap"
+        );
+        // Exercise whitespace inside each neighbouring grid cell. Neither
+        // endpoint sits on a column boundary or within the delta tile.
+        let x = if from_delta {
+            delta_left - 5
+        } else {
+            beta_right + 5
+        };
+        let y = if below_row {
+            assert!(
+                grid_bottom > beta_bottom + 40,
+                "blank canvas below the icon row"
+            );
+            beta_bottom + 32
+        } else {
+            (beta_top + beta_bottom) / 2
+        };
+        assert!(x > beta_right && x < delta_left);
+        let alpha = tile("alpha.txt");
+        let (alpha_left, alpha_top) = window_point(&window, &alpha, 0.0, 0.0);
+        assert!(x > alpha_left + 2 && y > alpha_top + 2);
+        ((x, y), (alpha_left + 2, alpha_top + 2))
+    };
+    let drag_blank = |from_delta, below_row| {
+        let ((sx, sy), (ex, ey)) = blank_point(from_delta, below_row);
+        move_to(sx, sy);
+        pump_for(60);
+        xd(&["mousedown", "1"]);
+        pump_for(100);
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            move_to(
+                (sx as f32 + (ex - sx) as f32 * t).round() as i32,
+                (sy as f32 + (ey - sy) as f32 * t).round() as i32,
+            );
+            pump_for(30);
+            assert!(
+                grid_drag.drag().is_none(),
+                "blank-canvas drag must stay a marquee"
+            );
+        }
+        xd(&["mouseup", "1"]);
+        pump_for(120);
+        assert_eq!(
+            selected_names(&selection, &model),
+            ["alpha.txt", "beta.txt"],
+            "untouched directory, neighbouring delta and previous gamma stay unselected",
+        );
+    };
+    let clear_grid = || {
+        let ((x, y), _) = blank_point(true, true);
+        move_to(x, y);
+        pump_for(50);
+        xd(&["click", "1"]);
+        until(
+            || selection.selection().is_empty(),
+            "a blank grid canvas click cleared the exact selection",
+        );
+    };
+
+    clear_grid();
+    drag_blank(false, false);
+    // A click in the unpainted part of a selected slot is a canvas click.
+    let ((gap_x, gap_y), _) = blank_point(false, false);
+    move_to(gap_x, gap_y);
+    xd(&["click", "1"]);
+    pump_for(100);
+    assert!(selection.selection().is_empty());
+    clear_grid();
+    click_file("gamma.txt");
+    drag_blank(true, false);
+    clear_grid();
+    click_file("gamma.txt");
+    drag_blank(true, true);
+
+    // Starting on a selected filename must still create a file drag. Cancel
+    // before release to keep the fixture and all source files in place.
+    let alpha = visible_label(grid.upcast_ref(), "alpha.txt").unwrap();
+    let (ax, ay) = window_point(&window, &alpha, 0.5, 0.5);
+    move_to(ax, ay);
     pump_for(60);
     xd(&["mousedown", "1"]);
     pump_for(120);
-    for step in 1..=8 {
-        let t = step as f32 / 8.0;
-        let mx = (g_start_x as f32 + (g_end_x - g_start_x) as f32 * t).round() as i32;
-        let my = (g_start_y as f32 + (g_end_y - g_start_y) as f32 * t).round() as i32;
-        move_to(mx, my);
-        pump_for(30);
-    }
+    move_to(ax + 28, ay);
+    until(
+        || grid_drag.drag().is_some(),
+        "selected grid filename starts a file drag",
+    );
+    xd(&["key", "Escape"]);
     xd(&["mouseup", "1"]);
     until(
-        || selection.selection().size() >= 2,
-        "GridView rubber-band selected multiple tiles",
+        || grid_drag.drag().is_none(),
+        "Escape cancelled the grid file drag",
     );
-    move_to(g_start_x, g_start_y);
-    pump_for(50);
-    xd(&["click", "1"]);
-    until(
-        || selection.selection().is_empty(),
-        "clicking empty space in GridView cleared selection",
+    assert_eq!(
+        selected_names(&selection, &model),
+        ["alpha.txt", "beta.txt"]
     );
+    assert_eq!(fs::read_dir(&workspace).unwrap().count(), 5);
+    clear_grid();
 
     // 6. Middle-click folder in ListView opens it in a new tab.
     WidgetExt::activate_action(&window, "win.show-list", None).unwrap();
@@ -1580,5 +1690,154 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
     println!(
         "GTK4 X11 round4 pointer evolution acceptance passed: Ctrl+Alt+C copy-item-name, comparison multi-file drag-out to main pane, comparison keyboard shortcuts (Ctrl+A/Shift+A/Shift+M/Shift+C/Alt+C/Alt+Up/Alt+Left), and comparison right-click context menu"
     );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_grid_rubberband_autoscroll_keeps_anchor_and_columns() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("autoscroll");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    for index in 0..400 {
+        fs::write(
+            workspace.join(format!("item-{index:03}.txt")),
+            b"scroll fixture",
+        )
+        .unwrap();
+    }
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(
+        view_preferences::is_idle,
+        "autoscroll view preferences loaded",
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.GridAutoscrollAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app.windows()[0]
+        .clone()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    window.set_default_size(1280, 760);
+    window.present();
+    let grid: gtk::GridView = named(window.upcast_ref(), "jwm-files-grid");
+    let selected = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selected.model().and_downcast::<FileRowModel>().unwrap();
+    WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    grid.set_max_columns(5);
+    grid.set_min_columns(5);
+    until(
+        || {
+            grid.is_mapped()
+                && rows.n_items() == 400
+                && visible_label(grid.upcast_ref(), "item-003.txt").is_some()
+        },
+        "autoscroll grid ready",
+    );
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*autoscroll",
+    ]);
+    let xid = xid.lines().next().unwrap();
+    xd(&["windowsize", xid, "1280", "760"]);
+    xd(&["windowfocus", "--sync", xid]);
+    pump_for(250);
+    let scroll = grid
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let adjustment = scroll.vadjustment();
+    assert!(adjustment.upper() > adjustment.page_size() * 3.0);
+    assert_eq!(adjustment.value(), 0.0);
+    let tile = |index| {
+        visible_label(grid.upcast_ref(), &format!("item-{index:03}.txt"))
+            .unwrap()
+            .parent()
+            .unwrap()
+    };
+    let second = tile(1);
+    let third = tile(2);
+    let fourth = tile(3);
+    let (third_right, row_top) = window_point(&window, &third, 1.0, 0.0);
+    let (fourth_left, _) = window_point(&window, &fourth, 0.0, 0.0);
+    let (_, row_bottom) = window_point(&window, &third, 1.0, 1.0);
+    let (end_x, _) = window_point(&window, &second, 0.0, 0.0);
+    let (_, viewport_top) = window_point(&window, &scroll, 0.0, 0.0);
+    let (_, viewport_bottom) = window_point(&window, &scroll, 1.0, 1.0);
+    assert!(
+        fourth_left - third_right > 12,
+        "start inside real inter-tile whitespace"
+    );
+    let (start_x, start_y) = (fourth_left - 5, (row_top + row_bottom) / 2);
+    let (end_x, end_y) = (end_x + 2, viewport_bottom - 5);
+    let initially_visible_max = descendants(grid.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+        .filter(|label| label.is_mapped())
+        .filter(|label| {
+            let (_, top) = window_point(&window, label, 0.0, 0.0);
+            let (_, bottom) = window_point(&window, label, 1.0, 1.0);
+            top < viewport_bottom && bottom > viewport_top
+        })
+        .filter_map(|label| {
+            label
+                .text()
+                .strip_prefix("item-")
+                .and_then(|text| text.strip_suffix(".txt"))
+                .and_then(|text| text.parse::<u32>().ok())
+        })
+        .max()
+        .expect("initial visible file indices");
+    assert!(initially_visible_max < 399);
+    let move_to = |x: i32, y: i32| {
+        xd(&["mousemove", "--window", xid, &x.to_string(), &y.to_string()]);
+    };
+    selected.unselect_all();
+    move_to(start_x, start_y);
+    pump_for(60);
+    xd(&["mousedown", "1"]);
+    pump_for(100);
+    for step in 1..=12 {
+        let t = step as f32 / 12.0;
+        move_to(
+            (start_x as f32 + (end_x - start_x) as f32 * t).round() as i32,
+            (start_y as f32 + (end_y - start_y) as f32 * t).round() as i32,
+        );
+        pump_for(30);
+    }
+    // No wheel or synthetic adjustment changes. Keep the physical pointer at
+    // the viewport edge while GTK's native drag autoscroll advances the view.
+    until(
+        || adjustment.value() >= adjustment.page_size(),
+        "native edge autoscroll covered at least one page",
+    );
+    xd(&["mouseup", "1"]);
+    pump_for(100);
+    let positions: Vec<_> = selection::positions(&selected.selection()).collect();
+    assert!(
+        positions.contains(&1) && positions.contains(&2),
+        "first-row anchor preserved: {positions:?}"
+    );
+    assert!(positions.iter().any(|&pos| pos > initially_visible_max + 5));
+    assert!(
+        positions.iter().all(|pos| matches!(pos % 5, 1 | 2)),
+        "marquee may select only columns two and three, got {positions:?}"
+    );
+    assert_eq!(rows.n_items(), 400);
     window.close();
 }

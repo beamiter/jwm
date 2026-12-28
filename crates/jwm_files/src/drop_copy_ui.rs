@@ -515,10 +515,11 @@ fn install_view_source(
             activate.set(false);
             empty_press.set(None);
             // Ctrl+Drag / Shift+Drag always belong to rubber-band selection.
-            if source
-                .current_event_state()
-                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-            {
+            if source.current_event().is_some_and(|event| {
+                event
+                    .modifier_state()
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            }) {
                 pressed_selection.borrow_mut().take();
                 return None;
             }
@@ -574,39 +575,41 @@ fn install_view_source(
             hit.clone(),
         );
         move |click, count, x, y| {
-            let modifiers = click.current_event_state();
+            let modified = click
+                .current_event_state()
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
             if let Some((index, bound, selection, _)) = hit(x, y) {
                 empty_press.set(None);
                 // Record selection before GTK's item click handler mutates it.
                 let selected_now = selection.is_selected(index);
                 was_selected.set(selected_now);
                 let current = selection.selection();
-                if count == 1
-                    && selected_now
-                    && current.size() > 1
-                    && !modifiers
-                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-                {
+                if count == 1 && selected_now && current.size() > 1 && !modified {
                     pressed_selection.replace(Some(current.copy()));
                 } else {
                     pressed_selection.replace(None);
                 }
-                let double_click = count == 2
-                    && pressed.upgrade().as_ref() == Some(&bound)
-                    && !modifiers.intersects(
-                        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
-                    );
-                pressed.set(Some(&bound));
+                let double_click =
+                    count == 2 && pressed.upgrade().as_ref() == Some(&bound) && !modified;
+                // A deferred DragSource::prepare can run without a current
+                // GDK event. Never arm file dragging on a selection modifier.
+                pressed.set((!modified).then_some(&bound));
                 activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
             } else {
                 was_selected.set(false);
                 pressed_selection.replace(None);
                 pressed.set(None);
                 activate.set(false);
-                if count == 1
-                    && !modifiers
-                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                // GTK normally opens a grid cell on the second press, even
+                // if the pointer is outside the smaller painted file tile.
+                if count >= 2
+                    && click
+                        .widget()
+                        .is_some_and(|view| view.is::<gtk::GridView>())
                 {
+                    click.set_state(gtk::EventSequenceState::Claimed);
+                }
+                if count == 1 && !modified {
                     empty_press.set(Some((x, y)));
                 } else {
                     empty_press.set(None);
@@ -735,10 +738,11 @@ pub(super) fn install_pane_drag_source(
         move |source, x, y| {
             activate.set(false);
             empty_press.set(None);
-            if source
-                .current_event_state()
-                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-            {
+            if source.current_event().is_some_and(|event| {
+                event
+                    .modifier_state()
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            }) {
                 pressed_selection.borrow_mut().take();
                 return None;
             }
@@ -789,38 +793,31 @@ pub(super) fn install_pane_drag_source(
             hit.clone(),
         );
         move |click, count, x, y| {
-            let modifiers = click.current_event_state();
+            let modified = click
+                .current_event_state()
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
             if let Some((index, bound, selection, _)) = hit(x, y) {
                 empty_press.set(None);
                 let selected_now = selection.is_selected(index);
                 was_selected.set(selected_now);
                 let current = selection.selection();
-                if count == 1
-                    && selected_now
-                    && current.size() > 1
-                    && !modifiers
-                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-                {
+                if count == 1 && selected_now && current.size() > 1 && !modified {
                     pressed_selection.replace(Some(current.copy()));
                 } else {
                     pressed_selection.replace(None);
                 }
-                let double_click = count == 2
-                    && pressed.upgrade().as_ref() == Some(&bound)
-                    && !modifiers.intersects(
-                        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
-                    );
-                pressed.set(Some(&bound));
+                let double_click =
+                    count == 2 && pressed.upgrade().as_ref() == Some(&bound) && !modified;
+                // A deferred DragSource::prepare can run without a current
+                // GDK event. Never arm file dragging on a selection modifier.
+                pressed.set((!modified).then_some(&bound));
                 activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
             } else {
                 was_selected.set(false);
                 pressed_selection.replace(None);
                 pressed.set(None);
                 activate.set(false);
-                if count == 1
-                    && !modifiers
-                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-                {
+                if count == 1 && !modified {
                     empty_press.set(Some((x, y)));
                 } else {
                     empty_press.set(None);
@@ -899,6 +896,29 @@ impl FolderRowTargets {
     pub(super) fn at(&self, list: &gtk::Widget, x: f64, y: f64) -> Option<gtk::ListItem> {
         let hit = list.pick(x, y, gtk::PickFlags::DEFAULT)?;
         self.row_ancestor(list, &hit)
+    }
+
+    /// Visit allocated items without realizing the directory's offscreen rows.
+    pub(super) fn visit_mapped(
+        &self,
+        view: &gtk::Widget,
+        mut visit: impl FnMut(u32, gtk::graphene::Rect),
+    ) {
+        for item in self
+            .rows
+            .borrow()
+            .values()
+            .filter_map(glib::WeakRef::upgrade)
+        {
+            if item.position() != gtk::INVALID_LIST_POSITION
+                && let Some(child) = item.child()
+                && child.is_mapped()
+                && child.is_ancestor(view)
+                && let Some(bounds) = child.compute_bounds(view)
+            {
+                visit(item.position(), bounds);
+            }
+        }
     }
 
     // Keep coordinate hit testing identical for drag-and-drop: only the picked
