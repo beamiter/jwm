@@ -196,6 +196,23 @@ def run_case(binary, backend, work, children):
                          for w in query("get_windows")), instance)
     wait(lambda: len(tabs()) == 7, "launcher candidates")
     targets = {w["instance"]: w["id"] for w in query("get_windows")}
+    # Copying a selection must keep editing. With no selection, copy the
+    # live window title without switching to the matched application.
+    previous = selected()
+    search = "/instance:personal" if previous != targets["personal"] else "/instance:workbox"
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "launcher title copy")
+    xdo("type", "--clearmodifiers", "--delay", 30, search)
+    xdo("key", "ctrl+a", "ctrl+c")
+
+    def copied(text):
+        entries = query("get_clipboard")["entries"]
+        return entries and entries[0]["preview"] == text
+
+    wait(lambda: panel() == "launcher" and copied(search), "copy selected query")
+    xdo("key", "ctrl+End", "ctrl+c")
+    wait(lambda: not panel() and copied("Sales Report"), "copy window title")
+    require(selected() == previous, "copying the window title moved focus")
     for text, target in [
         ("windows: class:xmessage title:report instance:work", "workbox"),
         ("/screen:current tag:1 is:visible class:xmessage instance:personal", "personal"),

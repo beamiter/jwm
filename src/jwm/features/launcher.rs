@@ -2109,6 +2109,80 @@ pub(super) fn mixed_window_score_changed(
 }
 
 impl crate::jwm::Jwm {
+    /// Copy a query selection or the original title of the current live
+    /// window result. No reveal, restore, launch or usage update belongs here.
+    pub(crate) fn copy_launcher_window_title(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+    ) {
+        if !self.features.system_ui.is_launcher()
+            || backend.compositor_session_locked()
+            || self
+                .state
+                .sel_mon
+                .is_some_and(|key| self.monitor_key_is_locked(key))
+        {
+            return;
+        }
+        if self.system_ui_dirty {
+            self.sync_system_ui(backend);
+            return;
+        }
+        let selection = self
+            .features
+            .system_ui
+            .selected_search_text(self.system_ui_query_replace)
+            .map(str::to_owned);
+        let selecting_text = selection.is_some();
+        let text = if let Some(selection) = selection {
+            selection
+        } else {
+            let Some((window, key)) = self.features.system_ui.launcher_copy_title_target() else {
+                return;
+            };
+            let win = crate::backend::common_define::WindowId::from_raw(window);
+            if self.wintoclient(win) != Some(key)
+                || self.client_is_on_locked_monitor(key)
+                || !self.refresh_launcher_window_location(key)
+            {
+                return;
+            }
+            if self.system_ui_dirty
+                || self.features.system_ui.launcher_copy_title_target() != Some((window, key))
+            {
+                self.sync_system_ui(backend);
+                return;
+            }
+            let Some(client) = self.state.clients.get(key) else {
+                return;
+            };
+            client.name.clone()
+        };
+        if backend.set_clipboard_text(&text) {
+            self.record_clipboard(&text);
+            if !selecting_text {
+                self.close_system_ui(backend);
+                self.push_system_toast(
+                    backend,
+                    crate::backend::api::ToastNotification {
+                        title: "Window title copied".into(),
+                        timeout_ms: 1800,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else {
+            self.push_system_toast(
+                backend,
+                crate::backend::api::ToastNotification {
+                    title: "Could not copy text".into(),
+                    timeout_ms: 1800,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
     /// Flatten the open windows for the launcher, most-recently-focused first
     /// on the monitor the user is looking at.
     ///

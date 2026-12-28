@@ -1521,6 +1521,20 @@ impl Jwm {
                 parts.hint.insert_str(0, crate::backend::api::MoveDirection::hint(shortcuts));
                 crate::backend::api::PinControls { moves, shortcuts }
             });
+            if self.features.system_ui.is_launcher()
+                && !bound(keys::KEY_c, Mods::CONTROL)
+                && !backend.compositor_session_locked()
+                && !self.state.sel_mon.is_some_and(|key| self.monitor_key_is_locked(key))
+            {
+                if self.features.system_ui.selected_search_text(self.system_ui_query_replace).is_some() {
+                    parts.hint.insert_str(0, "Ctrl+C copy selection    ");
+                } else if self.features.system_ui.launcher_copy_title_target().is_some_and(|(id, key)| {
+                    self.wintoclient(WindowId::from_raw(id)) == Some(key)
+                        && !self.client_is_on_locked_monitor(key)
+                }) {
+                    parts.hint.insert_str(0, "Ctrl+C copy title    ");
+                }
+            }
             if self.features.system_ui.is_notification_center()
                 && self.features.system_ui.notice_clear_pending().is_none()
                 && !bound(keys::KEY_c, Mods::CONTROL)
@@ -5120,6 +5134,15 @@ impl Jwm {
             {
                 if !repeat {
                     self.copy_selected_notification(backend);
+                }
+                return Ok(());
+            }
+            if self.features.system_ui.is_launcher()
+                && keysym == keys::KEY_c
+                && clean_state == Mods::CONTROL
+            {
+                if !repeat {
+                    self.copy_launcher_window_title(backend);
                 }
                 return Ok(());
             }
@@ -12266,6 +12289,197 @@ mod tests {
             indexing: false,
             restore_targets: None,
         }
+    }
+
+    fn launcher_copy_fixture() -> (
+        Jwm,
+        ConfigureReplyBackend,
+        RepeatDispatchKeys,
+        [crate::core::models::ClientKey; 2],
+        String,
+    ) {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.accept_clipboard_text = true;
+        let mon = jwm.state.sel_mon.unwrap();
+        let browser =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(100), mon, 0, false);
+        let target =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(101), mon, 0, false);
+        let title = format!("/home/me/{}/Report Cafe\u{301}.txt", "项目资料/".repeat(15));
+        jwm.state.clients[browser].name = "Browser".into();
+        jwm.state.clients[target].name = title.clone();
+        jwm.state.clients[target].state.is_hidden = true;
+        jwm.focus(&mut backend, Some(browser)).unwrap();
+        let snapshot = jwm.launcher_window_snapshot();
+        jwm.features.system_ui = repeat_test_launcher();
+        if let crate::jwm::features::SystemUiState::Launcher { windows, .. } =
+            &mut jwm.features.system_ui
+        {
+            *windows = snapshot;
+        }
+        for ch in "/title:report".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        jwm.sync_system_ui(&mut backend);
+        (jwm, backend, input, [browser, target], title)
+    }
+
+    #[test]
+    fn launcher_copy_title_copies_full_original_without_restoring_or_focusing() {
+        let (mut jwm, mut backend, input, [browser, target], title) = launcher_copy_fixture();
+        assert!(!jwm.features.system_ui.overlay_parts().items[0].contains(&title));
+        assert!(
+            backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+C copy title")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            true,
+        );
+        assert!(backend.clipboard_text_attempts.is_empty());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts, [title.as_str()]);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.get_selected_client_key(), Some(browser));
+        assert!(jwm.state.clients[target].state.is_hidden);
+        assert!(
+            matches!(jwm.features.clipboard.get(0), Some(crate::jwm::features::ClipboardEntry::Text { text, .. }) if text == &title)
+        );
+    }
+
+    #[test]
+    fn launcher_copy_title_rejects_reused_ids_unseen_titles_and_locked_views() {
+        let (mut jwm, mut backend, input, [browser, target], _) = launcher_copy_fixture();
+        backend.session_locked = true;
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        backend.session_locked = false;
+        let mon = jwm.state.sel_mon.unwrap();
+        let number = jwm.state.monitors[mon].num;
+        jwm.features.monitor_lock.lock(number, (0, 0, 800, 600));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        jwm.features.monitor_lock.unlock(number);
+        jwm.state.clients[target].name = "Different private document".into();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(jwm.features.system_ui.selected_window().is_none());
+        assert!(backend.clipboard_text_attempts.is_empty());
+        assert_eq!(jwm.get_selected_client_key(), Some(browser));
+
+        let (mut jwm, mut backend, input, [browser, target], _) = launcher_copy_fixture();
+        let mon = jwm.state.sel_mon.unwrap();
+        jwm.state.clients.remove(target);
+        let replacement =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(101), mon, 0, false);
+        jwm.state.clients[replacement].name = "Report replacement".into();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(backend.clipboard_text_attempts.is_empty());
+        assert!(jwm.features.system_ui.is_launcher());
+        assert_eq!(jwm.get_selected_client_key(), Some(browser));
+    }
+
+    #[test]
+    fn launcher_copy_title_keeps_selected_query_failure_and_user_binding_semantics() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input, [browser, target], _) = launcher_copy_fixture();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_a,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.clipboard_text_attempts, ["/title:report"]);
+        assert!(jwm.features.system_ui.is_launcher());
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/title:report"));
+        assert_eq!(jwm.get_selected_client_key(), Some(browser));
+        assert!(jwm.state.clients[target].state.is_hidden);
+
+        let (mut jwm, mut backend, input, _, _) = launcher_copy_fixture();
+        backend.accept_clipboard_text = false;
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(jwm.features.system_ui.is_launcher());
+        assert!(jwm.features.clipboard.is_empty());
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_c,
+            Some(Jwm::app_launcher),
+            WMArgEnum::Int(0),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+C copy")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(backend.clipboard_text_attempts.len(), 1);
     }
 
     #[test]

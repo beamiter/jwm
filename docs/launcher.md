@@ -42,6 +42,20 @@ the launcher sorts by launch history, then puts desktop entries ahead of
 PATH commands at the same history score. Typing searches the complete
 catalog, and `apps:` lists both sources.
 
+Highlight a window result and press **Ctrl+C** to copy its full original
+title, including a long document path shortened in the row. This closes the
+launcher after a successful copy and leaves focus, workspaces and minimized
+windows unchanged. It does not launch an application or change launch history.
+Titles above the clipboard's 256 KiB text limit are unavailable for copying.
+
+Selected text in the search field takes priority. **Ctrl+C** copies that
+original text and keeps the field open for editing. With no selected text,
+application rows, commands, calculations and restore previews keep their
+existing controls. A changed window result is refreshed before copying, and
+an unavailable window cannot supply a title. A failed clipboard write keeps
+the launcher open. Custom panel and screenshot bindings for **Ctrl+C** keep
+priority.
+
 ## Edit a search
 
 Search and command input accept up to 256 Unicode code points. Press

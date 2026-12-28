@@ -859,6 +859,25 @@ impl SystemUiState {
         self.scoped_query().map(|(scope, _)| scope)
     }
 
+    pub(crate) fn launcher_copy_title_target(
+        &self,
+    ) -> Option<(u64, crate::core::models::ClientKey)> {
+        if !matches!(
+            self,
+            Self::Launcher {
+                inline: None,
+                restore_targets: None,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let entry = self.selected_window_entry()?;
+        (entry.title.len() <= crate::jwm::features::clipboard::MAX_TEXT_BYTES
+            && !entry.title.trim().is_empty())
+        .then_some((entry.id, entry.client_key?))
+    }
+
     pub(crate) fn set_launcher_scope(&mut self, target: LauncherScope) -> bool {
         let Some((current, rest)) = self.scoped_query() else {
             return false;
