@@ -1615,6 +1615,39 @@ mod tests {
     }
 
     #[test]
+    fn toggling_an_inactive_tag_refreshes_the_open_launcher_without_rearming_enter() {
+        use crate::jwm::features::SystemUiState;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        let client = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[client].name = "Shared notes".into();
+        jwm.state.clients[client].state.tags = 1 | 2;
+        jwm.focus(&mut backend, Some(client)).unwrap();
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        for ch in "/is:multitag".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(41));
+
+        // The window remains visible and focused when only tag 2 changes.
+        jwm.toggletag(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(client));
+        assert!(jwm.features.system_ui.overlay_parts().items[0].contains("No matching windows"));
+        assert_eq!(jwm.features.system_ui.selected_window(), None);
+        jwm.toggletag(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        let restored = jwm.features.system_ui.overlay_parts();
+        assert_eq!(restored.items.len(), 1);
+        assert!(restored.items[0].contains("Shared notes"));
+        assert_eq!(restored.selected, None);
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(41));
+    }
+
+    #[test]
     fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
         use crate::backend::common_define::Mods;
 

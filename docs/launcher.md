@@ -945,6 +945,10 @@ includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
 An empty value, including a trailing comma, leaves no window to activate.
 
+Changing a window's workspace assignments updates open search results.
+If the highlighted window leaves the results, use the arrow keys to choose
+a window before pressing `Enter`, even if the original window returns.
+
 Use `/class:editor -is:focused` to find other editors without including
 the window you are using. `/is:focused,urgent` includes both the focused
 window and any urgent windows. With no focused window, `is:focused` alone
