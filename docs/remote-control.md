@@ -113,6 +113,12 @@ removed before streaming. Its replacement Stop button leaves keyboard
 focus with the application. Paste a one-time invitation with **Ctrl+V**
 in the hub using the local clipboard.
 
+On a scaled output the hub, sharing dialogs and Stop button use the
+surface's preferred scale for text and icons. Controls and pointer events
+stay in logical coordinates. This works at fractional scales with
+`wp_fractional_scale_v1` and `wp_viewporter`. When either is unavailable,
+the same controls use a 1× buffer.
+
 - The host defaults to viewing only. Input, clipboard or sound prompts the
   local user to press **Ctrl+Shift+F12** on the physical keyboard within
   30 seconds. **Esc** declines. Press **Ctrl+Shift+F12** again to stop.

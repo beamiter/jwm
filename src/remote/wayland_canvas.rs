@@ -3,7 +3,7 @@
 //! starts. The separate stop strip never requests keyboard ownership.
 use super::{
     RemoteResult,
-    canvas::{Canvas, Event, Layout, Role, Window},
+    canvas::{Canvas, Event, Layout, PaintScale, Role, Window},
     wayland_capture::PROTOCOL_TIMEOUT,
     wayland_io::{allocate_shm, buffer_layout, local_connection, pump_wayland, read_keymap},
 };
@@ -19,6 +19,13 @@ use wayland_client::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard as kb, wl_pointer as ptr, wl_registry,
         wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
@@ -67,8 +74,9 @@ impl CanvasBuffers {
     where
         D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
     {
-        let size = (u16::try_from(canvas.width)?, u16::try_from(canvas.height)?);
-        let mut pixels = Zeroizing::new(Vec::with_capacity(canvas.width * canvas.height * 4));
+        let (width, height) = canvas.pixel_size();
+        let size = (u16::try_from(width)?, u16::try_from(height)?);
+        let mut pixels = Zeroizing::new(Vec::with_capacity(width * height * 4));
         for &[r, g, b] in canvas.pixels.as_chunks::<3>().0 {
             pixels.extend_from_slice(&u32::from_be_bytes([0xff, r, g, b]).to_ne_bytes());
         }
@@ -125,6 +133,8 @@ impl CanvasBuffers {
 struct Panel {
     surface: wl_surface::WlSurface,
     role: ZwlrLayerSurfaceV1,
+    sizing: Option<(WpFractionalScaleV1, WpViewport)>,
+    scale: PaintScale,
     configured: Option<(u32, u32)>,
     buffers: CanvasBuffers,
 }
@@ -132,6 +142,8 @@ struct Panel {
 #[derive(Default)]
 struct State {
     compositor: Option<wl_compositor::WlCompositor>,
+    scales: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
     shell: Option<ZwlrLayerShellV1>,
     shm: Option<wl_shm::WlShm>,
     panel: Option<Panel>,
@@ -301,10 +313,25 @@ impl Surface {
         }
         role.set_exclusive_zone(0);
         role.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Ask about this surface, not the first output in the registry.
+        // A remapped stop strip may be on another monitor. Without both
+        // protocols the buffer and the layer keep the original 1:1 layout.
+        let sizing = s
+            .scales
+            .as_ref()
+            .zip(s.viewporter.as_ref())
+            .map(|(scales, viewporter)| {
+                (
+                    scales.get_fractional_scale(&surface, &qh, ()),
+                    viewporter.get_viewport(&surface, &qh, ()),
+                )
+            });
         surface.commit();
         s.panel = Some(Panel {
             surface,
             role,
+            sizing,
+            scale: PaintScale::ONE,
             configured: None,
             buffers: CanvasBuffers::default(),
         });
@@ -350,6 +377,10 @@ impl Surface {
 
     fn unmap(&mut self) {
         if let Some(panel) = self.state.panel.take() {
+            if let Some((scale, viewport)) = panel.sizing {
+                scale.destroy();
+                viewport.destroy();
+            }
             panel.role.destroy();
             panel.surface.destroy();
         }
@@ -369,6 +400,21 @@ impl Drop for Surface {
 }
 
 impl Window for Surface {
+    fn canvas<'a>(
+        &self,
+        width: usize,
+        height: usize,
+        color: [f32; 4],
+        font: &'a str,
+    ) -> Canvas<'a> {
+        let scale = self
+            .state
+            .panel
+            .as_ref()
+            .map_or(PaintScale::ONE, |panel| panel.scale);
+        Canvas::scaled(width, height, color, font, scale)
+    }
+
     fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>> {
         let now = Instant::now();
         let timeout = timeout_ms.map(|ms| now + Duration::from_millis(u64::from(ms.max(1))));
@@ -410,6 +456,9 @@ impl Window for Surface {
         }
         self.wait(|s| s.panel.as_ref().unwrap().buffers.available())?;
         let panel = self.state.panel.as_mut().unwrap();
+        if let Some((_, viewport)) = &panel.sizing {
+            viewport.set_destination(self.size.0.into(), self.size.1.into());
+        }
         panel.buffers.present(
             canvas,
             &panel.surface,
@@ -445,6 +494,33 @@ wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore ZwlrLayerShellV1);
+wayland_client::delegate_noop!(State: ignore WpFractionalScaleManagerV1);
+wayland_client::delegate_noop!(State: ignore WpViewporter);
+wayland_client::delegate_noop!(State: ignore WpViewport);
+
+impl Dispatch<WpFractionalScaleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        object: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && let Some(panel) = &mut state.panel
+            && panel.sizing.as_ref().is_some_and(|(id, _)| id == object)
+        {
+            let scale = PaintScale::from_120ths(scale);
+            if panel.scale != scale {
+                panel.scale = scale;
+                if panel.configured.is_some() {
+                    state.emit(Event::Redraw);
+                }
+            }
+        }
+    }
+}
 
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
@@ -478,6 +554,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.compositor = Some(registry.bind(name, 4, qh, ()))
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "wp_fractional_scale_manager_v1" => {
+                    state.scales = Some(registry.bind(name, 1, qh, ()))
+                }
+                "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_layer_shell_v1" if version >= 2 => {
                     state.shell = Some(registry.bind(name, version.min(4), qh, ()))
                 }

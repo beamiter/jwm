@@ -494,7 +494,7 @@ impl PhoneWindow {
         let d = &self.dialog;
         let (w, h) = (d.width, d.height);
         let p = d.palette;
-        let mut canvas = Canvas::new(w, h, p.panel, &self.dialog.font);
+        let mut canvas = self.dialog.surface.canvas(w, h, p.panel, &self.dialog.font);
         canvas.rect(0, 0, w, 4, p.accent);
         let mode = format!("{} · {}", self.network, self.permission);
         if let Some(invitation) = &self.invitation {

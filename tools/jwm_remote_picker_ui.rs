@@ -645,7 +645,9 @@ impl<'a> Dialog<'a> {
     }
 
     fn draw(&mut self, qualities: &[StreamQuality]) -> RemoteResult<()> {
-        let mut canvas = Canvas::new(self.width, self.height, self.palette.panel, &self.font);
+        let mut canvas =
+            self.surface
+                .canvas(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
         let left = if self.hub.is_some() && self.width < 600 {
             12

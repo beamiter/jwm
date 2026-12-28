@@ -22,33 +22,33 @@ wait_log /relay.log 'relay listening on ' "$relaypid"
 XDG_CONFIG_HOME="$testdir" jwm-remote pick >/hub.log 2>&1 &
 hub=$!
 wait_for_dialog "$hub"
-sleep .45
-step remote_setup
-step key_ret
-sleep 1
+# Each choice opens a new exclusive layer. Wait for keyboard focus on
+# that layer before sending the next shortcut, including after a toggle.
+next_dialog() {
+    : > /remote-events
+    step "$1"
+    wait_for_dialog "$hub"
+}
+next_dialog remote_setup
+next_dialog key_ret
 # Share one session, Customize, input, all file copies, both ways.
 step key_down
-step key_ret
-sleep .4
+next_dialog key_ret
 step key_end
-step key_ret
-sleep .4
-step key_ret
+next_dialog key_ret
+next_dialog key_ret
 step key_down
-step key_ret
-sleep .4
+next_dialog key_ret
 step key_end
-step key_ret
-sleep .4
+next_dialog key_ret
 step key_end
-step key_ret
-sleep .4
+next_dialog key_ret
 step key_end
-step key_ret
+next_dialog key_ret
 sleep .5
 step sharing_choose
 step remote_choose_whole
-step client_click
+next_dialog client_click
 sleep .5
 step sharing_review
 step key_tab
