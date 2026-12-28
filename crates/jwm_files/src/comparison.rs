@@ -1308,31 +1308,16 @@ fn browse_widgets(
                 }
                 menu.append_section(None, &sel_sec);
 
-                if let Some(old) = active_menu.borrow_mut().take() {
-                    old.unparent();
-                }
-                let popover = jwm_content_ui::menu::from_model(Some(&menu));
-                popover.set_widget_name("jwm-files-comparison-menu");
-                popover.set_parent(&list_widget);
+                let popover = crate::row_context::context_popup(
+                    list_widget.upcast_ref(),
+                    &active_menu,
+                    "jwm-files-comparison-menu",
+                    "comp",
+                );
                 popover.set_has_arrow(false);
                 popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 popover.insert_action_group("comp", Some(&group));
-                let active_menu_closed = active_menu.clone();
-                popover.connect_closed(move |p| {
-                    let weak = p.downgrade();
-                    let active_menu = active_menu_closed.clone();
-                    glib::idle_add_local_once(move || {
-                        if let Some(p) = weak.upgrade() {
-                            if active_menu.borrow().as_ref() == Some(&p) {
-                                active_menu.borrow_mut().take();
-                            }
-                            if p.parent().is_some() {
-                                p.unparent();
-                            }
-                        }
-                    });
-                });
-                active_menu.replace(Some(popover.clone()));
+                popover.set_menu_model(Some(&menu));
                 popover.popup();
             }
         });

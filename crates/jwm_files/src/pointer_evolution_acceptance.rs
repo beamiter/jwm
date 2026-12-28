@@ -1655,6 +1655,13 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
     );
     assert_eq!(fs::read(workspace.join("doc.md")).unwrap(), b"doc payload");
 
+    until(
+        || menu.menu_model().is_none(),
+        "closed menu released its previous model",
+    );
+    assert_eq!(menu.parent().as_ref(), Some(comp_list.upcast_ref()));
+    assert!(menu.activate_action("comp.copy-to-main", None).is_err());
+
     let tab_bar: gtk::Box = named(window.upcast_ref(), "jwm-files-tab-bar");
     let tab_count = || {
         descendants(tab_bar.upcast_ref())
@@ -1672,7 +1679,7 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
         || comp_menu().is_some(),
         "comparison row context menu opened for 00-child-dir",
     );
-    let menu = comp_menu().unwrap();
+    assert_eq!(comp_menu().as_ref(), Some(&menu), "reuse the native popup");
     assert!(menu.activate_action("comp.open-in-tab", None).is_ok());
     menu.popdown();
     until(

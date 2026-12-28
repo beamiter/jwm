@@ -12,24 +12,39 @@ use std::{
 };
 
 fn clear(popup: &gtk::PopoverMenu) {
+    clear_group(popup, "row");
+}
+
+fn clear_group(popup: &gtk::PopoverMenu, group: &str) {
     popup.set_menu_model(None::<&gio::Menu>);
-    popup.insert_action_group("row", None::<&gio::SimpleActionGroup>);
+    popup.insert_action_group(group, None::<&gio::SimpleActionGroup>);
 }
 
 fn popup_for(child: &gtk::Widget, current: &RefCell<Option<gtk::PopoverMenu>>) -> gtk::PopoverMenu {
+    context_popup(child, current, "jwm-files-row-menu", "row")
+}
+
+/// Keep one native surface parented until the owner is destroyed. GTK can
+/// still request pointer motion on the closed surface during the next layout.
+pub(super) fn context_popup(
+    child: &gtk::Widget,
+    current: &RefCell<Option<gtk::PopoverMenu>>,
+    name: &str,
+    group: &'static str,
+) -> gtk::PopoverMenu {
     if let Some(popup) = current.borrow().as_ref() {
         return popup.clone();
     }
     let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
     popup.set_parent(child);
-    popup.set_widget_name("jwm-files-row-menu");
-    popup.connect_closed(|popup| {
+    popup.set_widget_name(name);
+    popup.connect_closed(move |popup| {
         let weak = popup.downgrade();
         glib::idle_add_local_once(move || {
             if let Some(popup) = weak.upgrade()
                 && !popup.is_visible()
             {
-                clear(&popup);
+                clear_group(&popup, group);
             }
         });
     });

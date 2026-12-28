@@ -399,6 +399,13 @@ fn install_source(
                     native,
                 ]))
             });
+            // End the list's competing rubberband while the press event is
+            // still available. GtkDragSource resets controllers before
+            // drag-begin, which is too late for GTK 4.6 to finish the band.
+            // A gutter press or a rejected offer must still allow selection.
+            if content.is_some() {
+                source.set_state(gtk::EventSequenceState::Claimed);
+            }
             prepared.replace(pending);
             content
         }
