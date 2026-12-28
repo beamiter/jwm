@@ -174,9 +174,10 @@ fn actual_firefox_remote_address_tabs_and_wheel() {
     let profile = directory.0.join("firefox");
     std::fs::create_dir(&profile).unwrap();
     let site = TestSite::new();
-    // Route background HTTP(S) traffic to our loopback server, which refuses
-    // proxy requests. The
-    // intentionally local test site remains reachable with normal HTTP.
+    // Keep the disposable profile on its one blank tab. Distribution
+    // welcome and upgrade tabs can otherwise take focus from the first
+    // address we type. Refuse background HTTP(S) at the loopback proxy
+    // while leaving the local test site reachable.
     let mut preferences = File::create(profile.join("user.js")).unwrap();
     preferences
         .write_all(
@@ -190,6 +191,12 @@ user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage", "about:blank");
 user_pref("browser.startup.page", 0);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("startup.homepage_welcome_url", "about:blank");
+user_pref("startup.homepage_welcome_url.additional", "");
+user_pref("startup.homepage_override_url", "");
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("browser.newtabpage.enabled", false);
 user_pref("browser.urlbar.suggest.searches", false);
 user_pref("browser.urlbar.quicksuggest.enabled", false);
