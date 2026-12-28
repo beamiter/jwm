@@ -25,6 +25,7 @@ use crate::config::CONFIG;
 use measure::Metric;
 pub use selection::ClipboardSelection;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -784,6 +785,7 @@ enum ClipboardField {
     Cleanable,
     Multiline,
     Duplicates,
+    Text(String, Option<String>),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -799,6 +801,10 @@ impl ClipboardCondition {
         // text, an unknown field or a second dash stays in the phrase.
         let stripped = word.strip_prefix(['-', '－']);
         let field = match stripped.unwrap_or(word).split_once([':', '：'])? {
+            ("text" | "文本", "") => ClipboardField::Invalid,
+            ("text" | "文本", value) => {
+                ClipboardField::Text(value.to_owned(), decomposed_phrase(value))
+            }
             ("is" | "状态", "pinned" | "置顶") => Pinned(true),
             ("is" | "状态", "unpinned" | "未置顶") => Pinned(false),
             ("is" | "状态", "marked" | "已标记") => ClipboardField::Marked(true),
@@ -872,6 +878,7 @@ impl ClipboardCondition {
             ClipboardField::Duplicates => copy.text_actions().is_some_and(|preview| {
                 matches!(preview.actions[2], Some((ClipboardAction::UniqueLines, _)))
             }),
+            ClipboardField::Text(..) => unreachable!("text conditions share one row search"),
         };
         found != self.excluded
     }
@@ -927,6 +934,7 @@ impl ClipboardQuery {
                 | ClipboardField::Duplicates
                 | ClipboardField::Host(_)
                 | ClipboardField::Cleanable
+                | ClipboardField::Text(..)
                 | ClipboardField::Invalid,
             ) => return None,
         };
@@ -987,7 +995,12 @@ impl ClipboardQuery {
         }
         // Repeating a field, including in another language, must not
         // multiply scans of large copies.
-        fields.sort_unstable();
+        fields.sort_unstable_by(|left, right| match (&left.field, &right.field) {
+            (ClipboardField::Text(a, _), ClipboardField::Text(b, _)) => {
+                b.len().cmp(&a.len()).then_with(|| left.cmp(right))
+            }
+            _ => left.cmp(right),
+        });
         fields.dedup();
         Self::from_parts(fields, words.join(" "))
     }
@@ -1015,24 +1028,44 @@ impl ClipboardQuery {
     ) -> Option<ClipboardRow> {
         let entry = &copy.payload;
         let pinned = copy.pinned;
-        if !self
-            .fields
-            .iter()
-            .all(|condition| condition.matches(copy, index, marks))
-        {
-            return None;
+        let search = match entry {
+            ClipboardEntry::Text { text, .. } => Some(SearchText::new(&copy.search, text)),
+            ClipboardEntry::Png { .. } => None,
+        };
+        let mut text_hit = None;
+        for condition in &self.fields {
+            if let ClipboardField::Text(needle, decomposed) = &condition.field {
+                let hit = search
+                    .as_ref()
+                    .and_then(|search| search.find(needle, decomposed.as_deref()));
+                if hit.is_some() == condition.excluded {
+                    return None;
+                }
+                if !condition.excluded && text_hit.is_none() {
+                    text_hit = hit.map(|at| (at, needle.as_str()));
+                }
+            } else if !condition.matches(copy, index, marks) {
+                return None;
+            }
         }
         let mut detail_start = 0;
         let excerpt = match entry {
-            _ if self.phrase.is_empty() => None,
+            _ if self.phrase.is_empty() && text_hit.is_none() => None,
             ClipboardEntry::Text { text, .. } => {
-                let hit = copy
-                    .search
-                    .find(text, &self.phrase, self.decomposed.as_deref())?;
+                let (hit, needle) = if self.phrase.is_empty() {
+                    text_hit?
+                } else {
+                    (
+                        search
+                            .as_ref()?
+                            .find(&self.phrase, self.decomposed.as_deref())?,
+                        self.phrase.as_str(),
+                    )
+                };
                 // A match can be thousands of lines into a copy. Show its
                 // own line with a little preceding context, even on a short card.
                 detail_start = excerpt_start(text, hit, 24, true);
-                Some(matched_preview(text, hit, &self.phrase))
+                Some(matched_preview(text, hit, needle))
             }
             ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
             _ => return None,
@@ -1214,23 +1247,50 @@ impl SearchFacts {
     }
 
     fn find(&self, text: &str, needle: &str, decomposed: Option<&str>) -> Option<usize> {
+        SearchText::new(self, text).find(needle, decomposed)
+    }
+}
+
+/// Lowercase and NFC buffers belong to a single row evaluation. Multiple
+/// text conditions reuse them, and no extra payload survives the query.
+struct SearchText<'a> {
+    facts: &'a SearchFacts,
+    text: &'a str,
+    lower: OnceCell<Cow<'a, str>>,
+    composed: OnceCell<Option<String>>,
+}
+
+impl<'a> SearchText<'a> {
+    fn new(facts: &'a SearchFacts, text: &'a str) -> Self {
+        Self {
+            facts,
+            text,
+            lower: OnceCell::new(),
+            composed: OnceCell::new(),
+        }
+    }
+
+    fn find(&self, needle: &str, decomposed: Option<&str>) -> Option<usize> {
+        let text = self.text;
         // A Chinese or accented query cannot match an ASCII-only payload.
         // Do that scan at most once, even for a full history of long logs.
-        if !needle.is_ascii() && *self.ascii.get_or_init(|| text.is_ascii()) {
+        if !needle.is_ascii() && *self.facts.ascii.get_or_init(|| text.is_ascii()) {
             return None;
         }
         if let Some(at) = prefix_hit(text, needle) {
             return Some(at);
         }
-        let lower = if self.already_lower.get() == Some(&true) {
-            Cow::Borrowed(text)
-        } else {
-            let folded = text.to_lowercase();
-            self.already_lower.get_or_init(|| folded == text);
-            Cow::Owned(folded)
-        };
+        let lower = self.lower.get_or_init(|| {
+            if self.facts.already_lower.get() == Some(&true) {
+                Cow::Borrowed(text)
+            } else {
+                let folded = text.to_lowercase();
+                self.facts.already_lower.get_or_init(|| folded == text);
+                Cow::Owned(folded)
+            }
+        });
         let direct = |phrase| {
-            let (at, collapsed) = folded_match(&lower, phrase)?;
+            let (at, collapsed) = folded_match(lower, phrase)?;
             if !collapsed && matches!(lower, Cow::Borrowed(_)) {
                 return Some(at);
             }
@@ -1239,7 +1299,7 @@ impl SearchFacts {
         if let Some(at) = direct(needle) {
             return Some(at);
         }
-        if needle.is_ascii() || self.composed_prefix.get() == Some(&lower.len()) {
+        if needle.is_ascii() || self.facts.composed_prefix.get() == Some(&lower.len()) {
             return None;
         }
         // A copy in decomposed form is common. Try a short equivalent
@@ -1252,19 +1312,26 @@ impl SearchFacts {
         // An accent near the end must not force another normalization
         // pass over the entire preceding document on each keystroke.
         let prefix = *self
+            .facts
             .composed_prefix
-            .get_or_init(|| NFC.split_normalized(&lower).0.len());
+            .get_or_init(|| NFC.split_normalized(lower).0.len());
         if prefix == lower.len() {
             return None;
         }
-        let mut composed = String::with_capacity(lower.len());
-        composed.push_str(&lower[..prefix]);
-        NFC.normalize_to(&lower[prefix..], &mut composed).ok()?;
-        let (at, collapsed) = folded_match(&composed, needle)?;
+        let composed = self
+            .composed
+            .get_or_init(|| {
+                let mut composed = String::with_capacity(lower.len());
+                composed.push_str(&lower[..prefix]);
+                NFC.normalize_to(&lower[prefix..], &mut composed).ok()?;
+                Some(composed)
+            })
+            .as_ref()?;
+        let (at, collapsed) = folded_match(composed, needle)?;
         // NFC preserves extended grapheme boundaries even when the
         // number of scalars and bytes changes. Translate only on a hit.
         let hit = if collapsed {
-            source_offset(&composed, at, true)
+            source_offset(composed, at, true)
         } else {
             at
         };
@@ -2107,6 +2174,161 @@ mod tests {
         // A match can live past what the one-line preview shows.
         assert!(matches_query(&text_entry("start\nmiddle\nend"), "middle"));
         assert!(!matches_query(&text_entry("Hello, World"), "goodbye"));
+    }
+
+    #[test]
+    fn clipboard_text_conditions_match_distant_terms_and_exclusions() {
+        let mut history = ClipboardHistory::new();
+        history.record("omega before alpha", 1);
+        history.record("alpha far away from omega draft", 2);
+        history.record("alpha only", 3);
+        history.record_png(&sample_png(320, 200, 0), 4);
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(index, _, _)| index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("text:alpha text:omega"), [2, 3]);
+        assert_eq!(indices("TEXT:OMEGA 文本：ALPHA -text:draft"), [3]);
+        assert_eq!(indices("文本：alpha 文本：omega －文本：draft"), [3]);
+        assert!(indices("alpha omega").is_empty());
+        assert_eq!(indices("text:alpha before"), [3]);
+        assert_eq!(indices("-text:draft"), [0, 1, 3]);
+        assert_eq!(indices("type:text -text:draft"), [1, 3]);
+        assert!(indices("type:image text:png").is_empty());
+        for query in [
+            "text:",
+            "-text:",
+            "文本：",
+            "－文本：",
+            "text:alpha -text:alpha",
+        ] {
+            assert!(indices(query).is_empty(), "{query}");
+        }
+        let repeated = ClipboardQuery::parse("text:ALPHA 文本：alpha text:alpha");
+        assert_eq!(repeated.fields.len(), 1);
+        assert!(ClipboardQuery::scope("text:alpha").is_none());
+        assert!(ClipboardQuery::scope("type:text text:alpha").is_none());
+    }
+
+    #[test]
+    fn clipboard_text_conditions_preserve_literals_and_unicode() {
+        for original in ["CAFÉ 项目", "CAFE\u{301} 项目"] {
+            let entry = copy(&text_entry(original), false);
+            for query in [
+                "text:café 文本：项目",
+                "文本：cafe\u{301} text:项目",
+                "type:text text:项目 -text:草稿",
+            ] {
+                assert!(
+                    ClipboardQuery::parse(query)
+                        .picker_row(&entry, 0, None)
+                        .is_some(),
+                    "{query} on {original}"
+                );
+            }
+            assert!(
+                ClipboardQuery::parse("-text:café")
+                    .picker_row(&entry, 0, None)
+                    .is_none()
+            );
+            assert!(
+                matches!(&entry.payload, ClipboardEntry::Text { text, .. } if text == original)
+            );
+        }
+        let mut history = ClipboardHistory::new();
+        history.record("text:alpha -draft foo:bar", 1);
+        for query in [
+            "literal:text:alpha",
+            "原文：text:alpha",
+            "-draft",
+            "foo:bar",
+        ] {
+            assert_eq!(history.picker_rows(query).count(), 1, "{query}");
+        }
+        assert_eq!(history.picker_rows("text:foo:bar").count(), 1);
+        assert_eq!(history.picker_rows("literal:-text:alpha").count(), 0);
+    }
+
+    #[test]
+    fn clipboard_text_conditions_find_deep_excerpts_after_metadata_admission() {
+        let source = format!(
+            "Header\n{}ALPHA\n{}ENDWORD",
+            "noise ".repeat(1000),
+            "padding ".repeat(1000)
+        );
+        let entry = copy(&text_entry(&source), false);
+        assert!(
+            ClipboardQuery::parse("type:image text:alpha")
+                .picker_row(&entry, 0, None)
+                .is_none()
+        );
+        assert!(entry.search.already_lower.get().is_none());
+        assert!(entry.row_info.get().is_none());
+        let row = ClipboardQuery::parse("text:alpha text:endword")
+            .picker_row(&entry, 0, None)
+            .unwrap();
+        assert!(row.text.contains("ENDWORD"));
+        assert!(row.detail_start > source.find("ALPHA").unwrap());
+        assert!(detail_text(&source[row.detail_start..], row.detail_start > 0).contains("ENDWORD"));
+        assert!(matches!(&entry.payload, ClipboardEntry::Text { text, .. } if text == &source));
+    }
+
+    #[test]
+    fn clipboard_text_conditions_share_transient_lowercase_and_nfc_buffers() {
+        let source = format!("{}A\u{301}BÉ end Z\u{30c}É", "LOG ".repeat(2000));
+        let facts = SearchFacts::default();
+        let search = SearchText::new(&facts, &source);
+        assert_eq!(
+            search.find("ábé", Some("a\u{301}be\u{301}")),
+            source.find("A\u{301}BÉ")
+        );
+        let lower = search.lower.get().unwrap().as_ptr();
+        let composed = search.composed.get().unwrap().as_ref().unwrap().as_ptr();
+        assert_eq!(
+            search.find("žé", Some("z\u{30c}e\u{301}")),
+            source.find("Z\u{30c}É")
+        );
+        assert_eq!(search.lower.get().unwrap().as_ptr(), lower);
+        assert_eq!(
+            search.composed.get().unwrap().as_ref().unwrap().as_ptr(),
+            composed
+        );
+    }
+
+    #[test]
+    fn clipboard_text_filter_refresh_keeps_identity_and_clears_removed_targets() {
+        use crate::jwm::features::system_ui::SystemUiState;
+
+        let mut history = ClipboardHistory::new();
+        history.record("alpha between omega", 1);
+        history.record("omega before alpha", 2);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for ch in "text:alpha text:omega".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        panel.move_selection(1);
+        let selected = panel.clipboard_target().unwrap().0;
+        history.record("new alpha and omega", 3);
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.clipboard_target().unwrap().0, selected);
+        history
+            .toggle_pin(panel.selected_clipboard().unwrap())
+            .unwrap();
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.clipboard_target().unwrap().0, selected);
+        assert!(panel.clipboard_scope().is_none());
+        assert!(!panel.set_clipboard_filter(&history, |_| ClipboardScope::Links));
+        assert_eq!(panel.clipboard_query(), Some("text:alpha text:omega"));
+        history.remove(panel.selected_clipboard().unwrap());
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_target().is_none());
+        history.record("arrival alpha to omega", 4);
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_target().is_none());
+        panel.move_selection(1);
+        assert!(panel.clipboard_target().is_some());
     }
 
     #[test]

@@ -317,6 +317,7 @@ Combine any of these fields with a phrase. Every field must match.
 | `is:unpinned` | `状态：未置顶` | Copies without a pin |
 | `is:marked` | `状态：已标记` | Text [marked for a combined copy](#review-marked-copies) |
 | `is:unmarked` | `状态：未标记` | Remaining text copies and all images |
+| `text:error` | `文本：错误` | Text copies containing this word anywhere, ignoring case |
 | `type:image` | `类型：图片` | PNG images |
 | `type:text` | `类型：文本` | Text, including text that mentions an image |
 | `type:link` | `类型：链接` | A single HTTP or HTTPS address |
@@ -339,6 +340,21 @@ Exclusions are custom searches, so the filter buttons and **Ctrl+Tab**
 stay inactive. `-type:link` alone still includes images. Use
 `literal:-type:link` to find that exact string. A dash before an ordinary
 word or an unknown field stays in the phrase.
+
+Use repeated `text:` conditions when you remember words from different parts
+of a long copy. For example, `text:timeout text:api -text:draft` finds text
+containing both “timeout” and “api” in either order, with any text between
+them, and excludes copies containing “draft”. The Chinese form is
+`文本：超时 文本：接口 －文本：草稿`. Each value is one word without spaces.
+You can combine these conditions with pins, marks, types and size filters.
+
+A positive `text:` condition searches actual text, so it skips images even
+when their displayed dimensions contain the word. An exclusion alone still
+includes images. Add `type:text` when you only want text copies. The preview
+can show a matching passage deep inside the original. Empty values, including
+`-text:`, leave no selectable results. Use `literal:text:timeout` or
+`原文：text:timeout` to find that field spelling itself. These are custom
+searches, so the filter buttons and **Ctrl+Tab** leave them intact.
 
 Fields are separate words. Both colon styles work. Other words remain
 one case-insensitive phrase in the order you typed them. To find the

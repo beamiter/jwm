@@ -3762,7 +3762,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard · type:link guide · pos:<=5 lines:1",
+            } => "Search clipboard · type:link text:api · pos:<=5 lines:1",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
                 ..
