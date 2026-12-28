@@ -367,3 +367,329 @@ fn compare_superseded_query_latency() {
         );
     }
 }
+
+fn queue_index_present(c: &Connection) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='queue_items_by_track')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn root_removal_indexes_only_at_publication_and_preserves_other_queue() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("catalog.sqlite");
+    let library = Library::open(&path).unwrap();
+    assert!(queue_index_present(&library.connection));
+    library
+        .connection
+        .execute_batch(
+            "DROP INDEX queue_items_by_track;
+         INSERT INTO roots VALUES(1,'/jwm-fixture-removed'),(2,'/jwm-fixture-retained');
+         INSERT INTO tracks VALUES(1,1,'/remove.wav','a','Removed','artist','album',60),
+             (2,2,'/keep.wav','b','Retained','artist','album',60);
+         INSERT INTO queue_items(track_id,identity) VALUES(2,'b'),(1,'a'),(2,'b'),(1,'a');
+         UPDATE queue_state SET cursor=2;
+         INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch)
+             SELECT 1,2,1400000,'Paused',epoch FROM queue_session;",
+        )
+        .unwrap();
+    let old_epoch: i64 = library
+        .connection
+        .query_row("SELECT epoch FROM queue_session", [], |r| r.get(0))
+        .unwrap();
+    drop(library);
+    let mut library = Library::open(&path).unwrap();
+    assert!(!queue_index_present(&library.connection));
+    assert!(
+        !library
+            .remove_root(Path::new("/jwm-fixture-absent"))
+            .unwrap()
+    );
+    assert!(!queue_index_present(&library.connection));
+    assert!(
+        library
+            .remove_root(Path::new("/jwm-fixture-removed"))
+            .unwrap()
+    );
+    assert!(queue_index_present(&library.connection));
+    let rows = library.queue().unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 3]);
+    assert!(
+        rows.iter()
+            .all(|r| r.path == "/keep.wav" && r.unchanged && !r.current)
+    );
+    let state: (Option<i64>,i64,i64) = library.connection.query_row(
+        "SELECT cursor,epoch,(SELECT count(*) FROM queue_playback) FROM queue_state CROSS JOIN queue_session", [],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(state, (None, old_epoch + 1, 0));
+    assert!(library.search("Removed", 50).unwrap().is_empty());
+    assert_eq!(library.search("Retained", 50).unwrap().len(), 1);
+    library
+        .connection
+        .execute(
+            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn queue_index_rejects_oversized_upgrade_and_rolls_back_with_delete() {
+    let fixture = Fixture::new();
+    let mut lib = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    seed(&mut lib.connection, 4);
+    lib.connection
+        .execute_batch(
+            "DROP INDEX queue_items_by_track;
+         WITH RECURSIVE i(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<513)
+         INSERT INTO queue_items(track_id,identity) SELECT 1,'fixture' FROM i;",
+        )
+        .unwrap();
+    ensure_queue_track_index(&lib.connection).unwrap();
+    assert!(!queue_index_present(&lib.connection));
+    lib.connection
+        .execute("DELETE FROM queue_items WHERE id=513", [])
+        .unwrap();
+    let tx = lib
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    ensure_queue_track_index(&tx).unwrap();
+    assert!(queue_index_present(&tx));
+    tx.execute("DELETE FROM roots WHERE id=1", []).unwrap();
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM queue_items", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    tx.rollback().unwrap();
+    assert!(!queue_index_present(&lib.connection));
+    assert_eq!(
+        lib.connection
+            .query_row("SELECT count(*) FROM queue_items", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        512
+    );
+    assert_eq!(lib.search("catalog", 50).unwrap().len(), 4);
+}
+
+#[test]
+fn scan_removal_upgrades_legacy_queue_index_and_keeps_live_other_track() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("music");
+    fs::create_dir(&root).unwrap();
+    let keep = root.join("keep.wav");
+    let remove = root.join("remove.wav");
+    fs::write(&keep, b"keep").unwrap();
+    fs::write(&remove, b"remove").unwrap();
+    let mut lib = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    lib.add_root(&root).unwrap();
+    let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+        Ok(Track {
+            path: path.to_str().unwrap().to_owned(),
+            title: path.file_stem().unwrap().to_str().unwrap().to_owned(),
+            artist: "artist".into(),
+            album: "album".into(),
+            duration_seconds: Some(60.),
+        })
+    };
+    let cancelled = AtomicBool::new(false);
+    assert_eq!(
+        lib.scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap()
+            .indexed,
+        2
+    );
+    let removed = lib.enqueue(&remove).unwrap();
+    let current = lib.enqueue(&keep).unwrap();
+    let source = lib.open_queued_session(Some(current)).unwrap();
+    let playback = QueuePlayback {
+        queue_id: current,
+        session_epoch: source.session_epoch,
+        position_us: 1400000,
+        state: "Paused".into(),
+    };
+    assert!(lib.save_queue_playback(&playback).unwrap());
+    lib.connection
+        .execute_batch("DROP INDEX queue_items_by_track")
+        .unwrap();
+    assert_eq!(
+        lib.scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap()
+            .unchanged,
+        2
+    );
+    assert!(!queue_index_present(&lib.connection));
+    fs::remove_file(&remove).unwrap();
+    let result = lib
+        .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+        .unwrap();
+    assert_eq!((result.unchanged, result.removed), (1, 1));
+    assert!(queue_index_present(&lib.connection));
+    let rows = lib.queue().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, current);
+    assert!(rows[0].current && rows[0].unchanged && current != removed);
+    let checkpoint: (i64, i64, String, i64) = lib
+        .connection
+        .query_row(
+            "SELECT queue_id,position_us,state,session_epoch FROM queue_playback",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        checkpoint,
+        (current, 1400000, "Paused".into(), source.session_epoch)
+    );
+    assert!(lib.save_queue_playback(&playback).unwrap());
+    assert!(lib.search("remove", 50).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "paired actual catalog removal on disposable SQLite databases"]
+fn compare_queue_cascade_index() {
+    for (count, queued, retain_all) in [
+        (1000, 512, false),
+        (10000, 512, false),
+        (50000, 512, false),
+        (10000, 512, true),
+        (50000, 512, true),
+        (50000, 0, false),
+    ] {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source.sqlite");
+        let mut lib = Library::open(&source).unwrap();
+        seed(&mut lib.connection, count);
+        lib.connection
+            .execute_batch(
+                "DROP INDEX queue_items_by_track;
+             INSERT INTO roots VALUES(2,'/retained');
+             INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
+             VALUES(2,'/retained/keep.wav','kept','Kept','artist','album',60);",
+            )
+            .unwrap();
+        for i in 0..queued {
+            let track = if retain_all || i % 32 == 0 {
+                count as i64 + 1
+            } else {
+                (i * count / queued) as i64 + 1
+            };
+            lib.connection.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=?1",[track]).unwrap();
+        }
+        if queued > 0 {
+            lib.connection.execute_batch("UPDATE queue_state SET cursor=2;
+                INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch) SELECT 1,2,1400000,'Paused',epoch FROM queue_session;").unwrap();
+        }
+        let expected_ids: Vec<i64> = lib
+            .queue()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/retained/keep.wav")
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            expected_ids.len(),
+            if retain_all {
+                512
+            } else if queued > 0 {
+                16
+            } else {
+                0
+            }
+        );
+        let epoch: i64 = lib
+            .connection
+            .query_row("SELECT epoch FROM queue_session", [], |r| r.get(0))
+            .unwrap();
+        lib.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(lib);
+        for control in [false, true] {
+            for trial in 0..10 {
+                let arm = |candidate: bool| {
+                    let file = fixture.0.join("arm.sqlite");
+                    fs::copy(&source, &file).unwrap();
+                    let mut lib = Library::open(&file).unwrap();
+                    assert!(!queue_index_present(&lib.connection));
+                    let start = Instant::now();
+                    if candidate && !control {
+                        assert!(lib.remove_root(Path::new("/library")).unwrap());
+                    } else {
+                        assert_eq!(
+                            lib.connection
+                                .execute("DELETE FROM roots WHERE path=?1", ["/library"])
+                                .unwrap(),
+                            1
+                        );
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(
+                        queue_index_present(&lib.connection),
+                        candidate && !control && queued > 0
+                    );
+                    let rows = lib.queue().unwrap();
+                    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected_ids);
+                    assert!(rows.iter().all(|r| r.path == "/retained/keep.wav"
+                        && r.unchanged
+                        && r.current == (retain_all && r.id == 2)));
+                    let state:(Option<i64>,i64,i64)=lib.connection.query_row(
+                        "SELECT cursor,epoch,(SELECT count(*) FROM queue_playback) FROM queue_state CROSS JOIN queue_session",[],
+                        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                    assert_eq!(
+                        state,
+                        if retain_all {
+                            (Some(2), epoch, 1)
+                        } else {
+                            (None, epoch + i64::from(queued > 0), 0)
+                        }
+                    );
+                    if retain_all {
+                        let checkpoint:(i64,i64,String,i64)=lib.connection.query_row(
+                            "SELECT queue_id,position_us,state,session_epoch FROM queue_playback",[],
+                            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+                        assert_eq!(checkpoint, (2, 1400000, "Paused".into(), epoch));
+                    }
+                    assert!(lib.search("catalog", 50).unwrap().is_empty());
+                    assert_eq!(
+                        lib.search("", 50)
+                            .unwrap()
+                            .iter()
+                            .map(|r| r.path.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["/retained/keep.wav"]
+                    );
+                    lib.connection
+                        .execute(
+                            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                            [],
+                        )
+                        .unwrap();
+                    let fk_errors: i64 = lib
+                        .connection
+                        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(fk_errors, 0);
+                    drop(lib);
+                    fs::remove_file(file).unwrap();
+                    ms
+                };
+                let (a, b) = if trial % 2 == 0 {
+                    (arm(false), arm(true))
+                } else {
+                    let b = arm(true);
+                    (arm(false), b)
+                };
+                println!("CASCADE,{count},{queued},{retain_all},{control},{trial},{a:.6},{b:.6}");
+            }
+        }
+    }
+}

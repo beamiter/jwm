@@ -190,7 +190,8 @@ impl Library {
                 transaction.execute_batch(SCHEMA)?;
                 if fresh_tracks {
                     transaction.execute_batch(
-                        "CREATE INDEX IF NOT EXISTS tracks_by_root ON tracks(root_id);",
+                        "CREATE INDEX IF NOT EXISTS tracks_by_root ON tracks(root_id);
+                         CREATE INDEX IF NOT EXISTS queue_items_by_track ON queue_items(track_id);",
                     )?;
                 }
             }
@@ -294,10 +295,22 @@ impl Library {
     pub fn remove_root(&mut self, root: &Path) -> Result<bool> {
         // Keep removal possible after the original directory has disappeared.
         let root = absolute_path(root)?;
-        Ok(self.connection.execute(
-            "DELETE FROM roots WHERE path=?1",
-            [root.to_str().ok_or("Root must be UTF-8")?],
-        )? > 0)
+        let path = root.to_str().ok_or("Root must be UTF-8")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roots WHERE path=?1)",
+            [path],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        ensure_queue_track_index(&transaction)?;
+        let removed = transaction.execute("DELETE FROM roots WHERE path=?1", [path])? > 0;
+        transaction.commit()?;
+        Ok(removed)
     }
     /// Open only the exact regular file version currently present in the catalog.
     pub fn open_track(&self, path: &Path) -> Result<std::fs::File> {
@@ -745,6 +758,7 @@ impl Library {
         // Each unchanged path matched an original identity exactly once.
         // The conflict check proved those originals still describe the catalog.
         if summary.unchanged != original_tracks {
+            ensure_queue_track_index(&transaction)?;
             summary.removed = transaction.execute(
                 "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
                 [root_id],
@@ -782,6 +796,26 @@ fn upgrade_search_update_trigger(transaction: &rusqlite::Transaction<'_>) -> rus
     if search_update_trigger(transaction)?.as_deref() == Some(LEGACY_SEARCH_UPDATE_TRIGGER) {
         transaction.execute("DROP TRIGGER tracks_au", [])?;
         transaction.execute(GUARDED_SEARCH_UPDATE_TRIGGER, [])?;
+    }
+    Ok(())
+}
+
+// SQLite's foreign-key actions otherwise scan the complete queue for
+// each deleted track. Normal queues are capped at 512 entries, so the
+// index is cheap to create in the existing catalog deletion
+// transaction. Do not upgrade populated databases during open, and
+// leave empty and oversized externally edited queues on the original path.
+fn ensure_queue_track_index(connection: &Connection) -> rusqlite::Result<()> {
+    let bounded_nonempty: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_items)
+          AND NOT EXISTS(SELECT 1 FROM queue_items LIMIT 1 OFFSET 512)",
+        [],
+        |row| row.get(0),
+    )?;
+    if bounded_nonempty {
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS queue_items_by_track ON queue_items(track_id);",
+        )?;
     }
     Ok(())
 }
