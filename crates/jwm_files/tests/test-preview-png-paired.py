@@ -31,6 +31,67 @@ def trace():
 
 
 class PngPaired(unittest.TestCase):
+    def test_allocation_receipt_is_scoped_bounded_and_optional(self):
+        def event(phase, us, detail="", rid=1):
+            return f"JWM preview trace id={rid} phase={phase} elapsed_us={us} {detail}"
+        ready = event("fit_ready", 60, "width=640 height=384")
+        admitted = event("worker_admitted", 70)
+        required = "\n".join((trace(), ready, admitted))
+        result = paired.allocation_receipt(required)
+        self.assertEqual(result["queue_to_ready_us"], 60)
+        self.assertEqual(result["ready_to_admitted_us"], 10)
+        self.assertEqual(result["admitted_to_worker_us"], 30)
+        self.assertIsNone(result["fit_wait"])
+        self.assertIsNone(result["fit_notice"])
+        optional = "\n".join((required, event("fit_wait", 2),
+                              event("fit_notice", 50, "width=704 height=448"),
+                              event("fit_ready", 99, "width=64 height=64", rid=2)))
+        result = paired.allocation_receipt(optional)
+        self.assertEqual(result["fit_wait"], {"queue_us": 2, "until_ready_us": 58})
+        self.assertEqual(result["fit_notice"], {"queue_us": 50, "until_ready_us": 10,
+                                               "bucket": [704, 448]})
+        for wrong in (trace(), required + "\n" + ready,
+                      required.replace("width=640 height=384", "width=576 height=384"),
+                      required.replace("width=640 height=384", "width=641 height=384"),
+                      required.replace("elapsed_us=70", "elapsed_us=105"),
+                      required + "\n" + event("fit_notice", 90, "width=640 height=384"),
+                      required + "\n" + event("fit_wait", 3) + "\n" + event("fit_wait", 4)):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                paired.allocation_receipt(wrong)
+        # Even complete admission records cannot waive an original gate.
+        with self.assertRaises(ValueError):
+            paired.allocation_receipt(required.replace("phase=after_paint", "phase=stale"))
+
+    def test_paired_admission_summary_requires_candidate_only(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            baseline = dict(paired.first_decode(trace()), output=[768, 432], ms=50,
+                            **{f"observer_{name}_ns": 12_500_000 for name in paired.OBSERVER})
+            def receipt(report, manifest, digest, layout, allocation=False):
+                candidate = report.name.endswith(("-2", "-3"))
+                self.assertEqual(allocation, candidate)
+                row = dict(baseline)
+                if allocation:
+                    row["allocation"] = {
+                        "queue_to_ready_us": 40, "ready_to_admitted_us": 10,
+                        "admitted_to_worker_us": 20, "fit_wait": None,
+                        "fit_notice": {"until_ready_us": 5},
+                    }
+                return [row] * 3
+            with patch.object(paired, "receipt", side_effect=receipt):
+                result = paired.summary(root, square_gray=True, allocation=True)
+            for row in result.values():
+                self.assertNotIn("allocation_ms", row["baseline"])
+                actual = row["candidate"]["allocation_ms"]
+                self.assertEqual(actual["queue_to_ready"], {"p50": .04, "p95": .04})
+                self.assertEqual(actual["fit_wait_until_ready"],
+                                 {"n": 0, "missing": 6, "p50": None, "p95": None})
+                self.assertEqual(actual["fit_notice_until_ready"],
+                                 {"n": 6, "missing": 0, "p50": .005, "p95": .005})
+
     def test_fixture_modes_envelope_and_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             for layout in paired.COLORS:

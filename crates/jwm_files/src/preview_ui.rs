@@ -253,6 +253,8 @@ struct Request {
     target: Target,
     original: bool,
     expected: Option<PreviewVersion>,
+    fit_wait_logged: Cell<bool>,
+    fit_notice_logged: Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1317,11 +1319,36 @@ impl PreviewState {
             target,
             original,
             expected,
+            fit_wait_logged: Cell::new(false),
+            fit_notice_logged: Cell::new(false),
         }));
         self.start_pending();
     }
 
     fn viewport_changed(self: &Rc<Self>) {
+        // Observe the first usable allocation notification for the pending
+        // request, before the existing coalescing idle. Do not accelerate the
+        // callback or infer that this is the final allocation.
+        if self
+            .active_trace
+            .get()
+            .is_some_and(|trace| trace.start.is_some())
+            && let Some(request) = self.pending.borrow().as_ref()
+            && request.trace.start.is_some()
+            && !request.original
+            && !request.fit_notice_logged.get()
+            && images::format(Path::new(&request.target.name)).is_some()
+            && let Some(PreviewSize::Fit { width, height }) = self
+                .current
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.image.fit_size())
+        {
+            request.fit_notice_logged.set(true);
+            request
+                .trace
+                .fields("fit_notice", format_args!("width={width} height={height}"));
+        }
         if self.layout_queued.replace(true) {
             return;
         }
@@ -1438,8 +1465,16 @@ impl PreviewState {
                     .as_ref()
                     .and_then(|v| v.image.fit_size())
                 else {
+                    if request.trace.start.is_some() && !request.fit_wait_logged.replace(true) {
+                        request.trace.mark("fit_wait");
+                    }
                     return;
                 };
+                if let PreviewSize::Fit { width, height } = size {
+                    request
+                        .trace
+                        .fields("fit_ready", format_args!("width={width} height={height}"));
+                }
                 size
             }
         };
@@ -1448,6 +1483,7 @@ impl PreviewState {
             target,
             original: _,
             expected,
+            ..
         } = self.pending.take().expect("queued preview");
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
@@ -1462,6 +1498,7 @@ impl PreviewState {
         let completion = Completion::default();
         let done = completion.clone();
         let running_path = target.path.clone();
+        trace.mark("worker_admitted");
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-preview".into())
             .spawn(move || {
@@ -2669,6 +2706,46 @@ mod tests {
         state.reset();
         assert!(state.pending.borrow().is_none());
         assert!(state.generation.requested.get().is_none());
+    }
+
+    #[test]
+    fn admission_trace_does_not_start_a_worker_without_a_fit_allocation() {
+        let state = Rc::new(PreviewState::default());
+        let root = std::env::temp_dir();
+        let parent = Arc::new(DirectoryHandle::open(&root).unwrap());
+        state.cursor.replace(Some(PreviewCursor {
+            tab: TabId::from_action_parameter(1),
+            position: 0,
+            target: Target {
+                parent: parent.clone(),
+                path: root,
+                name: "pending.png".into(),
+                identity: parent.identity(),
+                bytes: None,
+                modified: None,
+            },
+        }));
+        state.request(false, None, RequestCause::Open);
+        // Activate the diagnostic without mutating process-global environment.
+        let trace = {
+            let mut pending = state.pending.borrow_mut();
+            let request = pending.as_mut().unwrap();
+            request.trace.start = Some(Instant::now());
+            request.trace
+        };
+        state.active_trace.set(Some(trace));
+        for _ in 0..3 {
+            state.start_pending();
+            assert!(state.running.borrow().is_none());
+            let pending = state.pending.borrow();
+            let request = pending.as_ref().unwrap();
+            assert_eq!(request.trace.id, trace.id);
+            assert!(request.fit_wait_logged.get());
+            assert!(!request.fit_notice_logged.get());
+        }
+        state.reset();
+        assert!(state.pending.borrow().is_none());
+        assert!(!state.generation.accepts(trace.id));
     }
 
     #[test]

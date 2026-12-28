@@ -151,6 +151,65 @@ def first_decode(trace, source=SIZE):
             "decode_resize_us": decode + resize, **intervals}
 
 
+def allocation_receipt(trace, source=SIZE):
+    """Admission diagnostics for the same successful cold request.
+
+    A viewport notice is not proof of final allocation; the actual admitted
+    fit bucket is recorded separately. Missing notice/wait remains unknown,
+    not zero latency. This does not change the original pixel/timeline gate.
+    """
+    decoded = first_decode(trace, source)
+    events = [m.groups() for line in trace.splitlines() if (m := TRACE.fullmatch(line))]
+    request = next(rid for rid, phase, _, _ in events if phase == "bound")
+    scoped = [(phase, int(us), detail) for rid, phase, us, detail in events if rid == request]
+    names = ("queued", "fit_wait", "fit_notice", "fit_ready", "worker_admitted", "worker_start")
+    selected = {}
+    for name in names:
+        hits = [(us, detail) for phase, us, detail in scoped if phase == name]
+        if len(hits) > 1 or (not hits and name not in ("fit_wait", "fit_notice")):
+            raise ValueError(f"missing or ambiguous allocation {name}")
+        if hits:
+            selected[name] = hits[0]
+    q, r, a, w = (selected[name][0] for name in
+                  ("queued", "fit_ready", "worker_admitted", "worker_start"))
+    if not q <= r <= a <= w:
+        raise ValueError("allocation admission timestamps out of order")
+
+    def bucket(name):
+        match = re.fullmatch(r"width=(\d+) height=(\d+)", selected[name][1])
+        if not match:
+            raise ValueError("invalid allocation geometry")
+        size = tuple(map(int, match.groups()))
+        if any(not 0 < x <= 8192 or x % 64 for x in size):
+            raise ValueError("invalid allocation bucket")
+        return size
+
+    ready = bucket("fit_ready")
+    sw, sh = source
+    bw, bh = ready
+    if sw <= bw and sh <= bh:
+        expected = [sw, sh]
+    elif bw * sh <= bh * sw:
+        expected = [bw, max(1, sh * bw // sw)]
+    else:
+        expected = [max(1, sw * bh // sh), bh]
+    if decoded["output"] != expected:
+        raise ValueError("decoded raster does not match the admitted allocation")
+    result = {"ready_bucket": list(ready), "queue_to_ready_us": r-q,
+              "ready_to_admitted_us": a-r, "admitted_to_worker_us": w-a}
+    for name in ("fit_wait", "fit_notice"):
+        if name not in selected:
+            result[name] = None
+            continue
+        stamp = selected[name][0]
+        if not q <= stamp <= r:
+            raise ValueError(f"allocation {name} outside admission interval")
+        result[name] = {"queue_us": stamp-q, "until_ready_us": r-stamp}
+        if name == "fit_notice":
+            result[name]["bucket"] = list(bucket(name))
+    return result
+
+
 # These are serial intervals of the external observer, not exclusive
 # product computation stages. The app can render while each is running.
 OBSERVER = ("input", "discovery", "ownership", "pixel_poll")
@@ -171,7 +230,7 @@ def observer_receipt(portion, sample, cold):
     return {f"observer_{name}_ns": value for name, value in zip(OBSERVER, values)}
 
 
-def receipt(report, manifest, binary_sha, layout):
+def receipt(report, manifest, binary_sha, layout, allocation=False):
     rows = [json.loads(line) for line in (report / "events.jsonl").read_text().splitlines()]
     if not rows or rows[-1] != {"event": "status", "status": "passed"}:
         raise ValueError("incomplete native trial")
@@ -215,12 +274,16 @@ def receipt(report, manifest, binary_sha, layout):
                 raise ValueError("missing or mismatched alpha pixel witness")
             for witness in witnesses:
                 pilot.validate_alpha_pixels(witness["pixels"])
-        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text(), source),
-                        **observer_receipt(portion, measured[0], cold)})
+        trace = (report / f"trial-{trial}.stderr").read_text()
+        sample = {"ms": cold, **first_decode(trace, source),
+                  **observer_receipt(portion, measured[0], cold)}
+        if allocation:
+            sample["allocation"] = allocation_receipt(trace, source)
+        samples.append(sample)
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
@@ -229,7 +292,9 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
-            groups[variant].extend(receipt(root / f"{layout}-{index}", manifest, hashes[variant], layout))
+            args = (root / f"{layout}-{index}", manifest, hashes[variant], layout)
+            samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
+            groups[variant].extend(samples)
         # Different geometry is not a same-work comparison.
         outputs = {tuple(row["output"]) for group in groups.values() for row in group}
         if len(outputs) != 1:
@@ -268,6 +333,21 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
                     "p50": statistics.median(values),
                     "p95": values[math.ceil(.95 * len(values)) - 1],
                 }
+            if allocation and variant == "candidate":
+                admissions = [row["allocation"] for row in samples]
+                report = result[layout][variant]["allocation_ms"] = {}
+                for field in ("queue_to_ready_us", "ready_to_admitted_us", "admitted_to_worker_us"):
+                    values = sorted(row[field] / 1000 for row in admissions)
+                    report[field.removesuffix("_us")] = {
+                        "p50": statistics.median(values), "p95": values[math.ceil(.95 * len(values)) - 1],
+                    }
+                for phase in ("fit_wait", "fit_notice"):
+                    values = sorted(row[phase]["until_ready_us"] / 1000 for row in admissions if row[phase] is not None)
+                    report[phase + "_until_ready"] = {
+                        "n": len(values), "missing": len(admissions)-len(values),
+                        "p50": statistics.median(values) if values else None,
+                        "p95": values[math.ceil(.95 * len(values)) - 1] if values else None,
+                    }
     return result
 
 
@@ -282,11 +362,12 @@ def main():
     layouts.add_argument("--fractional-rgba", action="store_true")
     layouts.add_argument("--fractional-gray", action="store_true")
     layouts.add_argument("--square-gray", action="store_true")
+    p.add_argument("--allocation", action="store_true", help="require candidate admission receipts")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation), indent=2))
 
 
 if __name__ == "__main__":
