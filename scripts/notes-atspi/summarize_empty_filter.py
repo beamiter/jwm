@@ -14,10 +14,10 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False):
-    if (casefold or tagged or short) and not broad:
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False):
+    if (casefold or tagged or short or metadata) and not broad:
         raise ValueError("special fixture requires broad filter")
-    if sum((casefold, tagged, short)) > 1:
+    if sum((casefold, tagged, short, metadata)) > 1:
         raise ValueError("special fixtures are distinct")
     keys = BROAD_KEYS if broad else KEYS
     success = BROAD_SUCCESS if broad else SUCCESS
@@ -39,11 +39,15 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         if receipt.get("tagged_fixture", False) is not tagged or (
                 tagged and receipt.get("code_decoy_excluded") is not True):
             raise ValueError("mislabelled tagged fixture or missing code-decoy witness")
+        if receipt.get("metadata_fixture", False) is not metadata or (
+                metadata and receipt.get("metadata_touched") != 128):
+            raise ValueError("mislabelled metadata fixture")
         if broad and (receipt.get("expected_matches") != 2047 or receipt.get("prefix_decoy_excluded") is not True):
             raise ValueError("broad fixture lacks exact prefix-decoy witness")
         for sample in receipt["samples"]:
-            fields = set(keys) | ({"verified_matches"} if broad else set())
+            fields = set(keys) | ({"verified_matches"} if broad else set()) | ({"metadata_touched"} if metadata else set())
             if (set(sample) != fields or (broad and sample["verified_matches"] != 2047)
+                    or (metadata and sample["metadata_touched"] != 128)
                     or any(type(sample[k]) not in (int,float)
                     or not math.isfinite(sample[k]) or sample[k] <= 0 for k in keys)):
                 raise ValueError("invalid sample")
@@ -61,6 +65,9 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     result = {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
             "scope":scope,"casefold_fixture":casefold}
+    if metadata:
+        result.update(metadata_fixture=True, metadata_touched=128)
+        result["scope"] = "private X11 single paste to actionable ordered exact result after 128 metadata-only file updates; not physical scanout"
     if short:
         result.update(short_fixture=True, late_casefold_witness=True)
     if tagged:
@@ -79,6 +86,7 @@ def main():
     special.add_argument("--casefold",action="store_true")
     special.add_argument("--tagged",action="store_true")
     special.add_argument("--short",action="store_true")
+    special.add_argument("--metadata",action="store_true")
     args = p.parse_args()
     receipts=[]
     for path in args.receipts:
@@ -86,7 +94,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short,metadata=args.metadata)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

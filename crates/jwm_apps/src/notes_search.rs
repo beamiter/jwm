@@ -122,6 +122,39 @@ CREATE TRIGGER IF NOT EXISTS document_update AFTER UPDATE ON documents BEGIN
  INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized);
  INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END;";
 
+// SQLite stores the CREATE statement without IF NOT EXISTS or its final
+// semicolon. Only replace the exact legacy trigger owned by this schema.
+// Metadata and original-case/title updates still update documents, while
+// the external-content FTS index needs writes only when normalized changes.
+const LEGACY_UPDATE_TRIGGER: &str = "CREATE TRIGGER document_update AFTER UPDATE ON documents BEGIN
+ INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized);
+ INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END";
+const UPDATE_TRIGGER: &str = "CREATE TRIGGER document_update AFTER UPDATE ON documents WHEN old.id IS NOT new.id OR old.normalized IS NOT new.normalized BEGIN
+ INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized);
+ INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END";
+
+fn upgrade_document_update_trigger(connection: &Connection) -> Result<(), String> {
+    let definition: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='document_update' AND tbl_name='documents'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if definition.as_deref() == Some(LEGACY_UPDATE_TRIGGER) {
+        // The calling reconciliation transaction owns migration and data
+        // changes together. Cancellation/rollback restores the legacy schema.
+        connection
+            .execute_batch("DROP TRIGGER document_update")
+            .map_err(|error| error.to_string())?;
+        connection
+            .execute_batch(UPDATE_TRIGGER)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub observed: usize,
@@ -506,6 +539,26 @@ fn indexed_with_observed_layout(
     cancelled: Arc<AtomicBool>,
     observed_ddl: &str,
 ) -> Result<Snapshot, String> {
+    indexed_with_update_policy(
+        root,
+        explicit_scope,
+        cache,
+        query,
+        cancelled,
+        observed_ddl,
+        true,
+    )
+}
+
+fn indexed_with_update_policy(
+    root: &Path,
+    explicit_scope: Option<&NotebookScope>,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+    observed_ddl: &str,
+    skip_redundant_fts: bool,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
     fs::DirBuilder::new()
         .recursive(true)
@@ -606,6 +659,9 @@ fn indexed_with_observed_layout(
                 [],
             )
             .map_err(|e| e.to_string())?;
+    }
+    if skip_redundant_fts {
+        upgrade_document_update_trigger(&transaction)?;
     }
     let scope: Option<(Vec<u8>, String, String)> = transaction
         .query_row("SELECT root,device,inode FROM scope LIMIT 1", [], |row| {
@@ -1716,6 +1772,282 @@ mod tests {
         assert!(repaired.metrics.fts_used);
         assert_eq!(repaired.metrics.read_files, 0);
         assert_eq!(repaired.rows.len(), 1);
+    }
+
+    fn scan_update_policy(root: &Path, cache: &Path, query: &str, optimized: bool) -> Snapshot {
+        indexed_with_update_policy(
+            root,
+            None,
+            cache,
+            query,
+            Arc::new(AtomicBool::new(false)),
+            "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;",
+            optimized,
+        )
+        .unwrap()
+    }
+
+    fn trigger_definition(connection: &Connection) -> String {
+        connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='document_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn assert_fts_integrity(connection: &Connection) {
+        connection
+            .execute(
+                "INSERT INTO document_search(document_search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn metadata_and_case_updates_keep_exact_fts_and_versions() {
+        let f = Fixture::new("conditional-update");
+        let root = f.root();
+        let original = f.cache().join("original");
+        let candidate = f.cache().join("candidate");
+        for (name, body) in [
+            (
+                "touch.md",
+                "# Touched
+needle stable",
+            ),
+            (
+                "case.md",
+                "# UPPER TITLE
+NEEDLE",
+            ),
+            (
+                "edit.md",
+                "# Disappearing
+needle",
+            ),
+            (
+                "remove.md",
+                "# Removed
+needle",
+            ),
+            (
+                "unicode.md",
+                "# Unicode
+K İ needle",
+            ),
+        ] {
+            fs::write(root.join(name), body).unwrap();
+        }
+        let a = scan_update_policy(&root, &original, "needle", false);
+        let b = scan_update_policy(&root, &candidate, "needle", false);
+        assert_eq!(a.rows, b.rows);
+        assert_eq!(a.versions, b.versions);
+        let db = Connection::open(cache_path(&root, &candidate)).unwrap();
+        assert_eq!(trigger_definition(&db), LEGACY_UPDATE_TRIGGER);
+        drop(db);
+        let old_body = fs::read(root.join("touch.md")).unwrap();
+        File::open(root.join("touch.md"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(12345)))
+            .unwrap();
+        fs::write(
+            root.join("case.md"),
+            "# upper title
+needle",
+        )
+        .unwrap();
+        fs::write(
+            root.join("edit.md"),
+            "# Changed
+otherbody",
+        )
+        .unwrap();
+        fs::remove_file(root.join("remove.md")).unwrap();
+        fs::write(
+            root.join("new.md"),
+            "# New
+needle",
+        )
+        .unwrap();
+        let a = scan_update_policy(&root, &original, "needle", false);
+        let b = scan_update_policy(&root, &candidate, "needle", true);
+        assert_eq!(a.rows, b.rows);
+        assert_eq!(a.versions, b.versions);
+        assert_eq!(a.metrics.read_files, 4);
+        assert_eq!(a.metrics.read_files, b.metrics.read_files);
+        assert_eq!(b.rows.len(), 4);
+        assert!(
+            b.rows
+                .iter()
+                .any(|(path, title)| path.ends_with("case.md") && title == "# upper title")
+        );
+        assert_eq!(fs::read(root.join("touch.md")).unwrap(), old_body);
+        let db = Connection::open(cache_path(&root, &candidate)).unwrap();
+        assert_eq!(trigger_definition(&db), UPDATE_TRIGGER);
+        assert_fts_integrity(&db);
+        drop(db);
+        for q in [
+            "needle",
+            "otherbody",
+            "disappearing",
+            "removed",
+            "upper title",
+            "K",
+            "i",
+            "",
+            "tag:work",
+        ] {
+            let a = scan_update_policy(&root, &original, q, false);
+            let b = scan_update_policy(&root, &candidate, q, true);
+            assert_eq!(a.rows, b.rows, "{q}");
+            assert_eq!(a.versions, b.versions, "{q}");
+            assert_eq!(b.metrics.read_files, 0);
+        }
+    }
+
+    #[test]
+    fn update_trigger_migration_is_transactional_and_exact() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(trigger_definition(&db), LEGACY_UPDATE_TRIGGER);
+        {
+            let tx = db.transaction().unwrap();
+            upgrade_document_update_trigger(&tx).unwrap();
+            assert_eq!(trigger_definition(&tx), UPDATE_TRIGGER);
+            // Rollback must preserve the known original trigger.
+        }
+        assert_eq!(trigger_definition(&db), LEGACY_UPDATE_TRIGGER);
+        let tx = db.transaction().unwrap();
+        upgrade_document_update_trigger(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(trigger_definition(&db), UPDATE_TRIGGER);
+        upgrade_document_update_trigger(&db).unwrap();
+        assert_eq!(trigger_definition(&db), UPDATE_TRIGGER);
+        // Preserve the external-content rowid contract even for a direct
+        // SQL id update (not used by the current production upsert).
+        db.execute_batch(
+            "INSERT INTO documents VALUES(1,X'61','stamp','title','needle','needle',0,0);",
+        )
+        .unwrap();
+        let changes = db.total_changes();
+        db.execute("UPDATE documents SET stamp='newstamp',title='TITLE',body='NEEDLE',modified=1 WHERE id=1", []).unwrap();
+        assert_eq!(
+            db.total_changes() - changes,
+            1,
+            "metadata and case-only edits must not write FTS shadow rows"
+        );
+        assert_fts_integrity(&db);
+        db.execute("UPDATE documents SET id=2 WHERE id=1", [])
+            .unwrap();
+        assert_fts_integrity(&db);
+        assert_eq!(
+            db.query_row(
+                "SELECT rowid FROM document_search WHERE document_search MATCH 'needle'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        db.execute_batch("DROP TRIGGER document_update; CREATE TRIGGER document_update AFTER UPDATE ON documents BEGIN SELECT 1; END;").unwrap();
+        let unknown = trigger_definition(&db);
+        upgrade_document_update_trigger(&db).unwrap();
+        assert_eq!(trigger_definition(&db), unknown);
+    }
+
+    #[test]
+    #[ignore = "paired actual metadata refresh with legacy versus conditional FTS writes"]
+    fn benchmark_metadata_only_fts_refresh() {
+        for (count, repeats) in [(512, 24), (2048, 24)] {
+            let f = Fixture::new("metadata-refresh");
+            let root = f.root();
+            let old = f.cache().join("old");
+            let new = f.cache().join("new");
+            let control = f.cache().join("control");
+            for n in 0..count {
+                let title = format!(
+                    "# Note {n:04}
+"
+                );
+                let body = format!(
+                    "{title}{}
+{}",
+                    if n % 32 == 0 { "needle" } else { "ordinary" },
+                    "Stable text 中文 with punctuation and repeated words.
+"
+                    .repeat(repeats)
+                );
+                fs::write(root.join(format!("{n:04}.md")), body).unwrap();
+            }
+            let query = "needle";
+            let a = scan_update_policy(&root, &old, query, false);
+            let b = scan_update_policy(&root, &new, query, true);
+            let c = scan_update_policy(&root, &control, query, false);
+            assert_eq!(a.rows, b.rows);
+            assert_eq!(a.rows, c.rows);
+            assert_eq!(a.versions, b.versions);
+            assert_eq!(a.versions, c.versions);
+            assert_eq!(a.rows.len(), count / 32);
+            let touch = |step: u64| {
+                for n in 0..count {
+                    File::open(root.join(format!("{n:04}.md")))
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(
+                            UNIX_EPOCH + Duration::from_secs(1700000000 + step * 100000 + n as u64),
+                        ))
+                        .unwrap();
+                }
+            };
+            let run = |dir: &Path, optimized: bool| {
+                let start = Instant::now();
+                let s = scan_update_policy(&root, dir, query, optimized);
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(s.metrics.read_files, count);
+                assert_eq!(s.metrics.observed, count);
+                assert_eq!(s.metrics.reused, 0);
+                assert_eq!(s.rows.len(), count / 32);
+                (ms, s)
+            };
+            for rep in 0..14 {
+                touch(2 * rep + 1);
+                let ((am, a), (bm, b)) = if rep % 2 == 0 {
+                    (run(&old, false), run(&new, true))
+                } else {
+                    let b = run(&new, true);
+                    (run(&old, false), b)
+                };
+                assert_eq!(a.rows, b.rows);
+                assert_eq!(a.versions, b.versions);
+                println!("NOTES_METADATA_AB {count},{rep},{am:.6},{bm:.6}");
+                if rep < 6 {
+                    // Bring the legacy A/A control to the same source revision,
+                    // outside the measurement; then touch all paths once more.
+                    let (_, c) = run(&control, false);
+                    assert_eq!(c.rows, a.rows);
+                    assert_eq!(c.versions, a.versions);
+                    touch(2 * rep + 2);
+                    let ((am, a), (cm, c)) = if rep % 2 == 0 {
+                        (run(&old, false), run(&control, false))
+                    } else {
+                        let c = run(&control, false);
+                        (run(&old, false), c)
+                    };
+                    assert_eq!(a.rows, c.rows);
+                    assert_eq!(a.versions, c.versions);
+                    println!("NOTES_METADATA_AA {count},{rep},{am:.6},{cm:.6}");
+                    let (_, b) = run(&new, true);
+                    assert_eq!(b.rows, a.rows);
+                    assert_eq!(b.versions, a.versions);
+                }
+            }
+            for cache in [&old, &new, &control] {
+                let db = Connection::open(cache_path(&root, cache)).unwrap();
+                assert_fts_integrity(&db);
+            }
+        }
     }
 
     #[test]

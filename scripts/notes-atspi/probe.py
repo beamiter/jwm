@@ -423,6 +423,7 @@ EMPTY_BULK_SECOND = "JWM Empty list 0001"
 BROAD_FILTER_TERM = "jwmbroadliteralz"
 SHORT_FILTER_TERM = "xy"
 BROAD_DECOY = "JWM Broad prefix decoy"
+METADATA_TOUCH_COUNT = 128
 
 
 def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False, short=False):
@@ -480,7 +481,21 @@ def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False
             os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def broad_search_witness(trace, offset, tagged=False, short=False):
+def touch_bulk_metadata(notebook):
+    # Change only mtime on non-editor, non-decoy files. Preserve ordering
+    # (one-second fixture gaps), size and file identity, and verify bytes later.
+    for index in range(METADATA_TOUCH_COUNT):
+        path = notebook / f"bulk-{index:04}.txt"
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+        after = path.stat()
+        if ((before.st_dev, before.st_ino, before.st_size) !=
+                (after.st_dev, after.st_ino, after.st_size)
+                or after.st_mtime_ns != before.st_mtime_ns + 1_000_000):
+            raise ProbeError("metadata-fixture-touch-not-witnessed")
+
+
+def broad_search_witness(trace, offset, tagged=False, short=False, metadata=False):
     """Only completed warm full-index snapshots with the expected count qualify."""
     with trace.open("rb") as stream:
         stream.seek(offset)
@@ -490,14 +505,15 @@ def broad_search_witness(trace, offset, tagged=False, short=False):
             continue
         record = json.loads(line.removeprefix(b"JWM_NOTES_SEARCH "))
         if (record.get("matches") == 2047 and record.get("observed") == 2048
-                and record.get("reused") == 2048 and record.get("read_files") == 0
+                and record.get("reused") == 2048 - (METADATA_TOUCH_COUNT if metadata else 0)
+                and record.get("read_files") == (METADATA_TOUCH_COUNT if metadata else 0)
                 and record.get("fts_used") is (not tagged and not short) and "fallback" in record
                 and record["fallback"] is None):
             return True
     return False
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -613,9 +629,18 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             send("key", "ctrl+f")
             require(lambda: tree(focused_search), "empty-list-filter-refocus-failed")
         require(lambda: tree(filtered), "empty-list-filter-changed-before-clear")
+        if metadata:
+            # Paste the full query in one real Ctrl+V event, rather than
+            # letting intermediate prefixes consume edited metadata.
+            set_clipboard(BROAD_FILTER_TERM)
+            require(lambda: clipboard() == BROAD_FILTER_TERM.encode("ascii"),
+                    "metadata-fixture-clipboard-not-ready", 3)
+            touch_bulk_metadata(notebook)
         trace_offset = trace.stat().st_size if broad else None
         started = time.monotonic_ns()
-        if broad:
+        if metadata:
+            send("key", "ctrl+a", "ctrl+v")
+        elif broad:
             send("key", "ctrl+a")
             send("type", "--delay", "0", "--",
                  "tag:" + BROAD_FILTER_TERM if tagged else SHORT_FILTER_TERM if short else BROAD_FILTER_TERM)
@@ -636,7 +661,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             time.sleep(.005)
         if settled is None or first is None:
             raise ProbeError("empty-list-final-actionable-ordered-rows-not-observed")
-        if broad and not broad_search_witness(trace, trace_offset, tagged=tagged, short=short):
+        if broad and not broad_search_witness(trace, trace_offset, tagged=tagged, short=short, metadata=metadata):
             raise ProbeError("broad-list-warm-full-index-count-not-witnessed")
         open_started = time.monotonic_ns()
         if not activate(settled[1]):
@@ -651,6 +676,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                             "activate_to_focused_editor_ms":(opened-open_started)/1e6})
             if broad:
                 samples[-1]["verified_matches"] = 2047
+                if metadata:
+                    samples[-1]["metadata_touched"] = METADATA_TOUCH_COUNT
     # A same-byte, same-name replacement must not be opened through the old
     # row. Capture the actionable node first, then replace its original inode.
     stale = require(lambda: tree(lambda root: (
@@ -768,7 +795,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -910,7 +937,11 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     result = subprocess.run(["xclip","-selection","clipboard","-o"],
                                             capture_output=True,timeout=3,env=env)
                     return result.stdout if result.returncode == 0 else None
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short)
+                def set_clipboard(value):
+                    subprocess.run(["xclip", "-selection", "clipboard", "-i"],
+                                   input=value.encode("utf8"), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=3, env=env, check=True)
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -963,6 +994,7 @@ def main():
     special.add_argument("--casefold-broad", action="store_true")
     special.add_argument("--tagged-broad", action="store_true")
     special.add_argument("--short-broad", action="store_true")
+    special.add_argument("--metadata-broad", action="store_true")
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
@@ -974,7 +1006,7 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad) and opt.expect != "broad-filter":
+    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.metadata_broad) and opt.expect != "broad-filter":
         args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
@@ -1004,7 +1036,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad, metadata=opt.metadata_broad)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1021,6 +1053,8 @@ def main():
             result.update(short_fixture=True, late_casefold_witness=True)
         if opt.tagged_broad:
             result.update(tagged_fixture=True, code_decoy_excluded=True)
+        if opt.metadata_broad:
+            result.update(metadata_fixture=True, metadata_touched=METADATA_TOUCH_COUNT)
     print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",

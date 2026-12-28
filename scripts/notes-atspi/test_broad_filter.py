@@ -116,6 +116,32 @@ class BroadFixtureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.write_long_notes_fixture(root, broad=True, short=True, casefold=True)
 
+    def test_metadata_touch_preserves_bytes_identity_and_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True)
+            paths = sorted(root.glob("*.txt"))
+            before = {p: (p.stat().st_mtime_ns, p.stat().st_ino, p.read_bytes()) for p in paths}
+            probe.touch_bulk_metadata(root)
+            changed = [p for p in paths if p.stat().st_mtime_ns != before[p][0]]
+            self.assertEqual(len(changed), 128)
+            self.assertTrue(all(p.name.startswith("bulk-") for p in changed))
+            self.assertEqual(sorted(paths, key=lambda p: (-before[p][0], p.name)),
+                             sorted(paths, key=lambda p: (-p.stat().st_mtime_ns, p.name)))
+            self.assertTrue(all(p.stat().st_ino == before[p][1] and p.read_bytes() == before[p][2] for p in paths))
+
+    def test_metadata_witness_requires_exact_reread_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace"
+            path.touch()
+            append_metric(path)
+            append_metric(path, read_files=127, reused=1921)
+            append_metric(path, read_files=128, reused=1920, matches=2048)
+            self.assertFalse(probe.broad_search_witness(path, 0, metadata=True))
+            offset = path.stat().st_size
+            append_metric(path, read_files=128, reused=1920)
+            self.assertTrue(probe.broad_search_witness(path, offset, metadata=True))
+            self.assertFalse(probe.broad_search_witness(path, offset))
     def test_short_warm_index_requires_non_fts_and_exact_count(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace"
@@ -165,6 +191,21 @@ class BroadSummaryTests(unittest.TestCase):
                      warm_index=True, expected_matches=2047, prefix_decoy_excluded=True,
                      samples=[dict(zip(BROAD_KEYS, (1.+i, 2.+i, 3.+i)), verified_matches=2047)
                               for i in range(3)]) for v in ORDER]
+
+    def test_metadata_receipts_require_exact_refresh_witness(self):
+        receipts = self.fixture()
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, metadata=True)
+        for receipt in receipts:
+            receipt.update(metadata_fixture=True, metadata_touched=128)
+            for sample in receipt["samples"]:
+                sample["metadata_touched"] = 128
+        self.assertTrue(summarize(receipts, "a"*40, "b"*40, broad=True, metadata=True)["metadata_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True)
+        receipts[0]["samples"][0]["metadata_touched"] = 127
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, metadata=True)
 
     def test_casefold_receipts_cannot_mix_with_lowercase_controls(self):
         receipts = self.fixture()
