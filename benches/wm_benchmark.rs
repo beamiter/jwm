@@ -869,6 +869,9 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("functions", "round(sqrt(3^2 + 4^2))"),
         ("function_units", "平方根（８１）米转厘米"),
         ("aggregates", "max(2^3, min(10, 6), -2)"),
+        ("percentage", "15% off (200+40)"),
+        ("percentage_ime", "调整（２４０，－１５）分钟转秒"),
+        ("percentage_change", "change(80,100)"),
         ("data_rate", "100 Mbps to MiB/s"),
         ("transfer", "1 GiB at avg(80,120) Mbps to s"),
         ("transfer_ime", "８兆比特每秒持续１分３０秒转兆字节"),
@@ -883,6 +886,7 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("date_range", "日期：本周一到下周五减１个工作日"),
         ("month_end", "date: end of month 2024-02-14 +1wd"),
         ("weekdays", "date: weekdays start of month to end of month"),
+        ("month_weekday", "date: last Fri of month 2024-02-14"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

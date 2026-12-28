@@ -222,8 +222,8 @@ def run_case(binary, backend, work, children):
         ("/screen:other,current -is:minimized,urgent instance:personal", "personal"),
         ("/tag:1-3,5 -tag:6-9 instance:workbox", "workbox"),
         # Both reports inherited the combined view of tags 1 and 2.
-        ("/tag:1-1 tag:2-2 -tag:3-5 instance:personal", "personal"),
-        ("/tag:current -tag:other instance:workbox", "workbox"),
+        ("/is:multitag tag:1-1 tag:2-2 -tag:3-5 instance:personal", "personal"),
+        ("/-is:single tag:current -tag:other instance:workbox", "workbox"),
         ("/tag:current,9 instance:personal", "personal"),
         ('/title:"Sales Report" -is:focused', "workbox"),
         ('/tag:current -is:focused title:"Sales Report"', "personal"),
@@ -654,6 +654,7 @@ def run_case(binary, backend, work, children):
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "date calculator")
     for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon",
+                    "5th Fri of month 2024-02-14",
                     "weekdays today", "weekdays today to"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
@@ -675,6 +676,9 @@ def run_case(binary, backend, work, children):
         ("2020-W53-5+1wd to 2021-W01-7-1d", "5"),
         ("end of month 2024-02-14 +1wd", "2024-03-01"),
         ("2024-04-22 start of quarter", "2024-04-01"),
+        ("2nd Tuesday of month 2024-02-01", "2024-02-13"),
+        ("5th Thu of month 2024-02-14", "2024-02-29"),
+        ("last Fri of month 2024-02-14", "2024-02-23"),
         ("start of week to end of week", "6"),
         ("weekdays start of week to end of week", "4"),
         ("weekdays 2024-03-01 to 2024-03-03", "0"),

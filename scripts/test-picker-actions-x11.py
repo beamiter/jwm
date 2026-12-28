@@ -225,6 +225,12 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("max(2^3,min(10,6),-2)", "8"),
         ("avg(10,20,30) min to s", "1200"),
         ("sum(1e16,1,-1e16)", "1"),
+        ("15% off (200+40)", "204"),
+        ("25% of 2 h to min", "30"),
+        ("pct(30,200)", "15"),
+        ("change(100,80)", "-20"),
+        ("adjust(240,15)", "276"),
+        ("7%4", "3"),
         ("100 Mbps to MB/s", "12.5"),
         ("1 GiB at avg(80,120) Mbps to s", "85.89934592"),
         ("8 Mbps for 1min30s to MB", "90"),
@@ -256,6 +262,7 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: panel() == "launcher", "invalid calculations")
     for query in (
         "=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)",
+        "=15% of", "=101% off 20", "=pct(1,0)", "=change(0,2)",
         "=1 GB at 0 Mbps to s", "=1e-325 GB at 1 Mbps to s",
         "=1 km at 0 mph to min", "=1 km over 0s to mph", "=1 MB at 3 m/s to s",
     ):
@@ -299,7 +306,7 @@ mv "$HOME/args.tmp" "$HOME/args"
             FIXTURE.command(ipc, "clipboard_record", {"text": entry})
         key("ctrl+alt+v")
         wait(lambda: panel() == "clipboard_picker", "spreadsheet copies")
-        type_text(left.split()[0])
+        type_text("age:<5m " + left.split()[0])
         key("ctrl+a")
         key(chord)
         assert panel() == "clipboard_picker" and selection_owned(previous)
