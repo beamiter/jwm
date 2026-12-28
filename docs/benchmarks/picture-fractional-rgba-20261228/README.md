@@ -52,3 +52,23 @@ P50 is median, P95 nearest rank. Raw rows in samples.csv.
 400 pairs including warmups, 1600 exact full raster comparisons. 144 measured changed-path pairs; 139 faster Fit, 131 faster total. 96 measured unchanged AB controls and 80 A/A controls. The 478×269 bars total tail and 382×215 texture total tail did not improve; no claim of uniform whole-chain tail reduction.
 
 35 locked all-feature release tests, 9 ignored benchmarks and strict all-target Clippy passed. ICC (non-identity profile), alpha preservation, both shared consumers, exact fractional edges, maximum-axis and tall-footprint cancellation counts are checked. 27 Python fixture/receipt/observer contracts passed, including new wide RGBA source 8191×1023, six alpha witnesses and exact same-output fractional >=8× geometry. A new pinned private X11 ABBA job measures real Files preview. It has not yet run; no display or physical scanout claim.
+
+## Native fixture geometry correction
+
+The first actual X11 run
+[52243977083](https://github.com/beamiter/jwm/actions/runs/52243977083)
+failed **on the baseline**, before any candidate samples. The failure
+artifact 18030456040 shows the 8191×1023 PNG decoded to 768×95 and reached
+after-paint (59.110 ms), but the existing 5×5 window-center color poll
+timed out. There was no captured screenshot, so the exact position of that
+failed window's image is not established. The product centers the picture
+in the content area below two header rows, not the whole window. A model
+with 80 px top chrome reproduces the center miss for the former wide
+fixture and preserves its valid image-center marker. The new portrait
+2047×4095 fixture (8,382,465 pixels) exercises the same >=8× fractional
+horizontal reduction with more vertical room; modeled 64/80/120/144 px
+chrome all pass the existing marker bars and six alpha checks. Exact
+before/after source, raster and sample counts, cache receipt, timeout and
+actual X11 pixel gates are unchanged. This is a fixture correction, not
+a demonstrated fix of a product rendering regression. The updated
+actual paired run remains required.

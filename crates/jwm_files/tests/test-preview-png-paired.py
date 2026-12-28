@@ -90,23 +90,41 @@ class PngPaired(unittest.TestCase):
             self.assertIs(item["rgba_alpha"], True)
             with Image.open(images / item["name"]) as image:
                 self.assertEqual(image.mode, "RGBA")
-                preview = image.resize((768,95), Image.Resampling.BOX)
-            surface = Image.new("RGB", (848,215), (25,27,30))
-            surface.paste(preview,(40,60),preview.getchannel("A"))
-            pixel = lambda x,y: surface.getpixel((x,y))
-            bounds = pilot.verify_large_marker(pixel,*surface.size,item["center_rgb"],3)
-            pilot.alpha_pixels(pixel,bounds)
-            source_trace = trace().replace("3840x2160","8191x1023").replace("640x360","768x95")
+                # Reproduce the real layout: the centered image is in the body,
+                # not the whole window; GTK chrome shifts the content down.
+                for header in (64, 80, 120, 144):
+                    surface = Image.new("RGB", (800, 480), (25, 27, 30))
+                    height = surface.height - header
+                    width = image.width * height // image.height
+                    preview = image.resize((width, height), Image.Resampling.BOX)
+                    surface.paste(preview, ((800 - width) // 2, header), preview.getchannel("A"))
+                    pixel = lambda x,y: surface.getpixel((x,y))
+                    bounds = pilot.verify_large_marker(pixel,*surface.size,item["center_rgb"],3)
+                    pilot.alpha_pixels(pixel,bounds)
+            source_trace = trace().replace("3840x2160","2047x4095").replace("640x360","223x448")
             got = paired.first_decode(source_trace, paired.FRACTIONAL_RGBA_SIZE)
             for variant in paired.SEQUENCE:
                 (root / variant).write_bytes(variant.encode())
             def sample(w,h):
                 return dict(got, output=[w,h], ms=50,
                             **{f"observer_{name}_ns":12_500_000 for name in paired.OBSERVER})
-            with patch.object(paired,"receipt",return_value=[sample(768,95)]*3):
+            with patch.object(paired,"receipt",return_value=[sample(223,448)]*3):
                 self.assertEqual(paired.summary(root,fractional_rgba=True)["rgba-fractional"]["baseline"]["n"],6)
-            with patch.object(paired,"receipt",return_value=[sample(1365,170)]*3), self.assertRaises(ValueError):
+            with patch.object(paired,"receipt",return_value=[sample(341,682)]*3), self.assertRaises(ValueError):
                 paired.summary(root,fractional_rgba=True)
+
+    def test_previous_wide_fixture_can_miss_window_center_with_chrome(self):
+        # The failed baseline had decoded 8191x1023 -> 768x95 and reached
+        # after-paint. Model that raster with 80px of top chrome; the
+        # unchanged window-center gate must reject the wrong sample.
+        image = paired.corpus.fixture_image(3, (8191,1023), (30,68,229))
+        preview = image.resize((768,95), Image.Resampling.BOX)
+        surface = Image.new("RGB", (800,480), (25,27,30))
+        surface.paste(preview, (16,80+(400-95)//2))
+        pixel = lambda x,y: surface.getpixel((x,y))
+        self.assertEqual(preview.getpixel((384,47)), (30,68,229))
+        with self.assertRaisesRegex(RuntimeError, "center did not retain"):
+            pilot.verify_large_marker(pixel,*surface.size,(30,68,229),3)
 
     def test_gray_alpha_layout_and_composition(self):
         self.check_alpha_layout_and_composition("gray-alpha", "LA", "gray_alpha")
@@ -176,7 +194,7 @@ class PngPaired(unittest.TestCase):
                                          input_ns=5_000_000, discovery_ns=15_000_000,
                                          ownership_ns=5_000_000, pixel_poll_ns=25_000_000))
                 rows.append(dict(event="verified_cache_hit", trial=i, body=image["name"]))
-                (report / f"trial-{i}.stderr").write_text(trace().replace("3840x2160", "8191x1023").replace("640x360", "768x95") if layout == "rgba-fractional" else trace())
+                (report / f"trial-{i}.stderr").write_text(trace().replace("3840x2160", "2047x4095").replace("640x360", "223x448") if layout == "rgba-fractional" else trace())
             rows.append(dict(event="status", status="passed"))
             def write(records):
                 (report / "events.jsonl").write_text("\n".join(map(json.dumps, records)))

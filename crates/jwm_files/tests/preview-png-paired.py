@@ -25,7 +25,9 @@ RGBA_COLORS = {"rgba": (30, 68, 229)}
 FRACTIONAL_COLORS = {"rgb-fractional": (30, 68, 229)}
 FRACTIONAL_SIZE = (3839, 2159)
 FRACTIONAL_RGBA_COLORS = {"rgba-fractional": (30, 68, 229)}
-FRACTIONAL_RGBA_SIZE = (8191, 1023)
+# Keep the >=8x fractional work but use a portrait raster: the window
+# center is above the content center when preview chrome is present.
+FRACTIONAL_RGBA_SIZE = (2047, 4095)
 ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS
 ALL_ALPHA = ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_RGBA_COLORS
 RGBA_LAYOUTS = RGBA_COLORS | FRACTIONAL_RGBA_COLORS
