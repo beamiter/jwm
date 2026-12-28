@@ -104,13 +104,20 @@ class DesktopTests(unittest.TestCase):
         reverse = [[kind + edge, str(code)] for kind, code in
                    [("Button", 1), ("Key", 38), ("Button", 5), ("Button", 1), ("Key", 54)]
                    for edge in ("Press", "Release")]
-        data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse)
+        edge = reverse[:4] + reverse[:2] + [
+            ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
+        ] + reverse[-2:]
+        data = dict(remote_pixel=KMS.BLUE, remote_events=events, phone_events=phone, reverse_events=reverse,
+                    edge_events=edge)
         self.assertTrue(KMS.validate_remote(data.__getitem__)["phone"]["unicode"])
         for key, bad in [("remote_pixel", KMS.BACKGROUND), ("remote_events", events[:-1]),
                          ("remote_events", events + pair("key", 88)), ("remote_events", events[1:]),
                          ("phone_events", phone[:-1]), ("phone_events", phone + [["phone_text"]]),
                          ("reverse_events", reverse[:-1]), ("reverse_events", reverse + [["KeyPress", "56"]]),
-                         ("reverse_events", reverse + [["KeyPress", "96"]])]:
+                         ("reverse_events", reverse + [["KeyPress", "96"]]),
+                         ("edge_events", edge + [["KeyPress", "50"]]),
+                         ("edge_events", edge[:-2]),
+                         ("edge_events", edge[:7] + [edge[9]] + edge[7:9] + edge[10:])]:
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 KMS.validate_remote((data | {key: bad}).__getitem__)
 

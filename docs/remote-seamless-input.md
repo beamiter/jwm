@@ -1,6 +1,6 @@
 # Seamless viewer input (explicit opt-in)
 
-## X11 viewer
+## X11 and native Wayland desktop viewers
 
 ```
 jwm-remote connect HOST --grab-input --seamless-input
@@ -25,6 +25,23 @@ Returning inside during that time keeps control. Moving 24 pixels past an
 edge releases immediately, and resuming control takes another click.
 During a forwarded drag, the viewer keeps control until it sends the last
 button-up, then applies the edge rule. Ctrl+Super+F12 releases immediately.
+
+### Native Wayland desktop
+
+On JWM Wayland, use `--viewer-backend wayland-desktop` to select the native
+desktop window explicitly. The viewer uses the last presented image at the
+current output scale. Distances are in logical pixels. Black bars count as
+outside the image and never generate clicks or scrolls on the remote desktop.
+The 500 ms grace applies inside the window while it retains pointer focus.
+Losing pointer or keyboard focus releases the grab immediately.
+
+Hover acquisition requires keyboard focus and a clean local keyboard and
+button state. After Ctrl+Super+F12, a resize or a focus change, move out of
+the image and back in. Crossing a black bar counts. The local compositor
+controls focus and decides when shortcut inhibition becomes active.
+For single-window grants, see the separate scoped Wayland mode below.
+
+### X11 focus and grab handling
 
 In hover mode, the viewer checks the X server's hit path before acquisition
 and again while input is synchronously grabbed. This rejects queued entry events when another local
@@ -57,7 +74,7 @@ eligible focus, or quarantines physically held keys until their real release.
 No synthetic key release is sent to the previous local application. Native
 authorization still ends permanently, with no automatic reconnect.
 
-This first implementation targets an X11 viewer and X11 host. Native Wayland's
+Native Wayland's
 scoped, one-shot authorizations still revoke on surface leave and are never
 silently renewed. Desktop/compositor-reserved shortcuts are not guaranteed to be
 forwarded. Mouse-follow input is an explicit per-session choice: hovering the
@@ -85,7 +102,7 @@ xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' sh -ec '
 
 ## Experimental native Wayland (JWM udev)
 
-This is a separate opt-in from X11 `--seamless-input`. Both machines must run
+This is a separate opt-in from desktop `--seamless-input`. Both machines must run
 compatible JWM native protocols, and the viewer must run under **JWM's udev
 backend**. It does not enable focus-following on arbitrary Wayland compositors
 or nested JWM, and it never falls back to X11. Missing permissions or protocol

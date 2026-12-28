@@ -20,6 +20,34 @@ pub(super) struct Mapping {
     pub(super) encoded: (u16, u16),
     pub(super) source: (u16, u16),
 }
+
+impl Mapping {
+    fn layout(self) -> Option<super::damage::Layout> {
+        super::damage::Layout::new(
+            self.encoded,
+            (
+                self.viewport.0.checked_mul(self.buffer_scale)?,
+                self.viewport.1.checked_mul(self.buffer_scale)?,
+            ),
+        )
+    }
+
+    /// Use the same physical content rectangle as map_point. This margin
+    /// affects grab lifetime only. It never admits input to a black bar.
+    pub(super) fn within_margin(self, x: f64, y: f64, logical: i32) -> bool {
+        let Some(layout) = self.layout() else {
+            return false;
+        };
+        let scale = f64::from(self.buffer_scale);
+        let margin = f64::from(logical) * scale;
+        let inside = |p: f64, offset: u16, size: u16| {
+            let at = (p * scale).floor() - f64::from(offset);
+            at >= -margin && at < f64::from(size) + margin
+        };
+        inside(x, layout.offset.0, layout.content.0) && inside(y, layout.offset.1, layout.content.1)
+    }
+}
+
 /// Exactly the integer nearest-neighbour fit used by upload_xrgb, not X11's
 /// renderer transform. A half-open black bar is never clamped onto content.
 pub(super) fn map_point(map: Mapping, x: f64, y: f64) -> Option<(u16, u16, i16, i16)> {
@@ -36,13 +64,7 @@ pub(super) fn map_point(map: Mapping, x: f64, y: f64) -> Option<(u16, u16, i16, 
     {
         return None;
     }
-    let layout = super::damage::Layout::new(
-        map.encoded,
-        (
-            map.viewport.0.checked_mul(map.buffer_scale)?,
-            map.viewport.1.checked_mul(map.buffer_scale)?,
-        ),
-    )?;
+    let layout = map.layout()?;
     let (iw, ih) = (u64::from(map.encoded.0), u64::from(map.encoded.1));
     let (dw, dh) = (u64::from(layout.content.0), u64::from(layout.content.1));
     let (ox, oy) = (u64::from(layout.offset.0), u64::from(layout.offset.1));

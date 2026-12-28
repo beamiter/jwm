@@ -9,7 +9,7 @@ use crate::remote::{
     client::ClientOptions,
     display_menu::{Action as MenuAction, DisplayMenu, Input as MenuInput},
     source_session::SourceId,
-    viewer_backend::SeamlessInput,
+    viewer_backend::{CLICK_EDGE_MARGIN, SeamlessInput, retain_click_at_edge},
     wayland_io::{clipboard_target, read_keymap},
     x11_keymap::{KeymapTable, NativeKeymap},
     x11_viewer::escape_keysym_from_name,
@@ -100,6 +100,7 @@ struct Grab {
     active: bool,
     confined: bool,
     paused: bool,
+    edge_deadline: Option<Instant>,
     user_released: bool,
 }
 
@@ -113,6 +114,7 @@ impl Grab {
         }
         self.active = false;
         self.confined = false;
+        self.edge_deadline = None;
     }
 
     fn ready(&self) -> bool {
@@ -173,6 +175,7 @@ pub(super) struct Desktop {
     focused: bool,
     keys_on_enter: HashSet<u8>,
     local_keys: HashSet<u8>,
+    local_buttons: HashSet<u8>,
     keys: HashSet<u8>,
     buttons: HashSet<u8>,
     position: Option<(f64, f64)>,
@@ -273,7 +276,12 @@ impl Desktop {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.release();
+        if self.shown && self.grab.seamless.is_some() {
+            self.ungrab(false);
+            self.grab.paused = true;
+        } else {
+            self.release();
+        }
         self.invalidate_events();
         self.hide_menu();
         self.presented = None;
@@ -328,6 +336,7 @@ impl Desktop {
         self.ungrab(false);
         self.focused = false;
         self.local_keys.clear();
+        self.local_buttons.clear();
         self.keys_on_enter.clear();
         self.position = None;
         self.pointer_serial = None;
@@ -402,8 +411,58 @@ impl Desktop {
         Some((x, y))
     }
 
-    pub(super) fn menu_deadline(&self) -> Option<Instant> {
-        self.menu.as_ref()?.hide_at
+    pub(super) fn event_deadline(&self) -> Option<Instant> {
+        self.menu
+            .as_ref()
+            .and_then(|menu| menu.hide_at)
+            .into_iter()
+            .chain(self.grab.edge_deadline)
+            .min()
+    }
+
+    pub(super) fn expire_edge(&mut self, now: Instant) {
+        if self.grab.edge_deadline.is_some_and(|t| now >= t) {
+            self.grab.edge_deadline = None;
+            if self.point().is_none() && self.buttons.is_empty() {
+                self.ungrab(false);
+            }
+        }
+    }
+
+    fn outside_image(&mut self, now: Instant) {
+        match self.grab.seamless {
+            Some(SeamlessInput::Click) if self.grab.inhibitor.is_some() || self.grab.active => {
+                let near = self
+                    .position
+                    .zip(self.presented)
+                    .is_some_and(|((x, y), map)| map.within_margin(x, y, CLICK_EDGE_MARGIN));
+                if !retain_click_at_edge(
+                    &mut self.grab.edge_deadline,
+                    !self.buttons.is_empty(),
+                    near,
+                    now,
+                ) {
+                    self.ungrab(false);
+                }
+            }
+            Some(SeamlessInput::Hover) => {
+                self.ungrab(false);
+                // Crossing a black bar counts as leaving the image. A
+                // missing presentation, by itself, is never a crossing.
+                if self.presented.is_some() {
+                    self.grab.paused = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clean_hover_entry(&self) -> bool {
+        self.focused
+            && !self.grab.paused
+            && self.local_keys.is_empty()
+            && self.keys_on_enter.is_empty()
+            && self.local_buttons.is_empty()
     }
 
     fn hide_menu(&mut self) {
@@ -474,7 +533,7 @@ impl Desktop {
             || self.grab.inhibitor.is_some()
             || !self.admitted
             || self.presented.is_none()
-            || (self.grab.paused && !clicked)
+            || (self.grab.seamless == Some(SeamlessInput::Hover) && !self.clean_hover_entry())
             || (self.grab.seamless != Some(SeamlessInput::Hover) && !clicked)
             || (self.grab.seamless.is_some() && self.point().is_none())
             || (!self.focused && !clicked)
@@ -509,11 +568,10 @@ impl Desktop {
             return;
         }
         let Some((x, y)) = self.point() else {
-            if self.grab.seamless.is_some() {
-                self.ungrab(false);
-            }
+            self.outside_image(Instant::now());
             return;
         };
+        self.grab.edge_deadline = None;
         self.grab(qh, false);
         if self.pointer_enabled && self.grab.ready() {
             self.push(ViewerEvent::Pointer { x, y });
@@ -521,6 +579,11 @@ impl Desktop {
     }
 
     fn button(&mut self, button: u8, pressed: bool, qh: &QueueHandle<State>) {
+        if pressed {
+            self.local_buttons.insert(button);
+        } else {
+            self.local_buttons.remove(&button);
+        }
         if let Some((x, y)) = self.position {
             let (x, y) = (x.floor() as i16, y.floor() as i16);
             let input = if pressed {
@@ -539,9 +602,14 @@ impl Desktop {
             return;
         }
         if pressed {
+            // A local click during a suspended hover is not an entry.
+            if self.grab.seamless == Some(SeamlessInput::Hover) && !self.grab.ready() {
+                return;
+            }
             let Some((x, y)) = self.point() else {
                 return;
             };
+            self.grab.edge_deadline = None;
             self.grab(qh, true);
             // The initiating click is already delivered on our surface.
             // Only forward keyboard shortcuts after inhibitor activation.
@@ -558,6 +626,9 @@ impl Desktop {
             self.push(ViewerEvent::Pointer { x, y });
         }
         self.push(ViewerEvent::Button { button, pressed });
+        if !pressed && self.point().is_none() {
+            self.outside_image(Instant::now());
+        }
     }
 
     fn scroll(&mut self) {
@@ -672,8 +743,8 @@ impl Desktop {
             }
             return;
         }
-        if !self.keys_on_enter.is_empty()
-            || !self.local_keys.insert(code)
+        if !self.local_keys.insert(code)
+            || !self.keys_on_enter.is_empty()
             || self.local_shortcut(code)
         {
             return;
@@ -819,6 +890,7 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
                 d.focused = false;
                 d.hide_menu();
                 d.ungrab(false);
+                d.grab.paused = true;
                 d.local_keys.clear();
                 d.keys_on_enter.clear();
             }
@@ -877,6 +949,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 d.position = None;
                 d.pointer_serial = None;
                 d.cursor_hidden = false;
+                d.local_buttons.clear();
                 if d.grab.seamless.is_some() {
                     d.ungrab(false);
                 } else {
@@ -1680,6 +1753,86 @@ mod tests {
         d.axes.continuous = [7.5, 0.];
         d.scroll();
         assert!(!d.pending());
+    }
+
+    #[test]
+    fn native_desktop_click_edge_respects_scale_and_never_maps_black_bars() {
+        let start = Instant::now();
+        for scale in [1, 2, 3] {
+            let mut d = Desktop {
+                grab: Grab {
+                    requested: true,
+                    active: true,
+                    seamless: Some(SeamlessInput::Click),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // The 160x90 picture starts at y=35 in a 160x160 surface.
+            d.presented(Mapping {
+                buffer_scale: scale,
+                viewport: (160, 160),
+                ..presented()
+            });
+            d.position = Some((50., 12.));
+            assert!(d.point().is_none());
+            d.outside_image(start);
+            let due = start + Duration::from_millis(500);
+            assert_eq!(d.event_deadline(), Some(due));
+            d.expire_edge(due - Duration::from_millis(1));
+            assert!(d.grab.ready());
+            d.expire_edge(due);
+            assert!(!d.grab.ready());
+            assert!(d.event_deadline().is_none());
+            d.grab.active = true;
+            d.position = Some((50., 11.));
+            d.buttons.insert(1);
+            d.outside_image(due);
+            assert!(d.grab.ready());
+            assert!(d.buttons.contains(&1));
+            assert!(d.event_deadline().is_none());
+            d.buttons.clear();
+            d.outside_image(due);
+            assert!(!d.grab.ready());
+            assert!(d.events.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_desktop_hover_requires_a_clean_reentry_after_escape_or_layout_change() {
+        let mut d = Desktop {
+            focused: true,
+            grab: Grab {
+                requested: true,
+                seamless: Some(SeamlessInput::Hover),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.presented(presented());
+        assert!(d.clean_hover_entry());
+        d.ungrab(true);
+        assert!(!d.clean_hover_entry());
+        d.position = Some((52., 4.));
+        d.outside_image(Instant::now());
+        assert!(d.clean_hover_entry());
+        d.keys_on_enter.insert(37);
+        d.key(38, true);
+        d.key(37, false);
+        assert!(!d.clean_hover_entry());
+        d.key(38, false);
+        assert!(d.clean_hover_entry());
+        d.local_buttons.insert(1);
+        assert!(!d.clean_hover_entry());
+        d.local_buttons.clear();
+        d.invalidate();
+        d.outside_image(Instant::now());
+        d.presented(presented());
+        assert!(!d.clean_hover_entry());
+        d.outside_image(Instant::now());
+        assert!(d.clean_hover_entry());
+        d.focused = false;
+        assert!(!d.clean_hover_entry());
     }
 
     #[test]

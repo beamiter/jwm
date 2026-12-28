@@ -1452,7 +1452,8 @@ impl WaylandViewer {
     }
     pub(super) fn poll_events(&mut self) -> RemoteResult<Vec<ViewerEvent>> {
         self.pump()?;
-        if self.state.desktop.is_some() {
+        if let Some(desktop) = &mut self.state.desktop {
+            desktop.expire_edge(Instant::now());
             self.paint_display_menu();
             self.desktop_title();
             // The transport loop writes ACKs after polling local events.
@@ -1893,7 +1894,7 @@ impl WaylandViewer {
                     .map(|change| change.started + TIMEOUT),
             )
             .chain(self.state.blocked_since.map(|at| at + TIMEOUT))
-            .chain(self.state.desktop.as_ref().and_then(|d| d.menu_deadline()))
+            .chain(self.state.desktop.as_ref().and_then(|d| d.event_deadline()))
             .min();
         let pending = match (pending, self.state.pointer.deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),

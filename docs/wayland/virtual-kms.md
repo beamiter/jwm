@@ -64,6 +64,9 @@ done
   in both directions and stopping on VT switch. An isolated Xvfb runs the
   X11 half of each test. The reverse direction checks the native viewer's
   grab, release, reacquisition, clipboard restrictions and toggle shortcuts.
+  A letterboxed region tests a shallow crossing, a timed edge release,
+  dragging across a deep edge, and hover reentry with a local modifier
+  held. The runner checks the resulting key and button order at the host.
   It also opens a saved profile in reduced-permission mode and checks
   the SSH launcher's viewer and duplicate handling with a test transport
   confined to guest loopback. This test makes no real SSH login.

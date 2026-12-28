@@ -3984,8 +3984,9 @@ for observed times, permission restrictions and the unchanged cooldown limits.
 
 ## Seamless input handoff
 
-For opt-in X11 mouse-enter/leave keyboard and pointer handoff, see
-[Seamless input](remote-seamless-input.md). Default click-to-grab behavior is unchanged.
+For click or hover control in X11 and native Wayland desktop viewers, see
+[Seamless input](remote-seamless-input.md). Both use the same 500 ms dwell
+and 24-pixel release threshold at an image edge inside the viewer.
 The same guide documents the separate experimental JWM udev Wayland mode,
 `--wayland-seamless-input`, with explicit host permission and a nonrenewable
 30-second default budget. The client may explicitly request 30..=300 seconds

@@ -40,7 +40,7 @@ use super::scaling::{ScalingPolicy, nvidia_driver};
 use super::telemetry::{NativeStage, NativeStageTimes};
 use super::triangle_patch::TrianglePatch;
 use super::usability::viewer_title;
-use super::viewer_backend::SeamlessInput;
+use super::viewer_backend::{CLICK_EDGE_MARGIN, SeamlessInput, retain_click_at_edge};
 use super::{RemoteError, RemoteResult};
 
 #[path = "x11_display_menu.rs"]
@@ -50,8 +50,6 @@ const WM_CLASS: &[u8] = b"jwm-remote\0JwmRemote\0";
 /// Default base key of the Ctrl+Super grab-release shortcut.
 pub const DEFAULT_ESCAPE_KEY: &str = "F12";
 const KEY_RELEASE_DEFER: Duration = Duration::from_millis(8);
-const CLICK_EDGE_DISTANCE: i32 = 24;
-const CLICK_EDGE_DWELL: Duration = Duration::from_millis(500);
 const MAX_PENDING_PRESENTATIONS: usize = 3;
 const SHM_UPLOAD_SLOTS: usize = 3;
 const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3367,18 +3365,17 @@ impl Viewer {
                 if self.held_buttons.0.contains(&1) && self.drag_out_enabled() {
                     return Ok(());
                 }
-                if self.seamless_input == Some(SeamlessInput::Click) {
-                    if self.held_buttons.drag_held() {
-                        self.click_edge_deadline = None;
-                        return Ok(());
-                    }
-                    if geometry.is_some_and(|geometry| {
-                        pointer_inside_letterbox_margin(x, y, geometry, CLICK_EDGE_DISTANCE - 1)
-                    }) {
-                        self.click_edge_deadline
-                            .get_or_insert_with(|| Instant::now() + CLICK_EDGE_DWELL);
-                        return Ok(());
-                    }
+                if self.seamless_input == Some(SeamlessInput::Click)
+                    && retain_click_at_edge(
+                        &mut self.click_edge_deadline,
+                        self.held_buttons.drag_held(),
+                        geometry.is_some_and(|g| {
+                            pointer_inside_letterbox_margin(x, y, g, CLICK_EDGE_MARGIN)
+                        }),
+                        Instant::now(),
+                    )
+                {
+                    return Ok(());
                 }
                 self.release_local_grab()?;
                 self.release_all_input(events);

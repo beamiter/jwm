@@ -7,7 +7,33 @@ use super::{
     x11_keymap::KeymapTable,
     x11_viewer::{self, ViewerEvent},
 };
-use std::{os::fd::BorrowedFd, sync::Arc, time::Instant};
+use std::{
+    os::fd::BorrowedFd,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+// Distances are in logical viewer pixels. Each backend uses the actual
+// content bounds of its renderer and keeps ownership of the local grab.
+pub(super) const CLICK_EDGE_MARGIN: i32 = 24 - 1;
+const CLICK_EDGE_DWELL: Duration = Duration::from_millis(500);
+
+/// Called only outside the presented image in click-to-control mode.
+/// Carry a drag through its final up. Shallow motion must not restart
+/// the dwell timer on every event.
+pub(super) fn retain_click_at_edge(
+    deadline: &mut Option<Instant>,
+    dragging: bool,
+    near: bool,
+    now: Instant,
+) -> bool {
+    if dragging || !near {
+        *deadline = None;
+        return dragging;
+    }
+    deadline.get_or_insert(now + CLICK_EDGE_DWELL);
+    true
+}
 pub(super) fn wayland_initial_size(
     size: Option<super::window_size::WindowSize>,
 ) -> super::window_size::WindowSize {
@@ -921,6 +947,28 @@ pub(crate) fn with_wayland_pointer_candidate_observer<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_edge_holds_the_first_deadline_and_prioritizes_drag_release() {
+        let now = Instant::now();
+        let mut deadline = None;
+        assert!(retain_click_at_edge(&mut deadline, false, true, now));
+        let due = now + Duration::from_millis(500);
+        assert_eq!(deadline, Some(due));
+        assert!(retain_click_at_edge(
+            &mut deadline,
+            false,
+            true,
+            now + Duration::from_millis(400)
+        ));
+        assert_eq!(deadline, Some(due));
+        assert!(retain_click_at_edge(&mut deadline, true, false, due));
+        assert_eq!(deadline, None);
+        assert!(!retain_click_at_edge(&mut deadline, false, false, due));
+        assert!(retain_click_at_edge(&mut deadline, false, true, due));
+        assert_eq!(deadline, Some(due + Duration::from_millis(500)));
+    }
+
     #[test]
     fn seamless_input_requires_explicit_desktop_control_at_every_entry_point() {
         for backend in [

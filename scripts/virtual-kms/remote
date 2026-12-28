@@ -421,6 +421,71 @@ wait_exit "$viewer"
 wait "$viewer"
 echo "Native profile and SSH viewer completed"
 kill "$xprobe"
+# A 16:9 region leaves visible black bars in this 4:3 guest. Exercise
+# real local pointer crossings and check exact input at the X11 recipient.
+xctl windowfocus "$root"
+DISPLAY=:92 xev -root -event keyboard -event mouse >/edge-events 2>&1 &
+xprobe=$!
+for mode in click hover; do
+    DISPLAY=:92 jwm-remote host --once --allow-input --capture-source root \
+        --region=1280x720+0+0 --key-file /root/test.key --listen 127.0.0.1:45269 >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'listening on' "$host"
+    jwm-remote connect 127.0.0.1:45269 --grab-input --seamless-input="$mode" \
+        --jpeg --key-file /root/test.key >/viewer.log 2>&1 &
+    viewer=$!
+    wait_title Control 'Clipboard off'
+    step move
+    if [ "$mode" = click ]; then
+        step client_click
+        wait_title Control Grabbed
+        step edge_back
+        wait_title Control Grabbed
+        step key_a
+        step edge_stay
+        wait_title Control 'Click to control'
+        step key_b
+        step move
+        step client_click
+        wait_title Control Grabbed
+        step edge_press
+        step edge_deep
+        wait_title Control Grabbed
+        step key_d
+        step edge_up
+        wait_title Control 'Click to control'
+        step key_b
+    else
+        wait_title Control Grabbed
+        step remote_release
+        step back
+        wait_title Control 'Leave and re-enter'
+        step edge_deep
+        wait_title Control 'Enter image'
+        step edge_hold_shift
+        step move
+        wait_title Control 'Enter image'
+        step key_b
+        step edge_drop_shift
+        step back
+        wait_title Control Grabbed
+        step key_c
+        wait_log /edge-events 'keysym 0x63, c' "$xprobe"
+        step edge_deep
+        wait_title Control 'Enter image'
+        step key_b
+    fi
+    jwm-tool msg killclient
+    wait_exit "$viewer"
+    wait_exit "$host"
+    wait "$viewer"
+done
+kill "$xprobe"
+awk '
+    /^(Key|Button)(Press|Release) event,/ { edge=$1 }
+    /state .* (keycode|button)/ { gsub(/,/, "", $4); print edge,$4 }
+' /edge-events >/edge-summary
+report edge_events cat /edge-summary
 # Use a fresh read-only session for each connection. A forced exit of
 # this test-owned loopback server simulates transport loss, never an
 # orderly peer disconnect. The second server paints a different canvas.

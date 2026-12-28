@@ -175,6 +175,19 @@ class Console:
             time.sleep(.2)
             self.move(512, 24)
             self.step("client_click")
+        elif label in ("edge_back", "edge_stay", "edge_deep"):
+            # A 16:9 picture in the guest's 1008x752 viewport starts near y=100.
+            self.move(180, 52 if label == "edge_deep" else 88)
+            if label == "edge_back":
+                time.sleep(.15)
+                self.move(188, 190)
+            time.sleep(.8 if label == "edge_stay" else .15)
+        elif label in ("edge_press", "edge_up"):
+            self.button("left", label == "edge_press")
+            time.sleep(.15)
+        elif label in ("edge_hold_shift", "edge_drop_shift"):
+            self.command("input-send-event", events=[self.key_event("shift", label == "edge_hold_shift")])
+            time.sleep(.15)
         elif label == "client_click":
             self.button("left", True)
             time.sleep(.12)
@@ -259,7 +272,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                     if key in ("png", "dma_png"):
                         dest = "compositor.png" if key == "png" else "dma_compositor.png"
                         (out / dest).write_bytes(base64.b64decode("".join(data), validate=True))
-                    elif key == "reverse_events":
+                    elif key in ("reverse_events", "edge_events"):
                         save(out / (key + ".json"), [row.split() for row in data])
                     elif key in ("composed_events", "dma_events", "recovery_events",
                                   "keyboard_events", "drag_events", "remote_events", "phone_events",
@@ -607,10 +620,16 @@ def validate_remote(read):
         require(actual == expected, f"Wayland viewer lost {kind} {code}: {actual}")
     require(not any(event.startswith("Key") and code in ("56", "96") for event, code in reverse),
             "viewer sent the local escape or a key typed after release")
+    edge = [row for row in read("edge_events") if row[1] not in ("37", "133")]
+    click = [["ButtonPress", "1"], ["ButtonRelease", "1"]]
+    require(edge == click + [["KeyPress", "38"], ["KeyRelease", "38"]] + click + [
+        ["ButtonPress", "1"], ["KeyPress", "40"], ["KeyRelease", "40"], ["ButtonRelease", "1"],
+        ["KeyPress", "54"], ["KeyRelease", "54"]],
+        f"unexpected click-edge drag order or hover input: {edge}")
     return dict(rgb=rgb, motion=positions, scroll=axes, keyboard=True, drag=True, clipboard_text=True,
                 clipboard_images=True, clipboard_files=True, revoked_on_vt_switch=True,
                 native_viewer=dict(keyboard=True, mouse=True, clipboard_text=True, escape=True,
-                                   clipboard_restrictions=True),
+                                   clipboard_restrictions=True, edge_drag=True, hover_reentry=True),
                 phone=dict(jpeg=True, tap=True, key=True, unicode=True, clipboard_text=True),
                 declined=True, revoked_before_admission=True, held_key_released=True)
 
