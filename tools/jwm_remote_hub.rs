@@ -602,12 +602,13 @@ impl Dialog<'_> {
             self.palette.field
         };
         c.rect(x, y, w, h, Canvas::wash(base, style.wash));
-        let size = if w < 140 && label.chars().count() > 14 {
-            14.
-        } else {
-            16.
+        let compact = match hit {
+            Hit::Copies(_, CopyPreset::FromHost) if w >= 140 => Some("Receive F3"),
+            Hit::Copies(_, CopyPreset::BothWays) if w >= 140 => Some("Both ways F4"),
+            Hit::View(_) if w >= 140 => Some("View Ctrl+↵"),
+            _ => None,
         };
-        c.text(x + 10, y + (h - 18) / 2, label, size, style.ink, w - 16);
+        c.button_text((x, y, w, h), label, compact, style.ink);
     }
 
     pub(super) fn draw_choices(&self, c: &mut Canvas<'_>, qualities: &[StreamQuality]) {
@@ -690,23 +691,23 @@ impl Dialog<'_> {
         };
         let Rect(sx, sy, sw, sh) = search;
         c.rect(sx, sy, sw, sh, p.field);
-        let hint = match (self.hub.is_some(), sw) {
-            (true, _) if self.hub.as_ref().is_some_and(|h| h.computers.is_empty()) => {
-                "Search tools"
-            }
-            (true, 740..) => {
-                "Search  ·  is:ready  is:busy  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  via:lan  ·  in:saved"
-            }
-            (true, 540..) => "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  in:saved",
-            (true, 380..) => "Search  ·  is:online  via:relay  in:saved",
-            (true, 248..) => "Search  ·  is:online  via:ssh",
-            (true, _) => "Search  ·  via:relay",
-            _ => "Search",
-        };
         let (x, y, width) = (sx + 12, sy + (sh - 20) / 2, sw - 44);
         if let Some(error) = &self.quality_error {
             c.text(x, y, error, 16., p.ink, width);
         } else if self.typed.is_empty() {
+            let choices: &[&str] = match &self.hub {
+                Some(hub) if hub.computers.is_empty() => &["Search tools", "Search"],
+                Some(_) => &[
+                    "Search  ·  is:ready  is:busy  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  via:lan  ·  in:saved",
+                    "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  in:saved",
+                    "Search  ·  is:online  via:relay  via:ssh  in:saved",
+                    "Search  ·  is:online  via:ssh",
+                    "Search  ·  via:relay",
+                    "Search",
+                ],
+                None => &["Search"],
+            };
+            let hint = c.hint(choices, 16., width);
             c.text(x, y, hint, 16., p.muted_ink, width);
         } else {
             c.search_text(x, y, &self.typed, 16., p.ink, width);

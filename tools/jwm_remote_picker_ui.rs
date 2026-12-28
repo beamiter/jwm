@@ -647,21 +647,29 @@ impl<'a> Dialog<'a> {
     fn draw(&mut self, qualities: &[StreamQuality]) -> RemoteResult<()> {
         let mut canvas = Canvas::new(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
-        canvas.text(
-            if self.hub.is_some() && self.width < 600 {
-                12
-            } else {
-                PAD
-            },
+        let left = if self.hub.is_some() && self.width < 600 {
+            12
+        } else {
+            PAD
+        };
+        let right = if self.hub.is_some() {
+            self.shortcut_buttons()
+                .map(|(_, _, x)| x.saturating_sub(8))
+                .min()
+                .unwrap_or(self.width - left)
+        } else {
+            self.width - left
+        };
+        canvas.title(
+            left,
             if self.hub.is_some() && self.height < 355 {
                 7
             } else {
                 23
             },
             self.title,
-            25.0,
             self.palette.ink,
-            self.width - PAD * 2,
+            right.saturating_sub(left),
         );
         match self.mode {
             Mode::Phone => return Err(invalid("phone sharing requires the session loop").into()),
