@@ -293,6 +293,13 @@ class Console:
             for i in range(75):
                 self.move(100 + 3 * i, 300 - i)
                 time.sleep(.025)
+        elif label == "remote_local_reference":
+            # Secondary output is off. Reset first so a stationary pointer
+            # still produces a motion event at the reference position.
+            self.move(128, 160, width=PRIMARY[0])
+            time.sleep(.2)
+            self.move(704, 576, width=PRIMARY[0])
+            time.sleep(.4)
         elif label in positions:
             self.move(*positions[label])
         else:
@@ -340,6 +347,8 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                     elif key in ("composed_events", "dma_events", "recovery_events",
                                   "keyboard_events", "drag_events", "remote_events", "phone_events",
                                   "remote_region_events", "remote_return_events", "pair_events", "drop_events",
+                                  "remote_local_125_events", "remote_local_200_events",
+                                  "remote_scaled_125_events", "remote_scaled_200_events",
                                   "send_events", "received_events", "x_drop_events", "ssh_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
@@ -511,7 +520,10 @@ def validate_remote_pair(dest):
     require([row[0] for row in drops] == ["drop_at", "drop_received", "drop_at", "drop_cancelled"],
             f"native applications must receive one copy and cancel the second drop: {drops}")
     positions = [(int(x), int(y)) for kind, x, y in (drops[0], drops[2])]
-    require(all(abs(x - (PRIMARY[0] + SECONDARY[0]) // 4) <= 24 and abs(y - PRIMARY[1] // 2) <= 24
+    # Viewer releases around one quarter of the combined width and halfway
+    # down the taller output. The fullscreen target is on the 125% head.
+    scale = 1.25
+    require(all(abs(x / scale - (PRIMARY[0] + SECONDARY[0]) // 4) <= 24 and abs(y / scale - PRIMARY[1] // 2) <= 24
                 for x, y in positions), f"wrong drop position on the shared desktop: {positions}")
     sent = json.loads((dest / "host/send_events.json").read_text())
     received = json.loads((dest / "viewer/received_events.json").read_text())
@@ -559,7 +571,7 @@ def validate_remote_pair(dest):
                 viewport_upscale=frame["encoded_dimensions"],
                 cursor_restored=True, previous_cursor_removed=True, cursor_menu_overlap_checked=True,
                 display_menu=dict(keyboard=True, pointer=True), obscured_resume=True, revoked=True,
-                file_drop=positions[0], rejected_drop=True, returned_file=returned,
+                file_drop=positions[0], file_drop_scale=scale, rejected_drop=True, returned_file=returned,
                 private_drag_rejected=True, move_only_rejected=True, interrupted_drag_cancelled=True, partial_read_cancelled=True)
 
 
@@ -642,6 +654,35 @@ def validate_vt_inputs(read):
     require(devices and devices == sorted(d["identifier"] for d in after["devices"]),
             "input devices missing before first physical event")
     return len(devices)
+
+
+def validate_scaled_desktop(read, dest, ratio, logical):
+    key = f"remote_scaled_{ratio}"
+    stats = read(key + "_frame")
+    require(stats.get("source_dimensions") == logical and stats.get("drawn_acks", 0) > 0,
+            f"{key} missing an acknowledged frame of {logical}")
+    require(max(abs(a - b) for a, b in zip(read(key), BLUE, strict=True)) < 20, f"{key} missing probe")
+    events = read(key + "_events")
+    clicks = [(i, e[4]) for i, e in enumerate(events) if e[0] == "button" and e[3] == "272"]
+    require([edge for _, edge in clicks] == ["Value(Pressed)", "Value(Released)"], f"{key} missing click")
+
+    def last_motion(rows):
+        point = next(((float(e[1]), float(e[2])) for e in reversed(rows) if e[0] == "motion"), None)
+        require(point is not None, f"{key} missing pointer motion")
+        return point
+
+    # In a 960x640 viewer, (640,480) on the fitted 4:3 image is the
+    # physical point (704,576). Allow a logical pixel of rounding.
+    local = last_motion(read(f"remote_local_{ratio}_events"))
+    remote = last_motion(events[:clicks[0][0]])
+    require(abs(local[0] - 704) < 1 and abs(local[1] - 576) < 1, f"{key} local reference {local}")
+    require(max(abs(a - b) for a, b in zip(local, remote)) <= 2.5,
+            f"{key} local {local} and remote {remote} point to different pixels")
+    x, y = map(round, remote)
+    with Image.open(dest / (key + "_unplugged.png")) as frame:
+        cursor = frame.convert("RGB").crop((x - 80, y - 80, x + 80, y + 80))
+        validate_cursor(cursor, key, (80, 80), background=BLUE)
+    return dict(scale_percent=ratio, source=logical, local=local, remote=remote, cursor=True)
 
 
 def validate_remote_dual(read, inactive):
@@ -1426,8 +1467,8 @@ def validate_recovery(read, multi_gpu=False, *, prime=False):
     return result
 
 
-def validate_cursor(pixels, name, position):
-    expected = Image.new("RGB", pixels.size, BACKGROUND)
+def validate_cursor(pixels, name, position, *, background=BACKGROUND):
+    expected = Image.new("RGB", pixels.size, background)
     box = ImageChops.difference(pixels, expected).getbbox()
     if position is None:
         require(box is None, f"{name} stale cursor after crossing")
@@ -1799,8 +1840,12 @@ def main():
                     with Image.open(dest / "remote_second_cursor-second.png") as frame:
                         validate_cursor(frame.convert("RGB").crop((560, 304, 720, 464)),
                                         "remote second output", (80, 80))
-                    summary[topology] = validate_remote_dual(
-                        lambda key: json.loads((dest / (key + ".json")).read_text()), inactive)
+                    def read_dual(key):
+                        return json.loads((dest / (key + ".json")).read_text())
+                    summary[topology] = validate_remote_dual(read_dual, inactive)
+                    summary[topology]["scaled"] = [
+                        validate_scaled_desktop(read_dual, dest, 125, [819, 614]),
+                        validate_scaled_desktop(read_dual, dest, 200, [512, 384])]
                 elif topology == "remote-resize":
                     summary[topology] = validate_remote_resize(
                         lambda key: json.loads((dest / (key + ".json")).read_text()))

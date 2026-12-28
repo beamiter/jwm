@@ -241,7 +241,7 @@ impl DesktopInput {
                 if pressed
                     && !state
                         .remote_desktop
-                        .includes(x.floor() as i32, y.floor() as i32)
+                        .includes_seat(x.floor() as i32, y.floor() as i32)
                 {
                     return true;
                 }

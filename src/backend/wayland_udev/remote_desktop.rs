@@ -69,6 +69,33 @@ impl Screen {
             && !state.soft_disabled_outputs.contains(&self.output.name())
             && Self::snapshot(&self.output).as_ref() == Some(self)
     }
+
+    /// The protocol advertises logical extents, but the udev seat, hit
+    /// testing and scanout cursor use the physical OutputInfo layout.
+    /// Preserve the output's signed origin and invert the cursor's floor
+    /// mapping within it. A pixel on another screen is never a substitute.
+    fn seat_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let project = |coordinate: i32, origin: i32, logical: i32, pixels: i32| {
+            let local = coordinate.checked_sub(origin)?;
+            if !(0..logical).contains(&local) || pixels <= 0 {
+                return None;
+            }
+            let offset = (local as u64 * pixels as u64).div_ceil(logical as u64);
+            origin.checked_add((offset as i32).min(pixels - 1))
+        };
+        let r = self.rect;
+        Some((
+            project(x, r.loc.x, r.size.w, self.mode.size.w)?,
+            project(y, r.loc.y, r.size.h, self.mode.size.h)?,
+        ))
+    }
+
+    fn contains_seat(&self, x: i32, y: i32) -> bool {
+        x.checked_sub(self.rect.loc.x)
+            .is_some_and(|v| (0..self.mode.size.w).contains(&v))
+            && y.checked_sub(self.rect.loc.y)
+                .is_some_and(|v| (0..self.mode.size.h).contains(&v))
+    }
 }
 
 struct Catalog {
@@ -185,10 +212,18 @@ impl Desktop {
         self.share.is_some()
     }
 
-    pub(super) fn includes(&self, x: i32, y: i32) -> bool {
+    fn seat_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        self.share
+            .as_ref()?
+            .screens
+            .iter()
+            .find_map(|s| s.seat_point(x, y))
+    }
+
+    pub(super) fn includes_seat(&self, x: i32, y: i32) -> bool {
         self.share
             .as_ref()
-            .is_some_and(|s| s.screens.iter().any(|o| o.rect.contains((x, y))))
+            .is_some_and(|s| s.screens.iter().any(|o| o.contains_seat(x, y)))
     }
 
     pub(super) fn take_event(&mut self) -> Option<SeatEvent> {
@@ -526,7 +561,11 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
                 }
                 return;
             }
-            Request::Motion { x, y } if state.remote_desktop.includes(x, y) => {
+            Request::Motion { x, y } if owns => {
+                let Some((x, y)) = state.remote_desktop.seat_point(x, y) else {
+                    stop(state, INVALID);
+                    return;
+                };
                 SeatEvent::Motion(x, y)
             }
             Request::Button { button, pressed } if (1..=9).contains(&button) && pressed <= 1 => {

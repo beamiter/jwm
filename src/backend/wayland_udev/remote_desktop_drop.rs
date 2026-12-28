@@ -133,7 +133,7 @@ impl Grant {
                     && share.frame_ready.load(Ordering::Acquire)
                     && share.live(state)
                     && whole_desktop(state, &share.screens)
-                    && state.remote_desktop.includes(at.x, at.y)
+                    && state.remote_desktop.includes_seat(at.x, at.y)
             }),
             Self::Viewer(origin) => origin.current(state) && origin.outside(at),
         }
@@ -259,18 +259,21 @@ pub(super) fn prepare(
     x: i32,
     y: i32,
 ) {
-    let at = Point::from((x, y));
-    let Some(grant) = state
+    let Some(share) = state
         .remote_desktop
         .share
         .as_ref()
         .filter(|share| share.owner == *owner)
-        .map(|share| Grant::Desktop(Arc::downgrade(&share.frame_ready)))
     else {
         object.stopped();
         return;
     };
-    pin(state, object, grant, at);
+    let Some(at) = state.remote_desktop.seat_point(x, y) else {
+        object.stopped();
+        return;
+    };
+    let grant = Grant::Desktop(Arc::downgrade(&share.frame_ready));
+    pin(state, object, grant, at.into());
 }
 
 fn pin(state: &mut JwmWaylandState, object: Object, grant: Grant, at: Point<i32, Logical>) {

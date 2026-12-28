@@ -78,6 +78,34 @@ report remote_region_events cat /remote-events
 step remote_revoke
 wait_exit "$host"
 wait_exit "$viewer"
+# The physical screen stays 1024x768. Each new logical size needs a
+# separate grant. Click well away from the center of a letterboxed viewer.
+for ratio in 125 200; do
+    if [ "$ratio" = 125 ]; then scale=1.25; else scale=2; fi
+    wlr-randr --output Virtual-1 --scale "$scale"
+    sleep .6
+    start_share --stats-json
+    step remote_approve
+    wait_log /host.log 'listening on' "$host"
+    open_viewer
+    sample_view "remote_scaled_$ratio" 2
+    : > /remote-events
+    xctl mousemove --window "$window" $((w * 2 / 3)) $((h * 3 / 4))
+    xctl click 1
+    wait_log /remote-events ' 272 Value(Released)' "$probe"
+    report "remote_scaled_${ratio}_events" cat /remote-events
+    wait_log /host.log '"drawn_acks":[1-9]' "$host"
+    report "remote_scaled_${ratio}_frame" grep -m1 '"drawn_acks":[1-9]' /host.log
+    step "remote_scaled_${ratio}_unplugged"
+    step remote_revoke
+    wait_exit "$host"
+    wait_exit "$viewer"
+    # Compare against an actual local input event on the remaining head.
+    : > /remote-events
+    step remote_local_reference
+    wait_log /remote-events ' motion ' "$probe"
+    report "remote_local_${ratio}_events" cat /remote-events
+done
 kill "$probe" "$xvfb"
 jwm-tool msg quit
 wait "$wm"

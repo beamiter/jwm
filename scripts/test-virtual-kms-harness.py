@@ -214,6 +214,34 @@ class DesktopTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 KMS.validate_remote_dual((data | {key: bad}).__getitem__, dimmed)
 
+    def test_scaled_desktop_matches_local_seat_and_scanout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            path = dest / "remote_scaled_200_unplugged.png"
+            frame = KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE)
+            frame.paste("magenta", (704, 574, 716, 595))
+            frame.save(path)
+            click = self.remote_edges("button", 272)
+            events = [["motion", "704", "574"]] + click
+            stats = dict(source_dimensions=[512, 384], drawn_acks=1)
+            data = dict(remote_scaled_200=KMS.BLUE, remote_scaled_200_events=events,
+                        remote_local_200_events=[["motion", "704", "576"]], remote_scaled_200_frame=stats)
+
+            def check(**changes):
+                return KMS.validate_scaled_desktop((data | changes).__getitem__, dest, 200, [512, 384])
+
+            self.assertEqual(check()["remote"], (704, 574))
+            for bad in [dict(remote_scaled_200_events=[["motion", "352", "287"]] + click),
+                        dict(remote_scaled_200_events=events[:-1]), dict(remote_scaled_200_events=click),
+                        dict(remote_local_200_events=[]), dict(remote_scaled_200=KMS.BACKGROUND),
+                        dict(remote_scaled_200_frame=stats | dict(drawn_acks=0)),
+                        dict(remote_scaled_200_frame=stats | dict(source_dimensions=[1024, 768]))]:
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    check(**bad)
+            KMS.Image.new("RGB", KMS.PRIMARY, KMS.BLUE).save(path)
+            with self.assertRaisesRegex(RuntimeError, "missing cursor"):
+                check()
+
     def test_pair_menu_capture_waits_for_the_popup_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             console = object.__new__(KMS.Console)
@@ -244,7 +272,7 @@ class DesktopTests(unittest.TestCase):
             trace = path / "host/pair_events.json"
             KMS.save(trace, events)
             deliveries = path / "host/drop_events.json"
-            point = ["drop_at", "590", "396"]
+            point = ["drop_at", "738", "496"]
             drops = [point, ["drop_received"], point, ["drop_cancelled"]]
             KMS.save(deliveries, drops)
             sent = path / "host/send_events.json"
@@ -308,6 +336,8 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_pair(path)
             KMS.save(received, returned)
             for bad in [drops[:-1], drops[:-1] + [["drop_received"]],
+                        [["drop_at", "590", "396"]] + drops[1:],
+                        drops[:2] + [["drop_at", "590", "396"]] + drops[3:],
                         [["drop_at", "23", "315"]] + drops[1:]]:
                 KMS.save(deliveries, bad)
                 with self.assertRaises(RuntimeError):

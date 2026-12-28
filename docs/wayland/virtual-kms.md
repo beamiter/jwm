@@ -95,7 +95,11 @@ done
   desktop pixels in the same window on return.
 - `remote-dual` checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
-  share with translated pointer coordinates.
+  share with translated pointer coordinates. After unplugging the second
+  output, it starts separate 125% and 200% shares. An off-center click in
+  the letterboxed X11 viewer must reach the same application pixel as the
+  virtual tablet, within one logical pixel. The test also checks the actual
+  scanout cursor and the dimensions of the acknowledged source frame.
 - `remote-resize` opens an X11 test window under x11rb and xcb in turn.
   It checks one-shot sizing, refusal without resize permission and the
   actual X window dimensions before and after a native viewer resize drag.
@@ -119,7 +123,8 @@ done
   chooser, checks that only an overlapping sprite is hidden and verifies
   that the sprite returns before the local Escape key dismisses the menu.
   A separate fixed whole-desktop session tests native file delivery at a
-  scaled point on the first display. A real Wayland data device verifies
+  point on a 125% display beside a 100% display. Both the accepting and
+  rejecting targets must receive the scaled position. A Wayland data device verifies
   the staged contents. A second application rejects the same offer and
   must see cancellation without a drop.
 

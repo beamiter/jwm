@@ -342,6 +342,44 @@ mod tests {
     }
 
     #[test]
+    fn scaled_desktop_motion_round_trips_through_the_cursor_on_its_own_output() {
+        let output = test_output("Left");
+        let (left, top) = (-64, 7);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            output.change_current_state(
+                None,
+                None,
+                Some(smithay::output::Scale::Fractional(scale)),
+                Some((left, top).into()),
+            );
+            let screen = Screen::snapshot(&output).unwrap();
+            let size = screen.rect.size;
+            let pixels = screen.mode.size;
+            for x in 0..size.w {
+                for y in 0..size.h {
+                    let (px, py) = screen.seat_point(left + x, top + y).unwrap();
+                    assert!(screen.contains_seat(px, py));
+                    assert_eq!(within(px - left, pixels.w, size.w), Some(x));
+                    assert_eq!(within(py - top, pixels.h, size.h), Some(y));
+                }
+            }
+            assert!(screen.contains_seat(-1, top + 47));
+            assert!(!screen.contains_seat(0, top));
+            assert!(!screen.contains_seat(left, top + 48));
+            for (x, y) in [
+                (left - 1, top),
+                (left, top - 1),
+                (left + size.w, top),
+                (left, top + size.h),
+                (i32::MAX, top),
+                (left, i32::MIN),
+            ] {
+                assert!(screen.seat_point(x, y).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn bounded_cursor_tree_preserves_offsets_and_rejects_hostile_geometry() {
         let id = Id::new();
         let (_, box_) = geometry(&[block(&id, 12, 8, 8, 5, 0)], (10, 10)).unwrap();
