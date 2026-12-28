@@ -1056,6 +1056,11 @@ impl View {
     }
 }
 
+struct LayoutIdle {
+    source: glib::SourceId,
+    expedited: bool,
+}
+
 #[derive(Default)]
 struct PreviewState {
     generation: Generation,
@@ -1073,7 +1078,7 @@ struct PreviewState {
     cache: RefCell<Arc<Mutex<images::Cache>>>,
     prefetch: RefCell<Option<Arc<images::Prefetch>>>,
     reverse: Cell<bool>,
-    layout_queued: Cell<bool>,
+    layout_idle: RefCell<Option<LayoutIdle>>,
     paint_trace: RefCell<Option<PaintTrace>>,
     active_trace: Cell<Option<Trace>>,
 }
@@ -1117,6 +1122,9 @@ impl PreviewState {
             trace.mark("closed");
         }
         self.paint_trace.take();
+        if let Some(idle) = self.layout_idle.take() {
+            idle.source.remove();
+        }
         self.current.take();
         self.cursor.take();
         self.generation.clear();
@@ -1349,37 +1357,80 @@ impl PreviewState {
                 .trace
                 .fields("fit_notice", format_args!("width={width} height={height}"));
         }
-        if self.layout_queued.replace(true) {
+        // A cold PNG is admitted only after a real allocation is available.
+        // Let that one pending worker start just after GDK redraw priority,
+        // rather than competing with unrelated default-idle sources. The
+        // normal resize/upgrade and original-size paths retain default idle.
+        let expedited = self.running.borrow().is_none()
+            && self.pending.borrow().as_ref().is_some_and(|request| {
+                !request.original
+                    && request.expected.is_none()
+                    && images::format(Path::new(&request.target.name)) == Some(PreviewFormat::Png)
+            })
+            && self
+                .current
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.image.fit_size())
+                .is_some();
+        self.schedule_layout_idle(expedited);
+    }
+
+    fn schedule_layout_idle(self: &Rc<Self>, expedited: bool) {
+        if self
+            .layout_idle
+            .borrow()
+            .as_ref()
+            .is_some_and(|idle| idle.expedited || !expedited)
+        {
             return;
         }
+        // Promote an already scheduled normal idle rather than enqueue a
+        // second callback. All work still runs outside size allocation.
+        if let Some(idle) = self.layout_idle.take() {
+            idle.source.remove();
+        }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            let Some(state) = weak.upgrade() else { return };
-            state.layout_queued.set(false);
-            if state.pending.borrow().is_some() {
-                state.start_pending();
-                return;
+        let priority = if expedited {
+            glib::Priority::from(gtk::gdk::ffi::GDK_PRIORITY_REDRAW + 1)
+        } else {
+            glib::Priority::DEFAULT_IDLE
+        };
+        let source = glib::idle_add_local_full(priority, move || {
+            if let Some(state) = weak.upgrade() {
+                state.layout_idle.take();
+                state.run_layout_idle(expedited);
             }
-            if state.running.borrow().is_some() {
-                return;
-            }
-            let Some(shown) = state.shown.get() else {
-                return;
-            };
-            let Some(view) = state.current.borrow().clone() else {
-                return;
-            };
-            if !view
-                .image
-                .size_button
-                .upgrade()
-                .is_some_and(|b| b.is_active())
-                && let Some(PreviewSize::Fit { width, height }) = view.image.fit_size()
-                && shown.needs_more_pixels(width, height)
-            {
-                state.request(false, Some(shown.version), RequestCause::ViewportUpgrade);
-            }
+            glib::ControlFlow::Break
         });
+        self.layout_idle
+            .replace(Some(LayoutIdle { source, expedited }));
+    }
+
+    fn run_layout_idle(self: &Rc<Self>, expedited: bool) {
+        if self.pending.borrow().is_some() {
+            self.start_pending_after_layout(Some(expedited));
+            return;
+        }
+        if self.running.borrow().is_some() {
+            return;
+        }
+        let Some(shown) = self.shown.get() else {
+            return;
+        };
+        let Some(view) = self.current.borrow().clone() else {
+            return;
+        };
+        if !view
+            .image
+            .size_button
+            .upgrade()
+            .is_some_and(|b| b.is_active())
+            && let Some(PreviewSize::Fit { width, height }) = view.image.fit_size()
+            && shown.needs_more_pixels(width, height)
+        {
+            self.request(false, Some(shown.version), RequestCause::ViewportUpgrade);
+        }
     }
 
     fn change_size(self: &Rc<Self>, button: &gtk::ToggleButton) {
@@ -1447,6 +1498,10 @@ impl PreviewState {
     }
 
     fn start_pending(self: &Rc<Self>) {
+        self.start_pending_after_layout(None);
+    }
+
+    fn start_pending_after_layout(self: &Rc<Self>, layout_dispatch: Option<bool>) {
         if self.running.borrow().is_some() {
             return;
         }
@@ -1471,6 +1526,12 @@ impl PreviewState {
                     return;
                 };
                 if let PreviewSize::Fit { width, height } = size {
+                    if let Some(expedited) = layout_dispatch {
+                        request.trace.fields(
+                            "layout_idle_dispatch",
+                            format_args!("expedited={expedited}"),
+                        );
+                    }
                     request
                         .trace
                         .fields("fit_ready", format_args!("width={width} height={height}"));
@@ -2706,6 +2767,36 @@ mod tests {
         state.reset();
         assert!(state.pending.borrow().is_none());
         assert!(state.generation.requested.get().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires exclusive default GLib context; run separately"]
+    fn layout_idle_promotion_coalesces_and_reset_removes_source() {
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().expect("exclusive default context");
+        let state = Rc::new(PreviewState::default());
+        let source = |state: &PreviewState| {
+            let layout = state.layout_idle.borrow();
+            let idle = layout.as_ref().unwrap();
+            context.find_source_by_id(&idle.source).unwrap()
+        };
+        state.schedule_layout_idle(false);
+        let normal = source(&state);
+        state.schedule_layout_idle(false);
+        assert_eq!(source(&state), normal);
+        state.schedule_layout_idle(true);
+        let expedited = source(&state);
+        assert!(normal.is_destroyed());
+        assert_ne!(normal, expedited);
+        assert!(state.layout_idle.borrow().as_ref().unwrap().expedited);
+        state.schedule_layout_idle(false);
+        state.schedule_layout_idle(true);
+        assert_eq!(source(&state), expedited);
+        state.reset();
+        assert!(expedited.is_destroyed());
+        assert!(state.running.borrow().is_none());
+        assert!(state.pending.borrow().is_none());
+        assert!(state.layout_idle.borrow().is_none());
     }
 
     #[test]
