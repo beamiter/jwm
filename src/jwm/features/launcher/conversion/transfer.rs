@@ -2,7 +2,7 @@
 //! Both quantities and the output unit must be explicit.
 
 use super::super::{format_conversion, tokenize};
-use super::{CalculationDetails, Dimension, QueryMode, Tokens, UNITS, Unit, quantity};
+use super::{CalculationDetails, Dimension, QueryMode, Token, UNITS, Unit, quantity};
 
 // Share a single scale between a size and its rate. Bare "Mb" and "Gb"
 // remain invalid storage units. For a rate, Mbps and MBps differ by eight.
@@ -82,7 +82,7 @@ impl<'a> RateQuery<'a> {
     pub(super) fn solve(
         self,
         start: usize,
-        tokens: Tokens,
+        tokens: &[Token],
         target: Unit,
         explain: bool,
     ) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
@@ -104,7 +104,7 @@ impl<'a> RateQuery<'a> {
             _ => return Err(UNITS),
         };
         let (a, left) = quantity(self.first, start, tokens, first_dim)?;
-        let (b, right) = quantity(self.second, second_start, second_tokens, second_dim)?;
+        let (b, right) = quantity(self.second, second_start, &second_tokens, second_dim)?;
         let multiply = matches!(target.dimension, Storage | Length);
         let travel = matches!(first_dim, Length | Speed);
         if a < 0.0 || b < 0.0 || (!multiply && b == 0.0) {

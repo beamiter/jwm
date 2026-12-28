@@ -3,7 +3,9 @@
 
 mod transfer;
 
-use super::{CALCULATOR_EXAMPLE, CalculationDetails, QueryMode, Tokens, evaluate_tokens};
+use super::{
+    CALCULATOR_EXAMPLE, CalculationDetails, QueryMode, Token, evaluate_tokens, expression_hint,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dimension {
@@ -155,7 +157,7 @@ const UNITS: &str = "Use compatible units, e.g. 5 km to mi";
 pub(super) fn convert(
     normalized: &str,
     unit_start: usize,
-    tokens: Tokens,
+    tokens: &[Token],
     explain: bool,
 ) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
     let (source, destination) = [" to ", "→", "->", "转", " in "]
@@ -180,7 +182,7 @@ pub(super) fn convert(
 fn quantity(
     text: &str,
     unit_start: usize,
-    tokens: Tokens,
+    tokens: &[Token],
     dimension: Dimension,
 ) -> Result<(f64, Unit), &'static str> {
     let name = text.get(unit_start..).ok_or(CALCULATOR_EXAMPLE)?;
@@ -188,7 +190,7 @@ fn quantity(
         if from.dimension != dimension {
             return Err(UNITS);
         }
-        let value = evaluate_tokens(tokens, false, None).ok_or(CALCULATOR_EXAMPLE)?;
+        let value = evaluate_tokens(tokens, false, None).ok_or_else(|| expression_hint(tokens))?;
         Ok((value, from))
     } else {
         mixed_quantity(text.trim(), dimension).ok_or(UNITS)

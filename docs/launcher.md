@@ -421,7 +421,9 @@ reuse as a rate in `adjust(base,rate)` (调整).
 from left to right. Put a space or opening parenthesis after the word.
 Discounts range from 0 to 100 percent. A bare `%` still calculates the
 remainder, so `7%4` gives 3. While editing `=15%`, finish the expression
-before pressing `Enter`.
+before pressing `Enter`. If the rate or starting value is invalid, the
+calculator gives a hint. For example, `=change(0,25)` asks for a positive
+starting value.
 
 ## Color contrast
 

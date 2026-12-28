@@ -397,19 +397,37 @@ fn calculate(
     let normalized = math_text(text);
     let (tokens, end) = tokenize(&normalized).ok_or(CALCULATOR_EXAMPLE)?;
     if end != normalized.len() {
-        return conversion::convert(&normalized, end, tokens, explain);
+        return conversion::convert(&normalized, end, &tokens, explain);
     }
     // A bare "pi" can be an application name. "=pi" explicitly asks for π.
     let explicit_pi = query.starts_with(['=', '＝']) && matches!(tokens.as_slice(), [Token::Pi]);
     let mut steps = Vec::new();
-    let value = evaluate_tokens(tokens, !explicit_pi, explain.then_some(&mut steps))
-        .ok_or(CALCULATOR_EXAMPLE)?;
+    let value = evaluate_tokens(&tokens, !explicit_pi, explain.then_some(&mut steps))
+        .ok_or_else(|| expression_hint(&tokens))?;
     let details = (!steps.is_empty()).then(|| CalculationDetails::arithmetic(&steps));
     Ok((QueryMode::Answer(value), details))
 }
 
+// Derive a relevant example only on failure. Reuse the parsed operators
+// so full-width input and localized function names get the same guidance.
+fn expression_hint(tokens: &[Token]) -> &'static str {
+    tokens
+        .iter()
+        .find_map(|token| match token {
+            Token::Call(Function::Change) => {
+                Some("Use change(before, after) with a positive starting value")
+            }
+            Token::Call(Function::Pct) => Some("Use pct(part, whole) with a nonzero whole"),
+            Token::Call(Function::Adjust) => Some("Try adjust(240, 15) or adjust(240, -15)"),
+            Token::PercentOff => Some("Use a discount from 0% to 100%, e.g. 15% off 240"),
+            Token::PercentOf => Some("Try 15% of 240"),
+            _ => None,
+        })
+        .unwrap_or(CALCULATOR_EXAMPLE)
+}
+
 fn evaluate_tokens(
-    tokens: Tokens,
+    tokens: &[Token],
     require_operator: bool,
     steps: Option<&mut Vec<Operation>>,
 ) -> Option<f64> {
@@ -2050,7 +2068,7 @@ impl Operation {
 }
 
 struct Parser<'a> {
-    tokens: Tokens,
+    tokens: &'a [Token],
     at: usize,
     steps: Option<&'a mut Vec<Operation>>,
 }
@@ -3965,6 +3983,23 @@ mod tests {
             parse_query("apps:15% off 200"),
             QueryMode::Apps(_)
         ));
+    }
+
+    #[test]
+    fn invalid_percentage_hints_use_the_parsed_operation_including_conversions() {
+        for (query, hint) in [
+            ("=change(0,10)", "positive starting value"),
+            ("＝占比（３０，０）", "nonzero whole"),
+            ("=adjust(240,)", "adjust(240, -15)"),
+            ("=101% off 2 h to min", "0% to 100%"),
+            ("=5% of (", "15% of 240"),
+            ("=7%0", CALCULATOR_EXAMPLE),
+        ] {
+            let (QueryMode::CalculatorHint(message), None) = parse_for_panel(query) else {
+                panic!("expected a non-actionable hint for {query}");
+            };
+            assert!(message.contains(hint), "{query}: {message}");
+        }
     }
 
     #[test]
