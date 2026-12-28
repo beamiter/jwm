@@ -58,7 +58,7 @@ title_id() {
   timeout 15s xdotool search --sync --onlyvisible --name "$1" | sed -n '1p'
 }
 
-for attempt in 1 2 3 4 5; do
+for _ in 1 2 3 4 5; do
   if xdotool getdisplaygeometry >/dev/null 2>&1; then
     break
   fi
@@ -86,7 +86,7 @@ dialog=$(title_id '^JWM Files · New Folder$')
 xdotool windowfocus --sync "$dialog"
 xdotool type --clearmodifiers 'smoke-child'
 xdotool key Return
-for attempt in {1..30}; do
+for _ in {1..30}; do
   [[ ! -d "$root/next/smoke-child" ]] || break
   sleep 0.1
 done
@@ -119,7 +119,7 @@ activate_first_row() {
 
 visit_path open-doc
 activate_first_row
-for attempt in {1..50}; do
+for _ in {1..50}; do
   [[ ! -s "$root/launch.receipt" ]] || break
   sleep 0.1
 done
@@ -163,7 +163,7 @@ sleep 0.5
 conflict_dialog=$(title_id '^JWM Files · Rename$')
 xdotool windowfocus --sync "$conflict_dialog"
 xdotool key --clearmodifiers Escape
-for attempt in {1..40}; do
+for _ in {1..40}; do
   if ! xdotool getwindowname "$conflict_dialog" >/dev/null 2>&1; then
     break
   fi
@@ -177,7 +177,7 @@ fi
 [[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
 xdotool windowfocus --sync "$window"
 rename_first_row renamed.txt
-for attempt in {1..30}; do
+for _ in {1..30}; do
   [[ ! -f "$root/rename-fixture/renamed.txt" ]] || break
   sleep 0.1
 done
@@ -203,7 +203,7 @@ dialog=$(title_id '^JWM Files · 确认撤销或重做$')
 xdotool windowfocus --sync "$dialog"
 # The default action must cancel even when the real shortcut opened this dialog.
 xdotool key --clearmodifiers Return
-for attempt in {1..40}; do
+for _ in {1..40}; do
   if ! xdotool getwindowname "$dialog" >/dev/null 2>&1; then
     break
   fi
@@ -222,7 +222,7 @@ dialog=$(title_id '^JWM Files · 确认撤销或重做$')
 xdotool windowfocus --sync "$dialog"
 # Cancel initially has focus; explicitly select and activate the undo button.
 xdotool key --clearmodifiers Tab space
-for attempt in {1..40}; do
+for _ in {1..40}; do
   [[ ! -f "$root/rename-fixture/a-source.txt" ]] || break
   sleep 0.1
 done
@@ -247,7 +247,7 @@ xdotool windowfocus --sync "$dialog"
 xdotool key --clearmodifiers ctrl+a
 xdotool type --clearmodifiers 'n-kept-selection.txt'
 xdotool key Return
-for attempt in {1..30}; do
+for _ in {1..30}; do
   [[ ! -f "$root/watch-fixture/n-kept-selection.txt" ]] || break
   sleep 0.1
 done
@@ -294,7 +294,7 @@ xdotool windowfocus --sync "$dialog"
 xdotool key --clearmodifiers ctrl+a
 xdotool type --clearmodifiers 'grid-renamed.txt'
 xdotool key Return
-for attempt in {1..30}; do
+for _ in {1..30}; do
   [[ ! -f "$root/grid-switch/grid-renamed.txt" ]] || break
   sleep 0.1
 done
@@ -321,7 +321,7 @@ copy_link=$'file space%\x80 (copy).txt'
 copy_sibling=$'file space%\x80 (copy 2).txt'
 ln -s missing "$root/copy-conflict/$copy_link"
 xdotool key --clearmodifiers ctrl+shift+v
-for attempt in {1..40}; do
+for _ in {1..40}; do
   [[ ! -f "$root/copy-conflict/$copy_sibling" ]] || break
   sleep 0.1
 done
@@ -331,7 +331,7 @@ cmp "$root/copy-from/$copy_name" "$root/copy-conflict/$copy_sibling"
 printf 'GTK4 X11 copy: explicit keep-both published a byte-exact sibling without replacement\n'
 visit_path copy-to
 xdotool key --clearmodifiers ctrl+v
-for attempt in {1..40}; do
+for _ in {1..40}; do
   [[ ! -f "$root/copy-to/$copy_name" ]] || break
   sleep 0.1
 done
@@ -352,7 +352,7 @@ xdotool mousemove --window "$window" 350 72 click 1
 xdotool key --clearmodifiers ctrl+c
 visit_path tree-copy-to
 xdotool key --clearmodifiers ctrl+v
-for attempt in {1..100}; do
+for _ in {1..100}; do
   if [[ -f "$root/tree-copy-to/private-folder/nested/payload.txt" ]] \
     && [[ $(find "$root/tree-copy-to" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]] \
     && [[ -z $(find "$root" -maxdepth 1 -name '.jwm-files-copy-*' -print -quit) ]]; then
@@ -403,7 +403,7 @@ xdotool key --clearmodifiers ctrl+x
 [[ $(stat -c '%d:%i' "$root/cut-from/$cut_name") == "$original_id" ]]
 visit_path cut-to
 xdotool key --clearmodifiers ctrl+v
-for attempt in {1..40}; do
+for _ in {1..40}; do
   [[ ! -f "$root/cut-to/$cut_name" ]] || break
   sleep 0.1
 done
@@ -427,7 +427,7 @@ xdotool mousemove --window "$window" 350 72 click 1
 xdotool key --clearmodifiers ctrl+x
 visit_path cut-folder-to
 xdotool key --clearmodifiers ctrl+v
-for attempt in {1..40}; do
+for _ in {1..40}; do
   [[ ! -f "$root/cut-folder-to/recording/.payload" ]] || break
   sleep 0.1
 done
@@ -468,7 +468,7 @@ uri_dialog=$(title_id '^JWM Files · New Folder$')
 xdotool windowfocus --sync "$uri_dialog"
 xdotool type --clearmodifiers 'raw-uri-proof'
 xdotool key --clearmodifiers Return
-for attempt in {1..35}; do
+for _ in {1..35}; do
   [[ ! -d "$raw_dir/raw-uri-proof" ]] || break
   sleep 0.1
 done
@@ -512,7 +512,7 @@ preview=$(title_id '^JWM Files · Preview$')
 [[ "$preview" != "$window" ]]
 xdotool windowfocus --sync "$preview"
 xdotool key --clearmodifiers Escape
-for attempt in {1..20}; do
+for _ in {1..20}; do
   xdotool search --onlyvisible --name '^JWM Files · Preview$' >/dev/null 2>&1 || break
   sleep 0.1
 done
@@ -793,6 +793,21 @@ mkdir -m700 "$root/dnd"
     JWM_FILE_DND_PRIVATE_DISPLAY="$DISPLAY" JWM_FILE_DND_FIXTURE="$1" \
     timeout 50s cargo test --locked wayland_acceptance::native_x11_drop_copies_one_exact_file -- --exact --ignored --nocapture
   ' files-dnd "$root/dnd"
+)
+
+# Exercise both sides of the same icon boundary. GTK reserves a larger cell
+# around the tile, where a left drag selects and a right click opens the folder.
+(
+  cd "$(dirname "$0")/.."
+  for test in \
+    pointer_evolution_acceptance::native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead \
+    pointer_evolution_acceptance::native_grid_rubberband_autoscroll_keeps_anchor_and_columns \
+    folder_context_acceptance::native_grid_cell_gutters_open_folder_actions_without_changing_selection
+  do
+    GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+      dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' \
+      timeout 65s cargo test --locked --bin jwm-files "$test" -- --exact --ignored --nocapture
+  done
 )
 
 # Exercise the normal Home Trash keyboard refresh on an authenticated private display.

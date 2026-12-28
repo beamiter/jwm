@@ -736,6 +736,167 @@ fn native_keyboard_context_uses_the_primary_selection_and_empty_folder() {
 
 #[test]
 #[ignore = "requires a private X11 display and xdotool"]
+fn native_grid_cell_gutters_open_folder_actions_without_changing_selection() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("icon gutters");
+    fs::create_dir(&directory).unwrap();
+    fs::create_dir(directory.join("child folder")).unwrap();
+    for name in ["alpha.txt", "beta.txt"] {
+        fs::write(directory.join(name), name).unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.GridGutterContextAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &directory,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let (selection, model) = primary(&window);
+    until(
+        || window.is_mapped() && model.n_items() == 3,
+        "gutter fixture committed",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    until(
+        || current_view(&window).is::<gtk::GridView>(),
+        "gutter icon view mapped",
+    );
+    let grid = current_view(&window).downcast::<gtk::GridView>().unwrap();
+    grid.set_max_columns(3);
+    grid.set_min_columns(3);
+    until(
+        || {
+            descendants(grid.upcast_ref()).into_iter().any(|tile| {
+                if !tile.has_css_class("jwm-file-tile") || !tile.is_mapped() {
+                    return false;
+                }
+                let Some(content) = tile.compute_bounds(&grid) else {
+                    return false;
+                };
+                tile.parent()
+                    .and_then(|cell| cell.compute_bounds(&grid))
+                    .is_some_and(|slot| slot.width() - content.width() >= 16.0)
+            })
+        },
+        "three-column grid allocated compact tiles with inner gutters",
+    );
+    let id = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ])
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    selection.select_all();
+    let expected = selection.selection().copy();
+    let gutter = |left: bool| {
+        let tile = row_label(&window, "alpha.txt").parent().unwrap();
+        assert!(tile.has_css_class("jwm-file-tile"));
+        let cell = tile.parent().unwrap();
+        let content = tile.compute_bounds(&grid).unwrap();
+        let slot = cell.compute_bounds(&grid).unwrap();
+        let (start, end) = if left {
+            (slot.x(), content.x())
+        } else {
+            (content.x() + content.width(), slot.x() + slot.width())
+        };
+        assert!(end - start >= 4.0, "fixture needs space inside the cell");
+        let point =
+            gtk::graphene::Point::new((start + end) / 2.0, content.y() + content.height() / 2.0);
+        assert_eq!(
+            grid.pick(point.x() as f64, point.y() as f64, gtk::PickFlags::DEFAULT),
+            Some(cell),
+            "the right click must hit GTK's cell outside the file content"
+        );
+        point
+    };
+    let open_gutter = |left| {
+        secondary_click(&window, &id, grid.upcast_ref(), gutter(left));
+        until(
+            || mapped_menu(&window, "jwm-files-folder-menu").is_some(),
+            "icon gutter opened the folder menu",
+        );
+        assert!(mapped_menu(&window, "jwm-files-row-menu").is_none());
+        assert!(selection.selection().equals(&expected));
+        mapped_menu(&window, "jwm-files-folder-menu").unwrap()
+    };
+    for left in [true, false] {
+        open_gutter(left);
+        context_key("Escape");
+        until(
+            || {
+                mapped_menu(&window, "jwm-files-folder-menu").is_none()
+                    && primary_has_focus(&window)
+            },
+            "gutter menu Escape restored primary focus",
+        );
+        assert!(selection.selection().equals(&expected));
+        context_key("shift+F10");
+        until(
+            || mapped_menu(&window, "jwm-files-row-menu").is_some(),
+            "keyboard context still follows the preserved file selection",
+        );
+        context_key("Escape");
+        until(
+            || mapped_menu(&window, "jwm-files-row-menu").is_none() && primary_has_focus(&window),
+            "selection context closed before the next gutter click",
+        );
+    }
+    row_menu(&window, &id, "alpha.txt");
+    context_key("Escape");
+    until(
+        || mapped_menu(&window, "jwm-files-row-menu").is_none(),
+        "the file itself still owns its pointer menu",
+    );
+    assert!(selection.selection().equals(&expected));
+    activate_menu_item(&open_gutter(false), "新建文件夹");
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| {
+                let dialog = widget.downcast::<gtk::Dialog>().ok()?;
+                (dialog.is_mapped()
+                    && dialog.title().as_deref() == Some("JWM Files · New Folder")
+                    && dialog.transient_for().as_ref() == Some(&window))
+                .then_some(dialog)
+            })
+    };
+    until(|| dialog().is_some(), "gutter New Folder editor opened");
+    let dialog = dialog().unwrap();
+    let entry = descendants(dialog.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    entry.set_text("created from icon gutter");
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || has_name(&model, OsStr::new("created from icon gutter")),
+        "gutter action created a folder in the displayed directory",
+    );
+    assert!(directory.join("created from icon gutter").is_dir());
+    assert!(
+        !directory
+            .join("child folder")
+            .join("created from icon gutter")
+            .exists()
+    );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool"]
 fn native_empty_folder_reveals_hidden_items_and_creates_a_folder() {
     gtk::init().unwrap();
     let fixture = Fixture::new();

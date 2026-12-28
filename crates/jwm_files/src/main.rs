@@ -2106,7 +2106,10 @@ fn open_window_for_tabs(
     folder_context::install(
         &views,
         &state.borrow().empty_folder.panel,
-        [list.upcast_ref(), grid.upcast_ref()],
+        [
+            (list.upcast_ref(), &folder_drop_rows),
+            (grid.upcast_ref(), &grid_rows),
+        ],
         &state,
         &model,
         &selection,

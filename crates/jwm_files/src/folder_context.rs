@@ -1,6 +1,7 @@
 //! Folder actions and keyboard routing for the primary view's context menus.
 use crate::{
-    Browser, Shared, context_scope::Scope, primary_list, row_context, row_model::FileRowModel,
+    Browser, Shared, context_scope::Scope, drop_copy_ui::FolderRowTargets, primary_list,
+    row_context, row_model::FileRowModel,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
@@ -99,6 +100,7 @@ fn folder_opener(
     views: &gtk::Stack,
     state: &Shared,
     model: &FileRowModel,
+    rows: Rc<FolderRowTargets>,
 ) -> impl Fn(gdk::Rectangle, Option<&gtk::GestureClick>) + Clone + 'static {
     let popup = Rc::new(RefCell::new(None::<gtk::PopoverMenu>));
     let scope = Rc::new(Cell::new(None));
@@ -164,8 +166,22 @@ fn folder_opener(
         let (view, open) = (view.downgrade(), open.clone());
         move |gesture, _, x, y| {
             let Some(view) = view.upgrade() else { return };
-            // A row or tile (including its margins) belongs to the row menu.
-            if view.pick(x, y, gtk::PickFlags::DEFAULT).as_ref() == Some(&view) {
+            let Some(hit) = view.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                return;
+            };
+            // Compact icon tiles leave canvas inside GTK's uniform cells.
+            // Match file dragging and marquee selection at the registered
+            // content boundary, while keeping the list's full-row menus.
+            // Popovers parented to the view own their own pointer events.
+            if hit.is::<gtk::Popover>() || hit.ancestor(gtk::Popover::static_type()).is_some() {
+                return;
+            }
+            let background = if view.is::<gtk::GridView>() {
+                rows.row_ancestor(&view, &hit).is_none()
+            } else {
+                hit == view
+            };
+            if background {
                 open(gdk::Rectangle::new(x as i32, y as i32, 1, 1), Some(gesture));
             }
         }
@@ -177,15 +193,15 @@ fn folder_opener(
 pub(super) fn install(
     views: &gtk::Stack,
     empty_panel: &gtk::Box,
-    primary: [&gtk::Widget; 2],
+    primary: [(&gtk::Widget, &Rc<FolderRowTargets>); 2],
     state: &Shared,
     model: &FileRowModel,
     selection: &gtk::MultiSelection,
 ) {
-    let menus = primary.map(|view| {
+    let menus = primary.map(|(view, targets)| {
         (
             view.downgrade(),
-            folder_opener(view, views, state, model),
+            folder_opener(view, views, state, model, targets.clone()),
             row_context::keyboard_opener(view, state, model, selection),
         )
     });

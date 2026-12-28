@@ -885,6 +885,9 @@ unknown sizes and leaves folders and symbolic links out of the byte total.
 Right-click empty space in the main list or icon view for **粘贴**,
 **新建文件夹**, **新建文件…**, **在此处打开终端**, and **刷新**. The menu targets the directory visible when
 it opened and leaves the current selection in place.
+In icon view, the gaps around the compact file tiles also open this folder
+menu, including the empty part of a cell beside a selected file. Right-click
+the tile itself for that file's actions.
 With the file view focused, press **Shift+F10** or the **Menu** key to open
 the item menu for the current selection. With no selection, the same
 keys open the folder menu.

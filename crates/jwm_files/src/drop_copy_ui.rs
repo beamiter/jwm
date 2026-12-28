@@ -923,7 +923,11 @@ impl FolderRowTargets {
 
     // Keep coordinate hit testing identical for drag-and-drop: only the picked
     // widget and its ancestors can identify the registered item child.
-    fn row_ancestor(&self, view: &gtk::Widget, descendant: &gtk::Widget) -> Option<gtk::ListItem> {
+    pub(super) fn row_ancestor(
+        &self,
+        view: &gtk::Widget,
+        descendant: &gtk::Widget,
+    ) -> Option<gtk::ListItem> {
         let rows = self.rows.borrow();
         let mut hit = descendant.clone();
         while &hit != view {
