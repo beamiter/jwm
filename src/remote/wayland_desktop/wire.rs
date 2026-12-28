@@ -2,6 +2,11 @@
 //! capture buffers and the control handle. Never resolve a replacement by name.
 #[path = "cursor.rs"]
 mod cursor;
+#[cfg(feature = "remote-h264")]
+#[path = "gpu.rs"]
+mod gpu;
+#[cfg(feature = "remote-h264")]
+use crate::remote::wayland_dma_capture::{Formats, Gpu};
 #[path = "file_drop.rs"]
 pub(super) mod file_drop;
 
@@ -47,11 +52,15 @@ struct Output {
     frame: Option<ExtImageCopyCaptureFrameV1>,
     normal: bool,
     changed: bool,
-    ready: bool,
+    result: Option<Result<(), ()>>,
+    #[cfg(feature = "remote-h264")]
+    formats: Formats,
 }
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "remote-h264")]
+    gpu: Gpu,
     globals: Vec<u32>,
     desktop: Option<JwmRemoteDesktopV1>,
     shm: Option<wl_shm::WlShm>,
@@ -266,6 +275,19 @@ impl Wire {
         monitors: &[usize],
         deadline: Instant,
     ) -> RemoteResult<()> {
+        self.capture(monitors, None, deadline)
+    }
+
+    fn capture(
+        &mut self,
+        monitors: &[usize],
+        target: Option<&wl_buffer::WlBuffer>,
+        deadline: Instant,
+    ) -> RemoteResult<()> {
+        self.state.check()?;
+        if target.is_some() && monitors.len() != 1 {
+            return Err("a DMA-BUF capture needs one Wayland output".into());
+        }
         let qh = self.queue.handle();
         for &i in monitors {
             let out = &mut self.state.outputs[i];
@@ -275,16 +297,27 @@ impl Wire {
                 .ok_or("display was not authorized")?
                 .create_frame(&qh, i);
             let (w, h) = out.size.unwrap();
-            frame.attach_buffer(&out.storage.as_ref().unwrap().1);
+            frame.attach_buffer(target.unwrap_or_else(|| &out.storage.as_ref().unwrap().1));
             frame.damage_buffer(0, 0, w.into(), h.into());
             frame.capture();
             out.frame = Some(frame);
             out.normal = false;
-            out.ready = false;
+            out.result = None;
         }
-        self.wait(deadline, |s| monitors.iter().all(|&i| s.outputs[i].ready))?;
+        let wait = self.wait(deadline, |s| {
+            monitors.iter().all(|&i| s.outputs[i].result.is_some())
+        });
+        // End the frame before a failed DMA-BUF attempt can retry in SHM.
+        // Revocation and protocol errors remain terminal on this connection.
         for &i in monitors {
             self.state.outputs[i].frame.take().unwrap().destroy();
+        }
+        wait?;
+        if monitors
+            .iter()
+            .any(|&i| self.state.outputs[i].result != Some(Ok(())))
+        {
+            return Err("Wayland compositor rejected desktop capture frame".into());
         }
         Ok(())
     }
@@ -346,6 +379,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 version,
             } if version >= 1 => {
                 match interface.as_str() {
+                    #[cfg(feature = "remote-h264")]
+                    "zwp_linux_dmabuf_v1" => {
+                        // This global is optional. Withdrawal switches the
+                        // existing authorized session back to SHM.
+                        s.gpu.bind(registry, name, version, qh);
+                        return;
+                    }
                     "jwm_remote_desktop_v1" if s.desktop.is_none() => {
                         s.desktop = Some(registry.bind(name, version.min(DESKTOP_VERSION), qh, ()))
                     }
@@ -360,6 +400,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             wl_registry::Event::GlobalRemove { name } if s.globals.contains(&name) => {
                 s.fail("Wayland desktop global withdrawn")
             }
+            #[cfg(feature = "remote-h264")]
+            wl_registry::Event::GlobalRemove { name } => s.gpu.remove_global(name),
             _ => {}
         }
     }
@@ -505,6 +547,15 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
                 out.xrgb |= format == WEnum::Value(wl_shm::Format::Xrgb8888)
             }
             session::Event::Done if out.size.is_some() && out.xrgb && !out.done => out.done = true,
+            #[cfg(feature = "remote-h264")]
+            session::Event::DmabufDevice { device } if !out.done => {
+                out.formats.read_device(&device)
+            }
+            #[cfg(feature = "remote-h264")]
+            session::Event::DmabufFormat { format, modifiers } if !out.done => {
+                out.formats.read_format(format, &modifiers)
+            }
+            #[cfg(not(feature = "remote-h264"))]
             session::Event::DmabufDevice { .. } | session::Event::DmabufFormat { .. }
                 if !out.done => {}
             session::Event::Stopped => s.fail("Wayland display capture stopped"),
@@ -523,7 +574,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
         _: &QueueHandle<Self>,
     ) {
         let out = &mut s.outputs[i];
-        if out.frame.as_ref() != Some(object) || out.ready {
+        if out.frame.as_ref() != Some(object) || out.result.is_some() {
             s.fail("unexpected desktop frame");
             return;
         }
@@ -535,8 +586,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
                 // Clear the hint in protocol order. Another monitor can still
                 // be in flight when a new change arrives for this one.
                 out.changed = false;
-                out.ready = true;
+                out.result = Some(Ok(()));
             }
+            frame::Event::Failed { .. } => out.result = Some(Err(())),
             frame::Event::PresentationTime { .. } | frame::Event::Damage { .. } => {}
             _ => s.fail("Wayland desktop frame failed or changed transform"),
         }

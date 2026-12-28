@@ -155,6 +155,39 @@ Wayland 被控端需确认 **Send files by drag**，也可确认 **Send and rece
 目标应用不接收拖放时，等传输完成后在目标文件夹粘贴。XWayland 应用、旧版合成器
 和锁定指针的会话也可使用复制、粘贴。连接旧版被控端前可设置 `JWM_REMOTE_DRAG_FILES=0`。
 
+## 使用硬件视频和单屏 DMA-BUF 采集
+
+默认构建支持 JPEG。两端用 `--features remote-h264` 构建后，桌面连接可以
+协商硬件视频。只想启用 H.264 时，被控端加 `--allow-h264`。需要固定使用
+JPEG 时，控制端加 `--jpeg`。
+
+如果只共享一块完整屏幕，且逻辑尺寸和采集尺寸相同，可以让被控端直接把
+GPU 缓冲区交给 VA-API 编码。以下示例沿用前文的回环连接。把 `DP-1` 和
+两边的渲染节点分别换成各自机器上 JWM 实际使用的设备。
+
+```sh
+# 被控端
+JWM_REMOTE_GPU_CAPTURE=/dev/dri/renderD128 jwm-remote host --wayland-desktop --once \
+    --monitor DP-1 --allow-h264 --allow-input --stats-json
+
+# 控制端
+JWM_REMOTE_GPU_PRESENT=/dev/dri/renderD128 jwm-remote connect 127.0.0.1 \
+    --viewer-backend wayland-desktop --grab-input --stats-json
+```
+
+被控端仍需在实体键盘上确认输入。两边的 GPU 选项可单独使用。采集成功时，
+被控端统计的 `mode` 包含 `vaapi-resize/wayland-dmabuf`。控制端通过 GPU
+显示时，`last_presentation_path` 为 `wayland-vaapi-dmabuf`。
+
+区域、跨屏拼接、可切屏共享和显式 CPU 缩放继续使用普通采集路径。渲染节点
+不匹配或不支持线性 XRGB8888 缓冲区时，启动时会回退。传输过程中若 GPU
+采集失败，会从同一块获准的屏幕重新采集并切换到 JPEG。锁屏、撤销授权或
+显示器布局变化仍会结束共享。
+
+若日志出现 `creating the VA-API conversion context`，请检查驱动能否把
+XRGB 缓冲区转换成 NV12。单独的 H.264 编码测试无法覆盖这一步。可以先取消
+`JWM_REMOTE_GPU_CAPTURE` 继续使用普通采集，保留查看端已启用的硬件呈现。
+
 ## 让已授权的 X11 窗口跟随控制端大小
 
 被控端在 x11rb 或 xcb 上用 `host --window XID --once --allow-window-resize`

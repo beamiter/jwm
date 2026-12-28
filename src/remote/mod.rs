@@ -98,6 +98,8 @@ mod wayland_capture_integration;
 pub mod wayland_control_wire;
 #[cfg(feature = "remote-wayland")]
 pub mod wayland_desktop;
+#[cfg(all(feature = "remote-wayland", feature = "remote-h264"))]
+mod wayland_dma_capture;
 #[cfg(feature = "remote-wayland")]
 pub(crate) mod wayland_io;
 #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]

@@ -18479,6 +18479,45 @@ mod compositor_texture_ownership_tests {
     }
 }
 
+/// Render an owned solid output through the same grant, DMA-BUF and SHM paths
+/// as the physical backend, without acquiring a real display or seat.
+#[cfg(all(test, feature = "remote-wayland", feature = "remote-h264"))]
+pub(crate) fn fulfill_test_desktop_capture(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    pending: &crate::backend::wayland_udev::image_copy_capture::PendingImageCaptureQueue,
+    blue: bool,
+) -> bool {
+    use smithay::backend::renderer::{
+        Color32F,
+        element::{Id, Kind},
+    };
+    let size = output.current_mode().unwrap().size;
+    let color = if blue {
+        Color32F::new(0., 0., 1., 1.)
+    } else {
+        Color32F::new(1., 0., 0., 1.)
+    };
+    let solid = KmsRenderElement::Solid(SolidColorRenderElement::new(
+        Id::new(),
+        Rectangle::from_size((size.w, size.h).into()),
+        0,
+        color,
+        Kind::Unspecified,
+    ));
+    KmsState::fulfill_image_capture_frames(
+        renderer,
+        &mut None,
+        output,
+        size.w,
+        size.h,
+        &[solid],
+        0,
+        pending,
+        None,
+    )
+}
+
 /// Test hook for the headless GL suite (`compositor::headless_render`), whose
 /// lock serializes every GL context in the test process. Stages one opaque red
 /// buffer of `logical_size`, drawn by its client at `buffer_scale`, through

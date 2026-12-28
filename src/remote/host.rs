@@ -6016,8 +6016,13 @@ fn stream_frames(
             let mode = capture.mode();
             #[cfg(feature = "remote-h264")]
             let mode = if using_gpu_capture {
-                (mode - (CaptureMode::SHM | CaptureMode::DAMAGE | CaptureMode::XRENDER))
-                    | CaptureMode::GPU_EXPORT
+                // Wayland desktop change notifications describe the scene,
+                // independently of whether the target is SHM or DMA-BUF.
+                let mut removed = CaptureMode::SHM | CaptureMode::XRENDER;
+                if !mode.contains(CaptureMode::DESKTOP_OUTPUT) {
+                    removed |= CaptureMode::DAMAGE;
+                }
+                (mode - removed) | CaptureMode::GPU_EXPORT
             } else {
                 mode
             };

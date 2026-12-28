@@ -588,8 +588,13 @@ flags with `phone --allow-input`.
   clipboard, files, wake and sound stay on HTTPS. No public UDP mapping,
   external STUN service or TURN server is needed.
 
-Phone sharing requires X11. Detection of the built-in JWM lock screen
-or monitor unlock prompt stops the session.
+On JWM Wayland, start a [foreground phone share](#wayland-desktop-sharing).
+The host asks for local confirmation before granting input, clipboard or
+sound. Locking, switching virtual terminals or changing an approved output
+ends the share. Automatic phone access requires a logged-in X11 session.
+
+On X11, detection of the built-in JWM lock screen or monitor unlock
+prompt stops the session.
 Losing a previously observed JWM IPC connection also ends sharing. Stop
 manually before using a third-party X11 locker, which may be invisible to
 JWM. Only manual shares can run without JWM IPC on a standalone X server.
@@ -1088,9 +1093,9 @@ cargo build --locked --release --bin jwm-remote --features remote-h264
 jwm-remote ssh user@desktop --monitor DP-0 --grab-input
 ```
 
-Ordinary SSH sessions and direct X11 `connect` sessions negotiate the codec
-from hardware available on both peers. Eligible standalone X11 desktop hosts
-offer hardware video automatically. A host configured with `--jpeg-quality`,
+Ordinary SSH and direct desktop connections negotiate the codec from
+hardware available on both peers. Eligible standalone X11 and JWM Wayland
+desktop hosts offer hardware video automatically. A host configured with `--jpeg-quality`,
 `--jpeg-quality-floor` or `--fixed-jpeg-quality` uses JPEG by default. An
 explicit `--allow-h264` takes precedence and limits hardware video to H.264.
 Add `--allow-hevc444` alongside it to allow HEVC as well. [First LAN connection](#first-lan-connection)
@@ -1105,8 +1110,8 @@ This sets a 3.8 Mbit/s target for either negotiated hardware codec, retaining
 the HEVC 4:4:4 preference. A peer without hardware video can still fall back
 to JPEG. The option can be saved in an SSH profile for the Remote Control Hub.
 Install updated, hardware-enabled helpers on both sides for the bitrate target.
-Native Wayland control and presentation-proof modes use JPEG. A fixed native
-Wayland source can instead opt into H.264 for view-only use when both endpoints
+For an individual Wayland window, scoped control and presentation-proof
+modes use JPEG. A fixed window can opt into H.264 for view-only use when both endpoints
 support it and the compositor allows compatible DMA-BUF capture. See the
 [native Wayland capture contract](remote-wayland-source.md#narrow-capture-contract).
 X11 individual-window capture and sessions requesting JPEG-specific extensions
@@ -1223,8 +1228,8 @@ to compatible native presentation as described below.
 | --- | --- | --- | --- |
 | X11 desktop capture and X11 viewer | `remote-x11` | JPEG tiles. With `remote-h264`, H.264 or HEVC 4:4:4 when both peers pass their hardware probes | Opt-in XTEST and clipboard. Direct and relayed viewers can cycle explicitly shared sources and retry eligible transport failures. |
 | X11 single-window source | `remote-x11` | JPEG tiles | Explicit one-session grant and view-only, with a separate [native resize opt-in](remote-window-view.md#explicit-native-source-resize-experimental). |
-| Native Wayland desktop host | `remote-wayland` | Composited outputs, combined desktop or region with embedded cursor | One session. Locally confirmed desktop input, clipboard and optional sound. Also available to the foreground phone host. |
-| Native Wayland desktop viewer | `remote-wayland` | Native presentation feedback, continuous resize and authorized source switching | Desktop keyboard, pointer, scroll, grab, clipboard, shortcut toggle and eligible direct/relay reconnects. |
+| Native Wayland desktop host | `remote-wayland` | Output, combined desktop or region. JPEG or negotiated hardware video, separate or embedded cursor, optional DMA-BUF capture for a fixed output. | One session. Locally confirmed desktop input, clipboard, file drag and optional sound. Also available to the foreground phone host. |
+| Native Wayland desktop viewer | `remote-wayland` | Native presentation feedback, independent cursor, continuous resize and authorized source switching | Desktop keyboard, pointer, scroll, grab, clipboard, file drag, shortcut toggle and eligible direct/relay reconnects. |
 | Native Wayland single-surface capture | `remote-wayland` | JPEG tiles and negotiated lossless repair. With `remote-h264`, opt-in DMA-BUF to H.264 for a fixed view-only source. | View-only and managed one-shot control can switch among locally granted windows. Each scoped lease applies to one surface. |
 | Scoped Wayland viewer (`--viewer-backend wayland`) | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
 | SSH convenience command | `remote-x11`, optionally `remote-wayland` | One-session host through a loopback SSH tunnel | Local and remote desktops selected independently. Wayland hosts require physical approval. |
@@ -3227,7 +3232,8 @@ includes the time to consume its event.
   `native_presented` and `native_preparation_and_submit_ms`. A native
   frame's acknowledgement still follows the X11 completion event.
 - On a native Wayland viewer, set `JWM_REMOTE_GPU_PRESENT` to the compositor's
-  DRM render node and connect in view-only mode. With negotiated H.264, the
+  DRM render node. A desktop connection can include input. Use view-only
+  mode for a scoped window connection. With negotiated H.264, the
   client uses VA-API and GLES to draw into a linear XRGB8888 DMA-BUF at the
   viewer's current buffer scale. The compositor must advertise that format on
   the same device through `linux-dmabuf` feedback. A recoverable import
@@ -3248,7 +3254,20 @@ includes the time to consume its event.
   CPU capture of the same authorized source. JSON reports
   `vaapi-resize/dri3-dmabuf` in `mode` and the
   `hardware_encode_stages.native_dmabuf_import_ms` timing.
-- With a native Wayland source, use `JWM_REMOTE_GPU_CAPTURE=/dev/dri/renderD128`
+- On a JWM Wayland desktop host, set `JWM_REMOTE_GPU_CAPTURE` to the local
+  compositor's render node and use `host --wayland-desktop --once --allow-h264`.
+  Choose a single full output with `--monitor NAME` or use a single-output
+  desktop. Its logical and capture dimensions must match. The compositor
+  must support linear XRGB8888 DMA-BUFs on that device. Region, combined
+  multi-output and switchable shares keep the ordinary SHM path.
+  Desktop permissions, cursor handling and change notifications are the
+  same with either buffer type. The private preflight frame is discarded.
+  If a GPU import or render fails at runtime, the host captures a fresh
+  image of the same output in SHM and switches to JPEG. Local revocation
+  and layout changes still end the session. Run
+  `scripts/test-remote-wayland-cli.sh --gpu-desktop /dev/dri/renderD128`
+  to check the full desktop path and fallback on an isolated test output.
+- With an individual Wayland window, use `JWM_REMOTE_GPU_CAPTURE=/dev/dri/renderD128`
   and run `jwm-remote host --wayland-select --allow-h264`. The peer must
   offer H.264 and view a fixed, authorized window. The compositor needs
   to advertise same-device linear XRGB8888 DMA-BUF capture. The host
@@ -3256,7 +3275,7 @@ includes the time to consume its event.
   to VA-API without reading the pixels into CPU memory. A rejected
   import or render uses SHM and JPEG on the same authorized window.
   JSON reports `vaapi-resize/wayland-dmabuf` when this path is active.
-  Native Wayland viewer input and proof modes still use JPEG.
+  Scoped Wayland window control and proof modes still use JPEG.
   For an isolated GPU test, run
   `scripts/test-remote-wayland-cli.sh --gpu-capture /dev/dri/renderD128`
   with the intended VA-API driver and FFmpeg development files.

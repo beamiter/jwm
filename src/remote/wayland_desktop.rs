@@ -221,8 +221,8 @@ impl Desktop {
         self.wire.watching()
     }
 
-    pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
-        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+    fn next_dimensions(&mut self) -> RemoteResult<Option<(u16, u16)>> {
+        self.observation = None;
         let plan = &self.plans[self.selected];
         let (width, height) = plan.rect.size();
         let dims = frame_dimensions(width, height, self.bounds.0, self.bounds.1, self.limits);
@@ -231,9 +231,18 @@ impl Desktop {
             && can_reuse_capture(self.last_readback, self.epoch, Instant::now())
             && !self.wire.changed(&plan.monitors)?
         {
-            self.observation = None;
-            return Ok(CaptureOutcome::NoChange);
+            return Ok(None);
         }
+        Ok(Some(dims))
+    }
+
+    pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
+        let Some(dims) = self.next_dimensions()? else {
+            return Ok(CaptureOutcome::NoChange);
+        };
+        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+        let plan = &self.plans[self.selected];
+        let (width, height) = plan.rect.size();
         self.wire.request_frames(&plan.monitors, deadline)?;
         let mut stats = CaptureObservation {
             readback: Duration::ZERO,

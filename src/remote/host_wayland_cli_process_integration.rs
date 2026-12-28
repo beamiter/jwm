@@ -127,11 +127,20 @@ pub(super) fn accept(listener: &UnixListener, server: &mut Server) {
         }
     }
 }
+enum CliSource {
+    Single,
+    Catalog(bool),
+    #[cfg(feature = "remote-h264")]
+    Desktop,
+}
+
 struct CliFixture {
     // Drop children before their sockets or private key directory disappear.
     viewer: Option<Process>,
     host: Process,
     native: Server,
+    #[cfg(feature = "remote-h264")]
+    output: Option<source_switching::gpu_desktop::Probe>,
     local: Server,
     native_listener: UnixListener,
     local_listener: UnixListener,
@@ -204,7 +213,7 @@ impl CliFixture {
             local_version,
             duration,
             host_max,
-            catalog_control,
+            catalog_control.map_or(CliSource::Single, CliSource::Catalog),
             gestures,
             |_| {},
         )
@@ -215,7 +224,7 @@ impl CliFixture {
         local_version: u32,
         duration: Option<u16>,
         host_max: Option<u16>,
-        catalog_control: Option<bool>,
+        source: CliSource,
         gestures: bool,
         configure_host: impl FnOnce(&mut ProcessCommand),
     ) -> Self {
@@ -228,6 +237,14 @@ impl CliFixture {
         local_listener.set_nonblocking(true).unwrap();
         let mut native = Server::new();
         let mut local = Server::new();
+        let (catalog_control, desktop) = match source {
+            CliSource::Single => (None, false),
+            CliSource::Catalog(control) => (Some(control), false),
+            #[cfg(feature = "remote-h264")]
+            CliSource::Desktop => (None, true),
+        };
+        #[cfg(feature = "remote-h264")]
+        let output = desktop.then(|| source_switching::gpu_desktop::Probe::new(&mut native));
         native.state.image_capture_pending =
             Some(init_image_copy_capture(&native.display.handle()));
         local.state.image_capture_pending = Some(init_image_copy_capture(&local.display.handle()));
@@ -276,7 +293,11 @@ impl CliFixture {
         command
             .args([
                 "host",
-                "--wayland-select",
+                if desktop {
+                    "--wayland-desktop"
+                } else {
+                    "--wayland-select"
+                },
                 "--once",
                 "--listen",
                 "127.0.0.1:0",
@@ -285,7 +306,7 @@ impl CliFixture {
             .arg(directory.0.join("source.sock"))
             .arg("--key-file")
             .arg(key);
-        if catalog_control != Some(false) {
+        if !desktop && catalog_control != Some(false) {
             command.arg("--allow-wayland-control");
         }
         if gestures {
@@ -299,7 +320,7 @@ impl CliFixture {
         }
         configure_host(&mut command);
         let mut host = Process::spawn(&mut command);
-        if catalog_control.is_none() {
+        if !desktop && catalog_control.is_none() {
             // Exactly one owned source exists in the control fixtures.
             host.child
                 .stdin
@@ -312,6 +333,8 @@ impl CliFixture {
             viewer: None,
             host,
             native,
+            #[cfg(feature = "remote-h264")]
+            output,
             local,
             native_listener,
             local_listener,
@@ -356,12 +379,20 @@ impl CliFixture {
         assert!(address.ip().is_loopback());
         let (width, height) = self.viewer_initial_size;
         let mut command = cli(&self.binary, &self.directory.0);
+        #[cfg(feature = "remote-h264")]
+        let backend = if self.output.is_some() {
+            "wayland-desktop"
+        } else {
+            "wayland"
+        };
+        #[cfg(not(feature = "remote-h264"))]
+        let backend = "wayland";
         command
             .args([
                 subcommand,
                 &address.to_string(),
                 "--viewer-backend",
-                "wayland",
+                backend,
                 "--window-size",
                 &format!("{width}x{height}"),
                 "--viewer-wayland-display",
@@ -393,6 +424,10 @@ impl CliFixture {
         accept(&self.native_listener, &mut self.native);
         accept(&self.local_listener, &mut self.local);
         self.native.roundtrip();
+        #[cfg(feature = "remote-h264")]
+        if let Some(output) = self.output.as_mut() {
+            output.tick(&mut self.native, gl);
+        }
         fulfill_test_toplevel_capture(
             &mut gl.renderer,
             &mut None,
@@ -521,9 +556,15 @@ impl CliFixture {
                     );
                     catalog.last_presented = Some((surface.clone(), blue));
                 } else {
+                    #[cfg(feature = "remote-h264")]
+                    let red_or_approved_blue = red
+                        || (self.output.as_ref().is_some_and(|probe| probe.blue) && is_color(0));
+                    #[cfg(not(feature = "remote-h264"))]
+                    let red_or_approved_blue = red;
                     assert!(
-                        red,
-                        "actual committed viewer pixels must match the owned red source"
+                        red_or_approved_blue,
+                        "actual committed viewer pixels must match the owned source: {:?}",
+                        self.readback_samples
                     );
                 }
                 self.presentations += 1;
@@ -542,9 +583,19 @@ impl CliFixture {
         &mut self,
         gl: &mut HeadlessSmithayGles,
         phase: &str,
+        done: impl FnMut(&mut Self) -> bool,
+    ) {
+        self.wait_with_budget(gl, phase, Duration::from_secs(10), done);
+    }
+
+    fn wait_with_budget(
+        &mut self,
+        gl: &mut HeadlessSmithayGles,
+        phase: &str,
+        budget: Duration,
         mut done: impl FnMut(&mut Self) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + budget;
         while !done(self) {
             self.tick(gl);
             assert!(

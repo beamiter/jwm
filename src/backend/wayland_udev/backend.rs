@@ -8111,6 +8111,9 @@ pub(crate) fn fulfill_test_toplevel_capture(
     KmsState::fulfill_image_capture_toplevel_frames(renderer, cache, state, pending, None);
 }
 
+#[cfg(all(test, feature = "remote-wayland", feature = "remote-h264"))]
+pub(crate) use self::kms::fulfill_test_desktop_capture;
+
 // For the headless GL suite, which drives the KMS staging composite under the
 // lock that serializes every GL context in the test process.
 #[cfg(test)]

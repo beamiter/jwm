@@ -137,7 +137,11 @@ struct NativePointer {
 #[derive(Default)]
 struct State {
     #[cfg(feature = "remote-h264")]
-    gpu: gpu::Gpu,
+    gpu: super::wayland_dma_capture::Gpu,
+    #[cfg(feature = "remote-h264")]
+    formats: super::wayland_dma_capture::Formats,
+    #[cfg(feature = "remote-h264")]
+    capturing_gpu: bool,
     interactive_popup: interactive_popup::NativePopup,
     popups: bool,
     popup_manager: Option<JwmReadonlyPopupCaptureManagerV1>,
@@ -175,7 +179,7 @@ struct State {
 impl State {
     fn clear_session_constraints(&mut self) {
         #[cfg(feature = "remote-h264")]
-        self.gpu.clear_constraints();
+        self.formats.clear_constraints();
         self.size = None;
         self.batch_size = None;
         self.batch_xrgb = false;
@@ -262,7 +266,7 @@ impl State {
     fn begin_constraints(&mut self) {
         if self.constraints_done {
             #[cfg(feature = "remote-h264")]
-            self.gpu.clear_constraints();
+            self.formats.clear_constraints();
             self.constraints_done = false;
             self.batch_size = None;
             self.batch_xrgb = false;
@@ -1580,12 +1584,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             } if version >= 1 => {
                 let bound = match interface.as_str() {
                     #[cfg(feature = "remote-h264")]
-                    "zwp_linux_dmabuf_v1"
-                        if version >= 3
-                            && state.gpu.manager.is_none()
-                            && std::env::var_os("JWM_REMOTE_GPU_CAPTURE").is_some() =>
-                    {
-                        state.gpu.manager = Some((name, proxy.bind(name, 3, qh, ())));
+                    "zwp_linux_dmabuf_v1" => {
+                        state.gpu.bind(proxy, name, version, qh);
                         false
                     }
                     "jwm_remote_text_manager_v1" if state.text.manager.is_none() => {
@@ -1792,14 +1792,14 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
             session::Event::DmabufDevice { device } => {
                 state.begin_constraints();
                 #[cfg(feature = "remote-h264")]
-                state.gpu.read_device(&device);
+                state.formats.read_device(&device);
                 #[cfg(not(feature = "remote-h264"))]
                 let _ = device;
             }
             session::Event::DmabufFormat { format, modifiers } => {
                 state.begin_constraints();
                 #[cfg(feature = "remote-h264")]
-                state.gpu.read_format(format, &modifiers);
+                state.formats.read_format(format, &modifiers);
                 #[cfg(not(feature = "remote-h264"))]
                 let _ = (format, modifiers);
             }
@@ -1843,7 +1843,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for State {
             }
             #[cfg(feature = "remote-h264")]
             frame::Event::Failed { .. }
-                if state.gpu.capturing && !state.frame_ready && !state.frame_failed =>
+                if state.capturing_gpu && !state.frame_ready && !state.frame_failed =>
             {
                 state.frame_failed = true
             }

@@ -275,11 +275,18 @@ fn native_cli_wayland_gpu_viewer_presents_owned_4k_region() {
         .iter()
         .copied()
         .collect::<Vec<_>>();
-    let mut fixture =
-        CliFixture::start_with_host(false, 2, None, None, Some(false), false, |host| {
+    let mut fixture = CliFixture::start_with_host(
+        false,
+        2,
+        None,
+        None,
+        CliSource::Catalog(false),
+        false,
+        |host| {
             host.args(["--allow-h264", "--stats-json", "--fps", "10"])
                 .env("JWM_REMOTE_GPU_CAPTURE", &node);
-        });
+        },
+    );
     install_source_pattern(&mut fixture.native, &mut fixture.target);
     let mut output = Private4kOutput::new(&mut fixture.local, &mut gl.renderer);
     let mut session = Session::start_fixture_with_viewer(

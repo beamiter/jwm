@@ -2466,7 +2466,17 @@ fn run_doctor(
                         );
                         println!("Wayland capture scope: one selected surface with JPEG tiles");
                     }
-                    if capabilities::HARDWARE_VIDEO {
+                    if capabilities::HARDWARE_VIDEO && backend == ViewerBackend::WaylandDesktop {
+                        println!(
+                            "For H.264 capture of one full output, set JWM_REMOTE_GPU_CAPTURE \
+                             to the compositor's render node and use host --wayland-desktop \
+                             --once --allow-h264. Crops and switchable shares use SHM."
+                        );
+                        println!(
+                            "Set JWM_REMOTE_GPU_PRESENT on the viewer for same-device \
+                             Wayland DMA-BUF presentation. Check --stats-json during a session."
+                        );
+                    } else if capabilities::HARDWARE_VIDEO {
                         println!(
                             "Wayland GPU capture can use H.264 for a fixed view-only surface. \
                              Set JWM_REMOTE_GPU_CAPTURE and use host --wayland-select --allow-h264. \

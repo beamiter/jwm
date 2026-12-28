@@ -8,8 +8,10 @@ surface-scoped permissions.
 
 This backend displays the existing authenticated remote video stream in a
 native `xdg_toplevel`. It is separate from the native Wayland **source** described
-in [remote-wayland-source.md](remote-wayland-source.md). The default viewer remains
-X11; selection is explicit and never falls back to X11.
+in [remote-wayland-source.md](remote-wayland-source.md). A compatible JWM
+Wayland session selects the native desktop viewer by default. Select
+`--viewer-backend wayland` explicitly for a scoped session. It never falls
+back to X11.
 
 ```sh
 # Build with the remote-wayland feature, then connect explicitly read-only.

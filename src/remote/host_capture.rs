@@ -354,7 +354,7 @@ impl HostCapture {
     ) -> RemoteResult<std::path::PathBuf> {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => Err("native desktop outputs use SHM readback".into()),
+            Self::WaylandDesktop(c) => c.probe_gpu_capture(node, fps),
             Self::Desktop(capture) => capture.probe_gpu_capture(node, fps),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.probe_gpu_capture(node, fps),
@@ -366,7 +366,7 @@ impl HostCapture {
     pub(super) fn frame_gpu(&mut self) -> RemoteResult<Option<super::gpu_host_video::Frame>> {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => Err("native desktop outputs use SHM readback".into()),
+            Self::WaylandDesktop(c) => c.frame_gpu(),
             Self::Desktop(capture) => capture.frame_gpu(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.frame_gpu(),
@@ -378,7 +378,7 @@ impl HostCapture {
     pub(super) fn prepare_cpu_fallback(&mut self) {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => {}
+            Self::WaylandDesktop(c) => c.prepare_gpu_fallback(),
             Self::Desktop(capture) => capture.prepare_cpu_fallback(),
             #[cfg(feature = "remote-wayland")]
             Self::Wayland(capture) => capture.prepare_gpu_fallback(),

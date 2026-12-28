@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 #[cfg(feature = "remote-h264")]
 #[path = "host_wayland_gpu_4k_integration.rs"]
 mod gpu_4k;
+#[cfg(feature = "remote-h264")]
+#[path = "host_wayland_desktop_gpu_integration.rs"]
+pub(super) mod gpu_desktop;
 
 struct Session {
     fixture: CliFixture,
@@ -362,6 +365,11 @@ impl Session {
     }
 }
 
+// A frame in the encoder can straddle withdrawal. Allow the mixed window
+// to close and a complete JPEG-only report to reach the fixture.
+#[cfg(feature = "remote-h264")]
+const FALLBACK_REPORT_BUDGET: Duration = crate::remote::host::TELEMETRY_INTERVAL.saturating_mul(3);
+
 #[cfg(feature = "remote-h264")]
 #[test]
 #[ignore = "requires an explicitly selected GPU render node, a VA-API encoder and the actual CLI"]
@@ -382,12 +390,19 @@ fn native_cli_wayland_gpu_capture_encodes_and_falls_back_on_same_source() {
         .iter()
         .copied()
         .collect();
-    let fixture =
-        CliFixture::start_with_host(false, 2, None, None, Some(false), false, |command| {
+    let fixture = CliFixture::start_with_host(
+        false,
+        2,
+        None,
+        None,
+        CliSource::Catalog(false),
+        false,
+        |command| {
             command
                 .args(["--allow-h264", "--stats-json", "--fps", "20"])
                 .env("JWM_REMOTE_GPU_CAPTURE", &node);
-        });
+        },
+    );
     let mut session = Session::start_fixture(&mut gl, fixture, false, false, |f| {
         f.lossy_aspect = Some((4, 3));
         f.native.state.ensure_dmabuf_global_with_feedback(
@@ -434,9 +449,10 @@ fn native_cli_wayland_gpu_capture_encodes_and_falls_back_on_same_source() {
         .state
         .dmabuf_state
         .destroy_global::<JwmWaylandState>(&native.display.handle(), removed);
-    session.fixture.wait(
+    session.fixture.wait_with_budget(
         &mut gl,
         "SHM fallback presents the same authorized source",
+        FALLBACK_REPORT_BUDGET,
         |f| {
             latest_host_stats(f).is_some_and(|stats| {
                 stats["mode"]
@@ -514,12 +530,19 @@ fn native_cli_wayland_gpu_viewer_presents_and_recovers_from_import_rejection() {
         .iter()
         .copied()
         .collect();
-    let fixture =
-        CliFixture::start_with_host(false, 2, None, None, Some(false), false, |command| {
+    let fixture = CliFixture::start_with_host(
+        false,
+        2,
+        None,
+        None,
+        CliSource::Catalog(false),
+        false,
+        |command| {
             command
                 .args(["--allow-h264", "--stats-json", "--fps", "20"])
                 .env("JWM_REMOTE_GPU_CAPTURE", &node);
-        });
+        },
+    );
     let mut session = Session::start_fixture_with_viewer(
         &mut gl,
         fixture,
