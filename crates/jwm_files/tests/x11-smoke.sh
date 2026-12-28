@@ -801,6 +801,7 @@ mkdir -m700 "$root/dnd"
   cd "$(dirname "$0")/.."
   for test in \
     pointer_evolution_acceptance::native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead \
+    pointer_evolution_acceptance::native_grid_modified_marquee_preserves_original_selection_and_exact_tile_bounds \
     pointer_evolution_acceptance::native_grid_rubberband_autoscroll_keeps_anchor_and_columns \
     folder_context_acceptance::native_grid_cell_gutters_open_folder_actions_without_changing_selection
   do

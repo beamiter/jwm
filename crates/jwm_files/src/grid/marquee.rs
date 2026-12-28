@@ -1,6 +1,6 @@
 //! Keep GTK's native rubber band and edge scrolling. GridView selects entire
-//! slots, including the empty space around a compact tile. On release remove
-//! gutter-only hits using the actual painted bounds of the visited tiles.
+//! slots, including the empty space around a compact tile. On release use
+//! the actual painted bounds and the selection captured before the press.
 use super::{FileRowModel, FolderRowTargets};
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use std::{
@@ -12,10 +12,33 @@ use std::{
 struct Band {
     start: (f32, f32),
     initial_scroll: f32,
+    origin_on_tile: bool,
+    dragging: bool,
+    // None preserves GTK's normal replacement selection. Modified gestures
+    // apply their exact hits to the original selection, not GTK's slot hits.
+    initial: Option<(SelectionMode, gtk::Bitset)>,
     last_scroll: Option<f32>,
     // Positions are valid only until the next model change. Store geometry,
     // never widget references, so scrolling can recycle the opening rows.
     tiles: HashMap<u32, gtk::graphene::Rect>,
+}
+
+#[derive(Clone, Copy)]
+enum SelectionMode {
+    Add,
+    Toggle,
+}
+
+impl SelectionMode {
+    fn for_modifiers(modifiers: gdk::ModifierType) -> Option<Self> {
+        if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+            Some(Self::Toggle)
+        } else if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
+            Some(Self::Add)
+        } else {
+            None
+        }
+    }
 }
 
 fn scroll_y(grid: &gtk::GridView) -> f32 {
@@ -38,19 +61,35 @@ impl Band {
     }
 
     fn excluded(&self, x: f32, y: f32) -> gtk::Bitset {
+        self.visit_hits(x, y, false)
+    }
+
+    fn visit_hits(&self, x: f32, y: f32, inside: bool) -> gtk::Bitset {
         let (sx, sy) = self.start;
         let sy = sy + self.initial_scroll;
-        let outside = gtk::Bitset::new_empty();
+        let hits = gtk::Bitset::new_empty();
         for (&index, b) in &self.tiles {
-            if b.x() >= sx.max(x)
+            let outside = b.x() >= sx.max(x)
                 || b.x() + b.width() <= sx.min(x)
                 || b.y() >= sy.max(y)
-                || b.y() + b.height() <= sy.min(y)
-            {
-                outside.add(index);
+                || b.y() + b.height() <= sy.min(y);
+            if outside != inside {
+                hits.add(index);
             }
         }
-        outside
+        hits
+    }
+
+    fn modified_selection(&mut self, x: f32, y: f32, dragging: bool) -> Option<gtk::Bitset> {
+        let (mode, selected) = self.initial.take()?;
+        if dragging {
+            let hits = self.visit_hits(x, y, true);
+            match mode {
+                SelectionMode::Add => selected.union(&hits),
+                SelectionMode::Toggle => selected.difference(&hits),
+            }
+        }
+        Some(selected)
     }
 }
 
@@ -103,19 +142,39 @@ pub(super) fn install(grid: &gtk::GridView, model: &FileRowModel, rows: Rc<Folde
     observer.connect_event(move |observer, event| {
         use glib::Propagation::Proceed;
         let Some(button) = event.downcast_ref::<gdk::ButtonEvent>() else {
+            if event.event_type() == gdk::EventType::MotionNotify
+                && let Some(grid) = observer.widget().and_downcast::<gtk::GridView>()
+                && let Some((x, y)) = point(&grid, event)
+                && let Some(band) = gesture.band.borrow_mut().as_mut()
+            {
+                let (sx, sy) = band.start;
+                band.dragging |=
+                    grid.drag_check_threshold(sx as i32, sy as i32, x as i32, y as i32);
+                if band.dragging {
+                    band.record(&grid, &rows);
+                }
+            }
+            // The press fixes the selection mode. Releasing or adding a
+            // modifier during the drag must not reinterpret the same band.
+            let modifier = event.downcast_ref::<gdk::KeyEvent>().is_some_and(|key| {
+                matches!(
+                    key.keyval(),
+                    gdk::Key::Control_L
+                        | gdk::Key::Control_R
+                        | gdk::Key::Shift_L
+                        | gdk::Key::Shift_R
+                )
+            });
             if matches!(
                 event.event_type(),
                 gdk::EventType::KeyPress | gdk::EventType::GrabBroken
-            ) {
+            ) && !modifier
+            {
                 gesture.cancel();
             }
             return Proceed;
         };
-        if button.button() != gdk::BUTTON_PRIMARY
-            || event
-                .modifier_state()
-                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-        {
+        if button.button() != gdk::BUTTON_PRIMARY {
             gesture.cancel();
             return Proceed;
         }
@@ -128,15 +187,25 @@ pub(super) fn install(grid: &gtk::GridView, model: &FileRowModel, rows: Rc<Folde
         };
         if event.event_type() == gdk::EventType::ButtonPress {
             gesture.cancel();
-            if rows.at(grid.upcast_ref(), x.into(), y.into()).is_some() {
+            let mode = SelectionMode::for_modifiers(event.modifier_state());
+            let origin_on_tile = rows.at(grid.upcast_ref(), x.into(), y.into()).is_some();
+            if mode.is_none() && origin_on_tile {
                 return Proceed;
             }
-            gesture.band.replace(Some(Band {
+            let Some(selection) = grid.model().and_downcast::<gtk::MultiSelection>() else {
+                return Proceed;
+            };
+            let initial = mode.map(|mode| (mode, selection.selection().copy()));
+            let band = Band {
                 start: (x, y),
                 initial_scroll: scroll_y(&grid),
+                origin_on_tile,
+                dragging: false,
+                initial,
                 last_scroll: None,
                 tiles: HashMap::new(),
-            }));
+            };
+            gesture.band.replace(Some(band));
             let gesture = gesture.clone();
             let generation = gesture.generation.get();
             let rows = rows.clone();
@@ -146,7 +215,9 @@ pub(super) fn install(grid: &gtk::GridView, model: &FileRowModel, rows: Rc<Folde
                 if generation == gesture.generation.get()
                     && let Some(band) = gesture.band.borrow_mut().as_mut()
                 {
-                    band.record(grid, &rows);
+                    if band.dragging {
+                        band.record(grid, &rows);
+                    }
                     return glib::ControlFlow::Continue;
                 }
                 glib::ControlFlow::Break
@@ -157,11 +228,19 @@ pub(super) fn install(grid: &gtk::GridView, model: &FileRowModel, rows: Rc<Folde
             && selection.model().as_ref() == Some(model.upcast_ref())
         {
             let (sx, sy) = band.start;
-            let dragging = grid.drag_check_threshold(sx as i32, sy as i32, x as i32, y as i32);
-            let mask = dragging.then(|| {
+            let dragging = band.dragging
+                || grid.drag_check_threshold(sx as i32, sy as i32, x as i32, y as i32);
+            // Ctrl/Shift clicks on actual file content retain GTK's anchor,
+            // range and toggling rules. A canvas click preserves the old set.
+            if !dragging && band.origin_on_tile {
+                return Proceed;
+            }
+            if dragging {
                 band.record(&grid, &rows);
-                band.excluded(x, y + scroll_y(&grid))
-            });
+            }
+            let modified = band.modified_selection(x, y + scroll_y(&grid), dragging);
+            let mask =
+                (dragging && modified.is_none()).then(|| band.excluded(x, y + scroll_y(&grid)));
             // GTK commits the native selection after capture. Finish before
             // dispatching another input event, unless the view was replaced.
             let gesture = gesture.clone();
@@ -172,7 +251,15 @@ pub(super) fn install(grid: &gtk::GridView, model: &FileRowModel, rows: Rc<Folde
                     && grid.model().as_ref() == Some(selection.upcast_ref())
                     && selection.model().as_ref() == Some(model.upcast_ref())
                 {
-                    if let Some(outside) = &mask {
+                    if let Some(selected) = &modified {
+                        // GTK can share its selection bitset. Only mutate an
+                        // owned copy when deriving the changed positions.
+                        let changed = selected.copy();
+                        changed.difference(&selection.selection());
+                        if !changed.is_empty() {
+                            selection.set_selection(selected, &changed);
+                        }
+                    } else if let Some(outside) = &mask {
                         selection.set_selection(&gtk::Bitset::new_empty(), outside);
                     } else {
                         selection.unselect_all();

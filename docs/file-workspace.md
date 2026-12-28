@@ -2495,6 +2495,13 @@ adds details columns to the list. File size is shown for regular files.
 In icon view, press the left mouse button in the space between tiles or
 below the last row and drag in either direction. Release to select the
 tiles the rectangle touches. A plain click in the gap clears the selection.
+Hold **Shift** before pressing to add the touched tiles to the original
+selection, or **Ctrl** to toggle them. **Ctrl+Shift** also toggles.
+A modified click or drag that touches no tile keeps the original selection.
+The mode comes from the initial press, even if the modifier is released
+before the mouse button. Edge scrolling keeps files selected outside the
+visited area. Ctrl-click and Shift-click on a file retain their usual
+toggle and range selection behavior.
 To drag the selected files instead, start on a selected icon or filename.
 
 The icon view loads thumbnails for visible regular PNG and JPEG files on

@@ -1695,6 +1695,253 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
 
 #[test]
 #[ignore = "requires a private X11 display with xdotool; run in its own process"]
+fn native_grid_modified_marquee_preserves_original_selection_and_exact_tile_bounds() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let state_dir = fixture.0.join("state");
+    let workspace = home.join("modified-marquee");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir(&state_dir).unwrap();
+    for name in [
+        "alpha.txt",
+        "beta.txt",
+        "delta.txt",
+        "gamma.txt",
+        "omega.txt",
+    ] {
+        fs::write(workspace.join(name), b"selection fixture").unwrap();
+    }
+    view_preferences::initialize_for_test(Some(home.clone()), Some(state_dir.clone()));
+    until(
+        view_preferences::is_idle,
+        "modified selection preferences loaded",
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ModifiedMarqueeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_dir)),
+    );
+    crate::open_window(&app, &workspace, &home, &[], &buffer);
+    let window = app.windows()[0]
+        .clone()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    window.set_default_size(1280, 760);
+    window.present();
+    let grid: gtk::GridView = named(window.upcast_ref(), "jwm-files-grid");
+    let selected = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selected.model().and_downcast::<FileRowModel>().unwrap();
+    WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    grid.set_max_columns(5);
+    grid.set_min_columns(5);
+    until(
+        || {
+            grid.is_mapped()
+                && rows.n_items() == 5
+                && visible_label(grid.upcast_ref(), "omega.txt").is_some()
+        },
+        "modified selection grid ready",
+    );
+    let xid = xd(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "JWM Files · .*modified-marquee",
+    ]);
+    let xid = xid.lines().next().unwrap();
+    xd(&["windowsize", xid, "1280", "760"]);
+    xd(&["windowfocus", "--sync", xid]);
+    pump_for(200);
+    let source = {
+        let controllers = grid.observe_controllers();
+        (0..controllers.n_items())
+            .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
+            .unwrap()
+    };
+    let move_to = |x: i32, y: i32| {
+        xd(&["mousemove", "--window", xid, &x.to_string(), &y.to_string()]);
+    };
+    let seed = || {
+        selected.unselect_all();
+        for name in ["alpha.txt", "gamma.txt"] {
+            let index = (0..rows.n_items())
+                .find(|&index| rows.native_name_at(index).as_deref() == Some(OsStr::new(name)))
+                .unwrap();
+            selected.select_item(index, false);
+        }
+    };
+    let points = || {
+        let tile = |name| {
+            visible_label(grid.upcast_ref(), name)
+                .unwrap()
+                .parent()
+                .unwrap()
+        };
+        let beta = tile("beta.txt");
+        let delta = tile("delta.txt");
+        let alpha = tile("alpha.txt");
+        let (right, top) = window_point(&window, &beta, 1.0, 0.0);
+        let (_, bottom) = window_point(&window, &beta, 1.0, 1.0);
+        let (left, _) = window_point(&window, &delta, 0.0, 0.0);
+        assert!(left - right > 12);
+        let start = (left - 5, (top + bottom) / 2);
+        let (ax, ay) = window_point(&window, &alpha, 0.0, 0.0);
+        (start, (ax + 2, ay + 2), (start.0, bottom + 30))
+    };
+    let drag = |modifiers: &[&str], reverse: bool, early_release: bool, empty: bool| {
+        let (mut start, mut end, gap_end) = points();
+        if empty {
+            end = gap_end;
+        }
+        if reverse {
+            std::mem::swap(&mut start, &mut end);
+        }
+        move_to(start.0, start.1);
+        pump_for(60);
+        for modifier in modifiers {
+            xd(&["keydown", modifier]);
+        }
+        xd(&["mousedown", "1"]);
+        pump_for(80);
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            move_to(
+                (start.0 as f32 + (end.0 - start.0) as f32 * t).round() as i32,
+                (start.1 as f32 + (end.1 - start.1) as f32 * t).round() as i32,
+            );
+            pump_for(25);
+            assert!(
+                source.drag().is_none(),
+                "modified drag belongs to selection"
+            );
+        }
+        if early_release {
+            for modifier in modifiers.iter().rev() {
+                xd(&["keyup", modifier]);
+            }
+            pump_for(30);
+        }
+        xd(&["mouseup", "1"]);
+        if !early_release {
+            for modifier in modifiers.iter().rev() {
+                xd(&["keyup", modifier]);
+            }
+        }
+        pump_for(100);
+    };
+    for reverse in [false, true] {
+        for (modifiers, expected) in [
+            (
+                &["Shift_L"][..],
+                &["alpha.txt", "beta.txt", "gamma.txt"][..],
+            ),
+            (&["Control_L"][..], &["beta.txt", "gamma.txt"][..]),
+            (
+                &["Control_L", "Shift_L"][..],
+                &["beta.txt", "gamma.txt"][..],
+            ),
+        ] {
+            seed();
+            drag(modifiers, reverse, false, false);
+            assert_eq!(selected_names(&selected, &rows), expected);
+            seed();
+            drag(modifiers, false, true, true);
+            assert_eq!(
+                selected_names(&selected, &rows),
+                ["alpha.txt", "gamma.txt"],
+                "zero tile hits must preserve the complete original set"
+            );
+        }
+    }
+    seed();
+    drag(&["Control_L"], false, true, false);
+    assert_eq!(
+        selected_names(&selected, &rows),
+        ["beta.txt", "gamma.txt"],
+        "releasing Ctrl before the mouse must preserve the initial toggle mode"
+    );
+
+    seed();
+    let (start, end, _) = points();
+    move_to(start.0, start.1);
+    xd(&["mousedown", "1"]);
+    pump_for(60);
+    xd(&["keydown", "Control_L"]);
+    move_to(end.0, end.1);
+    pump_for(80);
+    xd(&["mouseup", "1"]);
+    xd(&["keyup", "Control_L"]);
+    pump_for(100);
+    assert_eq!(
+        selected_names(&selected, &rows),
+        ["alpha.txt", "beta.txt"],
+        "adding Ctrl after the mouse press must not reinterpret a replacement drag"
+    );
+
+    let click = |name, modifiers: &[&str]| {
+        let label = visible_label(grid.upcast_ref(), name).unwrap();
+        let (x, y) = window_point(&window, &label, 0.5, 0.5);
+        move_to(x, y);
+        pump_for(60);
+        for modifier in modifiers {
+            xd(&["keydown", modifier]);
+        }
+        xd(&["click", "1"]);
+        for modifier in modifiers.iter().rev() {
+            xd(&["keyup", modifier]);
+        }
+        pump_for(100);
+    };
+    click("delta.txt", &[]);
+    assert_eq!(selected_names(&selected, &rows), ["delta.txt"]);
+    click("beta.txt", &["Control_L"]);
+    assert_eq!(selected_names(&selected, &rows), ["beta.txt", "delta.txt"]);
+    click("beta.txt", &["Control_L"]);
+    assert_eq!(selected_names(&selected, &rows), ["delta.txt"]);
+    click("alpha.txt", &[]);
+    click("delta.txt", &["Shift_L"]);
+    assert_eq!(
+        selected_names(&selected, &rows),
+        ["alpha.txt", "beta.txt", "delta.txt"]
+    );
+    assert!(grid.grab_focus());
+    xd(&["key", "ctrl+a"]);
+    until(
+        || selected.selection().size() == 5,
+        "Ctrl+A still owns keyboard selection",
+    );
+
+    // Replacing the selection model while a native sequence is active must
+    // retire both the old index geometry and its captured selection.
+    let (start, end, _) = points();
+    move_to(start.0, start.1);
+    xd(&["keydown", "Control_L"]);
+    xd(&["mousedown", "1"]);
+    pump_for(80);
+    move_to(end.0, end.1);
+    pump_for(80);
+    let replacement = gtk::MultiSelection::new(Some(rows.clone()));
+    grid.set_model(Some(&replacement));
+    replacement.select_item(4, true);
+    xd(&["mouseup", "1"]);
+    xd(&["keyup", "Control_L"]);
+    pump_for(100);
+    assert_eq!(
+        selected_names(&replacement, &rows),
+        ["omega.txt"],
+        "an old gesture must not overwrite the replacement model's selection"
+    );
+    grid.set_model(Some(&selected));
+    assert_eq!(fs::read_dir(&workspace).unwrap().count(), 5);
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display with xdotool; run in its own process"]
 fn native_grid_rubberband_autoscroll_keeps_anchor_and_columns() {
     gtk::init().unwrap();
     let fixture = Fixture::new();
@@ -1807,37 +2054,70 @@ fn native_grid_rubberband_autoscroll_keeps_anchor_and_columns() {
     let move_to = |x: i32, y: i32| {
         xd(&["mousemove", "--window", xid, &x.to_string(), &y.to_string()]);
     };
-    selected.unselect_all();
-    move_to(start_x, start_y);
-    pump_for(60);
-    xd(&["mousedown", "1"]);
-    pump_for(100);
-    for step in 1..=12 {
-        let t = step as f32 / 12.0;
-        move_to(
-            (start_x as f32 + (end_x - start_x) as f32 * t).round() as i32,
-            (start_y as f32 + (end_y - start_y) as f32 * t).round() as i32,
+    for modifier in [None, Some("Shift_L"), Some("Control_L")] {
+        adjustment.set_value(0.0);
+        until(
+            || {
+                adjustment.value() == 0.0
+                    && visible_label(grid.upcast_ref(), "item-001.txt").is_some()
+            },
+            "opening rows rebound for the next scroll gesture",
         );
-        pump_for(30);
+        pump_for(100);
+        selected.unselect_all();
+        if modifier.is_some() {
+            selected.select_item(1, false);
+            selected.select_item(399, false);
+        }
+        move_to(start_x, start_y);
+        pump_for(60);
+        if let Some(modifier) = modifier {
+            xd(&["keydown", modifier]);
+        }
+        xd(&["mousedown", "1"]);
+        pump_for(100);
+        for step in 1..=12 {
+            let t = step as f32 / 12.0;
+            move_to(
+                (start_x as f32 + (end_x - start_x) as f32 * t).round() as i32,
+                (start_y as f32 + (end_y - start_y) as f32 * t).round() as i32,
+            );
+            pump_for(30);
+        }
+        // Only the native drag advances the viewport during this gesture.
+        until(
+            || adjustment.value() >= adjustment.page_size(),
+            "native edge autoscroll covered at least one page",
+        );
+        xd(&["mouseup", "1"]);
+        if let Some(modifier) = modifier {
+            xd(&["keyup", modifier]);
+        }
+        pump_for(100);
+        let positions: Vec<_> = selection::positions(&selected.selection()).collect();
+        assert_eq!(
+            positions.contains(&1),
+            modifier != Some("Control_L"),
+            "first-row tile uses the opening selection and modifier: {positions:?}"
+        );
+        assert!(positions.contains(&2));
+        assert!(
+            positions
+                .iter()
+                .any(|&pos| pos > initially_visible_max + 5 && pos != 399)
+        );
+        assert_eq!(
+            positions.contains(&399),
+            modifier.is_some(),
+            "modified marquee preserves the original selection beyond the visited pages"
+        );
+        assert!(
+            positions
+                .iter()
+                .all(|pos| matches!(pos % 5, 1 | 2) || (modifier.is_some() && *pos == 399)),
+            "marquee may select only columns two and three plus original distant files, got {positions:?}"
+        );
     }
-    // No wheel or synthetic adjustment changes. Keep the physical pointer at
-    // the viewport edge while GTK's native drag autoscroll advances the view.
-    until(
-        || adjustment.value() >= adjustment.page_size(),
-        "native edge autoscroll covered at least one page",
-    );
-    xd(&["mouseup", "1"]);
-    pump_for(100);
-    let positions: Vec<_> = selection::positions(&selected.selection()).collect();
-    assert!(
-        positions.contains(&1) && positions.contains(&2),
-        "first-row anchor preserved: {positions:?}"
-    );
-    assert!(positions.iter().any(|&pos| pos > initially_visible_max + 5));
-    assert!(
-        positions.iter().all(|pos| matches!(pos % 5, 1 | 2)),
-        "marquee may select only columns two and three, got {positions:?}"
-    );
     assert_eq!(rows.n_items(), 400);
     window.close();
 }
