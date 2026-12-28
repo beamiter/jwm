@@ -105,6 +105,8 @@ loss and original expiry terminate authority without reconnect or regrant.
 Read the viewer title before making another selection.
 
 - `Release left button` means the held press can no longer complete a click.
+  Press and release within 250 ms on the same presented frame. The viewer
+  updates this hint even while the pointer and image are stationary.
 - `Waiting for click result` means the viewer sent a command and still needs
   its exact receipt. A new frame alone cannot settle that command.
 - `Last click not delivered` means the viewer discarded a local gesture or

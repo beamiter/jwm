@@ -235,7 +235,7 @@ jobs:
             case "$filter" in
               "$real") expected=15 ;;
               "$wire") expected=28 ;;
-              "$client") expected=18 ;;
+              "$client") expected=19 ;;
               "$hello") expected=2 ;;
               "$budget") expected=8 ;;
               "$capabilities") expected=1 ;;

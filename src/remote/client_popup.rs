@@ -18,6 +18,7 @@ pub(super) fn is_delivered_terminal(error: &(dyn std::error::Error + 'static)) -
 
 const FRESH: Duration = Duration::from_secs(1);
 const LEASE: Duration = Duration::from_secs(30);
+const CLICK_LIMIT: Duration = Duration::from_millis(250);
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PopupLifetimeFailureReason {
@@ -401,13 +402,16 @@ impl ClientPopup {
         if self.pending.is_some() {
             return "Popup pointer: Waiting for click result";
         }
-        if self.left_down && self.candidate.is_none() {
+        let ready = self.ready_sequence(now).is_some();
+        if self.left_down
+            && (!ready
+                || self
+                    .candidate
+                    .is_none_or(|(.., at)| now.saturating_duration_since(at) >= CLICK_LIMIT))
+        {
             return "Popup pointer: Release left button";
         }
-        match (
-            self.ready_sequence(now).is_some(),
-            self.feedback == ClickFeedback::Undelivered,
-        ) {
+        match (ready, self.feedback == ClickFeedback::Undelivered) {
             (true, false) => "Popup pointer: Ready (one click)",
             (false, false) => "Popup pointer: Waiting for presented frame",
             (true, true) => "Popup pointer: Ready (one click) · Last click not delivered",
@@ -426,18 +430,28 @@ impl ClientPopup {
         self.left_down = pressed;
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(super) fn next_wake(&self, now: Instant) -> Option<Instant> {
         if !self.enabled || self.ended {
             return None;
         }
-        match (
+        // The title may change without another pointer event or network
+        // record. Once shown, an expired hint must not keep waking the loop.
+        // Lease and receipt timeouts still wake immediately if overdue.
+        [
             self.deadline,
             self.pending
                 .and_then(|(_, at)| at.checked_add(Duration::from_secs(5))),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+            self.candidate
+                .and_then(|(.., at)| at.checked_add(CLICK_LIMIT))
+                .filter(|at| *at > now),
+            self.ready
+                .and(self.decoded)
+                .and_then(|(_, at)| at.checked_add(FRESH))
+                .filter(|at| *at > now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
     pub(super) fn close_deadline(&self) -> Option<Instant> {
         self.close_deadline
@@ -582,7 +596,7 @@ impl ClientPopup {
                     return Ok(None);
                 };
                 if down != meta
-                    || now.saturating_duration_since(at) >= Duration::from_millis(250)
+                    || now.saturating_duration_since(at) >= CLICK_LIMIT
                     || (i32::from(lx) - i32::from(local_x)).abs() > 4
                     || (i32::from(ly) - i32::from(local_y)).abs() > 4
                 {
@@ -1198,6 +1212,40 @@ mod tests {
         assert!(!p.pointer_status(now).contains("Ready"));
         assert_eq!(p.sequence, 0);
         assert!(p.event(&edge(2, E::ScrollDown), now).is_err());
+    }
+    #[test]
+    fn popup_idle_title_wakes_at_click_and_frame_expiry_without_repeating() {
+        use crate::remote::x11_viewer::WaylandPointerEventKind as E;
+        let now = Instant::now();
+        let mut p = ready(now);
+        let before = now + Duration::from_millis(249);
+        let expired = now + Duration::from_millis(250);
+        let stale = now + FRESH;
+        assert_eq!(p.next_wake(now), Some(stale));
+        p.event(&edge(1, E::LeftDown), now).unwrap();
+        assert_eq!(p.next_wake(before), Some(expired));
+        assert_eq!(p.pointer_status(before), "Popup pointer: Ready (one click)");
+        assert_eq!(
+            p.pointer_status(expired),
+            "Popup pointer: Release left button"
+        );
+        assert_eq!(p.next_wake(expired), Some(stale));
+        assert!(p.event(&edge(1, E::LeftUp), expired).unwrap().is_none());
+        assert!(
+            p.pointer_status(expired)
+                .contains("Last click not delivered")
+        );
+        assert!(!p.pointer_status(stale).contains("Ready"));
+        assert_eq!(p.next_wake(stale), Some(now + LEASE));
+        assert_eq!(p.sequence, 0);
+
+        let mut p = ready(now);
+        p.event(&edge(1, E::LeftDown), now).unwrap();
+        assert!(p.event(&edge(1, E::LeftUp), before).unwrap().is_some());
+        let receipt = before + Duration::from_secs(5);
+        assert_eq!(p.next_wake(before), Some(receipt));
+        assert_eq!(p.next_wake(receipt), Some(receipt));
+        assert!(p.check(receipt).is_err());
     }
     #[test]
     fn popup_deadline_does_not_extend_or_restart_and_stale_frame_cannot_click() {

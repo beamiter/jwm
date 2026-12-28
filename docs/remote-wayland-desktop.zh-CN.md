@@ -378,7 +378,8 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
   `libwayland-server` 是否支持[动态全局对象过滤](remote-popup-interaction.md)。
   更新后重新登录 JWM。整桌面共享不依赖这项弹窗控制能力。
 - 单窗口弹窗控制还需查看端显式指定 `--viewer-backend wayland --wayland-popup-pointer`。
-  等标题显示 `Popup pointer: Ready (one click)` 后，在同一帧上按下并松开左键。
+  等标题显示 `Popup pointer: Ready (one click)` 后，在同一帧上轻点左键，按住时间需短于
+  250 毫秒。即使画面和鼠标都静止，按住超时也会出现松键提示。
   若显示 `Release left button`，请先松开左键。显示 `Waiting for click result` 时，点击仍在
   等待主机确认。显示 `Last click not delivered` 时，上次点击未送达，等再次就绪后看准目标
   再点一次。刷新打断的点击不会自动重放。

@@ -4483,6 +4483,18 @@ fn viewer_loop(
             return Err(error);
         }
         telemetry_reporter.maybe_report();
+        // Flush any change caused by this input batch before sleeping.
+        // Use the same instant for the label and its next transition.
+        let popup_deadline = {
+            let popup = state.wayland_popup.lock().unwrap();
+            if popup.enabled {
+                let now = Instant::now();
+                viewer.set_wayland_pointer_status(popup.pointer_status(now));
+                popup.next_wake(now)
+            } else {
+                None
+            }
+        };
         viewer.prepare_wait()?;
         if viewer.has_pending_events()? {
             continue;
@@ -4507,7 +4519,7 @@ fn viewer_loop(
                 deadline = deadline.min(at);
             }
         }
-        if let Some(popup_deadline) = state.wayland_popup.lock().unwrap().deadline() {
+        if let Some(popup_deadline) = popup_deadline {
             deadline = deadline.min(popup_deadline);
         }
         if let Some(follow_deadline) = state
