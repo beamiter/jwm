@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="jwm_remote_desktop_v1">
-  <interface name="jwm_remote_desktop_v1" version="6">
+  <interface name="jwm_remote_desktop_v1" version="7">
     <description summary="One foreground desktop share on the local JWM seat">
       A binding gets an immutable output catalog followed by done. The local
       helper includes each desired output before requesting a single share.
@@ -122,6 +122,17 @@
       <arg name="visible" type="uint" summary="0 hidden, 1 visible"/>
       <arg name="x" type="int" summary="desktop logical x, zero when hidden"/>
       <arg name="y" type="int" summary="desktop logical y, zero when hidden"/>
+    </event>
+    <request name="watch_changes" since="7">
+      <description summary="Receive coalesced repaint hints for captured outputs">
+        Only the approved owner may opt in. The first successful readback
+        of each selected output arms one output_changed event. Subsequent
+        readbacks rearm it. A separate cursor does not invalidate video.
+        The helper still refreshes periodically and on any geometry change.
+      </description>
+    </request>
+    <event name="output_changed" since="7">
+      <arg name="name" type="string" summary="previously captured output"/>
     </event>
   </interface>
   <interface name="jwm_remote_file_drop_v1" version="1">

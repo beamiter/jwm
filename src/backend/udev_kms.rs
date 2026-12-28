@@ -9375,7 +9375,7 @@ impl KmsState {
         counters: Option<
             &std::sync::Arc<std::sync::Mutex<crate::backend::wayland::state::CaptureCounters>>,
         >,
-    ) {
+    ) -> bool {
         use crate::backend::wayland_udev::image_copy_capture::CaptureSource;
         use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
 
@@ -9404,9 +9404,10 @@ impl KmsState {
             *queue = remaining;
             (matching, clean)
         };
+        let mut captured = false;
         for (batch, scene) in [(frames, elements), (clean, &elements[separate_prefix..])] {
             if !batch.is_empty() {
-                Self::render_image_capture_batch(
+                captured |= Self::render_image_capture_batch(
                     renderer,
                     offscreen_cache,
                     width,
@@ -9417,6 +9418,7 @@ impl KmsState {
                 );
             }
         }
+        captured
     }
 
     fn render_image_capture_batch(
@@ -9429,11 +9431,12 @@ impl KmsState {
         counters: Option<
             &std::sync::Arc<std::sync::Mutex<crate::backend::wayland::state::CaptureCounters>>,
         >,
-    ) {
+    ) -> bool {
         use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
         use smithay::reexports::wayland_server::protocol::wl_output;
         use smithay::wayland::shm::with_buffer_contents_mut;
 
+        let mut captured = false;
         // Render dmabuf-backed frames directly into the client buffer (no readback).
         let mut shm_frames = Vec::with_capacity(frames.len());
         for f in frames {
@@ -9455,7 +9458,7 @@ impl KmsState {
                             (tv_sec & 0xFFFFFFFF) as u32,
                             now.subsec_nanos(),
                         );
-                        f.output_ready();
+                        captured |= f.output_ready();
                         Self::note_image_capture_fulfilled(counters);
                     } else {
                         Self::note_image_capture_render_failed(counters);
@@ -9467,7 +9470,7 @@ impl KmsState {
         }
         let frames = shm_frames;
         if frames.is_empty() {
-            return;
+            return captured;
         }
 
         let fail_all =
@@ -9484,7 +9487,7 @@ impl KmsState {
                 Some(rb) => rb,
                 None => {
                     fail_all(&frames);
-                    return;
+                    return captured;
                 }
             };
 
@@ -9493,7 +9496,7 @@ impl KmsState {
             Err(e) => {
                 log::error!("{}: {e:?}", renderer_ctx("image-capture: bind offscreen"));
                 fail_all(&frames);
-                return;
+                return captured;
             }
         };
 
@@ -9506,7 +9509,7 @@ impl KmsState {
         {
             log::error!("{}: {e:?}", renderer_ctx("image-capture: render_output"));
             fail_all(&frames);
-            return;
+            return captured;
         }
 
         let region = Rectangle::from_size(size);
@@ -9515,7 +9518,7 @@ impl KmsState {
             Err(e) => {
                 log::error!("{}: {e:?}", renderer_ctx("image-capture: copy_framebuffer"));
                 fail_all(&frames);
-                return;
+                return captured;
             }
         };
         let pixels = match renderer.map_texture(&mapping) {
@@ -9523,7 +9526,7 @@ impl KmsState {
             Err(e) => {
                 log::error!("{}: {e:?}", renderer_ctx("image-capture: map_texture"));
                 fail_all(&frames);
-                return;
+                return captured;
             }
         };
 
@@ -9574,7 +9577,7 @@ impl KmsState {
                         (tv_sec & 0xFFFFFFFF) as u32,
                         now.subsec_nanos(),
                     );
-                    frame_info.output_ready();
+                    captured |= frame_info.output_ready();
                     Self::note_image_capture_fulfilled(counters);
                 }
                 Err(e) => {
@@ -9584,6 +9587,7 @@ impl KmsState {
                 }
             }
         }
+        captured
     }
 
     /// Fulfill pending ext-image-copy-capture-v1 *toplevel* (single window) frames.
@@ -12635,9 +12639,10 @@ impl KmsState {
             }
 
             // ── ext-image-copy-capture fulfillment ──────────────────────────
+            let mut desktop_captured = false;
             if !capture_unavailable && let Some(ref pending_queue) = self.image_capture_pending {
                 let output_ref = &self.outputs[out_idx].output;
-                Self::fulfill_image_capture_frames(
+                desktop_captured = Self::fulfill_image_capture_frames(
                     &mut self.renderer,
                     &mut self.screencopy_offscreen,
                     output_ref,
@@ -12658,6 +12663,15 @@ impl KmsState {
             {
                 elements[element_index] = original;
             }
+
+            // Compare the stable scene after restoring the scanout element.
+            // The dedicated capture texture is transient. Hash only an armed
+            // output, excluding exactly the separately delivered cursor.
+            state.remote_desktop.observe_output(
+                &self.outputs[out_idx].output,
+                desktop_captured,
+                || surface_tree_content_key(&elements[separate_prefix..], (out_w, out_h), 1.0),
+            );
 
             // Re-borrow for render_frame + queue_frame.
             let flush_tx = self.flush_tx.clone();

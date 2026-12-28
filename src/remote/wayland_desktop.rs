@@ -13,7 +13,7 @@ use super::{
     wayland_io::{buffer_layout, decode_xrgb},
     x11_capture::{
         ActiveMonitor, CaptureArea, CaptureImageRecycler, CaptureOutcome, CapturedFrame,
-        frame_dimensions,
+        DAMAGE_FORCE_REFRESH, frame_dimensions,
     },
     x11_input::{DesktopInput, InputArea},
 };
@@ -54,6 +54,7 @@ pub(super) struct Desktop {
     plans: Vec<Plan>,
     selected: usize,
     epoch: u64,
+    last_readback: Option<(u64, Instant)>,
     limits: FrameLimits,
     host_width: u16,
     bounds: (u16, u16),
@@ -92,6 +93,7 @@ impl Desktop {
             plans,
             selected: 0,
             epoch: 1,
+            last_readback: None,
             limits: Default::default(),
             host_width: max_width,
             bounds: (max_width, 0),
@@ -215,12 +217,23 @@ impl Desktop {
         self.wire.pump(Instant::now() + timeout, wake)
     }
 
+    pub(super) fn watches_changes(&self) -> bool {
+        self.wire.watching()
+    }
+
     pub(super) fn frame(&mut self) -> RemoteResult<CaptureOutcome> {
         let deadline = Instant::now() + PROTOCOL_TIMEOUT;
         let plan = &self.plans[self.selected];
         let (width, height) = plan.rect.size();
         let dims = frame_dimensions(width, height, self.bounds.0, self.bounds.1, self.limits);
         self.limits.validate_dimensions(dims.0, dims.1)?;
+        if self.wire.watching()
+            && can_reuse_capture(self.last_readback, self.epoch, Instant::now())
+            && !self.wire.changed(&plan.monitors)?
+        {
+            self.observation = None;
+            return Ok(CaptureOutcome::NoChange);
+        }
         self.wire.request_frames(&plan.monitors, deadline)?;
         let mut stats = CaptureObservation {
             readback: Duration::ZERO,
@@ -286,6 +299,7 @@ impl Desktop {
         // Detect a lock, output replacement or local stop that raced readback
         // before any pixels from this capture can reach the encoder.
         self.wire.sync(deadline)?;
+        self.last_readback = Some((self.epoch, Instant::now()));
         self.observation = self.measure.then_some(stats);
         Ok(CaptureOutcome::Frame(CapturedFrame {
             geometry_epoch: self.epoch,
@@ -294,6 +308,12 @@ impl Desktop {
             source_height: height,
         }))
     }
+}
+
+fn can_reuse_capture(last: Option<(u64, Instant)>, epoch: u64, now: Instant) -> bool {
+    last.is_some_and(|(previous, captured)| {
+        previous == epoch && now.saturating_duration_since(captured) < DAMAGE_FORCE_REFRESH
+    })
 }
 
 fn resize(
@@ -313,4 +333,40 @@ fn resize(
     recycler.recycle_image(source);
     *stats.resize.get_or_insert(Duration::ZERO) += started.elapsed();
     RgbImage::from_raw(w, h, pixels).ok_or_else(|| "invalid resized Wayland desktop".into())
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::remote::x11_capture::CaptureMode;
+
+    #[test]
+    fn a_new_scope_or_periodic_refresh_never_reuses_the_old_output() {
+        let t = Instant::now();
+        let last = Some((5, t));
+        assert!(!can_reuse_capture(None, 5, t));
+        assert!(!can_reuse_capture(last, 6, t));
+        assert!(can_reuse_capture(
+            last,
+            5,
+            t + DAMAGE_FORCE_REFRESH - Duration::from_nanos(1)
+        ));
+        assert!(!can_reuse_capture(last, 5, t + DAMAGE_FORCE_REFRESH));
+    }
+
+    #[test]
+    fn capture_diagnostics_distinguish_embedded_and_independent_desktops() {
+        let base = CaptureMode::DESKTOP_OUTPUT
+            | CaptureMode::WAYLAND
+            | CaptureMode::SHM
+            | CaptureMode::GEOMETRY_EVENTS;
+        assert_eq!(
+            base.describe(),
+            "wayland-desktop/cpu-resize/shm/no-damage/embedded-cursor"
+        );
+        assert_eq!(
+            (base | CaptureMode::DAMAGE | CaptureMode::CURSOR_EVENTS).describe(),
+            "wayland-desktop/cpu-resize/shm/damage/cursor-events"
+        );
+    }
 }

@@ -91,6 +91,20 @@ class DesktopTests(unittest.TestCase):
                     KMS.validate_remote_hub(root)
                 path.write_bytes(before)
 
+    def test_idle_desktop_counts_real_readbacks_and_wakes_on_damage(self):
+        def check(counts, green=(32, 239, 32)):
+            data = {"idle_green": [green], "idle_blue": [KMS.BLUE]}
+            for k, n in zip(("before", "after", "pointer", "restored"), counts):
+                data["idle_" + k] = dict(success=True, data=dict(image_copy_fulfilled_total=n))
+            return KMS.validate_desktop_readback(data.__getitem__)
+        self.assertEqual(check((30, 32, 33, 36))["static_readbacks"], 2)
+        for counts in ((30, 30, 31, 35), (30, 99, 100, 102), (30, 32, 86, 88),
+                       (30, 32, 33, 34), (30, 32, 31, 35)):
+            with self.assertRaises(RuntimeError):
+                check(counts)
+        with self.assertRaises(RuntimeError):
+            check((30, 32, 33, 36), KMS.BLUE)
+
     def test_native_desktop_cursor_checks_timing_hotspot_and_restored_background(self):
         data = {"native_cursor_counts": [60, 4]}
         for name, hot in (("start", [0]), ("back", [1]), ("hide", []),

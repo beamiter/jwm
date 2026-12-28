@@ -14,7 +14,7 @@ use super::super::{
 };
 use crate::remote_desktop_protocol::{
     CONFIRM_KEY, CONFIRM_SECONDS, CONFIRM_VIEW, DESKTOP_VERSION, FILE_DROP, FILE_SEND, INPUT,
-    MAX_OUTPUTS,
+    MAX_OUTPUTS, WATCH_VERSION,
     client::jwm_remote_desktop_v1::{self as desktop, JwmRemoteDesktopV1},
 };
 use std::{
@@ -46,6 +46,7 @@ struct Output {
     storage: Option<(File, wl_buffer::WlBuffer)>,
     frame: Option<ExtImageCopyCaptureFrameV1>,
     normal: bool,
+    changed: bool,
     ready: bool,
 }
 
@@ -57,6 +58,7 @@ struct State {
     manager: Option<ExtImageCopyCaptureManagerV1>,
     monitors: Vec<ActiveMonitor>,
     catalog_done: bool,
+    watching: bool,
     cursor: cursor::Cursor,
     file_flags: u32,
     keymap: Option<NativeKeymap>,
@@ -200,7 +202,20 @@ impl Wire {
             }
             out.storage = Some(allocate_xrgb(self.state.shm.as_ref().unwrap(), &qh, size)?);
         }
+        if owner.version() >= WATCH_VERSION {
+            self.state.watching = true;
+            owner.watch_changes();
+        }
         self.sync(Instant::now() + PROTOCOL_TIMEOUT)
+    }
+
+    pub(super) fn watching(&self) -> bool {
+        self.state.watching
+    }
+
+    pub(super) fn changed(&mut self, monitors: &[usize]) -> RemoteResult<bool> {
+        self.pump(Instant::now(), None)?;
+        Ok(monitors.iter().any(|&i| self.state.outputs[i].changed))
     }
 
     pub(super) fn control(&self) -> Option<(Connection, JwmRemoteDesktopV1, KeymapTable)> {
@@ -416,6 +431,19 @@ impl Dispatch<JwmRemoteDesktopV1, ()> for State {
                 }
             }
             desktop::Event::Ready if s.catalog_done && !s.ready => s.ready = true,
+            desktop::Event::OutputChanged { name } if s.watching && s.ready => {
+                let Some(out) = s
+                    .monitors
+                    .iter()
+                    .position(|o| o.name == name)
+                    .and_then(|i| s.outputs.get_mut(i))
+                    .filter(|o| o.session.is_some())
+                else {
+                    s.fail("change for an unselected Wayland output");
+                    return;
+                };
+                out.changed = true;
+            }
             desktop::Event::CursorMode { enabled }
                 if s.ready && s.cursor.mode.is_none() && enabled <= 1 =>
             {
@@ -503,7 +531,12 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
             frame::Event::Transform {
                 transform: WEnum::Value(wl_output::Transform::Normal),
             } if !out.normal => out.normal = true,
-            frame::Event::Ready if out.normal => out.ready = true,
+            frame::Event::Ready if out.normal => {
+                // Clear the hint in protocol order. Another monitor can still
+                // be in flight when a new change arrives for this one.
+                out.changed = false;
+                out.ready = true;
+            }
             frame::Event::PresentationTime { .. } | frame::Event::Damage { .. } => {}
             _ => s.fail("Wayland desktop frame failed or changed transform"),
         }

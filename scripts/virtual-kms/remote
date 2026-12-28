@@ -349,21 +349,24 @@ probe=$!
 sleep .8
 step move
 sleep .3
-JWM_REMOTE_CURSOR_WORKER=1 start_share --fps 1
-step remote_approve
-wait_log /host.log 'listening on' "$host"
-DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --viewer-backend x11 --jpeg --view-only \
-    --stats-json --window-size 1024x768 --key-file /root/test.key >/viewer.log 2>&1 &
-viewer=$!
-wait_log /viewer.log 'connected;' "$viewer"
-sleep .5
-window=$(xctl search --onlyvisible --class JwmRemote | head -1)
-test -n "$window"
-geometry=$(xctl getwindowgeometry --shell "$window")
-[ "$(field WIDTH)" = 1024 ]
-[ "$(field HEIGHT)" = 768 ]
-stride=$(be32 48)
-base=$(( $(be32 0) + 12 * $(be32 76) + $(field Y) * stride + $(field X) * 4 ))
+open_cursor_viewer() {
+    JWM_REMOTE_CURSOR_WORKER=1 start_share --fps "$1"
+    step remote_approve
+    wait_log /host.log 'listening on' "$host"
+    DISPLAY=:92 jwm-remote connect 127.0.0.1:45266 --viewer-backend x11 --jpeg --view-only \
+        --stats-json --window-size 1024x768 --key-file /root/test.key >/viewer.log 2>&1 &
+    viewer=$!
+    wait_log /viewer.log 'connected;' "$viewer"
+    sleep .7
+    window=$(xctl search --onlyvisible --class JwmRemote | head -1)
+    test -n "$window"
+    geometry=$(xctl getwindowgeometry --shell "$window")
+    [ "$(field WIDTH)" = 1024 ]
+    [ "$(field HEIGHT)" = 768 ]
+    stride=$(be32 48)
+    base=$(( $(be32 0) + 12 * $(be32 76) + $(field Y) * stride + $(field X) * 4 ))
+}
+open_cursor_viewer 1
 cursor_pixel() {
     pos=$((base + $2 * stride + $1 * 4 ))
     set -- $(od -An -tu1 -N3 -j"$pos" /fb/Xvfb_screen0)
@@ -393,7 +396,7 @@ view_sprite() {
     printf ']\n'
 }
 report view_start view_sprite
-for action in back hide to_lower motion;do
+for action in back hide to_lower motion; do
     step "$action"
     sleep .3
     report "view_$action" view_sprite
@@ -403,9 +406,48 @@ wait_exit "$host"
 wait_exit "$viewer"
 report native_cursor_counts cursor_counts
 ! grep -q 'X11 cursor sampler' /host.log || exit 1
+echo "Wayland application cursor, offset, hide and motion completed"
+
+# Wait out the sharing notice before sampling the compositor's actual
+# completed output copies. An idle scene still gets a periodic refresh.
+open_cursor_viewer 30
+sleep 6.5
+report idle_before jwm-tool msg get_capture_status
+sleep 3.3
+report idle_after jwm-tool msg get_capture_status
+step motion
+sleep .45
+report idle_pointer jwm-tool msg get_capture_status
+# Opening and removing a window must both wake a stationary receiver.
+wait_for_color() {
+    attempts=0
+    while :; do
+        kill -0 "$viewer"
+        pos=$((base + 500 * stride + 600 * 4))
+        color=$(od -An -tu1 -N1 -j"$((pos+$1))" /fb/Xvfb_screen0)
+        if [ "$color" -gt 190 ]; then return; fi
+        attempts=$((attempts+1))
+        [ "$attempts" -lt 150 ] || { echo "Stale desktop color"; exit 1; }
+        sleep .04
+    done
+}
+native_shell_client --fullscreen --title Repaint --color 20ef20 >/cover.log 2>&1 &
+cover=$!
+wait_for_color 1
+sleep .3
+report idle_green view_sprite
+kill "$cover"
+wait_exit "$cover"
+wait_for_color 0
+sleep .3
+report idle_blue view_sprite
+report idle_restored jwm-tool msg get_capture_status
+step remote_revoke
+wait_exit "$host"
+wait_exit "$viewer"
 kill "$probe"
 wait_exit "$probe"
-echo "Wayland application cursor, offset, hide and motion completed"
+echo "Static desktop and cursor-only readback checks completed"
 # Reverse direction. The native Wayland viewer has no DISPLAY. Observe
 # real server-side X events, including the local escape and reacquisition.
 DISPLAY=:92 xsetroot -solid '#ef2020'

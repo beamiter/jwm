@@ -95,9 +95,9 @@ bitflags::bitflags! {
         const XRENDER = 1 << 1;
         /// Reading back through MIT-SHM rather than core `GetImage`.
         const SHM = 1 << 2;
-        /// XDamage is gating redundant readbacks.
+        /// XDamage or Wayland output change events gate redundant readbacks.
         const DAMAGE = 1 << 3;
-        /// The cursor shape follows XFixes notifications rather than polling.
+        /// The cursor shape follows XFixes or native desktop notifications.
         const CURSOR_EVENTS = 1 << 4;
         /// Root geometry follows notifications rather than polling.
         const GEOMETRY_EVENTS = 1 << 5;
@@ -147,7 +147,11 @@ impl CaptureMode {
             "no-damage"
         });
         parts.push(if self.contains(Self::DESKTOP_OUTPUT) {
-            "embedded-cursor"
+            if self.contains(Self::CURSOR_EVENTS) {
+                "cursor-events"
+            } else {
+                "embedded-cursor"
+            }
         } else if self.intersects(Self::WINDOW | Self::WAYLAND) {
             "no-cursor"
         } else if self.contains(Self::CURSOR_EVENTS) {

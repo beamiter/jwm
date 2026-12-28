@@ -681,6 +681,25 @@ def validate_remote_hub(dest):
     return dict(search=True, focus_restored=True, retired=True, phone_invitation=True)
 
 
+def validate_desktop_readback(read):
+    """Inspect copies into shared memory, independently of transmitted frames."""
+    values = []
+    for key in ("before", "after", "pointer", "restored"):
+        reply = read("idle_" + key)
+        require(reply["success"], "failed to query the compositor capture counters")
+        values.append(reply["data"]["image_copy_fulfilled_total"])
+    static, pointer, changed = [b - a for a, b in zip(values, values[1:])]
+    require(1 <= static <= 4, f"expected only periodic refreshes while idle: {static}")
+    require(0 <= pointer <= 5, f"independent cursor triggered desktop copies: {pointer}")
+    require(changed >= 2, f"window changes missed: {changed}")
+    for label, color in (("green", (32, 239, 32)), ("blue", BLUE)):
+        pixel = read("idle_" + label)[-1]
+        require(len(pixel) == 3 and max(abs(a - b) for a, b in zip(pixel, color)) < 20,
+                f"stale desktop after {label} update: {pixel}")
+    return dict(static_readbacks=static, cursor_motion_readbacks=pointer,
+                changed_readbacks=changed, updated=True, restored=True)
+
+
 def validate_host_cursor(read):
     """Wayland cursor-only changes must reach the X11 viewer over a static image."""
     intervals, frames = read("native_cursor_counts")
@@ -1738,6 +1757,8 @@ def main():
                     summary[topology]["hub"] = validate_remote_hub(dest)
                     summary[topology]["cursor"] = validate_remote_cursor(dest)
                     summary[topology]["host_cursor"] = validate_host_cursor(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()))
+                    summary[topology]["idle"] = validate_desktop_readback(
                         lambda key: json.loads((dest / (key + ".json")).read_text()))
                     summary[topology]["recovery"] = validate_remote_recovery(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), dest)

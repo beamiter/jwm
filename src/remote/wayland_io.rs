@@ -186,17 +186,23 @@ pub(crate) fn pump_wayland<D: 'static>(
     ];
     let fds = &mut storage[..if wake.is_some() { 2 } else { 1 }];
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(false);
-        };
-        let millis = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
-        let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
+        // A zero wait still services already readable messages. In
+        // particular a desktop with no video changes must keep processing
+        // repaint hints and revocation without sleeping in the capture path.
+        let timeout = deadline.checked_duration_since(Instant::now()).map_or(
+            PollTimeout::ZERO,
+            |remaining| {
+                let millis = remaining
+                    .as_millis()
+                    .saturating_add(1)
+                    .min(i32::MAX as u128) as i32;
+                PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX)
+            },
+        );
         match poll(fds, timeout) {
             Ok(0) => return Ok(false),
             Ok(_) => break,
+            Err(nix::errno::Errno::EINTR) if Instant::now() >= deadline => return Ok(false),
             Err(nix::errno::Errno::EINTR) => continue,
             Err(error) => return Err(error.into()),
         }

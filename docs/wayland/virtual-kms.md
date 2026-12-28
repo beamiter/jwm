@@ -72,6 +72,10 @@ done
   In the other direction a Wayland application supplies a magenta cursor,
   hides it and offsets its surface. The test samples the X11 viewer at
   the old position, the hotspot and both sides of the changed bounds.
+  At 30 FPS it also samples the compositor's completed image-copy counter
+  after the sharing notice disappears. Both idle and cursor-only activity
+  must avoid repeated full readbacks. A new green window and the return to
+  blue verify that real changes still update the remote view.
   A letterboxed region tests a shallow crossing, a timed edge release,
   dragging across a deep edge, and hover reentry with a local modifier
   held. The runner checks the resulting key and button order at the host.

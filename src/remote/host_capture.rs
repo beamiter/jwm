@@ -479,11 +479,14 @@ impl HostCapture {
     pub(super) fn mode(&self) -> CaptureMode {
         match self {
             #[cfg(feature = "remote-wayland")]
-            Self::WaylandDesktop(_) => {
-                CaptureMode::WAYLAND
+            Self::WaylandDesktop(c) => {
+                let mut mode = CaptureMode::WAYLAND
                     | CaptureMode::DESKTOP_OUTPUT
                     | CaptureMode::SHM
-                    | CaptureMode::GEOMETRY_EVENTS
+                    | CaptureMode::GEOMETRY_EVENTS;
+                mode.set(CaptureMode::DAMAGE, c.watches_changes());
+                mode.set(CaptureMode::CURSOR_EVENTS, c.cursor_plane_enabled());
+                mode
             }
             Self::Desktop(c) => c.mode(),
             #[cfg(feature = "remote-wayland")]

@@ -85,6 +85,9 @@ struct Share {
     /// Strong ownership never leaves the grant, including during readback.
     frame_ready: Arc<AtomicBool>,
     cursor: Option<Box<cursor::Channel>>,
+    /// A delivered scene arms just one change notification per selected
+    /// output. Uncaptured and already dirty outputs carry no content key.
+    observed: Option<Vec<Option<u64>>>,
 }
 
 impl Share {
@@ -147,6 +150,29 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn observe_output(
+        &mut self,
+        output: &Output,
+        captured: bool,
+        content: impl FnOnce() -> u64,
+    ) {
+        let Some(share) = &mut self.share else {
+            return;
+        };
+        let Some(keys) = &mut share.observed else {
+            return;
+        };
+        let Some(i) = share.screens.iter().position(|s| &s.output == output) else {
+            return;
+        };
+        if captured {
+            keys[i] = Some(content());
+        } else if keys[i].is_some_and(|old| old != content()) {
+            keys[i] = None;
+            share.owner.output_changed(output.name());
+        }
+    }
+
     pub(crate) fn controls_seat(&self) -> bool {
         self.share.as_ref().is_some_and(|s| s.flags & INPUT != 0)
     }
@@ -331,6 +357,7 @@ fn start(
         keymap: None,
         frame_ready: Arc::default(),
         cursor: None,
+        observed: None,
     };
     let displays = if share.screens.len() == 1 {
         share.screens[0].output.name()
@@ -403,6 +430,17 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
     ) {
         let owns = state.remote_desktop.owned_by(owner);
         let event = match request {
+            Request::WatchChanges => {
+                check(state);
+                if owns
+                    && let Some(share) = state.remote_desktop.share.as_mut()
+                    && share.deadline.is_none()
+                    && share.observed.is_none()
+                {
+                    share.observed = Some(vec![None; share.screens.len()]);
+                }
+                return;
+            }
             Request::SeparateCursor => {
                 check(state);
                 cursor::negotiate(state, owner);
@@ -545,5 +583,91 @@ impl Dispatch<JwmRemoteDesktopV1, Catalog> for JwmWaylandState {
         if state.remote_desktop.owned_by(owner) {
             revoke(state);
         }
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::super::image_copy_capture::wire_test_client::{Client, Server, test_output};
+    use super::*;
+    use crate::remote_desktop_protocol::WATCH_VERSION;
+
+    fn events(server: &mut Server, client: &mut Client, id: u32) -> Vec<(u16, Vec<u32>)> {
+        server.roundtrip();
+        client
+            .events()
+            .into_iter()
+            .filter(|e| e.sender == id)
+            .map(|e| (e.opcode, e.args))
+            .collect()
+    }
+
+    #[test]
+    fn watch_requires_consent_and_coalesces_only_successfully_captured_outputs() {
+        let mut server = Server::new();
+        init(&server.display.handle());
+        let first = test_output("A");
+        let second = test_output("B");
+        let unselected = test_output("C");
+        server
+            .state
+            .outputs
+            .extend([first.clone(), second.clone(), unselected.clone()]);
+        let name = |ch| [2, u32::from_ne_bytes([ch, 0, 0, 0])];
+        let mut c = server.connect();
+        let id = c.bind("jwm_remote_desktop_v1", WATCH_VERSION);
+        for ch in b"AB" {
+            c.request(id, 1, &name(*ch));
+        }
+        c.request(id, 2, &[CONFIRM_VIEW]);
+        c.request(id, 15, &[]);
+        events(&mut server, &mut c, id);
+        server.state.remote_desktop.notice.take();
+        confirm(&mut server.state);
+        assert_eq!(events(&mut server, &mut c, id), vec![(3, vec![])]);
+        let mut other = server.connect();
+        let stranger = other.bind("jwm_remote_desktop_v1", WATCH_VERSION);
+        other.request(stranger, 15, &[]);
+        events(&mut server, &mut other, stranger);
+        server
+            .state
+            .remote_desktop
+            .observe_output(&first, true, || panic!("unapproved subscription"));
+        c.request(id, 15, &[]);
+        assert!(events(&mut server, &mut c, id).is_empty());
+        let d = &mut server.state.remote_desktop;
+        d.observe_output(&unselected, true, || panic!("unselected output"));
+        d.observe_output(&second, false, || panic!("uncaptured output"));
+        d.observe_output(&first, true, || 10);
+        d.observe_output(&first, false, || 10);
+        d.observe_output(&second, true, || 20);
+        assert!(events(&mut server, &mut c, id).is_empty());
+        let d = &mut server.state.remote_desktop;
+        d.observe_output(&first, false, || 11);
+        d.observe_output(&first, false, || panic!("coalesced work"));
+        d.observe_output(&second, false, || 20);
+        assert_eq!(
+            events(&mut server, &mut c, id),
+            vec![(9, name(b'A').to_vec())]
+        );
+        assert!(events(&mut server, &mut other, stranger).is_empty());
+        let d = &mut server.state.remote_desktop;
+        d.observe_output(&first, true, || 12);
+        d.observe_output(&second, false, || 21);
+        d.observe_output(&first, false, || 13);
+        assert_eq!(
+            events(&mut server, &mut c, id),
+            vec![(9, name(b'B').to_vec()), (9, name(b'A').to_vec())]
+        );
+        server
+            .state
+            .remote_desktop
+            .observe_output(&first, true, || 14);
+        revoke(&mut server.state);
+        server
+            .state
+            .remote_desktop
+            .observe_output(&first, false, || panic!("revoked grant"));
+        assert_eq!(events(&mut server, &mut c, id), vec![(5, vec![REVOKED])]);
     }
 }

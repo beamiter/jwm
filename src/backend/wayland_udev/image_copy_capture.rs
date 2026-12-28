@@ -622,13 +622,18 @@ impl PendingImageCapture {
     }
 
     #[cfg(feature = "backend-wayland-udev")]
-    pub(crate) fn output_ready(&self) {
+    /// True only for a successfully delivered frame from the live private
+    /// desktop grant. A portal readback must not arm that grant's watcher.
+    pub(crate) fn output_ready(&self) -> bool {
+        let mut desktop = false;
         if let CaptureSource::Output(_, Some(grant)) = &self.source
             && let Some(ready) = grant.upgrade()
         {
             ready.store(true, Ordering::Release);
+            desktop = true;
         }
         self.frame.ready();
+        desktop
     }
 
     #[cfg(feature = "backend-wayland-udev")]

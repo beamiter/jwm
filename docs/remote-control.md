@@ -2072,7 +2072,19 @@ latest one actually drawn by the viewer; while that credit is exhausted,
 redundant X11 readback is automatically reduced to a periodic 250–1000 ms
 refresh. An empty queue resumes the requested rate on its next tick.
 
-The host caches the root geometry, compositor owner and XFixes cursor shape.
+On JWM Wayland, desktop protocol v7 adds optional output change notifications.
+The compositor arms a notification after delivering an approved image. A
+change to the rendered scene wakes the helper once per output until the next
+successful capture. Moving an independent cursor leaves the video clean.
+Moving a cursor baked into the image still invalidates the video. A first
+frame, source switch, resize or changed encoding bounds require a new
+readback. The helper also refreshes after two seconds, as on X11. It keeps
+processing input, clipboard, revocation and output changes while idle.
+Older compositors continue to capture at the negotiated rate. The capture
+mode in host statistics indicates whether damage notifications and separate
+cursor events are active.
+
+The X11 host caches the root geometry, compositor owner and XFixes cursor shape.
 Checked core/RandR and XFixes notifications invalidate those caches, after
 which the host performs one authoritative `GetGeometry`, `GetSelectionOwner` or
 `GetCursorImage` query. A stable frame therefore fetches only the lightweight
@@ -2116,9 +2128,9 @@ cover scheduled, captured, skipped, `damage-skipped`, published, dequeued,
 encoded and sent work,
 payload bytes, current/maximum outstanding credit and maximum queue age; its
 stage averages cover capture, queue, credit wait, encode and write time.
-`skipped` is capture-mailbox backpressure, while `damage-skipped` means XDamage,
-geometry and cursor state proved that no readback was needed; those ticks do not
-re-submit an old image to unchanged-frame comparison. Host
+`skipped` measures capture-mailbox backpressure. `damage-skipped` counts
+readbacks avoided using XDamage or native Wayland change notifications,
+geometry and cursor state. Those ticks skip unchanged-frame comparison. Host
 `replaced` means that a newer captured frame overwrote the one-slot
 capture-to-sender mailbox before encoding. Viewer `replaced` instead means that
 a newer decoded frame overwrote the viewer's one-slot latest-frame queue before
