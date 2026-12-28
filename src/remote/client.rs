@@ -1139,7 +1139,7 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
         );
     }
     if options.follow_source_size
-        && (options.viewer_backend != ViewerBackend::X11
+        && (options.viewer_backend == ViewerBackend::Wayland
             || !options.view_only
             || options.resize_source.is_some()
             || options.clipboard
@@ -1147,7 +1147,7 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
             || options.wayland_keyboard
             || options.wayland_pointer)
     {
-        return Err(invalid_data("follow-source-size requires X11 view-only without input, clipboard, source resize or grabs").into());
+        return Err(invalid_data("follow-source-size requires a view-only desktop viewer without input, clipboard, source resize or grabs").into());
     }
     if options.viewer_backend == ViewerBackend::X11 && options.viewer_wayland_display.is_some() {
         return Err(
@@ -4361,7 +4361,16 @@ fn viewer_loop(
                 .unwrap()
                 .follow
                 .as_mut()
-                .and_then(|follow| follow.next(Instant::now()));
+                .and_then(|follow| {
+                    // A local Wayland redraw of an already acknowledged, static
+                    // image has its own presentation feedback but no new wire
+                    // completion. It can advance the viewport revision only.
+                    #[cfg(feature = "remote-wayland")]
+                    if let (Viewer::Wayland(native), Some(last)) = (&*viewer, last_presented) {
+                        native.observe_follow_redraw(follow, last);
+                    }
+                    follow.next(Instant::now())
+                });
             if let Some(request) = request {
                 writer.write_message(MessageKind::WindowResizeRequest, &request.encode()?)?;
                 writer.flush()?;
@@ -13437,6 +13446,15 @@ mod native_viewer_permission_tests {
         options.viewer_wayland_display = None;
         options.follow_source_size = true;
         assert!(validate_viewer_backend(&options).is_ok());
+        let mut native = options.clone();
+        native.viewer_backend = ViewerBackend::WaylandDesktop;
+        native.viewer_wayland_display = Some("wayland-test".into());
+        assert_eq!(
+            validate_viewer_backend(&native).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        native.view_only = false;
+        assert!(validate_viewer_backend(&native).is_err());
         assert!(run_client_reconnecting(options.clone(), 1).is_err());
         for mutation in 0..7 {
             let mut changed = options.clone();

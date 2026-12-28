@@ -34,6 +34,25 @@ def prime_state(w, h, slot="0000:00:02.0"):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_native_follow_checks_each_backend_and_native_window_size(self):
+        data = {}
+        for name in ("x11rb", "xcb"):
+            data[name + "_explicit"] = [612, 422]
+            data[name + "_denied"] = [612, 422]
+            for step, w, h in (("initial", 1008, 752), ("resized", 870, 668)):
+                data[f"{name}_{step}"] = [w, h]
+                data[f"{name}_{step}_viewer"] = {"data": [{"w": w, "h": h, "name": "View only"}]}
+        self.assertEqual(set(KMS.validate_remote_resize(data.__getitem__)), {"x11rb", "xcb"})
+        for name in ("x11rb", "xcb"):
+            for key in ("initial", "denied", "resized"):
+                with self.assertRaises(RuntimeError):
+                    KMS.validate_remote_resize((data | {f"{name}_{key}": [301, 200]}).__getitem__)
+            no_drag = data.copy()
+            for suffix in ("", "_viewer"):
+                no_drag[f"{name}_resized{suffix}"] = data[f"{name}_initial{suffix}"]
+            with self.assertRaises(RuntimeError):
+                KMS.validate_remote_resize(no_drag.__getitem__)
+
     def test_remote_hub_requires_filter_and_no_fade_after_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

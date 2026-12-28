@@ -43,12 +43,13 @@ Use `--topology single` to skip the second boot.
 Build `jwm-remote` from the same checkout as the compositor, with default
 features. In addition to the dependencies above the desktop fixtures use
 `wl-copy` and `wl-paste`. The two mixed-backend fixtures need Xvfb, xdotool,
-xclip, xev, xwininfo, xsetroot, OpenSSL and curl.
+xclip, xev, xwininfo, xsetroot, OpenSSL and curl. The separate
+`remote-resize` fixture uses Xvfb, xev, xwininfo and xcompmgr.
 
 ```sh
 cargo build --locked --release --bin jwm --bin jwm-tool --bin jwm-remote
 cargo build --locked --manifest-path crates/jwm_shell/Cargo.toml --example native_shell_client
-for topology in remote remote-dual remote-pair; do
+for topology in remote remote-dual remote-pair remote-resize; do
   python3 scripts/test-virtual-kms.py --topology "$topology" \
     --evidence-dir "artifacts/$topology-$(date +%s)"
 done
@@ -69,6 +70,9 @@ done
 - `remote-dual` checks both monitors, the combined view, cursor placement,
   return to the original source, revocation on output change and a cropped
   share with translated pointer coordinates.
+- `remote-resize` opens an X11 test window under x11rb and xcb in turn.
+  It checks one-shot sizing, refusal without resize permission and the
+  actual X window dimensions before and after a native viewer resize drag.
 - `remote-pair` runs **two** KVM guests. Allow about 6 GiB of free RAM and
   include virtio-net in the guest kernel. QEMU passes Ethernet frames over
   a private socket pair between the guests. There is no host interface,

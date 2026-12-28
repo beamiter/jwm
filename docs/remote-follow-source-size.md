@@ -1,4 +1,4 @@
-# Explicit source-size following (direct X11 viewer)
+# Explicit source-size following in a desktop viewer
 
 `--follow-source-size` is **off by default**. It is more than local image scaling:
 resizing the viewer requests changes to the **real remote application's window
@@ -15,7 +15,7 @@ jwm-remote host --window 0xYOUR_WINDOW --once --allow-window-resize \
 
 # Viewer: use an already-authorized reachable endpoint (for example an existing
 # manually configured tunnel to that loopback listener).
-jwm-remote connect ENDPOINT --viewer-backend x11 --view-only \
+jwm-remote connect ENDPOINT --view-only \
   --follow-source-size --key-file /private/existing.key
 ```
 
@@ -26,10 +26,12 @@ resize refusal, or enable input/clipboard access. Normal tiling, visibility,
 fullscreen/maximize, locking, window-instance and size-hint checks still apply.
 A single-window resize grant is not permission to resize the entire desktop.
 
-## Deliberately narrow first version
+## Requirements
 
-- Direct `connect` only, using the local **X11** viewer and explicit `--view-only`.
-- Not available through the `ssh` helper or the native Wayland viewer.
+- Use direct `connect` with explicit `--view-only`. The local window can use
+  X11 or `wayland-desktop`. The host must explicitly allow resizing the
+  selected X11 window.
+- The SSH helper and the scoped `wayland` viewer do not support this mode.
 - Incompatible with one-shot `--resize-source`, keyboard/pointer leases,
   clipboard, input grabs and automatic reconnect. Even explicitly supplying
   `--reconnect-attempts 0` conflicts with the follow flag; omit the option.
@@ -56,6 +58,12 @@ A local viewer-size revision identifies the client area used for an actual local
 draw. It is not a host acknowledgement of `Viewport`, nor evidence that the
 remote application changed size. Native resize results and matching presented
 source geometry remain separate requirements.
+
+On a Wayland desktop the requested size is the logical client area. Resizing
+the viewer can redraw a static frame without new network traffic. Only
+presentation feedback matching that frame, the source, current surface
+generation and viewport can refresh the local size revision. It cannot send
+another video acknowledgement or confirm a remote resize.
 
 ## Runtime behavior and stop boundary
 

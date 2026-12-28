@@ -917,6 +917,24 @@ impl Dispatch<Confined, Device> for State {
 }
 
 impl WaylandViewer {
+    pub(in crate::remote) fn observe_follow_redraw(
+        &self,
+        follow: &mut crate::remote::follow_source_size::FollowSourceSize,
+        last: crate::remote::wayland_keyboard_wire::DrawnScope,
+    ) {
+        let Some(mapping) = self.state.desktop.as_ref().and_then(|d| d.presented) else {
+            return;
+        };
+        let scope = (mapping.source_epoch, mapping.geometry_epoch);
+        if scope == (last.source_epoch, last.geometry_epoch)
+            && mapping.sequence == last.frame_sequence
+            && mapping.generation == self.state.generation
+            && mapping.viewport == self.viewport()
+        {
+            follow.redrawn(mapping.viewport, scope, mapping.source);
+        }
+    }
+
     /// A separate local invocation has no input serial. Ask the compositor
     /// for attention and let its normal focus policy decide what to do.
     pub(in crate::remote) fn request_activation(&mut self) {

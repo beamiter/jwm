@@ -1,0 +1,119 @@
+# Sourced by /remote in a disposable guest. The Wayland viewer and both
+# test-owned X11 servers have separate IPC sockets, desktops and config.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+jwm-remote keygen --output /root/test.key
+
+x11() {
+    env -u WAYLAND_DISPLAY DISPLAY="$display" XDG_SESSION_TYPE=x11 \
+        XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$configdir" "$@"
+}
+
+# Report actual X dimensions, independent of either JWM's model.
+size() {
+    x11 xwininfo -id "$window" | awk '
+        /Width:/ {w=$2} /Height:/ {h=$2}
+        END {if (!w || !h) exit 1; printf "[%d, %d]\n", w, h}'
+}
+
+start_window_host() {
+    x11 jwm-remote host --window "$window" --listen 127.0.0.1:45271 \
+        --key-file /root/test.key --once "$@" >/host.log 2>&1 &
+    host=$!
+    wait_log /host.log 'listening on' "$host"
+}
+
+watch_window() {
+    jwm-remote connect 127.0.0.1:45271 --key-file /root/test.key \
+        --view-only "$@" >/viewer.log 2>&1 &
+    viewer=$!
+}
+
+close_viewer() {
+    jwm-tool msg killclient
+    wait_exit "$viewer"
+    wait_exit "$host"
+    wait "$viewer"
+}
+
+for backend in x11rb xcb; do
+    display=:92
+    if [ "$backend" = xcb ]; then display=:93; fi
+    runtime="/run/test-$backend"
+    configdir="/root/test-$backend"
+    mkdir -m700 "$runtime" "$configdir"
+    Xvfb "$display" -screen 0 1280x960x24 -nolisten tcp -noreset >/xvfb.log 2>&1 &
+    xvfb=$!
+    i=0
+    until x11 xwininfo -root >/dev/null 2>&1; do
+        kill -0 "$xvfb"
+        i=$((i+1))
+        [ "$i" -lt 80 ]
+        sleep .1
+    done
+    x11 jwm --backend "$backend" --gen-config
+    sed -i -e '/^\[animation\]$/,/^\[/s/^enabled = .*/enabled = false/' \
+        -e '/^\[appearance\]$/,/^\[/s/^border_px = .*/border_px = 0/' \
+        -e '/^\[desktop_shell\]$/,/^\[/s/^enabled = .*/enabled = false/' \
+        -e 's/^window_animation = true/window_animation = false/;s/^compositor = true/compositor = false/;s/^show_bar = true/show_bar = false/;s/^wallpaper = .*/wallpaper = ""/' \
+        "$configdir/jwm/config_x11.toml"
+    x11 jwm --backend "$backend" >/x11.log 2>&1 &
+    xwm=$!
+    i=0
+    until [ -S "$runtime/jwm-ipc.sock" ]; do
+        kill -0 "$xwm"
+        i=$((i+1))
+        [ "$i" -lt 80 ]
+        sleep .1
+    done
+    DISPLAY="$display" xcompmgr -a >/xcomp.log 2>&1 &
+    comp=$!
+    sleep .3
+    DISPLAY="$display" xev -name ResizeTarget -geometry 400x260+55+44 -event structure >/xev.log 2>&1 &
+    target=$!
+    i=0
+    until x11 jwm-tool msg get_windows | grep -q ResizeTarget; do
+        kill -0 "$target"
+        i=$((i+1))
+        [ "$i" -lt 80 ]
+        sleep .1
+    done
+    window=$(x11 xwininfo -int -name ResizeTarget | awk '/Window id:/ {print $4;exit}')
+    test -n "$window"
+    x11 jwm-tool msg togglefloating
+    sleep .4
+
+    start_window_host --allow-window-resize
+    watch_window --viewer-backend wayland-desktop --resize-source 612x422
+    wait_log /viewer.log 'source resize Applied: 612x422' "$viewer"
+    report "${backend}_explicit" size
+    close_viewer
+
+    start_window_host
+    watch_window --follow-source-size
+    wait_exit "$viewer"
+    if wait "$viewer"; then exit 1; fi
+    grep -q 'has not authorized native window resizing' /viewer.log
+    wait_exit "$host"
+    report "${backend}_denied" size
+
+    start_window_host --allow-window-resize
+    watch_window --follow-source-size
+    wait_log /viewer.log 'follow confirmed Applied .* request 1' "$viewer"
+    report "${backend}_initial" size
+    report "${backend}_initial_viewer" jwm-tool msg get_windows
+    jwm-tool msg togglefloating
+    sleep .4
+    step drag_resize
+    wait_log /viewer.log 'follow confirmed Applied .* request 2' "$viewer"
+    sleep .8
+    report "${backend}_resized" size
+    report "${backend}_resized_viewer" jwm-tool msg get_windows
+    if grep -q 'follow stopped:' /viewer.log; then exit 1; fi
+    close_viewer
+    x11 jwm-tool msg quit
+    wait_exit "$xwm"
+    kill "$comp" "$target" "$xvfb" 2>/dev/null || true
+    echo "Native read-only viewer followed $backend"
+done
+jwm-tool msg quit
+wait "$wm"

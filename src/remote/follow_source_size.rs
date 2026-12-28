@@ -31,6 +31,20 @@ impl FollowSourceSize {
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
+    /// Only a re-presentation of the last acknowledged image in the
+    /// current viewport can refresh its revision. This cannot confirm a
+    /// host resize or advance the observed source geometry.
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn redrawn(&mut self, viewport: (u16, u16), scope: (u64, u64), size: (u16, u16)) {
+        if !self.stopped
+            && self.viewport == Some(viewport)
+            && let Some(p) = &mut self.presented
+            && p.scope == scope
+            && p.size == size
+        {
+            p.revision = self.revision;
+        }
+    }
     pub(super) fn viewport(&mut self, size: (u16, u16)) {
         if self.stopped || self.viewport == Some(size) {
             return;
@@ -252,6 +266,29 @@ mod tests {
         assert!(s.next(n + INTERVAL - Duration::from_nanos(1)).is_none());
         assert!(s.next(n + INTERVAL).is_some());
     }
+    #[cfg(feature = "remote-wayland")]
+    #[test]
+    fn native_redraw_reuses_only_the_latest_confirmed_source_and_viewport() {
+        let (mut s, n) = ready();
+        s.viewport((900, 700));
+        for (viewport, scope, size) in [
+            ((800, 600), (1, 1), (640, 480)),
+            ((900, 700), (1, 2), (640, 480)),
+            ((900, 700), (1, 1), (900, 700)),
+        ] {
+            s.redrawn(viewport, scope, size);
+            assert!(s.next(n).is_none());
+        }
+        s.redrawn((900, 700), (1, 1), (640, 480));
+        let r = s.next(n).unwrap();
+        s.receive(applied(r), n).unwrap();
+        s.viewport((950, 720));
+        s.redrawn((950, 720), (1, 2), (900, 700));
+        assert!(s.next(n + INTERVAL).is_none());
+        s.presented((1, 2), (900, 700), s.revision(), n + INTERVAL);
+        assert!(s.next(n + INTERVAL * 2).is_some());
+    }
+
     #[test]
     fn hinted_size_is_served_not_retried() {
         let (mut s, n) = ready();

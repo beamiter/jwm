@@ -297,14 +297,16 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
 
 def boot(qemu, firmware, kernel, env, work, out, topology, accel, cirrus_rom=None, *, link=None, barriers=None):
     out.mkdir(mode=0o700)
-    dual = topology not in ("single", "remote")
+    dual = topology not in ("single", "remote", "remote-resize")
     triple = topology == "triple"
     multi_gpu = topology in ("multi-gpu", "prime", "triple")
     recovery = multi_gpu or topology == "recovery"
     timeout, cpu, cores = ("720s", "max", "2") if accel == "tcg" else ("300s", "host", "4")
     flags = (" jwm_dual" if dual else "") + (" jwm_recovery" if recovery else "")
-    if topology in ("remote", "remote-dual"):
+    if topology in ("remote", "remote-dual", "remote-resize"):
         flags += " jwm_remote"
+    if topology == "remote-resize":
+        flags += " jwm_remote_resize"
     network = ["-nic", "none"]
     if link is not None:
         flags += " jwm_remote_pair net.ifnames=0"
@@ -503,6 +505,27 @@ def validate_remote_dual(read, inactive):
         require(any(e[0] == "motion" and abs(float(e[1]) - x) < 4 and abs(float(e[2]) - y) < 4
                     for e in events), f"{key} missing translated motion at {x},{y}")
     return dict(rgb=colors, sources=3, region=True, revoked_on_display_change=True)
+
+
+def validate_remote_resize(read):
+    result = {}
+    for backend in ("x11rb", "xcb"):
+        def values(step):
+            return read(f"{backend}_{step}")
+
+        require(values("explicit") == [612, 422], f"{backend} one-shot request missed")
+        require(values("denied") == values("explicit"), f"{backend} resized without permission")
+        observed = {}
+        for step in ("initial", "resized"):
+            windows = values(step + "_viewer")["data"]
+            require(len(windows) == 1 and "View only" in windows[0]["name"],
+                    f"{backend} did not have one read-only native viewer")
+            viewport = [windows[0]["w"], windows[0]["h"]]
+            require(values(step) == viewport, f"{backend} failed to follow {step} viewport {viewport}")
+            observed[step] = viewport
+        require(observed["initial"] != observed["resized"], f"{backend} drag had no effect")
+        result[backend] = dict(explicit=values("explicit"), denied_unchanged=True, **observed)
+    return result
 
 
 def validate_remote_hub(dest):
@@ -1414,7 +1437,7 @@ def main():
                         help="optional extracted QEMU, SeaBIOS, seatd and wlr-randr packages")
     parser.add_argument("--kernel-root", type=Path, default=Path("/"),
                         help="root of an extracted kernel and its matching modules")
-    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime", "triple", "remote", "remote-dual", "remote-pair"),
+    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime", "triple", "remote", "remote-dual", "remote-pair", "remote-resize"),
                         default="both")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     args = parser.parse_args()
@@ -1459,7 +1482,7 @@ def main():
              **({"aux_gpu": "virtio-gpu-pci", "third_gpu": "cirrus-vga"} if triple else {}),
              "sha256": {p.name: digest(p) for p in (kernel, qemu, GUEST / "build.sh", GUEST / "init",
                         Path(__file__), *[work / "root/bin" / name for name in programs], cirrus_rom,
-                        *([GUEST / "remote", GUEST / "remote-dual", GUEST / "remote-pair", work / "root/usr/bin/jwm-remote"]
+                        *([GUEST / "remote", GUEST / "remote-dual", GUEST / "remote-pair", GUEST / "remote-resize", work / "root/usr/bin/jwm-remote"]
                            if args.topology.startswith("remote") else [])) if p}})
         with child(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env) as bus:
             address = bus.stdout.readline().decode().strip()
@@ -1493,6 +1516,9 @@ def main():
                                         "remote second output", (80, 80))
                     summary[topology] = validate_remote_dual(
                         lambda key: json.loads((dest / (key + ".json")).read_text()), inactive)
+                elif topology == "remote-resize":
+                    summary[topology] = validate_remote_resize(
+                        lambda key: json.loads((dest / (key + ".json")).read_text()))
                 elif topology == "remote":
                     for launch in ("viewer", "profile", "ssh_viewer"):
                         with Image.open(dest / f"remote_{launch}.png") as frame:

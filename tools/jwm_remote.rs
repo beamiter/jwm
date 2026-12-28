@@ -811,7 +811,7 @@ enum Command {
         viewer_backend: Option<ViewerBackend>,
 
         /// Native viewer Wayland socket; never an X11 display.
-        #[arg(long, value_name = "SOCKET")]
+        #[arg(long, value_name = "SOCKET", requires = "viewer_backend")]
         viewer_wayland_display: Option<String>,
         /// Hostname/IP, optionally with port (default 48221). Use [IPv6%ZONE]:PORT for scoped IPv6.
         #[arg(value_name = "HOST[:PORT]", value_parser = normalize_address, required_unless_present = "relay", conflicts_with = "relay")]
@@ -858,9 +858,9 @@ enum Command {
         #[arg(long, value_name = "WIDTHxHEIGHT", requires = "view_only", conflicts_with_all = ["reconnect_attempts", "clipboard", "grab_input"])]
         resize_source: Option<WindowSize>,
 
-        /// Resize the real remote window to follow this X11 viewer's client size.
+        /// Resize one authorized remote X11 window to follow this desktop viewer's client size.
         /// Explicit view-only mode, at most 4 requests/s; stops on refusal or timeout.
-        #[arg(long, requires = "view_only", conflicts_with_all = ["resize_source", "wayland_keyboard", "wayland_pointer", "clipboard", "grab_input", "reconnect_attempts", "viewer_wayland_display"])]
+        #[arg(long, requires = "view_only", conflicts_with_all = ["resize_source", "wayland_keyboard", "wayland_pointer", "clipboard", "grab_input", "reconnect_attempts"])]
         follow_source_size: bool,
 
         /// Request keyboard-only control of the locally selected Wayland surface.
@@ -1790,9 +1790,12 @@ fn validate_follow_source_cli(
     backend: ViewerBackend,
     wayland_display: Option<&str>,
 ) -> RemoteResult<()> {
-    if follow && (backend != ViewerBackend::X11 || wayland_display.is_some()) {
+    if follow
+        && (backend == ViewerBackend::Wayland
+            || (backend == ViewerBackend::X11 && wayland_display.is_some()))
+    {
         return Err(profile_error(
-            "--follow-source-size requires the direct X11 viewer, never the Wayland viewer",
+            "--follow-source-size requires a direct X11 or wayland-desktop viewer",
         )
         .into());
     }
@@ -1813,7 +1816,6 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
             viewer_wayland_display: None,
             display: None,
             window_position: None,
-            follow_source_size: false,
             scaling: ScalingPolicy::Auto,
             wayland_keyboard: false,
             wayland_pointer: false,
@@ -2979,6 +2981,10 @@ mod tests {
             .is_err()
         );
         assert!(validate_follow_source_cli(true, ViewerBackend::X11, None).is_ok());
+        assert!(
+            validate_follow_source_cli(true, ViewerBackend::WaylandDesktop, Some("wayland-1"))
+                .is_ok()
+        );
         assert!(validate_follow_source_cli(true, ViewerBackend::Wayland, None).is_err());
         assert!(validate_follow_source_cli(true, ViewerBackend::X11, Some("wayland-1")).is_err());
         // Actual command dispatch rejects the backend before key-file access or
@@ -2998,7 +3004,7 @@ mod tests {
             run(invalid)
                 .unwrap_err()
                 .to_string()
-                .contains("requires the direct X11 viewer")
+                .contains("requires a direct X11 or wayland-desktop viewer")
         );
         assert!(
             Cli::try_parse_from([
@@ -3023,6 +3029,7 @@ mod tests {
         };
         for mut command in [
             parse(&["connect", "host", "--view-only"]),
+            parse(&["connect", "host", "--view-only", "--follow-source-size"]),
             parse(&["connect", "host", "--toggle", "--grab-input"]),
             parse(&["ssh", "host", "--view-only"]),
             parse(&["doctor"]),
@@ -3061,6 +3068,8 @@ mod tests {
             parse(&[
                 "connect",
                 "host",
+                "--viewer-backend",
+                "wayland-desktop",
                 "--viewer-wayland-display",
                 "wayland-owned",
             ]),

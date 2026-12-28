@@ -33,6 +33,10 @@ wait_title() {
     done
     sleep .25
 }
+if grep -qw jwm_remote_resize /proc/cmdline; then
+    . /remote-resize
+    exit 0
+fi
 if grep -qw jwm_remote_pair /proc/cmdline; then
     . /remote-pair
     exit 0

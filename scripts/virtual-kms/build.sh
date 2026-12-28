@@ -41,7 +41,11 @@ if [[ ${6:-} == remote* ]]; then
     # Use the same font lookup as the desktop for real dialog geometry.
     cp -L "$(guest_dependency /usr/bin/fc-match)" root/usr/bin/
 fi
-if [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
+if [[ ${6:-} == remote-resize ]]; then
+    cp -L "$binaries/jwm-remote" /usr/bin/{Xvfb,xev,xwininfo} \
+        "$(guest_dependency /usr/bin/xcompmgr)" root/usr/bin/
+    install -m 644 "$(dirname "$0")/remote" "$(dirname "$0")/remote-resize" root/
+elif [[ ${6:-} == remote || ${6:-} == remote-dual ]]; then
     cp -L "$binaries/jwm-remote" /usr/bin/{Xvfb,xdotool,xclip,curl,xev,xwininfo,xsetroot} root/usr/bin/
     # Per-run test identity, used only on the networkless guest loopback.
     # The initramfs and key live under the runner's private temporary tree.

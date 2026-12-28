@@ -5,7 +5,7 @@ export PATH=/bin:/sbin:/usr/bin
 /bin/busybox --install -s /bin
 finish() {
     echo "JWM_EXIT $?"
-    for f in /client.log /wm.log /seat.log /xvfb.log /host.log /viewer.log /x-events /pair-events /remote-events; do [ ! -f "$f" ] || tail -n 36 "$f"; done
+    for f in /client.log /wm.log /seat.log /xvfb.log /x11.log /xcomp.log /host.log /viewer.log /x-events /pair-events /remote-events; do [ ! -f "$f" ] || tail -n 36 "$f"; done
     if test -f /wm.log; then
         grep -E 'queue DRM frame|KMS re-init failed|connector refresh failed|Failed to drop drm master' /wm.log || true
         # A refused secondary can predate the last several startup messages.

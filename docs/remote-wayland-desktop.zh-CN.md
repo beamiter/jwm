@@ -79,6 +79,14 @@ jwm-remote connect 127.0.0.1:48221 \
 桌面控制的按键会发往当前焦点，切换或裁剪画面不会隔离键盘和剪贴板。
 需要只授权一个窗口时，使用[单窗口授权](remote-wayland-source.md)。
 
+## 让已授权的 X11 窗口跟随控制端大小
+
+被控端在 x11rb 或 xcb 上用 `host --window XID --once --allow-window-resize`
+单独授权一个窗口。Wayland 控制端可用 `connect 地址 --view-only --follow-source-size`
+让这个窗口跟随本地窗口的逻辑尺寸，或改用 `--resize-source 800x600` 只调整一次。
+此操作会改变被控电脑上实际的应用窗口大小，退出后不自动还原。常规桌面共享
+不提供这个权限。详见[窗口尺寸跟随](remote-follow-source-size.md)。
+
 ## 停止条件与排查
 
 - 在被控端锁屏、切换虚拟终端、撤销授权、移除获准的显示器或改变它的布局，
