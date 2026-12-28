@@ -403,6 +403,24 @@ fn indexed(
     query: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Snapshot, String> {
+    indexed_with_observed_layout(
+        root,
+        explicit_scope,
+        cache,
+        query,
+        cancelled,
+        "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;",
+    )
+}
+
+fn indexed_with_observed_layout(
+    root: &Path,
+    explicit_scope: Option<&NotebookScope>,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+    observed_ddl: &str,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
     fs::DirBuilder::new()
         .recursive(true)
@@ -527,7 +545,7 @@ fn indexed(
             .map_err(|e| e.to_string())?;
     }
     transaction
-        .execute_batch("CREATE TEMP TABLE observed(path BLOB PRIMARY KEY);")
+        .execute_batch(observed_ddl)
         .map_err(|e| e.to_string())?;
     let mut lookup = transaction
         .prepare("SELECT stamp FROM documents WHERE path=?1")
@@ -1967,6 +1985,86 @@ mod tests {
                     "boundary":"same database, sorted query through exact opened path/stamp verification; excludes reconciliation and GUI",
                 })
             );
+        }
+    }
+
+    #[test]
+    fn observed_path_layout_preserves_deleted_and_replaced_notes() {
+        let fixture = Fixture::new("observed-layout");
+        let root = fixture.root();
+        fs::write(root.join("one.md"), "targettoken one").unwrap();
+        fs::write(root.join("two.md"), "targettoken two").unwrap();
+        fs::write(root.join("other.md"), "other text").unwrap();
+        let baseline = fixture.scan("targettoken");
+        assert_eq!(baseline.rows.len(), 2);
+        fs::remove_file(root.join("one.md")).unwrap();
+        fs::write(root.join("two.md"), "changed body").unwrap();
+        fs::write(root.join("new.md"), "targettoken new").unwrap();
+        let changed = fixture.scan("targettoken");
+        assert_eq!(changed.rows.len(), 1);
+        assert_eq!(changed.rows[0].0, root.join("new.md"));
+        let legacy = indexed_with_observed_layout(
+            &root,
+            None,
+            &fixture.cache(),
+            "targettoken",
+            Arc::new(AtomicBool::new(false)),
+            "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY);",
+        )
+        .unwrap();
+        assert_eq!(legacy.rows, changed.rows);
+        assert_eq!(legacy.versions, changed.versions);
+        assert_eq!(legacy.metrics.observed, changed.metrics.observed);
+        assert!(legacy.index_error.is_none());
+    }
+
+    #[test]
+    #[ignore = "paired real Notes reconciliation by observed-path table layout"]
+    fn benchmark_observed_path_layout() {
+        let fixture = Fixture::new("observed-layout-bench");
+        let root = fixture.root();
+        for i in 0..10_000 {
+            let marker = if i % 250 == 0 { "needle" } else { "ordinary" };
+            fs::write(
+                root.join(format!("{:05} 中文.md", i * 7919 % 10_000)),
+                format!("# Title {i}\n{marker} stable body"),
+            )
+            .unwrap();
+        }
+        let query = "needle";
+        let initial = fixture.scan(query);
+        assert!(initial.index_error.is_none());
+        assert_eq!(initial.rows.len(), 40);
+        let legacy = "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY);";
+        let candidate = "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;";
+        for trial in 0..14 {
+            let run = |ddl| {
+                let start = Instant::now();
+                let snapshot = indexed_with_observed_layout(
+                    &root,
+                    None,
+                    &fixture.cache(),
+                    query,
+                    Arc::new(AtomicBool::new(false)),
+                    ddl,
+                )
+                .unwrap();
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(snapshot.rows, initial.rows);
+                assert_eq!(snapshot.versions, initial.versions);
+                assert_eq!(snapshot.metrics.observed, 10_000);
+                assert_eq!(snapshot.metrics.reused, 10_000);
+                assert_eq!(snapshot.metrics.read_files, 0);
+                assert!(snapshot.index_error.is_none());
+                elapsed
+            };
+            let (old, new) = if trial % 2 == 0 {
+                (run(legacy), run(candidate))
+            } else {
+                let new = run(candidate);
+                (run(legacy), new)
+            };
+            println!("OBSERVED_PATH_PAIR {trial},{old:.6},{new:.6}");
         }
     }
 
