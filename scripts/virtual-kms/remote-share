@@ -37,7 +37,10 @@ next_dialog key_ret
 step key_end
 next_dialog key_ret
 next_dialog key_ret
-step key_down
+# One wheel notch must move from Input to Clipboard. Zero or two steps
+# open a different row and cannot negotiate the file drag below.
+step back
+step wheel_down
 next_dialog key_ret
 step key_end
 next_dialog key_ret

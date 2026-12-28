@@ -13,6 +13,7 @@ use crate::remote::{
         CLICK_EDGE_MARGIN, SeamlessInput, local_retry_intent_allows, retain_click_at_edge,
     },
     wayland_io::{clipboard_target, read_keymap},
+    wayland_scroll::Scroll,
     x11_keymap::{KeymapTable, NativeKeymap},
     x11_viewer::escape_keysym_from_name,
 };
@@ -46,7 +47,6 @@ use wayland_protocols::xdg::activation::v1::client::{
 };
 
 const MAX_EVENTS: usize = 512;
-const MAX_SCROLL: i32 = 16;
 
 #[path = "wayland_viewer_file_drop.rs"]
 mod file_drop;
@@ -63,40 +63,6 @@ pub(super) struct Globals {
 }
 
 pub(super) struct Device;
-#[derive(Default)]
-struct Axes {
-    continuous: [f64; 2],
-    discrete: [Option<i32>; 2],
-    v120: [Option<i32>; 2],
-    remainder: [f64; 2],
-}
-
-impl Axes {
-    fn finish(&mut self) -> [i32; 2] {
-        let mut detents = [0; 2];
-        for (i, out) in detents.iter_mut().enumerate() {
-            let delta = if let Some(v) = self.v120[i].take() {
-                f64::from(v) / 120.0
-            } else if let Some(v) = self.discrete[i] {
-                f64::from(v)
-            } else {
-                self.continuous[i] / 15.0
-            };
-            self.discrete[i] = None;
-            self.continuous[i] = 0.0;
-            if !delta.is_finite() {
-                self.remainder[i] = 0.;
-                continue;
-            }
-            let value = self.remainder[i] + delta;
-            let bounded = value.clamp(-f64::from(MAX_SCROLL), f64::from(MAX_SCROLL));
-            *out = bounded.trunc() as i32;
-            self.remainder[i] = bounded.fract();
-        }
-        detents
-    }
-}
-
 #[derive(Default)]
 struct Grab {
     requested: bool,
@@ -195,7 +161,7 @@ pub(super) struct Desktop {
     cursor: Option<Cursor>,
     pointer_serial: Option<u32>,
     cursor_hidden: bool,
-    axes: Axes,
+    axes: Scroll,
     pub(super) presented: Option<Mapping>,
     discarded: u8,
     shown: bool,
@@ -271,7 +237,7 @@ impl Desktop {
         }
         self.keys.clear();
         self.buttons.clear();
-        self.axes = Axes::default();
+        self.axes = Scroll::default();
     }
 
     fn ungrab(&mut self, user: bool) {
@@ -590,6 +556,9 @@ impl Desktop {
 
     fn hide_menu(&mut self) {
         if let Some(menu) = self.menu.as_mut() {
+            if menu.owns_pointer() {
+                self.axes = Scroll::default();
+            }
             menu.hide();
         }
     }
@@ -607,7 +576,12 @@ impl Desktop {
         if self.presented.is_none() {
             return false;
         }
+        let owned_pointer = menu.owns_pointer();
         let action = menu.event(input, !self.buttons.is_empty());
+        if owned_pointer != menu.owns_pointer() {
+            // Keep fractional steps local to the control that observed them.
+            self.axes = Scroll::default();
+        }
         match action {
             MenuAction::Pass => return false,
             MenuAction::Consume => {}
@@ -777,7 +751,7 @@ impl Desktop {
                         pressed: false,
                     });
                 }
-                self.axes = Axes::default();
+                self.axes = Scroll::default();
             }
             return;
         }
@@ -788,7 +762,7 @@ impl Desktop {
     }
 
     fn scroll(&mut self) {
-        let detents = self.axes.finish();
+        let (detents, _) = self.axes.finish();
         if self.menu_pointer() {
             if let Some((x, y)) = self.position {
                 let button = if detents[0] > 0 { 5 } else { 4 };
@@ -798,12 +772,13 @@ impl Desktop {
             }
             return;
         }
-        let Some((x, y)) = self.point() else {
+        let Some((x, y)) = self
+            .point()
+            .filter(|_| self.pointer_enabled && self.grab.ready())
+        else {
+            self.axes = Scroll::default();
             return;
         };
-        if !self.pointer_enabled || !self.grab.ready() {
-            return;
-        }
         for (axis, count) in detents.into_iter().enumerate() {
             if count == 0 {
                 continue;
@@ -1081,11 +1056,6 @@ impl Dispatch<ptr::WlPointer, Device> for State {
         let Some(d) = &mut s.desktop else {
             return;
         };
-        let axis_index = |axis| match axis {
-            WEnum::Value(ptr::Axis::VerticalScroll) => Some(0usize),
-            WEnum::Value(ptr::Axis::HorizontalScroll) => Some(1),
-            _ => None,
-        };
         match event {
             ptr::Event::Enter {
                 serial,
@@ -1134,23 +1104,8 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 };
                 d.button(button, edge == ptr::ButtonState::Pressed, qh, conn, serial);
             }
-            ptr::Event::Axis { axis, value, .. } => {
-                if let Some(i) = axis_index(axis) {
-                    d.axes.continuous[i] += value;
-                }
-            }
-            ptr::Event::AxisDiscrete { axis, discrete } => {
-                if let Some(i) = axis_index(axis) {
-                    d.axes.discrete[i] = Some(discrete);
-                }
-            }
-            ptr::Event::AxisValue120 { axis, value120 } => {
-                if let Some(i) = axis_index(axis) {
-                    d.axes.v120[i] = Some(value120);
-                }
-            }
             ptr::Event::Frame => d.scroll(),
-            _ => {}
+            event => d.axes.observe(event),
         }
     }
 }
@@ -1950,6 +1905,35 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_scroll_does_not_carry_from_the_margin_or_an_unready_grab() {
+        let mut d = Desktop {
+            pointer_enabled: true,
+            position: Some((-1., 60.)),
+            presented: Some(presented()),
+            ..Default::default()
+        };
+        let half = |d: &mut Desktop| {
+            d.axes.observe(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value120: 60,
+            });
+            d.scroll();
+        };
+        half(&mut d);
+        d.position = Some((80., 60.));
+        half(&mut d);
+        assert!(!d.pending());
+        d.release();
+        d.grab.requested = true;
+        half(&mut d);
+        d.grab.active = true;
+        half(&mut d);
+        assert!(!d.pending());
+        half(&mut d);
+        assert!(d.pending());
+    }
+
+    #[test]
     fn native_desktop_high_resolution_scroll_uses_one_axis_representation() {
         let mut d = Desktop {
             pointer_enabled: true,
@@ -1957,12 +1941,27 @@ mod tests {
             presented: Some(presented()),
             ..Default::default()
         };
-        d.axes.v120 = [Some(40), Some(-30)];
-        d.axes.discrete = [Some(1), Some(-1)];
-        d.axes.continuous = [15., -15.];
+        let v = WEnum::Value(ptr::Axis::VerticalScroll);
+        let h = WEnum::Value(ptr::Axis::HorizontalScroll);
+        for (axis, value120, discrete) in [(v, 40, 1), (h, -30, -1)] {
+            d.axes.observe(ptr::Event::AxisValue120 { axis, value120 });
+            d.axes.observe(ptr::Event::AxisDiscrete { axis, discrete });
+            d.axes.observe(ptr::Event::Axis {
+                time: 1,
+                axis,
+                value: 15. * f64::from(discrete),
+            });
+        }
         d.scroll();
         assert!(!d.pending());
-        d.axes.v120 = [Some(80), Some(-90)];
+        d.axes.observe(ptr::Event::AxisValue120 {
+            axis: v,
+            value120: 80,
+        });
+        d.axes.observe(ptr::Event::AxisValue120 {
+            axis: h,
+            value120: -90,
+        });
         d.scroll();
         assert!(matches!(
             d.events(false).as_slice(),
@@ -1987,13 +1986,15 @@ mod tests {
                 },
             ]
         ));
-        d.axes.continuous = [1e8, f64::INFINITY];
-        assert_eq!(d.axes.finish(), [MAX_SCROLL, 0]);
-        assert_eq!(d.axes.remainder, [0., 0.]);
-        d.axes.continuous = [7.5, 0.];
+        let partial = || ptr::Event::Axis {
+            time: 2,
+            axis: v,
+            value: 7.5,
+        };
+        d.axes.observe(partial());
         d.scroll();
         d.release();
-        d.axes.continuous = [7.5, 0.];
+        d.axes.observe(partial());
         d.scroll();
         assert!(!d.pending());
     }

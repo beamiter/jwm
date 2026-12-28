@@ -6,6 +6,7 @@ use super::{
     canvas::{Canvas, Event, Layout, PaintScale, Role, Window},
     wayland_capture::PROTOCOL_TIMEOUT,
     wayland_io::{allocate_shm, buffer_layout, local_connection, pump_wayland, read_keymap},
+    wayland_scroll::Scroll,
 };
 use std::{
     collections::VecDeque,
@@ -155,7 +156,7 @@ struct State {
     repeat_settings: Option<(Duration, Duration)>,
     focused: bool,
     position: Option<(i16, i16)>,
-    scroll: f64,
+    scroll: Scroll,
     events: VecDeque<Event>,
     synced: bool,
     closed: bool,
@@ -173,6 +174,24 @@ impl State {
             return;
         }
         self.events.push_back(event);
+    }
+
+    fn scroll_event(&mut self, event: ptr::Event) {
+        let Some((x, y)) = self.position else { return };
+        if !matches!(event, ptr::Event::Frame) {
+            self.scroll.observe(event);
+            return;
+        }
+        let ([vertical, _], time) = self.scroll.finish();
+        for _ in 0..vertical.abs() {
+            self.emit(Event::Button {
+                detail: if vertical > 0 { 5 } else { 4 },
+                pressed: true,
+                x,
+                y,
+                time,
+            });
+        }
     }
 
     fn key(&mut self, key: u32, first: bool) {
@@ -387,7 +406,7 @@ impl Surface {
         self.state.focused = false;
         self.state.position = None;
         self.state.repeat = None;
-        self.state.scroll = 0.;
+        self.state.scroll = Scroll::default();
         self.state.events.clear();
     }
 }
@@ -565,7 +584,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.seat = Some(name);
                     // Since v7 the compositor can send a sealed XKB keymap,
                     // including its required trailing NUL.
-                    let _: wl_seat::WlSeat = registry.bind(name, version.min(7), qh, ());
+                    let _: wl_seat::WlSeat = registry.bind(name, version.min(8), qh, ());
                 }
                 _ => {}
             },
@@ -648,6 +667,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             } else if let Some(p) = state.pointer.take() {
                 p.release();
                 state.position = None;
+                state.scroll = Scroll::default();
                 state.emit(Event::Leave);
             }
         }
@@ -768,7 +788,7 @@ impl Dispatch<ptr::WlPointer, ()> for State {
                 if s.panel.as_ref().is_some_and(|p| p.surface == surface) =>
             {
                 s.position = None;
-                s.scroll = 0.;
+                s.scroll = Scroll::default();
                 s.emit(Event::Leave);
             }
             ptr::Event::Motion {
@@ -795,27 +815,7 @@ impl Dispatch<ptr::WlPointer, ()> for State {
                     });
                 }
             }
-            ptr::Event::Axis {
-                axis: WEnum::Value(ptr::Axis::VerticalScroll),
-                value,
-                time,
-            } => {
-                if let Some((x, y)) = s.position {
-                    s.scroll = (s.scroll + value / 15.).clamp(-16., 16.);
-                    let detail = if s.scroll > 0. { 5 } else { 4 };
-                    for _ in 0..s.scroll.abs().trunc() as usize {
-                        s.emit(Event::Button {
-                            detail,
-                            pressed: true,
-                            x,
-                            y,
-                            time,
-                        });
-                    }
-                    s.scroll = s.scroll.fract();
-                }
-            }
-            _ => {}
+            event => s.scroll_event(event),
         }
     }
 }
@@ -838,6 +838,45 @@ mod tests {
             strip_placement((394, 84), (386, 62), false),
             (Anchor::Bottom | Anchor::Right, 0, 8, 22)
         );
+    }
+
+    #[test]
+    fn dialogs_select_once_per_wheel_step_and_ignore_horizontal_motion() {
+        let mut s = State {
+            position: Some((25, 36)),
+            ..Default::default()
+        };
+        let axis = WEnum::Value(ptr::Axis::VerticalScroll);
+        s.scroll_event(ptr::Event::AxisDiscrete { axis, discrete: -1 });
+        s.scroll_event(ptr::Event::Axis {
+            axis,
+            value: -3.,
+            time: 51,
+        });
+        assert!(s.events.is_empty());
+        s.scroll_event(ptr::Event::Frame);
+        for i in 1..=3 {
+            s.scroll_event(ptr::Event::AxisValue120 { axis, value120: 40 });
+            s.scroll_event(ptr::Event::Axis {
+                axis,
+                value: 15.,
+                time: 51 + i,
+            });
+            s.scroll_event(ptr::Event::Frame);
+        }
+        s.scroll_event(ptr::Event::AxisValue120 {
+            axis: WEnum::Value(ptr::Axis::HorizontalScroll),
+            value120: 360,
+        });
+        s.scroll_event(ptr::Event::Frame);
+        let click = |detail, time| Event::Button {
+            detail,
+            pressed: true,
+            x: 25,
+            y: 36,
+            time,
+        };
+        assert_eq!(s.events, [click(4, 51), click(5, 54)]);
     }
 
     #[test]
