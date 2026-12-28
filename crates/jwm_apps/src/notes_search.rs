@@ -169,6 +169,34 @@ fn stamp(metadata: &fs::Metadata) -> String {
         metadata.ctime_nsec()
     )
 }
+// Reuse the same serialisation buffer across observed paths. Keep the
+// exact stored text representation, including signed timestamps.
+fn stamp_into(metadata: &fs::Metadata, buffer: &mut String) {
+    use std::fmt::Write;
+    buffer.clear();
+    write!(
+        buffer,
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+    .expect("writing to String cannot fail");
+}
+
+// SQLite owns the stamp until the row is advanced. Preserve the typed
+// String access error for invalid UTF-8 or a non-text cache entry.
+fn stamp_matches(row: &rusqlite::Row<'_>, index: usize, version: &str) -> rusqlite::Result<bool> {
+    if let Ok(previous) = row.get_ref(index)?.as_str() {
+        return Ok(previous == version);
+    }
+    Ok(row.get::<_, String>(index)? == version)
+}
+
 fn directory(root: &Path) -> Result<File, String> {
     let file = OpenOptions::new()
         .read(true)
@@ -264,31 +292,33 @@ fn walk(
     opened: &File,
     depth: usize,
     cancelled: &AtomicBool,
-    visit: &mut impl FnMut(PathBuf, PathBuf, fs::Metadata) -> Result<(), String>,
+    visit: &mut impl FnMut(&Path, &Path, fs::Metadata) -> Result<(), String>,
 ) -> Result<(), String> {
     if depth > 16 {
         return Err("笔记子目录超过 16 层。".into());
     }
     let before = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?);
     let anchored = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+    let mut path = root.to_path_buf();
+    let mut anchored_path = anchored.clone();
     for entry in fs::read_dir(&anchored).map_err(|e| e.to_string())? {
         if cancelled.load(Ordering::Relaxed) {
             return Err("搜索已取消。".into());
         }
         let entry = entry.map_err(|e| e.to_string())?;
-        let path = root.join(entry.file_name());
-        let anchored_path = anchored.join(entry.file_name());
+        let name = entry.file_name();
+        path.push(&name);
+        anchored_path.push(&name);
         let metadata = fs::symlink_metadata(&anchored_path).map_err(|e| e.to_string())?;
         if metadata.is_dir() {
-            if entry.file_name().as_bytes().starts_with(b".") {
-                continue;
+            if !name.as_bytes().starts_with(b".") {
+                let child = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&anchored_path)
+                    .map_err(|e| e.to_string())?;
+                walk(&path, &child, depth + 1, cancelled, visit)?;
             }
-            let child = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&anchored_path)
-                .map_err(|e| e.to_string())?;
-            walk(&path, &child, depth + 1, cancelled, visit)?;
         } else if metadata.is_file()
             && metadata.len() <= MAX_TEXT_BYTES
             && path.extension().is_some_and(|extension| {
@@ -297,8 +327,14 @@ fn walk(
                     .any(|value| extension.eq_ignore_ascii_case(value))
             })
         {
-            visit(path, anchored_path, metadata)?;
+            visit(&path, &anchored_path, metadata)?;
         }
+        // Restore the exact raw prefix, including any redundant path separators.
+        // PathBuf::pop may normalize a trailing dot or separator.
+        path.clear();
+        path.push(root);
+        anchored_path.clear();
+        anchored_path.push(&anchored);
     }
     if FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?) != before {
         return Err("笔记目录在搜索期间发生变化，请重试。".into());
@@ -352,14 +388,14 @@ pub(super) fn direct_in(
         &mut |path, anchored, metadata| {
             snapshot.metrics.observed += 1;
             snapshot.metrics.read_files += 1;
-            if let Some(body) = read_note(&anchored, &metadata)?
+            if let Some(body) = read_note(anchored, &metadata)?
                 && matches_query(&body, query)
             {
                 snapshot
                     .versions
-                    .insert(path.clone(), FileVersion::from(&metadata));
+                    .insert(path.to_path_buf(), FileVersion::from(&metadata));
                 rows.push((
-                    path,
+                    path.to_path_buf(),
                     crate::note_title(&body),
                     metadata.mtime(),
                     metadata.mtime_nsec(),
@@ -551,6 +587,7 @@ fn indexed_with_observed_layout(
         .prepare("SELECT stamp FROM documents WHERE path=?1")
         .map_err(|e| e.to_string())?;
     let mut upsert = transaction.prepare("INSERT INTO documents(path,stamp,title,body,normalized,modified,nanos) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,title=excluded.title,body=excluded.body,normalized=excluded.normalized,modified=excluded.modified,nanos=excluded.nanos").map_err(|e| e.to_string())?;
+    let mut version = String::with_capacity(128);
     let mut observed = transaction
         .prepare("INSERT INTO observed VALUES(?1)")
         .map_err(|e| e.to_string())?;
@@ -562,16 +599,17 @@ fn indexed_with_observed_layout(
         &mut |path, anchored, metadata| {
             snapshot.metrics.observed += 1;
             let path_bytes = path.as_os_str().as_bytes();
-            let version = stamp(&metadata);
-            let previous: Option<String> = lookup
-                .query_row([path_bytes], |row| row.get(0))
+            stamp_into(&metadata, &mut version);
+            let unchanged = lookup
+                .query_row([path_bytes], |row| stamp_matches(row, 0, &version))
                 .optional()
-                .map_err(|e| e.to_string())?;
-            if previous.as_deref() == Some(&version) {
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if unchanged {
                 snapshot.metrics.reused += 1;
             } else {
                 snapshot.metrics.read_files += 1;
-                let Some(body) = read_note(&anchored, &metadata)? else {
+                let Some(body) = read_note(anchored, &metadata)? else {
                     return Ok(());
                 };
                 upsert
@@ -1984,6 +2022,85 @@ mod tests {
                     "rows":count, "body_bytes":body.len(), "order_index":ordered, "samples_ms":samples,
                     "boundary":"same database, sorted query through exact opened path/stamp verification; excludes reconciliation and GUI",
                 })
+            );
+        }
+    }
+
+    #[test]
+    fn reused_walk_paths_and_stamp_match_preserve_exact_notes() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let fixture = Fixture::new("walk-paths");
+        let root = fixture.root();
+        let nested = root.join("一 nested");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(root.join(".hidden")).unwrap();
+        let raw = std::ffi::OsString::from_vec(b"raw-\xff.md".to_vec());
+        let expected = [
+            root.join("first.md"),
+            nested.join("second.MD"),
+            nested.join(&raw),
+            root.join("last.markdown"),
+        ];
+        for path in &expected {
+            fs::write(path, "# Exact\nneedle").unwrap();
+        }
+        fs::write(root.join(".hidden/ignored.md"), "needle").unwrap();
+        fs::write(root.join("ignored.bin"), "needle").unwrap();
+        symlink(&expected[0], root.join("link.md")).unwrap();
+        let opened = directory(&root).unwrap();
+        let mut visited = Vec::new();
+        let mut buffer = String::with_capacity(128);
+        walk(
+            &root,
+            &opened,
+            0,
+            &AtomicBool::new(false),
+            &mut |path, anchored, metadata| {
+                assert_eq!(
+                    FileVersion::from(&metadata),
+                    FileVersion::from(&fs::symlink_metadata(anchored).unwrap())
+                );
+                stamp_into(&metadata, &mut buffer);
+                assert_eq!(buffer, stamp(&metadata));
+                visited.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        visited.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(visited, expected);
+        let direct = direct(&root, "needle", &AtomicBool::new(false)).unwrap();
+        let indexed = fixture.scan("needle");
+        assert_eq!(direct.rows, indexed.rows);
+        assert_eq!(direct.versions, indexed.versions);
+        assert!(indexed.index_error.is_none());
+        let reused = fixture.scan("needle");
+        assert_eq!(reused.rows, indexed.rows);
+        assert_eq!(reused.versions, indexed.versions);
+        assert_eq!(reused.metrics.reused, 4);
+        assert_eq!(reused.metrics.read_files, 0);
+        let db = Connection::open_in_memory().unwrap();
+        for expr in [
+            "'1:2:3'",
+            "'1:2:4'",
+            "CAST(X'FF' AS TEXT)",
+            "X'4142'",
+            "NULL",
+            "42",
+            "1.5",
+        ] {
+            let mut stmt = db.prepare(&format!("SELECT {expr}")).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            let baseline = row
+                .get::<_, String>(0)
+                .map(|value| value == "1:2:3")
+                .map_err(|e| e.to_string());
+            assert_eq!(
+                stamp_matches(row, 0, "1:2:3").map_err(|e| e.to_string()),
+                baseline
             );
         }
     }
