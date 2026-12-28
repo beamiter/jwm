@@ -1,0 +1,21 @@
+{"before_sha256": "2d20f1f3ad9bb595f015a72f1bd5b45efc35a40171a1b134265018c767b44150", "after_sha256": "5efe1513a7235fc5bc0b1ee31beb10e92aa5c2c786a2d4fe66107025314b052b"}
+{"tracks": 10000, "trial": 0, "warmup": true, "before_ms": 171.962409, "after_ms": 131.441929, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 2}
+{"tracks": 10000, "trial": 1, "warmup": true, "before_ms": 153.495095, "after_ms": 135.913382, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 4}
+{"tracks": 10000, "trial": 2, "warmup": false, "before_ms": 153.652183, "after_ms": 134.984353, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 6}
+{"tracks": 10000, "trial": 3, "warmup": false, "before_ms": 234.018376, "after_ms": 135.487094, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 8}
+{"tracks": 10000, "trial": 4, "warmup": false, "before_ms": 157.888185, "after_ms": 122.27179, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 10}
+{"tracks": 10000, "trial": 5, "warmup": false, "before_ms": 146.946755, "after_ms": 136.521864, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 12}
+{"tracks": 10000, "trial": 6, "warmup": false, "before_ms": 138.557622, "after_ms": 113.563565, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 14}
+{"tracks": 10000, "trial": 7, "warmup": false, "before_ms": 145.31053, "after_ms": 120.396552, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 16}
+{"tracks": 10000, "trial": 8, "warmup": false, "before_ms": 144.346967, "after_ms": 136.065016, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 18}
+{"tracks": 10000, "trial": 9, "warmup": false, "before_ms": 144.187939, "after_ms": 116.082357, "catalog_digest": "ef60ef37d2af1af44fb55cf5ae077abf1911eec779b00886111331097193f74d", "queue_entries": 20}
+{"tracks": 100000, "trial": 0, "warmup": true, "before_ms": 940.581218, "after_ms": 646.545611, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 2}
+{"tracks": 100000, "trial": 1, "warmup": true, "before_ms": 993.613677, "after_ms": 724.04351, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 4}
+{"tracks": 100000, "trial": 2, "warmup": false, "before_ms": 898.555765, "after_ms": 725.966639, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 6}
+{"tracks": 100000, "trial": 3, "warmup": false, "before_ms": 865.718895, "after_ms": 753.368511, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 8}
+{"tracks": 100000, "trial": 4, "warmup": false, "before_ms": 844.837836, "after_ms": 712.383666, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 10}
+{"tracks": 100000, "trial": 5, "warmup": false, "before_ms": 870.134751, "after_ms": 676.856175, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 12}
+{"tracks": 100000, "trial": 6, "warmup": false, "before_ms": 730.527001, "after_ms": 587.925349, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 14}
+{"tracks": 100000, "trial": 7, "warmup": false, "before_ms": 817.160831, "after_ms": 654.578809, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 16}
+{"tracks": 100000, "trial": 8, "warmup": false, "before_ms": 899.970665, "after_ms": 738.825561, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 18}
+{"tracks": 100000, "trial": 9, "warmup": false, "before_ms": 868.993647, "after_ms": 859.335841, "catalog_digest": "1270a8ab408638de1a891c580730d2564f7bcd970ed8142714b75a49b8a13ad6", "queue_entries": 20}

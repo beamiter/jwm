@@ -670,17 +670,19 @@ impl Library {
         if identity(&directory.metadata()?) != identity(&root_metadata) {
             return Err("Music root changed before scanning".into());
         }
-        // The three staging statements resolve only this connection's TEMP
-        // tables. Prepare once for the walk and release them before publication.
+        // Only TEMP tables are accessed during this deferred transaction.
+        // Batch their private journal work without starting a main-catalog
+        // transaction or holding its writer lock during metadata extraction.
+        // Keep the original rowid insertion order and publication checks.
+        let staging = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut summary = {
             let mut scan = Scan {
-                prior_identity: self
-                    .connection
-                    .prepare("SELECT identity FROM scan_prior WHERE path=?1")?,
-                stage_unchanged: self
-                    .connection
+                prior_identity: staging.prepare("SELECT identity FROM scan_prior WHERE path=?1")?,
+                stage_unchanged: staging
                     .prepare("INSERT INTO scan_seen(path,identity) VALUES(?1,?2)")?,
-                stage_changed: self.connection.prepare(
+                stage_changed: staging.prepare(
                     "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
                          VALUES(?1,?2,?3,?4,?5,?6)",
                 )?,
@@ -692,6 +694,10 @@ impl Library {
             scan.visit(directory, &root, 0)?;
             scan.summary
         };
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        staging.commit()?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -1569,6 +1575,9 @@ mod tests {
 
         std::fs::write(&first, b"new longer first track").unwrap();
         std::fs::write(&third, b"another longer track").unwrap();
+        let mut foreground = Library::open(&fixture.join("test.db")).unwrap();
+        foreground.connection.busy_timeout(Duration::ZERO).unwrap();
+        let mut probes = 0;
         assert!(
             scanner
                 .scan_with_probe(
@@ -1576,11 +1585,26 @@ mod tests {
                     &cancelled,
                     || Ok(()),
                     |path, file, cancel| {
-                        cancel.store(true, Ordering::Relaxed);
+                        probes += 1;
+                        if probes == 2 {
+                            // A prior changed row has already been staged.
+                            // A main-catalog queue write must still succeed.
+                            foreground.enqueue(&second)?;
+                            cancel.store(true, Ordering::Relaxed);
+                        }
                         extract(path, file, cancel)
-                    }
+                    },
                 )
                 .is_err()
+        );
+        assert_eq!(probes, 2);
+        assert_eq!(foreground.queue().unwrap().len(), 1);
+        assert_eq!(
+            scanner
+                .connection
+                .query_row("SELECT count(*) FROM scan_seen", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
         );
         assert_eq!(scanner.search("", 10).unwrap(), before);
         cancelled.store(false, Ordering::Relaxed);
@@ -1606,6 +1630,140 @@ mod tests {
             )
             .unwrap();
         drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    #[ignore = "paired 100K TEMP staging latency; run explicitly"]
+    fn scan_temp_transaction_latency() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-temp-stage-bench-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let db = fixture.join("catalog.db");
+        let c = Library::open(&db).unwrap();
+        let mut writer = Library::open(&db).unwrap();
+        writer.connection.busy_timeout(Duration::ZERO).unwrap();
+        c.connection.execute_batch(
+            "INSERT INTO roots VALUES(1,'/music');
+             INSERT INTO tracks VALUES(1,1,'/music/queue.wav','queue','title','artist','album',NULL);
+             CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
+                 title TEXT, artist TEXT, album TEXT, duration REAL);"
+        ).unwrap();
+        let fixture_rows: Vec<_> = (0..100_000u32)
+            .map(|i| {
+                // Relatively prime stride deliberately visits paths out of key order.
+                let n = i * 7919 % 100_000;
+                (format!("/music/{n:06} 歌曲.wav"), format!("identity-{n}"))
+            })
+            .collect();
+        {
+            let tx = c.connection.unchecked_transaction().unwrap();
+            let mut insert = tx.prepare("INSERT INTO scan_prior VALUES(?1,?2)").unwrap();
+            for (path, identity) in &fixture_rows {
+                insert.execute(params![path, identity]).unwrap();
+            }
+            drop(insert);
+            tx.commit().unwrap();
+        }
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<f64>,
+        );
+        let stage = |batched: bool, changed_stride: usize, writer: &mut Library| {
+            c.connection.execute("DELETE FROM scan_seen", []).unwrap();
+            let start = Instant::now();
+            let tx = batched.then(|| c.connection.unchecked_transaction().unwrap());
+            {
+                let cx = tx.as_deref().unwrap_or(&c.connection);
+                let mut prior = cx
+                    .prepare("SELECT identity FROM scan_prior WHERE path=?1")
+                    .unwrap();
+                let mut unchanged = cx
+                    .prepare("INSERT INTO scan_seen(path,identity) VALUES(?1,?2)")
+                    .unwrap();
+                let mut changed = cx.prepare("INSERT INTO scan_seen(path,identity,title,artist,album,duration) VALUES(?1,?2,?3,?4,?5,?6)").unwrap();
+                for (i, (path, identity)) in fixture_rows.iter().enumerate() {
+                    assert_eq!(
+                        prior.query_row([path], |r| r.get::<_, String>(0)).unwrap(),
+                        *identity
+                    );
+                    if changed_stride != 0 && i % changed_stride == 0 {
+                        changed
+                            .execute(params![
+                                path,
+                                "changed",
+                                path,
+                                "artist",
+                                "album",
+                                (i % 5 != 0).then_some(i as f64)
+                            ])
+                            .unwrap();
+                    } else {
+                        unchanged.execute(params![path, identity]).unwrap();
+                    }
+                    if i % 25_000 == 1 {
+                        // Real concurrent-connection main writer after staging began.
+                        writer
+                            .connection
+                            .execute(
+                                "INSERT INTO queue_items(track_id,identity) VALUES(1,'queue')",
+                                [],
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            if let Some(tx) = tx {
+                tx.commit().unwrap();
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            let mut query = c.connection.prepare("SELECT path,identity,title,artist,album,duration FROM scan_seen ORDER BY rowid").unwrap();
+            let rows = query
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<Row>>>()
+                .unwrap();
+            (elapsed, rows)
+        };
+        for stride in [0, 10, 1] {
+            for trial in 0..12 {
+                let reverse = trial % 2 != 0;
+                let (first_ms, first) = stage(reverse, stride, &mut writer);
+                let (second_ms, second) = stage(!reverse, stride, &mut writer);
+                assert_eq!(first, second);
+                assert_eq!(first.len(), fixture_rows.len());
+                let (old, new) = if reverse {
+                    (second_ms, first_ms)
+                } else {
+                    (first_ms, second_ms)
+                };
+                eprintln!("stage_pair,{stride},{trial},{old:.6},{new:.6}");
+            }
+        }
+        let queue = c.queue().unwrap();
+        assert_eq!(queue.len(), 288);
+        assert!(queue.windows(2).all(|w| w[0].id + 1 == w[1].id));
+        assert!(
+            queue
+                .iter()
+                .all(|e| e.path == "/music/queue.wav" && e.unchanged && !e.current)
+        );
+        drop(writer);
+        drop(c);
         std::fs::remove_dir_all(fixture).unwrap();
     }
 
