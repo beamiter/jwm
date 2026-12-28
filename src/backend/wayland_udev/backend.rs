@@ -7198,7 +7198,7 @@ impl Backend for UdevBackend {
                         None
                     };
                     let mut kms_ref = kms.borrow_mut();
-                    kms_ref.desktop_rendered();
+                    kms_ref.desktop_rendered(compositor, &self.state);
                     kms_ref.set_internalized_external_frame(verdict);
                     kms_ref.request_render();
                 }

@@ -54,7 +54,11 @@ pub(super) struct Desktop {
     plans: Vec<Plan>,
     selected: usize,
     epoch: u64,
+    /// Partial updates never postpone the next complete refresh.
     last_readback: Option<(u64, Instant)>,
+    /// Reuse the pre-resize image of a disjoint desktop. Native-sized
+    /// images pass directly to the encoder and never need a private copy.
+    combined: Option<RgbImage>,
     limits: FrameLimits,
     host_width: u16,
     bounds: (u16, u16),
@@ -97,6 +101,7 @@ impl Desktop {
             selected: 0,
             epoch: 1,
             last_readback: None,
+            combined: None,
             limits: Default::default(),
             host_width: max_width,
             bounds: (max_width, 0),
@@ -184,6 +189,7 @@ impl Desktop {
             .position(|p| p.area == area)
             .ok_or("display is outside the approved Wayland catalog")?;
         self.wire.sync(Instant::now() + PROTOCOL_TIMEOUT)?;
+        self.combined = None;
         self.selected = index;
         self.epoch += 1;
         Ok(())
@@ -246,7 +252,18 @@ impl Desktop {
         let deadline = Instant::now() + PROTOCOL_TIMEOUT;
         let plan = &self.plans[self.selected];
         let (width, height) = plan.rect.size();
-        self.wire.request_frames(&plan.monitors, deadline)?;
+        // A failed readback or final revocation check cannot leave a
+        // reusable frame. Single-output capture (including a DMA-BUF
+        // fallback) always obtains a fresh image when scheduled.
+        let previous = self.last_readback.take();
+        let cached = self.combined.take();
+        let multi = self.wire.watching() && plan.monitors.len() > 1;
+        let updates = (multi && can_reuse_capture(previous, self.epoch, Instant::now()))
+            .then(|| self.wire.changed_outputs(&plan.monitors));
+        let targets = updates.as_deref().unwrap_or(&plan.monitors);
+        self.wire.request_frames(targets, deadline)?;
+        let complete = targets.len() == plan.monitors.len();
+        let retain = multi && plan.disjoint && dims != (width, height);
         let mut stats = CaptureObservation {
             readback: Duration::ZERO,
             conversion: Duration::ZERO,
@@ -255,8 +272,17 @@ impl Desktop {
             staging_grew: false,
         };
         let mut image = None;
-        let mut canvas = None;
-        for &index in &plan.monitors {
+        // The plan (including its gaps) is immutable until switch_area,
+        // so a full refresh can repaint into the same allocation too.
+        let mut canvas = cached.filter(|_| retain).map(RgbImage::into_raw);
+        // With no retained canvas, reassemble every layer from its own
+        // SHM buffer. Unchanged buffers still avoid a compositor readback.
+        let paint = if canvas.is_some() {
+            targets
+        } else {
+            &plan.monitors
+        };
+        for &index in paint {
             let monitor = &self.wire.monitors()[index];
             let rect = Rect::monitor(monitor);
             let (file, (w, h)) = self.wire.buffer(index);
@@ -307,11 +333,24 @@ impl Desktop {
             )
             .ok_or("invalid Wayland desktop canvas")?,
         };
-        let image = resize(rgb, dims, &mut self.recycler, &mut self.scaler, &mut stats)?;
+        let (image, combined) = if retain {
+            let image = scale_image(&rgb, dims, &mut self.recycler, &mut self.scaler, &mut stats)?;
+            (image, Some(rgb))
+        } else {
+            (
+                resize(rgb, dims, &mut self.recycler, &mut self.scaler, &mut stats)?,
+                None,
+            )
+        };
         // Detect a lock, output replacement or local stop that raced readback
         // before any pixels from this capture can reach the encoder.
         self.wire.sync(deadline)?;
-        self.last_readback = Some((self.epoch, Instant::now()));
+        self.combined = combined;
+        self.last_readback = if complete {
+            Some((self.epoch, Instant::now()))
+        } else {
+            previous
+        };
         self.observation = self.measure.then_some(stats);
         Ok(CaptureOutcome::Frame(CapturedFrame {
             geometry_epoch: self.epoch,
@@ -339,12 +378,24 @@ fn resize(
     if source.dimensions() == (w, h) {
         return Ok(source);
     }
+    let image = scale_image(&source, size, recycler, scaler, stats)?;
+    recycler.recycle_image(source);
+    Ok(image)
+}
+
+fn scale_image(
+    source: &RgbImage,
+    size: (u16, u16),
+    recycler: &mut CaptureImageRecycler,
+    scaler: &mut TrianglePatch,
+    stats: &mut CaptureObservation,
+) -> RemoteResult<RgbImage> {
     let started = Instant::now();
     let mut pixels = recycler.take(size.0, size.1)?;
-    scaler.resize_into(&source, size, &mut pixels);
-    recycler.recycle_image(source);
+    scaler.resize_into(source, size, &mut pixels);
     *stats.resize.get_or_insert(Duration::ZERO) += started.elapsed();
-    RgbImage::from_raw(w, h, pixels).ok_or_else(|| "invalid resized Wayland desktop".into())
+    RgbImage::from_raw(size.0.into(), size.1.into(), pixels)
+        .ok_or_else(|| "invalid resized Wayland desktop".into())
 }
 
 #[cfg(test)]

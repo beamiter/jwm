@@ -82,6 +82,13 @@ struct State {
 }
 
 impl State {
+    fn pending_outputs<'a>(&'a self, monitors: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        monitors.iter().copied().filter(|&i| {
+            let output = &self.outputs[i];
+            output.changed || output.result != Some(Ok(()))
+        })
+    }
+
     fn fail(&mut self, reason: &'static str) {
         self.failure.get_or_insert(reason);
     }
@@ -242,7 +249,14 @@ impl Wire {
 
     pub(super) fn changed(&mut self, monitors: &[usize]) -> RemoteResult<bool> {
         self.pump(Instant::now(), None)?;
-        Ok(monitors.iter().any(|&i| self.state.outputs[i].changed))
+        Ok(self.state.pending_outputs(monitors).next().is_some())
+    }
+
+    /// Each output keeps its own SHM buffer for this grant. Take a
+    /// snapshot before requesting frames. A later notification while
+    /// waiting for another output belongs to the next capture.
+    pub(super) fn changed_outputs(&self, monitors: &[usize]) -> Vec<usize> {
+        self.state.pending_outputs(monitors).collect()
     }
 
     pub(super) fn control(&self) -> Option<(Connection, JwmRemoteDesktopV1, KeymapTable)> {
@@ -652,6 +666,29 @@ fn supported_flags(version: u32, flags: u32) -> RemoteResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_unchanged_outputs_are_reusable_within_the_selected_plan() {
+        let mut state = State::default();
+        state.outputs.resize_with(4, Output::default);
+        let selected = [3, 1, 2];
+        assert!(state.pending_outputs(&selected).eq(selected));
+        for i in selected {
+            state.outputs[i].result = Some(Ok(()));
+        }
+        assert!(state.pending_outputs(&selected).next().is_none());
+        state.outputs[1].changed = true;
+        let requested: Vec<_> = state.pending_outputs(&selected).collect();
+        assert_eq!(requested, [1]);
+        // The other head can change while this copy is in flight.
+        state.outputs[3].changed = true;
+        state.outputs[1].changed = false;
+        assert!(state.pending_outputs(&selected).eq([3]));
+        state.outputs[2].result = Some(Err(()));
+        assert!(state.pending_outputs(&selected).eq([3, 2]));
+        assert!(state.pending_outputs(&[1]).next().is_none());
+    }
+
     #[test]
     fn required_physical_approval_cannot_be_downgraded() {
         for version in 1..=4 {

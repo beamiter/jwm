@@ -901,7 +901,9 @@ stop_control_retry() {
     cut_root
     wait_exit "$viewer"
     wait "$viewer" 2>/dev/null || true
-    grep -q 'connection closed without a goodbye' /viewer.log
+    # SIGKILL can leave an unread release in the host socket. Linux
+    # then reports ECONNRESET instead of EOF to the same receiver.
+    grep -Eq 'connection closed without a goodbye|remote protocol I/O error: Connection reset by peer' /viewer.log
     [ "$(grep -c 'reconnect attempt' /viewer.log || true)" -eq "$1" ]
 }
 # A retry may create a new role only after a clean disconnect. Verify

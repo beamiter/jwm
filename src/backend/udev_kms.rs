@@ -257,6 +257,21 @@ struct DesktopDamage {
     had_cursor: bool,
 }
 
+#[derive(Default)]
+struct RemoteSlice {
+    key: Option<u64>,
+    revision: u64,
+}
+
+impl RemoteSlice {
+    fn observe(&mut self, key: Option<u64>) {
+        if key != self.key {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.key = key;
+    }
+}
+
 impl DesktopDamage {
     fn invalidate(&mut self) {
         self.last = None;
@@ -346,6 +361,9 @@ struct KmsOutputState {
     /// Smithay keeps a damage history per CRTC, including when a slower
     /// output defers a desktop draw or replays only the cursor.
     desktop_damage: DesktopDamage,
+    // Independent of Smithay's scanout history. Multiple desktop draws
+    // may pass before a slow output gets its next turn to present.
+    remote_slice: RemoteSlice,
     /// Keep a skipped output's decision without allocating a row per frame.
     scanout: Option<(bool, &'static str)>,
     confirmed_scanout: kms_flip::Scanout,
@@ -4033,6 +4051,15 @@ const CONTENT_KEY_PROCEDURAL_CURSOR: u8 = 2;
 /// or an output scale change therefore changes the key. The staged texture
 /// name cannot serve: every staging allocates a new one.
 fn surface_tree_content_key(elements: &[KmsRenderElement], size: (i32, i32), scale: f64) -> u64 {
+    scene_content_key(elements, size, scale, None)
+}
+
+fn scene_content_key(
+    elements: &[KmsRenderElement],
+    size: (i32, i32),
+    scale: f64,
+    desktop_slice: Option<(usize, u64, u64)>,
+) -> u64 {
     use smithay::backend::renderer::element::Element as _;
     use smithay::backend::renderer::utils::CommitCounter;
     use std::hash::{Hash, Hasher};
@@ -4044,13 +4071,21 @@ fn surface_tree_content_key(elements: &[KmsRenderElement], size: (i32, i32), sca
     // The geometry the composite draws: `composite_elements_to_texture` runs
     // its damage tracker at the scale the tree was built for.
     let scale = Scale::from(scale);
-    for element in elements {
-        element.id().hash(&mut hasher);
-        // `CommitCounter` exposes its count only as a distance from zero.
-        element
-            .current_commit()
-            .distance(Some(CommitCounter::default()))
-            .hash(&mut hasher);
+    for (index, element) in elements.iter().enumerate() {
+        if let Some((slot, generation, revision)) = desktop_slice
+            && index == slot
+        {
+            // KMS gives the global compositor element a new ID on every
+            // redraw, even when the draw was confined to a different head.
+            (generation, revision).hash(&mut hasher);
+        } else {
+            element.id().hash(&mut hasher);
+            // `CommitCounter` exposes its count only as a distance from zero.
+            element
+                .current_commit()
+                .distance(Some(CommitCounter::default()))
+                .hash(&mut hasher);
+        }
         let geometry = element.geometry(scale);
         (
             geometry.loc.x,
@@ -4940,8 +4975,34 @@ impl KmsState {
         target
     }
 
-    pub(super) fn desktop_rendered(&mut self) {
+    pub(super) fn desktop_rendered(
+        &mut self,
+        comp: &super::super::compositor::WaylandCompositor,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) {
         self.desktop_stale = false;
+        let watching = self.outputs.len() > 1 && state.remote_desktop.watching_multiple_outputs();
+        for out in &mut self.outputs {
+            let key = if watching {
+                let (x, y) = out.origin;
+                let (w, h) = out.desktop_size();
+                let rect = CompositorRect::new(x as f32, y as f32, w as f32, h as f32);
+                comp.remote_slice_key(rect, |id| {
+                    let win = WindowId::from_raw(id);
+                    let surface = state.surface_for_window(win)?;
+                    // Dropping a subsurface can change a composite without
+                    // another root commit. Use ordinary KMS identity until
+                    // the root alone has a known generation again.
+                    if !surface.is_alive() || !get_children(&surface).is_empty() {
+                        return None;
+                    }
+                    state.surface_commit_epoch(win)
+                })
+            } else {
+                None
+            };
+            out.remote_slice.observe(key);
+        }
     }
 
     pub(super) fn needs_desktop_repair(&self, callbacks_due: bool) -> bool {
@@ -10953,6 +11014,7 @@ impl KmsState {
                 prime_wait: None,
                 redraw: kms_pacing::Redraw::default(),
                 desktop_damage: DesktopDamage::default(),
+                remote_slice: RemoteSlice::default(),
                 scanout: None,
                 confirmed_scanout: Default::default(),
                 // initialize_output synchronously committed the first image.
@@ -12705,7 +12767,20 @@ impl KmsState {
             state.remote_desktop.observe_output(
                 &self.outputs[out_idx].output,
                 desktop_captured,
-                || surface_tree_content_key(&elements[separate_prefix..], (out_w, out_h), 1.0),
+                || {
+                    let slice = compositor_element_index
+                        .and_then(|slot| slot.checked_sub(separate_prefix))
+                        .zip(compositor)
+                        .filter(|_| self.outputs[out_idx].remote_slice.key.is_some())
+                        .map(|(index, c)| {
+                            (
+                                index,
+                                c.output_texture_generation(),
+                                self.outputs[out_idx].remote_slice.revision,
+                            )
+                        });
+                    scene_content_key(&elements[separate_prefix..], (out_w, out_h), 1.0, slice)
+                },
             );
 
             // Re-borrow for render_frame + queue_frame.
@@ -18601,8 +18676,8 @@ pub(in crate::backend::wayland_udev) fn composite_scaled_buffer_for_tests(
 #[cfg(test)]
 mod external_element_content_key_tests {
     use super::{
-        KmsRenderElement, cursor_bitmap_content_key, procedural_cursor_content_key,
-        surface_tree_content_key,
+        KmsRenderElement, RemoteSlice, cursor_bitmap_content_key, procedural_cursor_content_key,
+        scene_content_key, surface_tree_content_key,
     };
     use crate::backend::common_define::StdCursorKind;
     use smithay::backend::renderer::Color32F;
@@ -18618,6 +18693,36 @@ mod external_element_content_key_tests {
             Color32F::new(1.0, 0.0, 0.0, 1.0),
             Kind::Unspecified,
         ))
+    }
+
+    #[test]
+    fn remote_slice_keeps_intervening_damage_and_only_replaces_the_desktop_identity() {
+        let mut slice = RemoteSlice::default();
+        slice.observe(Some(12));
+        let first = slice.revision;
+        slice.observe(Some(12));
+        assert_eq!(slice.revision, first);
+        // A slower head can skip several draws, even one whose new
+        // content returns to the same value before that head is polled.
+        slice.observe(Some(13));
+        slice.observe(Some(12));
+        assert_ne!(slice.revision, first);
+        let after = slice.revision;
+        slice.observe(None);
+        slice.observe(Some(12));
+        assert_ne!(slice.revision, after);
+
+        let overlay = Id::new();
+        let key = |revision, generation, commit, x| {
+            let items = [element(&overlay, commit, 0), element(&Id::new(), 0, x)];
+            scene_content_key(&items, (8, 8), 1.0, Some((1, generation, revision)))
+        };
+        let base = key(1, 3, 0, 0);
+        assert_eq!(key(1, 3, 0, 0), base);
+        assert_ne!(key(2, 3, 0, 0), base);
+        assert_ne!(key(1, 4, 0, 0), base);
+        assert_ne!(key(1, 3, 1, 0), base);
+        assert_ne!(key(1, 3, 0, 1), base);
     }
 
     #[test]

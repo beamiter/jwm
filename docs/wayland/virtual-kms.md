@@ -100,7 +100,12 @@ done
 - `remote-dual` starts with adjacent 125% and 100% monitors. The test
   samples the part of the first monitor beyond its logical right edge.
   A click near its bottom right must agree with the application's input
-  and the scanout cursor. The test changes the first output to 200%
+  and the scanout cursor. A 60-frame DMA-BUF client then updates beside
+  a static magenta window. The viewer must show the unique final green
+  frame, a red replacement on the second screen and the original colors
+  after closing both. The test compares SHM bytes against reading both
+  screens for every capture and checks that idle refresh covers both.
+  The test changes the first output to 200%
   and verifies both scales before cycling. Each switch waits for a frame
   acknowledgement from the selected source before sampling Xvfb.
   The fixture checks both monitors, the combined view, cursor placement,

@@ -189,6 +189,12 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn watching_multiple_outputs(&self) -> bool {
+        self.share
+            .as_ref()
+            .is_some_and(|share| share.observed.is_some() && share.screens.len() > 1)
+    }
+
     pub(crate) fn observe_output(
         &mut self,
         output: &Output,

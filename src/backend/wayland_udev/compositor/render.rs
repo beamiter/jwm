@@ -3414,7 +3414,6 @@ impl WaylandCompositor {
         let mut presentation_drawn = None;
         if presentation_candidate.is_some() {
             self.needs_render = true;
-            self.force_full_damage_next = true;
         }
         self.companion_drawn_this_frame = false;
         let mut companion_frame_evidence =
@@ -4017,9 +4016,17 @@ impl WaylandCompositor {
             && !scene.iter().any(|(id, ..)| self.windows.get(id).is_some_and(|win| win.scale > 1.0));
         let frame_is_calm =
             frame_is_calm_outside_tabs_and_toasts && !tabs_visible && self.toast_stack.is_empty();
+        // A presentation receipt requires an unscissored draw. This alone
+        // doesn't change the pixels of clients on the other heads.
+        let stable_client_draw = self.partial_damage_enabled
+            && !self.force_full_damage_next
+            && frame_is_calm
+            && !scene_changed
+            && focused == self.prev_focused
+            && self.dirty_region_tracker.regions().is_empty();
         let partial_plan = partial_damage_plan(
             self.partial_damage_enabled,
-            self.force_full_damage_next,
+            self.force_full_damage_next || presentation_candidate.is_some(),
             frame_is_calm,
         );
         let partial_box = if partial_plan.allow_partial {
@@ -6249,6 +6256,7 @@ impl WaylandCompositor {
         };
         self.fbo_provenance
             .finish(proven, self.output_texture, self.output_texture_generation);
+        self.stable_client_draw = stable_client_draw && !reflow_animating;
         true
     }
 

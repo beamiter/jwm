@@ -131,6 +131,72 @@ fn peek_animation_pending(active: bool, opacity: f32) -> bool {
 /// Simple damage tracking for the Wayland compositor.
 /// Tracks whether a redraw is needed based on scene changes.
 impl WaylandCompositor {
+    /// Texture imports run for every visible client, including clients
+    /// that haven't committed. During a content-only draw use each
+    /// surface tree's commit generation instead of the global FBO ID.
+    /// Unknown or changing effects always fall back to a fresh copy.
+    pub(crate) fn remote_slice_key(
+        &self,
+        output: CompositorRect,
+        mut commit: impl FnMut(u64) -> Option<u64>,
+    ) -> Option<u64> {
+        use dirty_region::DirtyRect;
+        use std::hash::{Hash, Hasher};
+
+        if !self.stable_client_draw || self.scene_linear_color_path_active() {
+            return None;
+        }
+        let region = DirtyRect::new(output.x, output.y, output.width, output.height);
+        let margin = self.window_decoration_margin();
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        for &(id, x, y, w, h) in &self.prev_scene {
+            let win = self.windows.get(&id)?;
+            // Fullscreen windows have no shadows, glow or rings. Ordinary
+            // clients can extend into a neighboring output at a seam.
+            let bounds = DirtyRect::new(x as f32, y as f32, w as f32, h as f32);
+            if !bounds
+                .expand(if win.is_fullscreen { 0.0 } else { margin })
+                .intersects(&region)
+                && !self.composited_window_overlaps_output(id, output)
+            {
+                continue;
+            }
+            if win.is_moving
+                || win.is_pip
+                || win.bounding_shape.is_some()
+                || win.color_transform.is_some()
+                || win.wobbly.is_some()
+                || win.fade_opacity != 1.0
+                || win.anim_scale != 1.0
+                || win.fading_out
+                || win.is_genie_minimizing
+                || win.is_genie_restoring
+            {
+                return None;
+            }
+            let focused = self.prev_focused == Some(id);
+            (id, x, y, w, h, commit(id)?, win.gl_texture?).hash(&mut key);
+            (
+                win.width,
+                win.height,
+                win.has_alpha,
+                win.y_inverted,
+                win.content_uv.map(f32::to_bits),
+            )
+                .hash(&mut key);
+            (
+                focused,
+                win.is_fullscreen,
+                win.is_shell_layer,
+                win.is_urgent,
+                win.frame_extents,
+                self.window_rule_opacity(win, focused).to_bits(),
+            )
+                .hash(&mut key);
+        }
+        Some(key.finish())
+    }
+
     /// Reconcile the KMS candidate with the desktop frame actually drawn.
     /// Geometry in the WM may already be ahead of an animation or a resize.
     pub(crate) fn output_scanout_block_reason(

@@ -77,6 +77,7 @@ pub(super) struct Plan {
     pub area: CaptureArea,
     pub rect: Rect,
     pub monitors: Vec<usize>,
+    pub disjoint: bool,
 }
 
 impl Plan {
@@ -145,10 +146,19 @@ impl Plan {
         if monitors.is_empty() {
             return Err("Wayland sharing region has no visible pixels".into());
         }
+        // A later output wins on overlaps. Keep that paint order even
+        // when the only updated output is underneath an unchanged one.
+        let disjoint = monitors.iter().enumerate().all(|(i, &index)| {
+            let rect = Rect::monitor(&outputs[index]);
+            monitors[..i]
+                .iter()
+                .all(|&other| rect.overlap(Rect::monitor(&outputs[other])).is_none())
+        });
         Ok(Self {
             rect,
             area,
             monitors,
+            disjoint,
         })
     }
 }
@@ -231,6 +241,7 @@ mod tests {
         let areas = [selected.clone(), root.clone()];
         let pixels = pixel_catalog(&areas, &monitors, &sizes).unwrap();
         let plan = Plan::new(root.clone(), &pixels).unwrap();
+        assert!(plan.disjoint);
         assert_eq!(plan.rect.size(), (112, 64));
         assert_eq!(plan.local_cursor(&pixels, (-1, 47)), Some((63, 47)));
         assert_eq!(plan.local_cursor(&pixels, (0, 48)), Some((64, 48)));
@@ -252,6 +263,35 @@ mod tests {
         assert!(pixel_catalog(&areas, &monitors, &[(64, 48)]).is_none());
         assert!(pixel_catalog(&areas, &monitors, &[(51, 38), (48, 64)]).is_none());
         assert!(pixel_catalog(&areas, &monitors, &[(64, 48), (u16::MAX, 64)]).is_none());
+    }
+
+    #[test]
+    fn overlapping_outputs_must_be_painted_in_catalog_order() {
+        let monitor = |name: &str, x| ActiveMonitor {
+            name: name.into(),
+            origin: (x, 0),
+            size: (3, 1),
+            primary: false,
+        };
+        let outputs = [monitor("A", -1), monitor("B", 1)];
+        let plan = Plan::new(CaptureArea::Root, &outputs).unwrap();
+        assert!(!plan.disjoint);
+        let mut pixels = vec![0; 5 * 3];
+        for v in [1, 3] {
+            for (output, value) in outputs.iter().zip([v, 2]) {
+                plan.paint(
+                    &mut pixels,
+                    output,
+                    &RgbImage::from_pixel(3, 1, image::Rgb([value; 3])),
+                );
+            }
+            assert!(pixels.chunks_exact(3).map(|p| p[0]).eq([v, v, 2, 2, 2]));
+        }
+        assert!(
+            Plan::new(CaptureArea::Monitor("A".into()), &outputs)
+                .unwrap()
+                .disjoint
+        );
     }
 
     #[test]

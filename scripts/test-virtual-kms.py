@@ -356,6 +356,9 @@ def collect(proc, work, dual, out, env, multi_gpu=False, triple=False, barriers=
                                   "send_events", "received_events", "x_drop_events", "ssh_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
+                    elif key == "mixed_frames":
+                        rows = [json.loads(line)["wayland_capture"] for line in data]
+                        save(out / (key + ".json"), rows)
                     elif key.startswith("prime_"):
                         # Preserve the guest kernel's own DRM and DMA-BUF records.
                         save(out / (key + ".json"), data)
@@ -705,6 +708,32 @@ def validate_mixed_desktop(read, dest):
         require(frame.size == SECONDARY, "wrong secondary mode")
         validate_cursor(frame.convert("RGB"), "mixed scale secondary", None)
     return dict(source=[2304, 768], scale=scale, remote=point, cursor=True)
+
+
+def validate_mixed_damage(read):
+    for name, expected in (("right_magenta", (239, 32, 239)), ("before", BLUE),
+                           ("left_green", (32, 255, 32)), ("right_red", (239, 32, 32)),
+                           ("left_blue", BLUE), ("right_restored", BACKGROUND)):
+        rgb = read("mixed_" + name)
+        require(max(abs(x - y) for x, y in zip(rgb, expected, strict=True)) <= 14,
+                f"wrong mixed desktop {name} color {rgb}")
+    # An inactive window is dimmed and desaturated.
+    r, g, b = read("mixed_right_still")
+    require(min(r, b) >= 160 and g < 75, "lost the magenta screen during left playback")
+    r, g, b = read("mixed_left_still")
+    require(g >= 170 and max(r, b) < 100, "lost the green screen during right repaint")
+    rows = read("mixed_frames")
+    frames = sum(r["stages"]["readback_ms"]["observations"] for r in rows)
+    actual = sum(r["readback_bytes"] for r in rows)
+    left, right = (w * h * 4 for w, h in (PRIMARY, SECONDARY))
+    full = frames * (left + right)
+    require(frames >= 3 and frames * min(left, right) <= actual < full,
+            f"no independent output readback: {actual}/{full} in {frames} captures")
+    idle, refreshed = (read("mixed_" + key)["data"]["image_copy_fulfilled_total"]
+                       for key in ("idle", "periodic"))
+    require(refreshed >= idle + 2, "missing periodic refresh of both outputs")
+    return dict(captures=frames, readback_bytes=actual, full_bytes=full,
+                periodic_copies=refreshed - idle)
 
 
 def validate_portrait_desktop(read, dest):
@@ -1993,6 +2022,7 @@ def main():
                         return json.loads((dest / (key + ".json")).read_text())
                     summary[topology] = validate_remote_dual(read_dual, inactive)
                     summary[topology]["mixed"] = validate_mixed_desktop(read_dual, dest)
+                    summary[topology]["damage"] = validate_mixed_damage(read_dual)
                     summary[topology]["scaled"] = [
                         validate_scaled_desktop(read_dual, dest, 125, [819, 614]),
                         validate_scaled_desktop(read_dual, dest, 200, [512, 384])]

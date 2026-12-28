@@ -1548,6 +1548,9 @@ pub(crate) struct WaylandCompositor {
 
     // Performance infrastructure
     dirty_region_tracker: dirty_region::DirtyRegionTracker,
+    // A remote output may use per-surface content only after a calm
+    // draw with unchanged geometry, stacking, focus and external layers.
+    stable_client_draw: bool,
     per_monitor_renderer: per_monitor::PerMonitorRenderer,
     adaptive_frame_rate: frame_rate::AdaptiveFrameRate,
     power_saving_mgr: power_saving::PowerSavingManager,
@@ -3114,6 +3117,7 @@ impl WaylandCompositor {
 
                 // Performance infrastructure
                 dirty_region_tracker: dirty_region::DirtyRegionTracker::new(screen_w, screen_h),
+                stable_client_draw: false,
                 per_monitor_renderer: per_monitor::PerMonitorRenderer::new(),
                 adaptive_frame_rate: frame_rate::AdaptiveFrameRate::new(15, 60),
                 power_saving_mgr: power_saving::PowerSavingManager::new(

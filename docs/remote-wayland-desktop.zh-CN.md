@@ -162,6 +162,13 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 加 `--stats-json` 可查看 `mode`、实际读取数 `captured` 和跳过次数
 `damage_skipped`。旧版合成器按原有帧率采集。
 
+同时共享多块屏幕时，如果只有一块屏幕在更新，新版被控端会复用其他屏幕
+已采集的画面。窗口跨屏时会更新涉及的屏幕。切换显示范围、调整分辨率、
+遇到无法确定变化范围的特效或到达两秒刷新间隔时，重新采集整个选定范围。
+缩小视频画面时，互不重叠的屏幕还可以跳过重复的像素转换。
+`--stats-json` 中的 `wayland_capture.readback_bytes` 是从共享内存读取的字节数，
+网络流量请看 `bytes`。
+
 | 操作 | 选项或快捷键 |
 | --- | --- |
 | 只分享一块屏幕 | 被控端加 `--monitor DP-1`，名称以本机输出为准 |

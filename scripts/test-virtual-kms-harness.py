@@ -278,6 +278,27 @@ class DesktopTests(unittest.TestCase):
             dict(name="Virtual-1", scale=scale, geometry=dict(x=0, y=0, width=1024, height=768)),
             dict(name="Virtual-2", scale=1, geometry=dict(x=1024, y=0, width=1280, height=768))]))
 
+    def test_mixed_damage_rejects_full_reloads_frozen_outputs_and_old_video(self):
+        def stats(total):
+            return [dict(readback_bytes=total, stages=dict(readback_ms=dict(observations=4)))]
+        def copies(n):
+            return dict(data=dict(image_copy_fulfilled_total=n))
+        full = 4 * 2304 * 768 * 4
+        data = dict(mixed_right_magenta=[239, 32, 239], mixed_before=KMS.BLUE,
+                    mixed_left_green=[33, 255, 32], mixed_right_still=[197, 46, 199],
+                    mixed_right_red=[238, 32, 32], mixed_left_still=[71, 236, 74],
+                    mixed_left_blue=KMS.BLUE, mixed_right_restored=KMS.BACKGROUND,
+                    mixed_frames=stats(full - 1280 * 768 * 4),
+                    mixed_idle=copies(26), mixed_periodic=copies(28))
+        self.assertEqual(KMS.validate_mixed_damage(data.__getitem__)["full_bytes"], full)
+        for key, bad in [("mixed_frames", stats(full)), ("mixed_frames", stats(1)),
+                         ("mixed_periodic", copies(27)), ("mixed_left_green", [32, 223, 32]),
+                         ("mixed_right_still", KMS.BACKGROUND), ("mixed_left_still", KMS.BLUE),
+                         ("mixed_right_red", data["mixed_right_magenta"]),
+                         ("mixed_right_restored", data["mixed_right_red"])]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                KMS.validate_mixed_damage((data | {key: bad}).__getitem__)
+
     def test_remote_dual_requires_both_sides_of_the_canvas_and_region_origin(self):
         dimmed = (35, 36, 188)
         data = dict(remote_first=KMS.BLUE, remote_second=KMS.BACKGROUND, remote_whole_left=dimmed,

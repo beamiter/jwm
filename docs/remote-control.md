@@ -129,6 +129,12 @@ in the hub using the local clipboard.
   A standalone monitor or region still uses logical coordinates. Older
   versions and pixel layouts outside the supported frame bounds keep the
   logical catalog.
+- In a combined view the Wayland host can reuse unchanged outputs. A
+  window crossing a seam updates both screens. Source changes, resizing
+  and the periodic two-second refresh still read the whole selection.
+  When downscaling disjoint outputs the helper also reuses the unchanged
+  RGB pixels. In `--stats-json`, `wayland_capture.readback_bytes` measures
+  shared-memory reads. Use `bytes` for transmitted data.
 - Click the displayed frame to control it. **Ctrl+Super+F12** releases
   input. **Ctrl+Super+Alt+F12** successively disables files, images and
   text. The viewer's `--escape-key` changes F12 for these local shortcuts.

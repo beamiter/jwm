@@ -122,6 +122,68 @@ fn fbo_provenance_actual_red_blue_same_allocation_has_distinct_content_receipts(
 }
 
 #[test]
+fn remote_slice_tracks_both_heads_of_a_spanning_client_and_keeps_receipts() {
+    use crate::backend::api::CompositorRect;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        plain(&mut comp);
+        comp.partial_damage_enabled = true;
+        comp.focus_highlight_enabled = false;
+        let red = create_element_texture(&gl, 16, 12, &[255, 0, 0, 255].repeat(16 * 12));
+        let blue = create_element_texture(&gl, 16, 12, &[0, 0, 255, 255].repeat(16 * 12));
+        for (id, texture) in [(7, red), (8, blue)] {
+            insert_opaque_test_window(&mut comp, id, texture, 16, 12);
+            comp.set_window_fullscreen(id, true);
+        }
+        let left = CompositorRect::new(0., 0., 32., 48.);
+        let right = CompositorRect::new(32., 0., 32., 48.);
+        let key = |comp: &WaylandCompositor, output, a, b| {
+            comp.remote_slice_key(output, |id| Some(if id == 7 { a } else { b }))
+        };
+        let mut scene = [(7, 8, 6, 16, 12), (8, 40, 6, 16, 12)];
+        for n in 1..=4 {
+            comp.set_presentation_candidate(Some(candidate(red, n)));
+            assert!(draw(&mut comp, &gl, &scene));
+            assert!(comp.take_presentation_receipt().is_some());
+        }
+        let a = key(&comp, left, 1, 1).unwrap();
+        let b = key(&comp, right, 1, 1).unwrap();
+        assert_ne!(key(&comp, left, 2, 1), Some(a));
+        assert_eq!(key(&comp, right, 2, 1), Some(b));
+        assert_eq!(key(&comp, left, 1, 2), Some(a));
+        assert_ne!(key(&comp, right, 1, 2), Some(b));
+        assert!(comp.remote_slice_key(right, |_| None).is_none());
+
+        // The second window now straddles the seam. Geometry and any
+        // untracked full redraw invalidate both previous slices.
+        scene[1].1 = 25;
+        comp.set_presentation_candidate(Some(candidate(red, 5)));
+        assert!(draw(&mut comp, &gl, &scene));
+        assert_eq!(key(&comp, left, 1, 1), None);
+        for n in 6..=7 {
+            comp.set_presentation_candidate(Some(candidate(red, n)));
+            assert!(draw(&mut comp, &gl, &scene));
+        }
+        for rect in [left, right] {
+            assert_ne!(
+                key(&comp, rect, 1, 1).unwrap(),
+                key(&comp, rect, 1, 2).unwrap()
+            );
+        }
+        comp.force_full_damage_next = true;
+        comp.set_presentation_candidate(Some(candidate(red, 8)));
+        assert!(draw(&mut comp, &gl, &scene));
+        assert_eq!(key(&comp, right, 1, 2), None);
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(2, [red, blue].as_ptr());
+    }
+}
+
+#[test]
 fn fbo_provenance_decoration_preserves_only_the_sampled_interior() {
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         return;
