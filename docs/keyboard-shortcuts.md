@@ -17,6 +17,40 @@ the guide open. To use a shortcut, close the guide with **Esc** first.
 | `快捷键：Ctrl＋Alt＋V 操作：剪贴板` | The clipboard action bound to Ctrl+Alt+V |
 | `show_keybindings` | The guide's own configured shortcut |
 
+## Directional window focus
+
+Press **Super+Left**, **Super+Right**, **Super+Up** or **Super+Down** to
+focus a window on the current monitor. Each press moves once, even in
+V-stack where the newly focused window moves to the center. At an edge
+focus stays in place. **Alt+J/K** still cycles the window stack.
+
+For horizontal movement JWM prefers windows that overlap the current
+window vertically. For vertical movement it prefers horizontal overlap.
+It then compares the distance between edges, using the visible portion
+of each window on this monitor. Equally placed windows follow recent
+focus order. Windows with identical centers are skipped. Use **Alt+J/K**
+in monocle. In the scrolling layout, left and right move between columns,
+and up and down select a window in the current column.
+
+Older key lists gain the available Super arrow shortcuts in memory. A
+configured shortcut or chord leader keeps its key. Binding
+`focus_direction` yourself replaces the default group, so include each
+direction you want. The following entry binds one direction.
+
+```toml
+[[keybindings.keys]]
+modifier = ["Mod4"]
+key = "Right"
+function = "focus_direction"
+argument = "right"
+```
+
+The command accepts `left`, `right`, `up` and `down` over IPC as well.
+
+```sh
+jwm-tool msg focus_direction --args '{"direction":"right"}'
+```
+
 ## Browse shortcut groups
 
 Click **Windows**, **Workspaces**, **Layouts**, **Apps**, **System** or

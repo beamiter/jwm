@@ -206,6 +206,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "damage",
         "exit",
         "floating",
+        "focus_direction",
         "focus_mon",
         "focus_none",
         "focus_stack",
@@ -1582,6 +1583,19 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
         // --- Window management ---
         "focusstack" | "focus_stack" => {
             Ok((Jwm::focusstack as WMFuncType, parse_int_arg(args, 1)?))
+        }
+        "focus_direction" => {
+            if args.as_object().is_some_and(|fields| fields.len() != 1) {
+                return Err("focus_direction requires exactly one direction".into());
+            }
+            let direction = scalar_arg_value(args, &["direction", "value", "v"], "a direction")?
+                .and_then(Value::as_str)
+                .and_then(crate::core::directional_focus::Direction::parse)
+                .ok_or("focus_direction requires left, right, up or down")?;
+            Ok((
+                Jwm::focus_direction,
+                WMArgEnum::StringVec(vec![direction.name().into()]),
+            ))
         }
         "app_launcher" | "launcher" => Ok((Jwm::app_launcher as WMFuncType, WMArgEnum::Int(0))),
         "restore_preview" => Ok((Jwm::restore_preview as WMFuncType, WMArgEnum::Int(0))),
@@ -3292,6 +3306,40 @@ mod tests {
         ] {
             assert!(dispatch_command("snap_pair_ratio", &value).is_err());
         }
+    }
+
+    #[test]
+    fn directional_focus_requires_one_cardinal_direction() {
+        for (args, direction) in [
+            (serde_json::json!("LEFT"), "left"),
+            (serde_json::json!({"direction":"right"}), "right"),
+            (serde_json::json!({"value":"Up"}), "up"),
+            (serde_json::json!({"v":"down"}), "down"),
+        ] {
+            let (action, arg) = dispatch_command("focus_direction", &args).unwrap();
+            assert!(std::ptr::fn_addr_eq(
+                action,
+                Jwm::focus_direction as WMFuncType
+            ));
+            assert_eq!(arg, WMArgEnum::StringVec(vec![direction.to_string()]));
+        }
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!(1),
+            serde_json::json!({"direction":"left","value":"right"}),
+            serde_json::json!({"axis":"up"}),
+            serde_json::json!(["left"]),
+            serde_json::json!({"direction": "top-left"}),
+        ] {
+            assert!(dispatch_command("focus_direction", &invalid).is_err());
+        }
+        assert!(
+            ipc_capabilities()
+                .commands
+                .iter()
+                .any(|name| name == "focus_direction")
+        );
     }
 
     #[test]

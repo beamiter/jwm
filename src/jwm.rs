@@ -1184,6 +1184,8 @@ impl Jwm {
             "snap_window"
         } else if eq!(Jwm::focusstack) {
             "focusstack"
+        } else if eq!(Jwm::focus_direction) {
+            "focus_direction"
         } else if eq!(Jwm::focusmon) {
             "focusmon"
         } else if eq!(Jwm::focusmon_tag) {
@@ -3166,14 +3168,14 @@ fn keybinding_action_desc(function: &str, argument: &crate::config::ArgumentConf
             }
             _ => "setmfact".to_string(),
         },
-        "snap_window" => match argument {
+        "snap_window" | "focus_direction" => match argument {
             crate::config::ArgumentConfig::String(direction)
                 if direction.len() <= 20
                     && direction
                         .bytes()
                         .all(|c| c.is_ascii_alphabetic() || c == b'-') =>
             {
-                format!("snap_window {}", direction.to_ascii_lowercase())
+                format!("{function} {}", direction.to_ascii_lowercase())
             }
             _ => function.to_owned(),
         },

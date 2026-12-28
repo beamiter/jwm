@@ -12943,6 +12943,49 @@ mod tests {
     }
 
     #[test]
+    fn directional_focus_held_key_does_not_bounce_between_reordered_vstack_windows() {
+        use crate::core::layout::LayoutEnum;
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.key_bindings = crate::config::Config::default().get_keys();
+        let mon = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(mon);
+        jwm.state.monitors[mon].lt = std::rc::Rc::new(LayoutEnum::VSTACK);
+        let [first, second, _] = [0x6201, 0x6202, 0x6203].map(|id| {
+            let key =
+                add_floating_configure_client(&mut jwm, WindowId::from_raw(id), mon, 0, false);
+            jwm.state.clients[key].state.is_floating = false;
+            key
+        });
+        jwm.focus(&mut backend, Some(first)).unwrap();
+        jwm.arrangemon(&mut backend, mon);
+        assert!(jwm.state.clients[first].geometry.x < jwm.state.clients[second].geometry.x);
+        for repeat in [false, true, true, true] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_Right,
+                Mods::SUPER,
+                repeat,
+            );
+            assert_eq!(jwm.get_selected_client_key(), Some(second));
+        }
+        // V-stack puts the former main client to the right. A distinct
+        // physical press can move there, a held key must not.
+        assert!(jwm.state.clients[second].geometry.x < jwm.state.clients[first].geometry.x);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Right,
+            Mods::SUPER,
+            false,
+        );
+        assert_eq!(jwm.get_selected_client_key(), Some(first));
+    }
+
+    #[test]
     fn repeat_dispatch_uses_the_first_bindings_repeat_policy() {
         use crate::backend::common_define::{Mods, keys};
         use crate::jwm::types::{WMArgEnum, WMKey};

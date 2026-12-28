@@ -2817,6 +2817,15 @@ impl Config {
         })
     }
 
+    fn default_directional_focus_keys() -> [KeyConfig; 4] {
+        ["Left", "Right", "Up", "Down"].map(|key| KeyConfig {
+            modifier: vec!["Mod4".into()],
+            key: key.into(),
+            function: "focus_direction".into(),
+            argument: ArgumentConfig::String(key.to_ascii_lowercase()),
+        })
+    }
+
     fn default_monitor_swap_keys() -> [KeyConfig; 2] {
         [("comma", -1), ("period", 1)].map(|(key, direction)| KeyConfig {
             modifier: vec!["Mod1".into(), "Control".into(), "Shift".into()],
@@ -3519,6 +3528,7 @@ impl Config {
         ];
         keys.extend(Self::default_media_player_keys());
         keys.extend(Self::default_monitor_swap_keys());
+        keys.extend(Self::default_directional_focus_keys());
         keys.extend((1..=9).map(|tag| KeyConfig {
             modifier: vec!["Mod1".into(), "Shift".into()],
             key: format!("F{tag}"),
@@ -4432,6 +4442,7 @@ impl Config {
             .chain(self.spawn_placement_fallback_key())
             .chain(self.media_player_fallback_keys())
             .chain(self.monitor_swap_fallback_keys())
+            .chain(self.available_fallback_keys(Self::default_directional_focus_keys()))
             .chain(self.eva_toggle_fallback_keys())
             .chain(self.eva_wake_toggle_fallback_keys())
             .chain(self.desktop_shell_mode_fallback_keys())
@@ -4571,6 +4582,7 @@ impl Config {
             "lock_monitor" => Some(Jwm::lock_monitor),
             "unlock_monitor" => Some(Jwm::unlock_monitor),
             "focusstack" => Some(Jwm::focusstack),
+            "focus_direction" => Some(Jwm::focus_direction),
             "focusmon" => Some(Jwm::focusmon),
             "focusmon_tag" => Some(Jwm::focusmon_tag),
             "take_screenshot" => Some(Jwm::take_screenshot),
@@ -4825,6 +4837,8 @@ impl Config {
     fn binding_argument_type_is_valid(function: &str, argument: &ArgumentConfig) -> bool {
         match function {
             "incnmaster" | "focusstack" => matches!(argument, ArgumentConfig::Int(_)),
+            "focus_direction" => matches!(argument, ArgumentConfig::String(name)
+                if crate::core::directional_focus::Direction::parse(name).is_some()),
             "setmfact" | "resize_horizontal" | "resize_vertical" => {
                 matches!(argument, ArgumentConfig::Float(_))
             }
@@ -4841,6 +4855,7 @@ impl Config {
     /// the argument kind and an example value.
     pub(crate) fn binding_argument_expectation(function: &str) -> (&'static str, &'static str) {
         match function {
+            "focus_direction" => ("direction string (left, right, up or down)", "\"right\""),
             "setmfact" | "resize_horizontal" | "resize_vertical" => ("floating-point", "0.05"),
             "view" | "tag" | "toggleview" | "toggletag" => ("tag-mask integer", "1"),
             "focusmon_tag" | "tagmon_to_tag" => ("tag number from 1 to 31", "3"),
@@ -11481,6 +11496,67 @@ argument = ["duplicate"]
                 1,
                 "disabled chords do not suppress defaults"
             );
+        }
+    }
+
+    #[test]
+    fn directional_focus_defaults_and_legacy_lists_respect_explicit_bindings() {
+        use crate::jwm::{Jwm, WMArgEnum, WMFuncType};
+        let mut cfg = Config::default();
+        let defaults = Config::default_directional_focus_keys();
+        let directions = |cfg: &Config| {
+            cfg.effective_key_configs()
+                .into_iter()
+                .filter(|key| key.function == "focus_direction")
+                .map(|key| key.key)
+                .collect::<Vec<_>>()
+        };
+        for key in &defaults {
+            let binding = cfg.convert_key_config(key).unwrap();
+            assert!(
+                !binding.repeatable,
+                "focus-dependent layouts can move the previous window into the same direction"
+            );
+            assert_eq!(binding.mask, Mods::SUPER);
+            assert!(std::ptr::fn_addr_eq(
+                binding.func_opt.unwrap(),
+                Jwm::focus_direction as WMFuncType
+            ));
+            assert_eq!(
+                binding.arg,
+                WMArgEnum::StringVec(vec![key.key.to_lowercase()])
+            );
+            assert_eq!(
+                cfg.get_keys()
+                    .iter()
+                    .filter(|k| k.mask == binding.mask && k.key_sym == binding.key_sym)
+                    .count(),
+                1
+            );
+        }
+        cfg.inner
+            .keybindings
+            .keys
+            .retain(|k| k.function != "focus_direction");
+        assert_eq!(directions(&cfg), ["Left", "Right", "Up", "Down"]);
+        let mut custom = defaults[0].clone();
+        custom.modifier = vec!["Super".into()];
+        custom.function = "minimize".into();
+        custom.argument = ArgumentConfig::Int(0);
+        cfg.inner.keybindings.keys.push(custom);
+        cfg.inner.keybindings.chord.leader_modifier = vec!["Mod4".into()];
+        cfg.inner.keybindings.chord.leader_key = "Down".into();
+        assert_eq!(directions(&cfg), ["Right", "Up"]);
+        let mut explicit = defaults[1].clone();
+        explicit.key = "F8".into();
+        cfg.inner.keybindings.keys.push(explicit.clone());
+        assert_eq!(directions(&cfg), ["F8"]);
+        for invalid in [
+            ArgumentConfig::String("diagonal".into()),
+            ArgumentConfig::Int(1),
+        ] {
+            explicit.argument = invalid;
+            assert!(cfg.convert_key_config(&explicit).is_none());
         }
     }
 

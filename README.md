@@ -768,6 +768,7 @@ The default modifier is Alt (`Mod1`). Useful built-in bindings include:
 | Alt+H / L | Decrease / increase the master area's share by 2.5 percentage points |
 | Alt+Shift+H / L | Grow / shrink height (2.5%; preserves the former factor-key signs) |
 | Alt+J / K | Next / previous window; within-column focus in scrolling |
+| Super+Left / Right / Up / Down | [Focus a window in that direction](docs/keyboard-shortcuts.md#directional-window-focus) on the same monitor |
 | Alt+Left / Right | Focus the left / right column in scrolling (no-op in other layouts) |
 | Alt+Shift+Left / Alt+Shift+Right | Snap the focused floating window to that half of its monitor's work area |
 | Alt+Shift+Up | Toggle maximize of the focused floating window (fills the work area; press again to restore) |

@@ -1,6 +1,7 @@
 // src/core/mod.rs
 pub mod animation;
 pub mod controller;
+pub(crate) mod directional_focus;
 pub mod layout;
 pub mod master_resize;
 #[cfg(test)]

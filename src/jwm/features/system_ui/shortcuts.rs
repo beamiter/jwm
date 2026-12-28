@@ -45,6 +45,7 @@ impl ShortcutScope {
             | "toggle_spawn_placement" => Self::Layouts,
             f if f.starts_with("scrolling_") => Self::Layouts,
             "focusstack"
+            | "focus_direction"
             | "killclient"
             | "minimize"
             | "restore_preview"
@@ -191,6 +192,10 @@ impl ShortcutRow {
             "killclient" => "Close window".to_owned(),
             "zoom" => "Promote window to master".to_owned(),
             "snap_window maximize" => "Maximize or restore window".to_owned(),
+            "focus_direction left" => "Focus window to the left".to_owned(),
+            "focus_direction right" => "Focus window to the right".to_owned(),
+            "focus_direction up" => "Focus window above".to_owned(),
+            "focus_direction down" => "Focus window below".to_owned(),
             "loopview" => "Cycle workspaces".to_owned(),
             "setgaps" => "Adjust window gaps".to_owned(),
             "togglescratchpad" => "Toggle scratchpad".to_owned(),
@@ -284,6 +289,10 @@ fn aliases(action: &str) -> &'static str {
         "application_switcher previous" => "switch within an app 同一应用 上一个窗口",
         "focusmon next" => "focus monitor 下一个显示器",
         "focusmon previous" => "focus monitor 上一个显示器",
+        "focus_direction left" => "focus left 向左聚焦窗口 左侧窗口",
+        "focus_direction right" => "focus right 向右聚焦窗口 右侧窗口",
+        "focus_direction up" => "focus up 向上聚焦窗口 上方窗口",
+        "focus_direction down" => "focus down 向下聚焦窗口 下方窗口",
         "toggle_tags_overview" => "工作区 桌面 查找窗口 聚焦窗口 find window focus",
         "toggle_expose" => "窗口 总览",
         "wallpaper_picker" => "壁纸",
@@ -488,6 +497,21 @@ mod tests {
             action: action.to_string(),
             scope: ShortcutScope::for_binding(action),
         }
+    }
+
+    #[test]
+    fn directional_focus_shortcuts_are_searchable_by_direction_and_key() {
+        let rows = [
+            row("Mod4+Left", "focus_direction left"),
+            row("Mod4+Up", "focus_direction up"),
+        ];
+        assert_eq!(
+            ShortcutScope::for_binding("focus_direction"),
+            ShortcutScope::Windows
+        );
+        assert_eq!(rows[0].display().action, "Focus window to the left");
+        assert_eq!(search(&rows, "向上聚焦窗口"), vec![1]);
+        assert_eq!(search(&rows, "Super+Left"), vec![0]);
     }
 
     #[test]

@@ -152,87 +152,185 @@ impl Jwm {
         }
 
         if let Some(client_key) = self.adjacent_visible_client(direction)? {
-            self.focus(backend, Some(client_key))?;
-            self.restack(backend, self.state.sel_mon)?;
+            self.focus_navigation_target(backend, client_key)?;
+        }
+        Ok(())
+    }
 
-            // V-stack: re-arrange so new focus moves to center
-            if self.is_vstack_layout() {
-                if let Some(mk) = self.state.sel_mon {
-                    // Save each visible tiled client's current visual rect BEFORE
-                    // arrangemon overwrites client.geometry.  When the compositor
-                    // is active, resizeclient moves the real X11 window to the
-                    // target instantly, so the old geometry values that resizeclient
-                    // stores in old_x/old_y can already equal the target from a
-                    // previous identical layout pass, causing the animation to be
-                    // skipped (current_visual == target).  By snapshotting the
-                    // visual rect here we can inject the correct "from" rect.
-                    let pre_rects: HashMap<ClientKey, Rect> = {
-                        let now = Instant::now();
-                        self.tileable_clients(mk)
-                            .map(|tile| {
-                                let k = tile.key;
-                                let visual = self
-                                    .animations
-                                    .current_visual_rect(k, now)
-                                    .or_else(|| {
-                                        self.state.clients.get(k).map(|c| {
-                                            Rect::new(
-                                                c.geometry.x,
-                                                c.geometry.y,
-                                                c.geometry.w,
-                                                c.geometry.h,
-                                            )
-                                        })
+    /// Move through the current output without revealing another tag. Scrolling
+    /// has its own logical columns, including intentionally offscreen windows.
+    pub(crate) fn focus_direction(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::directional_focus::Direction;
+
+        let WMArgEnum::StringVec(names) = arg else {
+            return Err("focus_direction requires a direction".into());
+        };
+        let [name] = names.as_slice() else {
+            return Err("focus_direction requires exactly one direction".into());
+        };
+        let direction = Direction::parse(name).ok_or("invalid focus direction")?;
+        let Some(mon) = self.state.sel_mon else {
+            return Ok(());
+        };
+        if backend.compositor_session_locked()
+            || self.monitor_key_is_locked(mon)
+            || self.features.system_ui.is_active()
+            || self.features.screenshot.active
+            || self.features.overview.active
+            || self.features.expose_active
+            || self.features.peek_active
+            || self.drag_ctl.is_some()
+            || self.tab_drag.is_some()
+            || self.wallpaper_drag.is_some()
+        {
+            return Ok(());
+        }
+        if self.is_scrolling_layout() {
+            return match direction {
+                Direction::Left => self.scrolling_focus_column(backend, &WMArgEnum::Int(-1)),
+                Direction::Right => self.scrolling_focus_column(backend, &WMArgEnum::Int(1)),
+                Direction::Up => self.scrolling_focus_window(backend, &WMArgEnum::Int(-1)),
+                Direction::Down => self.scrolling_focus_window(backend, &WMArgEnum::Int(1)),
+            };
+        }
+        let Some(monitor) = self.state.monitors.get(mon) else {
+            return Ok(());
+        };
+        let Some(current) = monitor.sel else {
+            return Ok(());
+        };
+        let bounds = |key| {
+            let client = self.state.clients.get(key)?;
+            let g = &client.geometry;
+            if client.mon != Some(mon)
+                || !self.is_application_focus_eligible(key)
+                || !self.is_client_visible_on_monitor(key, mon)
+                || g.w <= 0
+                || g.h <= 0
+            {
+                return None;
+            }
+            let border = g.border_w.max(0).saturating_mul(2);
+            Some(Rect::new(
+                g.x,
+                g.y,
+                g.w.saturating_add(border),
+                g.h.saturating_add(border),
+            ))
+        };
+        let Some(origin) = bounds(current) else {
+            return Ok(());
+        };
+        if self.state.clients[current].state.is_fullscreen
+            && CONFIG.load().behavior().lock_fullscreen
+        {
+            return Ok(());
+        }
+        let g = &monitor.geometry;
+        let screen = Rect::new(g.m_x, g.m_y, g.m_w, g.m_h);
+        let candidates = self
+            .get_monitor_stack(mon)
+            .iter()
+            .copied()
+            .filter(|&key| key != current)
+            .filter_map(|key| bounds(key).map(|rect| (key, rect)));
+        if let Some(target) = direction.neighbor(screen, origin, candidates) {
+            self.focus_navigation_target(backend, target)?;
+        }
+        Ok(())
+    }
+
+    /// Stack cycling and directional focus both retarget the V-stack animation
+    /// and publish the same focus, stacking and bar updates.
+    fn focus_navigation_target(
+        &mut self,
+        backend: &mut dyn Backend,
+        client_key: ClientKey,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.focus(backend, Some(client_key))?;
+        self.restack(backend, self.state.sel_mon)?;
+
+        // V-stack: re-arrange so new focus moves to center
+        if self.is_vstack_layout() {
+            if let Some(mk) = self.state.sel_mon {
+                // Save each visible tiled client's current visual rect BEFORE
+                // arrangemon overwrites client.geometry.  When the compositor
+                // is active, resizeclient moves the real X11 window to the
+                // target instantly, so the old geometry values that resizeclient
+                // stores in old_x/old_y can already equal the target from a
+                // previous identical layout pass, causing the animation to be
+                // skipped (current_visual == target).  By snapshotting the
+                // visual rect here we can inject the correct "from" rect.
+                let pre_rects: HashMap<ClientKey, Rect> = {
+                    let now = Instant::now();
+                    self.tileable_clients(mk)
+                        .map(|tile| {
+                            let k = tile.key;
+                            let visual = self
+                                .animations
+                                .current_visual_rect(k, now)
+                                .or_else(|| {
+                                    self.state.clients.get(k).map(|c| {
+                                        Rect::new(
+                                            c.geometry.x,
+                                            c.geometry.y,
+                                            c.geometry.w,
+                                            c.geometry.h,
+                                        )
                                     })
-                                    .unwrap_or_default();
-                                (k, visual)
-                            })
-                            .collect()
-                    };
+                                })
+                                .unwrap_or_default();
+                            (k, visual)
+                        })
+                        .collect()
+                };
 
-                    self.arrangemon(backend, mk);
+                self.arrangemon(backend, mk);
 
-                    // Patch animations: always retarget changed clients from the
-                    // pre-snapshot visual rect to the new layout target so vstack
-                    // focus cycling (Alt+j/k) consistently shows move animation.
-                    for (ck, pre_rect) in &pre_rects {
-                        if let Some(client) = self.state.clients.get(*ck) {
-                            let target = Rect::new(
-                                client.geometry.x,
-                                client.geometry.y,
-                                client.geometry.w,
-                                client.geometry.h,
-                            );
-                            if *pre_rect != target {
-                                let cfg = CONFIG.load();
-                                if cfg.animation_enabled() {
-                                    let duration = cfg.animation_duration();
-                                    let easing = cfg.animation_easing();
-                                    self.animations.start(
-                                        *ck,
-                                        *pre_rect,
-                                        target,
-                                        duration,
-                                        easing,
-                                        AnimationKind::Layout,
-                                    );
-                                }
+                // Patch animations: always retarget changed clients from the
+                // pre-snapshot visual rect to the new layout target so vstack
+                // focus cycling (Alt+j/k) consistently shows move animation.
+                for (ck, pre_rect) in &pre_rects {
+                    if let Some(client) = self.state.clients.get(*ck) {
+                        let target = Rect::new(
+                            client.geometry.x,
+                            client.geometry.y,
+                            client.geometry.w,
+                            client.geometry.h,
+                        );
+                        if *pre_rect != target {
+                            let cfg = CONFIG.load();
+                            if cfg.animation_enabled() {
+                                let duration = cfg.animation_duration();
+                                let easing = cfg.animation_easing();
+                                self.animations.start(
+                                    *ck,
+                                    *pre_rect,
+                                    target,
+                                    duration,
+                                    easing,
+                                    AnimationKind::Layout,
+                                );
                             }
                         }
                     }
-
-                    let _ = self.restack(backend, Some(mk));
-                    // V-stack focus cycling rearranges sibling geometries;
-                    // focus() only emits focus flips, so broadcast here.
-                    self.broadcast_visible_window_states_on_monitor(backend, mk);
                 }
-            }
 
-            self.suppress_mouse_focus_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
-            if let Some(mk) = self.state.sel_mon {
-                self.broadcast_monitor_bar_ipc(backend, mk);
+                let _ = self.restack(backend, Some(mk));
+                // V-stack focus cycling rearranges sibling geometries;
+                // focus() only emits focus flips, so broadcast here.
+                self.broadcast_visible_window_states_on_monitor(backend, mk);
             }
+        }
+
+        self.suppress_mouse_focus_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
+        if let Some(mk) = self.state.sel_mon {
+            self.broadcast_monitor_bar_ipc(backend, mk);
         }
         Ok(())
     }
@@ -1578,6 +1676,81 @@ mod scratchpad_reveal_tests {
             jwm.get_monitor_stack(monitor),
             [second, desktop, dock, first]
         );
+    }
+
+    #[test]
+    fn directional_focus_uses_live_geometry_and_never_reveals_hidden_windows() {
+        let (mut jwm, first, second) = jwm_with_two_tiled_windows();
+        let mut backend = ScratchpadBackend::new();
+        let monitor = jwm.state.sel_mon.unwrap();
+        let shells = add_shell_focus_candidates(&mut jwm);
+        for key in shells {
+            let g = &mut jwm.state.clients[key].geometry;
+            g.x = 805;
+            g.w = 30;
+            g.h = 200;
+        }
+        jwm.state.clients[second].geometry.x = 900;
+        jwm.focus(&mut backend, Some(first)).unwrap();
+        let right = WMArgEnum::StringVec(vec!["right".into()]);
+        let original_stack = jwm.get_monitor_stack(monitor).to_vec();
+        let before = backend.focused.len();
+        for mode in 0..6 {
+            jwm.state.clients[first].state.is_fullscreen = mode == 0;
+            let candidate = &mut jwm.state.clients[second];
+            candidate.state.tags = if mode == 1 { 2 } else { 1 };
+            candidate.state.is_hidden = mode == 2;
+            candidate.state.is_swallowed = mode == 3;
+            candidate.mon = (mode != 4).then_some(monitor);
+            candidate.geometry.x = if mode == 5 { 2000 } else { 900 };
+            jwm.focus_direction(&mut backend, &right).unwrap();
+            assert_eq!(jwm.get_selected_client_key(), Some(first));
+            assert_eq!(jwm.get_monitor_stack(monitor), original_stack);
+            assert_eq!(backend.focused.len(), before);
+        }
+        let candidate = &mut jwm.state.clients[second];
+        candidate.geometry.x = 900;
+        candidate.state.is_floating = true;
+        candidate.state.is_sticky = true;
+        candidate.state.tags = 2;
+        let geometry = candidate.geometry.clone();
+        backend.fail_focus_for = Some(candidate.win);
+        assert!(jwm.focus_direction(&mut backend, &right).is_err());
+        assert_eq!(jwm.get_selected_client_key(), Some(first));
+        assert_eq!(jwm.get_monitor_stack(monitor), original_stack);
+        jwm.focus_direction(&mut backend, &right).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(second));
+        assert_eq!(jwm.state.clients[second].geometry, geometry);
+        assert_eq!(jwm.get_monitor_stack(monitor)[0], second);
+        assert!(jwm.mouse_focus_blocked());
+        let commits = backend.focused.len();
+        jwm.focus_direction(&mut backend, &right).unwrap();
+        assert_eq!(backend.focused.len(), commits, "right edge must not wrap");
+    }
+
+    #[test]
+    fn directional_focus_stays_on_the_selected_output_and_respects_its_lock() {
+        let (mut jwm, first, second) = jwm_with_two_tiled_windows();
+        let mut backend = ScratchpadBackend::new();
+        let mon = jwm.state.sel_mon.unwrap();
+        jwm.add_monitor(output(2, 1920));
+        let other = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(mon);
+        jwm.state.clients[second].geometry.x = 900;
+        jwm.state.clients[second].mon = Some(other);
+        jwm.focus(&mut backend, Some(first)).unwrap();
+        let right = WMArgEnum::StringVec(vec!["right".into()]);
+        jwm.focus_direction(&mut backend, &right).unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(mon));
+        assert_eq!(jwm.get_selected_client_key(), Some(first));
+        jwm.state.clients[second].mon = Some(mon);
+        assert!(
+            jwm.features
+                .monitor_lock
+                .lock(jwm.state.monitors[mon].num, (0, 0, 1920, 1080))
+        );
+        jwm.focus_direction(&mut backend, &right).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(first));
     }
 
     #[test]
