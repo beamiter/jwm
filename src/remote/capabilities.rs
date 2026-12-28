@@ -76,6 +76,21 @@ pub fn probe_gpu_present(render_node: &Path, display: Option<&str>) -> RemoteRes
     }
 }
 
+pub fn probe_wayland_gpu_present(
+    render_node: &Path,
+    display: Option<&str>,
+) -> RemoteResult<String> {
+    #[cfg(all(feature = "remote-wayland", feature = "remote-h264"))]
+    {
+        super::wayland_viewer::WaylandViewer::probe_gpu_present(render_node, display)
+    }
+    #[cfg(not(all(feature = "remote-wayland", feature = "remote-h264")))]
+    {
+        let _ = (render_node, display);
+        Err("Wayland GPU rendering probe requires remote-wayland and remote-h264".into())
+    }
+}
+
 pub fn probe_gpu_encode(render_node: &Path) -> RemoteResult<String> {
     #[cfg(feature = "remote-h264")]
     {

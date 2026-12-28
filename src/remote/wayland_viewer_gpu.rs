@@ -5,7 +5,7 @@ use crate::remote::{
     RemoteResult,
     frame::{DamageRegions, FrameInfo},
     gpu_import::XRGB8888,
-    gpu_present::{Renderer, RgbBuffer, same_drm_device},
+    gpu_present::{self, Renderer, RgbBuffer, same_drm_device},
     telemetry::{NativeStage, NativeStageTimes},
 };
 use ffmpeg_next::frame::Video;
@@ -13,10 +13,11 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::{
     fs::File,
     os::fd::{AsFd, OwnedFd},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
+    path::Path,
     time::{Duration, Instant},
 };
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, protocol::wl_registry};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_feedback_v1::{self as feedback, ZwpLinuxDmabufFeedbackV1},
@@ -160,11 +161,20 @@ impl State {
     }
 }
 
-impl WaylandViewer {
+// Both normal presentation and the off-screen doctor must get a real
+// asynchronous import result. No wl_surface or xdg role is needed for this.
+struct Importer<'a> {
+    registry: &'a wl_registry::WlRegistry,
+    conn: &'a Connection,
+    queue: &'a mut EventQueue<ViewerState>,
+    state: &'a mut ViewerState,
+}
+
+impl Importer<'_> {
     fn wait_gpu(&mut self, ready: impl Fn(&State) -> bool) -> RemoteResult<()> {
         let deadline = Instant::now() + IPC_LIMIT;
         loop {
-            self.pump()?;
+            self.state.pump(self.conn, self.queue)?;
             if self.state.closed {
                 return Err("Wayland viewer closed during DMA-BUF setup".into());
             }
@@ -175,9 +185,8 @@ impl WaylandViewer {
             if remaining.is_zero() {
                 return Err("Wayland DMA-BUF request timed out".into());
             }
-            self.prepare_wait()?;
             let mut flags = PollFlags::POLLIN;
-            if self.write_pending.get() {
+            if super::flush_pending(self.conn)? {
                 flags |= PollFlags::POLLOUT;
             }
             let mut fds = [PollFd::new(self.conn.as_fd(), flags)];
@@ -241,6 +250,42 @@ impl WaylandViewer {
             .and_then(Result::ok)
             .ok_or_else(|| "Wayland compositor rejected the native video buffer".into())
     }
+}
+
+impl WaylandViewer {
+    pub(in crate::remote) fn probe_gpu_present(
+        render_node: &Path,
+        display: Option<&str>,
+    ) -> RemoteResult<String> {
+        let node = gpu_present::wayland_device(render_node)?;
+        let device = node.metadata()?.rdev();
+        let stream = jwm_ipc_transport::connect(&super::socket_path(display)?, super::TIMEOUT)?;
+        let mut client = super::Unmapped::open(stream, 1, 1, Instant::now() + super::TIMEOUT)?;
+        let mut importer = Importer {
+            registry: &client.registry,
+            conn: &client.conn,
+            queue: &mut client.queue,
+            state: &mut client.state,
+        };
+        importer.gpu_capability(device)?;
+        let rgb = gpu_present::wayland_probe_buffer(&node)?;
+        let (w, h) = rgb.dimensions();
+        drop(importer.import_gpu_buffer(&rgb, device)?);
+        client.conn.flush()?;
+        Ok(format!(
+            "VA-API NV12 rendered with GLES on {} (251x247 crop scaled to {w}x{h}, four CPU reference colors matched), Wayland compositor accepted XRGB8888 DMA-BUF (off-screen import only)",
+            node.display(),
+        ))
+    }
+
+    fn importer(&mut self) -> Importer<'_> {
+        Importer {
+            registry: &self.registry,
+            conn: &self.conn,
+            queue: &mut self.queue,
+            state: &mut self.state,
+        }
+    }
 
     pub(in crate::remote) fn draw_native(
         &mut self,
@@ -258,7 +303,7 @@ impl WaylandViewer {
         if !self.state.is_view_only_session() && self.state.desktop.is_none() {
             return Err("Wayland DMA-BUF video requires a view-only session".into());
         }
-        self.gpu_capability(device)?;
+        self.importer().gpu_capability(device)?;
         let scope = (info.source_epoch, info.geometry_epoch);
         self.prepare_draw_scope(scope)?;
         let encoded = (
@@ -318,7 +363,7 @@ impl WaylandViewer {
                 let _timer = timings
                     .as_deref_mut()
                     .map(|timings| timings.start(NativeStage::WaylandDmabufImport));
-                self.import_gpu_buffer(&rgb, device)?
+                self.importer().import_gpu_buffer(&rgb, device)?
             };
             if stamp != (self.state.role_id, self.state.generation)
                 || (self.state.gpu.reuse_rgb && self.state.gpu.backing_scope != Some(backing_scope))

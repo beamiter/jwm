@@ -4,7 +4,7 @@
 
 On a verified Intel X11 combination, H.264 VA-API frames can now reach the
 viewer window through EGL and DRI3. Use the X11 viewer's render node with
-`jwm-remote doctor --probe-gpu-present /dev/dri/renderD128`, then opt into
+`jwm-remote doctor --viewer-backend x11 --probe-gpu-present /dev/dri/renderD128`, then opt into
 `JWM_REMOTE_GPU_PRESENT=/dev/dri/renderD128` for the actual session. See the
 [configuration and fallback behavior](remote-control.md#experimental-scheduling-controls).
 
@@ -67,8 +67,20 @@ can hardware decode H.264 and use SHM or opt-in DMA-BUF presentation.
 
 ## Native Wayland viewer path
 
-The view-only H.264 viewer can use its compositor's DRM render node via
-`JWM_REMOTE_GPU_PRESENT`. With matching `linux-dmabuf` feedback, a GLES pass
+Run `jwm-remote doctor --viewer-backend wayland-desktop --probe-gpu-present /dev/dri/renderD128`
+with `remote-wayland` and `remote-h264` to check the viewer's local device.
+The scoped viewer accepts the same probe with `--viewer-backend wayland`.
+Use `--viewer-wayland-display SOCKET` to select a different compositor.
+The probe decodes a synthetic H.264 frame, crops it to 251×247, scales to
+502×494 and samples four colors from the exported RGB target after the GLES
+fence. Success also requires the compositor to create a buffer asynchronously.
+It never creates a surface. The first live frame still needs presentation
+feedback. Run `scripts/test-remote-wayland-cli.sh --gpu-doctor /dev/dri/renderD128`
+to cover both viewer modes, missing feedback, device mismatch and rejection.
+
+The desktop viewer and the scoped view-only H.264 viewer can use the
+compositor's DRM render node via `JWM_REMOTE_GPU_PRESENT`. With matching
+`linux-dmabuf` feedback, a GLES pass
 samples VA-API NV12 and writes an immutable XRGB8888 DMA-BUF for the current
 window size and scale. The viewer keeps up to two imported buffers in flight.
 Buffer release retires storage and presentation feedback gates the ACK. A

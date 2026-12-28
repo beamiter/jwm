@@ -461,19 +461,7 @@ impl Renderer {
             for (index, image) in [y.handle, uv.handle, rgb.handle].into_iter().enumerate() {
                 drawing.attach(index, image, self.target_texture)?;
             }
-            let framebuffer = gl.create_framebuffer()?;
-            drawing.framebuffer = Some(framebuffer);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                drawing.textures[2],
-                0,
-            );
-            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                return Err("imported XRGB8888 storage is not renderable".into());
-            }
+            drawing.bind_output()?;
             if content != (0, 0, size.0, size.1) {
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
@@ -758,6 +746,27 @@ impl<'a> DrawObjects<'a> {
         }
     }
 
+    // Texture two must be the RGB target in the current context.
+    unsafe fn bind_output(&mut self) -> RemoteResult<()> {
+        let gl = self.gl;
+        unsafe {
+            let framebuffer = gl.create_framebuffer()?;
+            self.framebuffer = Some(framebuffer);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                self.textures[2],
+                0,
+            );
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                return Err("imported XRGB8888 storage is not renderable".into());
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn attach(
         &mut self,
         index: usize,
@@ -889,6 +898,19 @@ unsafe fn create_program(gl: &glow::Context) -> RemoteResult<glow::Program> {
     }
 }
 
+#[cfg(feature = "remote-wayland")]
+pub(super) fn wayland_device(path: &Path) -> RemoteResult<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.metadata()?.file_type().is_char_device()
+        || !path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"renderD"))
+    {
+        return Err("Wayland GPU presentation requires a DRM render node".into());
+    }
+    Ok(path)
+}
+
 pub(super) fn select_device(
     conn: &RustConnection,
     root: Window,
@@ -987,6 +1009,37 @@ impl RgbBuffer {
     }
 }
 
+fn verify_probe_colors(
+    backend: &str,
+    cpu: &[u8],
+    mut sample: impl FnMut(i16, i16) -> RemoteResult<[u8; 3]>,
+) -> RemoteResult<()> {
+    let mut verified = Vec::new();
+    for (x, y) in [(16, 16), (233, 16), (16, 231), (233, 231)] {
+        let actual = sample(x, y)?;
+        let offset = (y as usize * 256 + x as usize) * 3;
+        let expected = cpu
+            .get(offset..offset + 3)
+            .ok_or("short RGB probe reference")?;
+        if actual
+            .iter()
+            .zip(expected)
+            .any(|(gpu, cpu)| gpu.abs_diff(*cpu) > 4)
+        {
+            return Err(format!(
+                "{backend} GPU probe at ({x},{y}): RGB {actual:?} differs from CPU reference {expected:?}",
+            ).into());
+        }
+        if verified.contains(&actual) {
+            return Err(
+                "the native rendering probe did not distinguish the four test colors".into(),
+            );
+        }
+        verified.push(actual);
+    }
+    Ok(())
+}
+
 pub(super) fn probe(render_node: &Path, display: Option<&str>) -> RemoteResult<String> {
     let (conn, root) = super::x11_viewer::open_root(display)?;
     let node = select_device(&conn, root, render_node)?;
@@ -995,37 +1048,15 @@ pub(super) fn probe(render_node: &Path, display: Option<&str>) -> RemoteResult<S
     let cpu = super::h264::vaapi_probe_rgb(&node_name, PROBE_SOURCE)?;
     super::h264::with_vaapi_probe_surface(&node_name, PROBE_SOURCE, |frame| {
         let pixmap = renderer.render(frame, PROBE_SIZE)?.import(&conn, root)?;
-        let result = (|| -> RemoteResult<()> {
-            let mut verified = Vec::new();
-            for (x, y) in [(16, 16), (233, 16), (16, 231), (233, 231)] {
-                let image = conn
-                    .get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, 1, 1, u32::MAX)?
-                    .reply()?;
-                let [blue, green, red, _] = image.data.as_slice() else {
-                    return Err("unexpected X11 pixel layout in native rendering probe".into());
-                };
-                let actual = [*red, *green, *blue];
-                let offset = (y as usize * 256 + x as usize) * 3;
-                let expected = &cpu[offset..offset + 3];
-                if actual
-                    .iter()
-                    .zip(expected)
-                    .any(|(gpu, cpu)| gpu.abs_diff(*cpu) > 4)
-                {
-                    return Err(format!(
-                        "X11 GPU probe at ({x},{y}): RGB {actual:?} differs from CPU reference {expected:?}",
-                    ).into());
-                }
-                if verified.contains(&actual) {
-                    return Err(
-                        "the native rendering probe did not distinguish the four test colors"
-                            .into(),
-                    );
-                }
-                verified.push(actual);
-            }
-            Ok(())
-        })();
+        let result = verify_probe_colors("X11", &cpu, |x, y| {
+            let image = conn
+                .get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, 1, 1, u32::MAX)?
+                .reply()?;
+            let [blue, green, red, _] = image.data.as_slice() else {
+                return Err("unexpected X11 pixel layout in native rendering probe".into());
+            };
+            Ok([*red, *green, *blue])
+        });
         conn.free_pixmap(pixmap)?.check()?;
         result
     })?;
@@ -1033,6 +1064,51 @@ pub(super) fn probe(render_node: &Path, display: Option<&str>) -> RemoteResult<S
         "VA-API NV12 rendered with GLES to an X11 DRI3 pixmap on {} (251x247 crop, four CPU reference colors matched)",
         node.display(),
     ))
+}
+
+// Read only the synthetic target, after the same GLES fence as a live viewer.
+// A fresh import checks the exported layout without adding any readback to
+// ordinary video frames or asking the compositor for desktop pixels.
+#[cfg(feature = "remote-wayland")]
+pub(super) fn wayland_probe_buffer(node: &Path) -> RemoteResult<RgbBuffer> {
+    let name = CString::new(node.as_os_str().as_bytes())?;
+    let mut renderer = Renderer::new(node)?;
+    let cpu = super::h264::vaapi_probe_rgb(&name, PROBE_SOURCE)?;
+    let size = (PROBE_SIZE.0 * 2, PROBE_SIZE.1 * 2);
+    let target = super::h264::with_vaapi_probe_surface(&name, PROBE_SOURCE, |frame| {
+        renderer.render_to(frame, PROBE_SIZE, size, (0, 0, size.0, size.1), None, None)
+    })?;
+    let _current = renderer.egl.activate()?;
+    let attributes = rgb_attributes(
+        target.fd.as_raw_fd(),
+        target.stride,
+        size,
+        renderer.egl.display.modifiers,
+    )?;
+    let rgb = renderer.egl.display.import(&attributes)?;
+    let gl = &renderer.gl;
+    unsafe {
+        let mut drawing = DrawObjects::new(gl);
+        drawing.attach(2, rgb.handle, renderer.target_texture)?;
+        drawing.bind_output()?;
+        verify_probe_colors("Wayland", &cpu, |x, y| {
+            let mut pixel = [0; 4];
+            gl.read_pixels(
+                i32::from(x) * 2,
+                i32::from(y) * 2,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+            if gl.get_error() != glow::NO_ERROR {
+                return Err("GLES could not read the Wayland probe target".into());
+            }
+            Ok([pixel[0], pixel[1], pixel[2]])
+        })?;
+    }
+    Ok(target)
 }
 
 #[cfg(all(test, feature = "backend-wayland-udev"))]

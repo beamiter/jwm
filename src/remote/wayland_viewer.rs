@@ -572,6 +572,36 @@ impl State {
         }
     }
 
+    fn pump(&mut self, conn: &Connection, queue: &mut EventQueue<Self>) -> RemoteResult<bool> {
+        let pumped = pump_connection(conn, queue, self);
+        #[cfg(all(test, feature = "backend-wayland-udev"))]
+        if pumped.is_err() || self.closed {
+            self.popup_live.end();
+        }
+        let work = pumped?;
+        self.control_collect();
+        #[cfg(all(test, feature = "backend-wayland-udev"))]
+        CONTROL_SCROLL_OBSERVER.with(|slot| {
+            if let Some(observer) = slot.borrow().as_ref() {
+                observer.store(
+                    self.pointer.scroll_frames_observed,
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        });
+        if self.pending.as_ref().is_some_and(|p| p.presented) {
+            self.pending = None;
+        }
+        // Released storage remains allocated and charged until reused or safely
+        // replaced. Presentation alone never makes its bytes writable.
+        if self.storage_blocked() {
+            self.blocked_since.get_or_insert_with(Instant::now);
+        } else {
+            self.blocked_since = None;
+        }
+        Ok(work)
+    }
+
     fn check(&mut self) -> RemoteResult<()> {
         if let Some(d) = &self.desktop {
             d.check()?;
@@ -844,6 +874,48 @@ impl ViewerSurface {
     }
 }
 
+// Discover the actual viewer globals before allocating a window. The GPU
+// doctor stops here and uses only linux-dmabuf feedback and buffer creation.
+struct Unmapped {
+    registry: wl_registry::WlRegistry,
+    conn: Connection,
+    queue: EventQueue<State>,
+    state: State,
+}
+
+impl Unmapped {
+    fn open(stream: UnixStream, width: u16, height: u16, deadline: Instant) -> RemoteResult<Self> {
+        stream.set_nonblocking(true)?;
+        let conn = Connection::from_socket(stream)?;
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let mut state = State::new(width, height);
+        // Bounded nonblocking pumping instead of an unbounded roundtrip.
+        while state.compositor.is_none()
+            || state.shm.is_none()
+            || state.wm.is_none()
+            || state.presentation.is_none()
+            || !state.xrgb
+        {
+            pump_connection(&conn, &mut queue, &mut state)?;
+            if Instant::now() >= deadline {
+                return Err(
+                    "Wayland viewer requires compositor, XRGB SHM, xdg-shell and wp_presentation"
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Self {
+            registry,
+            conn,
+            queue,
+            state,
+        })
+    }
+}
+
 pub(super) struct WaylandViewer {
     #[cfg(all(test, feature = "backend-wayland-udev"))]
     popup_presentation: popup_presentation::Bridge,
@@ -897,29 +969,14 @@ impl WaylandViewer {
         if title.len() > 1024 || title.as_bytes().contains(&0) {
             return Err("invalid Wayland viewer title".into());
         }
-        stream.set_nonblocking(true)?;
-        let conn = Connection::from_socket(stream)?;
-        let mut queue = conn.new_event_queue();
-        let qh = queue.handle();
-        let registry = conn.display().get_registry(&qh, ());
-        let mut state = State::new(width, height);
         let deadline = Instant::now() + TIMEOUT;
-        // Bounded nonblocking pumping instead of an unbounded roundtrip.
-        while state.compositor.is_none()
-            || state.shm.is_none()
-            || state.wm.is_none()
-            || state.presentation.is_none()
-            || !state.xrgb
-        {
-            pump_connection(&conn, &mut queue, &mut state)?;
-            if Instant::now() >= deadline {
-                return Err(
-                    "Wayland viewer requires compositor, XRGB SHM, xdg-shell and wp_presentation"
-                        .into(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let Unmapped {
+            registry,
+            conn,
+            mut queue,
+            mut state,
+        } = Unmapped::open(stream, width, height, deadline)?;
+        let qh = queue.handle();
         let role = ViewerSurface::create(&state, &qh, title);
         while !state.configured {
             pump_connection(&conn, &mut queue, &mut state)?;
@@ -951,33 +1008,7 @@ impl WaylandViewer {
         })
     }
     fn pump(&mut self) -> RemoteResult<bool> {
-        let pumped = pump_connection(&self.conn, &mut self.queue, &mut self.state);
-        #[cfg(all(test, feature = "backend-wayland-udev"))]
-        if pumped.is_err() || self.state.closed {
-            self.state.popup_live.end();
-        }
-        let work = pumped?;
-        self.state.control_collect();
-        #[cfg(all(test, feature = "backend-wayland-udev"))]
-        CONTROL_SCROLL_OBSERVER.with(|slot| {
-            if let Some(observer) = slot.borrow().as_ref() {
-                observer.store(
-                    self.state.pointer.scroll_frames_observed,
-                    std::sync::atomic::Ordering::Release,
-                );
-            }
-        });
-        if self.state.pending.as_ref().is_some_and(|p| p.presented) {
-            self.state.pending = None;
-        }
-        // Released storage remains allocated and charged until reused or safely
-        // replaced. Presentation alone never makes its bytes writable.
-        if self.state.storage_blocked() {
-            self.state.blocked_since.get_or_insert_with(Instant::now);
-        } else {
-            self.state.blocked_since = None;
-        }
-        Ok(work)
+        self.state.pump(&self.conn, &mut self.queue)
     }
     pub(super) fn enable_view_only_session(&mut self) {
         self.state.view_only_session = true;
@@ -1899,13 +1930,7 @@ impl WaylandViewer {
         Ok(sequences)
     }
     pub(super) fn prepare_wait(&self) -> RemoteResult<()> {
-        match self.conn.flush() {
-            Ok(()) => self.write_pending.set(false),
-            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.write_pending.set(true)
-            }
-            Err(e) => return Err(e.into()),
-        }
+        self.write_pending.set(flush_pending(&self.conn)?);
         Ok(())
     }
     pub(super) fn has_pending_events(&mut self) -> RemoteResult<bool> {
@@ -2122,6 +2147,14 @@ fn pointer_title_status_changed(cached: &mut Option<&'static str>, status: &'sta
     true
 }
 
+fn flush_pending(conn: &Connection) -> RemoteResult<bool> {
+    match conn.flush() {
+        Ok(()) => Ok(false),
+        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn pump_connection(
     conn: &Connection,
     queue: &mut EventQueue<State>,
@@ -2135,11 +2168,7 @@ fn pump_connection(
     let Some(guard) = backend.prepare_read() else {
         return Ok(true);
     };
-    let needs_write = match backend.flush() {
-        Ok(()) => false,
-        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => true,
-        Err(e) => return Err(e.into()),
-    };
+    let needs_write = flush_pending(conn)?;
     let mut flags = PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP;
     if needs_write {
         flags |= PollFlags::POLLOUT;

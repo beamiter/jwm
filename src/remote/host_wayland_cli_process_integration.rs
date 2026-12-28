@@ -112,6 +112,23 @@ pub(super) fn cli(binary: &Path, root: &Path) -> ProcessCommand {
         .env("XDG_CONFIG_HOME", root);
     command
 }
+fn generate_key(binary: &Path, directory: &PrivateDir) -> PathBuf {
+    let key = directory.0.join("session.key");
+    assert!(
+        cli(binary, &directory.0)
+            .args(["keygen", "--output"])
+            .arg(&key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success(),
+        "actual CLI keygen failed (key contents never logged)"
+    );
+    key
+}
+
 pub(super) fn accept(listener: &UnixListener, server: &mut Server) {
     loop {
         match listener.accept() {
@@ -276,19 +293,7 @@ impl CliFixture {
         let (target_pointer, target_keyboard) = bind_inputs(&mut native, &mut target, 7);
         focus(&mut native, &target);
         target.client.events();
-        let key = directory.0.join("session.key");
-        assert!(
-            cli(&binary, &directory.0)
-                .args(["keygen", "--output"])
-                .arg(&key)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success(),
-            "actual CLI keygen failed (key contents never logged)"
-        );
+        let key = generate_key(&binary, &directory);
         let mut command = cli(&binary, &directory.0);
         command
             .args([

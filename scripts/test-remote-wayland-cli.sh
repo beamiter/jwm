@@ -34,9 +34,11 @@ case "${1-}" in
     [[ "$JWM_REMOTE_BLENDER_BIN" = /* && -x "$JWM_REMOTE_BLENDER_BIN" ]]
     export JWM_REMOTE_BLENDER_BIN
     ;;
-  --gpu-capture|--gpu-desktop)
+  --gpu-capture|--gpu-desktop|--gpu-doctor)
     [[ "$#" -eq 2 && "$2" = /* && -c "$2" ]]
-    if [[ "$1" == --gpu-desktop ]]; then
+    if [[ "$1" == --gpu-doctor ]]; then
+      test_filter=native_cli_wayland_gpu_doctor_checks_import_without_mapping
+    elif [[ "$1" == --gpu-desktop ]]; then
       test_filter=native_cli_desktop_gpu_capture_and_fresh_shm_fallback
     else
       test_filter=native_cli_wayland_gpu_capture_encodes_and_falls_back_on_same_source
@@ -57,7 +59,7 @@ case "${1-}" in
     export JWM_TEST_WAYLAND_GPU_CAPTURE_NODE="$2"
     ;;
   '') [[ "$#" -eq 0 ]] ;;
-  *) echo 'Usage: test-remote-wayland-cli.sh [--gedit|--firefox|--blender|--gpu-capture RENDER_NODE|--gpu-desktop RENDER_NODE|--gpu-viewer RENDER_NODE|--gpu-viewer-4k RENDER_NODE]' >&2; exit 2 ;;
+  *) echo 'Usage: test-remote-wayland-cli.sh [--gedit|--firefox|--blender|--gpu-capture RENDER_NODE|--gpu-desktop RENDER_NODE|--gpu-doctor RENDER_NODE|--gpu-viewer RENDER_NODE|--gpu-viewer-4k RENDER_NODE]' >&2; exit 2 ;;
 esac
 run_root="$(mktemp -d -t jwm-cli-acceptance.XXXXXXXX)"
 chmod 700 "$run_root"

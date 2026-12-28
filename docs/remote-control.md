@@ -1237,8 +1237,13 @@ the peer's capabilities and the active capture, codec and input paths.
 
 With a hardware build, `doctor --probe-gpu-import /dev/dri/renderD128` decodes an
 H.264 fixture on the selected VA-API device and tries to import its NV12
-DMA-BUF layers into EGL on that device. Live X11 H.264 viewers can also opt in
-to compatible native presentation as described below.
+DMA-BUF layers into EGL on that device. To test the active viewer path, use
+`doctor --probe-gpu-present /dev/dri/renderD128`. As with `connect`, select
+`--viewer-backend x11` for X11 DRI3 or `--viewer-backend wayland-desktop`
+for a native desktop viewer. On Wayland this checks same-device feedback,
+scales the synthetic picture, verifies four colors after the GPU fence and
+requests a real DMA-BUF import. It creates no window and captures no desktop
+pixels. Check `--stats-json` during a session to verify actual presentation.
 [EGL DMA-BUF import specification](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import.txt)
 
 ### Capture and viewer capabilities
@@ -3240,7 +3245,7 @@ includes the time to consume its event.
   screen for native H.264 presentation. The current path supports VA-API
   NV12 with separate R8 and GR88 planes. It samples them in GLES, renders into
   a linear XRGB8888 DMA-BUF and imports the result as an X11 DRI3 pixmap.
-  Use `jwm-remote doctor --probe-gpu-present /dev/dri/renderD128` on that
+  Use `jwm-remote doctor --viewer-backend x11 --probe-gpu-present /dev/dri/renderD128` on that
   viewer display to check the device, render a cropped test picture and
   compare its colors. On mixed Intel/NVIDIA X11 setups where the normal
   scaling policy disables XRender, choose `--scaling gpu` explicitly when

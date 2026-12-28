@@ -13,7 +13,7 @@ use crate::remote::{
 };
 use ffmpeg_next::frame::Video;
 #[cfg(feature = "remote-wayland")]
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::{
     ffi::CString,
     io,
@@ -271,14 +271,7 @@ impl Presenter {
 
     #[cfg(feature = "remote-wayland")]
     fn open_wayland(path: &Path, stats_json: bool) -> RemoteResult<Self> {
-        let path = path.canonicalize()?;
-        if !path.metadata()?.file_type().is_char_device()
-            || !path
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"renderD"))
-        {
-            return Err("Wayland GPU presentation requires a DRM render node".into());
-        }
+        let path = gpu_present::wayland_device(path)?;
         let mut presenter = Self::open(&path, ViewerBackend::Wayland)?;
         presenter.measure_wayland_stages = stats_json;
         Ok(presenter)

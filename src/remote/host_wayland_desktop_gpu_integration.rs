@@ -227,3 +227,105 @@ fn run(failure: Failure) {
             .success()
     );
 }
+
+#[test]
+#[ignore = "requires a selected render node, VA-API decoder and the actual CLI"]
+fn native_cli_wayland_gpu_doctor_checks_import_without_mapping() {
+    use std::os::unix::fs::MetadataExt;
+    let binary = cli_binary();
+    let directory = PrivateDir::new();
+    let key = generate_key(&binary, &directory);
+    let path = PathBuf::from(
+        std::env::var_os("JWM_TEST_WAYLAND_GPU_CAPTURE_NODE").expect("GPU render node required"),
+    );
+    let gl = HeadlessSmithayGles::on_render_node(&path).expect("GLES on selected render node");
+    let device = path.metadata().unwrap().rdev();
+    let listener = UnixListener::bind(directory.0.join("doctor.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let check = |backend: &str, advertised: Option<u64>, reject: bool, error: Option<&str>| {
+        let mut server = Server::new();
+        register_test_presentation(&mut server);
+        if let Some(device) = advertised {
+            server.state.ensure_dmabuf_global_with_feedback(
+                &server.display.handle(),
+                gl.renderer
+                    .egl_context()
+                    .dmabuf_render_formats()
+                    .iter()
+                    .copied(),
+                [],
+                device,
+            );
+        }
+        server.state.reject_test_dmabuf_import = reject;
+        let mut command = cli(&binary, &directory.0);
+        command
+            .args([
+                "doctor",
+                "--viewer-backend",
+                backend,
+                "--viewer-wayland-display",
+                "doctor.sock",
+                "--key-file",
+            ])
+            .arg(&key)
+            .arg("--probe-gpu-present")
+            .arg(&path);
+        let output = directory.0.join("gpu-doctor.out");
+        let mut doctor =
+            Process::spawn_with_stdout(&mut command, File::create(&output).unwrap().into());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !doctor.exited() {
+            accept(&listener, &mut server);
+            server.roundtrip();
+            assert!(server.state.toplevels.is_empty());
+            assert!(server.state.surface_to_window.is_empty());
+            assert!(
+                Instant::now() < deadline,
+                "GPU doctor timed out: {}",
+                doctor.text()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let status = doctor.status.unwrap();
+        doctor.reader.take().unwrap().join().unwrap();
+        let summary = std::fs::read_to_string(&output).unwrap();
+        assert!(summary.contains(&format!("selected viewer: {backend}")));
+        if let Some(expected) = error {
+            assert!(!status.success(), "{summary}");
+            assert!(doctor.text().contains(expected), "{}", doctor.text());
+            assert!(!summary.contains("GPU present:"));
+        } else {
+            assert!(status.success(), "{}", doctor.text());
+            assert!(
+                summary
+                    .contains("251x247 crop scaled to 502x494, four CPU reference colors matched")
+            );
+            assert!(
+                summary.contains(
+                    "Wayland compositor accepted XRGB8888 DMA-BUF (off-screen import only)"
+                )
+            );
+        }
+    };
+    check(
+        "wayland-desktop",
+        None,
+        false,
+        Some("no Wayland DMA-BUF v4 global"),
+    );
+    check(
+        "wayland-desktop",
+        Some(0),
+        false,
+        Some("lacks same-device linear XRGB8888"),
+    );
+    check(
+        "wayland-desktop",
+        Some(device),
+        true,
+        Some("rejected the native video buffer"),
+    );
+    check("wayland-desktop", Some(device), false, None);
+    check("wayland", Some(device), false, None);
+}

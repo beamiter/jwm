@@ -120,7 +120,7 @@ struct DoctorProbeArgs {
     /// Test VA-API NV12 export and EGL import on one local DRM render node.
     #[arg(long, value_name = "RENDER_NODE")]
     probe_gpu_import: Option<PathBuf>,
-    /// Verify VA-API NV12 sampling, the GPU fence and an X11 DRI3 pixmap.
+    /// Verify VA-API sampling, the GPU fence and X11 DRI3 or Wayland DMA-BUF import.
     #[arg(long, value_name = "RENDER_NODE")]
     probe_gpu_present: Option<PathBuf>,
     /// Test same-device NV12 DMA-BUF import into the VA-API H.264 encoder.
@@ -1897,11 +1897,6 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
             viewer_wayland_display: None,
             display: None,
             relay_check: None,
-            probes:
-                DoctorProbeArgs {
-                    probe_gpu_present: None,
-                    ..
-                },
             ..
         } => viewer_backend,
         _ => return,
@@ -2449,7 +2444,12 @@ fn run_doctor(
                     let exists = path
                         .metadata()
                         .is_ok_and(|info| info.file_type().is_socket());
-                    println!("Wayland socket: {path:?}; exists={exists} (not opened)");
+                    let check = if probes.probe_gpu_present.is_some() {
+                        "off-screen GPU import requested"
+                    } else {
+                        "metadata only"
+                    };
+                    println!("Wayland socket: {path:?}; exists={exists} ({check})");
                     if backend == ViewerBackend::WaylandDesktop {
                         println!(
                             "Native Wayland desktop viewer: keyboard, mouse, display switching and optional clipboard"
@@ -2516,13 +2516,13 @@ fn run_doctor(
         }
     }
     if let Some(node) = probes.probe_gpu_present {
-        if backend != ViewerBackend::X11 {
-            return Err(profile_error("--probe-gpu-present requires the X11 viewer").into());
-        }
-        println!(
-            "GPU present: {}",
-            capabilities::probe_gpu_present(&node, display.as_deref())?
-        );
+        let summary = match backend {
+            ViewerBackend::X11 => capabilities::probe_gpu_present(&node, display.as_deref())?,
+            ViewerBackend::Wayland | ViewerBackend::WaylandDesktop => {
+                capabilities::probe_wayland_gpu_present(&node, wayland_display.as_deref())?
+            }
+        };
+        println!("GPU present: {summary}");
     }
     if let Some(node) = probes.probe_gpu_encode {
         println!(
@@ -3118,6 +3118,7 @@ mod tests {
             parse(&["ssh", "host", "--scaling", "cpu"]),
             parse(&["ssh", "host", "--view-only"]),
             parse(&["doctor"]),
+            parse(&["doctor", "--probe-gpu-present", "/dev/dri/renderD128"]),
         ] {
             prefer_session_viewer(&mut command, || false);
             prefer_session_viewer(&mut command, || true);
@@ -3157,7 +3158,20 @@ mod tests {
                 "--viewer-wayland-display",
                 "wayland-owned",
             ]),
-            parse(&["doctor", "--probe-gpu-present", "/dev/dri/renderD128"]),
+            parse(&[
+                "doctor",
+                "--display",
+                ":7",
+                "--probe-gpu-present",
+                "/dev/dri/renderD128",
+            ]),
+            parse(&[
+                "doctor",
+                "--viewer-backend",
+                "x11",
+                "--probe-gpu-present",
+                "/dev/dri/renderD128",
+            ]),
             parse(&["doctor", "--viewer-backend", "x11"]),
             parse(&["host", "--once"]),
         ] {

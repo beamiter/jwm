@@ -177,6 +177,17 @@ Wayland 被控端需确认 **Send files by drag**，也可确认 **Send and rece
 协商硬件视频。只想启用 H.264 时，被控端加 `--allow-h264`。需要固定使用
 JPEG 时，控制端加 `--jpeg`。
 
+连接前可以在控制端检查本机的硬件解码、缩放和合成器导入能力。
+
+```sh
+jwm-remote doctor --viewer-backend wayland-desktop --probe-gpu-present /dev/dri/renderD128
+```
+
+自检使用合成测试图，放大两倍后对比四处像素的颜色，并等待合成器确认接收
+DMA-BUF。它不会创建窗口或读取桌面。需要指定套接字时加
+`--viewer-wayland-display 名称`。单窗口查看器可用 `--viewer-backend wayland`。
+实际显示结果仍以连接后的呈现统计为准。
+
 如果只共享一块完整屏幕，且逻辑尺寸和采集尺寸相同，可以让被控端直接把
 GPU 缓冲区交给 VA-API 编码。以下示例沿用前文的回环连接。把 `DP-1` 和
 两边的渲染节点分别换成各自机器上 JWM 实际使用的设备。
