@@ -173,6 +173,19 @@ def run_case(binary, backend, work, children):
     wait(lambda: not panel() and selected() == b, "cancel empty switcher search")
     require(len(tabs()) == 4, "search edit closed a window")
 
+    # With Alt still held, undo a word that removed all matches. Either
+    # redo key should restore zero results and leave focus alone on release.
+    name = next(w["name"] for w in query("get_windows") if w["id"] == d)
+    for revision, target in [(("ctrl+z", "ctrl+y"), b),
+                             (("ctrl+z", "ctrl+shift+z"), b), (("ctrl+z",), d)]:
+        xdo("keydown", "Alt_L", "key", "Tab")
+        wait(lambda: panel() == "window_switcher", "switcher search history")
+        xdo("key", "--delay", 35, *name.lower(), "space", "z", "z", "z", *revision)
+        require(panel() == "window_switcher" and selected() == b,
+                "releasing Ctrl committed the switcher")
+        xdo("keyup", "Alt_L")
+        wait(lambda: not panel() and selected() == target, f"switcher release after {revision}")
+
     # The two reports share a title and class. The newest work instance
     # also says "report" in its instance, but not in its title.
     for instance, title in [("workbox", "Sales Report"), ("personal", "Sales Report"),

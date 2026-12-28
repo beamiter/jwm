@@ -141,8 +141,18 @@ impl QueryHistory {
         Arc::make_mut(self.0.get_or_insert_with(Default::default))
     }
 
-    pub(super) fn push(&mut self, query: &mut String, ch: char) -> bool {
+    pub(in crate::jwm::features) fn push(&mut self, query: &mut String, ch: char) -> bool {
         self.push_at(query, ch, Instant::now())
+    }
+
+    pub(in crate::jwm::features) fn can_undo(&self) -> bool {
+        self.0.as_ref().is_some_and(|log| log.cursor > 0)
+    }
+
+    pub(in crate::jwm::features) fn can_redo(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|log| log.cursor < log.entries.len())
     }
 
     fn cursor(&self, query: &str) -> Cursor {
@@ -259,15 +269,15 @@ impl QueryHistory {
         true
     }
 
-    pub(super) fn backspace(&mut self, query: &mut String) -> bool {
+    pub(in crate::jwm::features) fn backspace(&mut self, query: &mut String) -> bool {
         self.erase(query, false, false)
     }
 
-    pub(super) fn delete_word(&mut self, query: &mut String) -> bool {
+    pub(in crate::jwm::features) fn delete_word(&mut self, query: &mut String) -> bool {
         self.erase(query, false, true)
     }
 
-    pub(super) fn clear(&mut self, query: &mut String) -> bool {
+    pub(in crate::jwm::features) fn clear(&mut self, query: &mut String) -> bool {
         if query.is_empty() {
             return false;
         }
@@ -288,7 +298,11 @@ impl QueryHistory {
         *query = next;
     }
 
-    fn revise(&mut self, query: &mut String, revision: QueryRevision) -> bool {
+    pub(in crate::jwm::features) fn revise(
+        &mut self,
+        query: &mut String,
+        revision: QueryRevision,
+    ) -> bool {
         if let QueryRevision::Delete { word } = revision {
             return self.erase(query, true, word);
         }

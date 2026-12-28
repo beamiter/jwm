@@ -1385,6 +1385,9 @@ impl Jwm {
                 if !cards.clear_shortcut {
                     parts.hint = parts.hint.replace("Ctrl+U  clear", "Backspace  edit");
                 }
+                if let Some(history) = self.switcher_search_history_hint() {
+                    parts.hint = format!("{history} · {}", parts.hint);
+                }
             } else if self.features.system_ui.is_window_switcher() {
                 parts.hint = crate::jwm::features::switcher::keyboard_hint(
                     self.features.window_switcher_mods,
@@ -4606,6 +4609,11 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            // Undo/redo is one edit per physical press. Repeating it must
+            // not cross several past queries while the opener stays held.
+            if repeat && self.switcher_search_revision(keysym, clean_state).is_some() {
+                return Ok(());
+            }
             // Closing advances the highlight to another application. A held
             // Delete/BackSpace must not turn one close into a cascade through
             // the MRU list; navigation keys still repeat normally.
@@ -7705,6 +7713,7 @@ mod tests {
         DummyColorAllocator, DummyCursorProvider, DummyInputOps, DummyKeyOps, DummyOutputOps,
         DummyPropertyOps,
     };
+    use crate::core::controller::WMController;
     use crate::core::models::WMClient;
     use crate::core::types::Rect;
     use crate::jwm::WMArgEnum;
@@ -15774,6 +15783,350 @@ mod tests {
         assert!(!jwm.toggle_switcher_app());
         assert!(!jwm.switcher_cards().unwrap().app_filter);
         assert!(jwm.features.switcher_app.is_none());
+    }
+
+    fn switcher_search_history_fixture(
+        held: Mods,
+    ) -> (
+        Jwm,
+        ConfigureReplyBackend,
+        RepeatDispatchKeys,
+        Vec<crate::core::models::ClientKey>,
+    ) {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let clients = [
+            ("Browser", "Browser tab"),
+            ("Editor", "Report one"),
+            ("Editor", "Report two"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (class, title))| {
+            let key = add_floating_configure_client(
+                &mut jwm,
+                WindowId::from_raw(100 + index as u64),
+                monitor,
+                0,
+                false,
+            );
+            jwm.state.clients[key].class = class.into();
+            jwm.state.clients[key].name = title.into();
+            key
+        })
+        .collect::<Vec<_>>();
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(clients[0]));
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.features.window_switcher_mods = held;
+        jwm.install_window_cards(&mut backend, &entries, false, 1);
+        (jwm, backend, input, clients)
+    }
+
+    #[test]
+    fn switcher_search_history_undo_redo_uses_extra_modifiers_and_one_physical_press() {
+        let (mut jwm, mut backend, input, clients) = switcher_search_history_fixture(Mods::ALT);
+        let held = Mods::ALT | Mods::CAPS | Mods::NUMLOCK;
+        let mut press = |jwm: &mut Jwm, key, extra, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, held | extra, repeat);
+        };
+        for ch in "report two".chars() {
+            press(&mut jwm, ch as u32, Mods::empty(), false);
+        }
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(102));
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+        for (key, extra, repeat, expected) in [
+            (keys::KEY_z, Mods::CONTROL, false, "report "),
+            (keys::KEY_z, Mods::CONTROL, true, "report "),
+            (keys::KEY_z, Mods::CONTROL, false, ""),
+            (keys::KEY_y, Mods::CONTROL, false, "report "),
+            (keys::KEY_y, Mods::CONTROL, true, "report "),
+            (
+                keys::KEY_z,
+                Mods::CONTROL | Mods::SHIFT,
+                false,
+                "report two",
+            ),
+            (keys::KEY_u, Mods::CONTROL, false, ""),
+            (keys::KEY_z, Mods::CONTROL, false, "report two"),
+        ] {
+            press(&mut jwm, key, extra, repeat);
+            assert_eq!(
+                jwm.features.system_ui.overlay_parts().query.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+        }
+        assert!(
+            backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+Z undo")
+        );
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        input.select(keys::KEY_Control_L);
+        jwm.on_key_release(&mut backend, 1, Some(Mods::ALT.bits()), 0);
+        assert!(jwm.features.system_ui.is_window_switcher());
+        input.select(keys::KEY_Alt_L);
+        jwm.on_key_release(&mut backend, 1, Some(0), 0);
+        assert!(!jwm.features.system_ui.is_window_switcher());
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[2]));
+    }
+
+    #[test]
+    fn switcher_search_history_preserves_scopes_and_respects_custom_bindings() {
+        use crate::jwm::types::WMKey;
+
+        let (mut jwm, mut backend, input, clients) = switcher_search_history_fixture(Mods::ALT);
+        for ch in "report".chars() {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, ch as u32, Mods::ALT, false);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_F3,
+            Mods::ALT,
+            false,
+        );
+        assert!(jwm.switcher_grouped());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_u,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        assert!(jwm.switcher_grouped());
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("report")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_F2,
+            Mods::ALT,
+            false,
+        );
+        assert!(jwm.features.switcher_app.is_some());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_u,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        jwm.key_bindings.push(WMKey::new(
+            Mods::ALT | Mods::CONTROL,
+            keys::KEY_z,
+            Some(Jwm::window_switcher),
+            WMArgEnum::Int(1),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+Z undo")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("")
+        );
+        jwm.key_bindings.pop();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        assert!(jwm.features.switcher_app.is_some());
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("report")
+        );
+        jwm.key_bindings.push(WMKey::new(
+            Mods::ALT | Mods::CONTROL,
+            keys::KEY_y,
+            Some(Jwm::window_switcher),
+            WMArgEnum::Int(1),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        assert!(
+            backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+Shift+Z redo")
+        );
+        assert!(
+            !backend
+                .system_ui_hint
+                .as_ref()
+                .unwrap()
+                .contains("Ctrl+Y redo")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL | Mods::SHIFT,
+            false,
+        );
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("")
+        );
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+
+        let (mut jwm, mut backend, input, _) = switcher_search_history_fixture(Mods::CONTROL);
+        for ch in "zy".chars() {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                ch as u32,
+                Mods::CONTROL,
+                false,
+            );
+        }
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("zy")
+        );
+        assert!(jwm.switcher_search_history_hint().is_none());
+    }
+
+    #[test]
+    fn switcher_search_history_rechecks_reused_ids_and_new_clients_before_commit() {
+        let (mut jwm, mut backend, input, clients) = switcher_search_history_fixture(Mods::ALT);
+        for ch in "class:editor".chars() {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, ch as u32, Mods::ALT, false);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        let monitor = jwm.state.sel_mon.unwrap();
+        jwm.state.clients.remove(clients[1]);
+        let replacement =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(101), monitor, 0, false);
+        jwm.state.clients[replacement].class = "Editor".into();
+        let newcomer =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(103), monitor, 0, false);
+        jwm.state.clients[newcomer].class = "Editor".into();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_y,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(102));
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().1.len(),
+            1
+        );
+        jwm.state.clients[clients[2]].state.tags = 0;
+        input.select(keys::KEY_Alt_L);
+        jwm.on_key_release(&mut backend, 1, Some(0), 0);
+        assert!(!jwm.features.system_ui.is_window_switcher());
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switcher_search_history_restores_whole_graphemes_and_discards_redo_after_typing() {
+        let (mut jwm, mut backend, input, _) = switcher_search_history_fixture(Mods::ALT);
+        for ch in "report 👩🏽‍💻".chars() {
+            let key = if ch.is_ascii() {
+                ch as u32
+            } else {
+                0x0100_0000 | ch as u32
+            };
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::ALT, false);
+        }
+        for (key, extra, expected) in [
+            (keys::KEY_BackSpace, Mods::empty(), "report "),
+            (keys::KEY_z, Mods::CONTROL, "report 👩🏽‍💻"),
+            (keys::KEY_y, Mods::CONTROL, "report "),
+            (keys::KEY_z, Mods::CONTROL, "report 👩🏽‍💻"),
+        ] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                key,
+                Mods::ALT | extra,
+                false,
+            );
+            assert_eq!(
+                jwm.features.system_ui.overlay_parts().query.as_deref(),
+                Some(expected)
+            );
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_x,
+            Mods::ALT,
+            false,
+        );
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("report x")
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_y,
+            Mods::ALT | Mods::CONTROL,
+            false,
+        );
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("report x")
+        );
     }
 
     #[test]

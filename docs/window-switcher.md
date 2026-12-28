@@ -216,6 +216,25 @@ search. These Ctrl shortcuts use an additional modifier, so a custom
 switcher opened with Ctrl held can still type the letters. Custom
 switcher bindings keep priority over text input.
 
+Keep holding **Alt** and press **Ctrl+Z** to undo a search edit. **Ctrl+Y**
+or **Ctrl+Shift+Z** redoes it. Typing, deleting a whole displayed character,
+removing a word and clearing with **Ctrl+U** share the shell's undo history.
+Quickly typed words and consecutive deletions form groups. A new edit after
+undo discards the redo branch. Holding an undo or redo key performs one
+revision until you release and press it again.
+
+Undo changes the search words and keeps the app filter or grouped view you
+chose. Results come from the current eligible members of the opening snapshot.
+Closed windows and windows outside the eligible view stay unavailable, and
+newly opened windows wait for the next gesture. Nothing is focused until you confirm or
+release the opening modifier. The footer shows available history shortcuts
+when there is room and omits a key assigned to a custom switcher binding.
+If **Ctrl+Y** is assigned, it can show **Ctrl+Shift+Z** instead. A switcher
+opened with Ctrl held keeps `z` and `y` as search letters.
+
+The last 32 query revisions stay in memory only for this open switcher.
+Closing it discards the history.
+
 Release the opening modifier to switch, or press **Esc** to cancel.
 With no matches, **Enter** keeps the search open for corrections and
 releasing the modifier cancels without moving focus.

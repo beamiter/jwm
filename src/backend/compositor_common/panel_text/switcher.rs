@@ -73,6 +73,38 @@ fn pair_restore_hint(release: &str, width: f32, font: &str, px: f32) -> String {
     "Shift+Enter both".into()
 }
 
+/// The owning feature supplies the available search actions. Prefer that
+/// shared hint while it fits, then keep the compact navigation fallback.
+fn query_navigation_hint(
+    release: &str,
+    same_app: bool,
+    query_hint: &str,
+    width: f32,
+    font: &str,
+    px: f32,
+) -> Option<String> {
+    let commit = if release.is_empty() || release == "Enter" {
+        "Enter".to_owned()
+    } else {
+        format!("Release {release}")
+    };
+    let fits = |text: &str| {
+        compositor_font::fit_ui_text(text, font, px, (width - 1.).max(0.) as u32) == text
+    };
+    if same_app {
+        let text = format!("{commit} · {query_hint} · Tab next · Backtick same app");
+        if fits(&text) {
+            return Some(text);
+        }
+        let text = format!("{commit} · {query_hint} · Backtick same app");
+        if fits(&text) {
+            return Some(text);
+        }
+    }
+    let text = format!("{commit} · {query_hint}");
+    fits(&text).then_some(text)
+}
+
 fn navigation_hint(
     release: &str,
     same_app: bool,
@@ -341,14 +373,29 @@ pub(super) fn raster(
     } else if overlay.switcher_can_restore_pair {
         pair_restore_hint(release, geo.footer[2], font, secondary)
     } else {
-        navigation_hint(
-            release,
-            switcher.cards.iter().any(|c| c.cycle_group.is_some()),
-            switcher.search_total.map(|_| switcher.clear_shortcut),
-            geo.footer[2],
-            font,
-            secondary,
-        )
+        let same_app = switcher.cards.iter().any(|c| c.cycle_group.is_some());
+        switcher
+            .search_total
+            .and_then(|_| {
+                query_navigation_hint(
+                    release,
+                    same_app,
+                    &overlay.hint,
+                    geo.footer[2],
+                    font,
+                    secondary,
+                )
+            })
+            .unwrap_or_else(|| {
+                navigation_hint(
+                    release,
+                    same_app,
+                    switcher.search_total.map(|_| switcher.clear_shortcut),
+                    geo.footer[2],
+                    font,
+                    secondary,
+                )
+            })
     };
     label(
         &mut surface,
@@ -579,6 +626,26 @@ mod tests {
         overlay.selected = Some(0);
         overlay.items.pop();
         assert!(overlay.switcher_geometry(view).is_none());
+    }
+
+    #[test]
+    fn switcher_search_history_footer_reuses_available_actions_and_fits() {
+        let source = "Ctrl+Z undo · Ctrl+Y redo · Enter switch · Ctrl+U clear · Esc cancel";
+        let hint =
+            query_navigation_hint("Alt", true, source, 1400., "DejaVu Sans 11", 14.).unwrap();
+        assert!(hint.contains("Ctrl+Z undo") && hint.contains("Ctrl+Y redo"));
+        assert!(hint.contains("Release Alt") && hint.contains("Backtick same app"));
+        assert_eq!(
+            compositor_font::fit_ui_text(&hint, "DejaVu Sans 11", 14., 1399),
+            hint
+        );
+        assert!(query_navigation_hint("Alt", true, source, 166., "DejaVu Sans 11", 20.).is_none());
+        let fallback = navigation_hint("Alt", true, Some(true), 166., "DejaVu Sans 11", 20.);
+        assert!(fallback.starts_with("Release Alt"));
+        assert_eq!(
+            compositor_font::fit_ui_text(&fallback, "DejaVu Sans 11", 20., 166),
+            fallback
+        );
     }
 
     #[test]

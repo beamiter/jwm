@@ -898,9 +898,54 @@ impl Jwm {
 
     /// Edit within the opening MRU snapshot. The gesture's modifier is
     /// already spoken for, so only additional modifiers select edit commands.
-    pub(crate) fn edit_switcher_search(&mut self, key: u32, mods: Mods) -> bool {
-        use super::system_ui::{delete_last_query_word, pop_shell_query, push_shell_query};
+    pub(crate) fn switcher_search_revision(
+        &self,
+        key: u32,
+        mods: Mods,
+    ) -> Option<super::system_ui::QueryRevision> {
+        use super::system_ui::QueryRevision;
 
+        if self.features.snap_assist.is_some()
+            || self.touchpad_switcher_active()
+            || self.features.system_ui.switcher_search_total().is_none()
+            || crate::jwm::input_handler::switcher_binding_step(&self.key_bindings, key, mods)
+                .is_some()
+        {
+            return None;
+        }
+        let extra = mods - self.features.window_switcher_mods;
+        match key {
+            keys::KEY_z if extra == Mods::CONTROL => Some(QueryRevision::Undo),
+            keys::KEY_y if extra == Mods::CONTROL => Some(QueryRevision::Redo),
+            keys::KEY_z if extra == (Mods::CONTROL | Mods::SHIFT) => Some(QueryRevision::Redo),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn switcher_search_history_hint(&self) -> Option<&'static str> {
+        let SystemUiState::ListPanel { query_history, .. } = &self.features.system_ui else {
+            return None;
+        };
+        let ctrl = self.features.window_switcher_mods | Mods::CONTROL;
+        let undo =
+            query_history.can_undo() && self.switcher_search_revision(keys::KEY_z, ctrl).is_some();
+        let redo =
+            query_history.can_redo() && self.switcher_search_revision(keys::KEY_y, ctrl).is_some();
+        let redo_shift = query_history.can_redo()
+            && self
+                .switcher_search_revision(keys::KEY_z, ctrl | Mods::SHIFT)
+                .is_some();
+        match (undo, redo, redo_shift) {
+            (true, true, _) => Some("Ctrl+Z undo · Ctrl+Y redo"),
+            (true, false, true) => Some("Ctrl+Z undo · Ctrl+Shift+Z redo"),
+            (true, false, false) => Some("Ctrl+Z undo"),
+            (false, true, _) => Some("Ctrl+Y redo"),
+            (false, false, true) => Some("Ctrl+Shift+Z redo"),
+            (false, false, false) => None,
+        }
+    }
+
+    pub(crate) fn edit_switcher_search(&mut self, key: u32, mods: Mods) -> bool {
         if self.features.snap_assist.is_some()
             || self.touchpad_switcher_active()
             || (!matches!(key, keys::KEY_BackSpace | keys::KEY_Delete)
@@ -909,6 +954,7 @@ impl Jwm {
         {
             return false;
         }
+        let revision = self.switcher_search_revision(key, mods);
         let extra = mods - self.features.window_switcher_mods;
         let SystemUiState::ListPanel {
             kind:
@@ -918,13 +964,18 @@ impl Jwm {
                     ..
                 },
             query,
+            query_history,
             ..
         } = &mut self.features.system_ui
         else {
             return false;
         };
         let editing = *text_input;
-        if (key == keys::KEY_f && extra == Mods::CONTROL)
+        if let Some(revision) = revision {
+            if !query_history.revise(query, revision) {
+                return true;
+            }
+        } else if (key == keys::KEY_f && extra == Mods::CONTROL)
             || (key == keys::KEY_slash && extra.is_empty() && !editing)
         {
             if editing {
@@ -932,15 +983,15 @@ impl Jwm {
             }
         } else if editing && matches!(key, keys::KEY_BackSpace | keys::KEY_Delete) {
             if extra.contains(Mods::CONTROL) {
-                delete_last_query_word(query);
+                query_history.delete_word(query);
             } else {
-                pop_shell_query(query);
+                query_history.backspace(query);
             }
         } else if editing && extra == Mods::CONTROL && matches!(key, keys::KEY_w | keys::KEY_u) {
             if key == keys::KEY_w {
-                delete_last_query_word(query);
+                query_history.delete_word(query);
             } else {
-                query.clear();
+                query_history.clear(query);
             }
         } else {
             if !(extra - Mods::SHIFT).is_empty()
@@ -955,7 +1006,7 @@ impl Jwm {
             if !editing && !ch.is_alphabetic() && !matches!(ch, '-' | '－' | '"' | '“') {
                 return false;
             }
-            if !push_shell_query(query, ch) {
+            if !query_history.push(query, ch) {
                 return true;
             }
         }
