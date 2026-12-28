@@ -226,7 +226,7 @@ pub(super) fn serve(
         let mut proof_id = 0_u64;
         let mut action_sequence = 0_u32;
         let mut capture_after = None;
-        let mut announced = false;
+        let mut ready_at = None;
         let interval = Duration::from_secs_f64(1.0 / f64::from(options.fps.max(1)));
         let mut next_capture = Instant::now();
         loop {
@@ -319,7 +319,7 @@ pub(super) fn serve(
                 wire_sequence = wire_sequence
                     .checked_add(1)
                     .ok_or_else(|| invalid_data("popup sequence overflow"))?;
-                announced = false;
+                ready_at = None;
                 status(
                     &mut writer,
                     StatusKind::Waiting,
@@ -390,7 +390,7 @@ pub(super) fn serve(
                                     action_sequence,
                                     deadline,
                                 )?;
-                                announced = true;
+                                ready_at = Some(Instant::now());
                                 #[cfg(all(test, feature = "backend-wayland-udev"))]
                                 observe_schedule(PopupHostTestEvent::ReadyPublished(meta.key));
                             }
@@ -479,7 +479,7 @@ pub(super) fn serve(
                         current = None;
                         #[cfg(all(test, feature = "backend-wayland-udev"))]
                         observe_current(None, false);
-                        announced = false;
+                        ready_at = None;
                     }
                     MessageKind::WaylandPopupRevoke => {
                         validate_popup_revoke(&bytes, binding)?;
@@ -513,8 +513,8 @@ pub(super) fn serve(
                     break;
                 }
             }
-            if let Some((meta, captured_at)) = current {
-                if announced && captured_at.elapsed() >= Duration::from_millis(500) {
+            if let (Some((meta, captured_at)), Some(ready)) = (current, ready_at) {
+                if popup_refresh_due(captured_at, ready, Instant::now()) {
                     #[cfg(all(test, feature = "backend-wayland-udev"))]
                     observe_schedule(PopupHostTestEvent::BeforeIdleRefresh(meta.key));
                     status(
@@ -532,7 +532,7 @@ pub(super) fn serve(
                     current = None;
                     #[cfg(all(test, feature = "backend-wayland-udev"))]
                     observe_current(None, false);
-                    announced = false;
+                    ready_at = None;
                 }
             }
             capture.wait_for_activity_with_wake(
@@ -570,6 +570,18 @@ pub(super) fn serve(
     }
     result
 }
+
+/// Slow capture and presentation can consume almost the entire 500 ms idle
+/// interval. Aim for 400 ms after flushing Ready, reserving the last 250 ms
+/// of the original one-second proof for transport and native completion.
+/// This only schedules idle refresh. The ledger checks every original deadline.
+fn popup_refresh_due(captured: Instant, ready: Instant, now: Instant) -> bool {
+    let age = now.saturating_duration_since(captured);
+    age >= Duration::from_millis(500)
+        && (now.saturating_duration_since(ready) >= Duration::from_millis(400)
+            || age >= Duration::from_millis(750))
+}
+
 // Re-check after dequeue and immediately before native dispatch. This rejects
 // an already observed read/authentication failure, not a future concurrent EOF.
 fn check_popup_transport(broken: &AtomicBool) -> RemoteResult<()> {
@@ -664,6 +676,23 @@ mod record_budget_tests {
     use super::*;
     use crate::remote::protocol::ProtocolError;
     use std::io::Cursor;
+
+    #[test]
+    fn popup_idle_refresh_accounts_for_time_spent_waiting_for_presentation() {
+        let captured = Instant::now();
+        for (delay_ms, refresh_ms) in [(20, 500), (100, 500), (250, 650), (400, 750), (720, 750)] {
+            let ready = captured + Duration::from_millis(delay_ms);
+            let due = captured + Duration::from_millis(refresh_ms);
+            assert!(!popup_refresh_due(
+                captured,
+                ready,
+                due - Duration::from_nanos(1)
+            ));
+            assert!(popup_refresh_due(captured, ready, due));
+        }
+        let late = captured + Duration::from_millis(900);
+        assert!(popup_refresh_due(captured, late, late));
+    }
 
     fn click() -> Click {
         Click {

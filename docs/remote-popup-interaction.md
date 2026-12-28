@@ -78,10 +78,13 @@ presentation. Arming consumes that first proof. A new capture and actual
 presentation are required before a user click, and every accepted click consumes
 its proof again. Old, future, duplicate or mismatched ACKs cannot grant input.
 
-While idle with an acknowledged click opportunity, the host retires the current
-proof at approximately 500 ms of capture age: it flushes Waiting before
-releasing that proof and capturing its replacement. This is not a new lease or
-a guaranteed refresh latency. In v32, only a click for the exact Ready proof
+On a fast link the host schedules idle refresh at 500 ms of capture age.
+When capture and presentation take longer, the host aims to leave 400 ms
+after flushing Ready, scheduling refresh by 750 ms of capture age even on
+slow links. This leaves time for a click to reach the host and compositor
+before the original one-second cutoff. Ready can still be brief, especially
+with a late ACK. The host flushes Waiting before retiring the proof and
+capturing its replacement. Only a click for the exact Ready proof
 retired by this active refresh may receive `RejectedStale`: an explicit
 zero-delivery result, never an acceptance or automatic retry. The next command
 sequence and legal coordinates must match, and that proof must not have been
@@ -115,7 +118,7 @@ retains this v33 close contract, also preserved by current v35. Both endpoints
 must now use v35 rather than falling back to older close behavior. This close receipt is not an
 application-action completion receipt.
 
-## Terminal delivery receipt (v34 candidate)
+## Terminal delivery receipt (introduced in v34)
 
 A real menu may hide or destroy its popup immediately after selection. If the
 adapter verifies the exact native Accepted event and subsequent revocation for
@@ -123,6 +126,13 @@ the pending click, the host can send one `DeliveredTerminal` receipt with zero
 remaining authority. It replaces, rather than follows, ordinary Accepted.
 The receipt is tied to the exact pending frame and network command; it is not
 inferred from a socket close, application callback or generic native failure.
+
+The toolkit runs on a separate Wayland connection. Its menu can close just
+after the host's display sync completes. For an accepted click inside the
+menu, the host processes native events for up to 32 ms from acceptance,
+shortening or skipping this wait near the original deadline. A root click
+or an arm request incurs no such wait. An open menu still gets ordinary
+Accepted. A later revocation cannot retroactively create a terminal receipt.
 
 This means native input delivery was confirmed, not that the application saved
 or completed an operation. The viewer clears pending input and ends the session;
@@ -135,13 +145,21 @@ acknowledgement described above. Older network peers are not silently accepted.
 
 ## Current network verification status
 
-The v34 terminal-delivery candidate is being implemented and independently
-tested after integrating the v33 close handshake. It retains v32's narrow
-zero-delivery stale rejection and the existing authenticated-record budget, one-way keepalive and deadline rules. Tests must
-distinguish Accepted-then-revoked from revocation without acceptance, verify
-exact pending-command matching, and prove that no new frame or input authority
-follows terminal delivery. These new results are **not yet claimed to have
-passed** here. No real GTK/Qt compatibility result is implied by the receipt.
+The authenticated popup tests cover an exact pending click followed by
+revocation, revocation without acceptance, mismatched receipts and the
+absence of a further grant after terminal delivery. In an isolated pair of
+virtual KMS desktops, the Qt 6.4.2 test window opened a menu and activated
+the selected action once. On the confirmed terminal path the one-shot host
+exited with status 0. The viewer exited with status 1 and reported
+`popup click delivered to native recipient; authority revoked; application completion unconfirmed`.
+The activation count came from the test application itself. Check the
+application before repeating a command when the session ends.
+
+Slow presentation can still expire the first proof or interrupt a click
+during refresh. Both occurred in the virtual desktop runs. Wait for
+`Popup pointer: Ready (one click)` and press and release on the same
+presented frame. A refresh never replays a press onto another frame.
+Neither a missing receipt nor a disconnected viewer proves zero delivery.
 
 All presentation evidence is from owned software-GL test environments, not
 physical display hardware, two-machine latency or arbitrary toolkit acceptance.

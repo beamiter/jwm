@@ -3040,6 +3040,29 @@ fn listener_security_notice(address: IpAddr) -> Option<&'static str> {
     (!address.is_loopback()).then_some(TRUSTED_LAN_NOTICE)
 }
 
+// This is printed before negotiation. A scoped permission is an offer, not
+// an active lease, and is independent of the ordinary desktop input flag.
+fn host_input_notice(options: &HostOptions) -> Option<&'static str> {
+    if options.allow_input {
+        return None;
+    }
+    Some(if options.allow_wayland_popup_pointer {
+        "selected Wayland window offers popup clicks with viewer opt-in"
+    } else if options.allow_wayland_text {
+        "selected Wayland window offers text input with viewer opt-in"
+    } else if options.allow_wayland_control {
+        "selected Wayland window offers keyboard and pointer control with viewer opt-in"
+    } else if options.allow_wayland_keyboard {
+        "selected Wayland window offers keyboard input with viewer opt-in"
+    } else if options.allow_wayland_pointer {
+        "selected Wayland window offers pointer input with viewer opt-in"
+    } else if options.allow_window_resize {
+        "input control is disabled, window resize requires viewer opt-in"
+    } else {
+        "input control is disabled (view-only host)"
+    })
+}
+
 fn validate_window_policy(options: &HostOptions) -> RemoteResult<()> {
     if options.allow_wayland_gestures
         && (!options.wayland_select
@@ -3552,8 +3575,8 @@ pub fn run_host_with_approval(
         )
     };
     if let Some(relay) = relay {
-        if !options.allow_input {
-            eprintln!("jwm-remote: input control is disabled (view-only host)");
+        if let Some(notice) = host_input_notice(&options) {
+            eprintln!("jwm-remote: {notice}");
         }
         let admission = HostAdmission::new(options.once);
         if let Some(address) = options.listen.lan() {
@@ -3598,8 +3621,8 @@ pub fn run_host_with_approval(
     if let Some(notice) = listener_security_notice(local_address.ip()) {
         eprintln!("{notice}");
     }
-    if !options.allow_input {
-        eprintln!("jwm-remote: input control is disabled (view-only host)");
+    if let Some(notice) = host_input_notice(&options) {
+        eprintln!("jwm-remote: {notice}");
     }
 
     accept_connections(
@@ -11632,6 +11655,40 @@ mod tests {
             once: true,
             stats_json: false,
         }
+    }
+
+    #[test]
+    fn host_notice_distinguishes_scoped_offers_from_desktop_input() {
+        let mut options = test_host_source_options();
+        let passive = Some("input control is disabled (view-only host)");
+        assert_eq!(host_input_notice(&options), passive);
+        options.allow_input = true;
+        assert_eq!(host_input_notice(&options), None);
+        options.allow_input = false;
+        options.allow_window_resize = true;
+        assert!(host_input_notice(&options).unwrap().contains("resize"));
+        options.allow_window_resize = false;
+        options.wayland_select = true;
+        options.capture_area = CaptureArea::Root;
+        options.max_width = 0;
+        options.wayland_popups = true;
+        assert_eq!(host_input_notice(&options), passive);
+        options.wayland_popups = false;
+        let check_offer = |enable: fn(&mut HostOptions), label: &str| {
+            let mut scoped = options.clone();
+            enable(&mut scoped);
+            let message = host_input_notice(&scoped).unwrap();
+            assert!(message.contains(label) && message.contains("viewer opt-in"));
+            assert!(!message.contains("view-only"));
+        };
+        check_offer(|o| o.allow_wayland_popup_pointer = true, "popup clicks");
+        check_offer(|o| o.allow_wayland_text = true, "text input");
+        check_offer(
+            |o| o.allow_wayland_control = true,
+            "keyboard and pointer control",
+        );
+        check_offer(|o| o.allow_wayland_keyboard = true, "keyboard input");
+        check_offer(|o| o.allow_wayland_pointer = true, "pointer input");
     }
 
     struct FailingWriter;

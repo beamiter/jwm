@@ -56,6 +56,22 @@ struct HostDelivery {
     deadline: Instant,
     accepted_at: Option<Instant>,
 }
+
+impl HostDelivery {
+    /// A toolkit can unmap a menu on its own connection just after our
+    /// display sync. Only an accepted click inside the popup can wait here.
+    /// Leave at least the same budget for completing the pending operation.
+    fn menu_close_cutoff(&self) -> Option<Instant> {
+        const WAIT: Duration = Duration::from_millis(32);
+        self.metadata.popup?;
+        let accepted = self.accepted_at?;
+        let until = accepted
+            .checked_add(WAIT)?
+            .min(self.deadline.checked_sub(WAIT)?);
+        (until > accepted).then_some(until)
+    }
+}
+
 #[derive(Debug)]
 struct NativePopupRevoked;
 impl std::fmt::Display for NativePopupRevoked {
@@ -833,6 +849,21 @@ impl WaylandCapture {
         let completed = (|| -> RemoteResult<()> {
             self.drive_until(deadline, |s| s.interactive_popup.operation.is_none())?;
             self.sync_until(deadline)?;
+            // Keep this exact delivery pending. Only an explicit Revoked
+            // event can produce a terminal receipt. Silence is not one.
+            if let Some(until) = self
+                .state
+                .interactive_popup
+                .host_delivery
+                .as_ref()
+                .and_then(HostDelivery::menu_close_cutoff)
+            {
+                while Instant::now() < until {
+                    if !self.pump(until)? {
+                        break;
+                    }
+                }
+            }
             require_before_deadline(Instant::now(), deadline)?;
             self.state.check()
         })();
@@ -1156,6 +1187,30 @@ mod tests {
         });
         p
     }
+    #[test]
+    fn menu_close_wait_is_bounded_by_acceptance_and_the_original_deadline() {
+        let now = Instant::now();
+        let mut popup = pending_delivery(now);
+        let d = popup.host_delivery.as_mut().unwrap();
+        d.accepted_at = Some(now);
+        assert_eq!(d.menu_close_cutoff(), None); // Root click.
+        d.metadata.popup = Some(crate::remote::wayland_popup_wire::Region {
+            x: 4,
+            y: 8,
+            width: 12,
+            height: 16,
+        });
+        d.accepted_at = None;
+        assert_eq!(d.menu_close_cutoff(), None);
+        d.accepted_at = Some(now);
+        assert_eq!(d.menu_close_cutoff(), Some(now + Duration::from_millis(32)));
+        d.deadline = now + Duration::from_millis(40);
+        assert_eq!(d.menu_close_cutoff(), Some(now + Duration::from_millis(8)));
+        d.deadline = now + Duration::from_millis(25);
+        assert_eq!(d.menu_close_cutoff(), None);
+        assert!(popup.take_terminal_delivery(now, true).is_none());
+    }
+
     #[test]
     fn terminal_delivery_cleanup_failure_is_not_a_successful_receipt() {
         require_terminal_cleanup_complete(false).unwrap();

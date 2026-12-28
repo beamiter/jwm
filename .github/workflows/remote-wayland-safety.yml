@@ -187,7 +187,7 @@ jobs:
           real='remote::wayland_popup_capture_integration::'
           pure='remote::wayland_capture::interactive_popup::tests::'
           for filter in "$real" "$pure"; do
-            if test "$filter" = "$real"; then expected=4; else expected=11; fi
+            if test "$filter" = "$real"; then expected=4; else expected=12; fi
             listed="$(env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --list)"
             test "$(printf '%s\n' "$listed" | grep -c ': test$')" -eq "$expected"
             ignored="$(env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --ignored --list)"
@@ -237,7 +237,7 @@ jobs:
               "$wire") expected=28 ;;
               "$client") expected=18 ;;
               "$hello") expected=2 ;;
-              "$budget") expected=7 ;;
+              "$budget") expected=8 ;;
               "$capabilities") expected=1 ;;
               "$sender") expected=3 ;;
               "$cli") expected=1; target=(--bin jwm-remote) ;;
