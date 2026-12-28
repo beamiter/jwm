@@ -65,6 +65,14 @@ impl<K: Copy + Eq> ResizeContext<K> {
         self.groups = groups;
     }
 
+    /// A focus change can reflow the same scrolling strip many times. Only
+    /// take a new owned snapshot if the column membership or order changed.
+    pub(crate) fn sync_group_snapshot(&mut self, groups: &[Vec<K>]) {
+        if self.groups != groups {
+            self.sync_groups(groups.to_vec());
+        }
+    }
+
     pub fn sync(&mut self, topology: Vec<K>, area: Rect, gap: i32, frames: Vec<ResizeFrame<K>>) {
         if self.topology != topology {
             self.cancel_drag();
@@ -198,6 +206,29 @@ pub fn exact_plan<K: Copy + Eq>(
     intent: ResizeIntent<K>,
     fit: &impl Fn(K, i32, i32) -> (i32, i32),
 ) -> Option<Vec<ResizeFrame<K>>> {
+    let mut out = Vec::new();
+    exact_plan_into(
+        area,
+        gap,
+        frames,
+        intent,
+        &|f, w, h| fit(f.client, w, h),
+        &mut out,
+    )?;
+    Some(out)
+}
+
+/// A failed probe may leave a partial result in the scratch buffer. Only a
+/// successful probe can replace the last complete plan.
+fn exact_plan_into<K: Copy + Eq>(
+    area: Rect,
+    gap: i32,
+    frames: &[ResizeFrame<K>],
+    intent: ResizeIntent<K>,
+    fit: &impl Fn(&ResizeFrame<K>, i32, i32) -> (i32, i32),
+    out: &mut Vec<ResizeFrame<K>>,
+) -> Option<()> {
+    out.clear();
     if area.w <= 0
         || area.h <= 0
         || !intent.width.is_finite()
@@ -247,7 +278,7 @@ pub fn exact_plan<K: Copy + Eq>(
     let border_gap = 2.0 * f64::from(anchor.border.max(0)) + f64::from(gap);
     let xmap = AxisMap::new(left, right, ax, bx, cw * intent.width + border_gap);
     let ymap = AxisMap::new(top, bottom, ay, by, ch * intent.height + border_gap);
-    let mut out = Vec::with_capacity(frames.len());
+    out.reserve(frames.len());
     for f in frames {
         let is_anchor = f.client == intent.client;
         let (x1, y1, x2, y2) = allocation(f);
@@ -270,7 +301,7 @@ pub fn exact_plan<K: Copy + Eq>(
             return None;
         }
         let (w, h) = (w as i32, h as i32);
-        let (fw, fh) = fit(f.client, w, h);
+        let (fw, fh) = fit(f, w, h);
         if fw < 1 || fh < 1 || fw > w || fh > h {
             return None;
         }
@@ -296,7 +327,7 @@ pub fn exact_plan<K: Copy + Eq>(
             }
         }
     }
-    Some(out)
+    Some(())
 }
 
 fn outer_overlap<K>(a: ResizeFrame<K>, b: ResizeFrame<K>) -> bool {
@@ -325,13 +356,31 @@ pub fn bounded_plan<K: Copy + Eq>(
     wanted: ResizeIntent<K>,
     fit: &impl Fn(K, i32, i32) -> (i32, i32),
 ) -> Option<(ResizeIntent<K>, Vec<ResizeFrame<K>>)> {
+    bounded_plan_for_frames(area, gap, frames, start, wanted, &|f, w, h| {
+        fit(f.client, w, h)
+    })
+}
+
+/// The live fit policy needs the border captured with this frame. Passing
+/// the frame through avoids searching the strip for each individual key.
+pub(crate) fn bounded_plan_for_frames<K: Copy + Eq>(
+    area: Rect,
+    gap: i32,
+    frames: &[ResizeFrame<K>],
+    start: ResizeIntent<K>,
+    wanted: ResizeIntent<K>,
+    fit: &impl Fn(&ResizeFrame<K>, i32, i32) -> (i32, i32),
+) -> Option<(ResizeIntent<K>, Vec<ResizeFrame<K>>)> {
     if start.client != wanted.client || !wanted.width.is_finite() || !wanted.height.is_finite() {
         return None;
     }
-    if let Some(plan) = exact_plan(area, gap, frames, wanted, fit) {
-        return Some((wanted, plan));
+    let mut best = Vec::new();
+    if exact_plan_into(area, gap, frames, wanted, fit, &mut best).is_some() {
+        return Some((wanted, best));
     }
-    let mut best = (start, exact_plan(area, gap, frames, start, fit)?);
+    exact_plan_into(area, gap, frames, start, fit, &mut best)?;
+    let mut accepted = start;
+    let mut scratch = Vec::with_capacity(frames.len());
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..32 {
         let t = (low + high) / 2.0;
@@ -340,14 +389,15 @@ pub fn bounded_plan<K: Copy + Eq>(
             width: start.width + (wanted.width - start.width) * t,
             height: start.height + (wanted.height - start.height) * t,
         };
-        if let Some(plan) = exact_plan(area, gap, frames, intent, fit) {
+        if exact_plan_into(area, gap, frames, intent, fit, &mut scratch).is_some() {
             low = t;
-            best = (intent, plan);
+            accepted = intent;
+            std::mem::swap(&mut best, &mut scratch);
         } else {
             high = t;
         }
     }
-    Some(best)
+    Some((accepted, best))
 }
 
 /// Center a scrolling column after resizing its strip. Every rectangle receives

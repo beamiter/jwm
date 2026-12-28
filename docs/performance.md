@@ -322,6 +322,20 @@ computing geometry and handing results to a test backend. Scrolling runs
 with both one and four windows per column. The counts measure heap
 allocations only. They do not measure frame time or display latency.
 
+To exercise the resize planner when a neighbour reaches its minimum
+width, use the allocation counter in a separate process.
+
+```sh
+scripts/test.sh --release --no-default-features --features backend-x11rb,backend-xcb,alloc-counter \
+  --lib -- minimum_width_bisection_allocation_profile --ignored --nocapture --test-threads=1
+```
+
+The fixture checks 2, 8 and 32 windows with both uniform and mixed borders.
+Each run compares the output to fresh plans and verifies that all 32
+bisection steps were needed before measuring 128 requests. The planner
+retains the last valid result while probing the next size in a second
+buffer. The measurement excludes fetching size hints and drawing windows.
+
 The scrolling state cases use 16 or 256 one-window columns. `sync_visible`
 reconciles the same visible clients on every iteration, as happens during
 a focus change. `overview_strip` builds the normalized rectangles that

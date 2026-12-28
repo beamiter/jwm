@@ -1,12 +1,11 @@
 //! Physical-axis resizing within a layout. Old mfact/cfact bindings retain
 //! their layout-specific meanings; this path never turns a tile into a float.
-use std::collections::HashMap;
 
 use crate::backend::api::{Backend, ResizeEdge};
 use crate::config::CONFIG;
 use crate::core::layout::{LayoutEnum, LayoutResult};
 use crate::core::master_resize::{self, ResizeFrame, ResizeIntent};
-use crate::core::models::{ClientKey, MonitorKey, SizeHints};
+use crate::core::models::{ClientKey, MonitorKey};
 use crate::core::types::Rect;
 use crate::jwm::Jwm;
 use crate::jwm::geometry::GeometryConstraints;
@@ -14,11 +13,12 @@ use crate::jwm::mouse_handler::DragMode;
 use crate::jwm::types::WMArgEnum;
 
 pub(crate) type ResizeScope = (u32, &'static str);
+type ResizePlan = (ResizeIntent<ClientKey>, Vec<ResizeFrame<ClientKey>>);
 
 impl Jwm {
     pub(crate) fn layout_resize_scope(&self, mon: MonitorKey) -> Option<ResizeScope> {
         let m = self.state.monitors.get(mon)?;
-        Some((m.tag_set[m.sel_tags], m.lt.0))
+        Some((m.get_active_tags(), m.lt.0))
     }
 
     pub(crate) fn is_layout_resize_target(&self, key: ClientKey) -> bool {
@@ -74,24 +74,55 @@ impl Jwm {
         }
     }
 
-    fn layout_resize_hints(
+    /// A resize request and every later reflow must apply exactly the same
+    /// hints. Refresh only invalid entries before borrowing the live snapshot
+    /// for the entire search, including all constraint probes.
+    fn plan_layout_resize(
         &mut self,
         backend: &mut dyn Backend,
-        frames: &[ResizeFrame<ClientKey>],
-    ) -> HashMap<ClientKey, SizeHints> {
-        if !CONFIG.load().behavior().resize_hints {
-            return HashMap::new();
+        mon: MonitorKey,
+        scope: ResizeScope,
+        start: ResizeIntent<ClientKey>,
+        wanted: ResizeIntent<ClientKey>,
+    ) -> Option<ResizePlan> {
+        let use_hints = CONFIG.load().behavior().resize_hints;
+        if use_hints {
+            let context = self.state.monitors.get(mon)?.layout_resizes.get(&scope)?;
+            let pending: smallvec::SmallVec<[_; 8]> = context
+                .frames
+                .iter()
+                .filter_map(|frame| {
+                    let client = self.state.clients.get(frame.client)?;
+                    (!client.size_hints.hints_valid).then_some(frame.client)
+                })
+                .collect();
+            for key in pending {
+                let _ = self.ensure_size_hints_valid(backend, key);
+            }
         }
-        frames
-            .iter()
-            .filter_map(|f| {
-                let _ = self.ensure_size_hints_valid(backend, f.client);
-                self.state
-                    .clients
-                    .get(f.client)
-                    .map(|c| (f.client, c.size_hints.clone()))
-            })
-            .collect()
+        let context = self.state.monitors.get(mon)?.layout_resizes.get(&scope)?;
+        let fit = |frame: &ResizeFrame<ClientKey>, w: i32, h: i32| {
+            let w = if scope.1 == LayoutEnum::SCROLLING.0 {
+                w.min(
+                    master_resize::usable_content(context.area, context.gap, frame.border).0 as i32,
+                )
+            } else {
+                w
+            };
+            if use_hints && let Some(client) = self.state.clients.get(frame.client) {
+                GeometryConstraints::calculate_constrained_size(w, h, &client.size_hints)
+            } else {
+                (w, h)
+            }
+        };
+        master_resize::bounded_plan_for_frames(
+            context.area,
+            context.gap,
+            &context.frames,
+            start,
+            wanted,
+            &fit,
+        )
     }
 
     pub(crate) fn prepare_layout_resize(
@@ -130,54 +161,34 @@ impl Jwm {
             })
             .collect();
         let groups = if scope.1 == LayoutEnum::SCROLLING.0 {
-            self.scrolling_state_for_monitor(mon)
-                .map(|s| s.columns.clone())
-                .unwrap_or_default()
+            self.scrolling_states
+                .get(&(mon, scope.0))
+                .map_or(&[][..], |s| s.columns.as_slice())
         } else {
-            Vec::new()
+            &[]
         };
-        let intent = if let Some(m) = self.state.monitors.get_mut(mon) {
-            let context = m.layout_resizes.get_mut(&scope).unwrap();
-            context.sync(topology, area, gap, frames.clone());
-            context.sync_groups(groups);
-            context.intent
-        } else {
-            None
-        };
-        let Some(intent) = intent else {
+        let context = self.state.monitors[mon]
+            .layout_resizes
+            .get_mut(&scope)
+            .expect("checked active resize scope");
+        context.sync(topology, area, gap, frames);
+        context.sync_group_snapshot(groups);
+        let Some(intent) = context.intent else {
             self.prune_layout_resize(mon, scope);
             return (results, false);
         };
-        let Some(anchor) = frames.iter().find(|f| f.client == intent.client) else {
+        let Some(anchor) = context.frames.iter().find(|f| f.client == intent.client) else {
             return (results, false);
         };
         let start =
             master_resize::intent_from_rect(anchor.client, anchor.rect, area, gap, anchor.border);
-        let hints = self.layout_resize_hints(backend, &frames);
-        let fit = |key: ClientKey, w: i32, h: i32| {
-            let border = frames
-                .iter()
-                .find(|f| f.client == key)
-                .map_or(0, |f| f.border);
-            let w = if scope.1 == LayoutEnum::SCROLLING.0 {
-                w.min(master_resize::usable_content(area, gap, border).0 as i32)
-            } else {
-                w
-            };
-            hints.get(&key).map_or((w, h), |hint| {
-                GeometryConstraints::calculate_constrained_size(w, h, hint)
-            })
-        };
-        if let Some((_, mut plan)) =
-            master_resize::bounded_plan(area, gap, &frames, start, intent, &fit)
-        {
+        if let Some((_, mut plan)) = self.plan_layout_resize(backend, mon, scope, start, intent) {
             if scope.1 == LayoutEnum::SCROLLING.0 {
                 let group = self
                     .scrolling_state_for_monitor(mon)
                     .and_then(|s| s.focused_column_index().and_then(|i| s.columns.get(i)))
-                    .cloned()
-                    .unwrap_or_default();
-                if !master_resize::center_group(area, gap, &mut plan, &group) {
+                    .map_or(&[][..], Vec::as_slice);
+                if !master_resize::center_group(area, gap, &mut plan, group) {
                     return (results, false);
                 }
             }
@@ -214,7 +225,6 @@ impl Jwm {
             .monitors
             .get(mon)
             .and_then(|m| m.layout_resizes.get(&scope))
-            .cloned()
         else {
             return false;
         };
@@ -236,30 +246,8 @@ impl Jwm {
                 c.geometry.border_w,
             )
         };
-        let hints = self.layout_resize_hints(backend, &context.frames);
-        let fit = |key: ClientKey, w: i32, h: i32| {
-            let border = context
-                .frames
-                .iter()
-                .find(|f| f.client == key)
-                .map_or(0, |f| f.border);
-            let w = if scope.1 == LayoutEnum::SCROLLING.0 {
-                w.min(master_resize::usable_content(context.area, context.gap, border).0 as i32)
-            } else {
-                w
-            };
-            hints.get(&key).map_or((w, h), |hint| {
-                GeometryConstraints::calculate_constrained_size(w, h, hint)
-            })
-        };
-        let Some((effective, _)) = master_resize::bounded_plan(
-            context.area,
-            context.gap,
-            &context.frames,
-            start,
-            wanted,
-            &fit,
-        ) else {
+        let Some((effective, _)) = self.plan_layout_resize(backend, mon, scope, start, wanted)
+        else {
             return false;
         };
         if let Some(c) = self
