@@ -55,8 +55,11 @@ DMA-BUF import, conversion, submit and output stages.
 
 ## Native Wayland host path
 
-A fixed read-only Wayland window or a single full desktop output with
-matching logical and capture dimensions can use linear XRGB8888 DMA-BUFs.
+A fixed read-only Wayland window or a single full desktop output can use
+linear XRGB8888 DMA-BUFs. For a scaled output, the compositor's requested
+pixel extent sizes the buffer. The logical desktop extent still determines
+the source dimensions for input, cursor placement and the encoded bounds.
+Both stay consistent with SHM across a live fallback.
 The host waits for capture completion and owns a fresh buffer through GPU
 conversion to NV12 on the compositor's DRM device. Only the visible source
 rectangle contributes pixels, even if storage includes alignment padding.

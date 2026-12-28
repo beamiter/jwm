@@ -91,8 +91,9 @@ fn native_cli_desktop_gpu_capture_and_fresh_shm_fallback() {
     assert!(report.contains("509x501 to 256x256, four colors matched"));
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 
-    run(Failure::WithdrawGlobal);
-    run(Failure::RejectFrame);
+    run(Failure::WithdrawGlobal, 1.25, [512, 384]);
+    run(Failure::RejectFrame, 2.0, [320, 240]);
+    run(Failure::WithdrawGlobal, 1.0, [640, 480]);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +102,7 @@ enum Failure {
     RejectFrame,
 }
 
-fn run(failure: Failure) {
+fn run(failure: Failure, scale: f64, logical: [u16; 2]) {
     use crate::backend::wayland::state::JwmWaylandState;
     use std::os::unix::fs::MetadataExt;
     let path = PathBuf::from(
@@ -120,6 +121,19 @@ fn run(failure: Failure) {
             cmd.args(["--allow-h264", "--stats-json", "--fps", "20"])
                 .env("JWM_REMOTE_GPU_CAPTURE", &path);
         });
+    // Configure the physical 640x480 output before dispatching the first
+    // desktop request. Both transports must report the same logical area.
+    fixture
+        .output
+        .as_ref()
+        .unwrap()
+        .screen
+        .change_current_state(
+            None,
+            None,
+            Some(smithay::output::Scale::Fractional(scale)),
+            None,
+        );
     fixture.lossy_aspect = Some((4, 3));
     let device = path.metadata().unwrap().rdev();
     for server in [&mut fixture.native, &mut fixture.local] {
@@ -175,6 +189,7 @@ fn run(failure: Failure) {
         },
     );
     let first = latest_host_stats(f).unwrap();
+    assert_eq!(first["source_dimensions"], json!(logical));
     let native_presentations = f.dmabuf_presentations;
     assert!(native_presentations > 0);
     let role = f.surface.clone().unwrap();
@@ -218,6 +233,7 @@ fn run(failure: Failure) {
     );
     assert!(!f.output.as_ref().unwrap().reject);
     let cpu = latest_host_stats(f).unwrap();
+    assert_eq!(cpu["source_dimensions"], json!(logical));
     assert_eq!(first["session_id"], cpu["session_id"]);
     for key in ["source_epoch", "geometry_epoch"] {
         assert_eq!(first["last_sent_frame"][key], cpu["last_sent_frame"][key]);
@@ -236,6 +252,7 @@ fn run(failure: Failure) {
         println!(
             "{}",
             json!({
+                "scale":scale, "source_dimensions":stats["source_dimensions"],
                 "failure":format!("{failure:?}"), "mode": stats["mode"], "codec": stats["last_sent_frame"]["codec"],
                 "confirmed": stats["drawn_acks"], "damage_skipped": stats["damage_skipped"],
                 "samples": samples, "viewer_dmabuf": dmabuf

@@ -3293,7 +3293,9 @@ includes the time to consume its event.
 - On a JWM Wayland desktop host, set `JWM_REMOTE_GPU_CAPTURE` to the local
   compositor's render node and use `host --wayland-desktop --once --allow-h264`.
   Choose a single full output with `--monitor NAME` or use a single-output
-  desktop. Its logical and capture dimensions must match. The compositor
+  desktop. Integer and fractional output scales are supported. The host
+  imports the full capture buffer and reports the logical desktop size
+  for input and cursor placement, including after a fallback. The compositor
   must support linear XRGB8888 DMA-BUFs on that device. Region, combined
   multi-output and switchable shares keep the ordinary SHM path.
   Desktop permissions, cursor handling and change notifications are the
@@ -3647,23 +3649,25 @@ pixels through encoding, transport, and drawing.
 
 ## MVP limits
 
-- one connected controller at a time: a second viewer is authenticated,
-  told so, and disconnected immediately rather than left waiting;
-- one active region, RandR monitor, or combined X root (the default), selected
-  from at most 32 explicitly granted sources, with
-  the host XFixes cursor
-  shown through the negotiated independent plane or composited-video fallback; the viewer cursor is transparent during ordinary input
-  forwarding and an active grab, while view-only and released-grab windows keep
-  a visible local cursor; the rest of the client desktop is never affected;
-- video uses JPEG tiles or automatic hardware video over SSH and direct X11
-  connections. Clipboard sharing covers text, images and files;
-- video uses cumulative display acknowledgements, at most two unacknowledged
-  frames, and one latest queued frame; persistently slow viewers therefore
-  reduce capture/encode/network work instead of accumulating stale video;
-- encrypted PSK-authenticated direct and relayed transport with ephemeral forward secrecy
-  in v3; no independent per-device identity or automatic key rotation;
-- inter-keystroke timing is not hidden;
-- X11 `x11rb`/`xcb` JWM sessions only.
+- One connected controller at a time. A multi-session host authenticates
+  a second viewer, reports the busy session and closes that connection.
+- One active region, monitor or combined desktop at a time. The viewer
+  can switch among at most 32 explicitly granted sources. On both X11 and
+  JWM Wayland the host cursor may travel separately or appear in the video.
+  The X11 viewer hides its local cursor during ordinary input forwarding
+  and active grabs. View-only and released-grab windows keep a local cursor.
+- Desktop sessions support JPEG tiles, negotiated hardware video and
+  optional clipboard sharing of text, images and files.
+- Video uses cumulative display acknowledgements. At most two frames await
+  confirmation and the queue keeps only the latest pending frame. A slow
+  viewer reduces capture, encoding and network work.
+- Direct and relayed sessions use encrypted PSK-authenticated transport
+  with ephemeral forward secrecy in v3. There is no independent per-device
+  identity or automatic key rotation.
+- Inter-keystroke timing is visible.
+- JWM supports `x11rb`, `xcb` and `wayland-udev` desktop sessions.
+  A Wayland host serves one foreground session. Input, clipboard and
+  sound require local approval. A lock or layout change ends the share.
 
 `jwm-tool health` prints compact `session_lock` for remote control operators.
 

@@ -1,4 +1,4 @@
-//! GPU export is confined to a fixed, unscaled output. Composite layouts
+//! GPU export is confined to a fixed, full output. Composite layouts
 //! and regions stay on the normal crop path, including on fallback.
 use super::super::{Desktop, PROTOCOL_TIMEOUT, Plan, Rect, RemoteResult};
 use super::{Gpu, State};
@@ -22,19 +22,15 @@ fn direct_output(plans: &[Plan], monitors: &[ActiveMonitor]) -> Option<usize> {
 }
 
 impl Desktop {
-    fn gpu_output(&self) -> RemoteResult<usize> {
+    fn gpu_output(&self) -> RemoteResult<(usize, (u16, u16))> {
         let i = direct_output(&self.plans, self.monitors())
             .ok_or("Wayland GPU capture requires one fixed full output")?;
         let output = &self.wire.state.outputs[i];
-        if output.session.is_none()
-            || !output.done
-            || output.size != Some(self.plans[0].rect.size())
-        {
-            return Err(
-                "Wayland GPU capture requires matching logical and capture dimensions".into(),
-            );
-        }
-        Ok(i)
+        let size = output
+            .size
+            .filter(|_| output.session.is_some() && output.done)
+            .ok_or("Wayland GPU capture constraints are incomplete")?;
+        Ok((i, size))
     }
 
     pub(in crate::remote) fn probe_gpu_capture(
@@ -42,7 +38,7 @@ impl Desktop {
         path: &Path,
         fps: u16,
     ) -> RemoteResult<CaptureDevice> {
-        let i = self.gpu_output()?;
+        let (i, _) = self.gpu_output()?;
         let state = &mut self.wire.state;
         let path = state.gpu.activate(&state.outputs[i].formats, path)?;
         self.last_readback = None;
@@ -63,7 +59,7 @@ impl Desktop {
     }
 
     pub(in crate::remote) fn frame_gpu(&mut self) -> RemoteResult<Option<Frame>> {
-        let i = self.gpu_output()?;
+        let (i, visible) = self.gpu_output()?;
         let source = self.plans[0].rect.size();
         let Some(encoded) = self.next_dimensions()? else {
             return Ok(None);
@@ -71,11 +67,16 @@ impl Desktop {
         let deadline = Instant::now() + PROTOCOL_TIMEOUT;
         let wire = &mut self.wire;
         wire.state.check()?;
-        let frame =
-            wire.state
-                .gpu
-                .allocate(&wire.state.outputs[i].formats, source, encoded, self.epoch)?;
-        wire.state.gpu.start_import(&wire.queue.handle(), &frame)?;
+        let frame = wire.state.gpu.allocate(
+            &wire.state.outputs[i].formats,
+            visible,
+            source,
+            encoded,
+            self.epoch,
+        )?;
+        wire.state
+            .gpu
+            .start_import(&wire.queue.handle(), &frame.pixels)?;
         let wait = wire.wait(deadline, |state| state.gpu.answered());
         let target = wire.state.gpu.finish_import(wait)?;
         wire.capture(&[i], Some(&target.0), deadline)?;

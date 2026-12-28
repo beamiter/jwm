@@ -42,6 +42,8 @@ const FENCE_LIMIT: Duration = Duration::from_millis(100);
 pub(in crate::remote) struct Frame {
     pub(in crate::remote) pixels: Pixels,
     pub(in crate::remote) geometry_epoch: u64,
+    // Geometry in the peer's input and cursor coordinate space. A scaled
+    // Wayland output can supply a different number of pixels.
     pub(in crate::remote) source: (u16, u16),
     pub(in crate::remote) encoded: (u16, u16),
 }
@@ -105,6 +107,11 @@ impl Pixels {
             self.visible,
             modifiers,
         )
+    }
+
+    #[cfg(feature = "remote-wayland")]
+    pub(in crate::remote) fn visible_size(&self) -> (u16, u16) {
+        self.visible
     }
 
     #[cfg(feature = "remote-wayland")]

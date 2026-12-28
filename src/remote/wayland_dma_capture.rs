@@ -138,6 +138,7 @@ impl Gpu {
     pub(super) fn allocate(
         &self,
         formats: &Formats,
+        visible: (u16, u16),
         source: (u16, u16),
         encoded: (u16, u16),
         geometry_epoch: u64,
@@ -161,7 +162,9 @@ impl Gpu {
             v.checked_next_multiple_of(16)
                 .ok_or("Wayland DMA-BUF extent overflow")
         };
-        let storage = (align(source.0)?, align(source.1)?);
+        // Allocate and import the compositor's requested pixels. The logical
+        // source size belongs to the wire metadata and never sizes this buffer.
+        let storage = (align(visible.0)?, align(visible.1)?);
         let output = device.create_buffer_object::<()>(
             u32::from(storage.0),
             u32::from(storage.1),
@@ -173,7 +176,7 @@ impl Gpu {
         }
         let pixels = Pixels::from_xrgb(
             File::from(output.fd()?),
-            source,
+            visible,
             storage,
             output.stride(),
             output.offset(0),
@@ -191,7 +194,7 @@ impl Gpu {
     pub(super) fn start_import<D: Dispatch<ZwpLinuxBufferParamsV1, ()> + 'static>(
         &mut self,
         qh: &QueueHandle<D>,
-        frame: &Frame,
+        pixels: &Pixels,
     ) -> RemoteResult<()> {
         if self.request.is_some() {
             return Err("Wayland GPU import already pending".into());
@@ -202,11 +205,12 @@ impl Gpu {
             .ok_or("Wayland DMA-BUF global unavailable")?
             .1
             .create_params(qh, ());
-        let (fd, offset, pitch) = frame.pixels.wayland_plane();
+        let (width, height) = pixels.visible_size();
+        let (fd, offset, pitch) = pixels.wayland_plane();
         request.add(fd, 0, offset, pitch, 0, 0);
         request.create(
-            frame.source.0.into(),
-            frame.source.1.into(),
+            width.into(),
+            height.into(),
             XRGB8888,
             params::Flags::empty(),
         );

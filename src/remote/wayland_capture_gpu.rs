@@ -56,12 +56,14 @@ impl WaylandCapture {
             self.limits,
         );
 
-        let frame = self
-            .state
-            .gpu
-            .allocate(&self.state.formats, source, encoded, self.epoch)?;
+        let frame =
+            self.state
+                .gpu
+                .allocate(&self.state.formats, source, source, encoded, self.epoch)?;
         let deadline = Instant::now() + PROTOCOL_TIMEOUT;
-        self.state.gpu.start_import(&self.queue.handle(), &frame)?;
+        self.state
+            .gpu
+            .start_import(&self.queue.handle(), &frame.pixels)?;
         let wait = self.drive_until(deadline, |s| s.gpu.answered() || s.session_stopped);
         let buffer = self.state.gpu.finish_import(wait)?;
         self.capture_gpu_buffer(&buffer, source, deadline)?;
