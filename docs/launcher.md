@@ -398,6 +398,31 @@ Bare numbers such as `42` remain searches. Queries like
 incomplete or invalid calculation, including division by zero, shows a
 hint and disables activation. Clear with `Ctrl+U` to search again.
 
+### Percentages and discounts
+
+Type `15% of 240` to find the discount amount, or `15% off 240` to find
+the price after the discount. Press `Enter` to copy the number.
+
+| Query | Result | Meaning |
+| --- | --- | --- |
+| `15% of 240` | 36 | The part corresponding to 15 percent |
+| `15% off (200+40)` | 204 | The amount left after a 15 percent discount |
+| `25% of 2 h to min` | 30 min | A quarter of two hours |
+| `pct(30,200)` | 15 | What percentage of 200 is 30? |
+| `change(100,80)` | -20 | The percentage change from 100 to 80 |
+| `adjust(240,15)` | 276 | A 15 percent increase |
+| `调整（２４０，－１５）` | 204 | A 15 percent decrease |
+
+`pct(part,whole)` (占比) requires a nonzero whole. `change(before,after)`
+(变化率) requires a positive starting value. Both return a number you can
+reuse as a rate in `adjust(base,rate)` (调整).
+
+`% of` and `% off` have the same precedence as multiplication and evaluate
+from left to right. Put a space or opening parenthesis after the word.
+Discounts range from 0 to 100 percent. A bare `%` still calculates the
+remainder, so `7%4` gives 3. While editing `=15%`, finish the expression
+before pressing `Enter`.
+
 ## Color contrast
 
 Open **Alt+R** and type `contrast: #172554 on #DBEAFE`. The first color is
@@ -656,6 +681,26 @@ or include it among shifts. For example, `2024-01-15 +1mo end of month -1d`
 moves to February 15, then February 29, then February 28. Chinese forms
 include `周初`, `周末`, `月初`, `月底`, `季初`, `季度末`, `年初` and `年底`.
 
+### Find a weekday within a month
+
+Use `first` through `fifth`, `1st` through `5th`, or `last` with a weekday
+and `of month`. Without a date, the search uses the current month.
+`last Fri` by itself still means Friday of the previous week.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `date: 2nd Tuesday of month 2024-02-01` | `2024-02-13` |
+| `日期：２０２４－０２－０１本月第二个星期二` | `2024-02-13` |
+| `date: 5th Thu of month 2024-02-14` | `2024-02-29` |
+| `date: last Fri of month 2024-02-14` | `2024-02-23` |
+| `time: last Fri of month 2024-02-14 5pm London to Tokyo` | `2024-02-24 02:00 +09:00` |
+
+Use one weekday occurrence or period boundary per end of a range.
+You can add shifts after the weekday. A missing fifth occurrence, such
+as the fifth Friday of February 2024, leaves the query open for editing.
+In a meeting query, JWM finds the weekday in the first city's calendar
+before converting the time.
+
 ## Unit conversions
 
 Open the launcher with `Alt+R` and type a quantity, its unit and the
@@ -866,7 +911,8 @@ as ordinary text. **Apps** and **Pinned** have their own
 [application filters](#filter-applications).
 
 The Windows scope suggests completions for an unfinished state, screen or workspace
-filter. For example, `/is:m` offers `is:minimized` and `is:maximized`.
+filter. For example, `/is:m` offers `is:minimized`, `is:multitag` and
+`is:maximized`.
 `窗口：-状态：最` offers `-状态：最小化` and `-状态：最大化`.
 After `/tag:1,3-`, the hint offers `tag:1,3-5`. The suggestions leave
 the query unchanged until you accept one. With no matching results, press
@@ -920,6 +966,8 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | `tag:3`, `标签：3`, `工作区：3` | One-based workspace number. A window on more than one tag matches each of them. Sticky windows match every configured tag. |
 | `tag:current`, `工作区：当前` | On at least one active workspace of the window's own screen. Includes minimized and sticky windows. |
 | `tag:other`, `工作区：其他` | On no active workspace of the window's own screen. |
+| `is:single`, `状态：单工作区` | Assigned to exactly one configured workspace. Excludes sticky windows. |
+| `is:multitag`, `状态：多工作区` | Assigned to at least two configured workspaces. Excludes sticky windows. |
 | `is:focused`, `状态：聚焦` | The window with input focus on the selected screen. A remembered selection on another screen does not match. |
 | `is:visible`, `状态：可见` | Showing on an active tag of its own screen, including another screen. |
 | `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |

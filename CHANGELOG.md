@@ -7,6 +7,15 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- In **Alt+R**, calculate discounts, shares and percentage changes.
+  `15% off 240` gives 204 and `change(80,100)` gives 25.
+- Find a weekday within a month in dates, ranges and meeting times.
+  `date: last Fri of month 2024-02-14` returns `2024-02-23`.
+- Filter clipboard history by time since the last copy. Try `age:<15m`
+  or `距今：１－３小时` in **Ctrl+Alt+V**.
+- Find windows assigned to one workspace with `is:single` or several
+  with `is:multitag`. Use `is:sticky` for windows shown on every workspace.
+
 - In **Alt+R**, calculate travel time, distance or average speed.
   Try `150 km at 60 km/h to min` or `５公里用时２５分钟转公里／小时`.
 - Count weekdays between dates, skipping the start and counting through

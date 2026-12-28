@@ -116,6 +116,10 @@ not a new tiling paradigm and not a feature-count race.
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
+| [Calculate a discount](docs/launcher.md#percentages-and-discounts) | In **Alt+R**, type `15% off 240` or `调整（２４０，－１５）`. Press **Enter** to copy `204`. |
+| [Find a weekday within a month](docs/launcher.md#find-a-weekday-within-a-month) | Try `date: last Fri of month` in **Alt+R** for this month's last Friday. |
+| [Find windows on several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, type `/is:multitag` or `窗口：状态：多工作区`. |
+| [Find recent copies](docs/clipboard.md#find-copies-by-age) | In **Ctrl+Alt+V**, type `age:<15m` for items copied in the past 15 minutes. |
 | [Calculate travel time, distance or speed](docs/launcher.md#calculate-travel-time-distance-or-speed) | In **Alt+R**, try `150 km at 60 km/h to min`, `90 km/h for 1h30min to km` or `５公里用时２５分钟转公里／小时`. |
 | [Estimate a file transfer](docs/launcher.md#estimate-a-file-transfer) | In **Alt+R**, try `1 GB at 100 Mbps to s` or `８兆比特每秒持续１分３０秒转兆字节`. |
 | [Find links by site](docs/clipboard.md#find-links-by-site) | In **Ctrl+Alt+V**, try `domain:example.org is:cleanable` to find links you can clean with **F1**. |
