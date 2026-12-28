@@ -22,7 +22,9 @@ SIZE = (3840, 2160)
 COLORS = {"gray": (146, 146, 146), "rgb": (30, 68, 229)}
 ALPHA_COLORS = {"gray-alpha": (146, 146, 146)}
 RGBA_COLORS = {"rgba": (30, 68, 229)}
-ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS
+FRACTIONAL_COLORS = {"rgb-fractional": (30, 68, 229)}
+FRACTIONAL_SIZE = (3839, 2159)
+ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS
 SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
 TRIALS = 3
 
@@ -39,7 +41,7 @@ def fixture(root, layout):
     for index, (name, size, rgb) in enumerate(corpus.SPECS, 1):
         if index == 3:
             name, size, rgb = ("03-large-alpha.png" if layout in ALPHA_COLORS | RGBA_COLORS else "03-large-opaque.png",
-                               SIZE, ALL_COLORS[layout])
+                               FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE, ALL_COLORS[layout])
         image = corpus.fixture_image(index, size, rgb)
         if index == 3 and layout == "gray":
             image = image.convert("L")
@@ -60,8 +62,8 @@ def fixture(root, layout):
         with Image.open(path) as read:
             read.load()
             if index == 3:
-                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA"}[layout]
-                if read.mode != mode or "transparency" in read.info or read.size != SIZE:
+                mode = {"gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA", "rgb-fractional": "RGB"}[layout]
+                if read.mode != mode or "transparency" in read.info or read.size != size:
                     raise ValueError("wrong packed PNG layout")
                 if layout in ALPHA_COLORS | RGBA_COLORS and any(
                         read.getpixel((round(x*size[0]), round(pilot.ALPHA_Y*size[1]))) !=
@@ -100,7 +102,7 @@ INTERVALS = {
     "queued_to_after_paint": ("queued", "after_paint"),
 }
 
-def first_decode(trace):
+def first_decode(trace, source=SIZE):
     events = [m.groups() for line in trace.splitlines() if (m := TRACE.fullmatch(line))]
     # The first bound raster is the initial large image. Reject a cached or
     # full-size decode, rather than counting a different path as the optimization.
@@ -116,10 +118,10 @@ def first_decode(trace):
     if positions != sorted(positions):
         raise ValueError("initial raster phases out of order")
     fields = dict(re.findall(r"(\w+)=([^\s]+)", next(d for p, _, d in scoped if p == "decode_end")))
-    if fields.get("backend") != "png" or fields.get("source") != "3840x2160":
+    if fields.get("backend") != "png" or fields.get("source") != f"{source[0]}x{source[1]}":
         raise ValueError("wrong PNG source or backend")
     w, h = map(int, fields["output"].split("x"))
-    if not (0 < w < SIZE[0] and 0 < h < SIZE[1]):
+    if not (0 < w < source[0] and 0 < h < source[1]):
         raise ValueError("not a downsampled PNG")
     decode, resize = int(fields["decode_us"]), int(fields["resize_us"])
     if decode < 0 or resize < 0:
@@ -174,6 +176,9 @@ def receipt(report, manifest, binary_sha, layout):
             or (expected.get("gray_alpha") is True) != (layout == "gray-alpha")
             or (expected.get("rgba_alpha") is True) != (layout == "rgba")):
         raise ValueError("wrong fixture layout")
+    source = FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE
+    if layout in FRACTIONAL_COLORS and expected.get("size") != list(source):
+        raise ValueError("wrong fractional source geometry")
     samples = []
     for trial in range(1, TRIALS + 1):
         portion = [r for r in rows if r.get("trial") == trial]
@@ -195,17 +200,17 @@ def receipt(report, manifest, binary_sha, layout):
                 raise ValueError("missing or mismatched alpha pixel witness")
             for witness in witnesses:
                 pilot.validate_alpha_pixels(witness["pixels"])
-        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text()),
+        samples.append({"ms": cold, **first_decode((report / f"trial-{trial}.stderr").read_text(), source),
                         **observer_receipt(portion, measured[0], cold)})
     return samples
 
 
-def summary(root, alpha=False, rgba=False):
+def summary(root, alpha=False, rgba=False, fractional=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in (FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
@@ -219,6 +224,12 @@ def summary(root, alpha=False, rgba=False):
             if (SIZE[0] % w or SIZE[1] % h or SIZE[0] // w != SIZE[1] // h
                     or SIZE[0] // w not in (2, 3, 4, 5, 6)):
                 raise ValueError("RGB/RGBA fixture did not exercise a fixed square reduction")
+        if layout in FRACTIONAL_COLORS:
+            w, h = next(iter(outputs))
+            sw, sh = FRACTIONAL_SIZE
+            if not (0 < w < sw and 0 < h < sh and sw // w >= 3
+                    and (sw % w or sh % h)):
+                raise ValueError("fractional RGB fixture did not exercise the weighted path")
         result[layout] = {}
         for variant, samples in groups.items():
             times = sorted(row["ms"] for row in samples)
@@ -248,11 +259,12 @@ def main():
     layouts = p.add_mutually_exclusive_group()
     layouts.add_argument("--alpha", action="store_true")
     layouts.add_argument("--rgba", action="store_true")
+    layouts.add_argument("--fractional", action="store_true")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional), indent=2))
 
 
 if __name__ == "__main__":

@@ -313,7 +313,85 @@ fn resample_packed<const CHANNELS: usize>(
         }
         return resample_integral_packed::<CHANNELS>(image, width, height, cancel);
     }
+    // Smaller horizontal reductions do not consistently benefit from
+    // the edge/interior split; retain the original weighted filter.
+    if CHANNELS == 3 && image.width / width >= 3 {
+        return resample_weighted_rgb(image, width, height, cancel);
+    }
     resample_weighted_packed::<CHANNELS>(image, width, height, cancel)
+}
+
+// For packed RGB, horizontal overlap has at most two partial edge
+// samples; all interior pixels have the same full weight. Sum the
+// interior before multiplying and apply the vertical weight once per
+// source row. This is integer distributivity, not another rounding pass.
+// At the source axis limit (8192), each horizontal sum is <= 8192*255.
+// The final u64 sum remains bounded by source area * 255.
+fn resample_weighted_rgb(
+    image: Raster<'_>,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let left = x * image.width;
+            let right = left + image.width;
+            let first = left / width;
+            let last = (right - 1) / width;
+            // Dispatch requires strictly smaller width: at least two
+            // source pixels contribute to every destination interval.
+            debug_assert!(first < last);
+            (
+                first as usize * 3,
+                last as usize * 3,
+                (first + 1) * width - left,
+                right - last * width,
+            )
+        })
+        .collect();
+    let stride = image.width as usize * 3;
+    let area = u64::from(image.width) * u64::from(image.height);
+    let tall_footprint = image.height / height >= 32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        ensure_active(cancel)?;
+        let top = y * image.height;
+        let bottom = top + image.height;
+        for &(first, last, left_weight, right_weight) in &columns {
+            let mut rgb = [0_u64; 3];
+            for sy in top / height..bottom.div_ceil(height) {
+                if tall_footprint && sy % 32 == 0 {
+                    ensure_active(cancel)?;
+                }
+                let wy = u64::from(bottom.min((sy + 1) * height) - top.max(sy * height));
+                let row = &image.bytes[sy as usize * stride..(sy as usize + 1) * stride];
+                let mut inner = [0_u32; 3];
+                for pixel in row[first + 3..last].as_chunks::<3>().0 {
+                    inner[0] += u32::from(pixel[0]);
+                    inner[1] += u32::from(pixel[1]);
+                    inner[2] += u32::from(pixel[2]);
+                }
+                for channel in 0..3 {
+                    let horizontal = inner[channel] * width
+                        + u32::from(row[first + channel]) * left_weight
+                        + u32::from(row[last + channel]) * right_weight;
+                    rgb[channel] += u64::from(horizontal) * wy;
+                }
+            }
+            rgba.extend_from_slice(&[
+                ((rgb[0] + area / 2) / area) as u8,
+                ((rgb[1] + area / 2) / area) as u8,
+                ((rgb[2] + area / 2) / area) as u8,
+                255,
+            ]);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
 }
 
 fn resample_weighted_packed<const CHANNELS: usize>(
@@ -679,6 +757,182 @@ mod tests {
                 }
             }
             eprintln!("scale={scale} fit={fit:?} total={total:?} decode={decode:?}");
+        }
+    }
+
+    #[test]
+    fn fractional_rgb_preserves_weighted_edges_and_cancel_counts() {
+        use std::cell::Cell;
+        for (w, h, width, height) in [
+            (8192, 1, 8191, 1),
+            (8192, 1, 1, 1),
+            (127, 257, 7, 3),
+            (129, 8192, 128, 1),
+            (257, 127, 128, 126),
+            (13, 9, 12, 8),
+            (7, 3, 4, 2),
+        ] {
+            let bytes: Vec<_> = (0..w as usize * h as usize * 3)
+                .map(|i| (i.wrapping_mul(97) ^ (i >> 3)) as u8)
+                .collect();
+            let raster = Raster {
+                width: w,
+                height: h,
+                bytes: &bytes,
+            };
+            assert_eq!(
+                resample_weighted_packed::<3>(raster, width, height, &|| false),
+                resample_weighted_rgb(raster, width, height, &|| false)
+            );
+            for stop in [1, 2, 3, 5, 10] {
+                let a = Cell::new(0);
+                let b = Cell::new(0);
+                let check = |c: &Cell<usize>| {
+                    c.set(c.get() + 1);
+                    c.get() >= stop
+                };
+                assert_eq!(
+                    resample_weighted_packed::<3>(raster, width, height, &|| check(&a)),
+                    resample_weighted_rgb(raster, width, height, &|| check(&b))
+                );
+                assert_eq!(a.get(), b.get());
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_rgb_preview_and_viewer_preserve_profile_and_transparency() {
+        use crate::{
+            Consumer, PreviewFormat, decode_png_samples, decode_preview_image,
+            decode_viewer_thumbnail, srgb_icc_profile,
+        };
+        let (w, h, edge) = (127, 91, 23);
+        let pixels: Vec<_> = (0..w * h * 3).map(|i| (i * 97 % 251) as u8).collect();
+        let size = PreviewSize::Fit {
+            width: edge,
+            height: edge,
+        };
+        let (width, height) = size.dimensions(w, h).unwrap();
+        for (profile, transparent) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut bytes = Vec::new();
+            let mut info = png::Info::with_size(w, h);
+            info.color_type = png::ColorType::Rgb;
+            if profile {
+                info.icc_profile = Some(srgb_icc_profile().unwrap().into());
+            }
+            if transparent {
+                info.trns = Some(vec![0, pixels[0], 0, pixels[1], 0, pixels[2]].into());
+            }
+            png::Encoder::with_info(&mut bytes, info)
+                .unwrap()
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+            let samples = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+            let expected = match samples.layout {
+                SampleLayout::Rgb => resample_weighted_packed::<3>(
+                    Raster {
+                        width: w,
+                        height: h,
+                        bytes: &samples.bytes,
+                    },
+                    width,
+                    height,
+                    &|| false,
+                ),
+                SampleLayout::Rgba => resample_weighted::<false>(
+                    into_rgba(samples, &|| false).unwrap(),
+                    width,
+                    height,
+                    &|| false,
+                ),
+                _ => panic!("unexpected normalized layout"),
+            }
+            .unwrap();
+            assert_eq!(
+                decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                    .unwrap()
+                    .image,
+                expected
+            );
+            assert_eq!(
+                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "paired normalized RGB fractional Fit and actual PNG decode; not GUI latency"]
+    fn compare_fractional_rgb_fit_paths() {
+        use crate::{Consumer, PreviewFormat, decode_png_samples, decode_preview_image};
+        use std::time::Instant;
+        let bytes = std::fs::read(std::env::var("JWM_PNG_RGB_BENCH").unwrap()).unwrap();
+        let samples = decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+        assert_eq!(samples.layout, SampleLayout::Rgb);
+        assert_eq!((samples.width, samples.height), (3840, 2160));
+        let raster = Raster {
+            width: samples.width,
+            height: samples.height,
+            bytes: &samples.bytes,
+        };
+        for (w, h) in [
+            (3839, 2159),
+            (1919, 1079),
+            (1365, 768),
+            (1280, 719),
+            (1000, 562),
+            (777, 437),
+            (301, 169),
+        ] {
+            let size = PreviewSize::Fit {
+                width: w,
+                height: h,
+            };
+            let (w, h) = size.dimensions(raster.width, raster.height).unwrap();
+            let old = resample_weighted_packed::<3>(raster, w, h, &|| false).unwrap();
+            for trial in 0..14 {
+                let mut fit = [0.; 2];
+                let mut total = [0.; 2];
+                for variant in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = Instant::now();
+                    let result = if variant == 0 {
+                        resample_weighted_packed::<3>(raster, w, h, &|| false)
+                    } else {
+                        resample_packed::<3>(raster, w, h, &|| false)
+                    }
+                    .unwrap();
+                    fit[variant] = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(result, old);
+                    let start = Instant::now();
+                    let result = if variant == 0 {
+                        let sample =
+                            decode_png_samples(&bytes, Consumer::Preview, &|| false).unwrap();
+                        resample_weighted_packed::<3>(
+                            Raster {
+                                width: sample.width,
+                                height: sample.height,
+                                bytes: &sample.bytes,
+                            },
+                            w,
+                            h,
+                            &|| false,
+                        )
+                        .unwrap()
+                    } else {
+                        decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                            .unwrap()
+                            .image
+                    };
+                    total[variant] = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(result, old);
+                }
+                println!(
+                    "FRACTIONAL_RGB_PAIR {w},{h},{trial},{:.6},{:.6},{:.6},{:.6}",
+                    fit[0], fit[1], total[0], total[1]
+                );
+            }
         }
     }
 

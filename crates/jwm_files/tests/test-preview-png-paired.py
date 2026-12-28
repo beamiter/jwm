@@ -47,6 +47,38 @@ class PngPaired(unittest.TestCase):
                 surface.paste(preview, (40, 60))
                 pilot.verify_large_marker(lambda x, y: surface.getpixel((x, y)), *surface.size, item["center_rgb"], 3)
 
+    def test_fractional_fixture_and_strict_geometry(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "rgb-fractional"
+            paired.fixture(fixture, "rgb-fractional")
+            images, entries = pilot.verified_fixture(fixture)
+            item = entries[2]
+            self.assertEqual(item["size"], list(paired.FRACTIONAL_SIZE))
+            with Image.open(images / item["name"]) as image:
+                self.assertEqual(image.mode, "RGB")
+                preview = image.resize((768, 431))
+            surface = Image.new("RGB", (848, 551), (25,27,30))
+            surface.paste(preview, (40,60))
+            pilot.verify_large_marker(lambda x,y: surface.getpixel((x,y)), *surface.size,
+                                      item["center_rgb"], 3)
+            source_trace = trace().replace("3840x2160", "3839x2159").replace("640x360", "768x431")
+            got = paired.first_decode(source_trace, paired.FRACTIONAL_SIZE)
+            self.assertEqual(got["output"], [768,431])
+            with self.assertRaises(ValueError):
+                paired.first_decode(source_trace)
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            def sample(w,h):
+                return dict(got, output=[w,h], ms=50,
+                            **{f"observer_{name}_ns": 12_500_000 for name in paired.OBSERVER})
+            with patch.object(paired, "receipt", return_value=[sample(768,431)]*3):
+                self.assertEqual(paired.summary(root, fractional=True)["rgb-fractional"]["baseline"]["n"], 6)
+            for wrong in ([sample(1919,1079)]*3, [sample(768,431),sample(769,432),sample(768,431)]):
+                with patch.object(paired, "receipt", return_value=wrong), self.assertRaises(ValueError):
+                    paired.summary(root, fractional=True)
+
     def test_gray_alpha_layout_and_composition(self):
         self.check_alpha_layout_and_composition("gray-alpha", "LA", "gray_alpha")
 
