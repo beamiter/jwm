@@ -311,7 +311,14 @@ mod tests {
             assert!(filter_hint(query).unwrap().contains(expected), "{query}");
         }
         for (input, alternatives) in [
-            ("is:m", "Try is:minimized   or is:maximized"),
+            (
+                "is:m",
+                "Try is:minimized   or is:multitag   or is:maximized",
+            ),
+            ("is:mu", "Try is:multitag"),
+            ("-is:sticky,si", "Try -is:sticky,single"),
+            ("－状态：紧急、多", "Try -状态：紧急、多工作区"),
+            ("状态：单工", "Try 状态：单工作区"),
             (
                 "title:notes -is:f",
                 "Try -is:floating   or -is:fullscreen   or -is:focused   or -is:fixed",
@@ -330,7 +337,7 @@ mod tests {
             ("标题：浮动 -screen:o", "Try -screen:other"),
             (
                 "-is:urgent,m",
-                "Try -is:urgent,minimized   or -is:urgent,maximized",
+                "Try -is:urgent,minimized   or -is:urgent,multitag   or -is:urgent,maximized",
             ),
             ("状态：紧急，画", "Try 状态：紧急，画中画"),
             ("-屏幕：０、当", "Try -屏幕：０、当前"),
@@ -346,7 +353,10 @@ mod tests {
             ("-tag:1,3-", "Try -tag:1,3-5"),
             ("tag:30-", "Try tag:30-31"),
             ("tag:1-31,", "Try tag:1-31"),
-            ("is:minimised,m", "Try is:minimised,maximized"),
+            (
+                "is:minimised,m",
+                "Try is:minimised,multitag   or is:minimised,maximized",
+            ),
             ("状态：minimized、最", "Try 状态：minimized、最大化"),
             ("-screen:当前,０,", "Try -screen:当前,０,other"),
             ("屏幕：当前、其他、０、", "Try 屏幕：当前、其他、０"),
@@ -378,6 +388,10 @@ mod tests {
     fn filter_completion_accepts_the_displayed_order_without_rewriting_other_text() {
         for (query, first, last) in [
             ("is:m", "is:minimized", "is:maximized"),
+            ("-is:mu", "-is:multitag", "-is:multitag"),
+            ("is:sticky,si", "is:sticky,single", "is:sticky,single"),
+            ("－状态：多", "－状态：多工作区", "－状态：多工作区"),
+            ("状态：单工", "状态：单工作区", "状态：单工作区"),
             ("-is:URGENT,fo", "-is:URGENT,focused", "-is:URGENT,focused"),
             ("is:", "is:floating", "is:visible"),
             ("IS:M  ", "IS:minimized  ", "IS:maximized  "),
@@ -563,11 +577,68 @@ mod tests {
     }
 
     #[test]
+    fn membership_counts_only_explicit_workspaces_in_both_search_paths() {
+        for (tag_mask, sticky, single, multi) in [
+            (0, false, false, false),
+            (1, false, true, false),
+            (1 << 30, false, true, false),
+            (1 | (1 << 30), false, false, true),
+            (0b1111, false, false, true),
+            (1, true, false, false),
+            (0b1111, true, false, false),
+        ] {
+            let location = Location {
+                tag_mask,
+                sticky,
+                minimized: true,
+                ..Default::default()
+            };
+            for (query, expected) in [
+                ("is:single", single),
+                ("状态：单工作区", single),
+                ("is:singletag", single),
+                ("状态：单标签", single),
+                ("is:multitag", multi),
+                ("状态：多工作区", multi),
+                ("状态：多标签", multi),
+                ("is:multitag is:minimized", multi),
+                ("is:single,multitag", single || multi),
+                ("is:multitag,sticky", multi || sticky),
+                ("is:single is:multitag", false),
+                ("-is:single", !single),
+                ("－状态：多工作区、粘滞", !multi && !sticky),
+                ("tag:1 is:multitag", multi && tag_mask & 1 != 0),
+            ] {
+                let check = |filter: &WindowFilter<'_>| {
+                    filter.matches(["Notes", "Editor", ""], &mut [None, None, None], || {
+                        Some(location)
+                    })
+                };
+                assert_eq!(
+                    LiveFilter::parse(query).filter.as_ref().is_some_and(check),
+                    expected,
+                    "{query} {location:?}"
+                );
+                assert_eq!(
+                    WindowFilter::ranked(query)
+                        .as_ref()
+                        .is_some_and(|(_, f)| check(f)),
+                    expected,
+                    "{query} {location:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn invalid_alternatives_cancel_the_entire_group_even_when_excluded() {
         for term in [
             "is:urgent,",
             "is:urgent,unknown",
             "is:focused,",
+            "is:multi",
+            "is:single,multita",
+            "状态：多工作区、单工作",
             "is:urgent,focuse",
             "状态：紧急、聚",
             "is:hidden,,visible",

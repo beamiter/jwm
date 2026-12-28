@@ -125,13 +125,15 @@ enum Choice {
     Visible(bool),
     Minimized,
     Sticky,
+    Single,
+    Multitag,
     Flag(WindowFlags, bool),
 }
 
 // Keep the values offered while typing and the executable predicates
 // together. Resolve the name (and any negation) once, before visiting clients.
 const STATES: &[(&str, &str, Choice)] = {
-    use Choice::{Flag, Minimized, Sticky, Visible};
+    use Choice::{Flag, Minimized, Multitag, Single, Sticky, Visible};
     &[
         ("floating", "浮动", Flag(WindowFlags::FLOATING, true)),
         ("tiled", "平铺", Flag(WindowFlags::FLOATING, false)),
@@ -139,11 +141,14 @@ const STATES: &[(&str, &str, Choice)] = {
         ("visible", "可见", Visible(true)),
         ("hidden", "隐藏", Visible(false)),
         ("minimized", "最小化", Minimized),
+        // Keep the first and last keyboard completions for "is:m".
+        ("multitag", "多工作区", Multitag),
         ("maximized", "最大化", Flag(WindowFlags::MAXIMIZED, true)),
         ("fullscreen", "全屏", Flag(WindowFlags::FULLSCREEN, true)),
         ("focused", "聚焦", Flag(WindowFlags::FOCUSED, true)),
         ("pip", "画中画", Flag(WindowFlags::PIP, true)),
         ("sticky", "粘滞", Sticky),
+        ("single", "单工作区", Single),
         ("fixed", "固定尺寸", Flag(WindowFlags::FIXED, true)),
         ("resizable", "可调整大小", Flag(WindowFlags::FIXED, false)),
     ]
@@ -289,6 +294,8 @@ impl Choice {
                     "maximised" => "maximized",
                     "focussed" | "焦点" => "focused",
                     "黏滞" => "粘滞",
+                    "singletag" | "单标签" => "single",
+                    "多标签" => "multitag",
                     other => other,
                 };
                 let &(_, _, choice) = STATES
@@ -311,6 +318,10 @@ impl Choice {
             Self::Visible(visible) => location.visible == visible,
             Self::Minimized => location.minimized,
             Self::Sticky => location.sticky,
+            // The search mask contains only configured tags. Sticky windows
+            // project onto every tag without an explicit assignment.
+            Self::Single => !location.sticky && location.tag_mask.is_power_of_two(),
+            Self::Multitag => !location.sticky && location.tag_mask.count_ones() > 1,
             Self::Flag(flag, required) => location.flags.contains(flag) == required,
         }
     }

@@ -175,6 +175,14 @@ any windows that need attention. The same filters work within the
 existing lists in Exposé, the workspace overview and the launcher
 (for example, `/-is:focused tag:current`).
 
+Use `is:multitag` or `状态：多工作区` to find windows assigned to two
+or more workspaces. Try `tag:2 is:multitag` to find windows shared by
+workspace 2 and at least one other workspace. Use `is:single` or
+`状态：单工作区` for windows assigned to exactly one workspace. Both
+filters count all configured memberships, including inactive workspaces.
+Sticky windows match neither filter. Use `is:multitag,sticky` to include
+them or `-is:multitag,sticky` to exclude both groups.
+
 Use `is:fixed` or `状态：固定尺寸` to find fixed-size dialogs and tools.
 Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to find
 floating windows without a fixed-size hint. The current window mode or

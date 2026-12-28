@@ -1569,6 +1569,52 @@ mod tests {
     }
 
     #[test]
+    fn membership_search_tracks_retagging_without_counting_sticky_or_unconfigured_tags() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let shared = attach_window(&mut jwm, left, 41);
+        let single = attach_window(&mut jwm, right, 42);
+        let sticky = attach_window(&mut jwm, left, 43);
+        jwm.state.clients[shared].state.tags = 1 | 4;
+        jwm.state.clients[shared].state.is_hidden = true;
+        // The high bit is outside even the maximum of 31 workspaces.
+        jwm.state.clients[single].state.tags = 1 | (1 << 31);
+        jwm.state.clients[sticky].state.is_sticky = true;
+        let original = jwm.launcher_window_snapshot();
+        assert_eq!(
+            launcher_window_ids(&original, "/tag:3 is:multitag is:minimized"),
+            [41]
+        );
+        assert_eq!(launcher_window_ids(&original, "窗口：状态：单工作区"), [42]);
+        assert_eq!(launcher_window_ids(&original, "/-is:multitag,single"), [43]);
+
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "is:multitag tag:1".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let target = |jwm: &Jwm| {
+            let grid = jwm.features.system_ui.tags_overview().unwrap();
+            assert_eq!(grid.workspace_heading(), "1 workspace");
+            grid.targets[grid.selected]
+        };
+        assert_eq!(target(&jwm), (left, 0));
+        jwm.state.clients[shared].state.tags = 1;
+        jwm.state.clients[single].state.tags |= 2;
+        jwm.refresh_tags_overview();
+        assert_eq!(target(&jwm), (right, 0));
+        assert_eq!(launcher_window_ids(&original, "/is:multitag"), [41]);
+        let fresh = jwm.launcher_window_snapshot();
+        assert_eq!(launcher_window_ids(&fresh, "窗口：状态：多工作区"), [42]);
+        assert_eq!(launcher_window_ids(&fresh, "/is:single"), [41]);
+    }
+
+    #[test]
     fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
         use crate::backend::common_define::Mods;
 

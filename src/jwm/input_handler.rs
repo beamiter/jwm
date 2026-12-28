@@ -12551,7 +12551,7 @@ mod tests {
         let focus = jwm.get_selected_client_key();
         jwm.sync_system_ui(&mut backend);
         let hint = backend.system_ui_hint.as_ref().unwrap();
-        assert!(hint.contains("is:minimized   or is:maximized"));
+        assert!(hint.contains("is:minimized   or is:multitag   or is:maximized"));
         assert!(hint.contains("Tab complete first"));
         assert!(hint.contains("Shift+Tab complete last"));
         dispatch_shell_test_key(
