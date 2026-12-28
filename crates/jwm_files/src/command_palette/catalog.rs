@@ -155,6 +155,15 @@ pub(super) const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.undo",
     },
     StaticCommand {
+        title: "恢复上次批量选区",
+        english: "Restore previous bulk selection",
+        category: "文件",
+        icon: "edit-undo-symbolic",
+        shortcut: Some("Ctrl+Alt+Z"),
+        keywords: "selection restore undo previous clear invert all 恢复 选区 撤销 全选 反选",
+        action: "win.restore-selection",
+    },
+    StaticCommand {
         title: "重做文件操作",
         english: "Redo file operation",
         category: "操作",

@@ -4,7 +4,43 @@ use crate::{
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::{FileEntry, FileKind};
-use std::{ffi::OsStr, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsStr,
+    path::Path,
+    rc::Rc,
+};
+
+struct Checkpoint {
+    scope: Scope,
+    before: gtk::Bitset,
+    after: gtk::Bitset,
+}
+
+type PreviousSelection = Rc<RefCell<Option<Checkpoint>>>;
+
+fn remember(
+    previous: &PreviousSelection,
+    action: &gio::SimpleAction,
+    state: &Shared,
+    model: &FileRowModel,
+    selection: &gtk::MultiSelection,
+    before: gtk::Bitset,
+    scope: Scope,
+) {
+    let after = selection.selection().copy();
+    if before.equals(&after) {
+        return;
+    }
+    if Scope::observe(&state.borrow(), model).is_some_and(|current| scope.matches(&current)) {
+        previous.replace(Some(Checkpoint {
+            scope,
+            before,
+            after,
+        }));
+        action.set_enabled(true);
+    }
+}
 
 fn extension_bytes(name: &OsStr) -> Option<&[u8]> {
     Path::new(name)
@@ -108,6 +144,10 @@ pub(super) fn append_menu(menu: &gio::Menu) {
         );
     }
     selection.append(
+        Some("恢复上次批量选区（Ctrl+Alt+Z）"),
+        Some("win.restore-selection"),
+    );
+    selection.append(
         Some("按通配符选择…（Ctrl+M）"),
         Some("win.select-by-pattern"),
     );
@@ -126,6 +166,79 @@ pub(super) fn install(
     views: &gtk::Stack,
     finder: &Rc<Finder>,
 ) {
+    let previous: PreviousSelection = Rc::new(RefCell::new(None));
+    let restore = gio::SimpleAction::new("restore-selection", None);
+    restore.set_enabled(false);
+    let invalidate = {
+        let previous = previous.clone();
+        let restore = restore.downgrade();
+        move || {
+            previous.take();
+            if let Some(restore) = restore.upgrade() {
+                restore.set_enabled(false);
+            }
+        }
+    };
+    selection.connect_selection_changed({
+        let invalidate = invalidate.clone();
+        move |_, _, _| invalidate()
+    });
+    selection.connect_model_notify({
+        let invalidate = invalidate.clone();
+        move |_| invalidate()
+    });
+    model.connect_items_changed(move |_, _, _, _| invalidate());
+    restore.connect_activate({
+        let (state, model, selection, views, window, finder, previous) = (
+            Rc::downgrade(state),
+            model.downgrade(),
+            selection.downgrade(),
+            views.downgrade(),
+            window.downgrade(),
+            Rc::downgrade(finder),
+            previous.clone(),
+        );
+        move |action, _| {
+            let (Some(state), Some(model), Some(selection), Some(window)) = (
+                state.upgrade(),
+                model.upgrade(),
+                selection.upgrade(),
+                window.upgrade(),
+            ) else {
+                return;
+            };
+            if crate::comparison::has_focus(&window) {
+                return;
+            }
+            let Some(mut saved) = previous.take() else {
+                return;
+            };
+            action.set_enabled(false);
+            if selection.model().as_ref() != Some(model.upcast_ref())
+                || !saved.after.equals(&selection.selection())
+                || !Scope::observe(&state.borrow(), &model)
+                    .is_some_and(|scope| saved.scope.matches(&scope))
+            {
+                return;
+            }
+            if let Some(finder) = finder.upgrade() {
+                finder.cancel_pending_selection();
+            }
+            let changed = saved.before.copy();
+            changed.difference(&saved.after);
+            selection.set_selection(&saved.before, &changed);
+            if Scope::observe(&state.borrow(), &model)
+                .is_some_and(|scope| saved.scope.matches(&scope))
+                && saved.before.equals(&selection.selection())
+            {
+                std::mem::swap(&mut saved.before, &mut saved.after);
+                previous.replace(Some(saved));
+                action.set_enabled(true);
+            }
+            crate::focus_current_view(&views);
+        }
+    });
+    window.add_action(&restore);
     for change in COMMANDS {
         let action = gio::SimpleAction::new(change.action(), None);
         let (window_ref, state, selection, model, views, finder) = (
@@ -136,6 +249,8 @@ pub(super) fn install(
             views.downgrade(),
             Rc::downgrade(finder),
         );
+        let previous = previous.clone();
+        let restore = restore.clone();
         action.connect_activate(move |_, _| {
             let (Some(window), Some(state), Some(selection), Some(model)) = (
                 window_ref.upgrade(),
@@ -147,14 +262,20 @@ pub(super) fn install(
             };
             if crate::comparison::has_focus(&window)
                 || selection.model().as_ref() != Some(model.upcast_ref())
-                || Scope::observe(&state.borrow(), &model).is_none()
             {
                 return;
             }
+            let Some(scope) = Scope::observe(&state.borrow(), &model) else {
+                return;
+            };
             if let Some(finder) = finder.upgrade() {
                 finder.cancel_pending_selection();
             }
+            let before = selection.selection().copy();
             change.apply(&selection, model.n_items());
+            remember(
+                &previous, &restore, &state, &model, &selection, before, scope,
+            );
             if views
                 .upgrade()
                 .as_ref()
@@ -168,6 +289,8 @@ pub(super) fn install(
     }
     {
         let same_kind = gio::SimpleAction::new("select-same-kind", None);
+        let previous = previous.clone();
+        let restore = restore.clone();
         let (window_ref, state, selection, model, views, finder) = (
             window.downgrade(),
             Rc::downgrade(state),
@@ -190,17 +313,17 @@ pub(super) fn install(
             {
                 return;
             }
-            let current = selection.selection();
+            let current = selection.selection().copy();
             if current.is_empty() {
                 return;
             }
             let anchor = current.minimum() as usize;
-            let matches = {
+            let (matches, scope) = {
                 let browser = state.borrow();
-                if Scope::observe(&browser, &model).is_none() {
+                let Some(scope) = Scope::observe(&browser, &model) else {
                     return;
-                }
-                same_kind_positions(&browser.entries, anchor)
+                };
+                (same_kind_positions(&browser.entries, anchor), scope)
             };
             if matches.is_empty() {
                 return;
@@ -215,6 +338,9 @@ pub(super) fn install(
             let all = gtk::Bitset::new_range(0, model.n_items());
             if !current.equals(&target) {
                 selection.set_selection(&target, &all);
+                remember(
+                    &previous, &restore, &state, &model, &selection, current, scope,
+                );
             }
             if views
                 .upgrade()
@@ -231,9 +357,40 @@ pub(super) fn install(
     #[cfg(test)]
     keys.set_property("name", "jwm-files-selection-shortcuts");
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // Restoring twice returns to the original selection. Consume repeats
+    // until release, including when the modifier keys are released first.
+    let held = Rc::new(Cell::new(None::<u32>));
+    keys.connect_key_released({
+        let held = held.clone();
+        move |_, _, code, _| {
+            if held.get() == Some(code) {
+                held.set(None);
+            }
+        }
+    });
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave({
+        let held = held.clone();
+        move |_| held.set(None)
+    });
+    views.add_controller(focus);
     let stack = views.downgrade();
-    keys.connect_key_pressed(move |_, key, _, modifiers| {
+    keys.connect_key_pressed(move |_, key, code, modifiers| {
+        if held.get() == Some(code) {
+            return glib::Propagation::Stop;
+        }
         let masked = modifiers & gtk::accelerator_get_default_mod_mask();
+        if matches!(key, gdk::Key::z | gdk::Key::Z)
+            && masked == (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+            && let Some(view) = stack
+                .upgrade()
+                .as_ref()
+                .and_then(primary_list::focused_view)
+        {
+            held.set(Some(code));
+            let _ = view.activate_action("win.restore-selection", None);
+            return glib::Propagation::Stop;
+        }
         if matches!(key, gdk::Key::m | gdk::Key::M)
             && masked == (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
             && let Some(view) = stack

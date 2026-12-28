@@ -800,6 +800,7 @@ mkdir -m700 "$root/dnd"
 (
   cd "$(dirname "$0")/.."
   for test in \
+    selection_actions_acceptance::native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts \
     pointer_evolution_acceptance::native_terminal_arguments_copy_keeps_exact_bytes_across_views_and_text_focus \
     pointer_evolution_acceptance::native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead \
     pointer_evolution_acceptance::native_files_round3_comparison_rubberband_filter_bidirectional_copy_and_same_kind_select \

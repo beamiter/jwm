@@ -881,6 +881,13 @@ measures both callback return time and model readiness on a private X11 display.
 In the main list or icon view, Ctrl-click adds individual items, Shift-click
 selects a range, and **Ctrl+A** selects the displayed rows. **Ctrl+I** inverts
 the selection among those rows. **Ctrl+Shift+A** clears the selection.
+After Select All, Invert, Clear or Select Same Kind in the main file view,
+press **Ctrl+Alt+Z** or choose **操作 → 选择 → 恢复上次批量选区** to restore
+the previous selection. Press it again to switch back. The command also
+appears in the command palette. Switching between list and icons keeps this
+one-step checkpoint. A different selection, listing refresh, filter or tab
+change discards it. It stays in memory for the current listing only and is
+independent of file-operation Undo and Redo. Text editors keep their keys.
 These commands are also under **操作 → 选择**. **Ctrl+C** and
 **Ctrl+X** capture up to 128 selected local items, including files, folders
 and symbolic links. Open the destination and press **Ctrl+V**. Each item is

@@ -102,6 +102,11 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
         &copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    let restore_action = window
+        .downcast_ref::<gtk::ApplicationWindow>()
+        .unwrap()
+        .lookup_action("restore-selection")
+        .unwrap();
     let list = descendants(window.upcast_ref())
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::ListView>().ok())
@@ -224,6 +229,68 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
         );
         invoke("ctrl+shift+a", "win.clear-selection");
         until(|| selected().is_empty(), "clear selection key");
+        assert!(restore_action.is_enabled());
+        if mode == 0 {
+            action("win.show-grid");
+            until(
+                || primary().is::<gtk::GridView>(),
+                "switch views without changing the bulk checkpoint",
+            );
+        }
+        if x11 && mode == 0 {
+            let activations = std::rc::Rc::new(std::cell::Cell::new(0));
+            let restore = restore_action.downcast_ref::<gio::SimpleAction>().unwrap();
+            let signal = restore.connect_activate({
+                let activations = activations.clone();
+                move |_, _| activations.set(activations.get() + 1)
+            });
+            assert!(primary().grab_focus());
+            xdo(&[
+                "keydown",
+                "ctrl+alt+z",
+                "sleep",
+                "1.1",
+                "keyup",
+                "ctrl+alt+z",
+            ]);
+            settle();
+            restore.disconnect(signal);
+            assert_eq!(
+                activations.get(),
+                1,
+                "holding restore toggled the selection"
+            );
+        } else {
+            invoke("ctrl+alt+z", "win.restore-selection");
+        }
+        until(
+            || selected() == visible(),
+            "restore the cleared exact native selection",
+        );
+        if mode == 0 {
+            action("win.show-list");
+            until(
+                || primary().is::<gtk::ListView>(),
+                "return to list with the restored selection",
+            );
+        }
+        invoke("ctrl+alt+z", "win.restore-selection");
+        until(
+            || selected().is_empty(),
+            "restore toggles back to the cleared set",
+        );
+        if mode == 0 {
+            invoke("ctrl+alt+z", "win.restore-selection");
+            until(
+                || selected() == visible(),
+                "bulk selection restored before a manual change",
+            );
+            selection.select_item(rank(&raw), true);
+            assert!(!restore_action.is_enabled());
+            let _ =
+                gtk::prelude::WidgetExt::activate_action(&window, "win.restore-selection", None);
+            assert_eq!(selected(), HashSet::from([raw.clone()]));
+        }
     }
     let hidden = descendants(window.upcast_ref())
         .into_iter()
@@ -275,6 +342,7 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
         );
         key("ctrl+i");
         key("ctrl+shift+a");
+        key("ctrl+alt+z");
         settle();
         assert_eq!(selected(), before);
         key("Escape");
@@ -432,6 +500,15 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
                 || selected() == expected,
                 "same-kind shortcut kept exact native extensions",
             );
+            if expected.len() > 1 {
+                invoke("ctrl+alt+z", "win.restore-selection");
+                until(
+                    || selected() == HashSet::from([anchor.clone()]),
+                    "restore the exact anchor before same-kind expansion",
+                );
+                invoke("ctrl+alt+z", "win.restore-selection");
+                until(|| selected() == expected, "reapply the same-kind expansion");
+            }
         }
         selection.select_item(rank(&extensionless), true);
         invoke("ctrl+shift+m", "win.select-same-kind");
@@ -514,6 +591,7 @@ fn native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts() {
         || model.n_items() == 0 && ready(),
         "empty destination committed",
     );
+    assert!(!restore_action.is_enabled());
     assert!(selected().is_empty());
     window.close();
     println!(
