@@ -7,7 +7,7 @@ struct DesktopView: View {
     @Environment(\.scenePhase) private var phase
     @FocusState private var editing: Bool
     @State private var typing = false
-    @State private var draft = ""
+    @StateObject private var pointer = TrackpadController()
     @State private var pad = false
     @State private var immersive = false
     @State private var confirming = false
@@ -20,7 +20,8 @@ struct DesktopView: View {
                 Color.black
                 if let image = session.image {
                     DesktopSurface(image: image, control: session.canSend, zoom: $session.zoom,
-                                   trackpad: pad, send: session.send)
+                                   trackpad: pad, pointer: pointer, send: session.send)
+                        .id(session.monitor?.id)
                 } else {
                     VStack(spacing: 16) {
                         ProgressView()
@@ -48,6 +49,7 @@ struct DesktopView: View {
                 if typing && session.canSend {
                     composer
                 } else {
+                    if pad && session.canSend { padBar }
                     toolbar
                 }
             }
@@ -59,7 +61,8 @@ struct DesktopView: View {
             if let reason { close(reason) }
         }
         .onChange(of: session.canSend) { _, allowed in
-            if !allowed { editing = false; typing = false; pad = false }
+            if !allowed { editing = false; typing = false }
+            if !session.control { pad = false }
         }
         .confirmationDialog("结束本次连接？", isPresented: $confirming, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) { close("") }
@@ -83,6 +86,7 @@ struct DesktopView: View {
                 }.frame(minHeight: 44)
             }
             Spacer(minLength: 0)
+            if !session.monitors.isEmpty { displayMenu }
             Text(session.control ? "可控制" : "仅查看")
                 .font(.caption.bold()).foregroundColor(Ink.accent)
                 .padding(.horizontal, 9).padding(.vertical, 5).background(Ink.panel, in: Capsule())
@@ -91,6 +95,61 @@ struct DesktopView: View {
                     .frame(width: 44, height: 44)
             }.accessibilityLabel("断开连接")
         }.padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 4)
+    }
+
+    private var displayMenu: some View {
+        Menu {
+            Button {
+                session.selectMonitor(nil)
+            } label: {
+                Label("全部屏幕", systemImage: session.monitor == nil ? "checkmark" : "display.2")
+            }
+            ForEach(session.monitors) { item in
+                Button {
+                    session.selectMonitor(item)
+                } label: {
+                    let name = "\(item.id + 1) · \(item.name)  \(item.width) × \(item.height)"
+                    Label(name + (item.primary ? " · 主屏" : ""),
+                          systemImage: item == session.monitor ? "checkmark" : "display")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "display.2")
+                if let monitor = session.monitor {
+                    Text("\(monitor.id + 1)/\(session.monitors.count)").monospacedDigit()
+                } else {
+                    Text("切屏")
+                }
+            }.font(.subheadline).foregroundColor(Ink.accent).frame(minWidth: 44, minHeight: 44)
+        }.disabled(!session.ready)
+        .accessibilityLabel("切换显示器，当前" + (session.monitor?.name ?? "全部屏幕"))
+    }
+
+    private var padBar: some View {
+        HStack(spacing: 4) {
+            Button("左键") { pointer.perform(.left) }
+            Button("双击") { pointer.perform(.double) }
+            Button("右键") { pointer.perform(.right) }
+            Button {
+                pointer.perform(.drag)
+            } label: {
+                Text(pointer.dragArmed ? "取消" : "拖动")
+                    .foregroundColor(pointer.dragArmed ? Ink.background : Ink.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(pointer.dragArmed ? Ink.accent : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            }.accessibilityHint("按下后单指滑动拖动，抬手松开")
+            Button { pointer.perform(.scrollUp) } label: {
+                Image(systemName: "chevron.up")
+            }.accessibilityLabel("向上滚动")
+            Button { pointer.perform(.scrollDown) } label: {
+                Image(systemName: "chevron.down")
+            }.accessibilityLabel("向下滚动")
+        }
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(PadButtonStyle())
+        .padding(6)
+        .background(Ink.panel)
     }
 
     private var toolbar: some View {
@@ -104,7 +163,9 @@ struct DesktopView: View {
                     Button { pad.toggle() } label: {
                         tool("hand.draw", pad ? "触控板" : "直触", selected: pad)
                     }.accessibilityLabel(pad ? "切换到直触" : "切换到触控板")
-                    Button { typing = true } label: { tool("keyboard", "键盘") }
+                    Button { typing = true } label: {
+                        tool("keyboard", session.draft.isEmpty ? "键盘" : "草稿", selected: !session.draft.isEmpty)
+                    }
                     Menu {
                         Section("常用") {
                             key("退出", "Escape")
@@ -178,6 +239,10 @@ struct DesktopView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
+            if session.unconfirmedText && !session.draft.isEmpty {
+                Text("上次发送未确认，请先核对电脑画面。")
+                    .font(.caption).foregroundColor(Ink.warning)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(["Esc", "Tab", "←", "↑", "↓", "→", "⌫", "回车", "空格", "Shift"], id: \.self) { title in
@@ -197,20 +262,21 @@ struct DesktopView: View {
                 Button { typing = false } label: {
                     Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
                 }.accessibilityLabel("收起键盘")
-                TextField("输入一行文字", text: $draft)
+                TextField("输入一行文字", text: $session.draft)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .focused($editing).onAppear { editing = true }
                     .submitLabel(.send).onSubmit { sendDraft() }
                     .padding(12).background(Ink.panel, in: RoundedRectangle(cornerRadius: 12))
-                Button("发送") { sendDraft() }
+                Button(session.textPending ? "发送中" : "发送") { sendDraft() }
                     .font(.body.bold()).foregroundColor(Ink.accent)
-                    .frame(minWidth: 44, minHeight: 44).disabled(draft.isEmpty)
+                    .frame(minWidth: 44, minHeight: 44).disabled(session.draft.isEmpty || session.textPending)
             }
         }.padding(8)
     }
 
     private func sendDraft() {
-        guard !draft.isEmpty, session.canSend else { return }
+        let draft = session.draft
+        guard !draft.isEmpty, !session.textPending, session.canSend else { return }
         let limit = session.grant.textLimit
         guard draft.unicodeScalars.count <= limit else { return session.notify("一次最多发送 \(limit) 个字符。") }
         guard draft.unicodeScalars.allSatisfy({ scalar in
@@ -221,8 +287,16 @@ struct DesktopView: View {
             }
         }) else { return session.notify("文字中包含电脑不支持的字符。") }
         session.send(.text(draft))
-        draft = ""
         editing = true
+    }
+}
+
+private struct PadButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+            .background(configuration.isPressed ? Ink.edge : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
     }
 }
 
@@ -240,6 +314,11 @@ private struct SessionDetails: View {
                     if let id = session.grant.browserID {
                         LabeledContent("设备 ID", value: id)
                     }
+                    if !session.monitors.isEmpty {
+                        LabeledContent("当前显示器", value: session.monitor?.name ?? "全部屏幕")
+                        Text("切屏只调整本机视图。电脑仍共享整个桌面。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let image = session.image {
                         LabeledContent("画面", value: "\(Int(image.size.width)) × \(Int(image.size.height))")
                     }
@@ -247,7 +326,7 @@ private struct SessionDetails: View {
                 }
                 Section("操作提示") {
                     if session.control {
-                        Text("轻点单击，长按右击，单指拖动。选择触控板后，滑动移动准星，轻点点击。")
+                        Text("轻点单击，长按右击，单指拖动。选择触控板后，滑动移动准星，轻点点击。点「拖动」后滑动，抬手松开。")
                         Text("键盘文字发送到电脑当前聚焦的窗口。发送文字不会自动按回车。")
                     }
                     Text("双指捏合缩放，放大后用双指平移。原始比例下，允许控制时双指滑动可滚动内容。")

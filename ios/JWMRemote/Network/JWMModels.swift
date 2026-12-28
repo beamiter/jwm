@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreGraphics
 import Foundation
 
 enum JWMError: LocalizedError {
@@ -34,6 +35,75 @@ struct JWMFrame {
     let revision: UInt32
 }
 
+/// A local view of the already authorized desktop. The host always sends
+/// the same root image and accepts coordinates relative to that root.
+struct JWMMonitor: Identifiable, Hashable, Sendable {
+    let id: Int
+    let name: String
+    let primary: Bool
+    let x, y, width, height: Int
+    private let desktopWidth, desktopHeight: Int
+
+    var normalizedBounds: CGRect {
+        CGRect(x: CGFloat(x) / CGFloat(desktopWidth), y: CGFloat(y) / CGFloat(desktopHeight),
+               width: CGFloat(width) / CGFloat(desktopWidth), height: CGFloat(height) / CGFloat(desktopHeight))
+    }
+
+    func pixelRect(in size: CGSize) -> CGRect {
+        guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return .zero }
+        // Round shared edges identically in the overview and detail images.
+        // A tiny output may be represented by just one pixel at low resolution.
+        let w = size.width.rounded(.down), h = size.height.rounded(.down)
+        let left = min(w - 1, (CGFloat(x) * w / CGFloat(desktopWidth)).rounded())
+        let top = min(h - 1, (CGFloat(y) * h / CGFloat(desktopHeight)).rounded())
+        let right = min(w, (CGFloat(x + width) * w / CGFloat(desktopWidth)).rounded())
+        let bottom = min(h, (CGFloat(y + height) * h / CGFloat(desktopHeight)).rounded())
+        return CGRect(x: left, y: top, width: max(1, right - left), height: max(1, bottom - top))
+    }
+
+    fileprivate func desktopPoint(_ u: Double, _ v: Double) -> (Double, Double) {
+        // Pointer coordinates span the first through the last pixel inclusively.
+        ((Double(x) + u * Double(width - 1)) / Double(desktopWidth - 1),
+         (Double(y) + v * Double(height - 1)) / Double(desktopHeight - 1))
+    }
+
+    /// Layout is an optional capability. An unknown version or any invalid
+    /// output disables cropping for the whole grant, even in view-only mode.
+    fileprivate struct Layout: Decodable {
+        private struct Source: Decodable {
+            struct Output: Decodable {
+                let name: String
+                let primary: Bool?
+                let origin, size: [UInt16]
+            }
+            let schemaVersion, width, height: UInt16
+            let monitors: [Output]
+        }
+
+        let monitors: [JWMMonitor]
+
+        init(from decoder: Decoder) {
+            guard let source = try? Source(from: decoder), source.schemaVersion == 1,
+                  source.width > 1, source.height > 1, (2...16).contains(source.monitors.count)
+            else { monitors = []; return }
+            let width = Int(source.width), height = Int(source.height)
+            var outputs: [JWMMonitor] = []
+            for (index, output) in source.monitors.enumerated() {
+                guard !output.name.isEmpty, output.origin.count == 2, output.size.count == 2
+                else { monitors = []; return }
+                let x = Int(output.origin[0]), y = Int(output.origin[1])
+                let w = Int(output.size[0]), h = Int(output.size[1])
+                guard w > 1, h > 1, x + w <= width, y + h <= height
+                else { monitors = []; return }
+                outputs.append(JWMMonitor(id: index, name: output.name, primary: output.primary == true,
+                                          x: x, y: y, width: w, height: h,
+                                          desktopWidth: width, desktopHeight: height))
+            }
+            monitors = outputs
+        }
+    }
+}
+
 struct JWMShortcut: Decodable, Identifiable {
     let id: String
     let label: String
@@ -53,6 +123,7 @@ struct JWMGrant {
     let textLimit: Int
     let unicodeInput: Bool
     let zoomDetail: Bool
+    let monitors: [JWMMonitor]
     let shortcuts: [JWMShortcutGroup]
     let clipboard: Bool
     let sessionSeconds: Int
@@ -63,6 +134,7 @@ struct JWMGrant {
         let token, remembered, browserId, lockKeyboard: String?
         let allowInput, relayed, unicodeInput, zoomDetail: Bool?
         let textLimit, sessionSeconds, idleSeconds: Int?
+        let layout: JWMMonitor.Layout?
         let jwmShortcuts: [JWMShortcutGroup]?
         let services: Services?
     }
@@ -86,6 +158,7 @@ struct JWMGrant {
             token: token, allowInput: control, remembered: body.remembered, browserID: body.browserId,
             relayed: body.relayed == true, textLimit: body.textLimit == 128 ? 128 : 32,
             unicodeInput: control && body.unicodeInput == true, zoomDetail: body.zoomDetail == true,
+            monitors: body.layout?.monitors ?? [],
             shortcuts: control ? (body.jwmShortcuts ?? []) : [],
             clipboard: control && body.services?.clipboard == true,
             sessionSeconds: body.sessionSeconds ?? 1800, idleSeconds: body.idleSeconds ?? 90
@@ -123,10 +196,11 @@ struct JWMChallenge {
 }
 
 extension RemoteInput {
-    func payload() throws -> [String: Any] {
+    func payload(monitor: JWMMonitor? = nil) throws -> [String: Any] {
         func point(_ type: String, _ x: Double, _ y: Double) throws -> [String: Any] {
             guard (0...1).contains(x), (0...1).contains(y) else { throw JWMError.http(422) }
-            return ["type": type, "x": x, "y": y]
+            let (u, v) = monitor?.desktopPoint(x, y) ?? (x, y)
+            return ["type": type, "x": u, "y": v]
         }
         switch self {
         case let .tap(x, y): return try point("tap", x, y)

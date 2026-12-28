@@ -13,6 +13,7 @@ enum RemoteInput: Equatable, Sendable {
 }
 
 #if os(iOS)
+import Combine
 import SwiftUI
 import UIKit
 
@@ -51,18 +52,38 @@ struct DesktopViewport {
     }
 }
 
+/// Buttons act once on the live crosshair. Rebuilding a SwiftUI view for the
+/// next frame can never repeat a click or carry it over to another screen.
+@MainActor
+final class TrackpadController: ObservableObject {
+    enum Command { case left, double, right, scrollUp, scrollDown, drag }
+
+    fileprivate weak var canvas: DesktopCanvas?
+    var dragArmed: Bool { canvas?.dragArmed == true }
+    func perform(_ command: Command) { canvas?.perform(command) }
+
+    let objectWillChange = ObservableObjectPublisher()
+
+    fileprivate func refresh() {
+        // Layout and updateUIView can also cancel an armed drag. Publish
+        // after the current SwiftUI update, without delaying the release.
+        Task { @MainActor [weak self] in self?.objectWillChange.send() }
+    }
+}
+
 struct DesktopSurface: UIViewRepresentable {
     let image: UIImage
     let control: Bool
     @Binding var zoom: CGFloat
     var trackpad = false
+    var pointer: TrackpadController? = nil
     let send: (RemoteInput) -> Void
 
     func makeUIView(context: Context) -> DesktopCanvas { DesktopCanvas(self) }
 
     func updateUIView(_ view: DesktopCanvas, context: Context) { view.update(self) }
 
-    static func dismantleUIView(_ view: DesktopCanvas, coordinator: Void) { view.cancelGesture() }
+    static func dismantleUIView(_ view: DesktopCanvas, coordinator: Void) { view.detach() }
 }
 
 final class DesktopCanvas: UIView {
@@ -78,8 +99,14 @@ final class DesktopCanvas: UIView {
         DesktopViewport(bounds: bounds, image: surface.image.size, zoom: zoom, center: focus)
     }
 
-    private enum Mode { case idle, pressing, dragging, pointing, panning, pair, pinching, scrolling }
-    private var mode = Mode.idle
+    private enum Mode { case idle, pressing, armed, dragging, pointing, panning, pair, pinching, scrolling }
+    private var mode = Mode.idle {
+        didSet {
+            let wasArmed = cursor != nil && (oldValue == .armed || oldValue == .dragging)
+            if wasArmed != dragArmed { surface.pointer?.refresh() }
+        }
+    }
+    fileprivate var dragArmed: Bool { cursor != nil && (mode == .armed || mode == .dragging) }
     private var fingers = Set<UITouch>()
     private var hold: Task<Void, Never>?
     private var start = CGPoint.zero
@@ -110,7 +137,13 @@ final class DesktopCanvas: UIView {
 
     required init?(coder: NSCoder) { return nil }
 
+    fileprivate func detach() {
+        cancelGesture()
+        if surface.pointer?.canvas === self { surface.pointer?.canvas = nil }
+    }
+
     func update(_ next: DesktopSurface) {
+        if surface.pointer !== next.pointer { detach() }
         let pad = next.control && next.trackpad
         if next.control != surface.control || pad != (cursor != nil) || zoom != next.zoom {
             cancelGesture()
@@ -126,6 +159,7 @@ final class DesktopCanvas: UIView {
         if pad && cursor == nil { cursor = focus }
         if !pad { cursor = nil }
         surface = next
+        next.pointer?.canvas = self
         picture.image = next.image
         accessibilityLabel = !next.control ? "远程桌面，仅查看" : (pad ? "远程桌面，触控板模式" : "远程桌面，直触模式")
         aim.isHidden = !pad
@@ -150,7 +184,9 @@ final class DesktopCanvas: UIView {
             let p = layout.position(cursor)
             aim.center = CGPoint(x: min(bounds.maxX, max(bounds.minX, p.x)),
                                  y: min(bounds.maxY, max(bounds.minY, p.y)))
-            self.cursor = layout.normalized(aim.center, clamped: true) ?? cursor
+            // Never round a stationary target through screen coordinates on
+            // each decoded frame. Only an explicit pan can push it offscreen.
+            if p != aim.center { self.cursor = layout.normalized(aim.center, clamped: true) ?? cursor }
         }
     }
 
@@ -176,11 +212,27 @@ final class DesktopCanvas: UIView {
         if dragging { surface.send(.release) }
     }
 
-    private func click(right: Bool) {
+    fileprivate func perform(_ command: TrackpadController.Command) {
+        guard surface.control, let cursor, !viewport.frame.isEmpty else { return }
+        if command == .drag && dragArmed { return cancelGesture() }
+        guard fingers.isEmpty, mode == .idle || mode == .armed else { return }
+        mode = .idle
+        target = cursor
+        let x = Double(cursor.x), y = Double(cursor.y)
+        switch command {
+        case .drag: mode = .armed
+        case .left: click(.tap(x: x, y: y))
+        case .double: click(.double(x: x, y: y))
+        case .right: click(.right(x: x, y: y))
+        case .scrollUp: surface.send(.scroll(x: x, y: y, dy: -1))
+        case .scrollDown: surface.send(.scroll(x: x, y: y, dy: 1))
+        }
+    }
+
+    private func click(_ action: RemoteInput) {
         lastTarget = (target, CACurrentMediaTime())
-        let x = Double(target.x), y = Double(target.y)
-        surface.send(right ? .right(x: x, y: y) : .tap(x: x, y: y))
-        if right { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        surface.send(action)
+        if case .right = action { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
         let mark = UIView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
         mark.isUserInteractionEnabled = false
         mark.center = viewport.position(target)
@@ -198,7 +250,7 @@ final class DesktopCanvas: UIView {
         // Once any finger leaves a pinch, ignore the rest until all lift.
         if !fresh && mode == .idle { return }
         if fingers.count == 2 {
-            let mayScroll = surface.control && zoom == 1 && (fresh || mode == .pressing)
+            let mayScroll = surface.control && zoom == 1 && !dragArmed && (fresh || mode == .pressing)
             cancelGesture()
             mode = .pair
             (start, initialDistance) = pair()
@@ -213,19 +265,26 @@ final class DesktopCanvas: UIView {
             return
         }
         guard fingers.count == 1, let touch = touches.first else { return cancelGesture() }
-        start = touch.location(in: self)
+        beginFinger(at: touch.location(in: self))
+    }
+
+    func beginFinger(at location: CGPoint) {
+        start = location
         guard surface.control, let point = cursor ?? viewport.normalized(start) else {
             mode = .panning
             target = focus
             return
         }
         target = point
+        // Arming is local. A stationary contact cancels without pressing
+        // either button, even when held beyond the long-press threshold.
+        if mode == .armed { return }
         mode = .pressing
         hold = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
             guard let self, !Task.isCancelled, self.mode == .pressing else { return }
             self.mode = .idle
-            self.click(right: true)
+            self.click(.right(x: Double(self.target.x), y: Double(self.target.y)))
         }
     }
 
@@ -233,30 +292,42 @@ final class DesktopCanvas: UIView {
         guard mode != .idle else { return }
         if fingers.count == 2 { return movePair() }
         guard let touch = fingers.first else { return }
-        let p = touch.location(in: self)
+        moveFinger(to: touch.location(in: self))
+    }
+
+    func moveFinger(to p: CGPoint) {
         let dx = p.x - start.x, dy = p.y - start.y
         if mode == .panning && !surface.control {
             keep(target, at: CGPoint(x: bounds.midX + dx, y: bounds.midY + dy))
         }
-        if mode == .pressing {
+        if mode == .pressing || mode == .armed {
             guard hypot(dx, dy) >= (cursor == nil ? 8 : 4) else { return }
             hold?.cancel()
-            if cursor == nil {
+            if cursor == nil || mode == .armed {
                 mode = .dragging
                 surface.send(.down(x: Double(target.x), y: Double(target.y)))
             } else {
                 mode = .pointing
             }
         }
-        if mode == .dragging, let point = viewport.normalized(p, clamped: true) {
+        if mode == .dragging, cursor == nil, let point = viewport.normalized(p, clamped: true) {
             surface.send(.move(x: Double(point.x), y: Double(point.y)))
-        } else if mode == .pointing {
-            let next = CGPoint(x: aim.center.x + dx, y: aim.center.y + dy)
-            guard let point = viewport.normalized(next, clamped: true) else { return }
-            cursor = point
-            // At the edge, continue moving across a magnified desktop.
-            let edge = CGPoint(x: min(bounds.maxX, max(bounds.minX, next.x)),
-                               y: min(bounds.maxY, max(bounds.minY, next.y)))
+        } else if let cursor, mode == .pointing || mode == .dragging {
+            let frame = viewport.frame
+            guard !frame.isEmpty else { return }
+            let point = CGPoint(x: min(1, max(0, cursor.x + dx / frame.width)),
+                                y: min(1, max(0, cursor.y + dy / frame.height)))
+            self.cursor = point
+            // On a magnified desktop keep the crosshair visible while
+            // moving towards an edge. A stationary finger never auto-scrolls.
+            func follow(_ pixel: CGFloat, _ delta: CGFloat, _ limit: CGFloat) -> CGFloat {
+                let margin = min(28, limit * 0.15)
+                if delta > 0 { return min(limit - margin, pixel + delta) }
+                if delta < 0 { return max(margin, pixel + delta) }
+                return pixel
+            }
+            let edge = CGPoint(x: follow(aim.center.x, dx, bounds.width),
+                               y: follow(aim.center.y, dy, bounds.height))
             keep(point, at: edge)
             start = p
             surface.send(.move(x: Double(point.x), y: Double(point.y)))
@@ -265,13 +336,16 @@ final class DesktopCanvas: UIView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         fingers.subtract(touches)
-        if let p = touches.first?.location(in: self) {
-            if mode == .pressing && (cursor != nil || viewport.normalized(p) != nil) {
-                click(right: false)
-            } else if mode == .dragging, let point = viewport.normalized(p, clamped: true) {
-                mode = .idle
-                surface.send(.up(x: Double(point.x), y: Double(point.y)))
-            }
+        guard let touch = touches.first else { return cancelGesture() }
+        endFinger(at: touch.location(in: self))
+    }
+
+    func endFinger(at p: CGPoint) {
+        if mode == .pressing && (cursor != nil || viewport.normalized(p) != nil) {
+            click(.tap(x: Double(target.x), y: Double(target.y)))
+        } else if mode == .dragging, let point = cursor ?? viewport.normalized(p, clamped: true) {
+            mode = .idle
+            surface.send(.up(x: Double(point.x), y: Double(point.y)))
         }
         cancelGesture()
     }

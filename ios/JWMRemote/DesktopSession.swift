@@ -5,8 +5,8 @@ import UIKit
 
 @MainActor
 protocol DesktopChannel: AnyObject {
-    func frame(revision: UInt32, detail: Bool, dataSaver: Bool) async throws -> JWMFrame?
-    func input(_ action: RemoteInput) async throws
+    func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool) async throws -> JWMFrame?
+    func input(_ action: RemoteInput, monitor: JWMMonitor?) async throws
     func readClipboard() async throws -> String
     func writeClipboard(_ text: String) async throws
     func disconnect() async
@@ -16,7 +16,7 @@ extension JWMClient: DesktopChannel {}
 
 /// Match the host's largest phone detail frame. Keep decompression off the
 /// main actor, and never acknowledge a damaged or partially decoded frame.
-private func decodeJPEG(_ data: Data) async throws -> UIImage {
+private func decodeJPEG(_ data: Data, monitor: JWMMonitor?) async throws -> UIImage {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
           CGImageSourceGetType(source) as String? == "public.jpeg",
           CGImageSourceGetStatus(source) == .statusComplete,
@@ -27,6 +27,11 @@ private func decodeJPEG(_ data: Data) async throws -> UIImage {
               [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
           CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
     else { throw JWMError.invalidResponse }
+    if let monitor {
+        let crop = monitor.pixelRect(in: CGSize(width: width, height: height))
+        guard !crop.isEmpty, let selected = image.cropping(to: crop) else { throw JWMError.invalidResponse }
+        return UIImage(cgImage: selected)
+    }
     return UIImage(cgImage: image)
 }
 
@@ -42,12 +47,26 @@ final class DesktopSession: ObservableObject {
     @Published private(set) var ended: String?
     @Published private(set) var notice = ""
     @Published private(set) var transferring = false
-    @Published var zoom: CGFloat = 1
-    @Published var dataSaver = false
+    @Published private(set) var monitors: [JWMMonitor]
+    @Published private(set) var monitor: JWMMonitor?
+    @Published private(set) var textPending = false
+    @Published private(set) var unconfirmedText = false
+    @Published var draft = ""
+    @Published var zoom: CGFloat = 1 {
+        didSet {
+            if (zoom > 1) != (oldValue > 1) && grant.zoomDetail && !dataSaver {
+                idleWait?.cancel()
+            }
+        }
+    }
+    @Published var dataSaver = false {
+        didSet { idleWait?.cancel() }
+    }
     var ready: Bool { image != nil && active && !stopped }
     var canSend: Bool { ready && control }
 
     private var pollTask: Task<Void, Never>?
+    private var idleWait: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var queue: [RemoteInput] = []
@@ -63,6 +82,7 @@ final class DesktopSession: ObservableObject {
         self.grant = grant
         self.host = host
         control = grant.allowInput
+        monitors = grant.monitors
     }
 
     func resume() {
@@ -75,6 +95,8 @@ final class DesktopSession: ObservableObject {
     func pause() {
         guard active else { return }
         active = false
+        idleWait?.cancel()
+        idleWait = nil
         pollTask?.cancel()
         pollTask = nil
         clearFrame()
@@ -85,6 +107,7 @@ final class DesktopSession: ObservableObject {
         pause()
         stopped = true
         noticeTask?.cancel()
+        draft = ""
         Task { await client.disconnect() }
     }
 
@@ -102,13 +125,41 @@ final class DesktopSession: ObservableObject {
         }
     }
 
+    func selectMonitor(_ next: JWMMonitor?) {
+        guard ready, next != monitor else { return }
+        if let next, !monitors.contains(next) { return }
+        changeDisplay(to: next)
+    }
+
+    private func changeDisplay(to next: JWMMonitor?) {
+        clearFrame()
+        monitor = next
+        zoom = 1
+        status = "正在切换屏幕…"
+    }
+
+    private func layoutChanged() {
+        monitors = []
+        changeDisplay(to: nil)
+        notify("显示器布局已变，已返回全部屏幕。重新连接可更新列表。")
+    }
+
+    private func dropPendingInput() {
+        if textPending {
+            textPending = false
+            unconfirmedText = true
+        }
+        queue.removeAll()
+    }
+
     // Invalidate every response already on the wire, including a JPEG
     // finishing decode. Never replay buffered input across a frame gap.
     private func clearFrame() {
         generation += 1
         image = nil
         revision = 0
-        queue.removeAll()
+        idleWait?.cancel()
+        dropPendingInput()
         if held {
             queue.append(.release)
             drain()
@@ -124,16 +175,18 @@ final class DesktopSession: ObservableObject {
         while active && !Task.isCancelled {
             let epoch = generation
             let saving = dataSaver
-            let detail = !saving && grant.zoomDetail && zoom > 1 && Date() >= retryDetail
+            let selected = monitor
+            let detail = !saving && grant.zoomDetail && (zoom > 1 || selected != nil) && Date() >= retryDetail
             if detail != previousDetail || saving != previousSaver { revision = 0 }
             previousDetail = detail
             previousSaver = saving
             var delay = 70
             do {
-                let next = try await client.frame(revision: revision, detail: detail, dataSaver: saving)
+                let next = try await client.frame(revision: revision, detail: detail, dataSaver: saving,
+                                                  checkLayout: !monitors.isEmpty)
                 guard !Task.isCancelled, epoch == generation else { continue }
                 if let next {
-                    let picture = try await decodeJPEG(next.data)
+                    let picture = try await decodeJPEG(next.data, monitor: selected)
                     guard !Task.isCancelled, epoch == generation else { continue }
                     image = picture
                     revision = next.revision
@@ -153,6 +206,10 @@ final class DesktopSession: ObservableObject {
                 else if unchanged >= 10 { delay = 320 }
             } catch {
                 guard !Task.isCancelled, epoch == generation else { continue }
+                if case JWMError.http(409) = error, !monitors.isEmpty {
+                    layoutChanged()
+                    continue
+                }
                 clearFrame()
                 switch error {
                 case JWMError.http(401), JWMError.http(403):
@@ -170,7 +227,17 @@ final class DesktopSession: ObservableObject {
                     delay = min(3000, 400 * failures)
                 }
             }
-            try? await Task.sleep(for: .milliseconds(delay))
+            // A confirmed input should not have to wait for a static-screen
+            // timer. Only interrupt the sleep, never a request in flight.
+            if delay >= 70 && ready {
+                let timer = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(delay)) }
+                idleWait = timer
+                await timer.value
+                guard !Task.isCancelled else { return }
+                idleWait = nil
+            } else {
+                try? await Task.sleep(for: .milliseconds(delay))
+            }
         }
     }
 
@@ -178,7 +245,7 @@ final class DesktopSession: ObservableObject {
         guard canSend else { return }
         if case .move = action, case .move? = queue.last { queue.removeLast() }
         if action == .release {
-            queue.removeAll()
+            dropPendingInput()
             guard held else { return }
         }
         guard queue.count < 48 else {
@@ -186,6 +253,11 @@ final class DesktopSession: ObservableObject {
             clearFrame()
             notify("输入过快，已取消待发送的操作。")
             return
+        }
+        if case .text = action {
+            guard !textPending else { return }
+            textPending = true
+            unconfirmedText = false
         }
         queue.append(action)
         drain()
@@ -202,13 +274,23 @@ final class DesktopSession: ObservableObject {
                 if case .down = action { held = true }
                 if action == .release { held = false }
                 do {
-                    try await client.input(action)
+                    try await client.input(action, monitor: action == .release ? nil : monitor)
                     if case .up = action { held = false }
+                    guard epoch == generation, !stopped else { continue }
+                    if case .text(let sent) = action {
+                        textPending = false
+                        if draft == sent { draft = "" }
+                    }
                     lastInput = Date()
+                    if !dataSaver { idleWait?.cancel() }
                 } catch {
                     guard epoch == generation, !stopped else { continue }
                     if case JWMError.http(401) = error { return finish("远程会话已过期，请重新连接。") }
                     if action == .release { continue }
+                    if case JWMError.http(409) = error, !monitors.isEmpty {
+                        layoutChanged()
+                        continue
+                    }
                     if case JWMError.http(403) = error { control = false }
                     status = "正在刷新画面…"
                     clearFrame()

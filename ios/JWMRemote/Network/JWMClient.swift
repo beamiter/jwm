@@ -82,15 +82,11 @@ final class JWMClient {
 
     /// Acknowledge only revisions the UI successfully decoded. 0 requests a
     /// full image, and 204 never authorizes gestures after a lost connection.
-    func frame(revision: UInt32, detail: Bool = false, dataSaver: Bool = false) async throws -> JWMFrame? {
+    func frame(revision: UInt32, detail: Bool = false, dataSaver: Bool = false,
+               checkLayout: Bool = true) async throws -> JWMFrame? {
         let (connection, grant) = try session()
-        var request = try JWMTransport.request(origin: origin, path: "/frame", token: grant.token)
-        request.setValue(String(revision), forHTTPHeaderField: "X-JWM-Frame")
-        if dataSaver {
-            request.setValue("1", forHTTPHeaderField: "X-JWM-Data-Saver")
-        } else if detail && grant.zoomDetail {
-            request.setValue("1", forHTTPHeaderField: "X-JWM-Detail")
-        }
+        let request = try grant.frameRequest(origin: origin, revision: revision, detail: detail,
+                                             dataSaver: dataSaver, checkLayout: checkLayout)
         let (data, response) = try await connection.send(request, limit: 16 * 1024 * 1024)
         if response.statusCode == 204 { return nil }
         guard response.mimeType == "image/jpeg", !data.isEmpty else { throw JWMError.invalidResponse }
@@ -98,21 +94,9 @@ final class JWMClient {
         return JWMFrame(data: data, revision: UInt32(id) ?? 0)
     }
 
-    func input(_ action: RemoteInput) async throws {
+    func input(_ action: RemoteInput, monitor: JWMMonitor? = nil) async throws {
         let (connection, grant) = try session()
-        guard grant.allowInput else { throw JWMError.http(403) }
-        switch action {
-        case .text(let text):
-            guard !text.isEmpty, text.unicodeScalars.count <= grant.textLimit,
-                  grant.unicodeInput || text.utf8.allSatisfy({ (32...126).contains($0) })
-            else { throw JWMError.http(422) }
-        case .jwm(let id):
-            guard grant.shortcuts.contains(where: { $0.items.contains { $0.id == id } })
-            else { throw JWMError.http(422) }
-        default: break
-        }
-        let request = try JWMTransport.request(origin: origin, path: "/input", token: grant.token,
-                                               body: action.payload())
+        let request = try grant.inputRequest(origin: origin, action: action, monitor: monitor)
         let (_, response) = try await connection.send(request)
         guard response.statusCode == 204 else { throw JWMError.invalidResponse }
     }
@@ -160,5 +144,43 @@ final class JWMClient {
     }
 
     func forget() throws { try identity.forget() }
+}
+
+extension JWMGrant {
+    func frameRequest(origin: URL, revision: UInt32, detail: Bool, dataSaver: Bool,
+                      checkLayout: Bool) throws -> URLRequest {
+        var request = try JWMTransport.request(origin: origin, path: "/frame", token: token)
+        request.setValue(String(revision), forHTTPHeaderField: "X-JWM-Frame")
+        if dataSaver {
+            request.setValue("1", forHTTPHeaderField: "X-JWM-Data-Saver")
+        } else if detail && zoomDetail {
+            request.setValue("1", forHTTPHeaderField: "X-JWM-Detail")
+        }
+        if checkLayout && !monitors.isEmpty {
+            request.setValue("1", forHTTPHeaderField: "X-JWM-Layout")
+        }
+        return request
+    }
+
+    func inputRequest(origin: URL, action: RemoteInput, monitor: JWMMonitor?) throws -> URLRequest {
+        guard allowInput else { throw JWMError.http(403) }
+        switch action {
+        case .text(let text):
+            guard !text.isEmpty, text.unicodeScalars.count <= textLimit,
+                  unicodeInput || text.utf8.allSatisfy({ (32...126).contains($0) })
+            else { throw JWMError.http(422) }
+        case .jwm(let id):
+            guard shortcuts.contains(where: { $0.items.contains { $0.id == id } })
+            else { throw JWMError.http(422) }
+        default: break
+        }
+        // A release must always get through, including during a layout change.
+        let target = action == .release ? nil : monitor
+        if let target, !monitors.contains(target) { throw JWMError.http(409) }
+        var request = try JWMTransport.request(origin: origin, path: "/input", token: token,
+                                               body: action.payload(monitor: target))
+        if target != nil { request.setValue("1", forHTTPHeaderField: "X-JWM-Layout") }
+        return request
+    }
 }
 #endif
