@@ -134,6 +134,24 @@ impl Shortcut {
         }
     }
 
+    /// A complete modified key can be combined with ordinary query words.
+    /// Keep incomplete chords and names such as C++ as ordinary text.
+    pub(super) fn chord(text: &str) -> Option<Self> {
+        if !text.contains(['+', '＋']) {
+            return None;
+        }
+        let label = narrow(text);
+        let (mask, key) = parts(&label);
+        if mask == 0
+            || key.is_empty()
+            || modifier(key).is_some()
+            || (key != "+" && key.contains('+'))
+        {
+            return None;
+        }
+        Some(Self::Require(mask, key_name(key).into()))
+    }
+
     /// In a phrase or exclusion, Ctrl, Ctrl+ and Ctrl+Shift all describe
     /// modifiers. Ctrl+- and Ctrl++ already have their final key.
     pub(super) fn literal(text: &str) -> Self {

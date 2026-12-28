@@ -120,6 +120,8 @@ fn excluded<'a>(
 /// Use `key:any` for rows with shortcuts and `key:none` for rows without one.
 /// Double quotes require a contiguous phrase. A leading minus excludes a
 /// literal word or phrase. Unfinished filters leave no actionable result.
+/// Complete modified shortcuts can accompany words without quotes, such as
+/// `save Ctrl+S`, and match the displayed chord including all modifiers.
 pub fn matching<Id>(commands: &[Command<Id>], query: &str) -> Vec<usize> {
     let mut title_buf = [0; LABEL_BYTES];
     let mut alias_buf = [0; LABEL_BYTES];
@@ -525,6 +527,52 @@ mod tests {
                 ("save -“Ctrl+S”", &[4]),
                 ("save -“Ctrl+Shift+S”", &[3]),
                 ("“Ctrl+S” -save", &[]),
+            ],
+        );
+    }
+
+    #[test]
+    fn bare_chords_combine_with_words_and_match_every_modifier() {
+        check_both(
+            &[
+                ("Save draft", "保存", Some("Control+S")),
+                ("Save copy", "另存为", Some("Shift+Ctrl+S")),
+                ("Save remote", "远程保存", Some("Alt+Ctrl+S")),
+                ("Queue track", "加入队列", Some("Ctrl+Return")),
+                ("Zoom in", "放大", Some("Ctrl++")),
+                ("C++ guide", "reference", None),
+            ],
+            &[
+                ("save Ctrl+S", &[0]),
+                ("Ctrl+S save", &[0]),
+                ("save Ctrl+Shift+S", &[1]),
+                ("save Shift+Control+S", &[1]),
+                ("save Ctrl+Alt+S", &[2]),
+                ("保存 Ｃｔｒｌ＋Ｓ", &[0]),
+                ("key:Ctrl save Ctrl+S", &[0]),
+                ("save Ctrl+S -draft", &[]),
+                ("save Ctrl+S Ctrl+Shift+S", &[]),
+                ("track Control+Enter", &[3]),
+                ("track Ctrl+回车", &[3]),
+                ("快捷键：有 track Ｃｔｒｌ＋回车", &[3]),
+                ("zoom Ctrl++", &[4]),
+                ("C++ guide", &[5]),
+            ],
+        );
+    }
+
+    #[test]
+    fn bare_chords_still_find_literal_document_names_and_aliases() {
+        check_both(
+            &[
+                ("Ctrl+S reference", "shortcuts", None),
+                ("Keyboard guide", "Ctrl+S reference", None),
+            ],
+            &[
+                ("Ctrl+S reference", &[0, 1]),
+                ("reference Ctrl+S", &[0, 1]),
+                ("key:none reference Ctrl+S", &[0, 1]),
+                ("Ctrl+Shift+S reference", &[]),
             ],
         );
     }

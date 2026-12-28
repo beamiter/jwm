@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 pub(super) struct Word<'a> {
     pub text: &'a str,
-    // Quoted words and exclusions use literal text and can also spell
-    // a canonical shortcut, e.g. Ctrl+Enter for a displayed Control+Return.
+    // Phrases, exclusions and complete chords use literal text and can also
+    // spell a canonical shortcut, e.g. Ctrl+Enter for Control+Return.
     pub literal: Option<Shortcut>,
 }
 
@@ -70,7 +70,11 @@ impl<'a> Terms<'a> {
             }
             let word = Word {
                 text,
-                literal: (quoted || minus.is_some()).then(|| Shortcut::literal(text)),
+                literal: if quoted || minus.is_some() {
+                    Some(Shortcut::literal(text))
+                } else {
+                    Shortcut::chord(text)
+                },
             };
             if minus.is_some() {
                 excluded.push(word);
