@@ -3,7 +3,9 @@
 use super::{Action, Hit};
 use std::time::{Duration, Instant};
 use xbar_core::{
-    BarPlacement, DockItemGeometry, components::DockMotion, shell_palette::SemanticTokens,
+    BarPlacement, DockItemGeometry,
+    components::{DockMotion, DockTaskPage},
+    shell_palette::SemanticTokens,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -31,6 +33,8 @@ impl Task {
 #[derive(Default)]
 pub(crate) struct DockHover {
     pub(crate) motion: DockMotion,
+    // Session, window ID and incarnation all participate in task identity.
+    pub(crate) page: DockTaskPage<(u64, u64, u64)>,
     pointer: Option<(f64, f64)>,
     frame: Option<Instant>,
     pending: Option<(Task, Instant)>,
@@ -54,7 +58,11 @@ impl DockHover {
 
     pub(crate) fn reset(&mut self) -> Option<Action> {
         let old = self.displayed;
-        *self = Self::default();
+        // Browsing resets previews and hover motion, not the task page.
+        *self = Self {
+            page: self.page,
+            ..Self::default()
+        };
         old.map(|task| task.action(false))
     }
 

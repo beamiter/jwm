@@ -39,6 +39,7 @@ pub mod frontend;
 pub mod glass;
 pub mod icon_font;
 pub mod input;
+pub mod level_rail;
 #[cfg(feature = "runtime-linux")]
 pub mod linux;
 pub mod live_activity;

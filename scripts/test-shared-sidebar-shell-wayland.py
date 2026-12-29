@@ -241,10 +241,11 @@ def main():
                     glide.extend(("mousemove", "--window", outer, x + dx, y + dy, "sleep", "0.04"))
                 run("xdotool", *glide, "mousemove", "--window", outer, cx, cy)
                 check("slow-glide", False)
-                run("xdotool", "mousemove", "--window", outer, x, y, "sleep", "0.05", "click", 5)
-                time.sleep(show)
-                check("scroll", False)
-                pointer(cx, cy)
+                for button, label in ((5, "scroll"), (1, "click")):
+                    run("xdotool", "mousemove", "--window", outer, x, y, "sleep", "0.05", "click", button)
+                    time.sleep(show)
+                    check(label, False)
+                    pointer(cx, cy)
                 pointer(x, y)
                 time.sleep(show)
                 check("stationary", True)
@@ -257,7 +258,7 @@ def main():
                     "sleep", "0.06", "mouseup", 1)
                 time.sleep(hide)
                 check("drag-out", False)
-                record(f"{edge} ignores slow glides and scrolling, opens at rest and hides after drag-out")
+                record(f"{edge} ignores glides, wheel events and clicks, opens at rest and hides after drag-out")
 
         def task(identity):
             return next(row for row in msg("get_windows") if row["id"] == identity)
@@ -536,6 +537,23 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 # state before subsequent density or launcher checks.
                 pointer(width / 2, height / 2)
                 reveal_left()
+                # Derive traversal from the actual launcher. Agent and
+                # shortcut counts vary with output height and user density.
+                rail = next(row for row in inspected_controls() if row["output"] == 0 and row["edge"] == "left")
+                enabled = [hit for hit in rail["controls"] if hit["enabled"]]
+                tags = {hit["index"]: hit for hit in enabled if hit["kind"] == "workspace"}
+                if all(i in tags for i in range(4)) and tags[0]["rect"][1] == tags[1]["rect"][1]:
+                    click_keyboard_control()
+                    key_and_wait_for_focus("Home", "leave")
+                    tabs = ["Tab"] * enabled.index(tags[0])
+                    run("xdotool", "key", "--delay", "45", *tabs, "Right", "Down", "Return")
+                    wait_for(lambda: state()["outputs"][0]["snapshot"]["active_tag"] == 3,
+                             "grid traversal selects the second column of the next row")
+                    click_keyboard_control()
+                    run("xdotool", "key", "2")
+                    wait_for(lambda: state()["outputs"][0]["snapshot"]["active_tag"] == 1,
+                             "workspace digit restores original desktop")
+                    record("arrow keys follow the workspace grid and a number selects the original workspace")
             if args.theme_transitions:
                 from PIL import Image
                 pointer(width / 2, height / 2)

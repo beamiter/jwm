@@ -406,7 +406,9 @@ impl Hit {
             Action::Model(UserAction::MediaPlayPause) => value["kind"] = "media_play_pause".into(),
             _ => {}
         }
-        if let Some((audio, _, _)) = self.slider {
+        if let Some((audio, top, length)) = self.slider {
+            // The full grip is clickable beyond both ends of the value track.
+            value["track"] = serde_json::json!([top, length]);
             value["kind"] = if audio {
                 "audio_slider"
             } else {
@@ -499,17 +501,19 @@ impl Panel {
         })
     }
 
-    pub(crate) fn scroll_hit(
+    /// Show feedback across the whole scrollable card. Presses still
+    /// use the exact icon and grip rectangles, never these extended zones.
+    pub(crate) fn hover_index(
         &self,
         x: f64,
         y: f64,
         tokens: Option<SemanticTokens>,
-    ) -> Option<&Hit> {
+    ) -> Option<usize> {
         if self.edge == BarEdge::Right {
             let density = tokens
                 .map_or(1.0, |t| f64::from(t.density))
                 .clamp(0.8, 1.25);
-            if let Some(level) = self.hits.iter().find(|hit| {
+            if let Some(level) = self.hits.iter().position(|hit| {
                 let [left, top, width, height] = hit.rect;
                 hit.slider.is_some()
                     && hit.enabled
@@ -521,7 +525,42 @@ impl Panel {
                 return Some(level);
             }
         }
-        self.hits.iter().find(|hit| hit.contains(x, y))
+        self.hits.iter().position(|hit| hit.contains(x, y))
+    }
+
+    pub(crate) fn scroll_hit(
+        &self,
+        x: f64,
+        y: f64,
+        tokens: Option<SemanticTokens>,
+    ) -> Option<&Hit> {
+        if self.pressed.is_some() {
+            return None;
+        }
+        if let Some(index) = self.hover_index(x, y, tokens) {
+            return self.hits.get(index);
+        }
+        // The middle of the old single column becomes the gutter in a
+        // two-column row. Scrolling there still steps the active workspace.
+        // The gap remains neutral for clicks and button feedback.
+        if self.edge == BarEdge::Left {
+            for pair in self.hits.windows(2) {
+                let [left, top, w, h] = pair[0].rect;
+                if top == pair[1].rect[1]
+                    && y >= top
+                    && y < top + h
+                    && x >= left + w
+                    && x < pair[1].rect[0]
+                    && pair.iter().all(|hit| {
+                        hit.enabled
+                            && matches!(hit.action, Action::Model(UserAction::ViewTagOn { .. }))
+                    })
+                {
+                    return Some(&pair[0]);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn browse_tasks(&mut self, count: usize, step: DockStep) -> bool {
@@ -844,7 +883,12 @@ impl Host {
                 )?
                 .check()?;
             let mut trigger_attributes = CreateWindowAux::new().override_redirect(1).event_mask(
-                EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW | EventMask::POINTER_MOTION,
+                // Do not select ButtonPress here. A press on the thin
+                // strip still belongs to the desktop, including root grabs.
+                EventMask::ENTER_WINDOW
+                    | EventMask::LEAVE_WINDOW
+                    | EventMask::POINTER_MOTION
+                    | EventMask::BUTTON_RELEASE,
             );
             let (trigger_depth, trigger_class, trigger_visual_id) =
                 if let Some((visual, map)) = trigger_visual {
@@ -1466,7 +1510,7 @@ impl Host {
         if panel.edge == BarEdge::Bottom && panel.pressed.is_none() {
             panel.dock.pointer(Some((x, y)), now);
         }
-        let next = panel.hits.iter().position(|hit| hit.contains(x, y));
+        let next = panel.hover_index(x, y, self.tokens);
         let changed = panel.hovered != next;
         panel.hovered = next;
         let preview = panel.hover_preview();
@@ -1593,6 +1637,17 @@ impl Host {
                 Event::EnterNotify(e) if e.mode != xproto::NotifyMode::GRAB => {
                     let panel = &mut self.panels[index];
                     if e.event == panel.sensor {
+                        // A pointer released at the edge after a desktop grab
+                        // is not a fresh approach. Require an actual crossing.
+                        if !panel.reveal.presented()
+                            && (e.mode == xproto::NotifyMode::UNGRAB
+                                || e.state.intersects(
+                                    KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3,
+                                ))
+                        {
+                            panel.reveal.leave(now, &self.config);
+                            continue;
+                        }
                         panel.reveal.enter_sensor(
                             now,
                             &self.config,
@@ -1690,6 +1745,14 @@ impl Host {
                         {
                             self.send(Action::Model(action));
                         }
+                    }
+                }
+                Event::ButtonRelease(e) if e.event == self.panels[index].sensor => {
+                    // Short clicks and wheel notches can finish well before
+                    // the deadline, when QueryPointer no longer sees a button.
+                    let panel = &mut self.panels[index];
+                    if !panel.reveal.presented() {
+                        panel.reveal.leave(now, &self.config);
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
@@ -2031,7 +2094,8 @@ impl Host {
             ctx.paint()?;
         }
         drop(ctx);
-        if previous_hits != panel.hits {
+        let controls_changed = previous_hits != panel.hits;
+        if controls_changed {
             panel.validate_press();
             let controls: Vec<_> = panel.hits.iter().map(Hit::diagnostic).collect();
             let property = self
@@ -2072,6 +2136,13 @@ impl Host {
             )?;
         }
         Self::present(&self.conn, panel, self.depth)?;
+        // Changing page or switching windows can replace the task beneath
+        // a stationary cursor. Retire its old preview and start a fresh dwell
+        // against the newly committed hit map before renewing any leases.
+        if controls_changed && panel.edge == BarEdge::Bottom {
+            self.update_hover(index, Instant::now());
+        }
+        let panel = &self.panels[index];
         if self.managed && panel.edge == BarEdge::Bottom && panel.reveal.visible() {
             let items: std::collections::HashMap<_, _> = panel
                 .hits
@@ -2225,6 +2296,9 @@ pub fn inspect_controls_with_keyboard(
         .iter()
         .map(|hit| {
             let mut value = hit.diagnostic();
+            if let Some((_, top, length)) = hit.slider {
+                value["track"] = serde_json::json!([f64::from(placement.y) + top, length]);
+            }
             let [x, y, w, h] = hit.rect;
             value["rect"] =
                 serde_json::json!([f64::from(placement.x) + x, f64::from(placement.y) + y, w, h]);

@@ -5,8 +5,8 @@ use xbar_core::components::{DockIndicator, DockTaskLayout, Interaction};
 use xbar_core::model::{BarSnapshot, ShellRoute, UserAction};
 use xbar_core::shell_palette::{Color, ShellPalette};
 // The full level card scrolls. Only the track accepts absolute clicks.
-pub(super) const LEVEL_TOP: f64 = 35.0;
-pub(super) const LEVEL_FOOT: f64 = 23.0;
+pub(super) const LEVEL_TOP: f64 = 30.0;
+pub(super) const LEVEL_FOOT: f64 = 18.0;
 
 thread_local! {
     static DRAW_DENSITY: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
@@ -455,30 +455,51 @@ impl Painter<'_> {
             )?;
             cy += layout.section;
         }
-        for tag in &tags[layout.workspaces.clone()] {
-            let state = tag.state;
-            self.button([bx, cy, width, row], "", view(tag.id), state.selected)?;
-            let ink = palette.button(state.selected, Interaction::Rest).ink;
-            color(ctx, ink);
-            // The number stays centered above the mark even when occupancy
-            // changes. Selected/urgent workspaces retain both signals.
-            text(
-                ctx,
-                &tag.number.to_string(),
-                [bx, cy, width, row - 5.0],
-                14.0,
-                true,
-            )?;
-            let mark_y = cy + row - 5.5;
-            if state.urgent {
-                diamond(center, mark_y, ink)?;
-            } else if state.occupied || state.filled {
-                ctx.new_path();
-                ctx.arc(center, mark_y, 1.8, 0.0, std::f64::consts::TAU);
-                ctx.fill()?;
+        let columns = if layout.paired_width.is_some() { 2 } else { 1 };
+        for group in tags[layout.workspaces.clone()].chunks(columns) {
+            for (column, tag) in group.iter().enumerate() {
+                // A lone final workspace spans the row. The hit map and
+                // keyboard order follow the same row-major paint traversal.
+                let (left, cell) = match layout.paired_width {
+                    Some(cell) if group.len() == 2 => {
+                        let dx = Layout::COLUMN_GAP / 2.;
+                        (
+                            if column == 0 {
+                                center - dx - cell
+                            } else {
+                                center + dx
+                            },
+                            cell,
+                        )
+                    }
+                    _ => (bx, width),
+                };
+                let state = tag.state;
+                self.button([left, cy, cell, row], "", view(tag.id), state.selected)?;
+                let ink = palette.button(state.selected, Interaction::Rest).ink;
+                color(ctx, ink);
+                text(
+                    ctx,
+                    &tag.number.to_string(),
+                    [left, cy, cell, row - 5.0],
+                    14.0,
+                    true,
+                )?;
+                let mark_x = left + cell / 2.0;
+                let mark_y = cy + row - 5.5;
+                if state.urgent {
+                    diamond(mark_x, mark_y, ink)?;
+                } else if state.occupied || state.filled {
+                    ctx.new_path();
+                    ctx.arc(mark_x, mark_y, 1.8, 0.0, std::f64::consts::TAU);
+                    ctx.fill()?;
+                }
             }
             cy += row + gap;
         }
+        let Some(next) = layout.next else {
+            return Ok(());
+        };
 
         let fy = y + h - row - Layout::INSET;
         let page = nav.index / layout.page_size;
@@ -540,76 +561,32 @@ impl Painter<'_> {
                 false,
             )?;
         }
-        let rect = [bx, fy, width, row];
-        if let Some(next) = layout.next {
-            let tag = tags[next];
-            self.button(rect, &format!("→{}", tag.number), view(tag.id), false)?;
-        } else {
-            self.button(
-                rect,
-                "+",
-                Action::Model(UserAction::OpenShellHub(ShellRoute::Applications)),
-                false,
-            )?;
-        }
-        Ok(())
+        let tag = tags[next];
+        self.button(
+            [bx, fy, width, row],
+            &format!("→{}", tag.number),
+            view(tag.id),
+            false,
+        )
     }
 
     pub(crate) fn right(&mut self, x: f64, y: f64, w: f64, h: f64) -> Result<()> {
-        let size = (w - 12.0).clamp(1.0, 44.0);
-        let bx = x + (w - size) / 2.0;
-        let footer = y + h - size - 8.0;
-        let mut cy = y + 8.0;
-        const LEVEL_MIN: f64 = 88.0;
-        const LEVEL_GAP: f64 = 10.0;
-        const PAIR_MIN: f64 = 2.0 * LEVEL_MIN + LEVEL_GAP;
-        const NOTICE: f64 = 50.0;
-        let room = footer - cy - 14.0;
-        // A short rail can still accommodate both sliders by dropping
-        // the notification shortcut before sacrificing a whole level.
-        if room >= NOTICE
-            && ![LEVEL_MIN, PAIR_MIN]
-                .iter()
-                .any(|min| (*min..*min + NOTICE).contains(&room))
-        {
+        let layout = xbar_core::level_rail::LevelRailLayout::fit(x, y, w, h);
+        let palette = self.palette();
+        if let Some(rect) = layout.notice {
             self.flat_button(
-                [bx, cy, size, 36.0],
+                rect,
                 "♧",
                 Action::Model(UserAction::OpenShellHub(ShellRoute::Notifications)),
             )?;
             if self.agents.is_some_and(|agents| agents.waiting > 0) {
-                color(self.ctx, self.palette().accent);
+                let [bx, cy, size, _] = rect;
+                color(self.ctx, palette.accent);
                 self.ctx
                     .arc(bx + size - 7.0, cy + 7.0, 3.5, 0.0, std::f64::consts::TAU);
                 self.ctx.fill()?;
             }
-            cy += NOTICE;
         }
-
-        // Budget both levels before shortcuts. A small change in height must
-        // never grow the first slider at the expense of the second one.
-        let shortcuts = [
-            ("activity", ShellRoute::LiveActivities),
-            ("◐", ShellRoute::Theme),
-            ("▤", ShellRoute::Calendar),
-            ("▣", ShellRoute::Wallpaper),
-        ];
-        let available = (footer - cy - 14.0).max(0.0);
-        let quick = size.min(40.0);
-        let stride = quick + 8.0;
-        let levels = if available >= PAIR_MIN {
-            2
-        } else {
-            usize::from(available >= LEVEL_MIN)
-        };
-        let count =
-            (((available - PAIR_MIN - 12.0).max(0.0) / stride) as usize).min(shortcuts.len());
-        let group = if count > 0 {
-            count as f64 * stride + 12.0
-        } else {
-            0.0
-        };
-        let sh = ((available - group + LEVEL_GAP) / levels.max(1) as f64 - LEVEL_GAP).min(180.0);
         let mut controls = [
             (
                 true,
@@ -623,15 +600,18 @@ impl Painter<'_> {
             (false, "☼", self.snapshot.brightness.percent),
         ];
         // A single slot should still be useful on a machine without audio.
-        if levels == 1 && controls[0].2.is_none() && controls[1].2.is_some() {
+        if layout.levels[1].is_none() && controls[0].2.is_none() && controls[1].2.is_some() {
             controls.swap(0, 1);
         }
-        for (audio, label, value) in controls.into_iter().take(levels) {
-            let palette = self.palette();
+        for ((audio, label, value), rect) in controls
+            .into_iter()
+            .zip(layout.levels.into_iter().flatten())
+        {
+            let [bx, cy, size, sh] = rect;
             let hovered = self.panel.hovered.is_some_and(|index| {
                 index == self.panel.hits.len() || index == self.panel.hits.len() + 1
             });
-            let icon = [bx, cy, size, 32.0];
+            let icon = [bx, cy, size, LEVEL_TOP - 1.0];
             let action = Action::Model(if audio && value.is_some() {
                 UserAction::ToggleMute
             } else {
@@ -644,7 +624,7 @@ impl Painter<'_> {
                 .filter(|hit| hit.slider.is_some_and(|(is_audio, ..)| is_audio == audio));
             let pressed = self.pressed(icon, &action) || dragging.is_some();
             let reading = value.map(|n| dragging.and_then(|hit| hit.slider_value).unwrap_or(n));
-            self.control_surface([bx, cy, size, sh], false, hovered, pressed)?;
+            self.control_surface(rect, false, hovered, pressed)?;
             let muted = audio && self.snapshot.audio.muted;
             color(
                 self.ctx,
@@ -663,13 +643,18 @@ impl Painter<'_> {
                 slider_value: None,
             });
 
-            let top = cy + LEVEL_TOP;
-            let length = sh - LEVEL_TOP - LEVEL_FOOT;
+            // The grip extends past both endpoints. Include the whole grip
+            // in the target and clamp the extra area to 0 or 100 during input.
+            // Pressing the top of a full-volume grip must never toggle mute.
+            const GRIP_MARGIN: f64 = 5.0;
+            let hit_height = sh - LEVEL_TOP - LEVEL_FOOT;
+            let top = cy + LEVEL_TOP + GRIP_MARGIN;
+            let length = hit_height - 2.0 * GRIP_MARGIN;
             let center = bx + size / 2.0;
-            rounded(self.ctx, center - 6.0, top, 12.0, length, 6.0);
-            color(self.ctx, palette.track);
-            self.ctx.fill()?;
             if let Some(value) = reading {
+                rounded(self.ctx, center - 6.0, top, 12.0, length, 6.0);
+                color(self.ctx, palette.track);
+                self.ctx.fill()?;
                 if length >= 48.0 && size >= 32.0 {
                     for mark in 1..=3 {
                         let y = top + length * (mark as f64 / 4.0);
@@ -689,7 +674,7 @@ impl Painter<'_> {
                     color(self.ctx, accent);
                     self.ctx.fill()?;
                 }
-                let grip = if hovered || pressed { 21.0 } else { 17.0 };
+                let grip = size.min(if hovered || pressed { 22.0 } else { 18.0 });
                 rounded(
                     self.ctx,
                     center - grip / 2.0,
@@ -698,11 +683,26 @@ impl Painter<'_> {
                     8.0,
                     4.0,
                 );
-                color(self.ctx, palette.button(true, Interaction::Rest).ink);
+                // Contrast the thumb with the actual fill, including the
+                // neutral muted level in a dark theme with a bright accent.
+                let thumb = ShellPalette { accent, ..palette }.button(true, Interaction::Rest);
+                color(self.ctx, thumb.ink);
                 self.ctx.fill_preserve()?;
                 color(self.ctx, accent);
                 self.ctx.set_line_width(1.4);
                 self.ctx.stroke()?;
+            } else {
+                // A broken rail and no grip distinguish unavailable hardware
+                // from an enabled control set to zero.
+                self.ctx.save()?;
+                color(self.ctx, palette.divider);
+                self.ctx.set_line_width(3.0);
+                self.ctx.set_line_cap(cairo::LineCap::Round);
+                self.ctx.set_dash(&[4.0, 6.0], 0.0);
+                self.ctx.move_to(center, top);
+                self.ctx.line_to(center, top + length);
+                self.ctx.stroke()?;
+                self.ctx.restore()?;
             }
             let reading = reading.map_or_else(|| "—".to_owned(), |n| format!("{}%", n.rounded()));
             color(
@@ -716,12 +716,12 @@ impl Painter<'_> {
             text(
                 self.ctx,
                 &reading,
-                [bx, cy + sh - 19.0, size, 17.0],
+                [bx, cy + sh - LEVEL_FOOT, size, LEVEL_FOOT - 1.0],
                 10.5,
                 true,
             )?;
             self.panel.hits.push(Hit {
-                rect: [bx, top, size, length],
+                rect: [bx, cy + LEVEL_TOP, size, hit_height],
                 action: Action::Model(if audio {
                     UserAction::ToggleMute
                 } else {
@@ -731,23 +731,29 @@ impl Painter<'_> {
                 enabled: value.is_some(),
                 slider_value: value,
             });
-            cy += sh + LEVEL_GAP;
         }
-        if count > 0 {
-            self.rule(bx + size * 0.15, cy, size * 0.7)?;
-            cy += 10.0;
+        if let Some([_, by, ..]) = layout.shortcuts[0] {
+            self.rule(x + w * 0.25, by - 6.0, w * 0.5)?;
         }
-        for (label, route) in shortcuts.into_iter().take(count) {
+        let shortcuts = [
+            ("activity", ShellRoute::LiveActivities),
+            ("◐", ShellRoute::Theme),
+            ("▤", ShellRoute::Calendar),
+            ("▣", ShellRoute::Wallpaper),
+        ];
+        for ((label, route), rect) in shortcuts
+            .into_iter()
+            .zip(layout.shortcuts.into_iter().flatten())
+        {
             self.button(
-                [x + (w - quick) / 2.0, cy, quick, quick],
+                rect,
                 label,
                 Action::Model(UserAction::OpenShellHub(route)),
                 false,
             )?;
-            cy += stride;
         }
         self.flat_button(
-            [bx, footer, size, size],
+            layout.footer,
             "⚙",
             Action::Model(UserAction::OpenShellHub(ShellRoute::Hub)),
         )
@@ -945,7 +951,18 @@ impl Painter<'_> {
             )?;
             cx += layout.task_width + layout.gap;
         }
-        let offset = self.panel.task_offset % self.tasks.len().max(1);
+        let focused = self
+            .tasks
+            .iter()
+            .position(|task| task.is_focused && !task.is_minimized);
+        let (offset, off_page) = self.panel.dock.page.reconcile(
+            self.panel.task_offset,
+            layout.visible,
+            self.tasks,
+            focused,
+            |task| (self.snapshot.wm_session_id, task.id, task.incarnation),
+        );
+        self.panel.task_offset = offset;
         for task in self.tasks.iter().cycle().skip(offset).take(layout.visible) {
             let item_axis = (cx + layout.task_width * 0.5) as f32;
             let scale = self.panel.dock.motion.scale_for_item(item_axis);
@@ -995,6 +1012,14 @@ impl Painter<'_> {
                     rounded(self.ctx, left, top, from + span - width, 2.5, 1.25);
                 }
                 self.ctx.fill()?;
+                if let Some(index) = off_page {
+                    // A separate dot locates the active window while browsing.
+                    color(self.ctx, palette.ink);
+                    let at = left + (index as f64 + 0.5) * unit;
+                    self.ctx
+                        .arc(at, top + 1.25, 2.0, 0.0, std::f64::consts::TAU);
+                    self.ctx.fill()?;
+                }
             }
         }
         if w > 480.0 {
@@ -1760,15 +1785,20 @@ mod tests {
                     }
                     .draw_with_keyboard(12., 0., 66., height, false)
                     .unwrap();
-                    let mut bottom = 0.;
-                    for hit in &panel.hits {
+                    for (i, hit) in panel.hits.iter().enumerate() {
                         let [x, y, w, h] = hit.rect;
                         assert!(w > 0. && h > 0. && x >= 12. && x + w <= 78.001);
                         assert!(
-                            y >= bottom && y + h <= height + 0.001,
+                            y >= 0. && y + h <= height + 0.001,
                             "{edge:?} {height} {density} {hit:?}"
                         );
-                        bottom = y + h;
+                        for prior in &panel.hits[..i] {
+                            let [px, py, pw, ph] = prior.rect;
+                            assert!(
+                                py + ph <= y + 0.001 || (py == y && px + pw <= x + 0.001),
+                                "{edge:?} {height} {density} overlap or out of order: {prior:?} {hit:?}"
+                            );
+                        }
                     }
                     if height < 456. {
                         continue;
@@ -1782,6 +1812,22 @@ mod tests {
                         assert_eq!(first.scroll_action(&snapshot, 5), Some(workspace(8)));
                         assert_eq!(first.scroll_action(&snapshot, -5), Some(workspace(1)));
                         assert_eq!(first.scroll_action(&snapshot, 0), None);
+                        if let Some(second) = panel
+                            .hits
+                            .iter()
+                            .find(|h| h.rect[1] == first.rect[1] && h.rect[0] > first.rect[0])
+                        {
+                            let x = (first.rect[0] + first.rect[2] + second.rect[0]) / 2.;
+                            let y = first.rect[1] + first.rect[3] / 2.;
+                            assert_eq!(panel.hover_index(x, y, Some(tokens)), None);
+                            assert_eq!(
+                                panel
+                                    .scroll_hit(x, y, Some(tokens))
+                                    .unwrap()
+                                    .scroll_action(&snapshot, 5),
+                                Some(workspace(8))
+                            );
+                        }
                     } else {
                         let sliders: Vec<_> = panel
                             .hits
@@ -1813,8 +1859,9 @@ mod tests {
                             .find(|hit| hit.action == Action::Model(UserAction::ToggleMute))
                             .unwrap();
                         assert!(!sliders[0].same_control(mute));
-                        let [_, y, _, h] = sliders[0].rect;
+                        let (_, y, h) = sliders[0].slider.unwrap();
                         panel.pressed = Some(sliders[0].clone());
+                        assert!(panel.scroll_hit(45., y + h / 2., Some(tokens)).is_none());
                         for (p, percent) in [(0.25, 75), (-0.5, 100), (1.5, 0)] {
                             assert_eq!(
                                 panel.drag_level(y + h * p, false),
@@ -2139,6 +2186,58 @@ mod tests {
     }
 
     #[test]
+    fn level_grip_ends_select_exact_limits_without_hitting_the_icon() {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 656).unwrap();
+        let ctx = Context::new(&surface).unwrap();
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.audio.volume_percent = Some(xbar_core::Percent::from_whole(100).unwrap());
+        snapshot.audio.muted = true;
+        snapshot.brightness.percent = Some(xbar_core::Percent::from_whole(0).unwrap());
+        for density in [0.8, 1.0, 1.25] {
+            let mut panel = panel(BarEdge::Right, 0);
+            let mut tokens = ShellPalette::DARK.tokens();
+            tokens.density = density;
+            tokens.accent = [0.95, 0.78, 0.5, 1.];
+            Painter {
+                ctx: &ctx,
+                panel: &mut panel,
+                snapshot: &snapshot,
+                tasks: &[],
+                dark: true,
+                tokens: Some(tokens),
+                agents: None,
+            }
+            .draw_with_keyboard(12., 0., 66., 504., false)
+            .unwrap();
+            let mut count = 0;
+            for index in 0..panel.hits.len() {
+                let Some((audio, top, length)) = panel.hits[index].slider else {
+                    continue;
+                };
+                count += 1;
+                let [x, _, w, _] = panel.hits[index].rect;
+                let margin = 4.7 * f64::from(density);
+                for (y, percent) in [(top - margin, 100), (top + length + margin, 0)] {
+                    // The clickable part of the grip extends past the scale
+                    // even when the pointer lands on its outline.
+                    let hit = panel
+                        .hits
+                        .iter()
+                        .find(|hit| hit.contains(x + w / 2., y))
+                        .unwrap();
+                    assert_eq!(hit, &panel.hits[index]);
+                    panel.pressed = Some(hit.clone());
+                    assert_eq!(
+                        panel.drag_level(y, true),
+                        Some(Action::Level { audio, percent })
+                    );
+                }
+            }
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
     fn unavailable_sliders_remain_visible_diagnostics_without_input_targets() {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 656).unwrap();
         let ctx = Context::new(&surface).unwrap();
@@ -2208,6 +2307,67 @@ mod tests {
     }
 
     #[test]
+    fn workspace_grid_routes_each_direct_destination_on_its_monitor() {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 680).unwrap();
+        let ctx = Context::new(&surface).unwrap();
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.monitor = xbar_core::MonitorId(2);
+        snapshot.active_tag = TagId::new(8);
+        for (height, density) in [(576., 1.), (504., 0.8)] {
+            let dark = density == 1.;
+            let mut tokens = ShellPalette::for_dark(dark).tokens();
+            tokens.density = density;
+            let mut panel = panel(BarEdge::Left, 0);
+            panel.agents_expanded = true;
+            Painter {
+                ctx: &ctx,
+                panel: &mut panel,
+                snapshot: &snapshot,
+                tasks: &[],
+                dark,
+                tokens: Some(tokens),
+                agents: Some(Default::default()),
+            }
+            .draw_with_keyboard(12., 0., 66., height, false)
+            .unwrap();
+            let grid = &panel.hits[8..panel.hits.len() - 2];
+            assert_eq!(grid.len(), 9);
+            for (index, hit) in grid.iter().enumerate() {
+                let [x, y, w, h] = hit.rect;
+                assert!(w >= 28. && h >= 28. * f64::from(density));
+                assert_eq!(
+                    panel
+                        .hits
+                        .iter()
+                        .find(|target| target.contains(x + w / 2., y + h / 2.)),
+                    Some(hit)
+                );
+                assert_eq!(
+                    hit.action,
+                    Action::Model(UserAction::ViewTagOn {
+                        tag: TagId::new(index).unwrap(),
+                        monitor: snapshot.monitor,
+                    })
+                );
+                if index % 2 == 1 {
+                    assert_eq!(grid[index - 1].rect[1], y);
+                    assert!(grid[index - 1].rect[0] + grid[index - 1].rect[2] < x);
+                } else if index > 0 {
+                    assert!(grid[index - 1].rect[1] + grid[index - 1].rect[3] < y);
+                }
+            }
+            assert!((grid[8].rect[0] + grid[8].rect[2] / 2. - 45.).abs() < 0.01);
+            assert_eq!(
+                grid[5].scroll_action(&snapshot, -5),
+                Some(UserAction::ViewTagOn {
+                    tag: TagId::new(0).unwrap(),
+                    monitor: snapshot.monitor,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn left_pager_keeps_direction_monitor_and_keyboard_order_across_pages() {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 680).unwrap();
         let ctx = Context::new(&surface).unwrap();
@@ -2230,7 +2390,7 @@ mod tests {
                 tokens: None,
                 agents: None,
             }
-            .draw_with_keyboard(12., 0., 66., 680., false)
+            .draw_with_keyboard(12., 0., 60., 680., false)
             .unwrap();
             let hits = &panel.hits[panel.hits.len() - 7..];
             for (hit, target) in hits.iter().zip(destinations) {
@@ -2330,26 +2490,21 @@ mod tests {
                     tokens: None,
                     agents: None,
                 }
-                .left(12.0, 0.0, 60.0, 680.0)
+                .left(12.0, 0.0, 60.0, 540.0)
                 .unwrap();
-                let rows: Vec<_> = panel
+                let mut rows: Vec<_> = panel
                     .hits
                     .iter()
-                    .take(panel.hits.len() - 1)
                     .filter_map(|hit| match &hit.action {
                         Action::Model(UserAction::ViewTagOn { tag, .. }) => Some(tag.index()),
                         _ => None,
                     })
                     .collect();
+                let next = (count > 4).then(|| rows.pop().unwrap());
                 assert!(rows.len() <= 4);
                 seen.extend(rows);
-                if let Action::Model(UserAction::ViewTagOn { tag, .. }) =
-                    panel.hits.last().unwrap().action
-                {
-                    snapshot.active_tag = Some(tag);
-                } else {
-                    break;
-                }
+                let Some(next) = next else { break };
+                snapshot.active_tag = TagId::new(next);
             }
             assert_eq!(seen.len(), count);
         }
@@ -2723,6 +2878,67 @@ mod tests {
             caption[..below] != outline[..below],
             "missing minimized outline"
         );
+    }
+
+    #[test]
+    fn dock_paint_tracks_real_focus_and_retires_displaced_targets() {
+        use xbar_core::components::DockStep;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1024, 64).unwrap();
+        let ctx = Context::new(&surface).unwrap();
+        let snapshot = xbar_core::BarModel::default().snapshot();
+        let mut dock = panel(BarEdge::Bottom, 0);
+        let mut tasks: Vec<_> = (0..7)
+            .map(|id| crate::ipc::Task {
+                id,
+                incarnation: id + 1,
+                name: "Doc".into(),
+                class: "org.jwm.DockTest".into(),
+                monitor: 0,
+                is_focused: id == 5,
+                is_minimized: false,
+                is_dock: false,
+                is_desktop: false,
+                is_swallowed: false,
+            })
+            .collect();
+        let draw = |dock: &mut Panel, tasks: &[crate::ipc::Task], width| {
+            dock.hits.clear();
+            Painter {
+                ctx: &ctx,
+                panel: dock,
+                snapshot: &snapshot,
+                tasks,
+                dark: false,
+                tokens: None,
+                agents: None,
+            }
+            .bottom(0., 0., width, 64.)
+            .unwrap();
+            dock.validate_press();
+            dock.hits
+                .iter()
+                .filter_map(|hit| match hit.action {
+                    Action::FocusWindow { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(&mut dock, &tasks, 640.), [4, 5]);
+        assert!(dock.browse_tasks(tasks.len(), DockStep::Page));
+        dock.dock.reset();
+        assert_eq!(draw(&mut dock, &tasks, 640.), [6, 0]);
+        tasks[5].name.push_str(" renamed");
+        assert_eq!(draw(&mut dock, &tasks, 640.), [6, 0]);
+        dock.pressed = dock.hits.iter().find(|h| h.is_task()).cloned();
+        assert!(dock.pressed.is_some());
+        tasks[5].incarnation += 1;
+        assert_eq!(draw(&mut dock, &tasks, 640.), [4, 5]);
+        assert!(dock.pressed.is_none());
+        tasks[5].is_focused = false;
+        tasks[2].is_focused = true;
+        assert_eq!(draw(&mut dock, &tasks, 640.), [2, 3]);
+        assert_eq!(draw(&mut dock, &tasks[..4], 1024.), [0, 1, 2, 3]);
+        assert_eq!(dock.task_offset, 0);
     }
 
     #[test]

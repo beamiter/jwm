@@ -336,6 +336,79 @@ impl DockStep {
     }
 }
 
+/// The Dock follows a new focused window, but leaves a manually browsed
+/// page alone across title, media and other updates. Keep stable identities
+/// instead of retaining old task snapshots or matching on a window title.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockTaskPage<K> {
+    first_pair: Option<(K, K)>,
+    focused: Option<K>,
+    start: usize,
+    browsing: bool,
+}
+
+impl<K: Copy + Eq + Default> DockTaskPage<K> {
+    /// `requested` is the previous result unless a wheel or page command
+    /// changed it. Return the new start and any off-page focus indicator.
+    pub fn reconcile<T>(
+        &mut self,
+        requested: usize,
+        visible: usize,
+        tasks: &[T],
+        focused: Option<usize>,
+        key: impl Fn(&T) -> K,
+    ) -> (usize, Option<usize>) {
+        let count = tasks.len();
+        if visible == 0 || visible >= count {
+            *self = Self::default();
+            return (0, None);
+        }
+
+        let mut start = requested % count;
+        let navigating = requested != self.start;
+        if navigating {
+            self.browsing = true;
+        } else if let Some((first, successor)) = self.first_pair
+            && key(&tasks[start]) != first
+        {
+            // Insertion or reordering before the page must not displace
+            // its first window. If it closed, move its neighbour into place.
+            let locate = |wanted| tasks.iter().position(|task| key(task) == wanted);
+            if let Some(index) = locate(first).or_else(|| locate(successor)) {
+                start = index;
+            } else {
+                start = 0;
+                self.browsing = false;
+            }
+        }
+
+        let mut off_page = None;
+        if let Some(index) = focused.filter(|&index| index < count) {
+            let focus = key(&tasks[index]);
+            if !navigating && self.focused != Some(focus) {
+                self.browsing = false;
+            }
+            // Keep the last real focus during a transient loss of app focus.
+            self.focused = Some(focus);
+            let distance = if index >= start {
+                index - start
+            } else {
+                count - start + index
+            };
+            if distance >= visible {
+                if self.browsing {
+                    off_page = Some(index);
+                } else {
+                    start = index / visible * visible;
+                }
+            }
+        }
+        self.start = start;
+        self.first_pair = Some((key(&tasks[start]), key(&tasks[(start + 1) % count])));
+        (start, off_page)
+    }
+}
+
 /// Running-window slots in the space between the media card and Dock shortcuts.
 /// Keep the final button reachable when long titles collapse into icons. Its
 /// position depends on the inventory size, never on the active window or page.
@@ -655,6 +728,51 @@ mod tests {
         }
         assert_eq!(DockStep::Next.offset(10, 0, 0), 0);
         assert_eq!(DockStep::Page.offset(10, 4, 3), 0);
+    }
+
+    #[test]
+    fn dock_follows_focus_without_overriding_a_browsing_user() {
+        let tasks = [1, 2, 3, 4, 5, 6, 7];
+        let mut page = DockTaskPage::default();
+        let mut draw = |start, focus| page.reconcile(start, 3, &tasks, focus, |id| *id);
+        assert_eq!(draw(0, Some(5)), (3, None));
+        // The focused window is already in view. Keep all targets in place.
+        assert_eq!(draw(3, Some(4)), (3, None));
+        assert_eq!(draw(3, Some(6)), (6, None));
+        assert_eq!(draw(6, Some(0)), (6, None)); // wrapped slot
+        // Manual page, redraw, transient focus loss, return, new focus.
+        assert_eq!(draw(3, Some(0)), (3, Some(0)));
+        assert_eq!(draw(3, Some(0)), (3, Some(0)));
+        assert_eq!(draw(3, None), (3, None));
+        assert_eq!(draw(3, Some(0)), (3, Some(0)));
+        assert_eq!(draw(3, Some(1)), (0, None));
+    }
+
+    #[test]
+    fn dock_tracks_window_identity_across_edits_and_resizes() {
+        let mut page = DockTaskPage::default();
+        let mut draw = |start, visible, tasks: &[u64]| {
+            page.reconcile(
+                start,
+                visible,
+                tasks,
+                tasks.iter().position(|&id| id == 5),
+                |id| *id,
+            )
+        };
+        let tasks = [1, 2, 3, 4, 5, 6];
+        assert_eq!(draw(0, 3, &tasks), (3, None));
+        assert_eq!(draw(3, 1, &tasks), (4, None)); // keep 5 visible
+        assert_eq!(draw(4, 6, &tasks), (0, None)); // all fit
+        assert_eq!(draw(0, 2, &tasks), (4, None));
+        assert_eq!(draw(1, 2, &tasks), (1, Some(4))); // browse to 2
+        assert_eq!(draw(1, 2, &[9, 1, 2, 3, 4, 5, 6]), (2, Some(5)));
+        assert_eq!(draw(2, 2, &[2, 3, 4, 5, 6]), (0, Some(3)));
+        assert_eq!(draw(0, 2, &[9, 3, 4, 5, 6]), (1, Some(3))); // 2 closed
+        assert_eq!(draw(1, 2, &[9, 8, 5, 6]), (2, None)); // both anchors closed
+        assert_eq!(draw(2, 3, &[]), (0, None));
+        assert_eq!(draw(0, 0, &tasks), (0, None));
+        assert_eq!(draw(0, 2, &tasks), (4, None));
     }
 
     #[test]

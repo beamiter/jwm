@@ -473,7 +473,8 @@ def main():
                         assert int(run("brightnessctl", "get").strip()) == raw_brightness
                 try:
                     tx = px + int(sx + sw / 2)
-                    ty = py + round(sy + sh * (1.0 - percent / 100.0))
+                    top, length = control.get("track", (sy, sh))
+                    ty = py + round(top + length * (1.0 - percent / 100.0))
                     run("xdotool", "mousemove", tx, ty)
                     run("xdotool", "click", "1")
                     # Horizontal dragging outside exercises pointer capture
@@ -1033,6 +1034,12 @@ def main():
                             glide.extend(("mousemove", x, y, "sleep", "0.04"))
                         run("xdotool", *glide)
                         assert not visible(window), edge + " revealed during a glide"
+                        for button in (1, 5):
+                            run("xdotool", "mousemove", width // 2, height // 2,
+                                "mousemove", *sensor, "sleep", "0.04", "click", button)
+                            time.sleep(state()["config"]["reveal_delay_ms"] / 1000 + 0.15)
+                            assert not visible(window), f"{edge} revealed after button {button}"
+                        run("xdotool", "mousemove", width // 2, height // 2)
                     run("xdotool", "mousemove", *sensor)
                     wait_for(lambda: visible(window), edge + " revealed")
                     target = wait_for(

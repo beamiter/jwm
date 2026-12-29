@@ -405,9 +405,8 @@ pub fn contains_pointer(rect: BarPlacement, x: i32, y: i32) -> bool {
         && i64::from(y) < i64::from(rect.y) + i64::from(rect.height)
 }
 
-/// Logical sizing for the left rail. Keep the launcher and page control
-/// reachable before spending the remaining rows on shortcuts. Expanding
-/// Agents borrows one workspace row without moving the disclosure button.
+/// Logical sizing for the left rail. Keep all the launchers and show all
+/// workspaces when they fit. Opening the Agent picker never moves its toggle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LauncherLayout {
     /// Square launcher size. Workspace and picker rows are shorter pills.
@@ -418,6 +417,8 @@ pub struct LauncherLayout {
     pub shortcuts: usize,
     pub agents: bool,
     pub workspaces: std::ops::Range<usize>,
+    /// Two cells per row when the rail has room for both pointer targets.
+    pub paired_width: Option<f64>,
     pub page_size: usize,
     pub previous: Option<usize>,
     pub next: Option<usize>,
@@ -427,6 +428,58 @@ impl LauncherLayout {
     pub const GAP: f64 = 6.0;
     pub const INSET: f64 = 10.0;
     pub const SECTION: f64 = 12.0;
+    pub const COLUMN_GAP: f64 = 4.0;
+
+    /// Try a full column at comfortable size before wrapping to two
+    /// columns. Reserve the picker when sizing launchers, then return
+    /// its space to the workspace buttons while it is collapsed.
+    fn all_workspaces(
+        width: f64,
+        height: f64,
+        shortcuts: usize,
+        agents: Option<bool>,
+        count: usize,
+    ) -> Option<Self> {
+        let launcher_rows = shortcuts + usize::from(agents.is_some());
+        for (columns, gap, min_size) in [(1, Self::GAP, 36.), (2, Self::GAP, 32.), (2, 4., 32.)] {
+            let section = Self::SECTION * gap / Self::GAP;
+            let room = height - 2.0 * Self::INSET - section;
+            let paired_width =
+                (columns == 2).then_some(((width - Self::COLUMN_GAP - 6.) / 2.).min(36.));
+            if paired_width.is_some_and(|w| w < 28.) {
+                continue;
+            }
+            let rows = count.div_ceil(columns);
+            let reserved = rows + usize::from(agents.is_some());
+            // Numbered and picker rows can be four pixels shorter than icons.
+            let size = ((room + gap + 4. * reserved as f64) / (launcher_rows + reserved) as f64
+                - gap)
+                .floor()
+                .min(44.)
+                .min(width - 12.);
+            if size < min_size {
+                continue;
+            }
+            let remaining = room + gap - launcher_rows as f64 * (size + gap);
+            let visible = (rows + usize::from(agents == Some(true))) as f64;
+            let row_height = (remaining / visible - gap).floor().min(40.);
+            let spare = remaining - visible * (row_height + gap);
+            return Some(Self {
+                size,
+                row_height,
+                gap,
+                section: section + spare / 2.,
+                shortcuts,
+                agents: agents.is_some(),
+                workspaces: 0..count,
+                paired_width,
+                page_size: count,
+                previous: None,
+                next: None,
+            });
+        }
+        None
+    }
 
     pub fn fit(
         width: f64,
@@ -436,12 +489,17 @@ impl LauncherLayout {
         count: usize,
         active: usize,
     ) -> Self {
+        const WORKSPACE_SLOTS: usize = 4;
+        if count > WORKSPACE_SLOTS
+            && let Some(all) = Self::all_workspaces(width, height, shortcuts, agents, count)
+        {
+            return all;
+        }
         // Balance the pages (e.g. 3+3+3 rather than 4+4+1).
         let balanced = |limit: usize| {
             let pages = count.div_ceil(limit.max(1)).max(1);
             count.div_ceil(pages)
         };
-        const WORKSPACE_SLOTS: usize = 4;
         let rows = balanced(WORKSPACE_SLOTS);
         // A single workspace still needs a slot beside the open picker.
         let rows = if agents.is_some() { rows.max(2) } else { rows };
@@ -500,6 +558,7 @@ impl LauncherLayout {
             shortcuts,
             agents: show_agents,
             workspaces: start..end.min(start + capacity),
+            paired_width: None,
             page_size,
             previous,
             next: (count > capacity).then_some(if end == count { 0 } else { end }),
@@ -572,16 +631,39 @@ mod tests {
         assert_eq!(compact.workspaces, 6..9);
         assert_eq!((compact.previous, compact.next), (None, Some(0)));
 
-        let tall = LauncherLayout::fit(66., 640., 6, Some(false), 9, 8);
+        let tall = LauncherLayout::fit(60., 640., 6, Some(false), 9, 8);
         assert_eq!(tall.workspaces, 6..9);
         assert_eq!((tall.previous, tall.next), (Some(3), Some(0)));
-        let expanded = LauncherLayout::fit(66., 640., 6, Some(true), 9, 8);
+        let expanded = LauncherLayout::fit(60., 640., 6, Some(true), 9, 8);
         assert_eq!(expanded.workspaces, tall.workspaces);
         assert_eq!((expanded.previous, expanded.next), (None, Some(0)));
 
         let full = LauncherLayout::fit(66., 640., 6, None, 32, 31);
         assert_eq!(full.workspaces, 28..32);
         assert_eq!((full.previous, full.next), (None, Some(0)));
+    }
+
+    #[test]
+    fn direct_workspaces_preserve_touch_targets_and_all_launchers() {
+        for height in [468., 496., 576., 600., 640.] {
+            let closed = LauncherLayout::fit(66., height, 6, Some(false), 9, 8);
+            let open = LauncherLayout::fit(66., height, 6, Some(true), 9, 0);
+            assert_eq!((closed.size, closed.gap), (open.size, open.gap));
+            for layout in [closed, open] {
+                assert_eq!(layout.shortcuts, 6);
+                assert!(layout.agents);
+                assert!(layout.size >= 32. && layout.row_height >= 28.);
+                assert_eq!(layout.paired_width, Some(28.));
+                assert_eq!(layout.workspaces, 0..9);
+                assert_eq!((layout.previous, layout.next), (None, None));
+            }
+        }
+        let tall = LauncherLayout::fit(66., 768., 6, Some(false), 9, 4);
+        assert_eq!(tall.paired_width, None);
+        assert_eq!(tall.workspaces, 0..9);
+        let narrow = LauncherLayout::fit(65., 560., 6, Some(false), 9, 4);
+        assert_eq!(narrow.paired_width, None);
+        assert_eq!(narrow.workspaces, 3..6);
     }
 
     #[test]

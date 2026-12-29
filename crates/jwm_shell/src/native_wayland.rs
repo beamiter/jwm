@@ -127,8 +127,9 @@ impl NativeShell {
                         scroll: ControlScroll::with_policy(config.presentation.scroll),
                         keyboard: None,
                         keyboard_panel: None,
+                        keyboard_entered: false,
                         keyboard_focus: None,
-                        keyboard_shift: false,
+                        keyboard_modifiers: 0,
                         bound_output: None,
                         scale: scale.clamp(0.25, 8.0),
                         state: initial,
@@ -484,7 +485,11 @@ impl NativePanel {
         self.view = Some(view);
     }
 
-    fn update_hover(&mut self, now: Instant) -> Option<Option<Preview>> {
+    fn update_hover(
+        &mut self,
+        now: Instant,
+        tokens: Option<xbar_core::shell_palette::SemanticTokens>,
+    ) -> Option<Option<Preview>> {
         if !self.pointer_inside || self.pointer_down {
             return None;
         }
@@ -492,7 +497,7 @@ impl NativePanel {
         let interactive = self.presented && self.scene.reveal.visible();
         let previous = self.scene.hovered;
         self.scene.hovered = if interactive {
-            self.scene.hits.iter().position(|hit| hit.contains(x, y))
+            self.scene.hover_index(x, y, tokens)
         } else {
             None
         };
@@ -516,8 +521,10 @@ struct Host {
     scroll: ControlScroll,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_panel: Option<usize>,
+    // A request and a compositor focus grant are separate events.
+    keyboard_entered: bool,
     keyboard_focus: Option<Hit>,
-    keyboard_shift: bool,
+    keyboard_modifiers: u32,
     bound_output: Option<wl_output::WlOutput>,
     scale: f64,
     state: ShellState,
@@ -960,7 +967,7 @@ impl Host {
                 }
             }
             panel.dirty = false;
-            if let Some(preview) = panel.update_hover(Instant::now()) {
+            if let Some(preview) = panel.update_hover(Instant::now(), self.state.tokens) {
                 next_hover = Some(preview);
             }
         }
@@ -1125,7 +1132,7 @@ impl Host {
                     && let Some(view) = panel.view
                 {
                     panel.commit_view(self.state.output, view);
-                    if let Some(preview) = panel.update_hover(now) {
+                    if let Some(preview) = panel.update_hover(now, self.state.tokens) {
                         next_hover = Some(preview);
                     }
                 } else {
@@ -1240,8 +1247,9 @@ impl Host {
             panel.scene.pressed = None;
             panel.dirty = true;
         }
+        self.keyboard_entered = false;
         self.keyboard_focus = None;
-        self.keyboard_shift = false;
+        self.keyboard_modifiers = 0;
     }
 
     fn browse_tasks(&mut self, index: usize, step: DockStep) {
@@ -1267,12 +1275,23 @@ impl Host {
             return;
         }
         let scene = &self.panels[index].scene;
+        if scene.edge == BarEdge::Left
+            && let Some(action) = workspace_key(&self.state.snapshot, key, self.keyboard_modifiers)
+        {
+            self.leave_keyboard(false);
+            self.send(Action::Model(action));
+            return;
+        }
         let hits = &scene.hits;
-        let Some(step) = self
-            .keyboard_focus
-            .as_ref()
-            .and_then(|focus| keyboard_step(hits, focus, key, scene.edge, self.keyboard_shift))
-        else {
+        let Some(step) = self.keyboard_focus.as_ref().and_then(|focus| {
+            keyboard_step(
+                hits,
+                focus,
+                key,
+                scene.edge,
+                self.keyboard_modifiers & SHIFT_MASK != 0,
+            )
+        }) else {
             // A disappearing/replaced control must never activate its successor.
             self.leave_keyboard(false);
             return;
@@ -1352,7 +1371,7 @@ impl Host {
                 panel.pointer_position = Some(position);
                 panel.scene.reveal.enter(now, &config);
                 panel.dirty = true;
-                if let Some(preview) = panel.update_hover(now) {
+                if let Some(preview) = panel.update_hover(now, self.state.tokens) {
                     self.set_preview(preview);
                 }
             }
@@ -1387,7 +1406,7 @@ impl Host {
                     panel.scene.reveal.enter(now, &config);
                 }
                 panel.pointer_position = Some(position);
-                let preview = panel.update_hover(now);
+                let preview = panel.update_hover(now, self.state.tokens);
                 let hovered = panel.scene.scroll_hit(x, y, self.state.tokens);
                 self.scroll
                     .hover(hovered.and_then(scroll_target), panel.scene.edge, now);
@@ -1483,7 +1502,9 @@ impl Host {
                     panel.scene.reveal.leave(now, &config);
                 }
             }
-            PointerEventKind::Axis { .. } if !sensor && interactive => {
+            PointerEventKind::Axis { .. }
+                if !sensor && interactive && !self.panels[index].pointer_down =>
+            {
                 let scene = &self.panels[index].scene;
                 let hit = scene.scroll_hit(x, y, self.state.tokens);
                 if let Some(step) = scroll_step(
@@ -1522,9 +1543,13 @@ enum KeyboardStep {
     Ignore,
 }
 
+const SHIFT_MASK: u32 = 1;
+
 // Smithay sends Linux input-event-codes.h values (XKB keycode minus 8).
 mod evdev {
     pub const ESC: u32 = 1;
+    pub const KEY_1: u32 = 2;
+    pub const KEY_9: u32 = 10;
     pub const TAB: u32 = 15;
     pub const ENTER: u32 = 28;
     pub const SPACE: u32 = 57;
@@ -1535,6 +1560,68 @@ mod evdev {
     pub const RIGHT: u32 = 106;
     pub const END: u32 = 107;
     pub const DOWN: u32 = 108;
+}
+
+/// The number row selects the matching workspace on this output even
+/// when a narrow launcher is showing a different page.
+fn workspace_key(
+    snapshot: &xbar_core::BarSnapshot,
+    key: u32,
+    modifiers: u32,
+) -> Option<UserAction> {
+    // Ignore Caps Lock and Num Lock. Modified number chords should never
+    // trigger a plain workspace selection, even if the compositor forwards them.
+    const LOCK_MASKS: u32 = (1 << 1) | (1 << 4);
+    if modifiers & !LOCK_MASKS != 0 || !(evdev::KEY_1..=evdev::KEY_9).contains(&key) {
+        return None;
+    }
+    let number = (key - evdev::KEY_1 + 1) as usize;
+    let tag = snapshot
+        .view()
+        .header_tags()
+        .into_iter()
+        .find(|tag| tag.number == number)?;
+    Some(UserAction::ViewTagOn {
+        tag: tag.id,
+        monitor: snapshot.monitor,
+    })
+}
+
+/// Side panels paint controls in row order. Arrow keys follow the nearest
+/// column across rows, while Tab always visits every enabled control.
+fn rail_arrow(hits: &[Hit], current: usize, key: u32) -> KeyboardStep {
+    use evdev::*;
+    let [x, y, w, _] = hits[current].rect;
+    let reverse = key == UP || key == LEFT;
+    let mut candidates = (1..=hits.len())
+        .map(|i| (current + if reverse { hits.len() - i } else { i }) % hits.len())
+        .filter(|&i| hits[i].enabled);
+    if key == LEFT || key == RIGHT {
+        return candidates
+            .next()
+            .filter(|&i| {
+                hits[i].rect[1] == y
+                    && if reverse {
+                        hits[i].rect[0] < x
+                    } else {
+                        hits[i].rect[0] > x
+                    }
+            })
+            .map_or(KeyboardStep::Ignore, KeyboardStep::Focus);
+    }
+    let Some(next_row) = candidates.find(|&i| hits[i].rect[1] != y) else {
+        return KeyboardStep::Ignore;
+    };
+    let distance = |hit: &Hit| (hit.rect[0] + hit.rect[2] / 2.0 - (x + w / 2.0)).abs();
+    let nearest = hits
+        .iter()
+        .enumerate()
+        .filter(|(_, hit)| hit.enabled && hit.rect[1] == hits[next_row].rect[1])
+        // At fractional densities an otherwise symmetric pair may differ
+        // by a rounding error. Resolve subpixel ties in reading order.
+        .min_by_key(|(_, hit)| (distance(hit) * 1024.).round() as u32)
+        .map_or(next_row, |(i, _)| i);
+    KeyboardStep::Focus(nearest)
 }
 
 /// Across a layout change, only move focus when its role and action are
@@ -1570,7 +1657,7 @@ fn keyboard_step(
                 UserAction::AdjustBrightness(step)
             })
         }
-        (LEFT | RIGHT, _) if edge.is_vertical() => KeyboardStep::Ignore,
+        (LEFT | RIGHT | UP | DOWN, _) if edge.is_vertical() => rail_arrow(hits, current, key),
         (TAB | UP | DOWN | LEFT | RIGHT, _) => {
             let reverse = key == UP || key == LEFT || (key == TAB && shift);
             let next = (1..=hits.len())
@@ -1888,6 +1975,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Host {
             return;
         }
         match event {
+            wl_keyboard::Event::Enter { surface, .. }
+                if state.panels[index].layer.wl_surface() == &surface =>
+            {
+                state.keyboard_entered = true;
+                return;
+            }
+            // When no other client has focus, Sway can deliver the old
+            // Leave immediately before the new Enter on the same surface.
+            // A pending request must not consume that Leave or stale keys.
+            _ if !state.keyboard_entered => return,
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
                 mods_latched,
@@ -1896,9 +1993,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Host {
             } => {
                 // Smithay sends the XKB core modifier mask after Enter too.
                 // This covers held and sticky Shift without replaying keys.
-                const SHIFT_MASK: u32 = 1;
-                state.keyboard_shift =
-                    (mods_depressed | mods_latched | mods_locked) & SHIFT_MASK != 0;
+                state.keyboard_modifiers = mods_depressed | mods_latched | mods_locked;
                 return;
             }
             wl_keyboard::Event::Key {
@@ -2038,6 +2133,73 @@ mod tests {
         assert_eq!(step(&hits, &focus, 28), None);
         hits[5] = button(200., Action::Files);
         assert_eq!(step(&hits, &focus, 28), None);
+    }
+
+    #[test]
+    fn rail_arrows_preserve_columns_and_tab_keeps_reading_order() {
+        use evdev::*;
+        let mut hits = [0., 40., 40., 80., 80., 120.].map(|y| button(y, Action::Files));
+        for i in [2, 4] {
+            hits[i].rect[0] += 44.;
+        }
+        for i in [0, 5] {
+            hits[i].rect[0] += 22.;
+        }
+        for edge in [BarEdge::Left, BarEdge::Right] {
+            for (from, key, to) in [
+                (0, DOWN, 1),
+                (1, RIGHT, 2),
+                (2, DOWN, 4),
+                (4, UP, 2),
+                (4, LEFT, 3),
+                (3, DOWN, 5),
+                (0, UP, 5),
+                (5, DOWN, 0),
+                (1, TAB, 2),
+                (2, TAB, 3),
+            ] {
+                assert_eq!(
+                    keyboard_step(&hits, &hits[from], key, edge, false),
+                    Some(KeyboardStep::Focus(to))
+                );
+            }
+            assert_eq!(
+                keyboard_step(&hits, &hits[2], RIGHT, edge, false),
+                Some(KeyboardStep::Ignore)
+            );
+        }
+        hits[0].rect[0] += 1e-12;
+        assert_eq!(rail_arrow(&hits, 0, DOWN), KeyboardStep::Focus(1));
+        hits[4].enabled = false;
+        assert_eq!(rail_arrow(&hits, 2, DOWN), KeyboardStep::Focus(3));
+        assert_eq!(rail_arrow(&hits, 3, RIGHT), KeyboardStep::Ignore);
+        hits[3].enabled = false;
+        assert_eq!(rail_arrow(&hits, 2, DOWN), KeyboardStep::Focus(5));
+    }
+
+    #[test]
+    fn workspace_keys_use_numbered_destinations_on_the_selected_monitor() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.monitor = xbar_core::MonitorId(3);
+        for n in 1..=9 {
+            assert_eq!(
+                workspace_key(&snapshot, n + 1, 0),
+                Some(UserAction::ViewTagOn {
+                    tag: xbar_core::TagId::new((n - 1) as usize).unwrap(),
+                    monitor: snapshot.monitor
+                })
+            );
+        }
+        for key in [evdev::ESC, 11, evdev::TAB, evdev::ENTER] {
+            assert_eq!(workspace_key(&snapshot, key, 0), None);
+        }
+        for modifier in [SHIFT_MASK, 4, 8, 64, 128] {
+            assert_eq!(workspace_key(&snapshot, evdev::KEY_1, modifier), None);
+        }
+        assert_eq!(
+            workspace_key(&snapshot, evdev::KEY_1, 0x12),
+            workspace_key(&snapshot, evdev::KEY_1, 0)
+        );
     }
 
     #[test]

@@ -23,30 +23,35 @@ readings can shrink to their symbols. When the center has room, hover a
 compact symbol to see its reading in place of the window title. Moving
 away restores the title. Changing readings leave the click targets in place.
 
-On the **left**, scroll over a workspace number or a numbered arrow to
-step from the active workspace, wrapping at either end. Click an arrow
-to go to the workspace it names. With nine workspaces and three rows,
-the first page shows 1–3 and the forward arrow goes to 4. When space
-permits, a back arrow goes to 7. A dot under a number marks an occupied
-workspace. A diamond marks an urgent window, including on the page
-indicator when the workspace is out of view. The music note opens or
-raises JWM Player.
+The **left panel** keeps all nine workspaces in view when there is
+room for a column or a two-column grid. Click a number to select it.
+Scroll over the numbers or the gap between columns to step from the
+current workspace, wrapping at either end. Clicking the gap does nothing.
+On shorter panels, numbered arrows take you to another page. A dot under
+a number marks an occupied workspace. A diamond marks an urgent window,
+including on another page. The music note opens or raises JWM Player.
 
-On the **right**, click the speaker icon to toggle mute. Scroll anywhere
-on the sound or brightness card to adjust the level in five-point steps.
-Drag the track for an absolute level. The grip and percentage follow the
-pointer during the drag, then show the device reading on release. A dash
-means the device is unavailable. If only one slider fits, an available
-device takes priority. When space permits, the pulse, half-circle, calendar
-and display buttons open Live Activities, Appearance, Calendar and
-Wallpaper. The gear opens Control Center.
+On the **right panel**, click the speaker icon to toggle mute. Scroll
+anywhere on a sound or brightness card to adjust the level in five-point
+steps. Drag the grip to set a level, including at 0% and 100%. The grip
+and percentage follow the pointer during the drag. The wheel is ignored
+until you release, when the card shows the device reading again.
+A dashed track without a grip means the device is unavailable. If only
+one slider fits, an available device takes priority.
 
-On native Wayland, select the keyboard button to enter keyboard mode.
-Tab and Down move forward. Shift+Tab and Up move back. Home and End jump
-to the first and last enabled controls. Left and Right navigate the Dock
-or adjust a focused slider by five percentage points. Hold Shift for
-one-point adjustments. Space, Enter and keypad Enter activate buttons.
-Escape dismisses the panel and returns keyboard control to the desktop.
+The shortcuts below the sliders use two columns when space allows,
+leaving more room for precise adjustments. The pulse, half-circle,
+calendar and display buttons open Live Activities, Appearance, Calendar
+and Wallpaper. The gear opens Control Center.
+
+On **native Wayland**, select the keyboard button to enter keyboard mode.
+Tab and Shift+Tab visit enabled controls in reading order. The arrow keys
+follow the rows and columns. On the left, the number keys 1–9 select a
+workspace on that output, even if it is on another page. On a slider,
+Left and Right adjust the level by five percentage points. Hold Shift
+for one-point adjustments. Home and End jump to the first and last
+enabled controls. Space, Enter and keypad Enter activate buttons. Escape
+dismisses the panel and returns keyboard control to the desktop.
 
 ## Live activities
 
@@ -83,9 +88,15 @@ applies only to the backends, themes and input paths actually exercised.
 The bottom Dock shortens task labels as the window count grows. If
 windows overflow, scroll over a task or the **+N** button to move one
 window at a time. Click **+N** to advance a page. The line below the count
-shows the current position. Browsing wraps around and leaves the active
-window focused. Narrow Docks keep play/pause first, then add the player
-shortcut, previous and next buttons, and track details as space permits.
+shows the current position. A dot marks the focused task if you browse
+away from it. Browsing wraps around and leaves the active window focused.
+Narrow Docks keep play/pause first, then add the player shortcut, previous
+and next buttons, and track details as space permits.
+
+When you switch windows, the Dock brings the newly focused task into
+view. Title and media changes leave the page alone. If the first task
+closes, its neighbour takes its place. Once every task fits, the Dock
+restores the full list in its original order.
 
 The bottom Dock follows the pointer continuously as it moves within a task
 button. Nearby icons scale and lift with a spring, then settle when the
@@ -120,11 +131,13 @@ pixels from the dwell origin or keep moving along the edge in one direction
 for three successive steps of at least one physical pixel each. Leaving
 the strip cancels the dwell.
 
-On native Wayland, pressing a button or scrolling on the hidden trigger
-cancels the dwell until you leave and return. This includes touchpad scrolling.
-Dragging from a panel into the desktop and releasing starts the hide delay
-even if the pointer stays still. If you dismiss keyboard mode with Escape
-after moving away, the next visit to that edge starts a fresh dwell.
+On X11 and native Wayland, clicking or scrolling on a hidden trigger
+cancels the dwell until you leave and return. This includes a quick click
+that finishes before the reveal delay expires. On native Wayland, touchpad
+scrolling also cancels the dwell. Dragging from a panel into the desktop
+and releasing starts the hide delay even if the pointer stays still.
+If you dismiss keyboard mode with Escape after moving away, the next
+visit to that edge starts a fresh dwell.
 
 Once a panel opens, moving away starts the hide delay (400 ms by default).
 Returning during the slide out reverses it immediately. Existing explicit
