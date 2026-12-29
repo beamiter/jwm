@@ -407,10 +407,12 @@ for the amount transferred. Date cases cover an ISO week date, two
 consecutive shifts, a month boundary and a Chinese range with a weekday
 adjustment. Another case counts weekdays between month boundaries.
 Monthly queries find the last Friday and the third workday of a given
-month. Two unit arithmetic cases add a mixed duration and subtract a
-distance using full-width Chinese input. Percentage
-cases cover a discount on a sum, a full-width adjustment followed by
-unit conversion and the percentage change between two values.
+month, plus the end of the next month from January 31. Integer conversions
+cover a 64-bit hexadecimal value and a full-width Chinese decimal query.
+Two unit arithmetic cases add a mixed duration and subtract a distance
+using full-width Chinese input. Percentage cases cover a discount on a
+sum, a full-width adjustment followed by unit conversion and the percentage
+change between two values.
 Travel cases cover time for a mixed distance, distance over a mixed
 duration and average speed from a full-width Chinese query.
 Contrast cases measure both a ratio and a search for a text
@@ -418,6 +420,14 @@ color that meets the requested WCAG target.
 **Launcher ranking** parses the query
 before timing and measures matching and ordering in a catalog of 4,096
 applications. Both groups exclude drawing and icon loading.
+
+## Clipboard filtering
+
+`cargo bench --locked --bench wm_benchmark -- 'Clipboard filtering'`
+measures typing and removing a character with the picker open. The JSON
+case loads 50 arrays with a 64 KiB string in each. It applies `is:array`
+before timing so subsequent edits reuse each entry's cached classification.
+History creation and the first syntax check are outside the timed loop.
 
 ## Picker filtering microbenchmark
 

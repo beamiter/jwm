@@ -7,6 +7,16 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Convert integers between binary, octal, decimal and hexadecimal in
+  **Alt+R**. `base: 0o755 to dec` gives `493`. `进制：２５５转十六进制`
+  copies `0xFF` with **Enter**.
+- Find dates in the previous or next week, month, quarter or year.
+  Try `date: last workday of next month` or `日期：上季度末`.
+- Find windows sharing a workspace with the focused window on the
+  same screen. Try `/tag:focused -is:focused` in **Alt+R**.
+- Filter **Ctrl+Alt+V** history by JSON structure. Use `is:array` for
+  arrays, `is:object` for objects and `is:json` for either.
+
 - Add or subtract quantities in **Alt+R**. Try `1h30min + 45min to min`
   for 135 minutes or `1 GiB - 256 MiB to MiB` for 768 MiB.
 - Find a month's first, last or numbered workday in dates and meeting

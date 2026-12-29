@@ -132,6 +132,7 @@ and the separate restore picker keep their own controls.
 | `sessions: project` or `会话：project` | Registered agent sessions |
 | `scenes: work` or `场景：work` | Saved work scenes |
 | `5 km to mi` or `5公里转英里` | Convert a quantity and copy the number with Enter |
+| `base: 255 to hex` or `进制：２５５转十六进制` | [Convert an integer](#convert-an-integer) and copy `0xFF` with Enter |
 | `contrast: #172554 on #DBEAFE` or `对比度：#777 #fff` | Preview [text contrast](#color-contrast) and copy the ratio with Enter |
 | `time: 09:00 New York to Paris, Tokyo` or `时间：北京、伦敦、纽约` | Compare cities in the [meeting planner](#meeting-planner) and copy all local times |
 | `date: today + 2w` or `日期：今天加2周` | Find a [calendar date](#calendar-dates) and copy it with Enter |
@@ -431,6 +432,34 @@ before pressing `Enter`. If the rate or starting value is invalid, the
 calculator gives a hint. For example, `=change(0,25)` asks for a positive
 starting value.
 
+## Convert an integer
+
+Open **Alt+R** and enter `base: 0xFF to dec`. Press **Enter** or click
+the result to copy `255`. On wide panels the other three representations
+appear alongside the result. A long binary result can span two lines.
+The clipboard receives one continuous number, including its sign and prefix.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `base: 0o755 to decimal` | `493` |
+| `base: 0b1111_0000 -> 16` | `0xF0` |
+| `base: 9_007_199_254_740_993 → hex` | `0x20000000000001` |
+| `进制：－５转二进制` | `-0b101` |
+| `进制：０ｘＦＦ转八进制` | `0o377` |
+
+Start with `base:` or `进制：`. An input without a prefix is decimal,
+even with a leading zero. Use `0b` for binary, `0o` for octal or `0x`
+for hexadecimal. Put an optional `+` or `-` before the prefix. A single
+underscore can separate adjacent digits.
+
+Use spaces around `to`. The separators `->`, `→` and `转` also work
+without spaces. Choose a target by name, abbreviation (`bin`, `oct`,
+`dec` or `hex`), number (`2`, `8`, `10` or `16`) or Chinese
+name (`二进制`, `八进制`, `十进制` or `十六进制`). Conversion is exact
+for magnitudes through `18446744073709551615` (64 bits). Negative zero
+loses its sign. A larger number, incomplete input or invalid digit
+leaves the launcher open and the clipboard unchanged.
+
 ## Color contrast
 
 Open **Alt+R** and type `contrast: #172554 on #DBEAFE`. The first color is
@@ -676,13 +705,20 @@ Weeks run from Monday through Sunday. Calendar quarters start in January,
 April, July and October. Without a date, JWM uses today. In a meeting
 query it uses the date in the first city.
 
+Add `last`, `this` or `next` before the period to choose a calendar
+period relative to that date. For example, `end of next month` from
+January 31 finds the last day of February, including in leap years.
+Chinese forms include `上周初`, `下月底`, `上季度末` and `明年初`.
+
 | Query | Text copied with Enter |
 | --- | --- |
 | `date: end of month 2024-02-14 +1wd` | `2024-03-01` |
+| `日期：２０２４－０１－３１下月底` | `2024-02-29` |
+| `date: start of last quarter 2024-01-15` | `2023-10-01` |
 | `date: 2024-04-22 start of quarter` | `2024-04-01` |
 | `日期：２０２４－０７－０１季度末` | `2024-09-30` |
 | `date: start of week to end of week` | `6` |
-| `time: end of month 2024-02-14 5pm London to Tokyo` | `2024-03-01 02:00 +09:00` |
+| `time: end of next month 2024-01-31 5pm London to Tokyo` | `2024-03-01 02:00 +09:00` |
 
 Each end of a range can use one boundary. You can put it before the date
 or include it among shifts. For example, `2024-01-15 +1mo end of month -1d`
@@ -693,6 +729,7 @@ include `周初`, `周末`, `月初`, `月底`, `季初`, `季度末`, `年初` 
 
 Use `first` through `fifth`, `1st` through `5th`, or `last` with a weekday
 and `of month`. Without a date, the search uses the current month.
+Use `of last month` or `of next month` to move the search one month.
 `last Fri` by itself still means Friday of the previous week.
 
 | Query | Text copied with Enter |
@@ -712,6 +749,7 @@ holidays and weekend make-up days do not change the count.
 | --- | --- |
 | `date: 3rd weekday of month 2024-06-15` | `2024-06-05` |
 | `日期：２０２４－０７－１５本月第２３个工作日` | `2024-07-31` |
+| `date: last workday of next month 2024-02-29` | `2024-03-29` |
 | `date: last workday of month 2024-03-01` | `2024-03-29` |
 | `日期：２０２４－０３－０１本月最后一个工作日` | `2024-03-29` |
 
@@ -1012,6 +1050,12 @@ you are using. Combine it with `tag:other` to look on inactive workspaces.
 The [window switcher](window-switcher.md) uses the same application
 identity. Moving the highlight keeps the original app as the reference.
 
+Try `/tag:focused -is:focused` to find other windows that share at
+least one workspace with the focused window on the same screen.
+For example, if the focused window belongs to 1 and 2 while only 1 is
+active, a window on 2 still matches. Without a focused window, `tag:focused`
+matches nothing and `-tag:focused` keeps every candidate.
+
 Use `/tag:current is:minimized` to find minimized windows on active
 workspaces. To see windows on inactive workspaces, try `/tag:other` or
 `窗口：工作区：其他`. You can combine names and numbers. For example,
@@ -1029,6 +1073,7 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | `screen:0`, `screen:current`, `screen:other` | Destination screen by JWM monitor number, selected screen or any other screen. Chinese forms include `屏幕：0`, `屏幕：当前` and `屏幕：其他`. |
 | `tag:3`, `标签：3`, `工作区：3` | One-based workspace number. A window on more than one tag matches each of them. Sticky windows match every configured tag. |
 | `tag:current`, `工作区：当前` | On at least one active workspace of the window's own screen. Includes minimized and sticky windows. |
+| `tag:focused`, `工作区：聚焦` | Shares a workspace on the focused window's screen. Sticky windows count on every configured workspace of their screen. |
 | `tag:other`, `工作区：其他` | On no active workspace of the window's own screen. |
 | `is:single`, `状态：单工作区` | Assigned to exactly one configured workspace. Excludes sticky windows. |
 | `is:multitag`, `状态：多工作区` | Assigned to at least two configured workspaces. Excludes sticky windows. |

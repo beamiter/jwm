@@ -69,7 +69,8 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Find unpinned desktop apps](docs/launcher.md#filter-applications) | In **Alt+R**, type `apps: is:desktop -is:pinned name:studio`. Press **Ctrl+P** to pin a result. |
-| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized`, `/is:sameapp -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
+| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized`, `/tag:focused -is:focused`, `/is:sameapp -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
+| [Find copied JSON](docs/clipboard.md#find-json-copies) | In **Ctrl+Alt+V**, type `is:array` to find an **F6** result or `is:object age:<1h` for recent objects. |
 | [Find duplicate lines](docs/clipboard.md#find-a-copy) | In **Ctrl+Alt+V**, try `is:duplicates lines:3-20` or `状态：重复行 行数：３－２０`. With no marks, **F3** copies the first occurrence of each line. |
 | [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:1-5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
@@ -78,6 +79,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and try `key:ctrl+alt+v`, `alt record -audio` or `操作：剪贴板`. **Ctrl+Tab** cycles through [groups](docs/keyboard-shortcuts.md#browse-shortcut-groups) while keeping your search. |
 | [Compare up to six cities](docs/launcher.md#meeting-planner) | In **Alt+R**, try `time: 09:00 New York to London, Tokyo` or `时间：北京、伦敦、纽约`. Use **Left/Right** for 15-minute steps, **Page Up/Down** for local days or **Shift+Page Up/Down** for weeks. **Home** resets the plan. |
 | [Calculate a result](docs/launcher.md#arithmetic) | In **Alt+R**, try `sqrt(3^2 + 4^2)`, `avg(10,20,30) min to s` or `平方根（８１）米转厘米`. **Enter** copies the number. |
+| [Convert an integer](docs/launcher.md#convert-an-integer) | In **Alt+R**, type `base: 255 to hex` or `进制：２５５转十六进制`. Press **Enter** to copy `0xFF`. |
 | [Convert a meeting time](docs/launcher.md#world-clock) | Press **Alt+R** and enter `time: 2026-07-14 5:30pm Los Angeles to Tokyo` or `时间：明天 上午9点 北京到纽约`. **Enter** copies the destination time with its date and UTC offset. |
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. Add `to AA` to [copy a passing text color](docs/launcher.md#find-a-passing-text-color). |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
@@ -93,7 +95,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Find the Orion Nebula](docs/astronomy-wallpaper.md#find-a-constellation-or-nebula) | Press **Ctrl+Alt+W**, type `M42` and choose **Orion Nebula**. Close the picker, drag to orbit the 3D model and right-click to see its place in the Milky Way panorama. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
 | [Preview a time of day](docs/wallpaper.md#preview-a-time-of-day) | Open **Ctrl+Alt+W** and highlight a timed HEIC image. Click or drag along the timeline to preview an hour. Click **Live** to return to the running clock. |
-| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and try `date: 2024-01-31 +1mo +1wd`, [`date: end of month +1wd`](docs/launcher.md#find-period-boundaries) or `日期：本周一到下周五`. [`date: weekdays last Sun to this Fri`](docs/launcher.md#count-weekdays-in-a-range) counts Monday through Friday. |
+| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and try `date: 2024-01-31 +1mo +1wd`, [`date: end of next month +1wd`](docs/launcher.md#find-period-boundaries) or `日期：本周一到下周五`. [`date: weekdays last Sun to this Fri`](docs/launcher.md#count-weekdays-in-a-range) counts Monday through Friday. |
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
