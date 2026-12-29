@@ -374,7 +374,9 @@ impl ControlScroll {
         if self.hovered != next || next.is_none() {
             self.accumulator.discard_partial();
             if self.precise && next.map(|(id, edge)| (scroll_group(id), edge)) != self.owner {
-                self.interrupt(now);
+                // Only scroll packets extend the gesture's idle deadline.
+                // Moving between controls after a pause must not revive it.
+                self.accumulator.cancel(now);
             }
             self.hovered = next;
         }
@@ -401,7 +403,20 @@ impl ControlScroll {
         phase: ScrollPhase,
         now: Instant,
     ) -> Option<PointerAction> {
-        let target = (scroll_group(id), edge);
+        self.step_at(Some(id), edge, delta, phase, now)
+    }
+
+    /// Deliver a packet even over a gap, an edge sensor or an inactive
+    /// control. Some backends only send Moved, without an explicit start.
+    /// The first precision delta outside a control owns the gesture too.
+    pub fn step_at(
+        &mut self,
+        id: Option<NodeId>,
+        edge: BarEdge,
+        delta: ScrollDelta,
+        phase: ScrollPhase,
+        now: Instant,
+    ) -> Option<PointerAction> {
         let (x, y, pixels) = match delta {
             ScrollDelta::Pixels { x, y } => (x, y, true),
             ScrollDelta::Lines { x, y } => (x, y, false),
@@ -411,6 +426,10 @@ impl ControlScroll {
             if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
                 self.cancel(now);
             }
+            return None;
+        }
+        if id.is_none() && phase == ScrollPhase::Moved && x == 0.0 && y == 0.0 {
+            self.hover(None, edge, now);
             return None;
         }
         // Toolkits may merge mouse-wheel and touchpad packets into one seat
@@ -441,6 +460,18 @@ impl ControlScroll {
         if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
             self.explicit_active = false;
         }
+        let Some(id) = id else {
+            self.hovered = None;
+            // Fence precision input even without a prior owner. Whole
+            // wheel notches remain independent across targets.
+            if self.precise {
+                self.accumulator.cancel(now);
+            } else {
+                self.accumulator.discard_partial();
+            }
+            return None;
+        };
+        let target = (scroll_group(id), edge);
         // The wrapper owns gesture lifetime. Once fenced, do not let the
         // inner accumulator's idle fallback rearm a paused explicit stream.
         if self.accumulator.finished {
@@ -482,6 +513,81 @@ fn scroll_group(id: NodeId) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precision_scroll_started_in_a_gap_cannot_activate_a_later_target() {
+        let now = Instant::now();
+        let edge = BarEdge::Right;
+        for (initial, tail) in [
+            (
+                ScrollDelta::Pixels { x: 0.0, y: 1.0 },
+                ScrollDelta::Pixels { x: 0.0, y: 45.0 },
+            ),
+            (
+                ScrollDelta::Lines { x: 0.0, y: 0.25 },
+                ScrollDelta::Lines { x: 0.0, y: 1.25 },
+            ),
+        ] {
+            let mut scroll = ControlScroll::default();
+            let target = NodeId::Audio;
+            let moved = ScrollPhase::Moved;
+            assert_eq!(scroll.step_at(None, edge, initial, moved, now), None);
+            scroll.hover(Some(target), edge, now);
+            // Keep delivering momentum for longer than the idle timeout.
+            let mut at = now;
+            for _ in 0..4 {
+                at += SCROLL_GESTURE_IDLE / 2;
+                assert_eq!(scroll.step(target, edge, tail, moved, at), None);
+            }
+            assert_eq!(
+                scroll.step(target, edge, tail, moved, at + SCROLL_GESTURE_IDLE),
+                Some(PointerAction::ScrollUp)
+            );
+        }
+    }
+
+    #[test]
+    fn movement_between_edges_does_not_revive_an_idle_scroll() {
+        let mut scroll = ControlScroll::default();
+        let now = Instant::now();
+        let moved = ScrollPhase::Moved;
+        let delta = ScrollDelta::Pixels { x: 0.0, y: 45.0 };
+        let zero = ScrollDelta::Pixels { x: 0.0, y: 0.0 };
+        let next = now + SCROLL_GESTURE_IDLE;
+        assert_eq!(scroll.step_at(None, BarEdge::Top, delta, moved, now), None);
+        assert_eq!(scroll.step_at(None, BarEdge::Top, zero, moved, next), None);
+        scroll.hover(Some(NodeId::Audio), BarEdge::Right, next);
+        assert_eq!(
+            scroll.step(NodeId::Audio, BarEdge::Right, delta, moved, next),
+            Some(PointerAction::ScrollUp)
+        );
+    }
+
+    #[test]
+    fn whole_notches_in_gaps_do_not_block_a_fresh_wheel_or_explicit_gesture() {
+        let mut scroll = ControlScroll::default();
+        let edge = BarEdge::Bottom;
+        let now = Instant::now();
+        let notch = ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let touch = ScrollDelta::Pixels { x: 0.0, y: -45.0 };
+        let target = NodeId::DockShelf;
+        assert_eq!(
+            scroll.step_at(None, edge, notch, ScrollPhase::Moved, now),
+            None
+        );
+        assert_eq!(
+            scroll.step(target, edge, notch, ScrollPhase::Moved, now),
+            Some(PointerAction::ScrollUp)
+        );
+        assert_eq!(
+            scroll.step_at(None, edge, touch, ScrollPhase::Moved, now),
+            None
+        );
+        assert_eq!(
+            scroll.step(target, edge, touch, ScrollPhase::Started, now),
+            Some(PointerAction::ScrollDown)
+        );
+    }
 
     #[test]
     fn explicit_owner_survives_hover_leave_pause_and_return_until_terminal_event() {

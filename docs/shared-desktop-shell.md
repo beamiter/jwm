@@ -134,8 +134,12 @@ the strip cancels the dwell.
 On X11 and native Wayland, clicking or scrolling on a hidden trigger
 cancels the dwell until you leave and return. This includes a quick click
 that finishes before the reveal delay expires. On native Wayland, touchpad
-scrolling also cancels the dwell. Dragging from a panel into the desktop
-and releasing starts the hide delay even if the pointer stays still.
+scrolling also cancels the dwell. A touchpad gesture that starts over a
+hidden trigger, between controls or during a drag cannot adjust volume
+or brightness, switch workspaces or browse the Dock as it continues
+over those controls. Each mouse wheel notch still takes effect immediately.
+Dragging from a panel into the desktop and releasing starts the hide delay
+even if the pointer stays still.
 If you dismiss keyboard mode with Escape after moving away, the next
 visit to that edge starts a fresh dwell.
 

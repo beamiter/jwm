@@ -1323,20 +1323,20 @@ impl CairoBar {
         let had_press = self.interaction.pressed().is_some();
         self.interaction.cancel_press();
         self.pressed_button = None;
-        let action = match self
+        let hit = self
             .scene
             .hit_test(point)
-            .filter(|hit| hit.scroll_up.is_some() || hit.scroll_down.is_some())
-        {
-            Some(hit) => self
-                .scroll
-                .step(hit.id, self.config.edge, delta, phase, Instant::now())
-                .and_then(|input| hit.action(input)),
-            None => {
-                self.scroll.outside(self.config.edge, phase, Instant::now());
-                None
-            }
-        };
+            .filter(|hit| hit.scroll_up.is_some() || hit.scroll_down.is_some());
+        let action = self
+            .scroll
+            .step_at(
+                hit.map(|hit| hit.id),
+                self.config.edge,
+                delta,
+                phase,
+                Instant::now(),
+            )
+            .and_then(|input| hit?.action(input));
         self.synchronize_dock_model();
         self.flush_dock_commands(Instant::now());
         let runtime = match action {
@@ -3324,7 +3324,19 @@ mod tests {
                 phase,
                 delta: ScrollDelta::Pixels { x: 0.0, y: 16.0 },
             };
+            // A toolkit may not send Started. An adjustment-sized packet
+            // following a gap must not trigger the first control it crosses.
+            assert!(
+                bar.handle_pointer(packet(gap, ScrollPhase::Moved))
+                    .runtime
+                    .is_empty()
+            );
             let _ = bar.handle_pointer(PointerInput::Move(audio));
+            assert!(
+                bar.handle_pointer(packet(audio, ScrollPhase::Moved))
+                    .runtime
+                    .is_empty()
+            );
             assert!(
                 bar.handle_pointer(packet(audio, ScrollPhase::Started))
                     .runtime

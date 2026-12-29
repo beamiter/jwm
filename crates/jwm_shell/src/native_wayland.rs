@@ -1353,9 +1353,21 @@ impl Host {
         let now = Instant::now();
         let position = (event.position.0 * self.scale, event.position.1 * self.scale);
         let (x, y) = presented_point(position, self.panels[index].presented_offset);
-        let interactive = self.shown()
-            && self.panels[index].presented
-            && self.panels[index].scene.reveal.visible();
+        let interactive =
+            !sensor && self.panels[index].presented && self.panels[index].scene.reveal.visible();
+        if sensor
+            && matches!(
+                event.kind,
+                PointerEventKind::Press { .. } | PointerEventKind::Axis { .. }
+            )
+        {
+            // A drag or scroll is not a request to reveal a hidden panel.
+            // Wait for a new crossing, including after inertial scrolling.
+            let reveal = &mut self.panels[index].scene.reveal;
+            if !reveal.presented() {
+                reveal.leave(now, &config);
+            }
+        }
         match event.kind {
             PointerEventKind::Enter { .. } => {
                 let panel = &mut self.panels[index];
@@ -1416,14 +1428,6 @@ impl Host {
                 }
                 if let Some(preview) = preview {
                     self.set_preview(preview);
-                }
-            }
-            PointerEventKind::Press { .. } | PointerEventKind::Axis { .. } if sensor => {
-                // A drag or scroll is not a request to reveal a hidden panel.
-                // Wait for a new crossing, including after inertial scrolling.
-                let reveal = &mut self.panels[index].scene.reveal;
-                if !reveal.presented() {
-                    reveal.leave(now, &config);
                 }
             }
             PointerEventKind::Press { button: 0x110, .. } if interactive => {
@@ -1502,11 +1506,16 @@ impl Host {
                     panel.scene.reveal.leave(now, &config);
                 }
             }
-            PointerEventKind::Axis { .. }
-                if !sensor && interactive && !self.panels[index].pointer_down =>
-            {
-                let scene = &self.panels[index].scene;
-                let hit = scene.scroll_hit(x, y, self.state.tokens);
+            PointerEventKind::Axis { .. } => {
+                let panel = &self.panels[index];
+                let scene = &panel.scene;
+                // Keep tracking touchpad momentum over sensors and during
+                // drags so it cannot activate a control on entry or release.
+                let hit = if interactive && !panel.pointer_down {
+                    scene.scroll_hit(x, y, self.state.tokens)
+                } else {
+                    None
+                };
                 if let Some(step) = scroll_step(
                     &mut self.scroll,
                     scene.edge,
@@ -1706,10 +1715,6 @@ fn scroll_step(
     } else {
         ScrollPhase::Moved
     };
-    let Some(target) = target else {
-        scroll.outside(edge, phase, now);
-        return None;
-    };
     let delta = if vertical.discrete != 0 || horizontal.discrete != 0 {
         ScrollDelta::Lines {
             x: -f64::from(horizontal.discrete),
@@ -1740,7 +1745,7 @@ fn scroll_step(
     // A frame may bundle several wheel notches. Preserve their combined
     // adjustment while workspace dispatch consumes the direction only.
     let amount = vertical.discrete.saturating_abs().clamp(1, 20) * 5;
-    match scroll.step(target, edge, delta, phase, now)? {
+    match scroll.step_at(target, edge, delta, phase, now)? {
         PointerAction::ScrollUp => Some(amount),
         PointerAction::ScrollDown => Some(-amount),
         _ => None,
@@ -2260,6 +2265,44 @@ mod tests {
         hits[1].slider = None;
         assert!(unique_keyboard_target(&hits, &old).is_none());
         assert!(unique_keyboard_target(&hits, &hits[0]).is_none());
+    }
+
+    #[test]
+    fn native_touchpad_tail_from_sensor_does_not_adjust_or_navigate() {
+        let now = Instant::now();
+        let axis = |absolute, source| PointerEventKind::Axis {
+            time: 0,
+            horizontal: AxisScroll::default(),
+            vertical: AxisScroll {
+                absolute,
+                discrete: 0,
+                stop: false,
+            },
+            source: Some(source),
+        };
+        let start = axis(2., wl_pointer::AxisSource::Finger);
+        let momentum = axis(50., wl_pointer::AxisSource::Finger);
+        let wheel = axis(10., wl_pointer::AxisSource::Wheel);
+        for (edge, target) in [
+            (BarEdge::Right, NodeId::Audio),
+            (BarEdge::Right, NodeId::Brightness),
+            (
+                BarEdge::Left,
+                NodeId::Tag(xbar_core::TagId::new(0).unwrap()),
+            ),
+            (BarEdge::Bottom, NodeId::DockShelf),
+        ] {
+            let mut scroll = ControlScroll::default();
+            assert_eq!(scroll_step(&mut scroll, edge, None, &start, now), None);
+            assert_eq!(
+                scroll_step(&mut scroll, edge, Some(target), &momentum, now),
+                None
+            );
+            assert_eq!(
+                scroll_step(&mut scroll, edge, Some(target), &wheel, now),
+                Some(-5)
+            );
+        }
     }
 
     #[test]
