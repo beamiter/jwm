@@ -1687,6 +1687,63 @@ mod tests {
     }
 
     #[test]
+    fn exact_tag_sets_differ_from_alternatives_and_intersection_after_retagging() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let exact = attach_window(&mut jwm, left, 41);
+        let extra = attach_window(&mut jwm, right, 42);
+        let sticky = attach_window(&mut jwm, left, 43);
+        let single = attach_window(&mut jwm, right, 44);
+        jwm.state.clients[exact].state.tags = 1 | 4 | (1 << 31);
+        jwm.state.clients[exact].state.is_hidden = true;
+        jwm.state.clients[extra].state.tags = 1 | 2 | 4;
+        jwm.state.clients[sticky].state.is_sticky = true;
+        jwm.state.clients[single].state.tags = 4;
+        let original = jwm.launcher_window_snapshot();
+        for (query, expected) in [
+            ("/tag:1,3", &[41, 42, 43, 44][..]),
+            ("/tag:1 tag:3", &[41, 42, 43]),
+            ("/tag:=1,3", &[41]),
+            ("窗口：工作区：＝３、１ 状态：最小化", &[41]),
+            ("/tag:=1-3", &[42]),
+            ("/-tag:=1,3", &[42, 43, 44]),
+            ("/-tag:=1,", &[]),
+        ] {
+            assert_eq!(launcher_window_ids(&original, query), expected, "{query}");
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "tag:=1,3".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let check_grid = |jwm: &Jwm, monitor| {
+            let grid = jwm.features.system_ui.tags_overview().unwrap();
+            assert_eq!(grid.workspace_heading(), "2 workspaces");
+            for (index, &(owner, tag)) in grid.targets.iter().enumerate() {
+                assert_eq!(
+                    grid.matches_search(index),
+                    owner == monitor && matches!(tag, 0 | 2)
+                );
+            }
+        };
+        check_grid(&jwm, left);
+        jwm.state.clients[exact].state.tags |= 2;
+        jwm.state.clients[extra].state.tags &= !2;
+        jwm.refresh_tags_overview();
+        check_grid(&jwm, right);
+        assert_eq!(launcher_window_ids(&original, "/tag:=1,3"), [41]);
+        assert_eq!(
+            launcher_window_ids(&jwm.launcher_window_snapshot(), "/tag:=1,3"),
+            [42]
+        );
+    }
+
+    #[test]
     fn toggling_an_inactive_tag_refreshes_the_open_launcher_without_rearming_enter() {
         use crate::jwm::features::SystemUiState;
 

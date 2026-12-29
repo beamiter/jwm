@@ -359,6 +359,11 @@ mod tests {
                 "工作区：当前、",
                 "Try 工作区：当前、1   or 工作区：当前、聚焦   or 工作区：当前、其他",
             ),
+            ("tag:=", "Try tag:=1   or tag:=1,2"),
+            ("－工作区：＝", "Try -工作区：＝1   or -工作区：＝1、2"),
+            ("-tag:=1,3,", "Try -tag:=1,3,2   or -tag:=1,3,4"),
+            ("tag:=1-31,", "Try tag:=1-31"),
+            ("tag:=1,f", "Try tag:=1,2   or tag:=1,3"),
             ("tag:1,", "Try tag:1,2   or tag:1,3"),
             ("tag:1-3,", "Try tag:1-3,4   or tag:1-3,5"),
             ("-tag:1,3-", "Try -tag:1,3-5"),
@@ -413,6 +418,20 @@ mod tests {
             ("tag:", "tag:1", "tag:other"),
             ("-tag:1-3,fo", "-tag:1-3,focused", "-tag:1-3,focused"),
             ("工作区：聚", "工作区：聚焦", "工作区：聚焦"),
+            ("tag:=", "tag:=1", "tag:=1,2"),
+            ("-tag:=1-3,", "-tag:=1-3,4", "-tag:=1-3,5"),
+            ("-tag:=1-", "-tag:=1-3", "-tag:=1-3"),
+            ("tag:=1,c", "tag:=1,2", "tag:=1,3"),
+            (
+                "title:notes -tag:=1,",
+                "title:notes -tag:=1,2",
+                "title:notes -tag:=1,3",
+            ),
+            (
+                "工作区：＝１－３、",
+                "工作区：＝１－３、4",
+                "工作区：＝１－３、5",
+            ),
             ("tag:1-3,", "tag:1-3,4", "tag:1-3,5"),
             ("工作区：１－３、", "工作区：１－３、4", "工作区：１－３、5"),
             (
@@ -527,6 +546,13 @@ mod tests {
         for (query, expected) in [
             ("screen:１２ tag:2 tag:３ -is:sticky is:visible", true),
             ("tag:1,2 screen:current,12 is:sticky,minimized,urgent", true),
+            ("tag:2 tag:3", true),
+            ("tag:=2", false),
+            ("tag:=2,3", true),
+            ("tag:=2,3,4", false),
+            ("tag:=2-3 tag:current", true),
+            ("tag:=2 tag:=3", false),
+            ("标签：＝３、２、３", true),
             ("tag:current screen:other", true),
             ("标签：当前 －工作区：其他", true),
             ("tag:1,current,4-5 -tag:other,5", true),
@@ -611,6 +637,11 @@ mod tests {
                 ..Default::default()
             };
             for (query, expected) in [
+                ("tag:=1", !sticky && tag_mask == 1),
+                ("tag:=31,1", !sticky && tag_mask == (1 | (1 << 30))),
+                ("工作区：＝４、１－３", !sticky && tag_mask == 0b1111),
+                ("tag:=1-3,2-4,2 is:minimized", !sticky && tag_mask == 0b1111),
+                ("-tag:=1-4", sticky || tag_mask != 0b1111),
                 ("is:single", single),
                 ("状态：单工作区", single),
                 ("is:singletag", single),
@@ -664,6 +695,23 @@ mod tests {
             "is:hidden,,visible",
             "状态：紧急， 最小化",
             "tag:,2",
+            "tag:=",
+            "tag:=,2",
+            "tag:=1,",
+            "tag:=1-",
+            "tag:=1,=3",
+            "tag:1,=3",
+            "tag:==2",
+            "tag:=3-1",
+            "tag:=1-32",
+            "tag:=0",
+            "tag:=1,4294967296",
+            "tag:=current",
+            "tag:=other,2",
+            "标签：＝１、聚焦",
+            "工作区：＝１、、３",
+            "screen:=1",
+            "is:=urgent",
             "tag:1,0",
             "tag:1,32",
             "tag:0-2",
@@ -723,6 +771,9 @@ mod tests {
     #[test]
     fn workspace_grid_limits_copies_to_positive_tag_choices() {
         for (query, mask) in [
+            ("tag:=1,3", 0b101),
+            ("工作区：＝３，１－２", 0b111),
+            ("-tag:=2-4", u32::MAX),
             ("tag:1,3", 0b101),
             ("工作区：３、１，３", 0b101),
             ("tag:1,3 tag:2 -tag:4", 0b111),
@@ -1016,6 +1067,9 @@ mod tests {
         assert!(matches("2026-05", "2026-05-01", "", ""));
         assert!(matches("title:1-3", "Batch 1-3", "", ""));
         assert!(matches(r#""tag:1-3""#, "tag:1-3", "", ""));
+        assert!(matches(r#""tag:=1,3""#, "tag:=1,3", "", ""));
+        assert!(matches("title:=1,3", "Plan=1,3", "", ""));
+        assert!(matches("name=value", "Name=Value", "", ""));
         assert!(matches("title:one,two", "One,Two", "", ""));
         assert!(!matches("title:one,two", "Two", "", ""));
         assert!(matches("报告、草稿", "报告、草稿", "", ""));

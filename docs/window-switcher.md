@@ -206,6 +206,24 @@ Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to 
 floating windows without a fixed-size hint. The current window mode or
 layout may still limit resizing.
 
+Use `tag:=1,3` or `工作区：＝１、３` for an **exact set** of workspace
+assignments. In the launcher, try `/tag:=1,3 is:minimized`. The equals sign
+applies to the entire list. Compare these searches on the same windows.
+
+| Search | Windows that match |
+| --- | --- |
+| `tag:1,3` | On workspace 1 or 3, including sticky windows. |
+| `tag:1 tag:3` | On both, possibly on others too. Sticky windows also match. |
+| `tag:=1,3` | Assigned to exactly 1 and 3, excluding sticky windows. |
+| `-tag:=1,3` | Any other assignment, including sticky windows. |
+
+Only configured assignments count. Numbers and inclusive ranges can
+overlap or appear in any order. For example, `tag:=1-3,5` and
+`标签：＝５、３、１－２` describe the same set. To add a relative test,
+use a separate field like `tag:=1,3 tag:current`. A relative value inside
+the exact list, a trailing comma or an unfinished range leaves no result
+to activate, including with a leading minus sign.
+
 Use `tag:focused` or `工作区：聚焦` to find windows sharing a workspace
 with the focused window **on the same screen**. Try
 `tag:focused -is:focused` or `工作区：聚焦 －状态：聚焦` to omit the

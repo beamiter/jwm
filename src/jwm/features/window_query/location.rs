@@ -133,6 +133,16 @@ const SEPARATORS: [char; 3] = [',', '，', '、'];
 const RANGE_DASHES: [char; 2] = ['-', '－'];
 const LAST_TAG: u32 = 31;
 
+/// Only a leading equals sign on a workspace field changes list semantics.
+/// The prefix belongs to the whole set, including any ranges.
+fn exact_set(field: WindowField, value: &str) -> Option<&str> {
+    if field == WindowField::Tag {
+        value.strip_prefix(['=', '＝'])
+    } else {
+        None
+    }
+}
+
 fn tag_number(value: &str) -> Option<u32> {
     number(value).filter(|n| (1..=LAST_TAG).contains(n))
 }
@@ -157,6 +167,7 @@ pub(super) struct Condition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Tags(u32),
+    ExactTags(u32),
     OnActiveTag(bool),
     OnFocusedTag,
     Screen(i32),
@@ -226,8 +237,9 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
     {
         return None;
     }
-    let mut complete = "";
-    let mut partial = term.value;
+    let exact = exact_set(field, term.value);
+    let mut partial = exact.unwrap_or(term.value);
+    let mut complete = &term.value[..term.value.len() - partial.len()];
     let mut used = smallvec::SmallVec::new();
     if let Some((head, tail)) = term.value.rsplit_once(SEPARATORS)
         && let Some(parsed) = Condition::parse(WindowTerm {
@@ -247,11 +259,14 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
     if field == WindowField::Tag {
         if let Some(first) = partial.strip_suffix(RANGE_DASHES).and_then(tag_number) {
             suggest(&format!("{partial}{}", (first + 2).min(LAST_TAG)));
+        } else if exact.is_some() && used.is_empty() {
+            suggest("1");
+            suggest(if chinese { "1、2" } else { "1,2" });
         } else {
             let mask = used
                 .iter()
                 .find_map(|choice| match choice {
-                    Choice::Tags(mask) => Some(*mask),
+                    Choice::Tags(mask) | Choice::ExactTags(mask) => Some(*mask),
                     _ => None,
                 })
                 .unwrap_or(0);
@@ -261,14 +276,14 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
             let matches = |(en, zh, _): &(&str, &str, Choice)| {
                 en.starts_with(&normalized_partial) || zh.starts_with(&normalized_partial)
             };
-            if !partial.is_empty() && names.clone().any(matches) {
+            if exact.is_none() && !partial.is_empty() && names.clone().any(matches) {
                 for &(en, zh, _) in names.filter(|&name| matches(name)) {
                     suggest(choose(en, zh));
                 }
             } else {
                 // Continue a numeric list with unused numbers. A bare field
                 // also introduces relative workspace choices.
-                let numeric = matches!(used.as_slice(), [Choice::Tags(_)]);
+                let numeric = exact.is_some() || matches!(used.as_slice(), [Choice::Tags(_)]);
                 for n in (1..=LAST_TAG)
                     .filter(|n| mask & (1 << (n - 1)) == 0)
                     .take(if numeric { 2 } else { 1 })
@@ -355,6 +370,9 @@ impl Choice {
     fn matches(self, location: Location) -> bool {
         match self {
             Self::Tags(mask) => location.tag_mask & mask != 0,
+            // Sticky windows are projected onto every workspace but do
+            // not have an explicit assignment to compare against the set.
+            Self::ExactTags(mask) => !location.sticky && location.tag_mask == mask,
             Self::OnFocusedTag => location.flags.contains(WindowFlags::SHARES_FOCUSED_TAG),
             Self::OnActiveTag(current) => {
                 location.flags.contains(WindowFlags::ON_ACTIVE_TAG) == current
@@ -384,18 +402,24 @@ impl Condition {
         let field = term.field?;
         let mut choices = smallvec::SmallVec::new();
         let mut tags = 0;
+        let exact = exact_set(field, term.value);
         // Validate the entire list before it becomes actionable, including
         // under negation. Fold tag alternatives into one membership test.
-        for value in term.value.split(SEPARATORS) {
+        for value in exact.unwrap_or(term.value).split(SEPARATORS) {
             let choice = Choice::parse(field, value)?;
             match choice {
                 Choice::Tags(bits) => tags |= bits,
+                _ if exact.is_some() => return None,
                 Choice::OnActiveTag(_) | Choice::OnFocusedTag if choices.contains(&choice) => {}
                 _ => choices.push(choice),
             }
         }
         if tags != 0 {
-            choices.push(Choice::Tags(tags));
+            choices.push(if exact.is_some() {
+                Choice::ExactTags(tags)
+            } else {
+                Choice::Tags(tags)
+            });
         }
         Some(Self {
             choices,
@@ -410,7 +434,7 @@ impl Condition {
         self.choices
             .iter()
             .filter_map(|choice| match choice {
-                Choice::Tags(mask) => Some(*mask),
+                Choice::Tags(mask) | Choice::ExactTags(mask) => Some(*mask),
                 Choice::OnActiveTag(true) => Some(active),
                 Choice::OnFocusedTag => Some(focused),
                 // A current multi-tag window never matches "other", even
