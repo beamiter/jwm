@@ -2944,10 +2944,23 @@ For these long round trips, a window of 64 KiB or more is split into
 at least four records so credit can return sooner after a slowdown.
 While the host also receives video ACKs, it splits these long-latency
 windows into eight records so frame writes can interleave with file data.
-For baselines of at least 80 ms, it also limits queued file data using the
-observed delivery rate over one round trip plus 60 ms. This can lengthen a copy
-while reducing stalls in the video sharing its connection. Explicit
-`JWM_REMOTE_CLIPBOARD_BULK_KBIT` settings bypass automatic tuning.
+
+A cumulative ACK can free several records at once. By default, the host
+refills available credit immediately. Set
+`JWM_REMOTE_CLIPBOARD_VIDEO_PRIORITY=1` on the host to spread out these
+bursts while video and a copy share the connection. This can reduce pauses
+between visible frames at the cost of longer copies. If the first ACK
+takes at least 500 ms, video ACKs are recent and the window is at least
+64 KiB, the host spreads one window over three quarters of the first ACK
+time (measured up to one second). Each gap scales with the record's share
+of the window and is capped at 100 ms. If the receiver confirms all sent
+bytes before the next slot, the host skips further waits for that copy.
+A replacement copy, permission change or disconnect can interrupt the wait.
+
+For baselines of at least 80 ms, the host also limits queued file data
+using the observed delivery rate over one round trip plus 60 ms. This can
+lengthen a copy while reducing stalls in the video sharing its connection.
+Explicit `JWM_REMOTE_CLIPBOARD_BULK_KBIT` settings bypass automatic tuning.
 
 On high-latency links, the sender can finish sending a small file or image
 before the first acknowledgment arrives. This applies to the next file or
@@ -3348,6 +3361,10 @@ includes the time to consume its event.
   For example, `10000` selects 31,250-byte chunks and a 75,000-byte window.
   Clear the variable to restore automatic sizing for each transfer.
   Apply the setting separately on each sending endpoint.
+- Set `JWM_REMOTE_CLIPBOARD_VIDEO_PRIORITY=1` on the host to prioritize
+  frame updates during high-latency file and image copies to the viewer.
+  Clear the variable to restore immediate refills. An explicit
+  `JWM_REMOTE_CLIPBOARD_BULK_KBIT` setting takes precedence.
 - Set `JWM_REMOTE_X11_REGIONS=1` on an X11 JPEG host to try regional XDamage
   readback. It applies to native-size overlay capture with the independent
   cursor plane. The host uses a private RGB baseline and publishes complete

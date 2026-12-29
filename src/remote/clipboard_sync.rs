@@ -87,11 +87,21 @@ struct DeliverySample {
     refilling: bool,
     fast_completion: Option<Instant>,
     video_at: Option<Instant>,
+    next_record: Option<Instant>,
+    drained_early: bool,
     follow_up: bool,
+}
+
+impl DeliverySample {
+    fn video_active(&self, now: Instant) -> bool {
+        self.video_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+    }
 }
 
 #[derive(Clone, Copy)]
 struct TransferBudget {
+    video_priority: bool,
     chunk: usize,
     window: u64,
     // Explicit link budgets stay fixed. Automatic pacing is local to a
@@ -108,6 +118,7 @@ impl Default for TransferBudget {
 impl TransferBudget {
     fn automatic(now: Instant) -> Self {
         Self {
+            video_priority: false,
             chunk: (INITIAL_WINDOW / 2) as usize,
             window: INITIAL_WINDOW,
             sample: Some(DeliverySample {
@@ -117,6 +128,8 @@ impl TransferBudget {
                 refilling: false,
                 fast_completion: None,
                 video_at: None,
+                next_record: None,
+                drained_early: false,
                 follow_up: false,
             }),
         }
@@ -140,7 +153,10 @@ impl TransferBudget {
 
     fn restart(&mut self, length: u64, now: Instant) {
         if let Some(previous) = self.sample {
-            *self = Self::automatic(now);
+            *self = Self {
+                video_priority: self.video_priority,
+                ..Self::automatic(now)
+            };
             if length > INITIAL_WINDOW
                 && length <= RECENT_WINDOW
                 && previous
@@ -160,6 +176,54 @@ impl TransferBudget {
         sample
             .follow_up
             .then(|| REPLACE_GRACE.saturating_sub(now.saturating_duration_since(sample.at)))
+    }
+
+    // A single cumulative ACK can release a whole window. Spreading that
+    // burst leaves opportunities for frame writes before TCP buffers fill.
+    // Use only part of the round trip so normal ACK spacing sets the rate.
+    fn record_sent(&mut self, bytes: u64, now: Instant) {
+        let Some(sample) = self.sample.as_mut() else {
+            return;
+        };
+        sample.next_record = None;
+        let Some(rtt) = sample.first_ack else {
+            return;
+        };
+        // With two video credits, a half-second round trip already limits
+        // presentation to four frames per second. Keep ordinary links on
+        // the existing ACK-driven schedule.
+        if !self.video_priority
+            || sample.drained_early
+            || self.window < 2 * INITIAL_WINDOW
+            || rtt < Duration::from_millis(500)
+            || !sample.video_active(now)
+        {
+            return;
+        }
+        // Both counts are bounded by the 1 MiB transfer window. Partial
+        // credit costs only its share of the interval.
+        let span = rtt.min(Duration::from_secs(1)) * 3 / 4;
+        let spacing = span * bytes as u32 / self.window as u32;
+        sample.next_record = Some(now + spacing.min(Duration::from_millis(100)));
+    }
+
+    fn record_wait(&self, now: Instant) -> Option<Duration> {
+        self.sample?
+            .next_record?
+            .checked_duration_since(now)
+            .filter(|delay| !delay.is_zero())
+    }
+
+    // A full drain before the next slot proves the newest record made
+    // a round trip in less than the gap. The first ACK may have stalled
+    // during startup. Stop spacing this copy without changing wire credit.
+    fn note_drained(&mut self, now: Instant) {
+        if let Some(sample) = self.sample.as_mut()
+            && sample.next_record.is_some_and(|until| now < until)
+        {
+            sample.next_record = None;
+            sample.drained_early = true;
+        }
     }
 
     // Measure whole windows, not individual ACKs. ACKs are cumulative and
@@ -224,9 +288,7 @@ impl TransferBudget {
         // A whole window ahead of a screen update can stall presentation
         // for seconds. During motion, aim for a round trip of file data plus
         // a small scheduling allowance, then leave room for video records.
-        let moving = sample
-            .video_at
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
+        let moving = sample.video_active(now);
         if moving && baseline >= Duration::from_millis(80) {
             let span = baseline + Duration::from_millis(60);
             let (bytes, duration) = if first_window && separate_acks {
@@ -275,6 +337,7 @@ impl TransferBudget {
         let chunk = (rate * 25 / 8).clamp(8 * 1024, TRANSFER_CHUNK_BYTES as u64);
         let window = (rate * 60 / 8).clamp(chunk, TRANSFER_WINDOW_BYTES);
         Self {
+            video_priority: false,
             chunk: chunk as usize,
             window,
             sample: None,
@@ -283,7 +346,11 @@ impl TransferBudget {
 
     fn local() -> Result<Self, String> {
         let Some(value) = std::env::var_os("JWM_REMOTE_CLIPBOARD_BULK_KBIT") else {
-            return Ok(Self::default());
+            return Ok(Self {
+                video_priority: std::env::var_os("JWM_REMOTE_CLIPBOARD_VIDEO_PRIORITY").as_deref()
+                    == Some("1".as_ref()),
+                ..Self::default()
+            });
         };
         let kbit_per_second = value
             .to_str()
@@ -2098,6 +2165,14 @@ impl<T: ClipboardTarget> Worker<T> {
                     _ => break,
                 }
             }
+            // The command wait remains interruptible by a replacement copy,
+            // a permission change, a credit update or shutdown.
+            if self.transfer_budget.video_priority
+                && let Some(delay) = self.transfer_budget.record_wait(Instant::now())
+            {
+                wait = delay;
+                break;
+            }
             let room = (window - outstanding)
                 .min(sending.length - sending.sent)
                 .min(self.transfer_budget.chunk as u64) as usize;
@@ -2128,6 +2203,7 @@ impl<T: ClipboardTarget> Worker<T> {
                         return wait;
                     };
                     self.sent_total = total;
+                    self.transfer_budget.record_sent(bytes, Instant::now());
                     if self
                         .out
                         .send(Outgoing {
@@ -2334,6 +2410,9 @@ impl<T: ClipboardTarget> Worker<T> {
                 }
                 self.transfer_budget
                     .acknowledge(acked_total.saturating_sub(sending.start), now);
+                if consumed == self.sent_total {
+                    self.transfer_budget.note_drained(now);
+                }
                 if sending.ended && acked_total >= sending.start.saturating_add(sending.length) {
                     self.transfer_budget
                         .completed(sending.length, sending.started, now);
@@ -2798,6 +2877,7 @@ mod tests {
         let image = png(12);
         let length = image.len() as u64;
         worker.transfer_budget = TransferBudget {
+            video_priority: false,
             chunk: image.len().div_ceil(2),
             window: length,
             sample: None,
@@ -4225,6 +4305,105 @@ mod tests {
         // Four 64 KiB records overlap serialization with credit return.
         budget.acknowledge(consumed + full / 2, now + Duration::from_millis(325));
         assert_eq!(budget.window, full);
+    }
+
+    #[test]
+    fn video_refill_spacing_tracks_credit_and_expires_with_motion() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(800);
+        let now = first + Duration::from_millis(10);
+        let mut budget = TransferBudget::automatic(start);
+        budget.sample.as_mut().unwrap().video_at = Some(first);
+        budget.acknowledge(INITIAL_WINDOW / 2, first);
+        budget.record_sent(INITIAL_WINDOW / 2, first);
+        assert_eq!(budget.record_wait(first), None);
+        budget.acknowledge(INITIAL_WINDOW, now);
+        let chunk = budget.chunk as u64;
+        assert_eq!(chunk * 8, budget.window);
+
+        budget.record_sent(chunk, now);
+        assert_eq!(budget.record_wait(now), None);
+        budget.video_priority = true;
+
+        let mut moderate = budget;
+        moderate.sample.as_mut().unwrap().first_ack = Some(Duration::from_millis(300));
+        moderate.record_sent(chunk, now);
+        assert_eq!(moderate.record_wait(now), None);
+
+        budget.record_sent(chunk, now);
+        let due = now + Duration::from_millis(75);
+        assert_eq!(budget.record_wait(now), Some(due - now));
+        // Another cumulative ACK can wake the worker before the next slot.
+        budget.acknowledge(INITIAL_WINDOW + chunk, now + Duration::from_millis(20));
+        assert_eq!(
+            budget.record_wait(now + Duration::from_millis(20)),
+            Some(Duration::from_millis(55))
+        );
+        assert_eq!(budget.record_wait(due), None);
+        budget.record_sent(chunk / 2, due);
+        assert_eq!(budget.record_wait(due), Some(Duration::from_micros(37_500)));
+
+        let idle = first + Duration::from_secs(1);
+        budget.record_sent(chunk, idle);
+        assert_eq!(budget.record_wait(idle), None);
+        let mut fixed = TransferBudget::for_link(8000);
+        fixed.record_sent(fixed.chunk as u64, now);
+        assert_eq!(fixed.record_wait(now), None);
+    }
+
+    #[test]
+    fn a_full_drain_corrects_a_stalled_first_ack_for_this_copy_only() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(750);
+        let mut budget = TransferBudget::automatic(start);
+        budget.video_priority = true;
+        budget.sample.as_mut().unwrap().video_at = Some(now);
+        budget.acknowledge(INITIAL_WINDOW / 2, now - Duration::from_millis(10));
+        budget.acknowledge(INITIAL_WINDOW, now);
+        let chunk = budget.chunk as u64;
+        budget.record_sent(chunk, now);
+        let gap = budget.record_wait(now).unwrap();
+
+        let mut normal = budget;
+        normal.note_drained(now + gap);
+        normal.record_sent(chunk, now + gap);
+        assert_eq!(normal.record_wait(now + gap), Some(gap));
+
+        let fast = now + Duration::from_millis(5);
+        budget.note_drained(fast);
+        assert_eq!(budget.record_wait(fast), None);
+        budget.record_sent(chunk, fast);
+        assert_eq!(budget.record_wait(fast), None);
+        assert_eq!(budget.window, normal.window);
+        budget.restart(TRANSFER_WINDOW_BYTES, fast);
+        assert!(!budget.sample.unwrap().drained_early);
+        assert!(budget.video_priority);
+    }
+
+    #[test]
+    fn waiting_for_a_video_slot_never_delays_cancel_or_a_replacement() {
+        let (mut worker, _) = policy_worker(options(u64::MAX));
+        worker.transfer_budget.video_priority = true;
+        let image = || CopiedClipboard::Png(vec![1; 2 * INITIAL_WINDOW as usize]);
+        worker.share_local(image());
+        let out = worker.out.clone();
+        let next = || TransferOp::decode(&out.try_recv().unwrap().payload).unwrap();
+        assert!(matches!(next(), TransferOp::Begin { id: 1, .. }));
+
+        // Set a future deadline directly so the test needs no real sleeps.
+        worker.transfer_budget.sample.as_mut().unwrap().next_record =
+            Some(Instant::now() + Duration::from_secs(10));
+        worker.pump();
+        assert!(out.try_recv().is_err());
+        assert_eq!(worker.sent_total, 0);
+        worker.share_local(CopiedClipboard::Text("replace".into()));
+        assert_eq!(next(), TransferOp::Cancel { id: 1 });
+        assert_eq!(out.try_recv().unwrap().payload, b"replace");
+        worker.share_local(image());
+        worker.pump();
+        assert!(matches!(next(), TransferOp::Begin { id: 2, .. }));
+        assert!(matches!(next(), TransferOp::Data { id: 2, .. }));
+        assert_eq!(worker.sent_total, INITIAL_WINDOW);
     }
 
     #[test]
