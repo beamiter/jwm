@@ -1043,24 +1043,26 @@ fn scan_catalog_changed(connection: &Connection, root_id: i64) -> rusqlite::Resu
     )
 }
 
-// The rowid join is an exact positive proof, not a new catalog identity
-// rule. Equal counts and identical path/identity per original ID imply
-// identical unique path sets. A changed ID alone is not a conflict under
-// the established path-set policy. Fall back to the original comparison
-// for an ambiguous same-count result, in the same read/write transaction.
+// The rowid join proves equality when equal-count rows match by ID.
+// A mismatching row with the same unique path and a different identity
+// proves a conflict immediately. An ID/path mismatch alone is ambiguous:
+// IDs are not catalog identity. Use the original path comparison for that
+// case in the same read/write transaction; never accept an ambiguous result.
 fn scan_catalog_changed_by_id(connection: &Connection, root_id: i64) -> rusqlite::Result<bool> {
-    let proof: Option<bool> = connection.query_row(
+    let proof: i64 = connection.query_row(
         "SELECT CASE
             WHEN (SELECT count(*) FROM tracks WHERE root_id=?1) != (SELECT count(*) FROM scan_prior) THEN 1
-            WHEN EXISTS(SELECT 1 FROM tracks t LEFT JOIN scan_prior p ON p.track_id=t.id
-              WHERE t.root_id=?1 AND (p.path IS NULL OR p.path != t.path OR p.identity != t.identity))
-            THEN NULL ELSE 0 END",
+            ELSE COALESCE((SELECT CASE WHEN p.path=t.path THEN 1 ELSE 2 END
+              FROM tracks t LEFT JOIN scan_prior p ON p.track_id=t.id
+              WHERE t.root_id=?1 AND (p.path IS NULL OR p.path != t.path OR p.identity != t.identity)
+              LIMIT 1), 0) END",
         [root_id],
         |row| row.get(0),
     )?;
     match proof {
-        Some(changed) => Ok(changed),
-        None => scan_catalog_changed(connection, root_id),
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => scan_catalog_changed(connection, root_id),
     }
 }
 
@@ -2930,6 +2932,15 @@ mod publication_comparison_probe {
                 false,
             ),
             ("UPDATE tracks SET id=4,identity='other' WHERE id=1", true),
+            (
+                "UPDATE tracks SET id=4 WHERE id=1; UPDATE tracks SET identity='other' WHERE id=2",
+                true,
+            ),
+            (
+                "UPDATE tracks SET id=4 WHERE id=2; UPDATE tracks SET identity='other' WHERE id=1",
+                true,
+            ),
+            ("UPDATE tracks SET title='metadata only' WHERE id=1", false),
             ("UPDATE tracks SET identity='changed' WHERE id=3", false),
         ] {
             c.execute_batch("SAVEPOINT compare").unwrap();
@@ -3203,6 +3214,215 @@ mod scan_identity_pair {
 #[cfg(test)]
 mod rowid_lock_pair {
     use super::*;
+
+    fn conflict_before(db: &Connection) -> bool {
+        let proof: Option<bool> = db.query_row(
+                "SELECT CASE
+                    WHEN (SELECT count(*) FROM tracks WHERE root_id=?1) != (SELECT count(*) FROM scan_prior) THEN 1
+                    WHEN EXISTS(SELECT 1 FROM tracks t LEFT JOIN scan_prior p ON p.track_id=t.id
+                      WHERE t.root_id=?1 AND (p.path IS NULL OR p.path != t.path OR p.identity != t.identity))
+                    THEN NULL ELSE 0 END",
+                [1], |row| row.get(0),
+            ).unwrap();
+        proof.unwrap_or_else(|| scan_catalog_changed(db, 1).unwrap())
+    }
+
+    fn seed_conflict_pair(root: &Path, shuffled: bool) -> Library {
+        let path = root.join(format!("{shuffled}.db"));
+        let mut library = Library::open(&path).unwrap();
+        let c = &mut library.connection;
+        c.execute_batch("INSERT INTO roots VALUES(1,'/music'),(2,'/other')")
+            .unwrap();
+        let path_expr = if shuffled { "n*7919%1000000" } else { "n" };
+        c.execute(&format!(
+                "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<200000)
+                 INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration)
+                 SELECT n,CASE WHEN n<=100000 THEN 1 ELSE 2 END,printf('/music/%07d 歌曲.wav',{path_expr}),printf('identity-%d',n),'title','artist','album',60.0 FROM i"), []).unwrap();
+        c.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+                INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;
+                INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=200000;
+                UPDATE queue_state SET cursor=last_insert_rowid() WHERE singleton=1;
+                INSERT INTO queue_playback(singleton,queue_id,session_epoch,position_us,state)
+                SELECT 1,cursor,epoch,1400000,'Paused' FROM queue_state CROSS JOIN queue_session").unwrap();
+        library
+    }
+
+    #[test]
+    #[ignore = "thread CPU control from owned conflict fixture"]
+    fn rowid_conflict_cpu_control() {
+        fn cpu_ms() -> f64 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) },
+                0
+            );
+            ts.tv_sec as f64 * 1000. + ts.tv_nsec as f64 / 1e6
+        }
+        let root = PathBuf::from(std::env::var_os("JWM_ROWID_CONFLICT_FIXTURE").unwrap());
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        for shuffled in [false, true] {
+            let mut library = seed_conflict_pair(&root, shuffled);
+            let c = &mut library.connection;
+            for (case, edit, restore, expected) in [
+                ("same", "SELECT 1", "SELECT 1", false),
+                (
+                    "rekey",
+                    "UPDATE tracks SET id=200001 WHERE id=1",
+                    "UPDATE tracks SET id=1 WHERE id=200001",
+                    false,
+                ),
+                (
+                    "late",
+                    "UPDATE tracks SET identity='changed' WHERE id=100000",
+                    "UPDATE tracks SET identity='identity-100000' WHERE id=100000",
+                    true,
+                ),
+            ] {
+                c.execute_batch(edit).unwrap();
+                for trial in 0..24 {
+                    for aa in [trial % 2 != 0, trial % 2 == 0] {
+                        for slot in [trial % 2, 1 - trial % 2] {
+                            let proposed = slot == 1 && !aa;
+                            let tx = c.transaction().unwrap();
+                            let start = Instant::now();
+                            let cpu = cpu_ms();
+                            let result = if proposed {
+                                scan_catalog_changed_by_id(&tx, 1).unwrap()
+                            } else {
+                                conflict_before(&tx)
+                            };
+                            let cost = cpu_ms() - cpu;
+                            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                            assert_eq!(result, expected);
+                            tx.rollback().unwrap();
+                            println!(
+                                "CONFLICT_CPU,{shuffled},{case},{aa},{trial},{slot},{cost:.6},{elapsed:.6}"
+                            );
+                        }
+                    }
+                }
+                c.execute_batch(restore).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "100K exact conflict validation under a witnessed WAL writer lock"]
+    fn rowid_conflict_pair() {
+        let root = PathBuf::from(std::env::var_os("JWM_ROWID_CONFLICT_FIXTURE").unwrap());
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        for shuffled in [false, true] {
+            let path = root.join(format!("{shuffled}.db"));
+            let mut library = seed_conflict_pair(&root, shuffled);
+            let c = &mut library.connection;
+            let checkpoint = |db: &Connection| -> (i64, i64, i64, String) {
+                db.query_row("SELECT queue_id,session_epoch,position_us,state FROM queue_playback WHERE singleton=1",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+            };
+            let initial = checkpoint(c);
+            let mut prior = initial.0;
+            for (case, edit, restore, expected) in [
+                ("same", "SELECT 1", "SELECT 1", false),
+                (
+                    "early",
+                    "UPDATE tracks SET identity='changed' WHERE id=1",
+                    "UPDATE tracks SET identity='identity-1' WHERE id=1",
+                    true,
+                ),
+                (
+                    "mid",
+                    "UPDATE tracks SET identity='changed' WHERE id=50000",
+                    "UPDATE tracks SET identity='identity-50000' WHERE id=50000",
+                    true,
+                ),
+                (
+                    "late",
+                    "UPDATE tracks SET identity='changed' WHERE id=100000",
+                    "UPDATE tracks SET identity='identity-100000' WHERE id=100000",
+                    true,
+                ),
+                (
+                    "rekey",
+                    "UPDATE tracks SET id=200001 WHERE id=1",
+                    "UPDATE tracks SET id=1 WHERE id=200001",
+                    false,
+                ),
+            ] {
+                c.execute_batch(edit).unwrap();
+                assert_eq!(conflict_before(c), expected);
+                assert_eq!(scan_catalog_changed(c, 1).unwrap(), expected);
+                assert_eq!(scan_catalog_changed_by_id(c, 1).unwrap(), expected);
+                for trial in 0..if case == "same" { 24 } else { 8 } {
+                    for aa in [trial % 2 != 0, trial % 2 == 0] {
+                        for slot in [trial % 2, 1 - trial % 2] {
+                            let proposed = slot == 1 && !aa;
+                            let mut writer = Library::open(&path).unwrap();
+                            writer.connection.busy_timeout(Duration::ZERO).unwrap();
+                            let tx = c
+                                .transaction_with_behavior(TransactionBehavior::Immediate)
+                                .unwrap();
+                            let held = writer
+                                .connection
+                                .transaction_with_behavior(TransactionBehavior::Immediate);
+                            assert!(held.err().is_some_and(|e| e.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy)));
+                            writer
+                                .connection
+                                .busy_timeout(Duration::from_secs(5))
+                                .unwrap();
+                            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+                            let (id, writer_ms, validation_ms) = std::thread::scope(|scope| {
+                                let worker=scope.spawn(move || {
+                                    let start=Instant::now();
+                                    ready_tx.send(()).unwrap();
+                                    let next=writer.connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                                    next.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=200000",[]).unwrap();
+                                    let id=next.last_insert_rowid();
+                                    next.commit().unwrap();
+                                    (id,start.elapsed().as_secs_f64()*1000.)
+                                });
+                                ready_rx.recv().unwrap();
+                                let start = Instant::now();
+                                assert_eq!(
+                                    if proposed {
+                                        scan_catalog_changed_by_id(&tx, 1).unwrap()
+                                    } else {
+                                        conflict_before(&tx)
+                                    },
+                                    expected
+                                );
+                                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                                tx.rollback().unwrap();
+                                let (id, writer_ms) = worker.join().unwrap();
+                                (id, writer_ms, elapsed)
+                            });
+                            assert_eq!(id, prior + 1);
+                            prior = id;
+                            assert_eq!(checkpoint(c), initial);
+                            println!(
+                                "CONFLICT_PAIR,{shuffled},{case},{aa},{trial},{slot},{validation_ms:.6},{writer_ms:.6}"
+                            );
+                        }
+                    }
+                }
+                c.execute_batch(restore).unwrap();
+                assert!(!conflict_before(c));
+            }
+            let queue = library.queue().unwrap();
+            assert_eq!(queue.len(), 225);
+            assert!(queue.iter().all(|item| item.unchanged));
+            assert_eq!(queue.iter().filter(|item| item.current).count(), 1);
+            library
+                .connection
+                .execute(
+                    "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                    [],
+                )
+                .unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "100K track real WAL writer contention; run explicitly"]
