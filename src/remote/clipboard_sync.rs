@@ -71,6 +71,13 @@ pub const TRANSFER_WINDOW_BYTES: u64 = 1024 * 1024;
 // transfer has to drain before a newer text copy can reach the peer.
 const INITIAL_WINDOW: u64 = 32 * 1024;
 const MIN_WINDOW: u64 = 16 * 1024;
+// A small follow-up can fit in one burst after a recent fast copy.
+// Keep large transfers on the normal, easily superseded startup path.
+const RECENT_WINDOW: u64 = TRANSFER_CHUNK_BYTES as u64;
+const RECENT_LIFETIME: Duration = Duration::from_secs(5);
+// Leave a quick replacement (e.g. file followed by text) only the usual
+// 32 KiB to drain, even if the path slowed down since the last copy.
+const REPLACE_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 struct DeliverySample {
@@ -78,6 +85,8 @@ struct DeliverySample {
     consumed: u64,
     first_ack: Option<Duration>,
     refilling: bool,
+    fast_completion: Option<Instant>,
+    follow_up: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,8 +114,50 @@ impl TransferBudget {
                 consumed: 0,
                 first_ack: None,
                 refilling: false,
+                fast_completion: None,
+                follow_up: false,
             }),
         }
+    }
+
+    fn completed(&mut self, length: u64, started: Instant, now: Instant) {
+        let Some(sample) = self.sample.as_mut() else {
+            return;
+        };
+        // Require a fully acknowledged MiB and enough sustained goodput
+        // to drain the speculative burst in 200 ms. A single ACK, a
+        // cancellation or a recently throttled copy cannot qualify.
+        if length >= TRANSFER_WINDOW_BYTES
+            && self.window >= RECENT_WINDOW
+            && now.saturating_duration_since(started)
+                <= Duration::from_millis(length.saturating_mul(200) / RECENT_WINDOW)
+        {
+            sample.fast_completion = Some(now);
+        }
+    }
+
+    fn restart(&mut self, length: u64, now: Instant) {
+        if let Some(previous) = self.sample {
+            *self = Self::automatic(now);
+            if length > INITIAL_WINDOW
+                && length <= RECENT_WINDOW
+                && previous
+                    .fast_completion
+                    .is_some_and(|at| now.saturating_duration_since(at) < RECENT_LIFETIME)
+                && let Some(sample) = self.sample.as_mut()
+            {
+                sample.follow_up = true;
+            }
+        }
+    }
+
+    // Extra credit applies only before the first ACK. The actual window
+    // remains unchanged so ACK-based pacing always resumes as usual.
+    fn follow_up_wait(&self, now: Instant) -> Option<Duration> {
+        let sample = self.sample.as_ref()?;
+        sample
+            .follow_up
+            .then(|| REPLACE_GRACE.saturating_sub(now.saturating_duration_since(sample.at)))
     }
 
     // Measure whole windows, not individual ACKs. ACKs are cumulative and
@@ -120,6 +171,7 @@ impl TransferBudget {
         if delivered == 0 {
             return;
         }
+        sample.follow_up = false;
         let elapsed = now.saturating_duration_since(sample.at);
         let separate_acks = sample.first_ack.is_some();
         let first_ack = *sample.first_ack.get_or_insert(elapsed);
@@ -1528,7 +1580,7 @@ impl<T: ClipboardTarget> Worker<T> {
     fn run(&mut self, commands: &BoundedQueue<Command>) {
         let mut last_status = Instant::now();
         while !commands.closed() && !self.out.closed() {
-            self.pump();
+            let wait = self.pump();
             if self.out.closed() {
                 break;
             }
@@ -1536,9 +1588,9 @@ impl<T: ClipboardTarget> Worker<T> {
             // Ownership normally completes in one server round trip. Poll
             // only while waiting, never blocking the data or command queue.
             let wait = if self.publication.is_some() {
-                Duration::from_millis(16)
+                wait.min(Duration::from_millis(16))
             } else {
-                WORKER_IDLE_WAIT
+                wait
             };
             match commands.recv_timeout(wait) {
                 Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1905,9 +1957,7 @@ impl<T: ClipboardTarget> Worker<T> {
             items,
         });
         let started = Instant::now();
-        if self.transfer_budget.sample.is_some() {
-            self.transfer_budget = TransferBudget::automatic(started);
-        }
+        self.transfer_budget.restart(length, started);
         self.sending = Some(Sending {
             id,
             source,
@@ -1922,13 +1972,14 @@ impl<T: ClipboardTarget> Worker<T> {
     }
 
     /// Send as much of the outgoing transfer as the window allows.
-    fn pump(&mut self) {
+    fn pump(&mut self) -> Duration {
+        let mut wait = WORKER_IDLE_WAIT;
         self.cancel_disallowed();
         if let Some(staging) = self.staging.as_mut() {
             staging.reclaim_rejected();
         }
         let Some(sending) = self.sending.as_mut() else {
-            return;
+            return wait;
         };
         let sent_before = sending.sent;
         while !sending.ended {
@@ -1939,13 +1990,21 @@ impl<T: ClipboardTarget> Worker<T> {
                 sending.ended = true;
                 let id = sending.id;
                 self.queue_op(&TransferOp::End { id });
-                return;
+                return wait;
             }
             let outstanding = self.sent_total - self.acked_total;
-            if outstanding >= self.transfer_budget.window {
-                break;
+            let mut window = self.transfer_budget.window;
+            if outstanding >= window {
+                match self.transfer_budget.follow_up_wait(Instant::now()) {
+                    Some(Duration::ZERO) if outstanding < RECENT_WINDOW => window = RECENT_WINDOW,
+                    Some(remaining) if !remaining.is_zero() => {
+                        wait = remaining;
+                        break;
+                    }
+                    _ => break,
+                }
             }
-            let room = (self.transfer_budget.window - outstanding)
+            let room = (window - outstanding)
                 .min(sending.length - sending.sent)
                 .min(self.transfer_budget.chunk as u64) as usize;
             let chunk = match &mut sending.source {
@@ -1967,7 +2026,7 @@ impl<T: ClipboardTarget> Worker<T> {
                     sending.sent += bytes.len() as u64;
                     let Some(total) = self.sent_total.checked_add(bytes.len() as u64) else {
                         self.out.close();
-                        return;
+                        return wait;
                     };
                     self.sent_total = total;
                     let id = sending.id;
@@ -1981,18 +2040,18 @@ impl<T: ClipboardTarget> Worker<T> {
                         })
                         .is_err()
                     {
-                        return;
+                        return wait;
                     }
                 }
                 Ok(_) => {
                     eprintln!("jwm-remote: copied files changed while being shared; stopped");
                     self.abort_sending();
-                    return;
+                    return wait;
                 }
                 Err(error) => {
                     eprintln!("jwm-remote: copied files could not be shared: {error}");
                     self.abort_sending();
-                    return;
+                    return wait;
                 }
             }
         }
@@ -2001,6 +2060,7 @@ impl<T: ClipboardTarget> Worker<T> {
         {
             wake();
         }
+        wait
     }
 
     fn abort_sending(&mut self) {
@@ -2170,9 +2230,12 @@ impl<T: ClipboardTarget> Worker<T> {
                 };
                 // A cancelled predecessor still consumes session credit, but
                 // its delayed ACKs are not a delivery sample for this copy.
+                let now = Instant::now();
                 self.transfer_budget
-                    .acknowledge(acked_total.saturating_sub(sending.start), Instant::now());
+                    .acknowledge(acked_total.saturating_sub(sending.start), now);
                 if sending.ended && acked_total >= sending.start.saturating_add(sending.length) {
+                    self.transfer_budget
+                        .completed(sending.length, sending.started, now);
                     eprintln!(
                         "jwm-remote: shared {} ({}) in {:.1} s",
                         sending.label,
@@ -4017,6 +4080,87 @@ mod tests {
         let mut merged = TransferBudget::automatic(start);
         merged.acknowledge(INITIAL_WINDOW, start + Duration::from_millis(460));
         assert_eq!(merged.window, INITIAL_WINDOW * 2);
+    }
+
+    #[test]
+    fn only_a_recent_fast_completion_can_prime_the_next_copy() {
+        let start = Instant::now();
+        let fast = start + Duration::from_millis(1500);
+        let mut budget = TransferBudget::automatic(start);
+        budget.acknowledge(INITIAL_WINDOW / 2, start + Duration::from_millis(460));
+        budget.acknowledge(INITIAL_WINDOW, start + Duration::from_millis(470));
+        assert_eq!(budget.window, TRANSFER_WINDOW_BYTES);
+
+        for (length, elapsed, idle) in [
+            (TRANSFER_WINDOW_BYTES - 1, 1500, Duration::ZERO),
+            (TRANSFER_WINDOW_BYTES, 1700, Duration::ZERO),
+            (TRANSFER_WINDOW_BYTES, 1500, RECENT_LIFETIME),
+        ] {
+            let mut copy = budget;
+            let now = start + Duration::from_millis(elapsed);
+            copy.completed(length, start, now);
+            copy.restart(RECENT_WINDOW, now + idle);
+            assert_eq!(copy.follow_up_wait(fast), None);
+        }
+
+        let mut fixed = TransferBudget::for_link(100_000);
+        let configured = (fixed.window, fixed.chunk);
+        fixed.completed(TRANSFER_WINDOW_BYTES, start, fast);
+        fixed.restart(RECENT_WINDOW, fast);
+        assert_eq!((fixed.window, fixed.chunk), configured);
+        assert!(fixed.sample.is_none());
+
+        budget.completed(TRANSFER_WINDOW_BYTES, start, fast);
+        for length in [INITIAL_WINDOW, RECENT_WINDOW + 1, TRANSFER_WINDOW_BYTES] {
+            let mut copy = budget;
+            copy.restart(length, fast);
+            assert_eq!(copy.follow_up_wait(fast), None);
+        }
+        budget.restart(RECENT_WINDOW, fast);
+        assert_eq!(budget.follow_up_wait(fast), Some(REPLACE_GRACE));
+        assert_eq!(
+            budget.follow_up_wait(fast + REPLACE_GRACE),
+            Some(Duration::ZERO)
+        );
+        let mut early = budget;
+        early.acknowledge(MIN_WINDOW, fast + Duration::from_millis(40));
+        assert_eq!(early.follow_up_wait(fast + REPLACE_GRACE), None);
+        assert_eq!(early.window, INITIAL_WINDOW);
+        assert_eq!(budget.chunk, INITIAL_WINDOW as usize / 2);
+        assert!(budget.sample.unwrap().first_ack.is_none());
+        budget.restart(RECENT_WINDOW, fast);
+        assert_eq!(budget.follow_up_wait(fast), None);
+    }
+
+    #[test]
+    fn recent_credit_is_spent_once_even_if_the_new_copy_is_cancelled() {
+        let (mut worker, _) = policy_worker(options(u64::MAX));
+        let now = Instant::now();
+        worker.transfer_budget.window = TRANSFER_WINDOW_BYTES;
+        worker
+            .transfer_budget
+            .completed(TRANSFER_WINDOW_BYTES, now, now);
+        let image = || CopiedClipboard::Png(vec![1; RECENT_WINDOW as usize]);
+        worker.share_local(image());
+        let wait = worker.pump();
+        assert!(!wait.is_zero() && wait <= REPLACE_GRACE);
+        assert_eq!(worker.sent_total, INITIAL_WINDOW);
+        worker.transfer_budget.sample.as_mut().unwrap().at -= REPLACE_GRACE;
+        assert_eq!(worker.pump(), WORKER_IDLE_WAIT);
+        assert_eq!(worker.sent_total, RECENT_WINDOW);
+        assert!(worker.sending.as_ref().unwrap().ended);
+        worker.share_local(CopiedClipboard::Text("replacement".into()));
+        worker.share_local(image());
+        worker.pump();
+        assert_eq!(worker.transfer_budget.window, INITIAL_WINDOW);
+        assert_eq!(worker.sent_total, RECENT_WINDOW);
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: RECENT_WINDOW,
+        });
+        worker.pump();
+        assert_eq!(worker.sent_total - worker.acked_total, INITIAL_WINDOW);
+        assert!(worker.transfer_budget.sample.unwrap().first_ack.is_none());
     }
 
     #[test]

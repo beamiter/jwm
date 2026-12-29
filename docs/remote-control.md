@@ -2910,6 +2910,18 @@ for cancelled transfers release session credit without training the new
 transfer. The session limit remains 1 MiB of unacknowledged data. A peer
 that overruns this limit ends the session.
 
+On high-latency links, the sender can finish sending a small file or image
+before the first acknowledgment arrives. This applies to the next file or
+image in the same direction within five seconds after a fully acknowledged
+transfer of at least 1 MiB that averaged at least 640 KiB/s and finished
+with a window of at least 128 KiB. The new transfer must be over 32 KiB and
+at most 128 KiB including any file manifest. If it is still current after
+100 ms and no bytes have been acknowledged, the sender can send the rest.
+A quick replacement during that interval keeps the usual startup limit.
+If bandwidth drops suddenly, a later replacement can still wait behind
+the bytes already sent. An explicit
+`JWM_REMOTE_CLIPBOARD_BULK_KBIT` budget always takes precedence.
+
 **On connect,** if its outgoing direction is enabled, the viewer shares what is already on its clipboard — what you
 copied just before connecting is usually what you mean to paste — and the host
 does not, so the two machines never swap clipboards.
