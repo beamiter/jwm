@@ -1569,21 +1569,28 @@ impl WMController for Jwm {
                 // Deferred drags: below the drag threshold nothing engages —
                 // a click-and-hold without movement stays a plain click and
                 // the window is left untouched.
-                if let Some((sx, sy, activated)) = self
-                    .drag_ctl
-                    .as_ref()
-                    .map(|c| (c.start_root.0, c.start_root.1, c.activated))
+                if let Some(ctl) = self.drag_ctl
+                    && !ctl.activated
                 {
-                    if !activated {
-                        let thr = CONFIG.load().drag_threshold_px() as f64;
-                        let (dx, dy) = (root_x - sx, root_y - sy);
-                        if dx * dx + dy * dy < thr * thr {
-                            self.last_mouse_root = (root_x, root_y);
-                            return;
-                        }
-                        if let Err(e) = self.activate_pointer_drag(backend) {
-                            error!("Error activating pointer drag: {:?}", e);
-                        }
+                    let (sx, sy) = ctl.start_root;
+                    let thr = CONFIG.load().drag_threshold_px() as f64;
+                    let (dx, dy) = (root_x - sx, root_y - sy);
+                    if dx * dx + dy * dy < thr * thr {
+                        self.last_mouse_root = (root_x, root_y);
+                        return;
+                    }
+                    if let Err(e) = self.activate_pointer_drag(backend) {
+                        error!("Error activating pointer drag: {:?}", e);
+                    } else if matches!(
+                        ctl.mode,
+                        DragMode::MoveFloat | DragMode::ClientMove | DragMode::Resize(_)
+                    ) && let Err(e) = backend.apply_drag_start_motion(
+                        ctl.win,
+                        ctl.start_root,
+                        (root_x, root_y),
+                        time,
+                    ) {
+                        error!("Error applying initial drag motion: {:?}", e);
                     }
                 }
                 if self.motion_tiled_resize(backend, root_x, root_y) {

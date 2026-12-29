@@ -77,6 +77,13 @@ compares sequential and pipelined reads using each transport's own library and
 connection in alternating order. It measures the read pair, excluding cursor
 installation, the grab and compositor presentation.
 
+After a tracked press crosses the drag threshold, both X11 transports
+apply that first motion relative to the press. A single motion followed
+immediately by release therefore moves or resizes the window by the full
+pointer displacement. Run `scripts/test-drag-start-x11.py` on a private
+display with `JWM_DRAG_TEST_BACKEND=x11rb` and again with `xcb`. The script
+creates its own display and checks geometry after release.
+
 Every ordinary focus change reads `WM_HINTS` and `WM_PROTOCOLS` before
 waiting for either reply. This removes the second serial property wait from
 both transports without caching client state between focus changes. InputHint

@@ -5839,6 +5839,19 @@ pub trait Backend:
         Ok(false)
     }
 
+    /// A tracking grab just became a move or resize. Backends that sample
+    /// the pointer again during that transition can recover the original press
+    /// and apply the threshold-crossing event immediately, even on a flick.
+    fn apply_drag_start_motion(
+        &mut self,
+        _win: WindowId,
+        _press: (f64, f64),
+        _current: (f64, f64),
+        _time: u32,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     fn handle_motion(&mut self, _x: f64, _y: f64, _time: u32) -> Result<bool, BackendError> {
         Ok(false)
     }

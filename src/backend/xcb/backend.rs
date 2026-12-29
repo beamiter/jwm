@@ -3107,6 +3107,25 @@ impl Backend for XcbBackend {
         Ok(false)
     }
 
+    fn apply_drag_start_motion(
+        &mut self,
+        win: WindowId,
+        press: (f64, f64),
+        current: (f64, f64),
+        time: u32,
+    ) -> XcbResult<()> {
+        // The tracking grab consumed this event before begin_move/resize.
+        // A failed promotion must leave a track-only grab motionless.
+        if let Some(state) = self.interaction.as_mut()
+            && state.win == win
+            && !matches!(state.action, InteractionAction::Track)
+        {
+            (state.start_root_x, state.start_root_y) = press;
+            self.handle_motion(current.0, current.1, time)?;
+        }
+        Ok(())
+    }
+
     fn handle_motion(&mut self, x: f64, y: f64, _time: u32) -> XcbResult<bool> {
         if let Some(state) = self.interaction.as_mut() {
             let dx = (x - state.start_root_x) as i32;
