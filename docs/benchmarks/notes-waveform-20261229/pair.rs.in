@@ -1,0 +1,56 @@
+use std::{hint::black_box, time::Instant};
+// BASELINE
+// CANDIDATE
+fn main() {
+    let mut x = 1u64;
+    let mut bytes = Vec::new();
+    for n in 0..=480001 {
+        if n <= 8500 || n % 4093 == 0 || n > 479990 {
+            assert_eq!(old(&bytes), new(&bytes), "len={n}");
+        }
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        bytes.push((x >> 29) as u8);
+    }
+    println!("size,kind,trial,order,old_ns,new_ns");
+    for n in [8190, 8192, 8194, 16000, 16002, 480000, 480001] {
+        let b = &bytes[..n];
+        let expected = old(b);
+        for pair in ["AB", "AA"] {
+            for i in 0..24 {
+                let f = |candidate: bool| {
+                    let iterations = if n < 2000 {
+                        2000
+                    } else if n < 16000 {
+                        300
+                    } else {
+                        40
+                    };
+                    let st = Instant::now();
+                    for _ in 0..iterations {
+                        let out = if candidate {
+                            new(black_box(b))
+                        } else {
+                            old(black_box(b))
+                        };
+                        black_box(out);
+                    }
+                    let time = st.elapsed().as_nanos() / iterations;
+                    let out = if candidate { new(b) } else { old(b) };
+                    assert_eq!(out, expected);
+                    time
+                };
+                let cmp = pair == "AB";
+                let (a, b) = if i % 2 == 0 {
+                    (f(false), f(cmp))
+                } else {
+                    let b = f(cmp);
+                    (f(false), b)
+                };
+                println!(
+                    "{n},{pair},{i},{},{a},{b}",
+                    if i % 2 == 0 { "AB" } else { "BA" }
+                );
+            }
+        }
+    }
+}

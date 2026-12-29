@@ -855,6 +855,26 @@ fn wave_peaks(bytes: &[u8]) -> Vec<f64> {
         return vec![];
     }
     let count = samples.min(96);
+    // For long clips, partition by the exact inverse of floor(index *
+    // count / samples). Scan each contiguous bin in integer PCM and convert
+    // its peak only once. The quotient/remainder split avoids overflow in
+    // the equivalent ceil(bin * samples / count) boundary calculation.
+    if samples >= 4096 {
+        let (whole, remainder) = (samples / count, samples % count);
+        let mut start = 0;
+        return (1..=count)
+            .map(|bin| {
+                let end = whole * bin + (remainder * bin).div_ceil(count);
+                let peak = words[start..end]
+                    .iter()
+                    .map(|&sample| i16::from_le_bytes(sample).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                start = end;
+                f64::from(peak) / 32768.
+            })
+            .collect();
+    }
     let mut peaks = vec![0_f64; count];
     for (index, &sample) in words.iter().enumerate() {
         let value = f64::from(i16::from_le_bytes(sample)).abs() / 32768.;
@@ -927,6 +947,51 @@ mod tests {
         let mut odd = bytes.clone();
         odd.push(0xff);
         assert_eq!(wave_peaks(&odd), wave_peaks(&bytes));
+    }
+
+    #[test]
+    fn long_waveform_bins_match_per_sample_reference() {
+        fn reference(bytes: &[u8]) -> Vec<f64> {
+            let samples = bytes.len() / 2;
+            let count = samples.min(96);
+            let mut peaks = vec![0_f64; count];
+            let (words, _) = bytes.as_chunks::<2>();
+            for (index, &word) in words.iter().enumerate() {
+                let value = f64::from(i16::from_le_bytes(word)).abs() / 32768.;
+                let bin = index * count / samples;
+                peaks[bin] = peaks[bin].max(value);
+            }
+            peaks
+        }
+        let mut seed = 1u64;
+        let mut bytes = Vec::new();
+        for samples in [
+            0, 1, 95, 96, 97, 4095, 4096, 4097, 7999, 8000, 8001, 239999, 240000,
+        ] {
+            while bytes.len() < samples * 2 + 1 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                bytes.push((seed >> 32) as u8);
+            }
+            for length in [samples * 2, samples * 2 + 1] {
+                assert_eq!(wave_peaks(&bytes[..length]), reference(&bytes[..length]));
+            }
+        }
+        // A full-scale impulse at either edge of every bin checks exact
+        // ownership independently of the random-input peak comparisons.
+        for samples in [4096usize, 4097, 8193] {
+            for bin in 0..96 {
+                let first = (bin * samples).div_ceil(96);
+                let last = ((bin + 1) * samples).div_ceil(96) - 1;
+                for index in [first, last] {
+                    let mut impulse = vec![0u8; samples * 2];
+                    impulse[index * 2..index * 2 + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+                    let peaks = wave_peaks(&impulse);
+                    assert_eq!(peaks[bin], 1.0);
+                    assert_eq!(peaks.iter().sum::<f64>(), 1.0);
+                    assert_eq!(peaks, reference(&impulse));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1200,6 +1265,41 @@ mod tests {
         assert_eq!(wave.peaks.len(), 96);
         assert!(wave.peaks.iter().all(|v| *v == 0.));
         assert!(wave.status.contains("总时长"));
+        // Nonzero PCM peaks in distinct bins of a real 31-second WAV.
+        // The last second deliberately contains full-scale samples and must
+        // not contribute to the first-30-second bounded preview.
+        let long_audio = directory.join("long-wave.wav");
+        let mut pcm = vec![0u8; 31 * 8000 * 2];
+        let samples = 30 * 8000;
+        let mut expected = Vec::with_capacity(96);
+        for bin in 0..96 {
+            let magnitude = (100 + bin * 300) as i16;
+            let last = ((bin + 1) * samples) / 96 - 1;
+            pcm[last * 2..last * 2 + 2].copy_from_slice(&(-magnitude).to_le_bytes());
+            expected.push(f64::from(magnitude) / 32768.);
+        }
+        for sample in pcm[samples * 2..].as_chunks_mut::<2>().0 {
+            *sample = i16::MIN.to_le_bytes();
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36u32 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // integer PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        std::fs::write(&long_audio, &wav).unwrap();
+        let long_wave = decode(&long_audio, MediaKind::Audio);
+        assert_eq!(long_wave.peaks, expected);
+        assert_eq!(long_wave.duration, Some(31.));
+        assert!(long_wave.status.contains("前 30.0 秒波形"));
+        assert_eq!(std::fs::read(&long_audio).unwrap(), wav);
         let movie = decode(&video, MediaKind::Video);
         let mut frame = viewer::surface(movie.pixels.unwrap()).unwrap();
         assert_eq!(
