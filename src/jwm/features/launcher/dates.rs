@@ -221,7 +221,36 @@ enum Boundary {
     Edge { period: Period, end: bool },
     // None selects the last occurrence, which may be the fourth or fifth.
     MonthWeekday { day: Weekday, nth: Option<u8> },
+    MonthWorkday(Option<u8>),
 }
+
+// A 31-day month has at most 23 workdays. Keep the exact spellings
+// together so malformed ordinals such as 11st or 第01 aren't dates.
+const MONTH_ORDINALS: [(&str, &str, &str, &str); 23] = [
+    ("1st", "first", "第1", "第一"),
+    ("2nd", "second", "第2", "第二"),
+    ("3rd", "third", "第3", "第三"),
+    ("4th", "fourth", "第4", "第四"),
+    ("5th", "fifth", "第5", "第五"),
+    ("6th", "sixth", "第6", "第六"),
+    ("7th", "seventh", "第7", "第七"),
+    ("8th", "eighth", "第8", "第八"),
+    ("9th", "ninth", "第9", "第九"),
+    ("10th", "tenth", "第10", "第十"),
+    ("11th", "eleventh", "第11", "第十一"),
+    ("12th", "twelfth", "第12", "第十二"),
+    ("13th", "thirteenth", "第13", "第十三"),
+    ("14th", "fourteenth", "第14", "第十四"),
+    ("15th", "fifteenth", "第15", "第十五"),
+    ("16th", "sixteenth", "第16", "第十六"),
+    ("17th", "seventeenth", "第17", "第十七"),
+    ("18th", "eighteenth", "第18", "第十八"),
+    ("19th", "nineteenth", "第19", "第十九"),
+    ("20th", "twentieth", "第20", "第二十"),
+    ("21st", "twenty-first", "第21", "第二十一"),
+    ("22nd", "twenty-second", "第22", "第二十二"),
+    ("23rd", "twenty-third", "第23", "第二十三"),
+];
 
 impl Boundary {
     fn read(text: &str) -> Option<(Self, &str)> {
@@ -288,30 +317,36 @@ impl Boundary {
                 .trim_start();
             let (ordinal, rest) = rest.split_once('个')?;
             let nth = match ordinal {
-                "第一" | "第1" => Some(1),
-                "第二" | "第2" => Some(2),
-                "第三" | "第3" => Some(3),
-                "第四" | "第4" => Some(4),
-                "第五" | "第5" => Some(5),
                 "最后一" | "最后1" => None,
-                _ => return None,
+                _ => Some(
+                    1 + MONTH_ORDINALS
+                        .iter()
+                        .position(|&(_, _, digits, word)| ordinal == digits || ordinal == word)?
+                        as u8,
+                ),
             };
-            let (day, tail) = chinese_weekday(rest.trim_start())?;
+            let rest = rest.trim_start();
+            if let Some(tail) = rest.strip_prefix("工作日") {
+                return Some((Self::MonthWorkday(nth), tail));
+            }
+            let (day, tail) = chinese_weekday(rest)?;
+            if nth.is_some_and(|n| n > 5) {
+                return None;
+            }
             return Some((Self::MonthWeekday { day, nth }, tail));
         }
-        let (ordinal, rest) = text.split_once(char::is_whitespace)?;
-        let nth = match ordinal {
-            "1st" | "first" => Some(1),
-            "2nd" | "second" => Some(2),
-            "3rd" | "third" => Some(3),
-            "4th" | "fourth" => Some(4),
-            "5th" | "fifth" => Some(5),
-            "last" => None,
-            _ => return None,
-        };
         // Require the complete suffix. Bare "last Fri" means last week's Friday.
+        let (ordinal, rest) = text.split_once(char::is_whitespace)?;
         let (day, rest) = rest.trim_start().split_once(char::is_whitespace)?;
-        let day = day.parse().ok()?;
+        let (day, rest) = if day == "business" {
+            let rest = rest
+                .trim_start()
+                .strip_prefix("day")?
+                .strip_prefix(char::is_whitespace)?;
+            ("workday", rest)
+        } else {
+            (day, rest)
+        };
         let rest = rest
             .trim_start()
             .strip_prefix("of")?
@@ -328,12 +363,43 @@ impl Boundary {
         {
             return None;
         }
-        Some((Self::MonthWeekday { day, nth }, tail))
+        let nth = match ordinal {
+            "last" => None,
+            _ => Some(
+                1 + MONTH_ORDINALS
+                    .iter()
+                    .position(|&(digits, word, _, _)| ordinal == digits || ordinal == word)?
+                    as u8,
+            ),
+        };
+        let boundary = match day {
+            "workday" | "weekday" => Self::MonthWorkday(nth),
+            _ if nth.is_some_and(|n| n > 5) => return None,
+            _ => Self::MonthWeekday {
+                day: day.parse().ok()?,
+                nth,
+            },
+        };
+        Some((boundary, tail))
     }
 
     fn apply(self, date: NaiveDate) -> Result<NaiveDate, &'static str> {
         let (period, end) = match self {
             Self::Edge { period, end } => (period, end),
+            Self::MonthWorkday(nth) => {
+                // Count from just outside the month so its first and last
+                // days are eligible even at the edges of years 0001 and 9999.
+                let first = date.with_day(1).ok_or(RANGE_HINT)?;
+                let (base, count) = match nth {
+                    Some(n) => (first.pred_opt(), i64::from(n)),
+                    None => (first.checked_add_months(Months::new(1)), -1),
+                };
+                let base = base.ok_or(RANGE_HINT)?;
+                let result = shift(base, weekday_delta(base.weekday(), count))?;
+                return (result.month() == date.month())
+                    .then_some(result)
+                    .ok_or("No such workday in this month (Mon–Fri)");
+            }
             Self::MonthWeekday { day, nth } => {
                 let find =
                     |n| NaiveDate::from_weekday_of_month_opt(date.year(), date.month(), day, n);
@@ -372,6 +438,10 @@ impl Boundary {
     fn label(self) -> String {
         let (period, end) = match self {
             Self::Edge { period, end } => (period, end),
+            Self::MonthWorkday(nth) => {
+                let ordinal = nth.map_or("Last", |n| MONTH_ORDINALS[usize::from(n - 1)].0);
+                return format!("{ordinal} workday of month  ·  Mon–Fri only");
+            }
             Self::MonthWeekday { day, nth } => {
                 let ordinal = ["Last", "First", "Second", "Third", "Fourth", "Fifth"];
                 return format!("{} {day} of month", ordinal[usize::from(nth.unwrap_or(0))]);
@@ -992,6 +1062,53 @@ mod tests {
     }
 
     #[test]
+    fn monthly_workdays_count_both_edges_and_stop_at_the_month_boundary() {
+        for (query, expected) in [
+            ("date: 3rd weekday of month 2024-06-15", "2024-06-05"),
+            ("date: last workday of month 2024-03-01", "2024-03-29"),
+            (
+                "date: 2024-07-31 twenty-third business day of the month",
+                "2024-07-31",
+            ),
+            (
+                "date: 2024-01-31 +1mo 21st workday of month +1wd",
+                "2024-03-01",
+            ),
+            ("日期：２０２４－０６－１５本月第３个工作日", "2024-06-05"),
+            (
+                "日期：本月第二十二个工作日２０２４－０７－１５",
+                "2024-07-30",
+            ),
+            ("日期：2024-03-31最后一个工作日加１个工作日", "2024-04-01"),
+            ("date: first weekday of month 0001-01-01", "0001-01-01"),
+            ("date: last weekday of month 9999-12-01", "9999-12-31"),
+        ] {
+            assert_eq!(parse_query(query), date(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, date(expected), "{query}");
+        }
+        let today = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        for (text, expected) in [
+            ("本月最后一个工作日", date("2024-06-28")),
+            ("这个月第二十个工作日", date("2024-06-28")),
+            (
+                "first weekday of month to last workday of month",
+                QueryMode::DateSpan(25),
+            ),
+            (
+                "工作日本月最后一个工作日至第一个工作日",
+                QueryMode::WeekdaySpan(-19),
+            ),
+        ] {
+            assert_eq!(evaluate(text, today, false), Ok((expected, None)), "{text}");
+        }
+        let (_, pane) = evaluate("11th weekday of month", today, true).unwrap();
+        assert_eq!(
+            pane.unwrap().lines[3],
+            "11th workday of month  ·  Mon–Fri only"
+        );
+    }
+
+    #[test]
     fn implicit_boundaries_and_ranges_share_today() {
         let today = NaiveDate::from_ymd_opt(2024, 2, 28).unwrap();
         for (text, expected) in [
@@ -1031,6 +1148,18 @@ mod tests {
             "2024-01-013rd fri of month",
             "2024-01-01 first mon of month end of month",
             "本月第六个星期天",
+            "本月第０个工作日",
+            "第01个工作日",
+            "本月第二十四个工作日",
+            "2024-06-01第21个工作日减1天",
+            "0th weekday of month",
+            "11st weekday of month",
+            "22th workday of month",
+            "24th weekday of month",
+            "last weekday of",
+            "first business days of month",
+            "last workday of month 2024-02-30",
+            "workdays today to 21st weekday of month 2024-06-15",
             "最后一个周",
             "today +",
             "start of",
