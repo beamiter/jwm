@@ -5,8 +5,9 @@ The outer Xvfb display only supplies a nested output and physical pointer input;
 all three panels and the test task use the real Wayland protocols. XWayland is
 checked separately with xmessage. Saves compositor screenshots and raw state.
 DRM/KMS physical-session acceptance remains a distinct matrix, never inferred
-from this nested run. Build jwm with backend-wayland-nested and jwm_shell's
-native_shell_client example first.
+from this nested run. Build jwm with backend-wayland-nested. The full run
+also needs jwm_shell's native_shell_client example and a second bar.
+Use --hover-only for the three-edge pointer and screenshot checks.
 """
 import argparse
 import hashlib
@@ -32,6 +33,7 @@ def main():
     parser.add_argument("--agent-summary", action="store_true", help="Verify registered-state summary, collapsed Agent entry, picker routes and quiet waiting deduplication")
     parser.add_argument("--density-transitions", action="store_true", help="Verify live density hit regions remain aligned with visible native controls")
     parser.add_argument("--theme-transitions", action="store_true", help="Verify live global theme inheritance in the running header and native sidebars")
+    parser.add_argument("--hover-only", action="store_true", help="check native edge dwell, wheel and drag behavior without a second frontend or app fixture")
     parser.add_argument("--keyboard-mode", action="store_true", help="Verify explicit native sidebar focus and real app key delivery")
     parser.add_argument("--backend", choices=("wayland-x11", "wayland-winit"), default="wayland-winit")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
@@ -53,6 +55,8 @@ def main():
     bar = (args.bar_bin or default_bar).resolve()
     second = (args.second_bar_bin or ROOT / "bars" / args.second_bar / "target/debug" / args.second_bar).resolve()
     evidence = (args.evidence_dir / f"{args.backend}-{args.bar}-{args.size}-{args.theme}-host{args.host_scale:g}x").resolve()
+    if args.hover_only:
+        evidence = evidence / "hover"
     evidence.mkdir(parents=True, exist_ok=True)
     result = {"backend": args.backend, "bar": args.bar, "size": [width, height], "theme": args.theme,
               "host_scale": args.host_scale, "transport": "native_wayland_layer_shell", "status": "running", "steps": [], "screenshots": []}
@@ -206,6 +210,55 @@ def main():
             result["steps"].append(step)
             print("PASS:", step, flush=True)
 
+        def exercise_hover():
+            pointer(width // 2, height // 2)
+            for edge in ("left", "right", "bottom"):
+                set_config("desktop_shell." + edge, "hover")
+            wait_for(lambda: msg("get_monitors")[0]["ww"] == width, "withdraw pinned panels")
+            config = state()["config"]
+            show = config["reveal_delay_ms"] / 1000 + 0.35
+            hide = config["hide_delay_ms"] / 1000 + 0.35
+            time.sleep(hide)
+            hidden = capture("hover-baseline")
+            cx, cy = width // 2, height // 2
+            for edge, x, y, region in (
+                ("left", 0, cy, (0, 60, 90, height - 40)),
+                ("right", width - 1, cy, (width - 90, 60, width, height - 40)),
+                ("bottom", cx, height - 1, (90, height - 76, width - 90, height)),
+            ):
+                def check(label, visible):
+                    shot = capture(f"hover-{edge}-{label}")
+                    # The cursor itself can move between captures.
+                    delta = changed_pixels(hidden, shot, region)
+                    result.setdefault("hover_changed_pixels", {}).setdefault(edge, {})[label] = delta
+                    assert (delta > 5000) == visible, (edge, label, delta, "expected visible", visible)
+
+                # XTEST drives the outer window. The shell receives native
+                # wl_pointer events and all screenshots come from JWM itself.
+                glide = []
+                for step in range(15):
+                    dx, dy = (step, 0) if edge == "bottom" else (0, step)
+                    glide.extend(("mousemove", "--window", outer, x + dx, y + dy, "sleep", "0.04"))
+                run("xdotool", *glide, "mousemove", "--window", outer, cx, cy)
+                check("slow-glide", False)
+                run("xdotool", "mousemove", "--window", outer, x, y, "sleep", "0.05", "click", 5)
+                time.sleep(show)
+                check("scroll", False)
+                pointer(cx, cy)
+                pointer(x, y)
+                time.sleep(show)
+                check("stationary", True)
+                # Drag from the panel's empty inset and release in the
+                # desktop. There must be no need for another mouse motion.
+                px = 8 if edge == "left" else width - 9 if edge == "right" else cx
+                py = height - 9 if edge == "bottom" else cy
+                run("xdotool", "mousemove", "--window", outer, px, py, "sleep", "0.08",
+                    "mousedown", 1, "sleep", "0.06", "mousemove", "--window", outer, cx, cy,
+                    "sleep", "0.06", "mouseup", 1)
+                time.sleep(hide)
+                check("drag-out", False)
+                record(f"{edge} ignores slow glides and scrolling, opens at rest and hides after drag-out")
+
         def task(identity):
             return next(row for row in msg("get_windows") if row["id"] == identity)
 
@@ -249,22 +302,26 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             return json.loads(destination.read_text())
 
         try:
-            for path in (args.bin_dir / "jwm", args.bin_dir / "jwm-tool", args.shell_bin, args.client_bin, bar, second):
-                assert path.is_file() and os.access(path, os.X_OK), f"missing executable: {path}"
+            binaries = {"jwm": args.bin_dir / "jwm", "jwm-tool": args.bin_dir / "jwm-tool",
+                        "host": args.shell_bin, "primary_bar": bar}
+            if not args.hover_only:
+                binaries.update(native_client=args.client_bin, replacement_bar=second)
             versions = {}
-            for role, path in {"jwm": args.bin_dir / "jwm", "jwm-tool": args.bin_dir / "jwm-tool",
-                               "host": args.shell_bin, "native_client": args.client_bin,
-                               "primary_bar": bar, "replacement_bar": second}.items():
+            for role, path in binaries.items():
+                assert path.is_file() and os.access(path, os.X_OK), f"missing executable: {path}"
                 with path.open("rb") as executable:
                     digest = hashlib.sha256()
                     for chunk in iter(lambda: executable.read(1024 * 1024), b""):
                         digest.update(chunk)
                     versions[role] = {"path": str(path.resolve()), "sha256": digest.hexdigest()}
             (evidence / "binaries.sha256.json").write_text(json.dumps(versions, indent=2) + "\n")
-            for name in ("Xvfb", "xdotool", "xmessage", "dbus-run-session"):
+            dependencies = ["Xvfb", "xdotool", "dbus-run-session"]
+            if not args.hover_only:
+                dependencies.append("xmessage")
+            for name in dependencies:
                 assert shutil.which(name), f"missing dependency: {name}"
             (work / "bin" / args.bar).symlink_to(bar)
-            if args.second_bar != args.bar:
+            if not args.hover_only and args.second_bar != args.bar:
                 (work / "bin" / args.second_bar).symlink_to(second)
             env["DISPLAY"] = start_xvfb(spawn, width, height)
             run(args.bin_dir / "jwm", "--backend", args.backend, "--gen-config")
@@ -337,6 +394,12 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 return pixels > 200 and colored > 100
             wait_for(header_painted, "mapped primary frontend paints visible header pixels", timeout=25)
             record("native layer-shell roles and exclusive workspace depths, without duplicate reservations")
+            if args.hover_only:
+                exercise_hover()
+                assert ready()["host"]["pid"] == host_pid
+                result["status"] = "passed"
+                print(json.dumps({"status": result["status"], "evidence": str(evidence)}))
+                return
             rect = controls("left", "workspace", 1)
             pointer(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2, True)
             wait_for(lambda: state()["outputs"][0]["snapshot"]["active_tag"] == 1, "native pointer workspace action")

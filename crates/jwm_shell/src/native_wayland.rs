@@ -44,7 +44,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use xbar_core::{
     BarEdge, BarPlacement, ControlScroll, ScrollDelta, ScrollPhase, ThemeMode, UserAction,
     config::BarConfig,
-    edge_shell::{EdgeReveal, RevealMode, panel_geometry, trigger_geometry},
+    edge_shell::{EdgeReveal, RevealMode, contains_pointer, panel_geometry, trigger_geometry},
     presentation::{NodeId, PointerAction},
 };
 
@@ -446,6 +446,16 @@ struct NativePanel {
     buffer_pressure: bool,
 }
 impl NativePanel {
+    fn contains_pointer(
+        &self,
+        output: xbar_core::MonitorGeometry,
+        scale: f64,
+        position: (f64, f64),
+    ) -> bool {
+        let rect = input_rect(output, self.scene.placement, self.scene.edge, scale);
+        contains_pointer(rect, position.0.floor() as i32, position.1.floor() as i32)
+    }
+
     fn reset_pointer(&mut self, now: Instant) {
         self.scene.pressed = None;
         self.scene.hovered = None;
@@ -664,14 +674,13 @@ impl Host {
         for panel in &self.panels {
             let region = self.compositor.wl_compositor().create_region(qh, ());
             if shown && panel.presented {
-                let p = panel.scene.placement;
-                let (x, y) = content_offset(self.state.output, p, panel.scene.edge);
-                region.add(
-                    (f64::from(x) / self.scale).round() as i32,
-                    (f64::from(y) / self.scale).round() as i32,
-                    (f64::from(p.width) / self.scale).round().max(1.0) as i32,
-                    (f64::from(p.height) / self.scale).round().max(1.0) as i32,
+                let r = input_rect(
+                    self.state.output,
+                    panel.scene.placement,
+                    panel.scene.edge,
+                    self.scale,
                 );
+                region.add(r.x, r.y, r.width as i32, r.height as i32);
             }
             panel.layer.wl_surface().set_input_region(Some(&region));
             region.destroy();
@@ -681,14 +690,13 @@ impl Host {
                 && (config.mode(panel.scene.edge) == RevealMode::Hover
                     || !panel.scene.reveal.visible())
             {
-                let p = panel.scene.sensor_rect;
-                let (x, y) = content_offset(self.state.output, p, panel.scene.edge);
-                sensor.add(
-                    (f64::from(x) / self.scale).round() as i32,
-                    (f64::from(y) / self.scale).round() as i32,
-                    (f64::from(p.width) / self.scale).round().max(1.0) as i32,
-                    (f64::from(p.height) / self.scale).round().max(1.0) as i32,
+                let r = input_rect(
+                    self.state.output,
+                    panel.scene.sensor_rect,
+                    panel.scene.edge,
+                    self.scale,
                 );
+                sensor.add(r.x, r.y, r.width as i32, r.height as i32);
             }
             panel.sensor.wl_surface().set_input_region(Some(&sensor));
             sensor.destroy();
@@ -1189,7 +1197,10 @@ impl Host {
                 .set_keyboard_interactivity(KeyboardInteractivity::None);
             panel.layer.commit();
             if dismiss {
-                panel.scene.reveal.dismiss();
+                panel
+                    .scene
+                    .reveal
+                    .dismiss_with_pointer(panel.pointer_inside || panel.sensor_inside);
             }
             panel.scene.hovered = None;
             panel.scene.pressed = None;
@@ -1249,6 +1260,18 @@ impl Host {
             self.send(Action::Level { audio, percent });
         }
     }
+
+    fn clear_panel_hover(&mut self, index: usize, now: Instant) {
+        let panel = &mut self.panels[index];
+        self.scroll.hover(None, panel.scene.edge, now);
+        panel.pointer_inside = false;
+        panel.pointer_position = None;
+        panel.scene.dock.pointer(None, now);
+        panel.scene.hovered = None;
+        panel.dirty = true;
+        self.set_preview(None);
+    }
+
     fn input(&mut self, event: &PointerEvent) -> Result<()> {
         let Some((index, sensor)) = self.panels.iter().enumerate().find_map(|(index, panel)| {
             if &event.surface == panel.layer.wl_surface() {
@@ -1294,22 +1317,14 @@ impl Host {
                 }
             }
             PointerEventKind::Leave { .. } => {
-                let panel = &mut self.panels[index];
                 if sensor {
-                    panel.sensor_inside = false;
+                    self.panels[index].sensor_inside = false;
                 } else {
-                    self.scroll.hover(None, panel.scene.edge, now);
-                    panel.pointer_inside = false;
-                    panel.pointer_position = None;
-                    panel.scene.dock.pointer(None, now);
-                    panel.scene.hovered = None;
+                    self.clear_panel_hover(index, now);
                 }
+                let panel = &mut self.panels[index];
                 if !panel.sensor_inside && !panel.pointer_inside {
                     panel.scene.reveal.leave(now, &config);
-                }
-                if !sensor {
-                    panel.dirty = true;
-                    self.set_preview(None);
                 }
             }
             PointerEventKind::Motion { .. } if sensor => {
@@ -1320,6 +1335,17 @@ impl Host {
             }
             PointerEventKind::Motion { .. } => {
                 let panel = &mut self.panels[index];
+                // After an implicit grab, motion can resume on the same
+                // surface without an intervening leave/enter pair.
+                if !panel.pointer_inside && !panel.pointer_down {
+                    if !panel.presented
+                        || !panel.contains_pointer(self.state.output, self.scale, event.position)
+                    {
+                        return Ok(());
+                    }
+                    panel.pointer_inside = true;
+                    panel.scene.reveal.enter(now, &config);
+                }
                 panel.pointer_position = Some(position);
                 let preview = panel.update_hover(now);
                 let hovered = panel.scene.hovered.and_then(|i| panel.scene.hits.get(i));
@@ -1332,9 +1358,9 @@ impl Host {
                     self.set_preview(preview);
                 }
             }
-            PointerEventKind::Press { .. } if sensor => {
-                // An implicit grab can keep the pointer on the sensor during
-                // a drag. Only a new entry should start another dwell.
+            PointerEventKind::Press { .. } | PointerEventKind::Axis { .. } if sensor => {
+                // A drag or scroll is not a request to reveal a hidden panel.
+                // Wait for a new crossing, including after inertial scrolling.
                 let reveal = &mut self.panels[index].scene.reveal;
                 if !reveal.presented() {
                     reveal.leave(now, &config);
@@ -1357,15 +1383,32 @@ impl Host {
                     self.slider(&hit, y);
                 }
             }
-            PointerEventKind::Release { button: 0x110, .. } if !sensor => {
+            PointerEventKind::Release { button, .. } if !sensor => {
+                // A secondary release must not end a primary-button drag.
+                if button != 0x110 && self.panels[index].pointer_down {
+                    return Ok(());
+                }
+                // During an implicit grab, the compositor can deliver the
+                // release far outside the panel and defer Leave until motion.
+                if !self.panels[index].contains_pointer(
+                    self.state.output,
+                    self.scale,
+                    event.position,
+                ) {
+                    self.clear_panel_hover(index, now);
+                }
                 let panel = &mut self.panels[index];
-                let hit = panel.scene.pressed.take();
-                panel.pointer_down = false;
-                panel.dirty = true;
+                let hit = if button == 0x110 {
+                    panel.pointer_down = false;
+                    panel.dirty = true;
+                    panel.scene.pressed.take()
+                } else {
+                    None
+                };
                 if interactive && let Some(hit) = hit {
                     if hit.slider.is_some() {
                         self.slider(&hit, y);
-                    } else if hit.contains(x, y) {
+                    } else if panel.pointer_inside && hit.contains(x, y) {
                         if hit.action == Action::KeyboardMode {
                             self.enter_keyboard(index);
                         } else if hit.action == Action::HidePanel {
@@ -1571,6 +1614,23 @@ fn surface_extent(
 /// translation, including reveal motion and the stable full-axis padding.
 fn presented_point(point: (f64, f64), offset: (i32, i32)) -> (f64, f64) {
     (point.0 - f64::from(offset.0), point.1 - f64::from(offset.1))
+}
+
+/// Use the same rounded, surface-local logical bounds for wl_region and
+/// grabbed pointer events. The animation translates the paint, not this region.
+fn input_rect(
+    output: xbar_core::MonitorGeometry,
+    p: BarPlacement,
+    edge: BarEdge,
+    scale: f64,
+) -> BarPlacement {
+    let (x, y) = content_offset(output, p, edge);
+    BarPlacement {
+        x: (f64::from(x) / scale).round() as i32,
+        y: (f64::from(y) / scale).round() as i32,
+        width: (f64::from(p.width) / scale).round().max(1.0) as u32,
+        height: (f64::from(p.height) / scale).round().max(1.0) as u32,
+    }
 }
 
 fn content_offset(
@@ -1926,6 +1986,35 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn grab_release_uses_rounded_logical_input_bounds_with_full_axis_padding() {
+        let output = xbar_core::MonitorGeometry {
+            x: -1280,
+            y: 120,
+            width: 1280,
+            height: 800,
+        };
+        for edge in [BarEdge::Left, BarEdge::Right, BarEdge::Bottom] {
+            let panel = panel_geometry(output, edge, true, 2);
+            for scale in [1.0, 1.25, 2.0] {
+                let r = input_rect(output, panel, edge, scale);
+                assert!(contains_pointer(r, r.x, r.y));
+                let (end_x, end_y) = (r.x + r.width as i32, r.y + r.height as i32);
+                assert!(contains_pointer(r, end_x - 1, end_y - 1));
+                assert!(!contains_pointer(r, end_x, end_y - 1));
+                assert!(!contains_pointer(r, end_x - 1, end_y));
+                // Transparent full-axis padding and the desktop centre are
+                // both outside the panel, even on a negative-origin output.
+                assert!(!contains_pointer(r, 0, 0));
+                assert!(!contains_pointer(
+                    r,
+                    (640.0 / scale) as i32,
+                    (400.0 / scale) as i32
+                ));
+            }
+        }
+    }
+
     #[test]
     fn slide_view_crops_the_scene_without_scaling_or_sampling_past_the_buffer() {
         let output = xbar_core::MonitorGeometry {
