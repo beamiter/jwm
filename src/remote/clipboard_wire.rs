@@ -3,8 +3,9 @@
 //! already published by either endpoint.
 use super::RemoteResult;
 use super::clipboard_policy::{next_content, strictly_narrows, valid_content};
-use super::clipboard_sync::{TRANSFER_CHUNK_BYTES, TransferKind, TransferOp};
+use super::clipboard_sync::{TransferKind, TransferOp, TransferView};
 use super::protocol::MessageKind;
+use std::borrow::Cow;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -187,66 +188,66 @@ impl OutboundGate {
         payload: &[u8],
         content: u8,
     ) -> RemoteResult<Option<Vec<u8>>> {
+        Ok(self
+            .filter_for_write(kind, payload, content)?
+            .map(Cow::into_owned))
+    }
+
+    /// Recheck policy at the writer. Only a replacement record needs
+    /// storage of its own, even when the payload is a full-size chunk.
+    pub(super) fn filter_for_write<'a>(
+        &mut self,
+        kind: MessageKind,
+        payload: &'a [u8],
+        content: u8,
+    ) -> RemoteResult<Option<Cow<'a, [u8]>>> {
         if !valid_content(content) {
             return Err(invalid("invalid effective clipboard policy"));
         }
         if kind == MessageKind::Clipboard {
-            return Ok((content & 1 != 0).then(|| payload.to_vec()));
+            return Ok((content & 1 != 0).then_some(Cow::Borrowed(payload)));
         }
         if kind != MessageKind::ClipboardTransfer {
-            return Ok(Some(payload.to_vec()));
+            return Ok(Some(Cow::Borrowed(payload)));
         }
-        let op = TransferOp::decode(payload)?;
-        let op = match op {
-            TransferOp::Begin { id, kind, .. } => {
+        let replacement = match TransferOp::view(payload)? {
+            TransferView::Control(TransferOp::Begin { id, kind, .. }) => {
                 let bit = match kind {
                     TransferKind::Image => 2,
                     TransferKind::Files => 4,
                 };
                 self.transfer = Some((id, bit));
-                if content & bit == 0 {
-                    TransferOp::Cancel { id }
-                } else {
-                    op
-                }
+                (content & bit == 0).then_some(TransferOp::Cancel { id })
             }
-            TransferOp::Drop { id, .. } => {
+            TransferView::Control(TransferOp::Drop { id, .. }) => {
                 if self.transfer != Some((id, 4)) || content & 4 == 0 {
                     return Ok(None);
                 }
-                op
+                None
             }
-            TransferOp::Data { id, ref bytes } => {
+            TransferView::Data { id, bytes } => {
                 let (_, bit) = self
                     .transfer
                     .filter(|(current, _)| *current == id)
                     .ok_or_else(|| invalid("outbound clipboard data has no matching Begin"))?;
-                if content & bit == 0 {
-                    TransferOp::Skip {
-                        id,
-                        bytes: bytes.len() as u64,
-                    }
-                } else {
-                    op
-                }
+                (content & bit == 0).then_some(TransferOp::Skip {
+                    id,
+                    bytes: bytes.len() as u64,
+                })
             }
-            TransferOp::End { id } => {
+            TransferView::Control(TransferOp::End { id }) => {
                 let (_, bit) = self
                     .transfer
                     .filter(|(current, _)| *current == id)
                     .ok_or_else(|| invalid("outbound clipboard end has no matching Begin"))?;
-                if content & bit == 0 {
-                    TransferOp::Cancel { id }
-                } else {
-                    op
-                }
+                (content & bit == 0).then_some(TransferOp::Cancel { id })
             }
-            TransferOp::Skip { bytes, .. } if bytes == 0 || bytes > TRANSFER_CHUNK_BYTES as u64 => {
-                return Err(invalid("outbound clipboard skip exceeds one chunk"));
-            }
-            _ => op,
+            TransferView::Control(_) => None,
         };
-        Ok(Some(op.encode()))
+        Ok(Some(match replacement {
+            Some(op) => Cow::Owned(op.encode()),
+            None => Cow::Borrowed(payload),
+        }))
     }
 }
 
@@ -493,6 +494,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn writer_borrows_allowed_chunks_but_replaces_revoked_data_and_rejects_bad_lengths() {
+        use super::super::clipboard_sync::TRANSFER_CHUNK_BYTES;
+        let mut gate = OutboundGate::default();
+        let kind = MessageKind::ClipboardTransfer;
+        let begin = TransferOp::Begin {
+            id: 7,
+            kind: TransferKind::Files,
+            length: TRANSFER_CHUNK_BYTES as u64,
+            entries: 1,
+            items: 1,
+        }
+        .encode();
+        let mut data = TransferOp::Data {
+            id: 7,
+            bytes: vec![43; TRANSFER_CHUNK_BYTES],
+        }
+        .encode();
+        assert!(gate.filter_for_write(kind, &data, 7).is_err());
+        gate.filter_for_write(kind, &begin, 7).unwrap();
+        let allowed = gate.filter_for_write(kind, &data, 7).unwrap().unwrap();
+        assert!(matches!(allowed, Cow::Borrowed(bytes) if std::ptr::eq(bytes, data.as_slice())));
+        let blocked = gate.filter_for_write(kind, &data, 3).unwrap().unwrap();
+        assert_eq!(
+            TransferOp::decode(&blocked).unwrap(),
+            TransferOp::Skip {
+                id: 7,
+                bytes: TRANSFER_CHUNK_BYTES as u64
+            }
+        );
+        assert!(gate.filter_for_write(kind, &data[..5], 3).is_err());
+        data.push(0);
+        assert!(gate.filter_for_write(kind, &data, 7).is_err());
     }
 
     #[test]

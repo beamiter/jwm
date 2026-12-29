@@ -682,12 +682,12 @@ impl Sender {
                                 }
                             };
                             let payload = match clipboard_policy {
-                                Some(policy) => clipboard_gate.filter(
+                                Some(policy) => clipboard_gate.filter_for_write(
                                     record.kind,
                                     &record.payload,
                                     policy.load(Ordering::Acquire),
                                 )?,
-                                None => Some(record.payload),
+                                None => Some(record.payload.as_slice().into()),
                             };
                             if let Some(payload) = &payload {
                                 let write_started = timing.as_ref().map(|_| Instant::now());

@@ -360,6 +360,13 @@ pub enum TransferOp {
     },
 }
 
+/// The final writer inspects the record without copying the data.
+/// Only the receive queue needs to take ownership of the chunk.
+pub(super) enum TransferView<'a> {
+    Data { id: u32, bytes: &'a [u8] },
+    Control(TransferOp),
+}
+
 impl TransferOp {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -416,6 +423,16 @@ impl TransferOp {
     }
 
     pub fn decode(payload: &[u8]) -> RemoteResult<Self> {
+        Ok(match Self::view(payload)? {
+            TransferView::Control(op) => op,
+            TransferView::Data { id, bytes } => Self::Data {
+                id,
+                bytes: bytes.to_vec(),
+            },
+        })
+    }
+
+    pub(super) fn view(payload: &[u8]) -> RemoteResult<TransferView<'_>> {
         if payload.len() < 5 {
             return Err(invalid_data("clipboard transfer record is too short").into());
         }
@@ -433,7 +450,7 @@ impl TransferOp {
                 ))
             }
         };
-        Ok(match payload[0] {
+        let control = match payload[0] {
             OP_DROP => {
                 let destination = match body {
                     [1, x0, x1, y0, y1, tail @ ..] if tail.len() == 8 => {
@@ -475,10 +492,7 @@ impl TransferOp {
                 if body.is_empty() {
                     return Err(invalid_data("clipboard transfer chunk is empty").into());
                 }
-                Self::Data {
-                    id,
-                    bytes: body.to_vec(),
-                }
+                return Ok(TransferView::Data { id, bytes: body });
             }
             OP_END => {
                 exact(0)?;
@@ -508,7 +522,8 @@ impl TransferOp {
                 Self::Refuse { id }
             }
             _ => return Err(invalid_data("unknown clipboard transfer operation").into()),
-        })
+        };
+        Ok(TransferView::Control(control))
     }
 }
 

@@ -7865,9 +7865,9 @@ fn forward_clipboard_with_policy<W: std::io::Write + SetWriteTimeout>(
             // Check after obtaining actual writer ownership. Bytes already in a
             // native write precede this stream's restriction acknowledgement.
             let payload = if let Some(control) = control {
-                gate.filter(record.kind, &record.payload, control.policy().content())?
+                gate.filter_for_write(record.kind, &record.payload, control.policy().content())?
             } else {
-                Some(record.payload.clone())
+                Some(record.payload.as_slice().into())
             };
             if record.kind == MessageKind::ClipboardRestricted {
                 let restriction = ClipboardRestriction::decode(&record.payload)?;

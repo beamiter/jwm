@@ -2926,6 +2926,11 @@ for cancelled transfers release session credit without training the new
 transfer. The session limit remains 1 MiB of unacknowledged data. A peer
 that overruns this limit ends the session.
 
+Both endpoints recheck the current sharing permissions immediately before
+writing each queued record. An allowed file or image chunk uses its existing
+buffer. If permission has been withdrawn, only the omitted byte count goes
+over the wire for that chunk so the peer can return transfer credit.
+
 When startup ACKs arrive together on a high-latency link, the sender
 first doubles the window. A full refill taking between one and roughly
 1.25 round trips can then allow fourfold growth if the baseline is at
