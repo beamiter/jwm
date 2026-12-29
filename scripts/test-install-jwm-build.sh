@@ -497,7 +497,7 @@ done
 
 # A Files update must work from outside the repo, even when the configured
 # bar or the separate native Video stack is unavailable.
-check_files_only() (
+check_files_only_case() {
     local scenario=$1 mode=$2 target=$3 expected=$4 status=0
     local resolved=$target
     [[ $resolved == /* ]] || resolved="$REPO/$target"
@@ -537,7 +537,9 @@ EOF
     else
         [[ ! -e system.log ]] || fail 'Files update started replacing binaries before the build and payload checks passed'
     fi
-)
+}
+# Each case changes cwd and exported fixture variables; keep them isolated.
+check_files_only() ( check_files_only_case "$@" )
 check_files_only success release 'Files only target' 0
 check_files_only video-deps-failure debug "$TEST_ROOT/absolute Files only" 0
 check_files_only files-deps-failure debug 'Files missing GTK only' 1

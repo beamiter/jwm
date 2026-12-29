@@ -848,14 +848,16 @@ fn load(
 }
 
 fn wave_peaks(bytes: &[u8]) -> Vec<f64> {
-    let samples = bytes.len() / 2;
+    // Ignore an incomplete trailing PCM sample, as before.
+    let (words, _) = bytes.as_chunks::<2>();
+    let samples = words.len();
     if samples == 0 {
         return vec![];
     }
     let count = samples.min(96);
     let mut peaks = vec![0_f64; count];
-    for (index, sample) in bytes.chunks_exact(2).enumerate() {
-        let value = f64::from(i16::from_le_bytes([sample[0], sample[1]])).abs() / 32768.;
+    for (index, &sample) in words.iter().enumerate() {
+        let value = f64::from(i16::from_le_bytes(sample)).abs() / 32768.;
         let bin = index * count / samples;
         peaks[bin] = peaks[bin].max(value);
     }
@@ -921,6 +923,10 @@ mod tests {
         long[1998..].copy_from_slice(&i16::MIN.to_le_bytes());
         assert_eq!(wave_peaks(&long).last(), Some(&1.));
         assert!(wave_peaks(&[]).is_empty());
+        assert!(wave_peaks(&[0xff]).is_empty());
+        let mut odd = bytes.clone();
+        odd.push(0xff);
+        assert_eq!(wave_peaks(&odd), wave_peaks(&bytes));
     }
 
     #[test]
