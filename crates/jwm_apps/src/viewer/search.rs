@@ -1,7 +1,9 @@
 //! One latest-query worker per open photo search, with a versioned session cache.
 use super::{metadata::ReadSlot, open_image_file, verify_image_source, worker};
 use crate::editor::Editor;
-use jwm_content_core::{ByteCache, FileVersion};
+use jwm_content_core::FileVersion;
+mod cache;
+use cache::IndexedByteCache;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use std::{
     borrow::Cow,
@@ -125,22 +127,24 @@ impl Fields {
     }
 }
 
-pub(super) struct Cache(Mutex<ByteCache<(FileVersion, Arc<Fields>)>>);
+pub(super) struct Cache(Mutex<IndexedByteCache<FileVersion, Arc<Fields>>>);
 
 impl Cache {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(ByteCache::new(4 * 1024 * 1024, 4096))))
+        Arc::new(Self(Mutex::new(IndexedByteCache::new(
+            4 * 1024 * 1024,
+            4096,
+        ))))
     }
 
     fn get(&self, version: FileVersion) -> Option<Arc<Fields>> {
         let mut cache = self.0.lock().ok()?;
-        let index = cache.iter().position(|(stamp, _)| *stamp == version)?;
-        cache.touch(index).map(|(_, fields)| Arc::clone(fields))
+        cache.get(version).cloned()
     }
 
     fn put(&self, version: FileVersion, fields: &Arc<Fields>) {
         if let Ok(mut cache) = self.0.lock() {
-            cache.insert((version, Arc::clone(fields)), fields.bytes());
+            cache.insert(version, Arc::clone(fields), fields.bytes());
         }
     }
 }
@@ -504,6 +508,73 @@ mod tests {
         }
         assert!(matches!(ui_name(Path::new("plain.png")), Cow::Borrowed(_)));
         assert!(matches!(folded_name("plain.png"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn mixed_previous_queries_preserve_order_and_versioned_hits() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-photo-search-mixed-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = Cache::new();
+        let mut paths = Vec::new();
+        let mut versions = Vec::new();
+        for index in 0usize..128 {
+            let path = dir.join(format!(
+                "{}-{index:03}.png",
+                if index.is_multiple_of(3) {
+                    "take"
+                } else {
+                    "other"
+                }
+            ));
+            image::RgbImage::new(2, 2).save(&path).unwrap();
+            let version = open_image_file(&path).unwrap().1;
+            cache.put(
+                version,
+                &Arc::new(Fields {
+                    camera: "fixture orchid".into(),
+                    lens: String::new(),
+                    date: String::new(),
+                    gps: String::new(),
+                    icc: String::new(),
+                    summary: format!("Fixture {index}"),
+                }),
+            );
+            paths.push(path);
+            versions.push(version);
+        }
+        let subset = run(&paths, &cache, "name:take camera:orchid");
+        assert_eq!((subset.matches, subset.cache_hits), (43, 43));
+        assert!(
+            subset
+                .rows
+                .iter()
+                .map(|row| row.index)
+                .eq((0..128).step_by(3))
+        );
+        let full = run(&paths, &cache, "camera:orchid");
+        assert_eq!((full.matches, full.cache_hits), (128, 128));
+        assert!(
+            full.rows
+                .iter()
+                .map(|row| row.version)
+                .eq(versions.iter().copied())
+        );
+        assert!(full.rows.iter().map(|row| row.index).eq(0..128));
+        let replacement = dir.join("replacement.png");
+        image::RgbImage::new(4, 4).save(&replacement).unwrap();
+        std::fs::rename(&replacement, &paths[51]).unwrap();
+        let later = run(&paths, &cache, "camera:orchid");
+        assert_eq!((later.matches, later.cache_hits), (127, 127));
+        assert!(
+            later
+                .rows
+                .iter()
+                .map(|row| row.index)
+                .eq((0..128).filter(|index| *index != 51))
+        );
+        assert!(!later.rows.iter().any(|row| row.version == versions[51]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
