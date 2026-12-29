@@ -17,16 +17,18 @@ const WINDOW_LIMIT_REACHED: glib::ExitCode = glib::ExitCode::new(4);
 const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
 const DIFFERENT_KNOWLEDGE_PROFILE: glib::ExitCode = glib::ExitCode::new(6);
 const ANCHOR_REQUEST_CONFLICT: glib::ExitCode = glib::ExitCode::new(7);
-// Avoid forwarding a new launch to a pre-upgrade primary that still
-// extracts an oversized tree before checking its traversal budget.
-const KNOWLEDGE_VERB: &str = "--knowledge-browse";
+// Use new verbs so a primary left running during an upgrade cannot
+// mistake a browse-only launch for an instruction to add a source.
+const KNOWLEDGE_BROWSE_V2: &str = "--knowledge-browse-v2";
+const KNOWLEDGE_ATTACH_V2: &str = "--knowledge-attach-v2";
 const ANCHOR_PROTOCOL: &str = "1";
 const RECENT_ANCHOR_REQUESTS: usize = 128;
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
     Knowledge {
-        path: &'a Path,
+        path: Option<&'a Path>,
+        explicit_source: bool,
         profile: (u64, u64),
     },
     Reveal(&'a Path),
@@ -62,8 +64,11 @@ impl LaunchLocation {
         match self {
             Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
             Self::Knowledge(path) => {
+                let browse_only = path.is_none();
                 let mut tabs = crate::Tabs::new(path.unwrap_or_else(|| home.to_path_buf()));
-                tabs.active_mut().knowledge.active = true;
+                let knowledge = &mut tabs.active_mut().knowledge;
+                knowledge.active = true;
+                knowledge.browse_only_home = browse_only.then(|| home.to_path_buf());
                 crate::open_window_with_tabs(app, tabs, home, special, copy_buffer, None);
             }
             Self::Reveal(path) => {
@@ -90,7 +95,9 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
         }
         [verb, path, device, inode, _, _, _]
-            if (verb == KNOWLEDGE_VERB
+            if (verb == KNOWLEDGE_BROWSE_V2
+                || verb == KNOWLEDGE_ATTACH_V2
+                || verb == "--knowledge-browse"
                 || verb == "--knowledge-attach"
                 || verb == "--knowledge-preview"
                 || verb == "--knowledge")
@@ -98,7 +105,8 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
         {
             Some((
                 LaunchRequest::Knowledge {
-                    path: Path::new(path),
+                    path: (verb != KNOWLEDGE_BROWSE_V2).then(|| Path::new(path)),
+                    explicit_source: verb == KNOWLEDGE_ATTACH_V2 || verb == "--knowledge-attach",
                     profile: (
                         device.to_str()?.parse().ok()?,
                         inode.to_str()?.parse().ok()?,
@@ -232,7 +240,12 @@ pub(super) fn run(
                     return glib::ExitCode::FAILURE;
                 };
                 args.extend([
-                    KNOWLEDGE_VERB.into(),
+                    if path.is_some() {
+                        KNOWLEDGE_ATTACH_V2
+                    } else {
+                        KNOWLEDGE_BROWSE_V2
+                    }
+                    .into(),
                     path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),
                     device.to_string().into(),
                     inode.to_string().into(),
@@ -303,6 +316,13 @@ pub(super) fn run(
     result
 }
 
+fn knowledge_source(path: Option<&Path>, explicit_source: bool, home: &Path) -> Option<PathBuf> {
+    // Legacy normal launchers sent HOME for both a bare entry and an
+    // explicit HOME request. Ambiguity must not enroll the whole directory.
+    path.filter(|path| explicit_source || *path != home)
+        .map(Path::to_path_buf)
+}
+
 fn knowledge_profile() -> Option<(u64, u64)> {
     match Store::profile_witness_from_environment() {
         Ok(profile) => Some(profile),
@@ -356,19 +376,19 @@ fn run_on_display(
                 }
                 crate::open_window(app, path, &home, &special, &copy_buffer);
             }
-            LaunchRequest::Knowledge { path, profile } => {
+            LaunchRequest::Knowledge {
+                path,
+                explicit_source,
+                profile,
+            } => {
                 if Store::profile_witness_from_environment().ok() != Some(profile) {
                     return DIFFERENT_KNOWLEDGE_PROFILE;
                 }
                 if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
                     return WINDOW_LIMIT_REACHED;
                 }
-                LaunchLocation::Knowledge(Some(path.to_path_buf())).open(
-                    app,
-                    &home,
-                    &special,
-                    &copy_buffer,
-                );
+                let source = knowledge_source(path, explicit_source, &home);
+                LaunchLocation::Knowledge(source).open(app, &home, &special, &copy_buffer);
             }
             LaunchRequest::Reveal(path) => return reveal(app, path, &home, &special, &copy_buffer),
             LaunchRequest::Remote(location) => {
@@ -489,7 +509,8 @@ mod tests {
         ];
         let (
             LaunchRequest::Knowledge {
-                path: native,
+                path: Some(native),
+                explicit_source: false,
                 profile,
             },
             scope,
@@ -500,13 +521,39 @@ mod tests {
         assert_eq!(native, path);
         assert_eq!(profile, (17, 63));
         assert_eq!(scope, &arguments[4..]);
-        for verb in ["--knowledge-preview", "--knowledge-attach", KNOWLEDGE_VERB] {
+        for (verb, explicit) in [
+            ("--knowledge-preview", false),
+            ("--knowledge-browse", false),
+            ("--knowledge-attach", true),
+            (KNOWLEDGE_ATTACH_V2, true),
+            (KNOWLEDGE_BROWSE_V2, false),
+        ] {
             arguments[0] = verb.into();
-            assert!(matches!(
-                request(&arguments),
-                Some((LaunchRequest::Knowledge { path: native, profile: (17, 63) }, scope))
-                    if native == path && scope == &arguments[4..]
-            ));
+            let Some((
+                LaunchRequest::Knowledge {
+                    path: native,
+                    explicit_source,
+                    profile: (17, 63),
+                },
+                scope,
+            )) = request(&arguments)
+            else {
+                panic!("expected a scoped Knowledge launch for {verb}");
+            };
+            assert_eq!(scope, &arguments[4..]);
+            assert_eq!(explicit_source, explicit);
+            assert_eq!(
+                native,
+                (verb != KNOWLEDGE_BROWSE_V2).then_some(path.as_path())
+            );
+            assert_eq!(
+                knowledge_source(native, explicit_source, &path).as_deref(),
+                explicit.then_some(path.as_path())
+            );
+            assert_eq!(
+                knowledge_source(native, explicit_source, cwd).as_deref(),
+                native
+            );
         }
         arguments[1] = relative;
         assert!(request(&arguments).is_none());
