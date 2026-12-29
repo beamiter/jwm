@@ -73,6 +73,11 @@ jobs:
             2>&1 | tee artifacts/notes-sync-triad/real-ssh.log
           test "$(grep -c '^PASS real SSH held pair refused reverse and overlapping transfers; all replica locks released$' artifacts/notes-sync-triad/real-ssh.log)" = 2
           grep -Fx 'PASS real SSH triad two lock orders, eight Busy refusals, cancellation and exact single-note retry' artifacts/notes-sync-triad/real-ssh.log
+          for order in false true; do
+            for gate in 4 5 6; do
+              grep -Fx "PASS real SSH peer command loss $order disconnect-$gate; exact publication boundary and reusable locks" artifacts/notes-sync-triad/real-ssh.log
+            done
+          done
       - name: Exercise actual Notes palette, review, confirmation and late close
         timeout-minutes: 5
         run: |

@@ -176,6 +176,9 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
             "no-poll",
             "swap-pair",
             "release-error",
+            "disconnect-4",
+            "disconnect-5",
+            "disconnect-6",
         ] {
             let case = dir.join(format!("{reverse}-{mode}"));
             let local = case.join("local");
@@ -199,7 +202,23 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
             // Paths are generated locally; quote apostrophes in the built helper.
             let quoted =
                 |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
-            fs::write(&wrapper,format!("#!/bin/sh\n{} \"$@\"\nr=$?\nif [ \"$r\" -eq 0 ] && [ -f {} ]; then exit 9; fi\nexit \"$r\"\n",quoted(Path::new(HELPER)),quoted(&marker))).unwrap();
+            let peer_pid = case.join("peer_pid");
+            if mode.starts_with("disconnect-") {
+                // The fixture records only its own command PID, then execs
+                // the actual helper in that same SSH session. Preview also
+                // uses the wrapper; remove that registration before pulling.
+                fs::write(
+                    &wrapper,
+                    format!(
+                        "#!/bin/sh\nprintf '%s\\n' \"$$\" > {}\nexec {} \"$@\"\n",
+                        quoted(&peer_pid),
+                        quoted(Path::new(HELPER))
+                    ),
+                )
+                .unwrap();
+            } else {
+                fs::write(&wrapper,format!("#!/bin/sh\n{} \"$@\"\nr=$?\nif [ \"$r\" -eq 0 ] && [ -f {} ]; then exit 9; fi\nexit \"$r\"\n",quoted(Path::new(HELPER)),quoted(&marker))).unwrap();
+            }
             fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
             let meta = fs::metadata(&peer).unwrap();
             let hex = |id: &[u8]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -222,6 +241,9 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
                 .unwrap();
             let selection = offers.select(index).unwrap();
             drop(offers);
+            if mode.starts_with("disconnect-") {
+                fs::remove_file(&peer_pid).unwrap();
+            }
             if mode == "swap-pair" {
                 let bytes = fs::read(&pair).unwrap();
                 let replacement = pair.with_extension("new");
@@ -246,6 +268,22 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
                     assert_eq!(selected.root(), local);
                     assert_eq!(selected.offer().path, "研究.md");
                     if mode
+                        .strip_prefix("disconnect-")
+                        .is_some_and(|n| n.parse::<usize>().unwrap() == checks)
+                    {
+                        // Terminate only the helper in this test-owned SSH
+                        // command. Observe actual remote lock release, not
+                        // a simulated transport error. Before the final
+                        // remote V proof no destination may be published.
+                        assert!(!local.join("研究.md").exists());
+                        stop_fixture_helper(&peer_pid, &peer);
+                        await_release(&peer);
+                        assert!(matches!(
+                            jwm_knowledge::notes_sync::ReplicaLock::try_acquire(&pinned),
+                            Err(jwm_knowledge::notes_sync::ReplicaLockError::Busy)
+                        ));
+                    }
+                    if mode
                         .strip_prefix("deny-")
                         .is_some_and(|n| n.parse::<usize>().unwrap() == checks)
                     {
@@ -258,7 +296,7 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
             }
             eprintln!("{reverse} {mode}: checks={checks} {:?}", job.completion());
             match mode {
-                "success" | "release-error" => {
+                "success" | "release-error" | "disconnect-6" => {
                     assert!(
                         matches!(job.completion(),Some(DesktopPullCompletion::Finished(Ok(r))) if r.outcome==NewNoteOutcome::Published && r.release.is_ok()==(mode=="success"))
                     );
@@ -272,6 +310,9 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
                     ));
                     assert!(!local.join("研究.md").exists());
                     if let Some(n) = mode.strip_prefix("deny-") {
+                        assert_eq!(checks, n.parse::<usize>().unwrap());
+                    }
+                    if let Some(n) = mode.strip_prefix("disconnect-") {
                         assert_eq!(checks, n.parse::<usize>().unwrap());
                     }
                     if mode == "cancel-before" || mode == "no-poll" {
@@ -288,9 +329,88 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
                 assert_eq!(fs::read(root.join(".jwm-notes-replica")).unwrap(), *id);
                 reacquire(root);
             }
+            if mode.starts_with("disconnect-") {
+                use jwm_knowledge::notes_sync::NewNoteError;
+                match (mode, job.completion()) {
+                    (
+                        "disconnect-4",
+                        Some(DesktopPullCompletion::Finished(Err(DesktopPullError::Transfer(
+                            SelectedPullError::Transport(error),
+                        )))),
+                    ) => {
+                        assert!(peer_command_lost(error));
+                    }
+                    (
+                        "disconnect-5",
+                        Some(DesktopPullCompletion::Finished(Err(DesktopPullError::Transfer(
+                            SelectedPullError::Import(NewNoteError::BeforePublication(error)),
+                        )))),
+                    ) => {
+                        assert_eq!(error.kind(), io::ErrorKind::Other);
+                        assert!(
+                            error
+                                .to_string()
+                                .starts_with("source revalidation: Io(Peer, ")
+                        );
+                        assert!(
+                            error.to_string().contains("BrokenPipe")
+                                || error.to_string().contains("UnexpectedEof")
+                                || error.to_string().contains("ConnectionReset")
+                        );
+                    }
+                    ("disconnect-6", Some(DesktopPullCompletion::Finished(Ok(result)))) => {
+                        assert!(peer_command_lost(result.release.as_ref().unwrap_err()));
+                    }
+                    _ => panic!(
+                        "unexpected disconnect observation: {mode} {:?}",
+                        job.completion()
+                    ),
+                }
+                // The final-gate case may have published the verified
+                // snapshot despite loss of release confirmation; no retry.
+                eprintln!(
+                    "PASS real SSH peer command loss {reverse} {mode}; exact publication boundary and reusable locks"
+                );
+            }
         }
     }
     overlapping_pair_transfers(dir, &home, user, port);
+}
+
+fn peer_command_lost(error: &PairPreviewError) -> bool {
+    matches!(
+        error,
+        PairPreviewError::Io(
+            Side::Peer,
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+        )
+    )
+}
+
+// The PID file is private to this case, written by the wrapper before exec.
+// Verify the executable and exact notebook argument before terminating it;
+// never search for or signal unrelated SSH or helper processes.
+fn stop_fixture_helper(registration: &Path, peer: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let pid: u32 = fs::read_to_string(registration)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1 && pid <= i32::MAX as u32);
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    assert_eq!(
+        fs::read_link(process.join("exe")).unwrap(),
+        fs::canonicalize(HELPER).unwrap()
+    );
+    let args = fs::read(process.join("cmdline")).unwrap();
+    assert!(
+        args.split(|&byte| byte == 0)
+            .any(|arg| arg == peer.as_os_str().as_bytes())
+    );
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
 }
 
 // Unlike the immediate-success check above, the losing SSH process can

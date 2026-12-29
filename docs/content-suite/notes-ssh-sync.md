@@ -353,6 +353,18 @@ The original local root/identity is reauthorized by the import primitive.
 A normal local lock release explicitly unlocks the owned description even
 if a concurrent fork temporarily inherited it.
 
+The private real-OpenSSH worker test also terminates only its own remote
+helper command at three eligibility checkpoints in both replica-ID orders:
+after the locked manifest and before requesting the body, after staging and
+before the final source witness, and after the final source witness but
+before local publication. The first two must refuse publication. In the
+last case the already-witnessed immutable snapshot may be published locally
+with failed release confirmation; the remote lock is no longer held and no
+cross-host atomicity is implied. All original files and replica identities
+remain unchanged and both locks must be reusable. This is controlled
+helper-command loss over a private loopback SSH connection, not physical
+network interruption or an independent-host test.
+
 The operation's observation (`Published` or `AlreadyMatching`) and the
 remote release acknowledgement are distinct. An EOF/exit failure after
 publication must not erase the observed publication. Publication uncertainty
