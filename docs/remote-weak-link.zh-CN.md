@@ -1,8 +1,8 @@
 # 在本机复测 JWM 远控弱网表现
 
 测试在两个临时 Xvfb 显示器之间运行真实的 `jwm-remote host` 和
-`jwm-remote connect`，只监听本机回环地址。脚本使用临时密钥、临时用户目录、
-合成画面和测试文本，不会读取日常桌面或系统剪贴板。
+`jwm-remote connect`。默认使用本机回环代理，指定丢包率后改用独立网络命名空间。
+脚本使用临时密钥、临时用户目录、合成画面和测试数据，不会读取日常桌面或系统剪贴板。
 
 ## 运行
 
@@ -38,6 +38,32 @@ python3 -B scripts/test-remote-weak-link.py target/debug/jwm-remote \
 每组复制该文件 50 ms 后开始连续复制文本。它检查最后一次复制能否送达。
 完整文件校验、取消和断线清理另用 `scripts/test-remote-managed-clipboard.py` 验证。
 
+## 同时测丢包、滚动和文件完整性
+
+Linux 上还需要允许 `unshare -Urn` 创建用户和网络命名空间，并提供 `ip` 命令
+和可访问的 `/dev/net/tun`。脚本在新命名空间内创建 TUN 接口，使用
+`192.0.2.1` 和 `192.0.2.2` 建立单条 TCP 连接。不会修改宿主机的路由或网卡。
+缺少运行条件时会报错，省略 `--loss-percent` 可单独测回环代理。
+
+```bash
+python3 -B scripts/test-remote-packet-link.py
+python3 -B scripts/test-remote-weak-link.py target/debug/jwm-remote \
+  --file-mib 8 --file-from-host --rtt 240 --kbit 8000 --rows 80 \
+  --warmup 2 --seconds 16 --loss-percent 0.1 --seed 33
+```
+
+- `--loss-percent 0.1` 表示按 0.1% 的概率丢弃 TCP 数据包。握手、纯 ACK、
+  FIN 和 RST 不参与随机丢包。两个方向独立限速并计入包头，丢弃的包也占用带宽。
+  用 `--loss-percent 0` 在同一 TUN 环境做无损对照。
+- `--seed` 固定双向随机序列。分包和调度会影响实际包数，每轮都应检查
+  `link.client_to_server.dropped`、`link.server_to_client.dropped` 和内核统计的
+  `link.retransmitted`。重传次数可以与丢包数不同。
+- `--file-mib` 生成 1 到 128 MiB 可复现的测试数据，不能与 `--bursts` 同用。
+  默认从查看器向主机发送，加 `--file-from-host` 可让文件和画面共用下行带宽。
+  脚本检查接收端的暂存路径及 SHA-256，一致后才算成功。`clipboard.elapsed_ms`
+  计到接收端能读出文件 URI，不含校验时间。若 `ready_during_motion` 为假，
+  文件在滚动停止后才就绪。大文件或低速链路可调大 `--seconds`，保证覆盖整个传输。
+
 ## 读数
 
 源端以 30 FPS 更新 640×360 画面，将滚动文字、序号和反码一起复制到根窗口。
@@ -57,6 +83,7 @@ python3 -B scripts/test-remote-weak-link.py target/debug/jwm-remote \
   xclip 的启动与轮询开销。`verified_during_motion` 为假表示该组验证
   延续到了滚动结束后。双端同时复制仍可能交叉覆盖，这个测试只验证交替复制。
 
-此方法覆盖受限带宽、固定延迟和应用层排队。它不能模拟无线丢包、TCP 拥塞窗口
-在真实网络中的变化、GPU 扫描输出或物理输入设备延迟。原生 Wayland 和双机体验
+回环代理覆盖受限带宽、固定延迟和应用层排队。TUN 模式额外覆盖随机数据包丢失
+及内核 TCP 重传。两者都无法复现真实无线环境中的突发干扰、GPU 扫描输出或
+物理输入设备延迟。原生 Wayland 和双机体验
 需分别验证，参见[远控工作负载基准](remote-workload-benchmark.md)。

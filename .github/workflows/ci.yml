@@ -246,6 +246,7 @@ jobs:
           run_step python3 scripts/test-collector.py
           run_step python3 scripts/test-installer-config.py
           run_step python3 scripts/test-remote-fault-proxy.py
+          run_step python3 scripts/test-remote-packet-link.py
           run_step python3 scripts/test-remote-benchmark-metadata.py
           run_step python3 scripts/test-install-config-update.py
           run_step python3 scripts/test-compositor-init-lifecycle.py
