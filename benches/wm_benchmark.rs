@@ -864,6 +864,8 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("localized", "文本编辑器"),
         ("arithmetic", "(1.5e2 + .5) / 2"),
         ("ime", "＝（１２＋３）×２"),
+        ("radix", "base: 0xFFFF_FFFF_FFFF_FFFF to dec"),
+        ("radix_ime", "进制：２５５转十六进制"),
         ("units", "90 km/h to m/s"),
         ("mixed", "5 ft 10 in to cm"),
         ("unit_sum", "1h30min + 45min to min"),
@@ -890,6 +892,7 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("weekdays", "date: weekdays start of month to end of month"),
         ("month_weekday", "date: last Fri of month 2024-02-14"),
         ("month_workday", "date: 3rd weekday of month 2024-06-15"),
+        ("relative_period", "date: end of next month 2024-01-31"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }
@@ -990,6 +993,12 @@ fn benchmark_clipboard(c: &mut Criterion) {
         }
         measure_edits(case, &history, query);
     }
+    let mut history = ClipboardHistory::new();
+    let tail = "x".repeat(64 * 1024);
+    for i in 0..MAX_ENTRIES {
+        assert!(history.record(&format!(r#"["project {i}","{tail}"]"#), 0));
+    }
+    measure_edits("cached JSON arrays", &history, "is:array ");
     group.finish();
 }
 

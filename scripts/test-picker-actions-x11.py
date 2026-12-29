@@ -226,6 +226,9 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("avg(10,20,30) min to s", "1200"),
         ("sum(1e16,1,-1e16)", "1"),
         ("15% off (200+40)", "204"),
+        ("base: 0o755 to dec", "493"),
+        ("base: 9007199254740993 to hex", "0x20000000000001"),
+        ("base: 0xffff_ffff_ffff_ffff to bin", "0b" + "1" * 64),
         ("25% of 2 h to min", "30"),
         ("1h30min + 45min to min", "135"),
         ("1 GiB - 256 MiB to MiB", "768"),
@@ -267,6 +270,7 @@ mv "$HOME/args.tmp" "$HOME/args"
         "=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)",
         "=9e307 kg - 9e307 kg to lb",
         "=1h - 2m to min", "=1h + 2 to min", "=25 C + 1 C to F",
+        "base: 0b102 to dec", "base: 18446744073709551616 to hex",
         "=15% of", "=101% off 20", "=pct(1,0)", "=change(0,2)",
         "=1 GB at 0 Mbps to s", "=1e-325 GB at 1 Mbps to s",
         "=1 km at 0 mph to min", "=1 km over 0s to mph", "=1 MB at 3 m/s to s",
@@ -318,6 +322,20 @@ mv "$HOME/args.tmp" "$HOME/args"
         assert panel() == "clipboard_picker" and selection_owned(previous)
         key("Return")
         wait(lambda: not panel() and selection_owned(expected), f"copy format {chord}")
+        previous = expected
+
+    # Retrieve the F6 result despite two newer copies containing the same
+    # word. The trailing comma disqualifies the newest array.
+    array = previous
+    obj = '{ "Sheet6": [1, 2] }'
+    for entry in (obj, '["Sheet6",]'):
+        FIXTURE.command(ipc, "clipboard_record", {"text": entry})
+    for query, expected in [("is:object Sheet6", obj), ("is:array Sheet6", array)]:
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "reopen JSON history")
+        type_text(query)
+        key("Return")
+        wait(lambda: not panel() and selection_owned(expected), query)
         previous = expected
 
     # Read the selection byte for byte, including CRLF and the absence

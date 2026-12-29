@@ -231,6 +231,8 @@ def run_case(binary, backend, work, children):
         ('/tag:current -is:focused title:"Sales Report"', "personal"),
         ('/is:sameapp -is:focused title:"Sales Report"', "workbox"),
         ("/is:sameapp instance:personal", "personal"),
+        ('/tag:focused -is:focused title:"Sales Report"', "workbox"),
+        ("/tag:focused instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -659,7 +661,7 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "launcher", "date calculator")
     for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon",
                     "5th Fri of month 2024-02-14", "23rd workday of month 2024-02-14",
-                    "weekdays today", "weekdays today to"):
+                    "start of nex month 2024-01-31", "weekdays today", "weekdays today to"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
         xdo("key", "Return")
@@ -685,6 +687,8 @@ def run_case(binary, backend, work, children):
         ("last Fri of month 2024-02-14", "2024-02-23"),
         ("3rd weekday of month 2024-06-15", "2024-06-05"),
         ("last workday of month 2024-03-01", "2024-03-29"),
+        ("end of next month 2024-01-31", "2024-02-29"),
+        ("start of last quarter 2024-01-15", "2023-10-01"),
         ("start of week to end of week", "6"),
         ("weekdays start of week to end of week", "4"),
         ("weekdays 2024-03-01 to 2024-03-03", "0"),
