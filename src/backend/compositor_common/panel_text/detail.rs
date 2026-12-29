@@ -6,8 +6,8 @@ use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
 #[cfg(test)]
 use crate::backend::api::ColorFormat;
 use crate::backend::api::{
-    ClipboardAction, ClipboardSeparator, MoveDirection, SystemUiButton, SystemUiButtonState,
-    SystemUiPicker,
+    ClipboardAction, ClipboardPreview, ClipboardSeparator, MoveDirection, SystemUiButton,
+    SystemUiButtonState, SystemUiPicker,
 };
 use panel::{Control, ControlStyle, Rect, Size};
 use ui_theme::UiPalette;
@@ -182,13 +182,30 @@ pub(super) fn answer(
 }
 
 /// Share the same gaps and label centres between the texture and hit map.
-fn action_strip<const N: usize>([left, top, width, height]: Rect) -> [Rect; N] {
-    let step = (width + 6.) / N as f32;
-    std::array::from_fn(|i| {
-        let x = (step * i as f32).round();
-        let end = (step * (i + 1) as f32).round();
-        [left + x, top, end - x - 6., height]
-    })
+fn action_cell([left, top, width, height]: Rect, count: usize, i: usize) -> Rect {
+    let step = (width + 6.) / count as f32;
+    let x = (step * i as f32).round();
+    let end = (step * (i + 1) as f32).round();
+    [left + x, top, end - x - 6., height]
+}
+
+fn action_strip<const N: usize>(strip: Rect) -> [Rect; N] {
+    std::array::from_fn(|i| action_cell(strip, N, i))
+}
+
+// When a JSON copy also offers Unique lines, keep F3 beside F4/F5.
+// Both painting and hit testing skip unavailable actions in the same order.
+fn json_strip(
+    preview: &ClipboardPreview,
+    strip: Rect,
+) -> impl Iterator<Item = (usize, ClipboardAction, Rect)> {
+    let slots = [2, 3, 4].map(|i| preview.action(i).map(|action| (i, action)));
+    let count = slots.iter().flatten().count();
+    slots
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(move |(i, (slot, action))| (slot, action, action_cell(strip, count, i)))
 }
 
 // A partial set of F-key labels looks like the other keys are reserved.
@@ -287,7 +304,13 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         header.put(caption, right, height * 0.5);
         slots[0] = header.image;
         let row_h = (small * 2.15).round().max(height + 6.);
-        for (i, slot) in preview.actions.iter().enumerate() {
+        let json = preview.json.contains(&true);
+        let rows = if json {
+            &preview.actions[..2]
+        } else {
+            &preview.actions[..]
+        };
+        for (i, slot) in rows.iter().enumerate() {
             let Some((action, text)) = slot else { continue };
             let Some(mut row) = super::surface::Surface::new(width, row_h, desc, scale) else {
                 return Default::default();
@@ -352,10 +375,37 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             row.put(value, right, row_h * 0.5);
             slots[i + 1] = row.image;
         }
-        let multiline = matches!(preview.actions[0], Some((ClipboardAction::JoinLines, _)));
+        if json {
+            let Some(mut strip) = super::surface::Surface::new(width, row_h, desc, scale) else {
+                return Default::default();
+            };
+            for (i, action, [x, _, w, _]) in json_strip(preview, [0., 0., width, row_h]) {
+                let key = if preview.shortcuts[i] {
+                    format!("F{} ", i + 1)
+                } else {
+                    String::new()
+                };
+                let mut name = format!("{key}{}", action.name());
+                if font::measure_ui_text_width(&name, desc, small) as f32 > w - 8. {
+                    let short = match action {
+                        ClipboardAction::UniqueLines => "Unique",
+                        ClipboardAction::FormatJson => "Format",
+                        ClipboardAction::CompactJson => "Compact",
+                        _ => action.name(),
+                    };
+                    name = format!("{key}{short}");
+                }
+                let text = strip.label(&name, small, w - 8., ui.item_ink);
+                strip.centered(text, x + w * 0.5, row_h * 0.5);
+            }
+            slots[3] = strip.image;
+        }
+        let multiline = json || matches!(preview.actions[0], Some((ClipboardAction::JoinLines, _)));
         if preview.actions[2].is_none() || multiline {
             let separator = preview.separator();
-            let count = preview.actions.iter().flatten().count() + usize::from(separator.is_some());
+            let count = rows.iter().flatten().count()
+                + usize::from(json)
+                + usize::from(separator.is_some());
             let room = (pane_height - height - 40. - count as f32 * (row_h + 6.)).floor();
             let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
             if let Some(separator) = separator {
@@ -428,7 +478,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 // line on a title can hide the entire snippet on short lists.
                 let limit = ((room - 4.) / pitch).floor().clamp(0., 10.) as usize;
                 let text = excerpt(&detail.body, desc, size, inner, limit);
-                let slot = if preview.actions[2].is_some() {
+                let slot = if json || preview.actions[2].is_some() {
                     EXTRA_EXCERPT
                 } else {
                     3
@@ -583,12 +633,13 @@ impl Detail {
         if let Some(preview) = &detail.clipboard {
             // The button map comes from the submitted textures and carries
             // the selected ID. Never expose a hit for a clipped/missing row.
+            let json = preview.json.contains(&true);
             let sizes = [caption, title, body];
             let mut count = 0;
             let mut row_h = 0.0_f32;
             let separator = preview.separator();
             for (i, slot) in preview.actions.iter().enumerate() {
-                if slot.is_none() && !(i == 1 && separator.is_some()) {
+                if slot.is_none() && !(i == 1 && separator.is_some()) && !(i == 2 && json) {
                     continue;
                 }
                 let (w, h) = sizes[i];
@@ -628,7 +679,7 @@ impl Detail {
                     stroke: Some(ink(0.28)),
                 });
             } else {
-                let (slot, excerpt) = if preview.actions[2].is_some() {
+                let (slot, excerpt) = if json || preview.actions[2].is_some() {
                     (EXTRA_EXCERPT, extra)
                 } else {
                     (3, body)
@@ -664,6 +715,15 @@ impl Detail {
                 next += stride;
             }
             for (i, slot) in preview.actions.iter().enumerate() {
+                if i == 2 && json {
+                    out.positions[3] = Some((left, next));
+                    for (slot, action, rect) in
+                        json_strip(preview, [left, next, body.0.floor(), row_h])
+                    {
+                        add(slot, rect, action, false);
+                    }
+                    break;
+                }
                 let Some((action, _)) = slot else { continue };
                 let rect = [left, next, width, row_h];
                 next += stride;
@@ -1133,6 +1193,7 @@ mod tests {
                         swatch: None,
                         order: None,
                         cleaned_link: clean.then(|| "https://example.org/".into()),
+                        json: [false; 2],
                         actions: [
                             clean.then(|| (ClipboardAction::CleanLink, "Remove 1 tracker".into())),
                             Some((ClipboardAction::Host, "example.org".into())),
@@ -1174,10 +1235,18 @@ mod tests {
             }
             // A short list still needs room to preview the source, even
             // when all actions are present. Missing actions stay inert.
-            for (indented, repeated) in [(false, false), (true, false), (false, true), (true, true)]
-            {
+            for (indented, repeated, json) in [
+                (false, false, [false; 2]),
+                (true, false, [false; 2]),
+                (false, true, [false; 2]),
+                (true, true, [false; 2]),
+                (true, true, [true; 2]),
+                (false, false, [true; 2]),
+                (false, true, [false, true]),
+                (false, false, [true, false]),
+            ] {
                 use crate::backend::api::{
-                    ClipboardAction::{Dedent, JoinLines, UniqueLines},
+                    ClipboardAction::{CompactJson, Dedent, FormatJson, JoinLines, UniqueLines},
                     ClipboardPreview,
                 };
                 let mut text = overlay.clone();
@@ -1191,12 +1260,13 @@ mod tests {
                         swatch: None,
                         order: None,
                         cleaned_link: None,
+                        json,
                         actions: [
                             Some((JoinLines, "3 lines → 1".into())),
                             indented.then(|| (Dedent, "2 spaces".into())),
                             repeated.then(|| (UniqueLines, "3 → 2".into())),
                         ],
-                        shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
+                        shortcuts: [true; 6],
                     })),
                 });
                 let sizes = rasterize(&text, viewport, scale)
@@ -1210,11 +1280,12 @@ mod tests {
                     false,
                     Default::default(),
                 );
-                let slot = if repeated { EXTRA_EXCERPT } else { 3 };
+                let last_row = repeated || json.contains(&true);
+                let slot = if last_row { EXTRA_EXCERPT } else { 3 };
                 assert!(view.positions[slot].is_some());
                 let desc = crate::config::CONFIG.load();
                 let size = font::ui_font_pixel_size(desc.system_ui_font());
-                let lines = if repeated && indented { 2. } else { 3. };
+                let lines = if last_row && indented { 2. } else { 3. };
                 assert!(
                     sizes[slot].1 >= lines * size,
                     "missing snippet at scale {scale}"
@@ -1225,6 +1296,8 @@ mod tests {
                     (4, Some(JoinLines)),
                     (5, indented.then_some(Dedent)),
                     (6, repeated.then_some(UniqueLines)),
+                    (7, json[0].then_some(FormatJson)),
+                    (8, json[1].then_some(CompactJson)),
                 ] {
                     assert_eq!(view.controls[index].is_some(), action.is_some());
                     if let Some(action) = action {

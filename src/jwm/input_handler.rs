@@ -1664,8 +1664,8 @@ impl Jwm {
                 .and_then(|detail| detail.clipboard.as_mut())
             {
                 parts.hint.clear();
-                for (i, slot) in preview.actions.iter().enumerate() {
-                    let Some((action, _)) = slot else { continue };
+                for i in 0..5 {
+                    let Some(action) = preview.action(i) else { continue };
                     preview.shortcuts[i] = !bound(keys::KEY_F1 + i as u32, Mods::empty());
                     if preview.shortcuts[i] {
                         parts
@@ -4894,8 +4894,8 @@ impl Jwm {
             // Picker function keys are nonprinting. Both pickers hide
             // actions reserved for a configured panel toggle.
             let clipboard_action_key = self.features.system_ui.is_clipboard_picker()
-                && (matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3)
-                    || (matches!(keysym, keys::KEY_F4 | keys::KEY_F5 | keys::KEY_F6)
+                && ((keys::KEY_F1..=keys::KEY_F5).contains(&keysym)
+                    || (keysym == keys::KEY_F6
                         && self.features.system_ui.clipboard_marks().is_some()));
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
@@ -5622,9 +5622,9 @@ impl Jwm {
                         .system_ui
                         .clipboard_detail(&self.features.clipboard)
                         .and_then(|detail| detail.clipboard)
-                        && let Some(Some((action, _))) = preview.actions.get(slot)
+                        && let Some(action) = preview.action(slot)
                     {
-                        self.apply_clipboard_action(backend, preview.id, *action);
+                        self.apply_clipboard_action(backend, preview.id, action);
                     }
                 } else if keysym == keys::KEY_p && clean_state == Mods::CONTROL {
                     if !repeat {

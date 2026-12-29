@@ -15,6 +15,7 @@
 //! HEIC/HEIF and JPEG XL are skipped: the bundled `image` crate has no
 //! decoder for those formats.
 
+mod json;
 mod link;
 mod measure;
 mod multiline;
@@ -158,6 +159,36 @@ impl StoredCopy {
                 multiline::Multiline::parse(text).map(|lines| Box::new(lines.preview(self.id)))
             })
             .as_deref()
+    }
+
+    fn single_actions(&self, text: &str) -> Option<ClipboardPreview> {
+        let multiline = self.text_actions();
+        if self
+            .search
+            .json
+            .get_or_init(|| JsonKind::parse(text))
+            .is_none()
+        {
+            return multiline.cloned();
+        }
+        let json = *self
+            .search
+            .json_actions
+            .get_or_init(|| json::layout(text, None));
+        if !json.contains(&true) {
+            return multiline.cloned();
+        }
+        let mut preview = multiline.cloned().unwrap_or(ClipboardPreview {
+            id: self.id,
+            order: None,
+            swatch: None,
+            cleaned_link: None,
+            actions: [None, None, None],
+            json,
+            shortcuts: ClipboardPreview::SINGLE_SHORTCUTS,
+        });
+        preview.json = json;
+        Some(preview)
     }
 
     fn row_info(&self) -> &RowInfo {
@@ -363,13 +394,17 @@ impl ClipboardHistory {
                     }
                 } else if let Some(link) = copy.link_info() {
                     link.detail(id, text, start, caption)
-                } else if let Some(actions) = copy.text_actions() {
+                } else if let Some(actions) = copy.single_actions(text) {
                     PickerDetail {
-                        category: "Original text",
+                        category: if actions.json.contains(&true) {
+                            "Original JSON"
+                        } else {
+                            "Original text"
+                        },
                         title: String::new(),
                         body: detail_text(text.get(start..)?, start > 0),
                         caption,
-                        clipboard: Some(Box::new(actions.clone())),
+                        clipboard: Some(Box::new(actions)),
                     }
                 } else {
                     let link = copy.is_link();
@@ -758,6 +793,7 @@ pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
         | ClipboardAction::MoveMarked(..) => None,
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
         ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::copy(text, action),
+        ClipboardAction::FormatJson | ClipboardAction::CompactJson => json::copy(text, action),
         ClipboardAction::JoinLines | ClipboardAction::Dedent | ClipboardAction::UniqueLines => {
             multiline::Multiline::parse(text)?.copy(action)
         }
@@ -1312,6 +1348,7 @@ fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
 #[derive(Debug, Default)]
 struct SearchFacts {
     json: OnceLock<Option<JsonKind>>,
+    json_actions: OnceLock<[bool; 2]>,
     link: OnceLock<Option<link::Link>>,
     lines: OnceLock<usize>,
     chars: OnceLock<usize>,

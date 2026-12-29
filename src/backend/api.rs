@@ -1665,6 +1665,8 @@ pub enum ClipboardAction {
     JoinLines,
     Dedent,
     UniqueLines,
+    FormatJson,
+    CompactJson,
     CopyMarked(ClipboardSeparator),
     SetSeparator(ClipboardSeparator),
     MoveMarked(u64, MoveDirection),
@@ -1679,6 +1681,8 @@ impl ClipboardAction {
             Self::JoinLines => "Join lines",
             Self::Dedent => "Dedent",
             Self::UniqueLines => "Unique lines",
+            Self::FormatJson => "Format JSON",
+            Self::CompactJson => "Compact JSON",
             Self::CopyMarked(_) => "Copy selection",
             Self::SetSeparator(separator) => separator.label(),
             Self::MoveMarked(_, MoveDirection::Up) => "Move up",
@@ -1713,10 +1717,20 @@ pub struct ClipboardPreview {
     /// Single-copy variants use one slot per F-key. A marked selection uses
     /// the first slot for Enter and all six F-keys for the separator strip.
     pub actions: [Option<(ClipboardAction, String)>; 3],
+    /// Additional single-copy actions on F4 and F5.
+    pub json: [bool; 2],
     pub shortcuts: [bool; ClipboardSeparator::ALL.len()],
 }
 
 impl ClipboardPreview {
+    pub(crate) fn action(&self, slot: usize) -> Option<ClipboardAction> {
+        match slot {
+            3 if self.json[0] => Some(ClipboardAction::FormatJson),
+            4 if self.json[1] => Some(ClipboardAction::CompactJson),
+            _ => self.actions.get(slot)?.as_ref().map(|(action, _)| *action),
+        }
+    }
+
     pub(crate) const SINGLE_SHORTCUTS: [bool; ClipboardSeparator::ALL.len()] =
         [true, true, true, false, false, false];
 
@@ -1735,6 +1749,7 @@ impl ClipboardPreview {
             swatch: Some(rgba),
             order: None,
             cleaned_link: None,
+            json: [false; 2],
             actions: ColorFormat::ALL
                 .map(|f| names.next().map(|text| (ClipboardAction::Color(f), text))),
             shortcuts: Self::SINGLE_SHORTCUTS,

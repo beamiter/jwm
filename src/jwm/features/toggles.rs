@@ -2576,6 +2576,8 @@ impl Jwm {
             ),
             ClipboardAction::CleanLink => ("Clean link copied".into(), "Could not copy link"),
             ClipboardAction::Host => ("Host copied".into(), "Could not copy link"),
+            ClipboardAction::FormatJson => ("Formatted JSON copied".into(), "Could not copy JSON"),
+            ClipboardAction::CompactJson => ("Compact JSON copied".into(), "Could not copy JSON"),
             ClipboardAction::JoinLines => ("Copied as one line".into(), "Could not copy text"),
             ClipboardAction::UniqueLines => ("Copied unique lines".into(), "Could not copy text"),
             ClipboardAction::Dedent => (

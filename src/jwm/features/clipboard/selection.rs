@@ -333,6 +333,7 @@ impl ClipboardSelection {
                 order: selected.and_then(|id| self.order(id)),
                 swatch: None,
                 cleaned_link: None,
+                json: [false; 2],
                 actions: [
                     Some((
                         ClipboardAction::CopyMarked(self.separator),

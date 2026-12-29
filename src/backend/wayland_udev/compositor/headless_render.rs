@@ -10788,6 +10788,7 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
                 swatch: None,
                 order: None,
                 cleaned_link: None,
+                json: [false; 2],
                 actions: [
                     None,
                     Some((ClipboardAction::Host, "example.org".into())),

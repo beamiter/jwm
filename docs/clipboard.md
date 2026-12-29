@@ -39,6 +39,7 @@ to [combine several text copies](#combine-text-copies).
 | `F6` with marks | [format a JSON array of strings](#copy-a-json-array) |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` / `F3` | [join lines, remove shared indentation or remove duplicate lines](#join-lines-or-remove-shared-indentation) from multiline text |
+| `F4` / `F5` without marks | [format or compact one JSON array or object](#format-or-compact-json) |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` | delete selected search text or the next character. At the end of the filter with no text selected, forget the highlighted entry |
@@ -222,8 +223,31 @@ actions.
 
 These actions work with LF and CRLF line breaks. Text with bidirectional
 controls, other control characters besides tabs and line breaks, or
-Unicode line or paragraph separators keeps only the original copy.
+Unicode line or paragraph separators has no line actions.
 A recognized color or single web address keeps its own actions.
+
+## Format or compact JSON
+
+Type `is:json` and select one complete array or object with no marks.
+The preview shows the original. Press **Enter** to copy it unchanged,
+or use a button on wide screens or its key on any screen.
+
+- **F4 Format JSON** indents each level by two spaces, adds a space after
+  each colon and uses LF line breaks with no final newline. Empty arrays
+  and objects stay on one line.
+- **F5 Compact JSON** removes whitespace outside strings. For example,
+  `{ "id": 1e+30, "id": "a  b" }` becomes `{"id":1e+30,"id":"a  b"}`.
+
+Both actions preserve key order, duplicate keys, number spelling, escapes
+and spaces inside strings. They process the full copy, including text
+outside the preview. A button appears only when its output differs from
+the original and fits in 256 KiB including indentation. The new copy
+enters history separately from the original.
+
+**F1** through **F3** still apply to lines of text and can change the JSON
+content. With marks active, **F4** and **F5** choose Tab and CSV instead.
+Press **Esc** to clear marks. Custom panel and screenshot bindings take
+priority over these keys.
 
 ## Copy a clean link or host
 
@@ -397,7 +421,8 @@ breaks may surround the value. Plain numbers, booleans, strings, `null`,
 trailing commas and extra content after the value do not match.
 The check does not enforce a schema, unique keys or Unicode surrogate
 pairing. Text searches still use the original spelling, including escape
-sequences. Copying keeps the original formatting.
+sequences. **Enter** keeps the original formatting. Use **F4** or **F5**
+for a [formatted or compact copy](#format-or-compact-json).
 
 ### Find copies by age
 

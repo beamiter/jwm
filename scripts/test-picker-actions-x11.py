@@ -338,6 +338,22 @@ mv "$HOME/args.tmp" "$HOME/args"
         wait(lambda: not panel() and selection_owned(expected), query)
         previous = expected
 
+    # Reflow one object without changing duplicate keys, escapes or numbers.
+    raw_json = r'{ "Layout42":1.20e+03, "Layout42" : ["a  b\u0020",{}] }'
+    pretty = (
+        '{\n  "Layout42": 1.20e+03,\n  "Layout42": [\n'
+        '    "a  b\\u0020",\n    {}\n  ]\n}'
+    )
+    compact = r'{"Layout42":1.20e+03,"Layout42":["a  b\u0020",{}]}'
+    for chord, expected in [("F4", pretty), ("F5", compact), ("Return", raw_json)]:
+        FIXTURE.command(ipc, "clipboard_record", {"text": raw_json})
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "single JSON copy")
+        type_text("is:object Layout42")
+        key(chord)
+        wait(lambda: not panel() and selection_owned(expected), f"single JSON {chord}")
+        previous = expected
+
     # Read the selection byte for byte, including CRLF and the absence
     # of a trailing newline when the last duplicate is removed.
     for raw, expected in [

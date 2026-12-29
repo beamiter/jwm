@@ -82,6 +82,7 @@ impl<'a> Multiline<'a> {
             swatch: None,
             order: None,
             cleaned_link: None,
+            json: [false; 2],
             actions: [
                 Some((
                     ClipboardAction::JoinLines,

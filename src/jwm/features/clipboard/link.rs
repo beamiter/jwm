@@ -189,6 +189,7 @@ impl Link {
                 swatch: None,
                 order: None,
                 cleaned_link: self.clean(text).map(|text| detail_text(&text, false)),
+                json: [false; 2],
                 actions: [
                     clean,
                     Some((ClipboardAction::Host, self.host.clone())),
