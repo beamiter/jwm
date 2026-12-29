@@ -21,6 +21,8 @@ p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
 p.add_argument("--tiff-only", action="store_true", help="exercise navigation-only oversized TIFF")
+p.add_argument("--tiff-dense-directory", action="store_true",
+               help="use >4096 LONG tile entries, preserving the original marker geometry")
 p.add_argument("--replacement-reference", type=Path, help="same-build PPM replacement-refused screenshot for TIFF")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 p.add_argument("--sample-x11-pan", action="store_true",
@@ -30,6 +32,8 @@ p.add_argument("--sample-x11-zoom", action="store_true",
 a = p.parse_args()
 if a.tiff_only != (a.replacement_reference is not None):
     p.error("--tiff-only requires --replacement-reference from the PPM native test")
+if a.tiff_dense_directory and not a.tiff_only:
+    p.error("--tiff-dense-directory requires --tiff-only")
 if a.tiff_only and a.two_windows:
     p.error("--tiff-only cannot be combined with --two-windows")
 if a.sample_x11_pan and not a.two_windows:
@@ -397,9 +401,12 @@ with tempfile.TemporaryDirectory(
         # A sparse but valid >64M-pixel classic RGB8 TIFF; ordinary full-image
         # decode cannot fit the existing pixel budget. Paint independently
         # known 48x48 source patches before the Viewer is launched.
-        w, h, tile = 16000, 4500, 256
+        w, h, tile = 16000, 4500, 128 if a.tiff_dense_directory else 256
         across, down = (w + tile - 1)//tile, (h + tile - 1)//tile
         n, block = across*down, tile*tile*3
+        assert (n >= 4096) == a.tiff_dense_directory
+        marker_edge = 256
+        marker_tiles = marker_edge // tile
         bits = 8 + 2 + 12*12 + 4
         offsets, counts = bits + 6, bits + 6 + n*4
         data = counts + n*4
@@ -422,8 +429,11 @@ with tempfile.TemporaryDirectory(
             # center/pan patches. Their interior colors survive fit filtering.
             fit_tiles = [(8, 3, (217, 41, 103)), (53, 13, (29, 201, 151))]
             for tx, ty, rgb in fit_tiles:
-                stream.seek(data+(ty*across+tx)*block)
-                stream.write(bytes(rgb)*(tile*tile))
+                for dy in range(marker_tiles):
+                    for dx in range(marker_tiles):
+                        i = (ty*marker_tiles+dy)*across+tx*marker_tiles+dx
+                        stream.seek(data+i*block)
+                        stream.write(bytes(rgb)*(tile*tile))
             for cx in (8000, 8600):
                 for y in range(2250-24,2250+24):
                     for x in range(cx-24,cx+24):
@@ -456,8 +466,8 @@ with tempfile.TemporaryDirectory(
             left = (fw - w * scale) / 2
             origin_y = (top + bottom - h * scale) / 2
             for tx, ty, rgb in fit_tiles:
-                x = round(left + (tx + .5)*tile*scale)
-                y = round(origin_y + (ty + .5)*tile*scale)
+                x = round(left + (tx + .5)*marker_edge*scale)
+                y = round(origin_y + (ty + .5)*marker_edge*scale)
                 if any(frame.getpixel((x+dx,y+dy))[:3] != rgb
                        for dx in range(-2,3) for dy in range(-2,3)):
                     return False
@@ -517,6 +527,7 @@ with tempfile.TemporaryDirectory(
         report["tiff"]={"source_dimensions":[w,h],"source_bytes":before.st_size,"source_sha256":source_hash,
             "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_exact_distant_tiles":True,"actual_size_return_exact":True,
             "source_version_unchanged_before_replacement":True,"replacement_refused":True,
+            "tile_dimensions":[tile,tile],"directory_entries":n,
             "scope":"native X11 synthetic input; sparse TIFF fit tile interiors and exact center/pan patches, not all-fit-pixel or physical acceptance"}
 
     children = []

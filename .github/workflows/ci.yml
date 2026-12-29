@@ -106,6 +106,10 @@ jobs:
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/tiff-navigation --tiff-only \
             --replacement-reference artifacts/native-apps/regions/ppm-replacement-refused.png
+          /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/tiff-navigation/dense-directory --tiff-only --tiff-dense-directory \
+            --replacement-reference artifacts/native-apps/regions/ppm-replacement-refused.png
       - name: Upload oversized TIFF navigation evidence
         if: ${{ !cancelled() && (steps.picture-tiff.outcome == 'success' || steps.picture-tiff.outcome == 'failure') }}
         timeout-minutes: 2

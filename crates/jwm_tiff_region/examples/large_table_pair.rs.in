@@ -1,0 +1,146 @@
+#![allow(dead_code)]
+mod before;
+use jwm_tiff_region as after;
+use std::{
+    fs::File,
+    io::{Seek, SeekFrom},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+#[derive(Debug, PartialEq)]
+enum Output {
+    Probe(u32, u32, u32, u32),
+    Assess(u32, u32, u32, u64, u64, u64),
+    Region(u32, u32, Vec<u8>, u64, u32),
+}
+fn run(
+    f: &File,
+    len: u64,
+    region: after::Region,
+    mode: &str,
+    candidate: bool,
+    no: &AtomicBool,
+) -> Output {
+    if candidate {
+        match mode {
+            "probe" => {
+                let p = after::probe(f, len, no).unwrap();
+                Output::Probe(p.width, p.height, p.block_width, p.block_height)
+            }
+            "assess" => {
+                let p = after::assess_region(f, len, region, no).unwrap();
+                Output::Assess(
+                    p.width,
+                    p.height,
+                    p.blocks,
+                    p.native_bytes,
+                    p.compressed_bytes,
+                    p.metadata_bytes_read,
+                )
+            }
+            _ => {
+                let p = after::read_region(f, len, region, no).unwrap();
+                Output::Region(p.width, p.height, p.rgba, p.bytes_read, p.blocks_decoded)
+            }
+        }
+    } else {
+        let old = before::Region {
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
+            step: region.step,
+        };
+        match mode {
+            "probe" => {
+                let p = before::probe(f, len, no).unwrap();
+                Output::Probe(p.width, p.height, p.block_width, p.block_height)
+            }
+            "assess" => {
+                let p = before::assess_region(f, len, old, no).unwrap();
+                Output::Assess(
+                    p.width,
+                    p.height,
+                    p.blocks,
+                    p.native_bytes,
+                    p.compressed_bytes,
+                    p.metadata_bytes_read,
+                )
+            }
+            _ => {
+                let p = before::read_region(f, len, old, no).unwrap();
+                Output::Region(p.width, p.height, p.rgba, p.bytes_read, p.blocks_decoded)
+            }
+        }
+    }
+}
+fn main() {
+    let no = AtomicBool::new(false);
+    println!("fixture,mode,group,pair,order,baseline_us,other_us");
+    for path in std::env::args().skip(1) {
+        let mut f = File::open(&path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let info = after::probe(&f, len, &no).unwrap();
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        f.seek(SeekFrom::Start(17)).unwrap();
+        for mode in ["probe", "assess", "small", "medium"] {
+            for group in ["AB", "AA"] {
+                for i in 0..12 {
+                    let (rw, rh) = if mode == "medium" {
+                        (257, 255)
+                    } else {
+                        (19, 17)
+                    };
+                    let x = ((i * 971 + 127) % (info.width - rw + 1)).min(info.width - rw);
+                    let y = ((i * 613 + 91) % (info.height - rh + 1)).min(info.height - rh);
+                    let region = after::Region {
+                        x,
+                        y,
+                        width: rw,
+                        height: rh,
+                        step: 1,
+                    };
+                    let mut times = [0.; 2];
+                    let mut outputs = [None, None];
+                    for which in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let start = Instant::now();
+                        let got = run(&f, len, region, mode, which == 1 && group == "AB", &no);
+                        times[which] = start.elapsed().as_secs_f64() * 1.0e6;
+                        outputs[which] = Some(got);
+                    }
+                    assert_eq!(outputs[0], outputs[1]);
+                    if let Some(Output::Region(w, h, rgba, _, _)) = &outputs[0] {
+                        assert_eq!((*w, *h), (rw, rh));
+                        for py in 0..rh {
+                            for px in 0..rw {
+                                let (gx, gy) = (x + px, y + py);
+                                let idx = ((py * rw + px) * 4) as usize;
+                                assert_eq!(
+                                    &rgba[idx..idx + 4],
+                                    &[
+                                        (gx * 31 + gy * 7) as u8,
+                                        (gx * 11 + gy * 13) as u8,
+                                        (gx ^ gy) as u8,
+                                        255
+                                    ]
+                                );
+                            }
+                        }
+                    }
+                    assert_eq!(f.stream_position().unwrap(), 17);
+                    println!(
+                        "{name},{mode},{group},{i},{},{:.3},{:.3}",
+                        if i % 2 == 0 { "01" } else { "10" },
+                        times[0],
+                        times[1]
+                    );
+                }
+            }
+        }
+    }
+}

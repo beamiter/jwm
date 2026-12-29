@@ -14,7 +14,7 @@ use std::{
 use tiff::{
     ColorType,
     decoder::{ChunkType, Decoder, DecodingSampleType, Limits},
-    tags::Tag,
+    tags::{ByteOrder, Tag, Type, ValueBuffer},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -346,6 +346,37 @@ enum Reply {
     Work(RegionWork),
     Pixels(Pixels),
 }
+// The decoder already loaded these same table values during initialization.
+// For a large ordinary LONG array, keep the second, independent validation
+// read but avoid constructing a temporary Vec<ifd::Value> and copying each
+// entry into a second vector. Exotic tag types, small arrays and insufficient
+// remaining metadata credit use the existing decoder path unmodified.
+fn chunk_table(
+    decoder: &mut Decoder<Input<'_>>,
+    tag: Tag,
+    count: u32,
+    remaining: u64,
+    buffer: &mut ValueBuffer,
+) -> tiff::TiffResult<Vec<u64>> {
+    let mut ifd = decoder.image_ifd();
+    if u64::from(count) * 4 <= remaining
+        && ifd.find_entry(tag).is_some_and(|entry| {
+            entry.field_type() == Type::LONG && entry.count() == u64::from(count)
+        })
+    {
+        ifd.find_tag_buf(tag, buffer)?;
+        buffer.set_byte_order(ByteOrder::native());
+        return Ok(buffer
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u64::from(u32::from_ne_bytes(*bytes)))
+            .collect());
+    }
+    ifd.get_tag_u64_vec(tag)
+}
+
 fn execute(
     file: &File,
     file_len: u64,
@@ -525,8 +556,31 @@ fn execute(
             decoder.strip_count().map_err(err)?,
         ),
     };
-    let offsets = decoder.get_tag_u64_vec(offset_tag).map_err(err)?;
-    let sizes = decoder.get_tag_u64_vec(count_tag).map_err(err)?;
+    let (offsets, sizes) = if count >= 4096 {
+        let mut table_buffer = ValueBuffer::empty(Type::LONG);
+        let offsets = chunk_table(
+            &mut decoder,
+            offset_tag,
+            count,
+            limit.get().saturating_sub(read.get()),
+            &mut table_buffer,
+        )
+        .map_err(err)?;
+        let sizes = chunk_table(
+            &mut decoder,
+            count_tag,
+            count,
+            limit.get().saturating_sub(read.get()),
+            &mut table_buffer,
+        )
+        .map_err(err)?;
+        (offsets, sizes)
+    } else {
+        (
+            decoder.get_tag_u64_vec(offset_tag).map_err(err)?,
+            decoder.get_tag_u64_vec(count_tag).map_err(err)?,
+        )
+    };
     if actual_count != count
         || offsets.len() != count as usize
         || sizes.len() != count as usize

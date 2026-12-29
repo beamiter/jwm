@@ -683,3 +683,130 @@ fn horizontal_predictor_odd_strips_and_late_corruption_preserve_exact_samples() 
         }
     }
 }
+
+// The fixture builder above emits classic little-endian tiled TIFF. Convert
+// only its IFD and LONG arrays; the independent RGB8 sample bytes stay exact.
+fn big_endian_tile_fixture(mut bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    let fields = 12;
+    let bits = 8 + 2 + fields * 12 + 4;
+    let count = (w.div_ceil(16) * h.div_ceil(16)) as usize;
+    bytes[..2].copy_from_slice(b"MM");
+    bytes[2..4].reverse();
+    bytes[4..8].reverse();
+    bytes[8..10].reverse();
+    for pos in (10..10 + fields * 12).step_by(12) {
+        let kind = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().unwrap());
+        let n = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        bytes[pos..pos + 2].reverse();
+        bytes[pos + 2..pos + 4].reverse();
+        bytes[pos + 4..pos + 8].reverse();
+        if kind == 3 && n == 1 {
+            bytes[pos + 8..pos + 10].reverse();
+        } else {
+            bytes[pos + 8..pos + 12].reverse();
+        }
+    }
+    bytes[bits - 4..bits].reverse();
+    for chunk in bytes[bits..bits + 6].chunks_exact_mut(2) {
+        chunk.reverse();
+    }
+    for chunk in bytes[bits + 6..bits + 6 + count * 8].chunks_exact_mut(4) {
+        chunk.reverse();
+    }
+    bytes
+}
+
+#[test]
+fn packed_long_directory_tables_preserve_exact_samples_and_full_validation() {
+    let no = AtomicBool::new(false);
+    for (w, h) in [
+        (112u32, 1168u32),
+        (512, 256),
+        (1008, 1040),
+        (1024, 1024),
+        (1025, 1027),
+    ] {
+        let count = w.div_ceil(16) * h.div_ceil(16);
+        for big in [false, true] {
+            let mut bytes = fixture(w, h, true, 1);
+            if big {
+                bytes = big_endian_tile_fixture(bytes, w, h);
+            }
+            let fx = Fixture::new(&bytes);
+            let mut f = File::open(&fx.0).unwrap();
+            let len = bytes.len() as u64;
+            f.seek(SeekFrom::Start(17)).unwrap();
+            assert_eq!(
+                probe(&f, len, &no).unwrap(),
+                SourceInfo {
+                    width: w,
+                    height: h,
+                    block_width: 16,
+                    block_height: 16,
+                }
+            );
+            for r in [
+                Region {
+                    x: 11,
+                    y: 13,
+                    width: 51,
+                    height: 55,
+                    step: 1,
+                },
+                Region {
+                    x: w - 19,
+                    y: h - 17,
+                    width: 19,
+                    height: 17,
+                    step: 2,
+                },
+            ] {
+                let work = assess_region(&f, len, r, &no).unwrap();
+                let got = read_region(&f, len, r, &no).unwrap();
+                assert_eq!(
+                    (got.width, got.height, got.blocks_decoded),
+                    (work.width, work.height, work.blocks)
+                );
+                for py in 0..got.height {
+                    for px in 0..got.width {
+                        let [r0, g, b] = pixel(r.x + px * r.step, r.y + py * r.step);
+                        let i = ((py * got.width + px) * 4) as usize;
+                        assert_eq!(&got.rgba[i..i + 4], &[r0, g, b, 255]);
+                    }
+                }
+                assert_eq!(f.stream_position().unwrap(), 17);
+            }
+            let r = Region {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                step: 1,
+            };
+            // Corrupt an unrequested final block's declared location/size.
+            // The entire directory is still validated before any pixel work.
+            let offsets = 8 + 2 + 12 * 12 + 4 + 6;
+            let n = count as usize;
+            for (at, value) in [
+                (offsets + (n - 1) * 4, u32::MAX),
+                (offsets + (2 * n - 1) * 4, 0u32),
+            ] {
+                let mut bad = bytes.clone();
+                bad[at..at + 4].copy_from_slice(&if big {
+                    value.to_be_bytes()
+                } else {
+                    value.to_le_bytes()
+                });
+                let fixture = Fixture::new(&bad);
+                let f = File::open(&fixture.0).unwrap();
+                assert_eq!(probe(&f, len, &no), Err(Error::Decode));
+                assert_eq!(assess_region(&f, len, r, &no), Err(Error::Decode));
+                assert_eq!(read_region(&f, len, r, &no), Err(Error::Decode));
+            }
+            assert_eq!(
+                read_region(&f, len, r, &AtomicBool::new(true)),
+                Err(Error::Cancelled)
+            );
+        }
+    }
+}
