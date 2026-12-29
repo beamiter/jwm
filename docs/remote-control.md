@@ -2971,6 +2971,11 @@ A replacement copy, permission change or disconnect can interrupt the wait.
 For baselines of at least 80 ms, the host also limits queued file data
 using the observed delivery rate over one round trip plus 60 ms. This can
 lengthen a copy while reducing stalls in the video sharing its connection.
+On a path of at least 500 ms, a small window can spend most of its time
+waiting for credit. After startup, when a window of at most 128 KiB arrives
+within 90 ms of the baseline, automatic mode can use the refill estimate
+to recover more quickly. The first window and the 1 MiB session credit
+limit stay unchanged. Video priority retains its usual pacing.
 Explicit `JWM_REMOTE_CLIPBOARD_BULK_KBIT` settings bypass automatic tuning.
 
 On high-latency links, the sender can finish sending a small file or image

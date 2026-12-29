@@ -71,6 +71,8 @@ pub const TRANSFER_WINDOW_BYTES: u64 = 1024 * 1024;
 // transfer has to drain before a newer text copy can reach the peer.
 const INITIAL_WINDOW: u64 = 32 * 1024;
 const MIN_WINDOW: u64 = 16 * 1024;
+// Only probe while the normal doubling step would stay within 256 KiB.
+const RECOVERY_PROBE_LIMIT: u64 = 128 * 1024;
 const PRIORITY_RTT: Duration = Duration::from_millis(500);
 const INITIAL_RTT_LIMIT: Duration = Duration::from_secs(1);
 // A small follow-up can fit in one burst after a recent fast copy.
@@ -329,9 +331,19 @@ impl TransferBudget {
         let moving = sample.video_active(now);
         if moving && baseline >= Duration::from_millis(80) {
             let span = baseline + Duration::from_millis(60);
+            // A small window delivered in one long round trip can be
+            // limited by our own credit. Counting the entire trip as
+            // serialization again leaves almost no room to recover after
+            // a stall. Keep the ordinary growth decision and the refill
+            // rate cap, only for a complete, near-RTT delivery.
+            let credit_limited = !first_window
+                && !self.video_priority
+                && previous <= RECOVERY_PROBE_LIMIT
+                && baseline >= PRIORITY_RTT
+                && elapsed.abs_diff(baseline) < Duration::from_millis(90);
             let (bytes, duration) = if first_window && separate_acks {
                 (INITIAL_WINDOW / 2, extra)
-            } else if sample.refilling {
+            } else if sample.refilling || credit_limited {
                 // A refill includes a credit wait. Never assume more than
                 // double the observed rate based on a compressed ACK burst.
                 (delivered, extra.max(elapsed / 2))
@@ -4320,6 +4332,57 @@ mod tests {
         slow.acknowledge(INITIAL_WINDOW / 2, first);
         slow.acknowledge(INITIAL_WINDOW, first + Duration::from_millis(110));
         assert_eq!(slow.window, INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn small_video_shared_windows_recover_after_a_slow_start() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(900);
+        let mut b = TransferBudget::automatic(start);
+        let mut now = start + rtt;
+        b.acknowledge(INITIAL_WINDOW / 2, now);
+        now += Duration::from_millis(300);
+        b.sample.as_mut().unwrap().video_at = Some(now);
+        b.acknowledge(INITIAL_WINDOW, now);
+        assert_eq!(b.window, INITIAL_WINDOW);
+        // A partial delivery, even after an entire RTT, cannot open a probe.
+        now += rtt;
+        b.sample.as_mut().unwrap().video_at = Some(now);
+        b.acknowledge(INITIAL_WINDOW + INITIAL_WINDOW / 2, now);
+        assert_eq!(b.window, INITIAL_WINDOW);
+        now += Duration::from_millis(20);
+        b.acknowledge(2 * INITIAL_WINDOW, now);
+        assert_eq!(b.window, 2 * INITIAL_WINDOW);
+        assert_eq!(b.chunk, 8 * 1024);
+        // A slow refill does not keep increasing the window.
+        now += rtt + Duration::from_millis(150);
+        b.sample.as_mut().unwrap().video_at = Some(now);
+        b.acknowledge(4 * INITIAL_WINDOW, now);
+        assert_eq!(b.window, 2 * INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn recovery_probe_is_bounded_and_skips_bursts_short_links_and_video_priority() {
+        let start = Instant::now();
+        let probe = |rtt, elapsed, size, priority| {
+            let mut b = TransferBudget::automatic(start);
+            b.video_priority = priority;
+            b.window = size;
+            let now = start + Duration::from_millis(elapsed);
+            let sample = b.sample.as_mut().unwrap();
+            sample.first_ack = Some(Duration::from_millis(rtt));
+            sample.consumed = INITIAL_WINDOW;
+            sample.video_at = Some(now);
+            b.acknowledge(INITIAL_WINDOW + size, now);
+            b.window
+        };
+        let size = RECOVERY_PROBE_LIMIT;
+        assert_eq!(probe(900, 900, size, false), size * 2);
+        assert_eq!(probe(900, 810, size, false), 10 * MIN_WINDOW);
+        assert_eq!(probe(900, 990, size, false), size);
+        assert_eq!(probe(900, 900, size, true), size + MIN_WINDOW);
+        assert_eq!(probe(499, 499, size, false), size + MIN_WINDOW);
+        assert_eq!(probe(900, 900, 2 * size, false), 2 * size + 2 * MIN_WINDOW);
     }
 
     #[test]
