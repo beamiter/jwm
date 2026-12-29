@@ -124,7 +124,10 @@ impl NativeShell {
                         pool: None,
                         panels: Vec::new(),
                         pointer: None,
-                        scroll: ControlScroll::with_policy(config.presentation.scroll),
+                        scroll: NativeScroll {
+                            controls: ControlScroll::with_policy(config.presentation.scroll),
+                            ..Default::default()
+                        },
                         keyboard: None,
                         keyboard_panel: None,
                         keyboard_entered: false,
@@ -518,7 +521,7 @@ struct Host {
     pool: Option<SlotPool>,
     panels: Vec<NativePanel>,
     pointer: Option<wl_pointer::WlPointer>,
-    scroll: ControlScroll,
+    scroll: NativeScroll,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_panel: Option<usize>,
     // A request and a compositor focus grant are separate events.
@@ -1318,7 +1321,7 @@ impl Host {
 
     fn clear_panel_hover(&mut self, index: usize, now: Instant) {
         let panel = &mut self.panels[index];
-        self.scroll.hover(None, panel.scene.edge, now);
+        self.scroll.controls.hover(None, panel.scene.edge, now);
         panel.pointer_inside = false;
         panel.pointer_position = None;
         panel.scene.dock.pointer(None, now);
@@ -1339,6 +1342,8 @@ impl Host {
         }) else {
             return Ok(());
         };
+        let now = Instant::now();
+        self.scroll.observe_buttons(&event.kind, now);
         let config = self.config();
         if !self.shown() || config.mode(self.panels[index].scene.edge) == RevealMode::Disabled {
             let panel = &mut self.panels[index];
@@ -1346,14 +1351,10 @@ impl Host {
             panel.scene.pressed = None;
             return Ok(());
         }
-        let now = Instant::now();
         let position = (event.position.0 * self.scale, event.position.1 * self.scale);
         let (x, y) = presented_point(position, self.panels[index].presented_offset);
         let interactive =
             !sensor && self.panels[index].presented && self.panels[index].scene.reveal.visible();
-        if matches!(event.kind, PointerEventKind::Press { .. }) {
-            self.scroll.button_press(now);
-        }
         if sensor
             && matches!(
                 event.kind,
@@ -1420,6 +1421,7 @@ impl Host {
                 let preview = panel.update_hover(now, self.state.tokens);
                 let hovered = panel.scene.scroll_hit(x, y, self.state.tokens);
                 self.scroll
+                    .controls
                     .hover(hovered.and_then(scroll_target), panel.scene.edge, now);
                 if let Some(action) = panel.scene.drag_level(y, false) {
                     panel.dirty = true;
@@ -1696,10 +1698,35 @@ fn scroll_target(hit: &Hit) -> Option<NodeId> {
     }
 }
 
+/// A Wayland implicit grab can outlive the pressed control, and any
+/// button can start one. Track it separately from the primary slider drag.
+#[derive(Default)]
+struct NativeScroll {
+    controls: ControlScroll,
+    buttons: Vec<u32>,
+}
+
+impl NativeScroll {
+    fn observe_buttons(&mut self, event: &PointerEventKind, now: Instant) {
+        match *event {
+            PointerEventKind::Press { button, .. } => {
+                self.controls.button_press(now);
+                if !self.buttons.contains(&button) {
+                    self.buttons.push(button);
+                }
+            }
+            PointerEventKind::Release { button, .. } => self.buttons.retain(|&b| b != button),
+            // A cancelled grab may never deliver the corresponding release.
+            PointerEventKind::Leave { .. } => self.buttons.clear(),
+            _ => {}
+        }
+    }
+}
+
 /// Wayland reports positive motion downwards in logical surface coordinates.
 /// Keep all workspace buttons in one gesture even when switching pages.
 fn scroll_step(
-    scroll: &mut ControlScroll,
+    scroll: &mut NativeScroll,
     edge: BarEdge,
     target: Option<NodeId>,
     event: &PointerEventKind,
@@ -1749,7 +1776,10 @@ fn scroll_step(
     // A frame may bundle several wheel notches. Preserve their combined
     // adjustment while workspace dispatch consumes the direction only.
     let amount = vertical.discrete.saturating_abs().clamp(1, 20) * 5;
-    match scroll.step_at(target, edge, delta, phase, now)? {
+    // Deliver the packet without a target so a touchpad gesture started
+    // during a grab cannot activate a control just after the final release.
+    let target = target.filter(|_| scroll.buttons.is_empty());
+    match scroll.controls.step_at(target, edge, delta, phase, now)? {
         PointerAction::ScrollUp => Some(amount),
         PointerAction::ScrollDown => Some(-amount),
         _ => None,
@@ -1954,7 +1984,8 @@ impl SeatHandler for Host {
         if capability == Capability::Pointer
             && let Some(pointer) = self.pointer.take()
         {
-            self.scroll.reset();
+            self.scroll.buttons.clear();
+            self.scroll.controls.reset();
             self.set_preview(None);
             let now = Instant::now();
             let config = self.config();
@@ -2319,7 +2350,7 @@ mod tests {
             ),
             (BarEdge::Bottom, NodeId::DockShelf),
         ] {
-            let mut scroll = ControlScroll::default();
+            let mut scroll = NativeScroll::default();
             assert_eq!(scroll_step(&mut scroll, edge, None, &start, now), None);
             assert_eq!(
                 scroll_step(&mut scroll, edge, Some(target), &momentum, now),
@@ -2333,8 +2364,97 @@ mod tests {
     }
 
     #[test]
+    fn non_primary_grabs_fence_touchpad_tails_until_a_fresh_gesture() {
+        let now = Instant::now();
+        let axis = |absolute, source| PointerEventKind::Axis {
+            time: 0,
+            horizontal: AxisScroll::default(),
+            vertical: AxisScroll {
+                absolute,
+                ..Default::default()
+            },
+            source: Some(source),
+        };
+        let start = axis(2., wl_pointer::AxisSource::Finger);
+        let tail = axis(52., wl_pointer::AxisSource::Finger);
+        let wheel = axis(10., wl_pointer::AxisSource::Wheel);
+        for (edge, target) in [
+            (BarEdge::Right, NodeId::Audio),
+            (BarEdge::Right, NodeId::Brightness),
+            (
+                BarEdge::Left,
+                NodeId::Tag(xbar_core::TagId::new(0).unwrap()),
+            ),
+            (BarEdge::Bottom, NodeId::DockShelf),
+        ] {
+            let step = |scroll: &mut NativeScroll, event, time| {
+                scroll_step(scroll, edge, Some(target), event, time)
+            };
+            for button in [0x111, 0x112, 0x113] {
+                let mut scroll = NativeScroll::default();
+                let press = PointerEventKind::Press {
+                    time: 0,
+                    button,
+                    serial: 1,
+                };
+                let release = PointerEventKind::Release {
+                    time: 0,
+                    button,
+                    serial: 2,
+                };
+                scroll.observe_buttons(&press, now);
+                assert_eq!(step(&mut scroll, &start, now), None);
+                scroll.observe_buttons(&release, now);
+                assert_eq!(step(&mut scroll, &tail, now), None);
+                let fresh = now + Duration::from_secs(1);
+                assert_eq!(step(&mut scroll, &tail, fresh), Some(-5));
+                assert_eq!(step(&mut scroll, &wheel, fresh), Some(-5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_release_keeps_scroll_blocked_but_a_cancelled_grab_does_not() {
+        let now = Instant::now();
+        let mut scroll = NativeScroll::default();
+        let wheel = PointerEventKind::Axis {
+            time: 0,
+            horizontal: AxisScroll::default(),
+            vertical: AxisScroll {
+                discrete: 1,
+                ..Default::default()
+            },
+            source: Some(wl_pointer::AxisSource::Wheel),
+        };
+        let step = |scroll: &mut NativeScroll| {
+            scroll_step(scroll, BarEdge::Right, Some(NodeId::Audio), &wheel, now)
+        };
+        for button in [0x111, 0x112] {
+            scroll.observe_buttons(
+                &PointerEventKind::Press {
+                    time: 0,
+                    button,
+                    serial: 1,
+                },
+                now,
+            );
+        }
+        scroll.observe_buttons(
+            &PointerEventKind::Release {
+                time: 0,
+                button: 0x112,
+                serial: 2,
+            },
+            now,
+        );
+        assert_eq!(step(&mut scroll), None);
+        scroll.observe_buttons(&PointerEventKind::Leave { serial: 3 }, now);
+        assert_eq!(step(&mut scroll), Some(-5));
+    }
+
+    #[test]
     fn native_scroll_respects_gesture_ownership_and_wheel_direction() {
-        let mut scroll = ControlScroll::default();
+        let mut scroll = NativeScroll::default();
         let now = Instant::now();
         let mut axis = |target, absolute, discrete, source, stop| {
             let event = PointerEventKind::Axis {
