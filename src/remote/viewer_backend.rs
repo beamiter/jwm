@@ -63,8 +63,8 @@ pub(super) fn wayland_initial_size(
 
 /// The desktop has already received its initial xdg_toplevel configure
 /// while binding the local seat. Use that box for the first automatic
-/// frame. Scoped viewers keep the requested size or the default box even
-/// when the local shell was prepared ahead of the popup handshake.
+/// frame. Scoped viewers keep the requested size or the default box
+/// regardless of the local shell's configure event.
 pub(super) fn wayland_hello_viewport(
     size: Option<super::window_size::WindowSize>,
     desktop: Option<(u16, u16)>,

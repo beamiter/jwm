@@ -1202,7 +1202,7 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
             || options.window_position.is_some()
             || options.display.is_some()
         {
-            return Err(invalid_data("Wayland viewer requires exactly one of view-only, scoped Wayland keyboard, scoped Wayland pointer or explicit control, without clipboard, source resize, grab, X11 display or window positioning").into());
+            return Err(invalid_data("Wayland viewer requires exactly one of view-only, scoped keyboard, pointer, control, text or popup pointer, without clipboard, source resize, grab, X11 display or window positioning").into());
         }
     }
     Ok(())
@@ -1415,11 +1415,11 @@ fn run_client_session(
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
-    // The first popup proof ages while the viewer opens its local display.
-    // Finish the initial xdg configure before dialing, without attaching a
-    // buffer or binding input. This viewer already uses a fixed initial box
-    // independent of the dimensions of the first decoded frame.
-    let popup_viewer = if options.wayland_popup_pointer {
+    // A scoped host accepts just one connection. Finish the local xdg
+    // configure before dialing, without attaching a buffer or binding input.
+    // Its initial box is independent of the first decoded frame. This also
+    // keeps local setup outside the first presentation proof's lifetime.
+    let scoped_viewer = if options.viewer_backend == ViewerBackend::Wayland {
         *stage = ClientStage::Display;
         let (width, height) = initial_viewport;
         Some(Viewer::connect(
@@ -1835,7 +1835,7 @@ fn run_client_session(
         }
         Some(viewer)
     } else {
-        desktop_viewer.or(popup_viewer)
+        desktop_viewer.or(scoped_viewer)
     };
     let mut viewer = if let Some(mut viewer) = prepared {
         if options.viewer_backend == ViewerBackend::WaylandDesktop {
@@ -13320,17 +13320,17 @@ mod native_viewer_permission_tests {
     }
 
     #[cfg(all(feature = "remote-wayland", feature = "backend-wayland-udev"))]
-    #[test]
-    fn unavailable_popup_display_fails_before_contacting_the_one_shot_host() {
+    fn assert_no_dial_on_display_failure(mode: impl FnOnce(&mut ClientOptions)) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let options = ClientOptions {
+        let mut options = ClientOptions {
             address: listener.local_addr().unwrap().to_string().into(),
             key: KeySource::Bytes(vec![0; super::super::key::KEY_BYTES]),
             view_only: false,
-            wayland_popup_pointer: true,
             ..scoped_options()
         };
+        mode(&mut options);
+        validate_viewer_backend(&options).unwrap();
         let (local, viewer) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(local);
         let result =
@@ -13344,6 +13344,25 @@ mod native_viewer_permission_tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[cfg(all(feature = "remote-wayland", feature = "backend-wayland-udev"))]
+    #[test]
+    fn unavailable_popup_display_fails_before_contacting_the_one_shot_host() {
+        assert_no_dial_on_display_failure(|o| o.wayland_popup_pointer = true);
+    }
+
+    #[cfg(all(feature = "remote-wayland", feature = "backend-wayland-udev"))]
+    #[test]
+    fn unavailable_scoped_display_preserves_read_only_and_input_shares() {
+        assert_no_dial_on_display_failure(|o| o.view_only = true);
+        assert_no_dial_on_display_failure(|o| o.wayland_keyboard = true);
+        assert_no_dial_on_display_failure(|o| o.wayland_pointer = true);
+        assert_no_dial_on_display_failure(|o| o.wayland_control = true);
+        assert_no_dial_on_display_failure(|o| {
+            use super::super::wayland_text_wire::ExplicitText;
+            o.wayland_text = Some(ExplicitText::new("文字".as_bytes().to_vec()).unwrap());
+        });
     }
 
     #[test]

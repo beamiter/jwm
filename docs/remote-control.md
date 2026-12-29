@@ -4142,22 +4142,26 @@ measurements compare the same deterministic RGB frames and JPEG quality.
 
 ### Explicit native Wayland viewer keyboard mode
 
-With a `remote-wayland` build, native viewing remains an explicit choice:
-`connect HOST --viewer-backend wayland --view-only`. The alternative
-`connect HOST --viewer-backend wayland --wayland-keyboard` requests only the
-existing scoped keyboard lease, and requires the host's separate
-`--wayland-select --once --allow-wayland-keyboard` consent. Use the same private
-session key at both endpoints. A third alternative, `connect HOST --viewer-backend wayland --wayland-pointer`,
-requests the existing motion/atomic-left-click lease with separate host
-`--allow-wayland-pointer` consent. Alongside these modes, explicit unified control and one-shot text are available. Exactly one of the five native viewer modes is
-required; they cannot be combined, and omitting all native modes is rejected; choosing Wayland never implicitly
-permits legacy input.
+With a `remote-wayland` build, use `connect HOST --viewer-backend wayland`
+and choose exactly one [scoped viewer mode](remote-wayland-viewer.md#deliberately-narrow-permissions).
+The viewer prepares its local window before connecting. Both endpoints need
+the same private session key. Each input mode requires separate host consent.
+
+| Viewer option | Host option alongside `--wayland-select --once` |
+| --- | --- |
+| `--view-only` | No input permission |
+| `--wayland-keyboard` | `--allow-wayland-keyboard` |
+| `--wayland-pointer` | `--allow-wayland-pointer` |
+| `--wayland-control` | `--allow-wayland-control` |
+| `--wayland-text-stdin` | `--allow-wayland-text` |
+| `--wayland-popup-pointer` | `--allow-wayland-popup-pointer` |
 
 Keyboard admission retains full keymap compatibility and the exact selected
 surface/receiver identity. It lasts at most 30 seconds without renewal and is
 revoked on the existing focus, local takeover, lock and lifecycle boundaries.
-The native viewer does not accept clipboard, grabs,
-source resize/follow, automatic reconnect or saved-profile authorization.
+The scoped viewer excludes clipboard, grabs, source resize/follow, automatic
+reconnect and saved-profile authorization. For desktop access, see
+[Wayland desktop sharing](#wayland-desktop-sharing).
 `--viewer-wayland-display` names a native socket; there is no X11 fallback.
 See [native Wayland source safety](remote-wayland-source.md) for limits and
 commands. This does not change the network protocol or imply physical-display,

@@ -377,10 +377,11 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
   `native interactive popup v2 unavailable`，请检查被控端 JWM 版本和合成器加载的
   `libwayland-server` 是否支持[动态全局对象过滤](remote-popup-interaction.md)。
   更新后重新登录 JWM。整桌面共享不依赖这项弹窗控制能力。
+- 使用 `--viewer-backend wayland` 时，[单窗口查看器](remote-wayland-viewer.md)
+  会先准备本地窗口，再连接被控端。只读、键盘、指针、联合控制、文本和弹窗点击
+  都遵循这个顺序。若本地窗口初始化失败，这次尝试不会占用对方的一次性共享。
+  可在对方仍等待连接时更正 `--viewer-wayland-display` 后再试。
 - 单窗口弹窗控制还需查看端显式指定 `--viewer-backend wayland --wayland-popup-pointer`。
-  查看器会先准备本地窗口，再连接被控端。准备窗口时不显示远端画面，也不接管输入。
-  如果此时打不开本地显示器，这次尝试不会占用对方的一次性共享。可在对方仍等待连接时
-  更正本地显示器设置并重新连接。
   等标题显示 `Popup pointer: Ready (one click)` 后，在同一帧上轻点左键，按住时间需短于
   250 毫秒。即使画面和鼠标都静止，按住超时也会出现松键提示。
   若显示 `Release left button`，请先松开左键。显示 `Waiting for click result` 时，点击仍在

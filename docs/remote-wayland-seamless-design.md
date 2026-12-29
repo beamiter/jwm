@@ -1,10 +1,13 @@
 # Native Wayland seamless input: integration contract
 
-Status: experimental, explicit CLI opt-in for a **JWM udev viewer compositor
-and JWM native host**, not general Wayland seamless input. `--seamless-input`
-remains X11-only. Native use is `connect --viewer-backend wayland
---wayland-control --wayland-seamless-input`; the dedicated flag requests the
-resumable capability, without a separate client resumable flag. The host must
+This document covers experimental single-window handoff between a **JWM
+udev viewer compositor and JWM native host**. For desktop connections on
+X11 and native Wayland, see [desktop seamless input](remote-seamless-input.md#x11-and-native-wayland-desktop-viewers)
+and use `--grab-input --seamless-input`.
+
+For single-window handoff, opt in with `connect HOST --viewer-backend wayland
+--wayland-control --wayland-seamless-input`. The dedicated flag requests the
+resumable capability without a separate client resumable flag. The host must
 independently enable `--wayland-select --once --allow-wayland-control
 --allow-resumable-control`. Defaults remain off; an unavailable capability or
 local compositor protocol fails closed, without downgrade or XWayland fallback.

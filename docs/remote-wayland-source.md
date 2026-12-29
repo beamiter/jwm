@@ -392,10 +392,12 @@ jwm-remote host --wayland-select --once --allow-wayland-keyboard --key-file /pat
 jwm-remote connect HOST --viewer-backend wayland --wayland-keyboard --key-file /path/to/session.key
 ```
 
-Use `--viewer-wayland-display SOCKET` to select the local native display, not
-`--display`. Exactly one of `--view-only`, `--wayland-keyboard`,
-`--wayland-pointer` and `--wayland-control` is required with `--viewer-backend wayland`; these modes are
-mutually exclusive and omitting all four is rejected rather than enabling legacy input. No host authorization is inferred from choosing a viewer backend.
+Use `--viewer-wayland-display SOCKET` to select the local native display.
+With `connect --viewer-backend wayland`, choose exactly one of `--view-only`,
+`--wayland-keyboard`, `--wayland-pointer`, `--wayland-control`,
+`--wayland-text-stdin` or `--wayland-popup-pointer`. The viewer
+[prepares the local window](remote-wayland-viewer.md) before connecting.
+Each input mode requires separate authorization from the host.
 
 This mode reuses the existing exact-surface keyboard authority, full keymap
 compatibility check, and nonrenewable 30-second lease. A mismatched keymap or

@@ -144,9 +144,10 @@ jwm-remote connect 127.0.0.1:48221 \
 The dedicated client flag requests resumable combined control. There is no
 separate client resumable flag to add. The host's `--allow-resumable-control`
 is required in addition to ordinary `--allow-wayland-control`; neither side's
-permission alone is sufficient. Do not combine this with `--grab-input` or
-X11 `--seamless-input`. The `jwm-remote ssh` subcommand and saved profiles do
-**not** support the native seamless option. The manual `ssh -N -L` command above
+permission alone is sufficient. The desktop viewer options `--grab-input` and
+`--seamless-input` cannot be combined with this mode. The `jwm-remote ssh`
+subcommand and saved profiles do **not** support the scoped
+`--wayland-seamless-input` option. The manual `ssh -N -L` command above
 only supplies a tunnel; it does not launch or authorize the remote host.
 
 ### Explicit duration, without renewal

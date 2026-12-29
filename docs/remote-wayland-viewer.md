@@ -22,8 +22,11 @@ jwm-remote connect HOST:48221 --viewer-backend wayland --view-only \
 
 The backend uses the selected native socket, or `WAYLAND_DISPLAY` below the
 absolute `XDG_RUNTIME_DIR`. An explicit absolute socket path is also accepted.
-In view-only mode the viewer opens the native socket and presents frames.
-The initial local size defaults to 800x600, subject to the compositor's
+In every scoped mode the viewer opens this socket and configures an unmapped
+window before connecting to the host. If the display is unavailable, correct
+the socket and try again while the one-shot host is waiting. No frame or input
+is attached during this local check. The viewer reuses the same window after
+negotiation. Its default initial size is 800x600, subject to compositor
 configure events. Authentication, decoding, frame limits and transport shutdown
 remain in the shared client. See the [capture and viewer capability matrix](remote-control.md#capture-and-viewer-capabilities).
 
