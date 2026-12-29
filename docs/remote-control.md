@@ -2926,6 +2926,11 @@ for cancelled transfers release session credit without training the new
 transfer. The session limit remains 1 MiB of unacknowledged data. A peer
 that overruns this limit ends the session.
 
+The clipboard worker reads files directly into outgoing records. The viewer
+passes those buffers to its writer queue, where adjacent cumulative ACKs for
+the same transfer can share a slot. A replacement preserves the original
+queue age and cannot cross a change in sharing permissions.
+
 Both endpoints recheck the current sharing permissions immediately before
 writing each queued record. An allowed file or image chunk uses its existing
 buffer. If permission has been withdrawn, only the omitted byte count goes
@@ -2937,9 +2942,10 @@ first doubles the window. A full refill taking between one and roughly
 least 200 ms. A burst shorter than a round trip cannot trigger that step.
 For these long round trips, a window of 64 KiB or more is split into
 at least four records so credit can return sooner after a slowdown.
-While the host also receives video ACKs, it uses smaller records and, for
-baselines of at least 80 ms, limits queued file data using the observed
-delivery rate over one round trip plus 60 ms. This can lengthen a copy
+While the host also receives video ACKs, it splits these long-latency
+windows into eight records so frame writes can interleave with file data.
+For baselines of at least 80 ms, it also limits queued file data using the
+observed delivery rate over one round trip plus 60 ms. This can lengthen a copy
 while reducing stalls in the video sharing its connection. Explicit
 `JWM_REMOTE_CLIPBOARD_BULK_KBIT` settings bypass automatic tuning.
 

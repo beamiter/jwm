@@ -7,6 +7,7 @@ use super::clipboard_wire::{ClipboardRestriction, OutboundGate};
 use super::messages::{MAX_CLIPBOARD_BYTES, decode_source_input, encode_source_input_into};
 use super::protocol::{MessageKind, SessionWriter};
 use super::x11_input::InputEvent;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, TcpStream};
@@ -25,6 +26,9 @@ const RECORD_TIMEOUT: Duration = Duration::from_secs(2);
 /// Common record interface keeps serialization tests independent of threads.
 pub(super) trait RecordWriter {
     fn write_message(&mut self, kind: MessageKind, payload: &[u8]) -> RemoteResult<()>;
+    fn write_owned(&mut self, kind: MessageKind, payload: Vec<u8>) -> RemoteResult<()> {
+        self.write_message(kind, &payload)
+    }
     fn flush(&mut self) -> RemoteResult<()>;
     fn queued(&self) -> bool {
         false
@@ -176,6 +180,12 @@ impl MotionPacer {
     }
 }
 
+// The queue accounts for lengths. Discard excess capacity from callers,
+// keeping exact-sized transfer chunks in their original allocation.
+fn bulk_payload(buffer: Cow<'_, [u8]>) -> Vec<u8> {
+    buffer.into_owned().into_boxed_slice().into_vec()
+}
+
 impl Queue {
     fn record_worker_error(
         &mut self,
@@ -198,7 +208,13 @@ impl Queue {
         Ok(())
     }
 
+    #[cfg(test)]
     fn push(&mut self, kind: MessageKind, payload: &[u8]) -> RemoteResult<()> {
+        self.push_buffer(kind, Cow::Borrowed(payload))
+    }
+
+    fn push_buffer(&mut self, kind: MessageKind, buffer: Cow<'_, [u8]>) -> RemoteResult<()> {
+        let payload = buffer.as_ref();
         self.check()?;
         if self.popup_terminal.is_some() {
             return Err(
@@ -343,29 +359,30 @@ impl Queue {
             record.queued_at = Instant::now();
             return Ok(());
         }
-        // A slow writer only needs the newest unsent text. The restriction
-        // barrier sits outside the FIFO, so its preceding count must also
-        // place the tail on this side of the barrier. Preserve queue age.
-        if kind == MessageKind::Clipboard
+        let bulk = matches!(
+            kind,
+            MessageKind::Clipboard | MessageKind::ClipboardTransfer
+        );
+        // Preserve queue age. Only replace adjacent snapshots or cumulative
+        // ACKs on the same side of the restriction barrier.
+        if bulk
             && self
                 .clipboard_barrier
                 .as_ref()
                 .is_none_or(|(_, preceding)| *preceding < self.bulk.len())
             && let Some(tail) = self.bulk.back_mut()
-            && tail.kind == MessageKind::Clipboard
+            && tail.kind == kind
+            && (kind == MessageKind::Clipboard
+                || super::clipboard_sync::TransferOp::supersedes_ack(&tail.payload, payload))
         {
             let remaining = self.bulk_bytes - tail.payload.len();
             if payload.len() > BULK_BYTES.saturating_sub(remaining) {
                 return Err(overloaded().into());
             }
-            tail.payload = payload.to_vec();
             self.bulk_bytes = remaining + payload.len();
+            tail.payload = bulk_payload(buffer);
             return Ok(());
         }
-        let bulk = matches!(
-            kind,
-            MessageKind::Clipboard | MessageKind::ClipboardTransfer
-        );
         let (queue, bytes, count_limit, byte_limit) = if bulk {
             (
                 &mut self.bulk,
@@ -385,7 +402,12 @@ impl Queue {
             return Err(overloaded().into());
         }
         *bytes += payload.len();
-        let mut record = Record::new(kind, payload.to_vec());
+        let payload = if bulk {
+            bulk_payload(buffer)
+        } else {
+            payload.to_vec()
+        };
+        let mut record = Record::new(kind, payload);
         record.motion_scope = motion_scope;
         queue.push_back(record);
         Ok(())
@@ -507,6 +529,17 @@ pub(super) fn reap_worker(worker: thread::JoinHandle<()>) -> io::Result<mpsc::Re
 }
 
 impl Sender {
+    fn enqueue(&self, kind: MessageKind, payload: Cow<'_, [u8]>) -> RemoteResult<()> {
+        let result = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_buffer(kind, payload);
+        self.shared.1.notify_all();
+        result
+    }
+
     /// Install before queueing clipboard data. The shared mask only narrows;
     /// final dispatch loads it after dequeue, immediately before serialization.
     pub(super) fn set_clipboard_policy(&mut self, policy: Arc<AtomicU8>) -> RemoteResult<()> {
@@ -780,14 +813,10 @@ impl RecordWriter for Sender {
         true
     }
     fn write_message(&mut self, kind: MessageKind, payload: &[u8]) -> RemoteResult<()> {
-        let result = self
-            .shared
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(kind, payload);
-        self.shared.1.notify_all();
-        result
+        self.enqueue(kind, Cow::Borrowed(payload))
+    }
+    fn write_owned(&mut self, kind: MessageKind, payload: Vec<u8>) -> RemoteResult<()> {
+        self.enqueue(kind, Cow::Owned(payload))
     }
     fn flush(&mut self) -> RemoteResult<()> {
         // Enqueue is the UI boundary, not a socket flush or worker rendezvous.
@@ -1431,6 +1460,79 @@ mod tests {
     }
 
     #[test]
+    fn queued_clipboard_chunks_reuse_exact_buffers_and_bound_spare_capacity() {
+        let mut q = Queue::default();
+        let chunk = vec![2; 128 * 1024 + 5];
+        let ptr = chunk.as_ptr();
+        q.push_buffer(MessageKind::ClipboardTransfer, Cow::Owned(chunk))
+            .unwrap();
+        assert_eq!(q.bulk.front().unwrap().payload.as_ptr(), ptr);
+        let mut text = Vec::with_capacity(1024);
+        text.extend_from_slice(b"hello");
+        q.push_buffer(MessageKind::Clipboard, Cow::Owned(text))
+            .unwrap();
+        assert_eq!(q.bulk.back().unwrap().payload.capacity(), 5);
+        assert!(
+            q.push_buffer(MessageKind::Clipboard, Cow::Owned(vec![0; BULK_BYTES]))
+                .is_err()
+        );
+        assert_eq!(q.bulk_bytes, 128 * 1024 + 10);
+        assert_eq!(q.pop().unwrap().payload.as_ptr(), ptr);
+        assert_eq!(q.pop().unwrap().payload, b"hello");
+        assert_eq!(q.bulk_bytes, 0);
+    }
+
+    #[test]
+    fn a_blocked_writer_keeps_only_the_latest_adjacent_transfer_ack() {
+        use super::super::clipboard_sync::TransferOp;
+        use MessageKind::{ClipboardRestrict, ClipboardTransfer};
+        let mut q = Queue::default();
+        let ack = |id, consumed| TransferOp::Ack { id, consumed }.encode();
+        q.push(ClipboardTransfer, &ack(1, 1)).unwrap();
+        let age = q.bulk.front().unwrap().queued_at;
+        for n in 2..=1000 {
+            q.push_buffer(ClipboardTransfer, Cow::Owned(ack(1, n)))
+                .unwrap();
+        }
+        assert_eq!(q.bulk.len(), 1);
+        assert_eq!(q.bulk.front().unwrap().queued_at, age);
+        assert_eq!(q.bulk_bytes, ack(1, 1000).len());
+
+        let restriction = ClipboardRestriction {
+            revision: 1,
+            content: 3,
+        }
+        .encode();
+        q.push(ClipboardRestrict, &restriction).unwrap();
+        let data = TransferOp::Data {
+            id: 2,
+            bytes: vec![9; 8],
+        }
+        .encode();
+        let mut invalid = ack(2, 12);
+        invalid.pop();
+        let rest = [
+            ack(1, 1001),
+            ack(2, 10),
+            ack(2, 9),
+            data,
+            ack(2, 11),
+            invalid,
+            ack(2, 13),
+        ];
+        for payload in &rest {
+            q.push(ClipboardTransfer, payload).unwrap();
+        }
+        assert_eq!(q.pop().unwrap().payload, ack(1, 1000));
+        assert_eq!(q.pop().unwrap().kind, ClipboardRestrict);
+        for payload in rest {
+            assert_eq!(q.pop().unwrap().payload, payload);
+        }
+        assert_eq!(q.bulk_bytes, 0);
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
     fn byte_budget_and_latest_state_are_bounded() {
         let mut q = Queue::default();
         assert!(
@@ -1503,7 +1605,7 @@ mod tests {
         };
         for op in [begin, data, TransferOp::End { id: 9 }] {
             sender
-                .write_message(MessageKind::ClipboardTransfer, &op.encode())
+                .write_owned(MessageKind::ClipboardTransfer, op.encode())
                 .unwrap();
         }
         sender

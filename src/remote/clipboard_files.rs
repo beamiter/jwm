@@ -316,9 +316,20 @@ impl ManifestReader {
     /// already promised its length.
     pub fn next_chunk(&mut self, max: usize) -> io::Result<Vec<u8>> {
         let mut chunk = Vec::with_capacity(max);
-        while chunk.len() < max {
+        self.append_chunk(&mut chunk, max)?;
+        Ok(chunk)
+    }
+
+    /// Append at most `max` stream bytes after an existing record header.
+    /// On error the caller must discard the partial record.
+    pub(super) fn append_chunk(&mut self, chunk: &mut Vec<u8>, max: usize) -> io::Result<()> {
+        let end = chunk
+            .len()
+            .checked_add(max)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        while chunk.len() < end {
             if self.header_sent < self.header.len() {
-                let take = (self.header.len() - self.header_sent).min(max - chunk.len());
+                let take = (self.header.len() - self.header_sent).min(end - chunk.len());
                 chunk.extend_from_slice(&self.header[self.header_sent..self.header_sent + take]);
                 self.header_sent += take;
                 continue;
@@ -328,7 +339,7 @@ impl ManifestReader {
                     self.file = None;
                     continue;
                 }
-                let want = (*remaining).min((max - chunk.len()) as u64) as usize;
+                let want = (*remaining).min((end - chunk.len()) as u64) as usize;
                 let start = chunk.len();
                 chunk.resize(start + want, 0);
                 let read = file.read(&mut chunk[start..])?;
@@ -361,7 +372,7 @@ impl ManifestReader {
                 self.file = Some((file, size, entry.source));
             }
         }
-        Ok(chunk)
+        Ok(())
     }
 }
 
@@ -929,6 +940,29 @@ mod tests {
         let top = receiver.finish().unwrap();
         assert_eq!(fs::read(&top[0]).unwrap(), b"contents");
     }
+    #[test]
+    fn bounded_file_reads_append_after_the_record_header() {
+        let source = TempDir::new("prefixed");
+        let paths = [source.0.join("a"), source.0.join("b")];
+        fs::write(&paths[0], b"first file").unwrap();
+        fs::write(&paths[1], b"next").unwrap();
+        let manifest = || Manifest::build(&paths, u64::MAX).unwrap();
+        let expected = stream(manifest(), 4096);
+        let mut reader = ManifestReader::new(manifest());
+        let mut record = Vec::with_capacity(5 + 7);
+        record.extend_from_slice(b"start");
+        let ptr = record.as_ptr();
+        reader.append_chunk(&mut record, 0).unwrap();
+        assert_eq!(record, b"start");
+        for part in expected.chunks(7).chain(std::iter::once(&[][..])) {
+            record.truncate(5);
+            reader.append_chunk(&mut record, 7).unwrap();
+            assert_eq!(&record[..5], b"start");
+            assert_eq!(&record[5..], part);
+            assert_eq!(record.as_ptr(), ptr);
+        }
+    }
+
     #[test]
     fn a_copied_tree_arrives_intact_whatever_the_chunking() {
         let source = TempDir::new("src");

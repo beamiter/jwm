@@ -4694,7 +4694,7 @@ fn forward_viewer_clipboard_from(
                 }));
             }
         };
-        writer.write_message(record.kind, &record.payload)?;
+        writer.write_owned(record.kind, record.payload)?;
         wrote = true;
     }
     // Queued records remain in FIFO order for the next viewer pass. The

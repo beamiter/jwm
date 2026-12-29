@@ -255,7 +255,15 @@ impl TransferBudget {
         // getting any credit back can keep a reduced window underfilled
         // after loss. Start returning credit a quarter-window at a time.
         let long_path = baseline >= Duration::from_millis(200) && self.window >= 2 * INITIAL_WINDOW;
-        let parts = if moving || long_path { 4 } else { 2 };
+        // On a long path shared with live video, return credit in smaller
+        // steps and give the frame writer more opportunities between records.
+        let parts = if moving && long_path {
+            8
+        } else if moving || long_path {
+            4
+        } else {
+            2
+        };
         self.chunk = (self.window as usize / parts).clamp(8 * 1024, TRANSFER_CHUNK_BYTES);
     }
 
@@ -368,12 +376,19 @@ pub(super) enum TransferView<'a> {
 }
 
 impl TransferOp {
+    fn record(op: u8, id: u32, capacity: usize) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(capacity);
+        payload.push(op);
+        payload.extend_from_slice(&id.to_be_bytes());
+        payload
+    }
+
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(match self {
+        let capacity = match self {
             Self::Data { bytes, .. } => 5 + bytes.len(),
             _ => 32,
-        });
+        };
         let (op, id) = match self {
             Self::Drop { id, .. } => (OP_DROP, id),
             Self::Begin { id, .. } => (OP_BEGIN, id),
@@ -384,8 +399,7 @@ impl TransferOp {
             Self::Refuse { id } => (OP_REFUSE, id),
             Self::Skip { id, .. } => (OP_SKIP, id),
         };
-        payload.push(op);
-        payload.extend_from_slice(&id.to_be_bytes());
+        let mut payload = Self::record(op, *id, capacity);
         match self {
             Self::Begin {
                 kind,
@@ -430,6 +444,14 @@ impl TransferOp {
                 bytes: bytes.to_vec(),
             },
         })
+    }
+
+    pub(super) fn supersedes_ack(previous: &[u8], next: &[u8]) -> bool {
+        let ack = |payload: &[u8]| match Self::view(payload) {
+            Ok(TransferView::Control(Self::Ack { id, consumed })) => Some((id, consumed)),
+            _ => None,
+        };
+        matches!((ack(previous), ack(next)), (Some((a, before)), Some((b, after))) if a == b && after >= before)
     }
 
     pub(super) fn view(payload: &[u8]) -> RemoteResult<TransferView<'_>> {
@@ -2079,15 +2101,20 @@ impl<T: ClipboardTarget> Worker<T> {
             let room = (window - outstanding)
                 .min(sending.length - sending.sent)
                 .min(self.transfer_budget.chunk as u64) as usize;
+            // Read directly into the wire record. Only stream bytes consume credit.
+            let mut payload = TransferOp::record(OP_DATA, sending.id, 5 + room);
+            let header_len = payload.len();
             let chunk = match &mut sending.source {
                 Source::Image(png) => {
                     let start = sending.sent as usize;
-                    Ok(png[start..start + room].to_vec())
+                    payload.extend_from_slice(&png[start..start + room]);
+                    Ok(())
                 }
-                Source::Files(reader) => reader.next_chunk(room),
+                Source::Files(reader) => reader.append_chunk(&mut payload, room),
             };
             match chunk {
-                Ok(bytes) if !bytes.is_empty() => {
+                Ok(()) if payload.len() > header_len => {
+                    let bytes = (payload.len() - header_len) as u64;
                     // A cancelled transfer can have all our credit tied up.
                     // Start measuring when the first bytes actually leave.
                     if sending.sent == 0
@@ -2095,20 +2122,17 @@ impl<T: ClipboardTarget> Worker<T> {
                     {
                         sample.at = Instant::now();
                     }
-                    sending.sent += bytes.len() as u64;
-                    let Some(total) = self.sent_total.checked_add(bytes.len() as u64) else {
+                    sending.sent += bytes;
+                    let Some(total) = self.sent_total.checked_add(bytes) else {
                         self.out.close();
                         return wait;
                     };
                     self.sent_total = total;
-                    let id = sending.id;
-                    // Borrow ends before queueing.
-                    let op = TransferOp::Data { id, bytes };
                     if self
                         .out
                         .send(Outgoing {
                             kind: MessageKind::ClipboardTransfer,
-                            payload: op.encode(),
+                            payload,
                         })
                         .is_err()
                     {
@@ -4218,16 +4242,41 @@ mod tests {
         budget.acknowledge(INITIAL_WINDOW, now);
         // At 16 KiB per 16 ms the 300 ms target is 18.75 probe units.
         assert_eq!(budget.window, 19 * MIN_WINDOW);
-        assert_eq!(budget.chunk as u64 * 4, budget.window);
+        assert_eq!(budget.chunk as u64 * 8, budget.window);
         let consumed = INITIAL_WINDOW + budget.window;
         budget.acknowledge(consumed, now + Duration::from_millis(550));
         assert!(budget.window < idle.window);
-        assert_eq!(budget.chunk as u64 * 4, budget.window);
+        assert_eq!(budget.chunk as u64 * 8, budget.window);
 
         // A previous transfer cannot keep the next one in interactive mode.
         budget.restart(TRANSFER_WINDOW_BYTES, now + Duration::from_secs(1));
         assert!(budget.sample.unwrap().video_at.is_none());
         assert_eq!(budget.window, INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn smaller_records_need_both_motion_and_a_long_credit_wait() {
+        let start = Instant::now();
+        let probe = |delay_ms, spacing_ms, active| {
+            let mut budget = TransferBudget::automatic(start);
+            let first = start + Duration::from_millis(delay_ms);
+            if active {
+                budget.sample.as_mut().unwrap().video_at = Some(first);
+            }
+            budget.acknowledge(INITIAL_WINDOW / 2, first);
+            budget.acknowledge(INITIAL_WINDOW, first + Duration::from_millis(spacing_ms));
+            budget
+        };
+        let short = probe(120, 16, true);
+        assert_eq!(short.chunk as u64 * 4, short.window);
+        let small = probe(300, 110, true);
+        assert_eq!(small.window, INITIAL_WINDOW);
+        assert_eq!(small.chunk, 8 * 1024);
+        let long = probe(300, 16, true);
+        assert_eq!(long.chunk as u64 * 8, long.window);
+        let idle = probe(300, 16, false);
+        assert_eq!(idle.window, TRANSFER_WINDOW_BYTES);
+        assert_eq!(idle.chunk, TRANSFER_CHUNK_BYTES);
     }
 
     #[test]
