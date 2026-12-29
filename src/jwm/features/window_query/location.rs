@@ -19,6 +19,7 @@ bitflags::bitflags! {
         const FOCUSED = 1 << 6;
         const FIXED = 1 << 7;
         const SAME_APP = 1 << 8;
+        const SHARES_FOCUSED_TAG = 1 << 9;
     }
 }
 
@@ -50,7 +51,27 @@ pub(in crate::jwm::features) struct Location {
     pub flags: WindowFlags,
 }
 
+fn membership(state: &ClientState, all_tags: u32) -> u32 {
+    if state.is_sticky {
+        all_tags
+    } else {
+        state.tags & all_tags
+    }
+}
+
 impl Jwm {
+    // Stale selections on another or locked output cannot define peers.
+    fn window_search_focus(&self) -> Option<&WMClient> {
+        let selected = self.state.sel_mon?;
+        let origin = self.state.clients.get(self.get_selected_client_key()?)?;
+        (origin.mon == Some(selected) && !self.monitor_key_is_locked(selected)).then_some(origin)
+    }
+
+    pub(in crate::jwm::features) fn focused_workspace_mask(&self, all_tags: u32) -> u32 {
+        self.window_search_focus()
+            .map_or(0, |origin| membership(&origin.state, all_tags))
+    }
+
     /// Membership and visibility always refer to the owning monitor. Screen
     /// searches mean the destination of a reveal, including parked scratchpads.
     pub(in crate::jwm::features) fn window_search_location(
@@ -74,31 +95,29 @@ impl Jwm {
         // owns input focus, regardless of a scratchpad's reveal destination.
         let focused = self.state.sel_mon == Some(owner) && monitor.sel == Some(key);
         flags.set(WindowFlags::FOCUSED, focused);
+        let origin = self.window_search_focus();
+        let tag_mask = membership(state, all_tags);
+        // Share the same focus lookup as the app comparison. Membership
+        // follows the owner, never a scratchpad's reveal destination.
+        flags.set(
+            WindowFlags::SHARES_FOCUSED_TAG,
+            origin.is_some_and(|origin| {
+                origin.mon == Some(owner) && tag_mask & membership(&origin.state, all_tags) != 0
+            }),
+        );
         // A missing identity belongs only to the focused window itself.
-        // Never use a stale selection on another or locked output as a peer.
         let same_app = focused
-            || self
-                .get_selected_client_key()
-                .and_then(|selected| self.state.clients.get(selected))
-                .is_some_and(|origin| {
-                    origin.mon == self.state.sel_mon
-                        && !origin
-                            .mon
-                            .is_some_and(|mon| self.monitor_key_is_locked(mon))
-                        && same_application(
-                            &origin.class,
-                            &origin.instance,
-                            &client.class,
-                            &client.instance,
-                        )
-                });
+            || origin.is_some_and(|origin| {
+                same_application(
+                    &origin.class,
+                    &origin.instance,
+                    &client.class,
+                    &client.instance,
+                )
+            });
         flags.set(WindowFlags::SAME_APP, same_app);
         Some(Location {
-            tag_mask: if state.is_sticky {
-                all_tags
-            } else {
-                state.tags & all_tags
-            },
+            tag_mask,
             monitor: number,
             on_selected_monitor: self.state.sel_mon == Some(target),
             visible: !state.is_hidden && flags.contains(WindowFlags::ON_ACTIVE_TAG),
@@ -139,6 +158,7 @@ pub(super) struct Condition {
 enum Choice {
     Tags(u32),
     OnActiveTag(bool),
+    OnFocusedTag,
     Screen(i32),
     OnSelectedScreen(bool),
     Visible(bool),
@@ -182,6 +202,7 @@ const SCREENS: &[(&str, &str, Choice)] = &[
 
 const RELATIVE_TAGS: &[(&str, &str, Choice)] = &[
     ("current", "当前", Choice::OnActiveTag(true)),
+    ("focused", "聚焦", Choice::OnFocusedTag),
     ("other", "其他", Choice::OnActiveTag(false)),
 ];
 
@@ -246,7 +267,7 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
                 }
             } else {
                 // Continue a numeric list with unused numbers. A bare field
-                // also introduces the two relative workspace choices.
+                // also introduces relative workspace choices.
                 let numeric = matches!(used.as_slice(), [Choice::Tags(_)]);
                 for n in (1..=LAST_TAG)
                     .filter(|n| mask & (1 << (n - 1)) == 0)
@@ -294,6 +315,10 @@ impl Choice {
     fn parse(field: WindowField, value: &str) -> Option<Self> {
         Some(match field {
             WindowField::Tag => {
+                let value = match value {
+                    "focussed" | "焦点" => "focused",
+                    other => other,
+                };
                 if let Some(&(_, _, choice)) = RELATIVE_TAGS
                     .iter()
                     .find(|&&(en, zh, _)| value == en || value == zh)
@@ -330,6 +355,7 @@ impl Choice {
     fn matches(self, location: Location) -> bool {
         match self {
             Self::Tags(mask) => location.tag_mask & mask != 0,
+            Self::OnFocusedTag => location.flags.contains(WindowFlags::SHARES_FOCUSED_TAG),
             Self::OnActiveTag(current) => {
                 location.flags.contains(WindowFlags::ON_ACTIVE_TAG) == current
             }
@@ -364,7 +390,7 @@ impl Condition {
             let choice = Choice::parse(field, value)?;
             match choice {
                 Choice::Tags(bits) => tags |= bits,
-                Choice::OnActiveTag(_) if choices.contains(&choice) => {}
+                Choice::OnActiveTag(_) | Choice::OnFocusedTag if choices.contains(&choice) => {}
                 _ => choices.push(choice),
             }
         }
@@ -377,7 +403,7 @@ impl Condition {
         })
     }
 
-    pub(super) fn requested_tags(&self, active: u32, current: bool) -> Option<u32> {
+    pub(super) fn requested_tags(&self, active: u32, current: bool, focused: u32) -> Option<u32> {
         if !self.required {
             return None;
         }
@@ -386,6 +412,7 @@ impl Condition {
             .filter_map(|choice| match choice {
                 Choice::Tags(mask) => Some(*mask),
                 Choice::OnActiveTag(true) => Some(active),
+                Choice::OnFocusedTag => Some(focused),
                 // A current multi-tag window never matches "other", even
                 // if a separate number in the list admits that window.
                 Choice::OnActiveTag(false) => Some(if current { 0 } else { !active }),

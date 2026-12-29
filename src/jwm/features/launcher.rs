@@ -2531,9 +2531,10 @@ impl crate::jwm::Jwm {
             return false;
         };
         // Re-rank peers and the changed origin together. Never briefly
-        // highlight a different application while replacing the identity.
+        // highlight another result while replacing the app or shared tags.
         if updated.flags.contains(WindowFlags::FOCUSED)
-            && (windows[index].class != updated.class
+            && (windows[index].tag_mask != updated.tag_mask
+                || windows[index].class != updated.class
                 || windows[index].instance != updated.instance)
         {
             self.refresh_launcher_locations();

@@ -1750,6 +1750,115 @@ mod tests {
     }
 
     #[test]
+    fn focused_tags_share_only_configured_workspaces_on_the_same_output() {
+        use crate::backend::common_define::Mods;
+        use crate::jwm::features::window_query::LiveFilter;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        let origin = attach_window(&mut jwm, left, 41);
+        let peer = attach_window(&mut jwm, left, 42);
+        let remote = attach_window(&mut jwm, right, 43);
+        let sticky = attach_window(&mut jwm, left, 44);
+        let other = attach_window(&mut jwm, left, 45);
+        jwm.state.clients[origin].state.tags = 1 | 2 | (1 << 31);
+        jwm.state.clients[peer].state.tags = 2 | 4;
+        jwm.state.clients[peer].state.is_hidden = true;
+        jwm.state.clients[remote].state.tags = 2;
+        jwm.state.clients[sticky].state.is_sticky = true;
+        jwm.state.clients[other].state.tags = 4 | (1 << 31);
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[left].sel = Some(origin);
+        jwm.state.monitors[right].sel = Some(remote);
+        jwm.state.monitors[right].tag_set = [2; 2];
+
+        let check = |jwm: &Jwm, query: &str, expected: &[u64]| {
+            let live = LiveFilter::parse(query);
+            let ids: Vec<_> = [origin, peer, remote, sticky, other]
+                .into_iter()
+                .filter(|&key| live.matches_client(jwm, key, &jwm.state.clients[key]))
+                .map(|key| jwm.state.clients[key].win.raw())
+                .collect();
+            assert_eq!(ids, expected, "{query}");
+            assert_eq!(
+                launcher_window_ids(&jwm.launcher_window_snapshot(), &format!("/{query}")),
+                expected,
+                "{query}"
+            );
+        };
+        check(&jwm, "tag:focused", &[41, 42, 44]);
+        check(&jwm, "工作区：聚焦 －状态：聚焦", &[42, 44]);
+        check(&jwm, "tag:focussed tag:other is:minimized", &[42]);
+        check(&jwm, "标签：焦点、３", &[41, 42, 44, 45]);
+        check(&jwm, "-tag:focused", &[43, 45]);
+        check(&jwm, "tag:focused,2-3", &[41, 42, 43, 44, 45]);
+        check(&jwm, "tag:current", &[41, 43, 44]);
+        check(&jwm, "-tag:focused,", &[]);
+        jwm.state.monitors[left].sel = Some(sticky);
+        check(&jwm, "tag:focused", &[41, 42, 44, 45]);
+        jwm.state.monitors[left].sel = None;
+        check(&jwm, "tag:focused", &[]);
+        check(&jwm, "-tag:focused", &[41, 42, 43, 44, 45]);
+        jwm.state.monitors[left].sel = Some(origin);
+
+        // Of the peer's two workspaces only tag 2 is shared. The grid's
+        // normal eligibility rules omit sticky copies and the hidden
+        // window still contributes a searchable workspace.
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for ch in "tag:focused -is:focused".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(grid.workspace_heading(), "1 workspace");
+        assert_eq!(grid.targets[grid.selected], (left, 1));
+        jwm.state.clients[origin].state.tags = 1;
+        jwm.refresh_tags_overview();
+        assert!(
+            !jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .has_workspace_match()
+        );
+    }
+
+    #[test]
+    fn focused_membership_changes_refresh_peers_without_transferring_selection() {
+        use crate::jwm::features::SystemUiState;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        let peer = attach_window(&mut jwm, left, 42);
+        jwm.state.clients[peer].state.tags = 2;
+        jwm.state.clients[peer].name = "Peer".into();
+        let origin = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[origin].state.tags = 1 | 2;
+        jwm.focus(&mut backend, Some(origin)).unwrap();
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        for ch in "/tag:focused -is:focused".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(42));
+
+        jwm.toggletag(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(origin));
+        assert!(jwm.features.system_ui.overlay_parts().items[0].contains("No matching windows"));
+        jwm.toggletag(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        let restored = jwm.features.system_ui.overlay_parts();
+        assert_eq!(restored.items.len(), 1);
+        assert!(restored.items[0].contains("Peer"));
+        assert_eq!(restored.selected, None);
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(42));
+    }
+
+    #[test]
     fn relative_tags_use_the_owning_view_even_for_minimized_windows() {
         use crate::backend::common_define::Mods;
 

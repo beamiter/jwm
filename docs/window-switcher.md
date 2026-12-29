@@ -206,6 +206,20 @@ Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to 
 floating windows without a fixed-size hint. The current window mode or
 layout may still limit resizing.
 
+Use `tag:focused` or `工作区：聚焦` to find windows sharing a workspace
+with the focused window **on the same screen**. Try
+`tag:focused -is:focused` or `工作区：聚焦 －状态：聚焦` to omit the
+focused window itself. If it belongs to workspaces 1 and 2, a minimized
+window on 2 and 3 also matches, even while only 1 is active. The workspace
+overview shows that match on 2 alone. Each picker keeps its usual scope.
+
+Sticky windows count on every configured workspace of their own screen.
+A focused sticky window therefore includes all eligible windows on that
+screen. Without focus, `tag:focused` matches nothing and `-tag:focused`
+keeps the whole list. In the launcher, `/tag:focused,3` also includes
+workspace 3 on any screen. Moving the highlight leaves the reference
+window unchanged. Retagging the focused window updates the matches.
+
 Use `tag:current is:minimized` or `工作区：当前 状态：最小化` to find
 minimized windows on active workspaces. Each window uses the active
 workspaces of **its own screen**. Add `screen:other` to find those windows

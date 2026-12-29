@@ -274,12 +274,12 @@ impl<'a> LiveFilter<'a> {
 
     /// A multi-tag window must meet every condition. In the workspace
     /// grid only show its copies on the explicitly requested workspaces.
-    pub(super) fn workspace_mask(&self, active: u32, current: bool) -> u32 {
+    pub(super) fn workspace_mask(&self, active: u32, current: bool, focused: u32) -> u32 {
         let Some(filter) = &self.filter else { return 0 };
         filter
             .conditions
             .iter()
-            .filter_map(|condition| condition.requested_tags(active, current))
+            .filter_map(|condition| condition.requested_tags(active, current, focused))
             .reduce(|a, b| a | b)
             .unwrap_or(u32::MAX)
     }
@@ -347,12 +347,17 @@ mod tests {
             ),
             ("状态：紧急，画", "Try 状态：紧急，画中画"),
             ("-屏幕：０、当", "Try -屏幕：０、当前"),
-            ("tag:", "Try tag:1   or tag:current   or tag:other"),
+            (
+                "tag:",
+                "Try tag:1   or tag:current   or tag:focused   or tag:other",
+            ),
+            ("-tag:1-3,fo", "Try -tag:1-3,focused"),
+            ("－工作区：当前、聚", "Try -工作区：当前、聚焦"),
             ("-tag:1-3,c", "Try -tag:1-3,current"),
             ("－标签：１、其", "Try -工作区：１、其他"),
             (
                 "工作区：当前、",
-                "Try 工作区：当前、1   or 工作区：当前、其他",
+                "Try 工作区：当前、1   or 工作区：当前、聚焦   or 工作区：当前、其他",
             ),
             ("tag:1,", "Try tag:1,2   or tag:1,3"),
             ("tag:1-3,", "Try tag:1-3,4   or tag:1-3,5"),
@@ -405,6 +410,9 @@ mod tests {
             ("is:", "is:floating", "is:visible"),
             ("IS:M  ", "IS:minimized  ", "IS:maximized  "),
             ("－状态：最", "－状态：最小化", "－状态：最大化"),
+            ("tag:", "tag:1", "tag:other"),
+            ("-tag:1-3,fo", "-tag:1-3,focused", "-tag:1-3,focused"),
+            ("工作区：聚", "工作区：聚焦", "工作区：聚焦"),
             ("tag:1-3,", "tag:1-3,4", "tag:1-3,5"),
             ("工作区：１－３、", "工作区：１－３、4", "工作区：１－３、5"),
             (
@@ -669,6 +677,9 @@ mod tests {
             "tag:current,",
             "tag:current,oth",
             "tag:other,1-",
+            "tag:focuse",
+            "tag:focused,",
+            "工作区：焦点、错误",
             "tag:1-current",
             "工作区：当前－其他",
             "tag:-2",
@@ -687,7 +698,7 @@ mod tests {
                 let query = format!("title:report {sign}{term}");
                 let live = LiveFilter::parse(&query);
                 assert!(live.filter.is_none(), "{query}");
-                assert_eq!(live.workspace_mask(1, true), 0, "{query}");
+                assert_eq!(live.workspace_mask(1, true, 0), 0, "{query}");
                 assert!(WindowFilter::ranked(&query).is_none(), "{query}");
             }
         }
@@ -701,7 +712,7 @@ mod tests {
                 expected |= 1 << (last - 1);
                 let query = format!("tag:{first}-{last}");
                 assert_eq!(
-                    LiveFilter::parse(&query).workspace_mask(1, true),
+                    LiveFilter::parse(&query).workspace_mask(1, true, 0),
                     expected,
                     "{query}"
                 );
@@ -724,7 +735,7 @@ mod tests {
             ("-tag:1,3 is:hidden,urgent", u32::MAX),
         ] {
             assert_eq!(
-                LiveFilter::parse(query).workspace_mask(1, true),
+                LiveFilter::parse(query).workspace_mask(1, true, 0),
                 mask,
                 "{query}"
             );
@@ -736,6 +747,12 @@ mod tests {
         let active = 0b101;
         for (query, tags, expected) in [
             ("tag:current", 0b111, 0b101),
+            ("tag:focused", 0b111, 0b110),
+            ("tag:focused,1", 0b111, 0b111),
+            ("tag:other,focused", 0b111, 0b110),
+            ("工作区：聚焦 工作区：１", 0b111, 0b111),
+            ("tag:focused", 0b1001, 0),
+            ("-tag:focused", 0b1001, 0b1001),
             ("tag:other", 0b111, 0),
             ("tag:other,3", 0b111, 0b100),
             ("tag:other,3", 0b1010, 0b1010),
@@ -745,7 +762,7 @@ mod tests {
         ] {
             let filter = LiveFilter::parse(query);
             assert_eq!(
-                tags & filter.workspace_mask(active, tags & active != 0),
+                tags & filter.workspace_mask(active, tags & active != 0, 0b110),
                 expected,
                 "{query}"
             );

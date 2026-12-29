@@ -244,6 +244,7 @@ impl Jwm {
         let mask = config.tagmask();
         let query = crate::jwm::features::search_terms::lowercase_key(query);
         let filter = window_query::LiveFilter::parse(&query);
+        let focused_tags = self.focused_workspace_mask(mask);
         grid.window_matches = vec![Vec::new(); grid.cells.len()];
         for (((monitor, _), cells), matches) in grid
             .output_geometry
@@ -261,8 +262,13 @@ impl Jwm {
                 continue;
             };
             let active = owner.get_active_tags();
-            let current = filter.workspace_mask(active, true);
-            let other = filter.workspace_mask(active, false);
+            let focused = if self.state.sel_mon == Some(*monitor) {
+                focused_tags
+            } else {
+                0
+            };
+            let current = filter.workspace_mask(active, true, focused);
+            let other = filter.workspace_mask(active, false, focused);
             for &key in stack {
                 let Some(client) = self.state.clients.get(key) else {
                     continue;
