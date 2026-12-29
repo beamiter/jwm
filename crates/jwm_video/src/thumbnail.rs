@@ -578,6 +578,89 @@ fn preview_aac_caps(caps: &gst::CapsRef) -> bool {
         })
 }
 
+// Only the independently verified mapping-family-zero Opus mono/stereo
+// shape. Leave unfamiliar channel mappings, incomplete headers, raw audio,
+// mixed alternatives and every other codec on the existing decode path.
+fn preview_opus_caps(caps: &gst::CapsRef) -> bool {
+    if !caps.is_fixed() || caps.size() != 1 {
+        return false;
+    }
+    let Some(structure) = caps.structure(0) else {
+        return false;
+    };
+    if structure.name() != "audio/x-opus"
+        || structure.get::<i32>("rate").ok() != Some(48000)
+        || structure.get::<i32>("channel-mapping-family").ok() != Some(0)
+        || structure.get::<i32>("stream-count").ok() != Some(1)
+    {
+        return false;
+    }
+    let Ok(channels @ (1 | 2)) = structure.get::<i32>("channels") else {
+        return false;
+    };
+    if structure.get::<i32>("coupled-count").ok() != Some(channels - 1) {
+        return false;
+    }
+    let Ok(headers) = structure.get::<gst::Array>("streamheader") else {
+        return false;
+    };
+    let [head, tags] = headers.as_slice() else {
+        return false;
+    };
+    let (Ok(head), Ok(tags)) = (head.get::<gst::Buffer>(), tags.get::<gst::Buffer>()) else {
+        return false;
+    };
+    // Mapping family zero's identification header has no channel table.
+    if head.size() != 19 || tags.size() < 16 || tags.size() > 1024 * 1024 {
+        return false;
+    }
+    let (Ok(head), Ok(tags)) = (head.map_readable(), tags.map_readable()) else {
+        return false;
+    };
+    let head = head.as_slice();
+    head.starts_with(b"OpusHead")
+        && head[8] == 1
+        && head[9] == channels as u8
+        && head[18] == 0
+        && preview_opus_tags(tags.as_slice())
+}
+
+fn preview_opus_tags(bytes: &[u8]) -> bool {
+    // Verify the bounded vendor/comment framing without allocating text or
+    // interpreting tags. OpusTags permits trailing padding after comments.
+    let Some(mut rest) = bytes.strip_prefix(b"OpusTags") else {
+        return false;
+    };
+    fn count(bytes: &mut &[u8]) -> Option<usize> {
+        let (length, rest) = bytes.split_first_chunk::<4>()?;
+        *bytes = rest;
+        usize::try_from(u32::from_le_bytes(*length)).ok()
+    }
+    let Some(vendor_length) = count(&mut rest) else {
+        return false;
+    };
+    let Some(after_vendor) = rest.get(vendor_length..) else {
+        return false;
+    };
+    rest = after_vendor;
+    let Some(comments) = count(&mut rest) else {
+        return false;
+    };
+    if comments > rest.len() / 4 {
+        return false;
+    }
+    for _ in 0..comments {
+        let Some(length) = count(&mut rest) else {
+            return false;
+        };
+        let Some(after_comment) = rest.get(length..) else {
+            return false;
+        };
+        rest = after_comment;
+    }
+    true
+}
+
 pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), String> {
     let seconds = seconds.parse::<f64>().map_err(|e| e.to_string())?;
     if !seconds.is_finite() || seconds < 0. {
@@ -609,7 +692,7 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
                 element.connect("autoplug-continue", false, |values| {
                     let audio = values[2]
                         .get::<gst::Caps>()
-                        .is_ok_and(|caps| preview_aac_caps(&caps));
+                        .is_ok_and(|caps| preview_aac_caps(&caps) || preview_opus_caps(&caps));
                     Some((!audio).to_value())
                 });
             }
@@ -756,6 +839,54 @@ mod result_wake_tests {
             assert_eq!(
                 preview_aac_caps(&caps.parse::<gst::Caps>().unwrap()),
                 expected,
+                "{caps}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_opus_admission_checks_mapping_and_headers() {
+        gst::init().unwrap();
+        let mono = "audio/x-opus,rate=(int)48000,channels=(int)1,channel-mapping-family=(int)0,stream-count=(int)1,coupled-count=(int)0,streamheader=(buffer)<4f707573486561640101380180bb0000000000,4f707573546167730000000000000000>";
+        let stereo = mono
+            .replace("channels=(int)1", "channels=(int)2")
+            .replace("coupled-count=(int)0", "coupled-count=(int)1")
+            .replace("6401013801", "6401023801");
+        for caps in [mono.to_owned(), stereo] {
+            assert!(
+                preview_opus_caps(&caps.parse::<gst::Caps>().unwrap()),
+                "{caps}"
+            );
+        }
+        for caps in [
+            "audio/x-opus".to_owned(),
+            mono.replace("channels=(int)1", "channels=(int)2"),
+            mono.replace(
+                "channel-mapping-family=(int)0",
+                "channel-mapping-family=(int)1",
+            ),
+            mono.replace("stream-count=(int)1", "stream-count=(int)2"),
+            mono.replace("rate=(int)48000", "rate=(int)44100"),
+            mono.replace("channels=(int)1", "channels=(int){1,2}"),
+            mono.replace("4f70757348656164", "0000000000000000"),
+            mono.replace("4f70757354616773", "0000000000000000"),
+            mono.replace("4f707573546167730000000000000000", "4f70757354616773"),
+            mono.replace(
+                "4f707573546167730000000000000000",
+                "4f70757354616773ffffffff00000000",
+            ),
+            mono.replace(
+                "4f707573546167730000000000000000",
+                "4f707573546167730000000001000000",
+            ),
+            format!("{mono};audio/x-vorbis"),
+            format!("{mono};video/x-h264"),
+            "audio/x-vorbis".to_owned(),
+            "ANY".to_owned(),
+            "EMPTY".to_owned(),
+        ] {
+            assert!(
+                !preview_opus_caps(&caps.parse::<gst::Caps>().unwrap()),
                 "{caps}"
             );
         }

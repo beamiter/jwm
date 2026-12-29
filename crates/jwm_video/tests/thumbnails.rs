@@ -451,9 +451,19 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
 #[test]
 #[ignore = "requires ffmpeg and real GStreamer decoding"]
 fn video_only_thumbnail_is_byte_identical_with_two_aac_tracks() {
+    two_audio_tracks_match_video_packet("aac", "mp4", "THUMBNAIL_AAC_EXACT", false);
+}
+
+#[test]
+#[ignore = "requires ffmpeg and real GStreamer decoding"]
+fn video_only_thumbnail_is_byte_identical_with_two_opus_tracks() {
+    two_audio_tracks_match_video_packet("libopus", "mkv", "THUMBNAIL_OPUS_EXACT", true);
+}
+
+fn two_audio_tracks_match_video_packet(codec: &str, container: &str, marker: &str, stereo: bool) {
     use std::process::Stdio;
 
-    let root = std::env::temp_dir().join(format!("jwm-thumbnail-aac-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("jwm-thumbnail-{codec}-{}", std::process::id()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)
@@ -465,8 +475,8 @@ fn video_only_thumbnail_is_byte_identical_with_two_aac_tracks() {
         }
     }
     let fixture = OwnedFixture(root);
-    let video = fixture.0.join("video.mp4");
-    let av = fixture.0.join("two-audio.mp4");
+    let video = fixture.0.join(format!("video.{container}"));
+    let av = fixture.0.join(format!("two-audio.{container}"));
     assert!(
         Command::new("ffmpeg")
             .args([
@@ -519,8 +529,9 @@ fn video_only_thumbnail_is_byte_identical_with_two_aac_tracks() {
                 "-c:v",
                 "copy",
                 "-c:a",
-                "aac",
+                codec,
             ])
+            .args(if stereo { &["-ac", "2"][..] } else { &[] })
             .arg(&av)
             .status()
             .unwrap()
@@ -552,6 +563,6 @@ fn video_only_thumbnail_is_byte_identical_with_two_aac_tracks() {
         let without = decode(&video, seconds);
         let with = decode(&av, seconds);
         assert_eq!(without, with, "video packet differed at {seconds}");
-        println!("THUMBNAIL_AAC_EXACT two audio tracks at {seconds}s");
+        println!("{marker} two audio tracks at {seconds}s");
     }
 }
