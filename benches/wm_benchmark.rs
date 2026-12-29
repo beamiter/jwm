@@ -866,6 +866,8 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("ime", "＝（１２＋３）×２"),
         ("units", "90 km/h to m/s"),
         ("mixed", "5 ft 10 in to cm"),
+        ("unit_sum", "1h30min + 45min to min"),
+        ("unit_difference_ime", "２公里－３５０米转米"),
         ("functions", "round(sqrt(3^2 + 4^2))"),
         ("function_units", "平方根（８１）米转厘米"),
         ("aggregates", "max(2^3, min(10, 6), -2)"),
@@ -887,6 +889,7 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("month_end", "date: end of month 2024-02-14 +1wd"),
         ("weekdays", "date: weekdays start of month to end of month"),
         ("month_weekday", "date: last Fri of month 2024-02-14"),
+        ("month_workday", "date: 3rd weekday of month 2024-06-15"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

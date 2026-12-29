@@ -227,6 +227,9 @@ mv "$HOME/args.tmp" "$HOME/args"
         ("sum(1e16,1,-1e16)", "1"),
         ("15% off (200+40)", "204"),
         ("25% of 2 h to min", "30"),
+        ("1h30min + 45min to min", "135"),
+        ("1 GiB - 256 MiB to MiB", "768"),
+        ("1 ft - 12 in to mi", "0"),
         ("pct(30,200)", "15"),
         ("change(100,80)", "-20"),
         ("adjust(240,15)", "276"),
@@ -262,6 +265,8 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: panel() == "launcher", "invalid calculations")
     for query in (
         "=1h30cm to s", "=sqrt(-1)^0", "=abs(42", "=avg(1,)",
+        "=9e307 kg - 9e307 kg to lb",
+        "=1h - 2m to min", "=1h + 2 to min", "=25 C + 1 C to F",
         "=15% of", "=101% off 20", "=pct(1,0)", "=change(0,2)",
         "=1 GB at 0 Mbps to s", "=1e-325 GB at 1 Mbps to s",
         "=1 km at 0 mph to min", "=1 km over 0s to mph", "=1 MB at 3 m/s to s",
@@ -297,21 +302,22 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: not panel() and selection_owned(previous), "clean matching subdomain only")
 
     # The preview collapses whitespace. Check the actual X selection
-    # to distinguish literal tabs from the quoted fields of a CSV row.
+    # to distinguish literal tabs and newlines from JSON escapes.
     for chord, left, right, expected in [
         ("F4", "Sheet4 North", "Sheet4 South", "Sheet4 North\tSheet4 South"),
         ("F5", 'Sheet5 "A",B', "Sheet5\nC", '"Sheet5 ""A"",B","Sheet5\nC"'),
+        ("F6", 'Sheet6 "A",B', "Sheet6\nC", json.dumps(['Sheet6 "A",B', "Sheet6\nC"], separators=(",", ":"))),
     ]:
         for entry in (right, left):
             FIXTURE.command(ipc, "clipboard_record", {"text": entry})
         key("ctrl+alt+v")
-        wait(lambda: panel() == "clipboard_picker", "spreadsheet copies")
+        wait(lambda: panel() == "clipboard_picker", "marked copies")
         type_text("age:<5m " + left.split()[0])
         key("ctrl+a")
         key(chord)
         assert panel() == "clipboard_picker" and selection_owned(previous)
         key("Return")
-        wait(lambda: not panel() and selection_owned(expected), f"spreadsheet format {chord}")
+        wait(lambda: not panel() and selection_owned(expected), f"copy format {chord}")
         previous = expected
 
     # Read the selection byte for byte, including CRLF and the absence

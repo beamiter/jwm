@@ -406,7 +406,9 @@ rates, transfer time at an average speed and a full-width Chinese query
 for the amount transferred. Date cases cover an ISO week date, two
 consecutive shifts, a month boundary and a Chinese range with a weekday
 adjustment. Another case counts weekdays between month boundaries.
-A monthly query finds the last Friday of a given month. Percentage
+Monthly queries find the last Friday and the third workday of a given
+month. Two unit arithmetic cases add a mixed duration and subtract a
+distance using full-width Chinese input. Percentage
 cases cover a discount on a sum, a full-width adjustment followed by
 unit conversion and the percentage change between two values.
 Travel cases cover time for a mixed distance, distance over a mixed
