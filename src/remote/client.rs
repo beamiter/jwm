@@ -3045,6 +3045,17 @@ fn read_initial_frame_records<R: io::Read>(
     }
 }
 
+fn prepare_managed_input_release(events: &mut Vec<ViewerEvent>) -> bool {
+    if events.contains(&ViewerEvent::Close) {
+        return false;
+    }
+    // The backend appends a fresh release and any deferred local intent.
+    // Discard polled input, but keep a clipboard restriction already taken
+    // from the viewer in this same poll.
+    events.retain(|event| *event == ViewerEvent::NarrowClipboard);
+    true
+}
+
 fn release_managed_wayland_control(
     viewer: &mut Viewer,
     writer: &mut Sender,
@@ -3491,8 +3502,7 @@ fn viewer_loop(
             }
         }
         if let Some(toggle) = local_controller {
-            if release_input && !events.contains(&ViewerEvent::Close) {
-                events.clear();
+            if release_input && prepare_managed_input_release(&mut events) {
                 viewer.release_managed_input(&mut events)?;
             }
             toggle.publish_input(viewer.managed_input_grab());
@@ -10869,6 +10879,32 @@ pub(super) mod tests {
             assert_eq!(writer.writes, 1);
             assert_eq!(writer.flushes, usize::from(!fail_write));
         }
+    }
+
+    #[test]
+    fn managed_release_preserves_polled_and_deferred_clipboard_restrictions() {
+        use ViewerEvent::{Close, CycleSource, NarrowClipboard, ReleaseAll};
+
+        for polled in [false, true] {
+            let mut events = if polled {
+                vec![pointer(7), CycleSource, ReleaseAll, NarrowClipboard]
+            } else {
+                Vec::new()
+            };
+            assert!(prepare_managed_input_release(&mut events));
+            // A Wayland presentation may defer the shortcut until release.
+            if !polled {
+                events.push(NarrowClipboard);
+            }
+            events.push(ReleaseAll);
+            assert_eq!(events, [NarrowClipboard, ReleaseAll]);
+            let (batches, _) = collect_input_batches(events, true, true);
+            assert_eq!(batches, [vec![InputEvent::ReleaseAll]]);
+        }
+
+        let mut closing = vec![NarrowClipboard, ReleaseAll, Close];
+        assert!(!prepare_managed_input_release(&mut closing));
+        assert_eq!(closing, [NarrowClipboard, ReleaseAll, Close]);
     }
 
     #[test]

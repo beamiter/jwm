@@ -270,6 +270,7 @@ pub(super) struct Reverse {
     desktop: JwmRemoteDesktopV1,
     control: ClipboardControl,
     pressed: Option<DropSite>,
+    release_keys_on_leave: bool,
 }
 
 impl Drop for Reverse {
@@ -310,6 +311,7 @@ impl Desktop {
         qh: &QueueHandle<State>,
         serial: u32,
     ) {
+        self.cancel_viewer_press();
         if let Some(r) = &mut self.reverse_drop
             && self.local_buttons.len() == 1
             && self.buttons.len() == 1
@@ -329,7 +331,17 @@ impl Desktop {
     pub(super) fn cancel_viewer_press(&mut self) {
         if let Some(r) = &mut self.reverse_drop {
             r.pressed = None;
+            r.release_keys_on_leave = false;
         }
+    }
+
+    pub(super) fn leaving_after_drop(&self) -> bool {
+        self.focused
+            && self.drop_picture().is_some()
+            && self
+                .reverse_drop
+                .as_ref()
+                .is_some_and(|r| r.release_keys_on_leave && r.control.drag_active())
     }
 
     pub(super) fn take_outside_release(&mut self) -> Option<u32> {
@@ -340,7 +352,11 @@ impl Desktop {
         {
             return None;
         }
-        self.reverse_drop.as_ref()?.control.release_native(site)
+        let r = self.reverse_drop.as_mut()?;
+        let token = r.control.release_native(site)?;
+        // The next pointer leave can arrive after this drop was polled.
+        r.release_keys_on_leave = self.grab.seamless.is_none() && !self.keys.is_empty();
+        Some(token)
     }
 
     fn allows_drop(&self) -> bool {
@@ -443,6 +459,7 @@ impl WaylandViewer {
                 desktop: self.registry.bind(name, 3, &qh, ()),
                 control: control.clone(),
                 pressed: None,
+                release_keys_on_leave: false,
             }));
         }
         control.enable_drag(Session::native_viewer(d.reverse_drop.is_some()));
@@ -627,6 +644,83 @@ mod tests {
         }
         for p in [(-0.01, 60.), (80., -1.), (160., 60.), (80., 120.)] {
             assert!(outside_window(picture(), p));
+        }
+    }
+
+    #[test]
+    fn native_desktop_pointer_leave_preserves_ctrl_drop_without_a_grab() {
+        use super::super::{Device as Input, KeymapTable, ViewerEvent::*, WlSurface, ptr};
+        enum Step {
+            Joined,
+            Polled,
+            Restricted,
+            Blur,
+        }
+        use Step::*;
+
+        // No compositor. Keep the local v3 watch alive until the primary release.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let qh = conn.new_event_queue::<State>().handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let pointer = ptr::WlPointer::inert(conn.backend().downgrade());
+        for step in [Joined, Polled, Restricted, Blur] {
+            let control = ClipboardControl::for_test(7);
+            control.enable_drag(Session::native_viewer(true));
+            let surface = WlSurface::inert(conn.backend().downgrade());
+            let mut state = State::new(160, 120);
+            let d = state.desktop.insert(Box::new(Desktop {
+                admitted: true,
+                focused: true,
+                pointer_enabled: true,
+                clipboard: true,
+                surface: Some(surface.clone()),
+                presented: Some(picture()),
+                position: Some((80., 60.)),
+                negotiated: Some(KeymapTable::empty()),
+                keys: [37].into(),
+                reverse_drop: Some(Box::new(Reverse {
+                    desktop: registry.bind(1, 3, &qh, ()),
+                    control: control.clone(),
+                    pressed: None,
+                    release_keys_on_leave: false,
+                })),
+                ..Default::default()
+            }));
+            d.button(1, true, &qh, &conn, 1);
+            d.events(false);
+            d.motion(160., 60., &qh);
+            d.button(1, false, &qh, &conn, 2);
+            assert!(d.keys.contains(&37) && d.leaving_after_drop());
+            let mut events = Vec::new();
+            match step {
+                Joined => {}
+                Polled => events = d.events(false),
+                Blur => {
+                    d.keyboard_leave();
+                    assert_eq!(d.events(false), [ReleaseAll]);
+                    continue;
+                }
+                Restricted => control.policy().narrow(3).unwrap(),
+            }
+            let leave = ptr::Event::Leave { serial: 3, surface };
+            <State as Dispatch<_, _>>::event(&mut state, &pointer, leave, &Input, &conn, &qh);
+            let d = state.desktop.as_mut().unwrap();
+            assert!(d.keys.is_empty() && !d.leaving_after_drop());
+            d.key(37, false);
+            events.extend(d.events(false));
+            assert!(matches!(events.first(), Some(DropOutside { token }) if *token != 0));
+            if matches!(step, Restricted) {
+                assert_eq!(events[1..], [ReleaseAll]);
+            } else {
+                assert!(matches!(
+                    events[1..],
+                    [Key {
+                        keycode: 37,
+                        pressed: false
+                    }]
+                ));
+            }
         }
     }
 

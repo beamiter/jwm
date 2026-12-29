@@ -3,7 +3,7 @@
 use clap::ValueEnum as _;
 use jwm::config::Config;
 use jwm::remote::RemoteResult;
-use jwm::remote::canvas::{self, Canvas, Event, Role};
+use jwm::remote::canvas::{self, Canvas, Event, MAX_DIALOG_EVENTS, Role};
 use jwm::remote::quality::StreamQuality;
 use jwm::remote::usability::ClientStage;
 use std::io;
@@ -566,7 +566,7 @@ impl<'a> Dialog<'a> {
                     // A cancel may already be queued behind a slow stage redraw.
                     // Reuse normal event handling without repainting or refocusing
                     // a closing dialog. Bound the work even under constant motion.
-                    DialogStep::Handoff => handoff = Some(64u8),
+                    DialogStep::Handoff => handoff = Some(MAX_DIALOG_EVENTS),
                 }
             }
             let event = if let Some(left) = &mut handoff {
@@ -646,7 +646,7 @@ impl<'a> Dialog<'a> {
                     y,
                     time,
                 } => {
-                    self.pressed = None;
+                    let was_pressed = self.pressed.take().is_some();
                     if detail == 1 && self.hub.is_none() && handoff.is_none() {
                         self.surface.focus_click(time)?;
                     }
@@ -662,6 +662,7 @@ impl<'a> Dialog<'a> {
                         4 => self.scroll_message(-1),
                         5 => self.scroll_message(1),
                         1 => self.pressed = self.hit(x, y),
+                        _ if was_pressed && matches!(self.mode, Mode::Waiting(..)) => {}
                         _ => continue,
                     }
                     redraw(self)?;
@@ -987,7 +988,7 @@ mod tests {
             fn next_event(&mut self, timeout: Option<u16>) -> RemoteResult<Option<Event>> {
                 assert_eq!(timeout, Some(0));
                 self.polls += 1;
-                assert!(self.polls <= 64);
+                assert!(self.polls <= MAX_DIALOG_EVENTS);
                 Ok(self.events.next())
             }
             fn draw(&mut self, _: &Canvas<'_>) -> RemoteResult<()> {
@@ -1029,15 +1030,24 @@ mod tests {
             control: false,
             shift: false,
         };
-        let click = |pressed, x| Event::Button {
-            detail: 1,
+        let button = |detail, pressed, x| Event::Button {
+            detail,
             pressed,
             x,
             y: 240,
             time: 1,
         };
-        let (down, up) = (click(true, 45), click(false, 45));
+        let (down, up) = (button(1, true, 45), button(1, false, 45));
+        // Four Wayland wheel frames can expand to 64 translated events.
+        for cancel in [vec![escape], vec![down, up]] {
+            let mut queued = vec![button(5, true, 45); 4 * 16];
+            queued.extend(cancel);
+            assert!(matches!(finish(queued), Answer::Cancelled));
+        }
+        let mut full = vec![Event::Redraw; MAX_DIALOG_EVENTS - 1];
+        full.push(escape);
         for queued in [
+            full,
             vec![Event::Motion(10, 20), escape],
             vec![Event::Redraw, Event::Close],
             vec![down, up],
@@ -1046,8 +1056,10 @@ mod tests {
         }
         for queued in [
             vec![down, Event::FocusOut { lost: true }, up],
-            vec![down, click(false, 1)],
-            vec![Event::Motion(10, 20); 128],
+            vec![down, button(1, false, 1)],
+            vec![down, button(3, true, 45), up],
+            vec![down, button(7, true, 45), up],
+            vec![Event::Motion(10, 20); MAX_DIALOG_EVENTS + 1],
         ] {
             assert!(matches!(finish(queued), Answer::Finished));
         }

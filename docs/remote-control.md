@@ -113,7 +113,7 @@ removed before streaming. Its replacement Stop button leaves keyboard
 focus with the application. Paste a one-time invitation with **Ctrl+V**
 in the hub using the local clipboard.
 
-When a desktop connection takes a moment, the picker shows **Connecting**
+When a direct or relay connection takes a moment, the picker shows **Connecting**
 with the current stage. Press **Esc** or click **Cancel** to stop while
 waiting for the first frame. Fast connections open the viewer directly.
 
@@ -154,9 +154,11 @@ the same controls use a 1× buffer.
   When downscaling disjoint outputs the helper also reuses the unchanged
   RGB pixels. In `--stats-json`, `wayland_capture.readback_bytes` measures
   shared-memory reads. Use `bytes` for transmitted data.
-- Click the displayed frame to control it. **Ctrl+Super+F12** releases
-  input. **Ctrl+Super+Alt+F12** successively disables files, images and
-  text. The viewer's `--escape-key` changes F12 for these local shortcuts.
+- Follow the window title to take control. **Ctrl+Super+F12** releases an
+  input grab. In **Input while focused** mode, focus a local application
+  to stop forwarding keys. **Ctrl+Super+Alt+F12** successively disables
+  files, images and text. The viewer's `--escape-key` changes F12 for
+  these local shortcuts.
   In `--toggle` mode **Super+R** closes and **Super+Shift+R** switches source.
 - The native viewer checks presentation feedback and its local keymap.
   Grab mode requires shortcut inhibition, plus pointer constraints for
@@ -1481,8 +1483,9 @@ authenticates and negotiates permissions again. Do not put key contents into a
 shell command or a reconnect script.
 
 Direct and relayed viewers can opt into a small retry budget with
-`--reconnect-attempts`. For a relayed session, keep the same relay options
-and run the host without `--once` so it can register again.
+`--reconnect-attempts`. For a relayed X11 share, keep the same relay options
+and run the host without `--once` so it can register again. A Wayland desktop
+host serves one session. Start a new share on the host before reconnecting.
 
 ```sh
 jwm-remote connect HOST --view-only --reconnect-attempts 3
@@ -2773,10 +2776,12 @@ does not request the file list.
 To drag a file from the host, select it inside the viewer and release
 outside the entire window over the local folder. X11 targets receive an
 XDND offer for `text/uri-list` with the COPY action. A native JWM Wayland
-viewer shows **Drag files out** when receiving is available. Use seamless
-click or hover mode so the pointer can leave. Version 3 of the local
-`jwm_remote_desktop_v1` protocol checks the press on the viewer surface
-and pins the native target at the physical button release. The peer receives
+viewer shows **Drag files out** when receiving is available. To let the
+pointer leave the window, use **Input while focused** (omit `--grab-input`)
+or seamless click or hover mode. You can hold **Ctrl** while dragging out.
+Version 3 of the local `jwm_remote_desktop_v1` protocol checks the press
+on the viewer surface and pins the native target at the physical button
+release. The peer receives
 only a single-use token. A release in the letterbox stays inside the viewer.
 
 For a desktop already joined to a relay, press **Super+R → Ctrl+J** on

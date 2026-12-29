@@ -421,13 +421,15 @@ impl Desktop {
     }
 
     fn clear_picture(&mut self) {
+        // Make room for the release before dropping held keys or buttons.
+        // Even a full queue is valid until a new input edge arrives.
+        self.invalidate_events();
         if self.shown && self.grab.seamless.is_some() {
             self.ungrab(false);
             self.grab.paused = true;
         } else {
             self.release();
         }
-        self.invalidate_events();
         self.hide_menu();
         self.presented = None;
         if let Some(plane) = &mut self.remote_cursor {
@@ -464,8 +466,8 @@ impl Desktop {
         self.pointer_enabled = false;
         self.update_cursor();
         self.negotiated = None;
-        self.ungrab(false);
         self.invalidate();
+        self.grab.release();
     }
 
     fn retry_allowed(&self, transport_lost: bool, backlog: bool) -> bool {
@@ -714,6 +716,12 @@ impl Desktop {
         })
     }
 
+    fn cycle_source(&mut self) {
+        self.invalidate();
+        self.grab.release();
+        self.push(ViewerEvent::CycleSource);
+    }
+
     // Keep UI presses on this side of the connection. A display choice
     // enters the existing selection path only after releasing held input.
     fn menu_input(&mut self, input: MenuInput) -> bool {
@@ -739,12 +747,10 @@ impl Desktop {
                 self.grab.paused = true;
             }
             MenuAction::Cycle | MenuAction::Select(_) if self.cycle => {
-                self.ungrab(false);
-                self.invalidate();
                 if let MenuAction::Select(id) = action {
                     self.choice = Some(id);
                 }
-                self.push(ViewerEvent::CycleSource);
+                self.cycle_source();
             }
             _ => {}
         }
@@ -928,24 +934,32 @@ impl Desktop {
             && button == 1
             && let Some(token) = self.take_outside_release()
         {
-            self.push(ViewerEvent::DropOutside { token });
-            if self.grab.seamless.is_some() {
-                self.grab.release();
-                // ReleaseAll would also discard the drop from the outgoing batch.
-                for keycode in std::mem::take(&mut self.keys) {
-                    self.push(ViewerEvent::Key {
-                        keycode,
-                        pressed: false,
-                    });
-                }
-                self.axes = Scroll::default();
-            }
+            self.finish_outside_drop(token);
             return;
         }
         self.push(ViewerEvent::Button { button, pressed });
         if !pressed && self.point().is_none() {
             self.outside_image(Instant::now());
         }
+    }
+
+    fn finish_outside_drop(&mut self, token: u32) {
+        self.push(ViewerEvent::DropOutside { token });
+        if self.grab.seamless.is_some() {
+            self.grab.release();
+            self.release_drop_keys();
+        }
+    }
+
+    fn release_drop_keys(&mut self) {
+        // ReleaseAll would also discard the drop from the outgoing batch.
+        for keycode in std::mem::take(&mut self.keys) {
+            self.push(ViewerEvent::Key {
+                keycode,
+                pressed: false,
+            });
+        }
+        self.axes = Scroll::default();
     }
 
     fn scroll(&mut self) {
@@ -1029,9 +1043,7 @@ impl Desktop {
                     return false;
                 }
                 if self.cycle {
-                    self.ungrab(false);
-                    self.invalidate();
-                    self.push(ViewerEvent::CycleSource);
+                    self.cycle_source();
                 }
             } else if self.toggle {
                 self.closing = true;
@@ -1044,14 +1056,11 @@ impl Desktop {
             return false;
         }
         match (held(0), held(3)) {
-            (true, false) if self.cycle => {
-                self.ungrab(false);
-                self.invalidate();
-                self.push(ViewerEvent::CycleSource);
-            }
+            (true, false) if self.cycle => self.cycle_source(),
             (false, true) if self.clipboard => {
                 self.user_restricted_clipboard = true;
                 self.hide_menu();
+                self.invalidate_events();
                 self.release();
                 self.push(ViewerEvent::NarrowClipboard);
             }
@@ -1105,6 +1114,10 @@ impl Desktop {
         {
             return;
         }
+        if self.buttons.is_empty() {
+            // A fresh chord cannot inherit a previous outside release.
+            self.cancel_viewer_press();
+        }
         self.keys.insert(code);
         self.push(ViewerEvent::Key {
             keycode: code,
@@ -1119,11 +1132,8 @@ impl Desktop {
 
     pub(super) fn events(&mut self, closed: bool) -> Vec<ViewerEvent> {
         if closed {
-            self.ungrab(false);
             self.events.clear();
-            if self.pointer_enabled || self.negotiated.is_some() {
-                self.push(ViewerEvent::ReleaseAll);
-            }
+            self.release_control(false);
             self.push(ViewerEvent::Close);
         } else if !self.menu_pointer()
             && std::mem::take(&mut self.grab.sync_hover)
@@ -1291,6 +1301,9 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 if d.grab.seamless.is_some() {
                     d.ungrab(false);
                 } else {
+                    if d.leaving_after_drop() {
+                        d.release_drop_keys();
+                    }
                     d.release();
                 }
             }
@@ -2321,6 +2334,51 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_full_queue_releases_before_local_control() {
+        let full = || {
+            let mut d = entering_hover();
+            d.buttons.insert(1);
+            for index in 0..MAX_EVENTS {
+                d.push(ViewerEvent::Button {
+                    button: 5,
+                    pressed: index % 2 == 0,
+                });
+            }
+            assert!(d.check().is_ok());
+            d
+        };
+        for action in [
+            Desktop::keyboard_leave,
+            Desktop::invalidate,
+            Desktop::discard_picture,
+        ] {
+            let mut d = full();
+            action(&mut d);
+            assert!(d.check().is_ok());
+            assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        }
+        let mut d = full();
+        d.cycle_source();
+        assert!(d.check().is_ok());
+        assert_eq!(
+            d.events(false),
+            [ViewerEvent::ReleaseAll, ViewerEvent::CycleSource]
+        );
+        let mut d = full();
+        assert_eq!(
+            d.events(true),
+            [ViewerEvent::ReleaseAll, ViewerEvent::Close]
+        );
+        assert!(d.check().is_ok());
+
+        // Exceeding the limit remains terminal even if a local action follows.
+        let mut d = full();
+        d.push(ViewerEvent::Pointer { x: 1, y: 2 });
+        d.cycle_source();
+        assert!(d.check().is_err());
+    }
+
+    #[test]
     fn native_desktop_focus_loss_fences_balanced_input_before_and_after_poll() {
         for polled in [false, true] {
             let mut d = entering_hover();
@@ -2898,6 +2956,29 @@ mod tests {
                 pointer.key(code, true);
             }
             assert_eq!(pointer.events(false), [ViewerEvent::ReleaseAll]);
+
+            // A full wheel backlog in a pointer-only session must not
+            // postpone a local restriction or release the active grab.
+            let mut narrow = entering_hover();
+            narrow.escape = KEY_F12;
+            narrow.clipboard = true;
+            narrow.local_map = pointer.local_map.take();
+            narrow.shortcuts_active();
+            for index in 0..MAX_EVENTS {
+                narrow.push(ViewerEvent::Button {
+                    button: 5,
+                    pressed: index % 2 == 0,
+                });
+            }
+            for code in [37, 133, 64, 96] {
+                narrow.key(code, true);
+            }
+            assert!(narrow.check().is_ok() && narrow.user_restricted_clipboard);
+            assert!(narrow.grab.ready() && narrow.presented.is_some());
+            assert_eq!(
+                narrow.events(false),
+                [ViewerEvent::ReleaseAll, ViewerEvent::NarrowClipboard]
+            );
             assert_eq!(
                 run(&[37, 50, 96]).events(false),
                 [ViewerEvent::ReleaseAll, ViewerEvent::CycleSource]

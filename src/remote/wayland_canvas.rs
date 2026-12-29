@@ -3,7 +3,7 @@
 //! starts. The separate stop strip never requests keyboard ownership.
 use super::{
     RemoteResult,
-    canvas::{Canvas, Event, Layout, PaintScale, Role, Window},
+    canvas::{Canvas, Event, Layout, MAX_DIALOG_EVENTS, PaintScale, Role, Window},
     wayland_capture::PROTOCOL_TIMEOUT,
     wayland_io::{allocate_shm, buffer_layout, local_connection, pump_wayland, read_keymap},
     wayland_scroll::Scroll,
@@ -169,11 +169,15 @@ impl State {
         {
             self.events.pop_back();
         }
-        if self.events.len() >= 256 {
+        if self.events.len() >= MAX_DIALOG_EVENTS {
             self.closed = true;
             return;
         }
         self.events.push_back(event);
+    }
+
+    fn cancel_only(&self) -> bool {
+        self.panel.as_ref().is_some_and(|panel| panel.cancel_only)
     }
 
     // Only the waiting panel has a single Cancel action. An Esc or a
@@ -216,7 +220,18 @@ impl State {
             self.scroll.observe(event);
             return;
         }
-        let ([vertical, _], time) = self.scroll.finish();
+        let ([vertical, horizontal], time) = self.scroll.finish();
+        // A horizontal step interrupts a held Cancel just like X11 buttons
+        // 6/7. Only vertical steps scroll the prompt.
+        if vertical == 0 && horizontal != 0 && self.cancel_only() {
+            self.emit(Event::Button {
+                detail: if horizontal > 0 { 7 } else { 6 },
+                pressed: true,
+                x,
+                y,
+                time,
+            });
+        }
         for _ in 0..vertical.abs() {
             self.emit(Event::Button {
                 detail: if vertical > 0 { 5 } else { 4 },
@@ -805,7 +820,7 @@ impl Dispatch<kb::WlKeyboard, ()> for State {
             {
                 s.focused = false;
                 s.repeat = None;
-                if s.panel.as_ref().is_some_and(|panel| panel.cancel_only) {
+                if s.cancel_only() {
                     s.retain_waiting_cancel();
                 } else {
                     s.events.clear();
@@ -875,14 +890,20 @@ impl Dispatch<ptr::WlPointer, ()> for State {
                 s.emit(Event::Motion(surface_x as i16, surface_y as i16));
             }
             ptr::Event::Button {
-                button: 272,
+                button,
                 time,
                 state: WEnum::Value(edge),
                 ..
             } => {
+                let detail = match (button, edge) {
+                    (272, _) => 1,
+                    (273, ptr::ButtonState::Pressed) if s.cancel_only() => 3,
+                    (274, ptr::ButtonState::Pressed) if s.cancel_only() => 2,
+                    _ => return,
+                };
                 if let Some((x, y)) = s.position {
                     s.emit(Event::Button {
-                        detail: 1,
+                        detail,
                         pressed: edge == ptr::ButtonState::Pressed,
                         x,
                         y,
@@ -988,6 +1009,29 @@ mod tests {
         assert_eq!(s.events, [click(4, 51), click(5, 54)]);
     }
 
+    #[test]
+    fn dialog_wheel_frames_expand_into_a_bounded_queue() {
+        let mut s = State {
+            position: Some((45, 240)),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            s.scroll_event(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value120: 16 * 120,
+            });
+            s.scroll_event(ptr::Event::Frame);
+        }
+        assert_eq!(s.events.len(), 64);
+        for _ in s.events.len()..MAX_DIALOG_EVENTS {
+            s.emit(Event::Redraw);
+        }
+        assert!(!s.closed);
+        s.emit(Event::Redraw);
+        assert!(s.closed);
+        assert_eq!(s.events.len(), MAX_DIALOG_EVENTS);
+    }
+
     #[cfg(feature = "backend-wayland-udev")]
     fn wire_dialog(role: Role) -> (Server, Client, Surface) {
         use crate::backend::wayland::state::JwmClientState;
@@ -1029,6 +1073,43 @@ mod tests {
             .wait(|s| s.panel.as_ref().unwrap().configured.is_some())
             .unwrap();
         (server, client, dialog)
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn only_waiting_dialogs_forward_click_interruptions() {
+        use smithay::reexports::wayland_server::protocol::wl_pointer::{Axis, ButtonState};
+
+        for role in [Role::Dialog, Role::Secret, Role::Sharing, Role::Waiting] {
+            let (mut server, client, mut dialog) = wire_dialog(role);
+            let pointer = server
+                .state
+                .seat
+                .get_pointer()
+                .unwrap()
+                .client_pointers(&client)
+                .next()
+                .unwrap();
+            dialog.state.position = Some((45, 240));
+            for button in [273, 274] {
+                pointer.button(1, 1, button, ButtonState::Pressed);
+                pointer.button(2, 2, button, ButtonState::Released);
+            }
+            pointer.axis(3, Axis::HorizontalScroll, -15.);
+            pointer.frame();
+            pointer.axis(4, Axis::HorizontalScroll, 15.);
+            pointer.frame();
+            server.roundtrip();
+            if role == Role::Waiting {
+                for expected in [3, 2, 6, 7] {
+                    assert!(matches!(
+                        dialog.next_event(Some(500)).unwrap(),
+                        Some(Event::Button { detail, pressed: true, .. }) if detail == expected
+                    ));
+                }
+            }
+            assert_eq!(dialog.next_event(Some(0)).unwrap(), None);
+        }
     }
 
     #[cfg(feature = "backend-wayland-udev")]

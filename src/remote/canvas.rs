@@ -273,6 +273,11 @@ pub enum Event {
     },
 }
 
+/// One queue of translated dialog events. A closing connection prompt must
+/// reach a cancellation at the back of a full queue while remaining bounded
+/// under continuous input.
+pub const MAX_DIALOG_EVENTS: usize = 256;
+
 /// The window system supplies the available area in logical coordinates.
 /// Only the caller knows how many rows and message lines need to fit.
 pub(super) type Layout<'a> = dyn FnMut(u16, u16) -> RemoteResult<(usize, usize)> + 'a;
