@@ -9,7 +9,7 @@ use xbar_core::{
 };
 
 const FRAME: Duration = Duration::from_millis(16);
-const DWELL: Duration = Duration::from_millis(240);
+pub(super) const DWELL: Duration = Duration::from_millis(240);
 const RENEW: Duration = Duration::from_millis(700);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

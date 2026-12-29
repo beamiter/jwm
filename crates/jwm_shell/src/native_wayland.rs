@@ -50,7 +50,7 @@ use xbar_core::{
 };
 
 use crate::edge_shell::{
-    Action, Hit, Panel, PanelIdentity, Preview, ShellState,
+    Action, Hit, Panel, PanelIdentity, Preview, PreviewHover, ShellState,
     painter::{Painter, material, rounded},
     preview_delivery,
 };
@@ -137,7 +137,7 @@ impl NativeShell {
                         scale: scale.clamp(0.25, 8.0),
                         state: initial,
                         handler,
-                        preview: None,
+                        preview: PreviewHover::default(),
                         acknowledged: None,
                         last_preview: Instant::now(),
                         reported_shelf: None,
@@ -495,9 +495,10 @@ impl NativePanel {
     fn update_hover(
         &mut self,
         now: Instant,
+        buttons_held: bool,
         tokens: Option<xbar_core::shell_palette::SemanticTokens>,
     ) -> Option<Option<Preview>> {
-        if !self.pointer_inside || self.pointer_down {
+        if !self.pointer_inside || self.pointer_down || buttons_held {
             return None;
         }
         let (x, y) = presented_point(self.pointer_position?, self.presented_offset);
@@ -536,7 +537,7 @@ struct Host {
     scale: f64,
     state: ShellState,
     handler: Arc<dyn Fn(Action) + Send + Sync>,
-    preview: Option<Preview>,
+    preview: PreviewHover,
     acknowledged: Option<Preview>,
     last_preview: Instant,
     reported_shelf: Option<(u64, u64, BarPlacement)>,
@@ -564,6 +565,9 @@ impl Host {
     fn configure_surfaces(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let config = self.config();
         let shown = self.shown();
+        if !shown || config.mode(BarEdge::Bottom) == RevealMode::Disabled {
+            self.set_preview(None);
+        }
         if !shown
             || self.keyboard_panel.is_some_and(|index| {
                 config.mode(self.panels[index].scene.edge) == RevealMode::Disabled
@@ -739,9 +743,6 @@ impl Host {
                     panel.scene.hovered = None;
                 }
             }
-        }
-        if state.visible == Some(false) {
-            self.set_preview(None);
         }
         let reconfigure = self.state.output != state.output
             || self.state.visible != state.visible
@@ -976,7 +977,11 @@ impl Host {
                 }
             }
             panel.dirty = false;
-            if let Some(preview) = panel.update_hover(Instant::now(), self.state.tokens) {
+            if let Some(preview) = panel.update_hover(
+                Instant::now(),
+                !self.scroll.buttons.is_empty(),
+                self.state.tokens,
+            ) {
                 next_hover = Some(preview);
             }
         }
@@ -1099,9 +1104,9 @@ impl Host {
                     .chain(panel.scene.reveal.frame_deadline())
             })
             .min();
-        let preview = if self.preview != self.acknowledged {
+        let preview = if self.preview.active != self.acknowledged {
             Some(self.last_preview + Duration::from_millis(100))
-        } else if self.preview.is_some() {
+        } else if self.preview.active.is_some() {
             Some(self.last_preview + Duration::from_millis(250))
         } else {
             None
@@ -1109,6 +1114,7 @@ impl Host {
         reveal
             .into_iter()
             .chain(preview)
+            .chain(self.preview.deadline())
             .chain(
                 self.panels
                     .iter()
@@ -1141,7 +1147,9 @@ impl Host {
                     && let Some(view) = panel.view
                 {
                     panel.commit_view(self.state.output, view);
-                    if let Some(preview) = panel.update_hover(now, self.state.tokens) {
+                    if let Some(preview) =
+                        panel.update_hover(now, !self.scroll.buttons.is_empty(), self.state.tokens)
+                    {
                         next_hover = Some(preview);
                     }
                 } else {
@@ -1172,26 +1180,30 @@ impl Host {
                 self.send(action);
             }
         }
-        if self.last_preview.elapsed() >= Duration::from_millis(100) {
+        if self.preview.advance(now) {
+            self.send_preview(false);
+        } else if self.last_preview.elapsed() >= Duration::from_millis(100) {
             self.send_preview(self.last_preview.elapsed() >= Duration::from_millis(250));
         }
         self.draw(qh)
     }
     fn set_preview(&mut self, preview: Option<Preview>) {
-        let preview = preview.filter(|preview| preview.is_current(&self.state.snapshot));
-        if self.preview != preview {
-            self.preview = preview;
+        let preview = preview.filter(|preview| {
+            self.keyboard_panel.is_none() && preview.is_current(&self.state.snapshot)
+        });
+        if self.preview.select(preview, Instant::now()) {
             self.send_preview(false);
         }
     }
     fn send_preview(&mut self, renewal: bool) {
-        self.preview = self
+        self.preview.active = self
             .preview
+            .active
             .filter(|preview| preview.is_current(&self.state.snapshot));
         self.acknowledged = self
             .acknowledged
             .filter(|preview| preview.epoch_current(&self.state.snapshot));
-        if let Some(action) = preview_delivery(self.preview, self.acknowledged, renewal) {
+        if let Some(action) = preview_delivery(self.preview.active, self.acknowledged, renewal) {
             self.send(Action::Model(action));
             self.last_preview = Instant::now();
         }
@@ -1387,7 +1399,9 @@ impl Host {
                 panel.pointer_position = Some(position);
                 panel.scene.reveal.enter(now, &config);
                 panel.dirty = true;
-                if let Some(preview) = panel.update_hover(now, self.state.tokens) {
+                if let Some(preview) =
+                    panel.update_hover(now, !self.scroll.buttons.is_empty(), self.state.tokens)
+                {
                     self.set_preview(preview);
                 }
             }
@@ -1425,7 +1439,8 @@ impl Host {
                     panel.scene.reveal.enter(now, &config);
                 }
                 panel.pointer_position = Some(position);
-                let preview = panel.update_hover(now, self.state.tokens);
+                let preview =
+                    panel.update_hover(now, !self.scroll.buttons.is_empty(), self.state.tokens);
                 let hovered = panel.scene.scroll_hit(x, y, self.state.tokens);
                 self.scroll
                     .controls
@@ -1438,8 +1453,15 @@ impl Host {
                     self.set_preview(preview);
                 }
             }
-            PointerEventKind::Press { button: 0x110, .. } if interactive => {
+            PointerEventKind::Press { button, .. } if interactive => {
+                // Every mouse button can initiate an implicit grab. Never
+                // show a task preview under a drag or a quick restore click.
+                self.set_preview(None);
                 let panel = &mut self.panels[index];
+                panel.scene.dock.pointer(None, now);
+                if button != 0x110 {
+                    return Ok(());
+                }
                 panel.pointer_down = true;
                 let hit = panel
                     .scene
@@ -1448,7 +1470,6 @@ impl Host {
                     .find(|hit| hit.contains(x, y))
                     .cloned();
                 panel.scene.pressed = hit;
-                panel.scene.dock.pointer(None, now);
                 panel.dirty = true;
                 if let Some(action) = panel.scene.drag_level(y, true) {
                     self.send(action);
@@ -1475,6 +1496,8 @@ impl Host {
                     self.send(action);
                 }
                 let panel = &mut self.panels[index];
+                // The last release starts a new dwell even without motion.
+                panel.dirty |= self.scroll.buttons.is_empty();
                 let hit = if button == 0x110 {
                     panel.pointer_down = false;
                     panel.dirty = true;

@@ -234,9 +234,11 @@ impl EdgeShell {
                                     .chain(panel.reveal.frame_deadline())
                             })
                             .chain(host.panels.iter().filter_map(|p| p.dock.deadline()))
+                            .chain(host.preview.deadline())
                             .min()
                             .map_or(-1, poll_millis);
-                        let timeout = if host.preview.is_some() || host.preview_ack.is_some() {
+                        let timeout = if host.preview.active.is_some() || host.preview_ack.is_some()
+                        {
                             if timeout < 0 { 100 } else { timeout.min(100) }
                         } else {
                             timeout
@@ -652,7 +654,10 @@ impl Panel {
 
     /// A button sliding past the pointer must not open a window preview.
     pub(crate) fn hover_preview(&self) -> Option<Preview> {
-        if !self.reveal.visible() || self.reveal.frame_deadline().is_some() {
+        if self.pressed.is_some()
+            || !self.reveal.visible()
+            || self.reveal.frame_deadline().is_some()
+        {
             return None;
         }
         match self.hits.get(self.hovered?)?.action {
@@ -669,6 +674,41 @@ pub(crate) struct Preview {
     pub(crate) generation: u64,
     pub(crate) geometry: xbar_core::DockItemGeometry,
 }
+
+/// Keep minimized previews on the same dwell as running tasks. A pending
+/// target is never a lease. Retire any old lease immediately on a switch.
+#[derive(Default)]
+pub(crate) struct PreviewHover {
+    pub(crate) active: Option<Preview>,
+    pending: Option<(Preview, Instant)>,
+}
+
+impl PreviewHover {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, at)| at)
+    }
+
+    /// Returns true only if the previous preview needs immediate withdrawal.
+    pub(crate) fn select(&mut self, next: Option<Preview>, now: Instant) -> bool {
+        if next == self.active.or(self.pending.map(|(target, _)| target)) {
+            return false;
+        }
+        self.pending = next.map(|target| (target, now + dock_hover::DWELL));
+        self.active.take().is_some()
+    }
+
+    pub(crate) fn advance(&mut self, now: Instant) -> bool {
+        if let Some((target, at)) = self.pending
+            && now >= at
+        {
+            self.pending = None;
+            self.active = Some(target);
+            return true;
+        }
+        false
+    }
+}
+
 impl Preview {
     pub(crate) fn epoch_current(self, snapshot: &BarSnapshot) -> bool {
         self.session == snapshot.wm_session_id
@@ -744,7 +784,7 @@ struct Host {
     frosted_params: GlassParams,
     handler: Arc<dyn Fn(Action) + Send + Sync>,
     managed: bool,
-    preview: Option<Preview>,
+    preview: PreviewHover,
     preview_ack: Option<Preview>,
     preview_sent: Instant,
     reported_dock: std::collections::HashMap<xbar_core::WindowToken, xbar_core::DockItemGeometry>,
@@ -870,7 +910,7 @@ impl Host {
             frosted_params,
             handler,
             managed,
-            preview: None,
+            preview: PreviewHover::default(),
             preview_ack: None,
             preview_sent: Instant::now(),
             reported_dock: std::collections::HashMap::new(),
@@ -1427,7 +1467,9 @@ impl Host {
     }
 
     fn timers(&mut self, now: Instant) -> Result<()> {
-        if self.preview_sent.elapsed() >= std::time::Duration::from_millis(300) {
+        if self.preview.advance(now) {
+            self.send_preview(false);
+        } else if self.preview_sent.elapsed() >= std::time::Duration::from_millis(300) {
             self.send_preview(true);
         }
         if !self.shown {
@@ -1643,6 +1685,38 @@ impl Host {
             if !self.shown {
                 continue;
             }
+            // Drags can enter from another window without a ButtonPress
+            // here. X11 reports the mask from just before each event.
+            let dock =
+                window == self.panels[index].window && self.panels[index].edge == BarEdge::Bottom;
+            let buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+            let dock_drag = dock
+                && match &event {
+                    Event::EnterNotify(e) => e.state.intersects(buttons),
+                    Event::MotionNotify(e) => e.state.intersects(buttons),
+                    Event::ButtonPress(e) => matches!(e.detail, 1..=3),
+                    _ => false,
+                };
+            if dock_drag {
+                self.pointer = None;
+                self.panels[index].dock.pointer(None, now);
+                self.set_preview(None);
+            } else if dock
+                && let Event::ButtonRelease(e) = &event
+                && matches!(e.detail, 1..=3)
+            {
+                let released = match e.detail {
+                    1 => KeyButMask::BUTTON1,
+                    2 => KeyButMask::BUTTON2,
+                    _ => KeyButMask::BUTTON3,
+                };
+                if (e.state & buttons) == released {
+                    self.pointer = Some((window, e.event_x, e.event_y));
+                    if e.detail != 1 && self.update_hover(index, now) {
+                        self.paint(index)?;
+                    }
+                }
+            }
             match event {
                 Event::Expose(e) if e.count == 0 => self.paint(index)?,
                 // Activating a pointer grab synthesizes a crossing to the
@@ -1672,7 +1746,7 @@ impl Host {
                         );
                     } else {
                         panel.reveal.enter(now, &self.config);
-                        self.pointer = Some((window, e.event_x, e.event_y));
+                        self.pointer = (!dock_drag).then_some((window, e.event_x, e.event_y));
                         if self.update_hover(index, now) {
                             self.paint(index)?;
                         }
@@ -1710,7 +1784,7 @@ impl Host {
                         );
                         continue;
                     }
-                    self.pointer = Some((window, e.event_x, e.event_y));
+                    self.pointer = (!dock_drag).then_some((window, e.event_x, e.event_y));
                     let (_, y) = panel.local(e.event_x, e.event_y);
                     let level = panel.drag_level(y, false);
                     let changed = level.is_some();
@@ -1735,9 +1809,6 @@ impl Host {
                     if e.detail == 1 {
                         let panel = &mut self.panels[index];
                         panel.pressed = hit;
-                        if panel.edge == BarEdge::Bottom {
-                            panel.dock.pointer(None, now);
-                        }
                         if let Some(action) = panel.drag_level(y, true) {
                             self.send(action);
                         }
@@ -1777,7 +1848,9 @@ impl Host {
                         self.send(action);
                     }
                     let pressed = self.panels[index].pressed.take();
-                    if pressed.is_some() {
+                    let refresh_hover =
+                        self.panels[index].edge == BarEdge::Bottom && self.update_hover(index, now);
+                    if pressed.is_some() || refresh_hover {
                         self.paint(index)?;
                     }
                     if let Some(pressed) = pressed
@@ -1877,14 +1950,13 @@ impl Host {
                 .as_ref()
                 .is_some_and(|snapshot| preview.is_current(snapshot))
         });
-        if self.preview != preview {
-            self.preview = preview;
+        if self.preview.select(preview, Instant::now()) {
             self.send_preview(false);
         }
     }
 
     fn send_preview(&mut self, renewal: bool) {
-        self.preview = self.preview.filter(|preview| {
+        self.preview.active = self.preview.active.filter(|preview| {
             self.snapshot
                 .as_ref()
                 .is_some_and(|snapshot| preview.is_current(snapshot))
@@ -1896,7 +1968,7 @@ impl Host {
         });
         // Fresh ENTER remains fresh until its IPC request is acknowledged.
         // A delivered enter retired before acknowledgement receives a LEAVE.
-        let action = preview_delivery(self.preview, self.preview_ack, renewal);
+        let action = preview_delivery(self.preview.active, self.preview_ack, renewal);
         if let Some(action) = action {
             self.preview_sent = Instant::now();
             self.send(Action::Model(action));
@@ -2401,6 +2473,35 @@ mod lease_tests {
             generation: 27,
             geometry: xbar_core::DockItemGeometry::new(-1200, 700, 160, 52),
         }
+    }
+    #[test]
+    fn minimized_dwell_survives_motion_but_never_follows_a_replacement() {
+        let mut hover = PreviewHover::default();
+        let t = Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        let a = preview(37);
+        assert!(!hover.select(Some(a), t));
+        assert!(!hover.select(Some(a), at(235)));
+        assert!(!hover.advance(at(239)));
+        assert_eq!(hover.deadline(), Some(at(240)));
+        assert!(hover.advance(at(240)));
+        assert!(!hover.select(Some(a), at(270)));
+        assert!(hover.deadline().is_none());
+        let b = Preview {
+            generation: a.generation + 1,
+            ..a
+        };
+        assert!(hover.select(Some(b), at(300)));
+        assert_eq!(
+            preview_delivery(hover.active, Some(a), false),
+            Some(a.action(false, false))
+        );
+        assert!(!hover.select(Some(preview(38)), at(530)));
+        assert!(!hover.advance(at(540)));
+        assert_eq!(hover.deadline(), Some(at(770)));
+        assert!(!hover.select(None, at(755)));
+        assert!(!hover.advance(at(900)));
+        assert!(hover.active.is_none() && hover.deadline().is_none());
     }
     #[test]
     fn fresh_enter_retries_until_acknowledged_then_renews() {
