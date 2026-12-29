@@ -776,13 +776,13 @@ impl AgentEntry {
     }
 
     fn search_fields(&self) -> [std::borrow::Cow<'_, str>; 4] {
-        let current = [
-            &self.title,
-            &self.project_id,
-            &self.provider,
-            &self.session_id,
-        ];
-        std::array::from_fn(|i| self.search[i].get(current[i]))
+        let [title, project, provider, id] = &self.search;
+        [
+            title.get(&self.title),
+            project.get(&self.project_id),
+            provider.get(&self.provider),
+            id.get(&self.session_id),
+        ]
     }
 
     pub fn row(&self) -> String {
@@ -1146,16 +1146,24 @@ impl<'a> SearchQuery<'a> {
         if self.phrase.is_empty() {
             return Some(MatchScore::Subsequence(0));
         }
-        let mut best = None;
+        // Check inexpensive matches across the entire row before scanning
+        // any one field. A later exact match still outranks an earlier prefix.
+        let mut prefix = false;
         for field in fields.clone() {
-            // A prefix in one field must not hide a full match in another.
             if field == self.phrase {
                 return Some(MatchScore::Exact);
             }
-            if best != Some(usize::MAX) {
-                best = best.max(fuzzy_score(field, self.phrase));
+            if !prefix && field.starts_with(self.phrase) {
+                prefix = true;
             }
         }
+        if prefix {
+            return Some(MatchScore::Literal(usize::MAX));
+        }
+        let best = fields
+            .clone()
+            .filter_map(|field| score_nonprefix(field, self.phrase))
+            .max();
         // A substring score is usize::MAX minus a byte offset.
         if let Some(score) = best.filter(|score| *score > usize::MAX / 2) {
             return Some(MatchScore::Literal(score));
@@ -1611,24 +1619,23 @@ pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    // Exact character matches cannot consume fewer UTF-8 bytes than the query.
-    if needle.len() > haystack.len() {
-        return None;
-    }
     if haystack.starts_with(needle) {
         return Some(usize::MAX);
     }
-    if let Some(pos) = haystack.find(needle) {
-        // Rust strings cannot exceed isize::MAX bytes, so this keeps every
-        // substring above the bounded subsequence range without underflow.
-        // Unlike a saturating positional penalty, it preserves strict order
-        // even for matches deep inside client-provided titles.
-        return Some(usize::MAX - pos);
-    }
-    // A one-byte query cannot have a scattered match.
-    if needle.len() == 1 {
+    score_nonprefix(haystack, needle)
+}
+
+// Both callers have ruled out an empty query and a matching prefix.
+// An equal-length subsequence could only match the entire field.
+fn score_nonprefix(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.len() >= haystack.len() {
         return None;
     }
+    if let [byte] = needle.as_bytes() {
+        return haystack.find(char::from(*byte)).map(|at| usize::MAX - at);
+    }
+    // A substring is also a subsequence. Reject misses before constructing
+    // a substring searcher for every field of every row.
     let mut score = 0;
     // ASCII bytes cannot occur inside multibyte UTF-8 characters. A byte scan
     // keeps the exact gap penalties even for multilingual titles.
@@ -1641,26 +1648,31 @@ pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
             }
             score = (score + 100usize.saturating_sub(gap)).min(9_999);
         }
-        return Some(score);
-    }
-    let mut at = 0;
-    // Walk the UTF-8 input once. Repeated str::find(char) constructs a new
-    // searcher for every query character, particularly costly for long Unicode
-    // queries in debug builds. char_indices preserves the original byte-gap
-    // scoring while keeping subsequence matching linear in the haystack.
-    let mut characters = haystack.char_indices();
-    for (needle_at, ch) in needle.char_indices() {
-        let (position, _) = characters.find(|&(_, candidate)| candidate == ch)?;
-        let rel = position - at;
-        at = position + ch.len_utf8();
-        // Each remaining exact character needs the same UTF-8 bytes in both
-        // strings. Stop an impossible long query before scanning the suffix.
-        if haystack.len() - at < needle.len() - needle_at - ch.len_utf8() {
+    } else {
+        if haystack.is_ascii() {
             return None;
         }
-        score = (score + 100usize.saturating_sub(rel)).min(9_999);
+        let mut at = 0;
+        // Walk the UTF-8 input once. Repeated str::find(char) constructs a new
+        // searcher for every query character, particularly costly for long Unicode
+        // queries in debug builds. char_indices preserves the original byte-gap
+        // scoring while keeping subsequence matching linear in the haystack.
+        let mut characters = haystack.char_indices();
+        for (needle_at, ch) in needle.char_indices() {
+            let (position, _) = characters.find(|&(_, candidate)| candidate == ch)?;
+            let rel = position - at;
+            at = position + ch.len_utf8();
+            // Each remaining exact character needs the same UTF-8 bytes in both
+            // strings. Stop an impossible long query before scanning the suffix.
+            if haystack.len() - at < needle.len() - needle_at - ch.len_utf8() {
+                return None;
+            }
+            score = (score + 100usize.saturating_sub(rel)).min(9_999);
+        }
     }
-    Some(score)
+    // The earliest scattered match can precede a later literal. Preserve
+    // the literal's rank and its original byte offset even in long titles.
+    Some(haystack.find(needle).map_or(score, |at| usize::MAX - at))
 }
 
 // -------------------------------------------------------------------------
@@ -3986,6 +3998,29 @@ mod tests {
         );
         assert_eq!(fuzzy_score("中ab🙂a", "aba"), Some(293));
         assert_eq!(fuzzy_score("中ab🙂a", "abaa"), None);
+    }
+
+    #[test]
+    fn a_late_literal_beats_an_earlier_scattered_match() {
+        for (field, needle) in [
+            ("s-x-sxs", "sxs"),
+            ("中x文·中文", "中文"),
+            ("a🙂-b中a🙂b", "a🙂b"),
+            ("🙂σ🙂末🙂🙂", "🙂🙂"),
+        ] {
+            let position = field.find(needle).unwrap();
+            let score = usize::MAX - position;
+            assert_eq!(fuzzy_score(field, needle), Some(score));
+            let query = SearchQuery::new(needle);
+            assert_eq!(
+                query.score([field].into_iter(), &[]),
+                Some(MatchScore::Literal(score))
+            );
+            assert_eq!(
+                query.score(std::iter::empty(), &[field.to_owned()]),
+                Some(MatchScore::Alias(score.min(usize::MAX - 1)))
+            );
+        }
     }
 
     #[test]
