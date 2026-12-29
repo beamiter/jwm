@@ -1607,8 +1607,25 @@ pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
         // even for matches deep inside client-provided titles.
         return Some(usize::MAX - pos);
     }
-    let mut at = 0;
+    // A one-byte query cannot have a scattered match.
+    if needle.len() == 1 {
+        return None;
+    }
     let mut score = 0;
+    // ASCII bytes cannot occur inside multibyte UTF-8 characters. A byte scan
+    // keeps the exact gap penalties even for multilingual titles.
+    if needle.is_ascii() {
+        let mut bytes = haystack.as_bytes().iter();
+        for (i, byte) in needle.as_bytes().iter().enumerate() {
+            let gap = bytes.position(|candidate| candidate == byte)?;
+            if bytes.len() < needle.len() - i - 1 {
+                return None;
+            }
+            score = (score + 100usize.saturating_sub(gap)).min(9_999);
+        }
+        return Some(score);
+    }
+    let mut at = 0;
     // Walk the UTF-8 input once. Repeated str::find(char) constructs a new
     // searcher for every query character, particularly costly for long Unicode
     // queries in debug builds. char_indices preserves the original byte-gap
@@ -3917,6 +3934,20 @@ mod tests {
     }
 
     #[test]
+    fn ascii_subsequences_preserve_byte_gaps_and_match_order() {
+        assert_eq!(fuzzy_score("中a🙂bσc", "abc"), Some(291));
+        assert_eq!(fuzzy_score("中a🙂bσc", "acb"), None);
+        assert_eq!(fuzzy_score("中a🙂bσc", "z"), None);
+        assert_eq!(fuzzy_score("中a🙂bσc", "b"), Some(usize::MAX - 8));
+        assert_eq!(
+            fuzzy_score(&format!("a{}b", "🙂".repeat(30)), "ab"),
+            Some(100)
+        );
+        assert_eq!(fuzzy_score("中ab🙂a", "aba"), Some(293));
+        assert_eq!(fuzzy_score("中ab🙂a", "abaa"), None);
+    }
+
+    #[test]
     fn optimized_subsequences_match_reference_utf8_scores() {
         fn reference(haystack: &str, needle: &str) -> Option<usize> {
             if needle.is_empty() {
@@ -3940,7 +3971,9 @@ mod tests {
             for _ in 0..maximum {
                 layer = layer
                     .iter()
-                    .flat_map(|prefix| ['a', 'σ', '中', '🙂'].map(|ch| format!("{prefix}{ch}")))
+                    .flat_map(|prefix| {
+                        ['a', 'b', 'σ', '中', '🙂'].map(|ch| format!("{prefix}{ch}"))
+                    })
                     .collect();
                 result.extend(layer.iter().cloned());
             }
