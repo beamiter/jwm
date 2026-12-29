@@ -1648,16 +1648,17 @@ impl Jwm {
                 let mode = if keys.is_empty() {
                     format!("{label}   {move_hint}{edge_hint}")
                 } else {
-                    format!("{label}   {move_hint}{edge_hint}{keys} separator   ")
+                    format!("{label}   {move_hint}{edge_hint}{keys}   ")
                 };
                 let tab = if shortcuts[3] { "F4 Tab   " } else { "" };
                 let csv = if shortcuts[4] { "F5 CSV   " } else { "" };
+                let json = if shortcuts[5] { "F6 JSON   " } else { "" };
                 let reverse = if selection.len() > 1 && !bound(keys::KEY_r, Mods::CONTROL) {
                     "Ctrl+R reverse   "
                 } else {
                     ""
                 };
-                parts.hint = format!("Enter copy {}   {mode}{tab}{csv}{reverse}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
+                parts.hint = format!("Enter copy {}   {mode}{tab}{csv}{json}{reverse}Esc reset   {mark_key}   {mark_all}Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -4894,7 +4895,7 @@ impl Jwm {
             // actions reserved for a configured panel toggle.
             let clipboard_action_key = self.features.system_ui.is_clipboard_picker()
                 && (matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3)
-                    || (matches!(keysym, keys::KEY_F4 | keys::KEY_F5)
+                    || (matches!(keysym, keys::KEY_F4 | keys::KEY_F5 | keys::KEY_F6)
                         && self.features.system_ui.clipboard_marks().is_some()));
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
@@ -10672,6 +10673,24 @@ mod tests {
                 false,
                 "\"other text\",\"cd drafts\"",
             ),
+            (
+                keys::KEY_F6,
+                Mods::empty(),
+                true,
+                r#""other text","cd drafts""#,
+            ),
+            (
+                keys::KEY_F6,
+                Mods::SHIFT,
+                false,
+                r#""other text","cd drafts""#,
+            ),
+            (
+                keys::KEY_F6,
+                Mods::empty(),
+                false,
+                r#"["other text","cd drafts"]"#,
+            ),
             (keys::KEY_F2, Mods::empty(), false, "other text cd drafts"),
             (keys::KEY_F1, Mods::empty(), false, "other text\ncd drafts"),
         ] {
@@ -10700,9 +10719,9 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_table_formats_require_marks_and_respect_reserved_function_keys() {
+    fn clipboard_formats_require_marks_and_respect_reserved_function_keys() {
         use crate::jwm::types::WMKey;
-        for key in [keys::KEY_F4, keys::KEY_F5] {
+        for key in [keys::KEY_F4, keys::KEY_F5, keys::KEY_F6] {
             let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
             let before = jwm.clipboard_json();
             dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);

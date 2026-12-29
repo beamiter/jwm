@@ -36,6 +36,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` with marks | [move the highlighted copy to the start or end](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F4` / `F5` with marks | [separate entries with tabs or format one CSV row](#copy-a-table-row) |
+| `F6` with marks | [format a JSON array of strings](#copy-a-json-array) |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` / `F3` | [join lines, remove shared indentation or remove duplicate lines](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
@@ -81,10 +82,10 @@ exceed 256 KiB, the selection stays unchanged. A custom panel binding for
 
 With marks active, press **F1** for **Lines** (one line feed, the default),
 **F2** for **Space**, **F3** for **Comma** (a comma and a space),
-**F4** for **Tab** or **F5** for **CSV**. On wider displays you can
-click the same choices and check the preview. A custom panel shortcut
-keeps its key. Changing the format leaves the clipboard untouched until
-you copy.
+**F4** for **Tab**, **F5** for **CSV** or **F6** for **JSON**. On wider
+displays you can click the same choices and check the preview. A custom
+panel shortcut keeps its key. Changing the format leaves the clipboard
+untouched until you copy.
 
 For example, mark `Paris`, `Tokyo` and `Lima`, then press **F3** followed
 by **Enter** to copy `Paris, Tokyo, Lima`. All spaces and line endings
@@ -121,6 +122,19 @@ web links. Copying uses the original fields.
 **Both formats preserve formulas.** A spreadsheet may evaluate a field
 such as `=2+2` when you paste or import it. For untrusted data, import the
 columns as plain text. JWM copies the text without evaluating it.
+
+### Copy a JSON array
+
+Mark one or more texts, press **F6** and then **Enter**. Each copy becomes
+a string in a compact JSON array, in mark order. For example, marking
+`He said "hi"`, `東京` and `42` produces `["He said \"hi\"","東京","42"]`.
+Even one marked entry produces an array. Filtered-out marks stay included.
+
+The preview shortens long entries and hides web link paths and queries.
+The copied array contains the full originals. Decoding it restores spaces,
+backslashes, tabs and line endings, including CRLF. The 256 KiB limit
+includes brackets, commas, quotes and escape sequences. If the encoded
+result is too large, JWM keeps your previous format and marks.
 
 ### Review marked copies
 

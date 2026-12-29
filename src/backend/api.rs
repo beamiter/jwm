@@ -1568,7 +1568,7 @@ impl ColorFormat {
     }
 }
 
-/// Left-to-right order is also the order of the F1–F5 shortcuts.
+/// Left-to-right order is also the order of the F1–F6 shortcuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipboardSeparator {
     #[default]
@@ -1577,10 +1577,18 @@ pub enum ClipboardSeparator {
     Comma,
     Tab,
     Csv,
+    Json,
 }
 
 impl ClipboardSeparator {
-    pub(crate) const ALL: [Self; 5] = [Self::Lines, Self::Space, Self::Comma, Self::Tab, Self::Csv];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Lines,
+        Self::Space,
+        Self::Comma,
+        Self::Tab,
+        Self::Csv,
+        Self::Json,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -1589,6 +1597,7 @@ impl ClipboardSeparator {
             Self::Comma => "Comma",
             Self::Tab => "Tab",
             Self::Csv => "CSV",
+            Self::Json => "JSON",
         }
     }
 
@@ -1598,7 +1607,7 @@ impl ClipboardSeparator {
             Self::Space => " ",
             Self::Comma => ", ",
             Self::Tab => "\t",
-            Self::Csv => ",",
+            Self::Csv | Self::Json => ",",
         }
     }
 }
@@ -1702,13 +1711,14 @@ pub struct ClipboardPreview {
     /// Bounded preview of the result. Never used as clipboard data.
     pub cleaned_link: Option<String>,
     /// Single-copy variants use one slot per F-key. A marked selection uses
-    /// the first slot for Enter and all five F-keys for the separator strip.
+    /// the first slot for Enter and all six F-keys for the separator strip.
     pub actions: [Option<(ClipboardAction, String)>; 3],
-    pub shortcuts: [bool; 5],
+    pub shortcuts: [bool; ClipboardSeparator::ALL.len()],
 }
 
 impl ClipboardPreview {
-    pub(crate) const SINGLE_SHORTCUTS: [bool; 5] = [true, true, true, false, false];
+    pub(crate) const SINGLE_SHORTCUTS: [bool; ClipboardSeparator::ALL.len()] =
+        [true, true, true, false, false, false];
 
     #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn separator(&self) -> Option<ClipboardSeparator> {

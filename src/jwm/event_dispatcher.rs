@@ -5616,7 +5616,7 @@ mod tests {
             .clipboard
             .as_ref()
             .unwrap();
-        assert_eq!(color.shortcuts, [true, false, true, false, false]);
+        assert_eq!(color.shortcuts, [true, false, true, false, false, false]);
         backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(
             color.id,
             crate::backend::api::ClipboardAction::Color(crate::backend::api::ColorFormat::Rgb),

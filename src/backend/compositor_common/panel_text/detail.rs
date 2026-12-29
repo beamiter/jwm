@@ -107,6 +107,34 @@ fn action_strip<const N: usize>([left, top, width, height]: Rect) -> [Rect; N] {
     })
 }
 
+// A partial set of F-key labels looks like the other keys are reserved.
+// Keep all available hints together or leave them to the panel footer.
+fn separator_labels(
+    shortcuts: [bool; ClipboardSeparator::ALL.len()],
+    fits: impl Fn(usize, &str) -> bool,
+) -> [String; ClipboardSeparator::ALL.len()] {
+    let mut labels = std::array::from_fn(|i| {
+        let name = ClipboardSeparator::ALL[i].label();
+        if shortcuts[i] {
+            format!("F{} {name}", i + 1)
+        } else {
+            name.to_owned()
+        }
+    });
+    if labels.iter().enumerate().any(|(i, text)| !fits(i, text)) {
+        for (i, option) in ClipboardSeparator::ALL.into_iter().enumerate() {
+            let name = option.label();
+            labels[i].clear();
+            labels[i].push_str(if option == ClipboardSeparator::Comma && !fits(i, name) {
+                ","
+            } else {
+                name
+            });
+        }
+    }
+    labels
+}
+
 pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -> [Bitmap; SLOTS] {
     if let Some(board) = overlay.notices() {
         let config = crate::config::CONFIG.load();
@@ -251,22 +279,15 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 else {
                     return Default::default();
                 };
-                for (i, [x, _, w, _]) in
-                    action_strip::<{ ClipboardSeparator::ALL.len() }>([0., 0., width, row_h])
-                        .into_iter()
-                        .enumerate()
-                {
-                    let name = ClipboardSeparator::ALL[i].label();
-                    let with_key = format!("F{}  {name}", i + 1);
-                    let budget = w - 8.;
-                    let label = if preview.shortcuts[i]
-                        && font::measure_ui_text_width(&with_key, desc, small) as f32 <= budget - 1.
-                    {
-                        &with_key
-                    } else {
-                        name
-                    };
-                    let text = choices.label(label, small, budget, ui.item_ink);
+                let cells =
+                    action_strip::<{ ClipboardSeparator::ALL.len() }>([0., 0., width, row_h]);
+                let padding = 4.;
+                let labels = separator_labels(preview.shortcuts, |i, text| {
+                    font::measure_ui_text_width(text, desc, small) as f32
+                        <= cells[i][2] - padding - 1.
+                });
+                for ([x, _, w, _], label) in cells.into_iter().zip(labels) {
+                    let text = choices.label(&label, small, w - padding, ui.item_ink);
                     choices.centered(text, x + w * 0.5, row_h * 0.5);
                 }
                 slots[2] = choices.image;
@@ -699,6 +720,25 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_format_keys_fit_together_or_defer_to_the_footer() {
+        let available = [true, true, true, true, true, false];
+        assert_eq!(
+            separator_labels(available, |_, _| true),
+            [
+                "F1 Lines", "F2 Space", "F3 Comma", "F4 Tab", "F5 CSV", "JSON"
+            ]
+        );
+        assert_eq!(
+            separator_labels([true; 6], |_, text| text != "F6 JSON"),
+            ["Lines", "Space", "Comma", "Tab", "CSV", "JSON"]
+        );
+        assert_eq!(
+            separator_labels(available, |_, text| !text.contains("Comma")),
+            ["Lines", "Space", ",", "Tab", "CSV", "JSON"]
+        );
+    }
+
+    #[test]
     fn clipboard_move_buttons_follow_preview_and_omit_boundary_hits_at_every_scale() {
         use crate::backend::api::ClipboardOrder;
         let mut overlay = fixture();
@@ -878,7 +918,7 @@ mod tests {
                     None,
                     None,
                 ];
-                preview.shortcuts = [true, false, true, false, true];
+                preview.shortcuts = [true, false, true, false, true, true];
                 let mut sizes = rasterize(&marks, viewport, scale)
                     .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
                 let view = Detail::layout(

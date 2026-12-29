@@ -23,18 +23,43 @@ fn text(history: &ClipboardHistory, id: u64) -> Result<&str, &'static str> {
     }
 }
 
+// Use the same compact JSON encoder for sizing and copying. A selection
+// can be rejected before allocating any of its expanded escape sequences.
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ClipboardSeparator {
-    // Quote all CSV fields, including leading and trailing whitespace.
     // The encoded byte count must fit before changing any marks or format.
     fn field_bytes(self, value: &str) -> usize {
-        if self == Self::Csv {
-            value.len() + 2 + memchr::memchr_iter(b'"', value.as_bytes()).count()
-        } else {
-            value.len()
+        match self {
+            Self::Json => {
+                let mut count = ByteCount::default();
+                serde_json::to_writer(&mut count, value)
+                    .expect("counting a JSON string cannot fail");
+                count.0
+            }
+            // Quote all CSV fields, including leading and trailing whitespace.
+            Self::Csv => value.len() + 2 + memchr::memchr_iter(b'"', value.as_bytes()).count(),
+            _ => value.len(),
         }
     }
 
     fn append_field(self, out: &mut String, value: &str) {
+        if self == Self::Json {
+            out.push_str(&serde_json::to_string(value).expect("serializing a string cannot fail"));
+            return;
+        }
         if self != Self::Csv {
             out.push_str(value);
             return;
@@ -200,14 +225,21 @@ impl ClipboardSelection {
         separator: ClipboardSeparator,
     ) -> Result<usize, &'static str> {
         let separators = self.len().saturating_sub(1) * separator.text().len();
-        self.ids.iter().try_fold(separators, |total, &id| {
-            let bytes = total + separator.field_bytes(text(history, id)?);
-            if bytes > MAX_TEXT_BYTES {
-                Err(LIMIT)
-            } else {
-                Ok(bytes)
-            }
-        })
+        let brackets = if separator == ClipboardSeparator::Json {
+            2
+        } else {
+            0
+        };
+        self.ids
+            .iter()
+            .try_fold(separators + brackets, |total, &id| {
+                let bytes = total + separator.field_bytes(text(history, id)?);
+                if bytes > MAX_TEXT_BYTES {
+                    Err(LIMIT)
+                } else {
+                    Ok(bytes)
+                }
+            })
     }
 
     pub(crate) fn joined(&self, history: &ClipboardHistory) -> Result<String, &'static str> {
@@ -215,11 +247,17 @@ impl ClipboardSelection {
             return Err(MISSING);
         }
         let mut joined = String::with_capacity(self.bytes(history, self.separator)?);
+        if self.separator == ClipboardSeparator::Json {
+            joined.push('[');
+        }
         for (i, &id) in self.ids.iter().enumerate() {
             if i > 0 {
                 joined.push_str(self.separator.text());
             }
             self.separator.append_field(&mut joined, text(history, id)?);
+        }
+        if self.separator == ClipboardSeparator::Json {
+            joined.push(']');
         }
         Ok(joined)
     }
@@ -232,7 +270,11 @@ impl ClipboardSelection {
         let bytes = self.bytes(history, self.separator).ok()?;
         // Keep the detail bounded even for a full history. Never repeat
         // query strings or credentials from links hidden by a later filter.
+        let json = self.separator == ClipboardSeparator::Json;
         let mut body = String::new();
+        if json {
+            body.push('[');
+        }
         let boundary = match self.separator {
             ClipboardSeparator::Tab => "  →  ",
             other => other.text(),
@@ -244,6 +286,16 @@ impl ClipboardSelection {
             let raw = text(history, id).ok()?;
             let excerpt = if super::web_link(raw) {
                 super::variant(raw, ClipboardAction::Host).unwrap_or_else(|| "Web link".into())
+            } else if json {
+                // Keep tabs and line breaks visible as JSON escapes.
+                let mut out = String::new();
+                let mut chars = 0;
+                for ch in raw.chars().filter(|&c| !super::directional_control(c)) {
+                    if super::push_preview_char(&mut out, &mut chars, ch) {
+                        break;
+                    }
+                }
+                out
             } else {
                 super::preview_chars(raw.chars().filter(|&c| !super::directional_control(c)))
             };
@@ -252,13 +304,21 @@ impl ClipboardSelection {
         }
         if self.len() > 12 {
             body.push_str(boundary);
-            body.push('…');
+            if json {
+                self.separator.append_field(&mut body, "…");
+            } else {
+                body.push('…');
+            }
+        }
+        if json {
+            body.push(']');
         }
         Some(PickerDetail {
             category: match self.separator {
                 ClipboardSeparator::Lines => "Copy order",
                 ClipboardSeparator::Tab => "Tab preview",
                 ClipboardSeparator::Csv => "CSV preview",
+                ClipboardSeparator::Json => "JSON preview",
                 _ => "Preview",
             },
             caption: format!(
@@ -282,13 +342,14 @@ impl ClipboardSelection {
                             ClipboardSeparator::Comma => "Commas and spaces",
                             ClipboardSeparator::Tab => "Tabs",
                             ClipboardSeparator::Csv => "Quoted CSV row",
+                            ClipboardSeparator::Json => "JSON string array",
                         }
                         .into(),
                     )),
                     None,
                     None,
                 ],
-                shortcuts: [false; 5],
+                shortcuts: [false; ClipboardSeparator::ALL.len()],
             })),
         })
     }
@@ -430,6 +491,82 @@ mod tests {
             marks.joined(&history).unwrap(),
             fields.into_iter().rev().collect::<Vec<_>>().join("\n")
         );
+    }
+
+    #[test]
+    fn json_copies_original_strings_but_previews_only_safe_excerpts() {
+        let mut history = ClipboardHistory::new();
+        let mut marks = ClipboardSelection::default();
+        let fields = [
+            "  中文😀 \"one\" \\ \r\n\t ",
+            "null",
+            "42",
+            "\u{0000}\u{0008}\u{000c}\u{001f}\u{202e}end",
+            "https://example.org/?token=private",
+        ];
+        for value in fields {
+            assert!(history.record(value, 1));
+            marks.toggle(history.entries[0].id, &history).unwrap();
+        }
+        marks
+            .set_separator(ClipboardSeparator::Json, &history)
+            .unwrap();
+        let encoded = marks.joined(&history).unwrap();
+        assert_eq!(encoded, serde_json::to_string(&fields).unwrap());
+        assert_eq!(
+            marks.bytes(&history, ClipboardSeparator::Json),
+            Ok(encoded.len())
+        );
+        let detail = marks.detail(&history, None).unwrap();
+        assert_eq!(detail.category, "JSON preview");
+        assert!(detail.body.contains(r#"\r\n\t "#));
+        assert!(!detail.body.contains("private"));
+        assert!(!detail.body.contains('\u{202e}'));
+        let preview: Vec<String> = serde_json::from_str(&detail.body).unwrap();
+        assert_eq!(preview[0], fields[0]);
+        assert_eq!(preview.last().unwrap(), "example.org");
+        marks.reverse();
+        let reversed: Vec<String> = serde_json::from_str(&marks.joined(&history).unwrap()).unwrap();
+        assert_eq!(reversed, fields.into_iter().rev().collect::<Vec<_>>());
+        marks.clear();
+        assert_eq!(marks.separator(), ClipboardSeparator::Lines);
+        assert_eq!(marks.joined(&history), Err(MISSING));
+    }
+
+    #[test]
+    fn json_brackets_and_escape_bytes_count_before_any_change() {
+        let mut history = ClipboardHistory::new();
+        let mut marks = ClipboardSelection::default();
+        let slashes = "\\".repeat((MAX_TEXT_BYTES - 4) / 2);
+        assert!(history.record(&slashes, 1));
+        marks.toggle(history.entries[0].id, &history).unwrap();
+        marks
+            .set_separator(ClipboardSeparator::Json, &history)
+            .unwrap();
+        let before = marks.revision();
+        let joined = marks.joined(&history).unwrap();
+        assert_eq!(joined.len(), MAX_TEXT_BYTES);
+        assert_eq!(joined, serde_json::to_string(&[&slashes]).unwrap());
+        assert!(history.record("x", 2));
+        let next = history.entries[0].id;
+        assert_eq!(marks.toggle(next, &history), Err(LIMIT));
+        assert_eq!(
+            marks.mark_all_text([Some(next)].into_iter(), &history),
+            Err(LIMIT)
+        );
+        assert_eq!(marks.revision(), before);
+        assert_eq!(marks.joined(&history).unwrap(), joined);
+        marks
+            .set_separator(ClipboardSeparator::Csv, &history)
+            .unwrap();
+        marks.toggle(next, &history).unwrap();
+        let before = marks.revision();
+        assert_eq!(
+            marks.set_separator(ClipboardSeparator::Json, &history),
+            Err(LIMIT)
+        );
+        assert_eq!(marks.separator(), ClipboardSeparator::Csv);
+        assert_eq!(marks.revision(), before);
     }
 
     #[test]

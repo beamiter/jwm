@@ -10793,7 +10793,7 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
                     Some((ClipboardAction::Host, "example.org".into())),
                     None,
                 ],
-                shortcuts: [false, true, false, false, false],
+                shortcuts: [false, true, false, false, false, false],
             })),
         });
         compositor.set_system_ui(Some(overlay));
