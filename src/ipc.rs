@@ -272,6 +272,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "restart",
         "restore",
         "restore_preview",
+        "restore_snap",
         "toggle_expose",
         "restore_session",
         "save",
@@ -1603,6 +1604,7 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
         "send_monitor_direction" => directional(Jwm::send_monitor_direction),
         "app_launcher" | "launcher" => Ok((Jwm::app_launcher as WMFuncType, WMArgEnum::Int(0))),
         "restore_preview" => Ok((Jwm::restore_preview as WMFuncType, WMArgEnum::Int(0))),
+        "restore_snap" => Ok((Jwm::restore_snap as WMFuncType, WMArgEnum::Int(0))),
         "toggle_expose" => Ok((Jwm::toggle_expose as WMFuncType, WMArgEnum::Int(0))),
         "toggle_shortcut_passthrough" => Ok((
             Jwm::toggle_shortcut_passthrough as WMFuncType,
@@ -3359,6 +3361,10 @@ mod tests {
 
     #[test]
     fn dispatch_snap_window_command() {
+        let (func, arg) = dispatch_command("restore_snap", &serde_json::json!({})).unwrap();
+        assert!(is_known_command("restore_snap"));
+        assert!(std::ptr::fn_addr_eq(func, Jwm::restore_snap as WMFuncType));
+        assert_eq!(arg, WMArgEnum::Int(0));
         for (args, expected) in [
             (serde_json::json!("left"), "left"),
             (serde_json::json!({"direction": "right"}), "right"),

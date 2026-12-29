@@ -122,12 +122,12 @@ fn ordinary_pair_client(client: &WMClient, parked: bool) -> bool {
         && client.geometry.h > 0
 }
 
-fn live_rect(client: &WMClient) -> Rect {
+pub(super) fn live_rect(client: &WMClient) -> Rect {
     let g = &client.geometry;
     Rect::new(g.x, g.y, g.w, g.h)
 }
 
-fn content_rect(outer: Rect, border: i32, composited: bool) -> Option<Rect> {
+pub(super) fn content_rect(outer: Rect, border: i32, composited: bool) -> Option<Rect> {
     let border = border.max(0);
     let padding = border.checked_mul(2)?;
     let w = outer.w.checked_sub(padding)?;
@@ -505,6 +505,27 @@ mod tests {
         assert!(!jwm.snap_assist_candidate(&plan, partner));
         let refreshed = jwm.snap_assist_plan(&backend, anchor).unwrap();
         assert_eq!(refreshed.left_share, SnapPairRatio::RightThird);
+    }
+
+    #[test]
+    fn restore_snap_does_not_tear_apart_a_confirmed_pair() {
+        let (mut jwm, mut backend, anchor, partner) = setup();
+        let plan = jwm.snap_assist_plan(&backend, anchor).unwrap();
+        assert!(
+            jwm.apply_snap_assist_pair(&mut backend, &plan, partner, SnapPairRatio::Equal)
+                .unwrap()
+        );
+        assert!(jwm.remember_snap_pair(&backend, anchor, partner));
+        jwm.focus(&mut backend, Some(anchor)).unwrap();
+        let before = [anchor, partner].map(|k| live_rect(&jwm.state.clients[k]));
+        jwm.remember_float_snap(anchor, plan.monitor, Rect::new(70, 80, 400, 220));
+        jwm.restore_snap(&mut backend, &crate::jwm::WMArgEnum::Int(0))
+            .unwrap();
+        assert_eq!(
+            [anchor, partner].map(|k| live_rect(&jwm.state.clients[k])),
+            before
+        );
+        assert!(jwm.snap_pair_current(&backend).is_some());
     }
 
     #[test]

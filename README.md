@@ -783,6 +783,7 @@ The default modifier is Alt (`Mod1`). Useful built-in bindings include:
 | Alt+Left / Right | Focus the left / right column in scrolling (no-op in other layouts) |
 | Alt+Shift+Left / Alt+Shift+Right | Snap the focused floating window to that half of its monitor's work area |
 | Alt+Shift+Up | Toggle maximize of the focused floating window (fills the work area; press again to restore) |
+| Alt+Shift+Down | [Restore a snapped or maximized window](docs/window-placement.md#restore-a-snapped-window) to its previous size and position |
 
 In an existing key list, set the F1–F9 bindings you want to `tagmon_to_tag` and
 use the one-based destination tag number. For example, this binding sends the

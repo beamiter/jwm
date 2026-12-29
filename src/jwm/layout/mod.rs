@@ -1,8 +1,8 @@
 mod arrange;
 mod drag_attach;
 pub(crate) use drag_attach::{
-    DragSnapPlan, SavedSnapPair, SavedSnapPairError, SavedSnapPairRestore, SnapPair,
-    SnapPairIdentity, SnapPairLayout, SnapPairRatio,
+    SavedSnapPair, SavedSnapPairError, SavedSnapPairRestore, SnapPair, SnapPairIdentity,
+    SnapPairLayout, SnapPairRatio, SnapReturns,
 };
 mod helpers;
 mod implementations;

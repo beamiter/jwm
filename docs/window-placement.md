@@ -450,7 +450,31 @@ jwm-tool msg snap_window --args '{"direction":"center-third"}'
 ```
 
 Existing key tables retain their bindings. The new fractions add no global
-shortcuts. Only `maximize` toggles back to a saved rectangle.
+shortcuts. Only `maximize` toggles back when repeated.
+
+### Restore a snapped window
+
+Press **Alt+Shift+Down** to restore the focused floating window after an
+edge or corner drop or a `snap_window` command. Snapping left, then right,
+then to a third preserves the original free position. A cross-screen drop
+keeps the relative position on the receiving screen. JWM fits the result
+to the available work area and respects the application's size increments.
+
+On a maximized window the first press removes maximization. If that brings
+back a snapped window, a second press restores the free position. A window
+that has since moved or changed size stays where it is. Each window has its
+own return position for this session. Restoring consumes it.
+
+Dismiss Snap Assist with **Esc** before restoring. Confirmed split pairs,
+fullscreen and picture-in-picture windows stay unchanged. The same command
+is available through IPC and as a configurable action named `restore_snap`.
+
+```sh
+jwm-tool msg restore_snap
+```
+
+Older key lists pick up the shortcut only when the key is free and the
+action has no custom binding.
 
 `togglefloating` on a maximized window unmaximizes it first. A promoted
 window then simply returns to the layout; any other window is unmaximized and

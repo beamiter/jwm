@@ -9,10 +9,12 @@
 // grid cells, bstack columns … all fall out of the same mechanism.
 
 mod assist;
+mod restore;
 pub(crate) use assist::{
     SavedSnapPair, SavedSnapPairError, SavedSnapPairRestore, SnapPair, SnapPairIdentity,
     SnapPairLayout, SnapPairRatio,
 };
+pub(crate) use restore::SnapReturns;
 
 use super::helpers::tiled_client_border_width;
 use crate::backend::api::{Backend, MaximizeAxes, NetWmAction};
@@ -241,7 +243,7 @@ pub(crate) struct TilePreview {
 pub(crate) enum DragSnapPlan {
     /// Keep the window floating and give it this rect (float layout, or a
     /// window that was floating before the drag started).
-    Float { rect: Rect },
+    Float { mon_key: MonitorKey, rect: Rect },
     /// Top-edge float drop: a real maximize (BOTH, MaximizeOrigin::User) of the
     /// dragged client on `mon_key`; `rect` is that monitor's outer work area,
     /// used only as the preview.
@@ -264,7 +266,7 @@ pub(crate) enum DragSnapPlan {
 impl DragSnapPlan {
     pub(crate) fn preview_rect(&self) -> Rect {
         match self {
-            DragSnapPlan::Float { rect }
+            DragSnapPlan::Float { rect, .. }
             | DragSnapPlan::Maximize { rect, .. }
             | DragSnapPlan::Attach { rect, .. }
             | DragSnapPlan::AttachScrolling { rect, .. } => *rect,
@@ -526,7 +528,7 @@ impl Jwm {
         // half/quarter fills the work area so it does not cover the bar.
         let area = self.maximize_work_area(mon_key)?;
         let rect = snap_rect(area, direction);
-        Some(DragSnapPlan::Float { rect })
+        Some(DragSnapPlan::Float { mon_key, rect })
     }
 
     /// Plan a reorder drop for a window that stayed tiled through its drag:
@@ -926,31 +928,38 @@ impl Jwm {
         })
     }
 
-    /// Execute a drop plan produced by [`Self::plan_drag_snap`].
+    /// Execute a drop plan produced by [`Self::plan_drag_snap`]. Only a
+    /// successful floating placement can offer a partner after settling.
     pub(crate) fn apply_drag_snap(
         &mut self,
         backend: &mut dyn Backend,
         drag_key: ClientKey,
         plan: DragSnapPlan,
-    ) {
+    ) -> bool {
         // The planners refuse a locked monitor, but a plan made before a lock
         // landed must not select a monitor behind the shade either: skip it,
         // as if the drop had been outside every zone.
-        if let DragSnapPlan::Maximize { mon_key, .. }
-        | DragSnapPlan::Attach { mon_key, .. }
-        | DragSnapPlan::AttachScrolling { mon_key, .. } = &plan
-            && self.monitor_key_is_locked(*mon_key)
-        {
+        let mon_key = match &plan {
+            DragSnapPlan::Float { mon_key, .. }
+            | DragSnapPlan::Maximize { mon_key, .. }
+            | DragSnapPlan::Attach { mon_key, .. }
+            | DragSnapPlan::AttachScrolling { mon_key, .. } => *mon_key,
+        };
+        if !self.state.monitors.contains_key(mon_key) || self.monitor_key_is_locked(mon_key) {
             info!(
-                "[apply_drag_snap] monitor {:?} is locked; dropped client {:?} stays put",
+                "[apply_drag_snap] monitor {:?} unavailable, dropped client {:?} stays put",
                 mon_key, drag_key
             );
-            return;
+            return false;
         }
+        let floating = matches!(plan, DragSnapPlan::Float { .. });
         match plan {
-            DragSnapPlan::Float { rect } => {
+            DragSnapPlan::Float { rect, .. } => {
                 self.unmaximize_dropped_client(backend, drag_key);
-                self.apply_float_snap_rect(backend, drag_key, rect);
+                if let Err(e) = self.apply_float_snap_rect(backend, drag_key, rect) {
+                    error!("Could not place floating window {drag_key:?}: {e}");
+                    return false;
+                }
             }
             DragSnapPlan::Maximize { mon_key, .. } => {
                 // PiP windows ignore maximize, as in `snap_window`. The
@@ -962,7 +971,7 @@ impl Jwm {
                     .get(drag_key)
                     .is_none_or(|c| c.state.is_pip)
                 {
-                    return;
+                    return false;
                 }
                 let source_mon = self.state.clients.get(drag_key).and_then(|c| c.mon);
                 if source_mon != Some(mon_key) {
@@ -1030,6 +1039,7 @@ impl Jwm {
         if let Some(mk) = self.state.clients.get(drag_key).and_then(|c| c.mon) {
             self.broadcast_monitor_bar_ipc(backend, mk);
         }
+        floating
     }
 
     /// Defensive: drag activation already unmaximizes in place, but a drop
@@ -1056,29 +1066,20 @@ impl Jwm {
         backend: &mut dyn Backend,
         client_key: ClientKey,
         rect: Rect,
-    ) {
-        let bw = self
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let client = self
             .state
             .clients
             .get(client_key)
-            .map(|c| c.geometry.border_w)
-            .unwrap_or(0);
-        // With compositor-owned decorations the client starts inside the
-        // border. A native border is already part of configure's outer
-        // origin, including on the nested Wayland hosts.
-        let inset = if backend.has_compositor() { bw } else { 0 };
-        self.resize_client(
-            backend,
-            client_key,
-            rect.x + inset,
-            rect.y + inset,
-            rect.w - 2 * bw,
-            rect.h - 2 * bw,
-            false,
-        );
+            .ok_or("missing snap client")?;
+        let content =
+            assist::content_rect(rect, client.geometry.border_w, backend.has_compositor())
+                .ok_or("snap area too small for window border")?;
+        self.configure_snap_geometry(backend, client_key, content)?;
         // Half / quarter snaps (keyboard and mouse drop) change geometry
         // without a maximize commit; push WindowInfo so bars need not poll.
         self.broadcast_window_state_ipc(backend, client_key);
+        Ok(())
     }
 
     /// `snap_window` command: the keyboard/IPC form of dropping a dragged
@@ -1146,6 +1147,7 @@ impl Jwm {
             .is_maximize_realized()
             .then_some(client.geometry.maximize_restore_rect)
             .flatten();
+        let before = previous_restore.unwrap_or_else(|| assist::live_rect(client));
         self.snap_restore_guards.remove(&client_key);
         if client.state.is_maximize_realized() {
             self.unmaximize_in_place(backend, client_key)?;
@@ -1161,7 +1163,8 @@ impl Jwm {
             direction.as_name(),
             rect
         );
-        self.apply_float_snap_rect(backend, client_key, rect);
+        self.apply_float_snap_rect(backend, client_key, rect)?;
+        self.remember_float_snap(client_key, mon_key, before);
         if let Some(restore) = previous_restore {
             self.guard_snap_restore(client_key, restore);
         }
@@ -1170,12 +1173,7 @@ impl Jwm {
         // tile→float toggle restores — the state-side half of what
         // sync_focused_floating_geometry does after a mouse drop (a backend
         // round-trip here could read the animation's starting rect instead).
-        if let Some(client) = self.state.clients.get_mut(client_key) {
-            client.geometry.floating_x = client.geometry.x;
-            client.geometry.floating_y = client.geometry.y;
-            client.geometry.floating_w = client.geometry.w;
-            client.geometry.floating_h = client.geometry.h;
-        }
+        self.save_snap_geometry(client_key);
         Ok(())
     }
 
@@ -1607,7 +1605,7 @@ mod tests {
             .plan_drag_snap_for(key, mon, mx + 1, my + mh as i32 / 2)
             .expect("left half zone");
         match left {
-            DragSnapPlan::Float { rect } => {
+            DragSnapPlan::Float { rect, .. } => {
                 assert_eq!(rect, snap_rect(work, SnapDirection::Left));
                 assert_ne!(
                     rect,
@@ -1622,7 +1620,7 @@ mod tests {
             .plan_drag_snap_for(key, mon, mx + mw as i32 - 1, my + mh as i32 - 1)
             .expect("bottom-right quarter zone");
         match corner {
-            DragSnapPlan::Float { rect } => {
+            DragSnapPlan::Float { rect, .. } => {
                 assert_eq!(rect, snap_rect(work, SnapDirection::BottomRight));
             }
             _ => panic!("expected Float snap on the bottom-right corner"),
@@ -2028,6 +2026,9 @@ mod tests {
             .plan_drag_snap_for(floating, shaded, top.0, top.1)
             .expect("an unlocked top edge is a maximize zone");
         assert_eq!(stale_maximize.maximize_monitor(), Some(shaded));
+        let stale_float = jwm
+            .plan_drag_snap_for(floating, shaded, left.0, left.1)
+            .expect("an unlocked side edge is a half snap");
         let stale_attach = jwm
             .plan_drag_reorder(tiled, shaded, top.0, my + mh as i32 / 2)
             .expect("an unlocked tiling monitor is a reorder zone");
@@ -2046,6 +2047,9 @@ mod tests {
                 .is_none()
         );
 
+        let original = jwm.state.clients[floating].rect();
+        assert!(!jwm.apply_drag_snap(&mut backend, floating, stale_float));
+        assert_eq!(jwm.state.clients[floating].rect(), original);
         jwm.apply_drag_snap(&mut backend, floating, stale_maximize);
         jwm.apply_drag_snap(&mut backend, tiled, stale_attach);
 

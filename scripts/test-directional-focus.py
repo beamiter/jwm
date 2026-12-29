@@ -103,6 +103,59 @@ class DirectionalFocus(support.MonitorSwap):
         return next(m['columns'] for m in self.query('get_scrolling')['monitors']
                     if m['monitor'] == self.left)
 
+    def test_restore_snap(self):
+        self.left = min(self.query('get_monitors'), key=lambda m: m['x'])['num']
+        self.xdo('mousemove', '0', '0')
+        self.command('focus_monitor_direction', {'direction': 'left'})
+        w = self.terminal('Restore snap')
+        self.focus(w)
+        if not self.windows()[w]['is_floating']:
+            self.command('togglefloating')
+        self.wait(lambda: self.windows()[w]['is_floating'])
+        native = str(self.native_windows[w])
+        # Ask xterm for complete cells so the baseline respects its own
+        # WM_NORMAL_HINTS before JWM applies those hints during restoration.
+        self.xdo('windowsize', '--usehints', native, '54', '17')
+        self.xdo('windowmove', native, '210', '120')
+        self.wait(lambda: self.geometry(w)[:2] == (210, 120))
+        before = self.geometry(w)
+        self.xdo('key', 'alt+shift+Left')
+        self.wait(lambda: self.geometry(w)[0] < 50)
+        self.xdo('key', 'alt+shift+Right')
+        self.wait(lambda: self.geometry(w)[0] >= 450)
+        self.xdo('key', 'alt+shift+Down')
+        self.wait(lambda: self.geometry(w) == before)
+        self.command('snap_window', {'direction': 'center-third'})
+        self.wait(lambda: self.geometry(w)[0] >= 300)
+        self.command('restore_snap')
+        self.wait(lambda: self.geometry(w) == before)
+        self.xdo('key', 'alt+shift+Up')
+        self.wait(lambda: self.geometry(w)[2] > 800)
+        self.xdo('key', 'alt+shift+Down')
+        self.wait(lambda: self.geometry(w) == before)
+        # Drop at a live screen edge. The return point is the rectangle
+        # before the drag, not the last pointer sample by the edge.
+        self.xdo('mousemove', '300', '200', 'keydown', 'Alt_L', 'mousedown', '1',
+                 'sleep', '.08', 'mousemove', '245', '210', 'sleep', '.08',
+                 'mousemove', '2', '280', 'sleep', '.10', 'mouseup', '1', 'keyup', 'Alt_L')
+        self.wait(lambda: self.geometry(w)[0] < 50 and self.geometry(w)[2] > 400)
+        self.command('restore_snap')
+        self.wait(lambda: self.geometry(w) == before)
+        self.assert_focus(w)
+
+        # A snap on the other monitor must return to the same relative
+        # position there, even when the monitor transfer changes focus.
+        right = max(self.query('get_monitors'), key=lambda m: m['x'])
+        self.xdo('mousemove', '300', '200', 'keydown', 'Alt_L', 'mousedown', '1',
+                 'sleep', '.08', 'mousemove', '370', '208', 'sleep', '.08',
+                 'mousemove', '1917', '280', 'sleep', '.10', 'mouseup', '1', 'keyup', 'Alt_L')
+        self.wait(lambda: self.windows()[w]['monitor'] == right['num']
+                  and self.geometry(w)[0] >= 1400)
+        self.focus(w)
+        self.command('restore_snap')
+        self.wait(lambda: self.geometry(w) == (right['x'] + before[0], *before[1:]))
+        self.assertEqual(self.windows()[w]['monitor'], right['num'])
+
     def test_physical_monitor_focus_and_send(self):
         screens = sorted(self.query('get_monitors'), key=lambda m: m['x'])
         self.left, right = [m['num'] for m in screens]

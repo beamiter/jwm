@@ -2246,6 +2246,7 @@ impl Jwm {
         destroyed: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.snap_restore_guards.remove(&client_key);
+        self.features.snap_returns.remove(&client_key);
         self.remember_scratchpad_size(client_key);
         self.flush_window_preferences(backend, std::time::Instant::now(), true);
         self.animations.remove(client_key);

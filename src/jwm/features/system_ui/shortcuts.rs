@@ -55,6 +55,7 @@ impl ShortcutScope {
             | "show_desktop"
             | "toggle_shortcut_passthrough"
             | "snap_window"
+            | "restore_snap"
             | "togglefloating"
             | "window_switcher"
             | "application_switcher"
@@ -195,6 +196,7 @@ impl ShortcutRow {
             "killclient" => "Close window".to_owned(),
             "zoom" => "Promote window to master".to_owned(),
             "snap_window maximize" => "Maximize or restore window".to_owned(),
+            "restore_snap" => "Restore snapped or maximized window".to_owned(),
             "focus_direction left" => "Focus window to the left".to_owned(),
             "focus_direction right" => "Focus window to the right".to_owned(),
             "focus_direction up" => "Focus window above".to_owned(),
@@ -304,6 +306,7 @@ fn aliases(action: &str) -> &'static str {
         "application_switcher previous" => "switch within an app 同一应用 上一个窗口",
         "focusmon next" => "focus monitor 下一个显示器",
         "focusmon previous" => "focus monitor 上一个显示器",
+        "restore_snap" => "unsnap unmaximize restore position size 取消吸附 还原窗口 恢复大小",
         "focus_direction left" => "focus left 向左聚焦窗口 左侧窗口",
         "focus_direction right" => "focus right 向右聚焦窗口 右侧窗口",
         "focus_direction up" => "focus up 向上聚焦窗口 上方窗口",

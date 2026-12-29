@@ -1158,11 +1158,8 @@ impl WMController for Jwm {
                                             ctl.client, mk, rx, ry, snap_mods,
                                         )
                                     {
-                                        offer_pair = matches!(
-                                            &plan,
-                                            crate::jwm::layout::DragSnapPlan::Float { .. }
-                                        );
-                                        self.apply_drag_snap(backend, ctl.client, plan);
+                                        offer_pair =
+                                            self.apply_drag_snap(backend, ctl.client, plan);
                                     }
                                 }
                                 // Reorder: the window stayed tiled the whole drag;
@@ -1191,6 +1188,16 @@ impl WMController for Jwm {
                                 self.remember_scratchpad_size(ctl.client);
                             }
                             if offer_pair {
+                                if ctl.was_floating
+                                    && let Some(source) = ctl.mon
+                                {
+                                    let (x, y, w, h) = ctl.orig_geom;
+                                    let before = ctl
+                                        .orig_maximize
+                                        .restore_rect
+                                        .unwrap_or(crate::core::types::Rect::new(x, y, w, h));
+                                    self.remember_float_snap(ctl.client, source, before);
+                                }
                                 self.offer_snap_assist(backend, ctl.client);
                             }
                         }
@@ -17948,6 +17955,20 @@ mod tests {
         assert_ne!(snapped, dropped);
         assert_eq!(live_rect(&jwm, dragged), snapped);
         assert_eq!(floating_slot(&jwm, dragged), snapped);
+
+        // The return position belongs to the held window, including after a
+        // focus change. It comes from the press, not the last drag sample.
+        assert!(!jwm.features.snap_returns.contains_key(&other));
+        assert!(jwm.features.snap_returns.contains_key(&dragged));
+        if jwm.features.snap_assist.is_some() {
+            // Dismiss the partner chooser as an Escape press would.
+            jwm.close_system_ui(&mut backend);
+        }
+        jwm.focus(&mut backend, Some(dragged)).unwrap();
+        jwm.restore_snap(&mut backend, &crate::jwm::WMArgEnum::Int(0))
+            .unwrap();
+        assert_eq!(live_rect(&jwm, dragged), Rect::new(300, 200, 640, 480));
+        assert_eq!(live_rect(&jwm, other), other_rect);
     }
 
     #[test]

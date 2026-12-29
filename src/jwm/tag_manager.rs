@@ -2659,6 +2659,75 @@ mod tests {
     }
 
     #[test]
+    fn restore_snap_returns_to_the_first_float_and_consumes_only_a_successful_restore() {
+        let mut backend = DockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let work = jwm.maximize_work_area(mon).unwrap();
+        let before = Rect::new(work.x + 113, work.y + 79, 501, 305);
+        let key = floating_client(&mut jwm, mon, 0x4211, before);
+        jwm.focus(&mut backend, Some(key)).unwrap();
+        let restore = WMArgEnum::Int(0);
+        for direction in ["left", "right", "top-right", "left-two-thirds"] {
+            jwm.snap_window(&mut backend, &WMArgEnum::StringVec(vec![direction.into()]))
+                .unwrap();
+            assert_ne!(live_rect(&jwm.state.clients[key]), before);
+        }
+        let snapped = jwm.state.clients[key].geometry.clone();
+        jwm.features.screenshot.active = true;
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(jwm.state.clients[key].geometry, snapped);
+        jwm.features.screenshot.active = false;
+        backend
+            .window_ops
+            .fail_next_configure
+            .store(true, Ordering::SeqCst);
+        assert!(jwm.restore_snap(&mut backend, &restore).is_err());
+        assert_eq!(jwm.state.clients[key].geometry, snapped);
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), before);
+        assert_eq!(floating_rect(&jwm.state.clients[key]), before);
+        assert!(!jwm.features.snap_returns.contains_key(&key));
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), before);
+        assert_eq!(jwm.get_selected_client_key(), Some(key));
+    }
+
+    #[test]
+    fn restore_snap_rejects_changed_geometry_and_keeps_maximize_independent() {
+        let mut backend = DockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let work = jwm.maximize_work_area(mon).unwrap();
+        let before = Rect::new(work.x + 99, work.y + 70, 500, 300);
+        let key = floating_client(&mut jwm, mon, 0x4212, before);
+        jwm.focus(&mut backend, Some(key)).unwrap();
+        let restore = WMArgEnum::Int(0);
+        let left = WMArgEnum::StringVec(vec!["left".into()]);
+        jwm.snap_window(&mut backend, &left).unwrap();
+        jwm.state.clients[key].geometry.x += 31;
+        let manual = live_rect(&jwm.state.clients[key]);
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), manual);
+        assert!(!jwm.features.snap_returns.contains_key(&key));
+        jwm.snap_window(&mut backend, &left).unwrap();
+        let snapped = live_rect(&jwm.state.clients[key]);
+        jwm.togglemaximize(&mut backend, &restore).unwrap();
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), snapped);
+        assert_eq!(
+            jwm.state.clients[key].state.maximized_axes(),
+            MaximizeAxes::NONE
+        );
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), manual);
+        jwm.togglemaximize(&mut backend, &restore).unwrap();
+        jwm.snap_window(&mut backend, &left).unwrap();
+        jwm.restore_snap(&mut backend, &restore).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), manual);
+    }
+
+    #[test]
     fn snap_window_maximize_toggles_a_real_maximize_on_the_work_area() {
         use crate::jwm::WMArgEnum;
 

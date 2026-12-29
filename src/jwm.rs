@@ -1182,6 +1182,8 @@ impl Jwm {
             "snap_pair_swap"
         } else if eq!(Jwm::snap_window) {
             "snap_window"
+        } else if eq!(Jwm::restore_snap) {
+            "restore_snap"
         } else if eq!(Jwm::focusstack) {
             "focusstack"
         } else if eq!(Jwm::focus_direction) {

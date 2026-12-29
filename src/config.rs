@@ -2788,6 +2788,15 @@ impl Config {
         }
     }
 
+    fn default_restore_snap_key() -> KeyConfig {
+        KeyConfig {
+            modifier: vec!["Mod1".into(), "Shift".into()],
+            key: "Down".into(),
+            function: "restore_snap".into(),
+            argument: ArgumentConfig::Int(0),
+        }
+    }
+
     fn default_restore_preview_key() -> KeyConfig {
         KeyConfig {
             modifier: vec!["Mod1".to_string(), "Control".to_string()],
@@ -3534,6 +3543,7 @@ impl Config {
                 function: "snap_window".to_string(),
                 argument: ArgumentConfig::String("maximize".to_string()),
             },
+            Self::default_restore_snap_key(),
             // End the session through Alt+Shift+Escape's confirmed menu;
             // direct `quit` remains an explicit user binding / IPC command.
             KeyConfig {
@@ -4464,6 +4474,7 @@ impl Config {
             .chain(self.available_fallback_keys(Self::default_directional_focus_keys()))
             .chain(self.available_fallback_keys(Self::default_directional_swap_keys()))
             .chain(self.available_fallback_keys(Self::monitor_direction_keys()))
+            .chain(self.available_fallback_keys([Self::default_restore_snap_key()]))
             .chain(self.eva_toggle_fallback_keys())
             .chain(self.eva_wake_toggle_fallback_keys())
             .chain(self.desktop_shell_mode_fallback_keys())
@@ -4630,6 +4641,7 @@ impl Config {
             "snap_pair_save" => Some(Jwm::snap_pair_save),
             "snap_pair_swap" => Some(Jwm::snap_pair_swap),
             "snap_window" => Some(Jwm::snap_window),
+            "restore_snap" => Some(Jwm::restore_snap),
 
             "setlayout" => Some(Jwm::setlayout),
             "lastlayout" => Some(Jwm::lastlayout),
@@ -9108,6 +9120,37 @@ mod tests {
             on_grave(Mods::ALT).next().unwrap().func_opt.unwrap(),
             super::Jwm::lastlayout as super::WMFuncType
         ));
+    }
+
+    #[test]
+    fn restore_snap_uses_free_alt_shift_down_and_respects_existing_bindings() {
+        let mut cfg = Config::default();
+        let binding = Config::default_restore_snap_key();
+        let key = cfg.convert_key_config(&binding).unwrap();
+        assert_eq!(key.mask, Mods::ALT | Mods::SHIFT);
+        assert!(!key.repeatable);
+        let count = |cfg: &Config| {
+            cfg.effective_key_configs()
+                .iter()
+                .filter(|k| k.function == "restore_snap" && k.key == "Down")
+                .count()
+        };
+        assert_eq!(count(&cfg), 1);
+        cfg.inner
+            .keybindings
+            .keys
+            .retain(|k| k.function != "restore_snap");
+        assert_eq!(count(&cfg), 1);
+        let mut custom = binding.clone();
+        custom.key = "F9".into();
+        cfg.inner.keybindings.keys.push(custom);
+        assert_eq!(count(&cfg), 0);
+        cfg.inner.keybindings.keys.pop();
+        cfg.inner.keybindings.keys.push(KeyConfig {
+            function: "minimize".into(),
+            ..binding
+        });
+        assert_eq!(count(&cfg), 0);
     }
 
     #[test]
