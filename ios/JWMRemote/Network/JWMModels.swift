@@ -126,11 +126,15 @@ struct JWMGrant {
     let monitors: [JWMMonitor]
     let shortcuts: [JWMShortcutGroup]
     let clipboard: Bool
+    let video: Bool
+    let audio: Bool
+    let files: Bool
     let sessionSeconds: Int
     let idleSeconds: Int
 
     private struct Response: Decodable {
-        struct Services: Decodable { let clipboard: Bool? }
+        struct Services: Decodable { let clipboard, audio, files: Bool? }
+        let video: String?
         let token, remembered, browserId, lockKeyboard: String?
         let allowInput, relayed, unicodeInput, zoomDetail: Bool?
         let textLimit, sessionSeconds, idleSeconds: Int?
@@ -161,6 +165,9 @@ struct JWMGrant {
             monitors: body.layout?.monitors ?? [],
             shortcuts: control ? (body.jwmShortcuts ?? []) : [],
             clipboard: control && body.services?.clipboard == true,
+            video: body.video == "avc1.42C02A",
+            audio: control && body.services?.audio == true,
+            files: control && body.services?.files == true,
             sessionSeconds: body.sessionSeconds ?? 1800, idleSeconds: body.idleSeconds ?? 90
         )
     }

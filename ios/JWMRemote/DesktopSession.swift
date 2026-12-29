@@ -7,6 +7,9 @@ import UIKit
 protocol DesktopChannel: AnyObject {
     func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool) async throws -> JWMFrame?
     func input(_ action: RemoteInput, monitor: JWMMonitor?) async throws
+    func openStream(_ kind: StreamKind, checkLayout: Bool) throws -> MediaStream
+    func feedback(_ receipt: VideoReceipt) async throws
+    func files(_ body: [String: Any]) async throws -> Data
     func readClipboard() async throws -> String
     func writeClipboard(_ text: String) async throws
     func disconnect() async
@@ -51,20 +54,27 @@ final class DesktopSession: ObservableObject {
     @Published private(set) var monitor: JWMMonitor?
     @Published private(set) var textPending = false
     @Published private(set) var unconfirmedText = false
+    @Published private(set) var audioEnabled = false
+    @Published private(set) var audioStatus = "只播放电脑的系统声音"
+    @Published private(set) var videoHardware: Bool?
+    @Published var prefersVideo: Bool {
+        didSet { updateQuality() }
+    }
     @Published var draft = ""
     @Published var zoom: CGFloat = 1 {
         didSet {
-            if (zoom > 1) != (oldValue > 1) && grant.zoomDetail && !dataSaver {
-                idleWait?.cancel()
-            }
+            if (zoom > 1) != (oldValue > 1) { updateQuality() }
         }
     }
     @Published var dataSaver = false {
-        didSet { idleWait?.cancel() }
+        didSet { updateQuality() }
     }
     var ready: Bool { image != nil && active && !stopped }
     var canSend: Bool { ready && control }
 
+    private var videoPlayer: VideoPlayback?
+    private var audioTask: Task<Void, Never>?
+    private var audioPlayer: DesktopAudio?
     private var pollTask: Task<Void, Never>?
     private var idleWait: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
@@ -83,6 +93,7 @@ final class DesktopSession: ObservableObject {
         self.host = host
         control = grant.allowInput
         monitors = grant.monitors
+        prefersVideo = grant.video
     }
 
     func resume() {
@@ -109,6 +120,10 @@ final class DesktopSession: ObservableObject {
         noticeTask?.cancel()
         draft = ""
         Task { await client.disconnect() }
+    }
+
+    func expire() {
+        finish("远程会话已过期，请重新连接。")
     }
 
     private func finish(_ reason: String) {
@@ -156,6 +171,9 @@ final class DesktopSession: ObservableObject {
     // finishing decode. Never replay buffered input across a frame gap.
     private func clearFrame() {
         generation += 1
+        videoPlayer?.stop()
+        videoHardware = nil
+        if audioEnabled { stopAudio("已停止播放，可重新开启") }
         image = nil
         revision = 0
         idleWait?.cancel()
@@ -166,6 +184,95 @@ final class DesktopSession: ObservableObject {
         }
     }
 
+    private var wantsVideo: Bool {
+        ready && prefersVideo && grant.video && !dataSaver && monitor == nil && zoom <= 1
+    }
+
+    private func updateQuality() {
+        idleWait?.cancel()
+        if !wantsVideo { videoPlayer?.stop() }
+    }
+
+    // /stream invalidates the server's JPEG subscription. Leave the last
+    // good picture on screen for voluntary quality changes, but never ACK it
+    // as a JPEG or enable gestures after losing a stream until a fresh image.
+    private func playVideo(epoch: Int) async {
+        let player = VideoPlayback()
+        videoPlayer = player
+        revision = 0
+        defer {
+            if videoPlayer === player {
+                videoPlayer = nil
+                videoHardware = nil
+            }
+        }
+        do {
+            try await player.play(client, checkLayout: !monitors.isEmpty) { picture, hardware in
+                guard epoch == generation, wantsVideo else { return }
+                image = picture
+                if videoHardware != hardware { videoHardware = hardware }
+            }
+        } catch {
+            guard !Task.isCancelled, epoch == generation else { return }
+            if case JWMError.http(401) = error { return expire() }
+            if case JWMError.http(409) = error, !monitors.isEmpty { return layoutChanged() }
+            clearFrame()
+            if case JWMError.http(423) = error {
+                status = "电脑正在添加设备，等待恢复…"
+            } else {
+                prefersVideo = false
+                status = "正在恢复桌面…"
+                notify("视频暂不可用，已切换到 JPEG。可在会话详情重试。")
+            }
+        }
+    }
+
+    func setAudio(_ enabled: Bool) {
+        guard enabled else { return stopAudio("已关闭电脑声音") }
+        guard canSend, grant.audio, audioTask == nil else { return }
+        let player = DesktopAudio()
+        audioPlayer = player
+        player.onInterruption = { [weak self, weak player] in
+            guard let self, let player, audioPlayer === player else { return }
+            stopAudio("播放已中断，请重新开启")
+        }
+        audioEnabled = true
+        audioStatus = "正在连接电脑声音…"
+        audioTask = Task {
+            guard !Task.isCancelled, audioPlayer === player else { return }
+            do {
+                let audio = try client.openStream(.audio, checkLayout: false)
+                defer { audio.cancel() }
+                for try await packet in audio.packets {
+                    guard !Task.isCancelled, audioPlayer === player, canSend else { return }
+                    guard case .pcm(let bytes) = packet else { throw JWMError.invalidResponse }
+                    try player.play(bytes)
+                    if audioStatus != "正在播放系统声音" { audioStatus = "正在播放系统声音" }
+                }
+                throw URLError(.networkConnectionLost)
+            } catch {
+                guard !Task.isCancelled, audioPlayer === player else { return }
+                if case JWMError.http(401) = error { return expire() }
+                if case JWMError.http(429) = error {
+                    stopAudio("声音正在被其他设备使用")
+                } else {
+                    stopAudio("播放中断，请检查电脑端音频输出后重试")
+                }
+                notify(audioStatus)
+            }
+        }
+    }
+
+    private func stopAudio(_ message: String) {
+        audioTask?.cancel()
+        audioTask = nil
+        audioPlayer?.onInterruption = nil
+        audioPlayer?.stop()
+        audioPlayer = nil
+        audioEnabled = false
+        audioStatus = message
+    }
+
     private func poll() async {
         var failures = 0
         var unchanged = 0
@@ -174,6 +281,12 @@ final class DesktopSession: ObservableObject {
         var previousSaver = false
         while active && !Task.isCancelled {
             let epoch = generation
+            // The host only accepts streaming after a successful initial JPEG.
+            if wantsVideo {
+                await playVideo(epoch: epoch)
+                unchanged = 0
+                continue
+            }
             let saving = dataSaver
             let selected = monitor
             let detail = !saving && grant.zoomDetail && (zoom > 1 || selected != nil) && Date() >= retryDetail
@@ -192,6 +305,7 @@ final class DesktopSession: ObservableObject {
                     revision = next.revision
                     unchanged = 0
                     failures = 0
+                    if wantsVideo { continue }
                 } else if image != nil {
                     unchanged += 1
                     failures = 0

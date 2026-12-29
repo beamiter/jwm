@@ -8,6 +8,7 @@ import Security
 final class JWMTransport {
     private let trust: CertificatePolicy
     private let session: URLSession
+    private let streams: URLSession
 
     init(trustedFingerprint: String?) {
         let policy = CertificatePolicy(trustedFingerprint: trustedFingerprint)
@@ -22,9 +23,22 @@ final class JWMTransport {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         trust = policy
         session = URLSession(configuration: configuration, delegate: policy, delegateQueue: nil)
+        // Keep both long-lived responses off the input / receipt connection
+        // pool. Use the same trust decision, including the pinned leaf.
+        configuration.timeoutIntervalForResource = 31 * 60
+        configuration.timeoutIntervalForRequest = 4.5
+        configuration.httpMaximumConnectionsPerHost = 2
+        streams = URLSession(configuration: configuration, delegate: policy, delegateQueue: nil)
     }
 
-    func invalidate() { session.invalidateAndCancel() }
+    func stream(_ request: URLRequest, kind: StreamKind) -> MediaStream {
+        StreamReply.start(streams.dataTask(with: request), kind: kind)
+    }
+
+    func invalidate() {
+        session.invalidateAndCancel()
+        streams.invalidateAndCancel()
+    }
 
     deinit { invalidate() }
 
@@ -40,7 +54,7 @@ final class JWMTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes) }
         return request
     }
 
