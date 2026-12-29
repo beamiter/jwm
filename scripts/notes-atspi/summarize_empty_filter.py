@@ -14,14 +14,14 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False):
     if ascii_prefix and not special_fold:
         raise ValueError("ASCII prefix requires special fold fixture")
     if special_fold and not short:
         raise ValueError("special fold requires short fixture")
-    if (casefold or tagged or short or metadata) and not broad:
+    if (casefold or tagged or short or metadata or case_free) and not broad:
         raise ValueError("special fixture requires broad filter")
-    if sum((casefold, tagged, short, metadata)) > 1:
+    if sum((casefold, tagged, short, metadata, case_free)) > 1:
         raise ValueError("special fixtures are distinct")
     keys = BROAD_KEYS if broad else KEYS
     success = BROAD_SUCCESS if broad else SUCCESS
@@ -30,6 +30,7 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     if baseline_sha == candidate_sha or len(receipts) != len(ORDER):
         raise ValueError("require four distinct matched ABBA sessions")
     groups = {variant: [] for variant in ("baseline","candidate")}
+    expected_matches = 4 if case_free else 2047
     for expected, receipt in zip(ORDER,receipts):
         if (receipt.get("variant") != expected or receipt.get("outcome") != success
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 2048
@@ -52,11 +53,15 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         if receipt.get("metadata_fixture", False) is not metadata or (
                 metadata and receipt.get("metadata_touched") != 128):
             raise ValueError("mislabelled metadata fixture")
-        if broad and (receipt.get("expected_matches") != 2047 or receipt.get("prefix_decoy_excluded") is not True):
+        if receipt.get("case_free_fixture", False) is not case_free or (
+                case_free and (receipt.get("case_free_misses") != 2044
+                               or receipt.get("late_literal_witness") is not True)):
+            raise ValueError("mislabelled case-free fixture or missing literal witness")
+        if broad and (receipt.get("expected_matches") != expected_matches or receipt.get("prefix_decoy_excluded") is not True):
             raise ValueError("broad fixture lacks exact prefix-decoy witness")
         for sample in receipt["samples"]:
             fields = set(keys) | ({"verified_matches"} if broad else set()) | ({"metadata_touched"} if metadata else set())
-            if (set(sample) != fields or (broad and sample["verified_matches"] != 2047)
+            if (set(sample) != fields or (broad and sample["verified_matches"] != expected_matches)
                     or (metadata and sample["metadata_touched"] != 128)
                     or any(type(sample[k]) not in (int,float)
                     or not math.isfinite(sample[k]) or sample[k] <= 0 for k in keys)):
@@ -75,6 +80,8 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     result = {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
             "scope":scope,"casefold_fixture":casefold}
+    if case_free:
+        result.update(case_free_fixture=True, case_free_misses=2044, late_literal_witness=True)
     if metadata:
         result.update(metadata_fixture=True, metadata_touched=128)
         result["scope"] = "private X11 single paste to actionable ordered exact result after 128 metadata-only file updates; not physical scanout"
@@ -102,6 +109,7 @@ def main():
     special.add_argument("--short",action="store_true")
     special.add_argument("--special-fold",action="store_true")
     special.add_argument("--metadata",action="store_true")
+    special.add_argument("--case-free",action="store_true")
     p.add_argument("--ascii-prefix",action="store_true")
     args = p.parse_args()
     receipts=[]
@@ -110,7 +118,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

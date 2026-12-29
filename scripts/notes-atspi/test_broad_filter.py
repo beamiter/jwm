@@ -44,6 +44,20 @@ class BroadFixtureTests(unittest.TestCase):
             self.assertEqual(full, [f.name for f in entries if f.name != "decoy.txt"])
             self.assertGreater(entries[0].stat().st_size, 64 * 1024)
 
+    def test_case_free_fixture_has_four_exact_late_hits_and_2044_misses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True, case_free=True)
+            original = {p.name: p.read_bytes() for p in root.glob("*.txt")}
+            probe.verify_case_free_fixture(original)
+            self.assertEqual({name for name, body in original.items()
+                              if probe.CASE_FREE_TERM in body.decode().lower()},
+                             probe.CASE_FREE_POSITIVES)
+            self.assertTrue(all(b"!" in body for body in original.values()))
+            original["decoy.txt"] += b"!7"
+            with self.assertRaisesRegex(probe.ProbeError, "case-free-fixture"):
+                probe.verify_case_free_fixture(original)
+
     def test_casefold_fixture_has_no_lowercase_literal_and_keeps_exact_matches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -232,6 +246,21 @@ class BroadSummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(receipts, "a"*40, "b"*40, broad=True, metadata=True)
 
+    def test_case_free_receipts_require_sparse_count_and_literal_witness(self):
+        receipts = self.fixture()
+        for receipt in receipts:
+            receipt.update(case_free_fixture=True, case_free_misses=2044,
+                           late_literal_witness=True, expected_matches=4)
+            for sample in receipt["samples"]:
+                sample["verified_matches"] = 4
+        self.assertTrue(summarize(receipts, "a"*40, "b"*40, broad=True,
+                                  case_free=True)["case_free_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True)
+        receipts[-1]["samples"][0]["verified_matches"] = 2047
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, case_free=True)
+
     def test_casefold_receipts_cannot_mix_with_lowercase_controls(self):
         receipts = self.fixture()
         with self.assertRaises(ValueError):
@@ -320,7 +349,7 @@ class BroadSummaryTests(unittest.TestCase):
 
 
 class BroadProbeTests(unittest.TestCase):
-    def exercise(self, invalid=None, tagged=False, short=False):
+    def exercise(self, invalid=None, tagged=False, short=False, case_free=False):
         role = Enum("Role", "ENTRY TEXT DOCUMENT_TEXT PUSH_BUTTON LIST_ITEM LABEL STATIC DIALOG")
         state_type = Enum("State", "FOCUSED SHOWING")
         atspi = SimpleNamespace(Role=role, StateType=state_type, CoordType=SimpleNamespace(WINDOW=0))
@@ -397,11 +426,11 @@ class BroadProbeTests(unittest.TestCase):
                 elif args == ("key", "ctrl+a"):
                     self.assertEqual(state["focus"], probe.SEARCH)
                 elif args == ("type", "--delay", "0", "--",
-                              "tag:" + probe.BROAD_FILTER_TERM if tagged else probe.SHORT_FILTER_TERM if short else probe.BROAD_FILTER_TERM):
+                              probe.CASE_FREE_TERM if case_free else "tag:" + probe.BROAD_FILTER_TERM if tagged else probe.SHORT_FILTER_TERM if short else probe.BROAD_FILTER_TERM):
                     state.update(query="broad", observations=0)
                     state["transitions"] += 1
-                    append_metric(trace, matches=2048 if invalid == "count" else 2047,
-                                  fts_used=(not tagged and not short or invalid == "fts"))
+                    append_metric(trace, matches=2048 if invalid == "count" else 4 if case_free else 2047,
+                                  fts_used=(not tagged and not short and not case_free or invalid == "fts"))
                 elif args == ("key", "ctrl+a", "ctrl+c"):
                     state["clipboard"] = (source if state["title"] == probe.INITIAL else target).read_bytes()
                     state["copies"] += 1
@@ -416,17 +445,17 @@ class BroadProbeTests(unittest.TestCase):
                         patch.object(probe.time, "sleep"):
                     with self.assertRaisesRegex(probe.ProbeError, "final-actionable"):
                         probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
-                            send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short)
+                            send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short, case_free=case_free)
             elif invalid in ("count", "fts"):
                 with self.assertRaisesRegex(probe.ProbeError, "warm-full-index-count"):
                     probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
-                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short)
+                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short, case_free=case_free)
             else:
                 outcome = probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
-                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short)
+                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace, tagged=tagged, short=short, case_free=case_free)
                 self.assertEqual(outcome, BROAD_SUCCESS)
                 self.assertEqual(len(samples), 3)
-                self.assertTrue(all(s["verified_matches"] == 2047 for s in samples))
+                self.assertTrue(all(s["verified_matches"] == (4 if case_free else 2047) for s in samples))
                 self.assertEqual(state["transitions"], 4)
                 self.assertEqual(state["title"], probe.TARGET)
                 self.assertNotEqual(source.stat().st_ino, original_inode)
@@ -441,6 +470,12 @@ class BroadProbeTests(unittest.TestCase):
         self.exercise("decoy", short=True)
         self.exercise("count", short=True)
         self.exercise("fts", short=True)
+
+    def test_case_free_probe_preserves_exact_count_order_and_version_gates(self):
+        self.exercise(case_free=True)
+        self.exercise("decoy", case_free=True)
+        self.exercise("count", case_free=True)
+        self.exercise("fts", case_free=True)
 
     def test_tagged_probe_preserves_decoy_order_and_version_gates(self):
         self.exercise(tagged=True)
