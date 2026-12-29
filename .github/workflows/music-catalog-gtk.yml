@@ -1,0 +1,69 @@
+name: Music catalog removal on private X11
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/music-catalog-gtk.yml'
+      - 'scripts/test-music-catalog-gtk.py'
+      - 'scripts/bench-music-fts-removal.py'
+      - 'scripts/bench-music-catalog-locks.py'
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/content-media
+      GIO_USE_VFS: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare private media and desktop tests
+        run: |
+          mkdir -p artifacts/catalog
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x \
+            ffmpeg xvfb xauth xdotool dbus-x11 python3-pyatspi at-spi2-core libgl1-mesa-dri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/jwm_music -> ../../target/content-media
+      - name: Verify Music and compare indexed deletion strategies
+        run: |
+          set -euo pipefail
+          manifest=crates/jwm_music/Cargo.toml
+          cargo test --locked --release --manifest-path "$manifest"
+          cargo test --locked --release --manifest-path "$manifest" --lib search_performance::compare_indexed_root_fts \
+            -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee artifacts/catalog/indexed-fts.log
+          grep -F '1 passed; 0 failed; 0 ignored;' artifacts/catalog/indexed-fts.log
+      - name: Build native GTK application and library CLI
+        run: cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+      - name: Measure search and transport during real folder removal
+        run: |
+          set -euo pipefail
+          status=0
+          for layout in balanced near-empty; do
+            G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a /usr/bin/python3 scripts/test-music-catalog-gtk.py \
+              --bin-dir "$CARGO_TARGET_DIR/debug" --tracks 100000 --layout "$layout" \
+              --receipt "artifacts/catalog/$layout.json" || status=1
+          done
+          exit "$status"
+      - name: Check source format and lint
+        if: ${{ !cancelled() }}
+        run: |
+          cargo fmt --manifest-path crates/jwm_music/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path crates/jwm_music/Cargo.toml --all-targets --features gtk-app -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: music-catalog-${{ github.sha }}
+          path: artifacts/catalog
+          if-no-files-found: warn
+          retention-days: 7
