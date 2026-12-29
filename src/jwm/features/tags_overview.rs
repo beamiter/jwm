@@ -1569,6 +1569,78 @@ mod tests {
     }
 
     #[test]
+    fn same_app_search_keeps_the_focused_identity_across_screens_and_late_class_changes() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::features::window_query::LiveFilter;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let origin = attach_window(&mut jwm, left, 41);
+        let peer = attach_window(&mut jwm, right, 42);
+        let browser = attach_window(&mut jwm, left, 43);
+        let fallback = attach_window(&mut jwm, right, 44);
+        for (key, class, instance) in [
+            (origin, " Editor ", "writer"),
+            (peer, "EDITOR", "other"),
+            (browser, "Browser", "writer"),
+            (fallback, "Unknown", "WRITER"),
+        ] {
+            let client = &mut jwm.state.clients[key];
+            client.name = "Same title".into();
+            client.class = class.into();
+            client.instance = instance.into();
+        }
+        jwm.state.clients[peer].state.is_hidden = true;
+        jwm.state.monitors[left].sel = Some(origin);
+        jwm.state.monitors[right].sel = Some(fallback);
+        let check = |jwm: &Jwm, query: &str, expected: &[u64]| {
+            let live = LiveFilter::parse(query);
+            let ids: Vec<_> = [origin, peer, browser, fallback]
+                .into_iter()
+                .filter(|&key| live.matches_client(jwm, key, &jwm.state.clients[key]))
+                .map(|key| jwm.state.clients[key].win.raw())
+                .collect();
+            assert_eq!(ids, expected, "{query}");
+            assert_eq!(
+                launcher_window_ids(&jwm.launcher_window_snapshot(), &format!("/{query}")),
+                expected,
+                "{query}"
+            );
+        };
+        check(&jwm, "is:sameapp", &[41, 42]);
+        check(&jwm, "状态：同应用 －状态：聚焦", &[42]);
+        check(&jwm, "screen:other is:sameapp is:minimized", &[42]);
+        check(&jwm, "-is:sameapp", &[43, 44]);
+        check(&jwm, "-is:sameap", &[]);
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        for ch in "/is:sameapp -is:focused".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(42));
+
+        // A late class for the origin changes its peers in the same event.
+        jwm.state.clients[origin].class = "browser".into();
+        assert!(jwm.refresh_launcher_window_location(origin));
+        assert_eq!(jwm.features.system_ui.selected_window(), None);
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(43));
+        jwm.state.clients[origin].class.clear();
+        check(&jwm, "is:sameapp", &[41, 44]);
+        jwm.state.clients[origin].instance.clear();
+        check(&jwm, "is:sameapp", &[41]);
+        check(&jwm, "is:sameapp -is:focused", &[]);
+        jwm.state.sel_mon = Some(right);
+        check(&jwm, "is:sameapp,focused", &[44]);
+        jwm.state.monitors[right].sel = None;
+        check(&jwm, "is:sameapp", &[]);
+        check(&jwm, "-is:sameapp", &[41, 42, 43, 44]);
+    }
+
+    #[test]
     fn membership_search_tracks_retagging_without_counting_sticky_or_unconfigured_tags() {
         use crate::backend::common_define::Mods;
 

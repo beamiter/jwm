@@ -1,13 +1,14 @@
 //! Shared predicates for both ranked results and the live window pickers.
 //! Evaluate these first so a window on the wrong screen needs no text work.
 use super::super::search_terms::number;
+use super::super::switcher::application::same_application;
 use super::{WindowField, WindowTerm};
 use crate::core::models::{ClientKey, ClientState, WMClient};
 use crate::jwm::Jwm;
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub(crate) struct WindowFlags: u8 {
+    pub(crate) struct WindowFlags: u16 {
         const FLOATING = 1 << 0;
         const FULLSCREEN = 1 << 1;
         const MAXIMIZED = 1 << 2;
@@ -17,6 +18,7 @@ bitflags::bitflags! {
         const ON_ACTIVE_TAG = 1 << 5;
         const FOCUSED = 1 << 6;
         const FIXED = 1 << 7;
+        const SAME_APP = 1 << 8;
     }
 }
 
@@ -70,10 +72,27 @@ impl Jwm {
         let mut flags = WindowFlags::for_view(state, monitor.get_active_tags());
         // Every monitor remembers a selection. Only the selected monitor
         // owns input focus, regardless of a scratchpad's reveal destination.
-        flags.set(
-            WindowFlags::FOCUSED,
-            self.state.sel_mon == Some(owner) && monitor.sel == Some(key),
-        );
+        let focused = self.state.sel_mon == Some(owner) && monitor.sel == Some(key);
+        flags.set(WindowFlags::FOCUSED, focused);
+        // A missing identity belongs only to the focused window itself.
+        // Never use a stale selection on another or locked output as a peer.
+        let same_app = focused
+            || self
+                .get_selected_client_key()
+                .and_then(|selected| self.state.clients.get(selected))
+                .is_some_and(|origin| {
+                    origin.mon == self.state.sel_mon
+                        && !origin
+                            .mon
+                            .is_some_and(|mon| self.monitor_key_is_locked(mon))
+                        && same_application(
+                            &origin.class,
+                            &origin.instance,
+                            &client.class,
+                            &client.instance,
+                        )
+                });
+        flags.set(WindowFlags::SAME_APP, same_app);
         Some(Location {
             tag_mask: if state.is_sticky {
                 all_tags
@@ -148,6 +167,7 @@ const STATES: &[(&str, &str, Choice)] = {
         ("focused", "聚焦", Flag(WindowFlags::FOCUSED, true)),
         ("pip", "画中画", Flag(WindowFlags::PIP, true)),
         ("sticky", "粘滞", Sticky),
+        ("sameapp", "同应用", Flag(WindowFlags::SAME_APP, true)),
         ("single", "单工作区", Single),
         ("fixed", "固定尺寸", Flag(WindowFlags::FIXED, true)),
         ("resizable", "可调整大小", Flag(WindowFlags::FIXED, false)),

@@ -178,6 +178,21 @@ any windows that need attention. The same filters work within the
 existing lists in Exposé, the workspace overview and the launcher
 (for example, `/-is:focused tag:current`).
 
+Use `is:sameapp` or `状态：同应用` for the focused window and other
+windows of its application. To keep only its peers, type
+`is:sameapp -is:focused` or `状态：同应用 －状态：聚焦`. In the launcher,
+try `/is:sameapp tag:other` to find that application's windows on
+inactive workspaces. Each picker keeps its usual candidate set.
+
+Matching follows **App Windows**. The full class or Wayland app ID wins,
+ignoring surrounding whitespace and ASCII case. When both windows lack
+a class, matching falls back to their instance names. Empty names and
+`unknown` count as missing. An anonymous window matches only itself.
+With no focused window, `is:sameapp` matches nothing and `-is:sameapp`
+keeps all candidates. Moving the highlight leaves the reference window
+unchanged. If focus changes externally and the highlighted result no
+longer matches, select a new result before pressing Enter.
+
 Use `is:multitag` or `状态：多工作区` to find windows assigned to two
 or more workspaces. Try `tag:2 is:multitag` to find windows shared by
 workspace 2 and at least one other workspace. Use `is:single` or

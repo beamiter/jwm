@@ -9,6 +9,8 @@
 //! system-UI list panel; the grabs and the key routing live in
 //! `navigation.rs`, `input_handler.rs` and `event_dispatcher.rs`.
 
+pub(super) mod application;
+
 use super::window_query::{LiveFilter, Location};
 use crate::backend::common_define::{Mods, keys};
 use crate::core::models::{ClientKey, ClientState, MonitorKey};
@@ -503,27 +505,17 @@ pub(super) fn card_title(value: &str) -> String {
     card_label(value, LIMIT)
 }
 
-fn application_name(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (!value.is_empty() && !value.eq_ignore_ascii_case("unknown")).then_some(value)
-}
-
 /// Use the same fallback and single-line limit on every window card.
 pub(super) fn card_application_label(class: &str, instance: &str) -> String {
-    application_name(class)
-        .or_else(|| application_name(instance))
-        .map(|name| card_label(name, 80))
+    application::identity(class, instance)
+        .map(|(_, name)| card_label(name, 80))
         .unwrap_or_default()
 }
 
 /// Unknown applications each retain their own identity. Class and instance
 /// namespaces are distinct, matching the existing application switcher scope.
 pub(super) fn card_application(class: &str, instance: &str, window: u64) -> String {
-    let (prefix, name) = if let Some(class) = application_name(class) {
-        ("class:", class)
-    } else if let Some(instance) = application_name(instance) {
-        ("instance:", instance)
-    } else {
+    let Some((prefix, name)) = application::identity(class, instance) else {
         return format!("window:{window}");
     };
     let mut id = String::with_capacity(prefix.len() + name.len());
@@ -1452,9 +1444,14 @@ impl Jwm {
             return Vec::new();
         };
         let origin = entries.remove(index);
-        let app = card_application(&origin.class, &origin.instance, origin.window);
-        entries
-            .retain(|entry| card_application(&entry.class, &entry.instance, entry.window) == app);
+        entries.retain(|entry| {
+            application::same_application(
+                &origin.class,
+                &origin.instance,
+                &entry.class,
+                &entry.instance,
+            )
+        });
         // A single-window app has nowhere to switch. Avoid taking grabs
         // and leave the user's focus and MRU order exactly as they were.
         if !entries.is_empty() {

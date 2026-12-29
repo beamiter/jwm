@@ -2477,9 +2477,14 @@ impl crate::jwm::Jwm {
         let location = self.window_search_location(client_key, client, all_tags)?;
         let tag = (!location.sticky && location.tag_mask != 0)
             .then(|| location.tag_mask.trailing_zeros() as usize);
-        // Property events handle title changes. Avoid copying strings for
-        // unchanged rows on a bar update.
-        if previous_location.is_some_and(|old| old.tag == tag && old.location() == location) {
+        // A late class change on the focused window can refresh the whole
+        // application group, even if the origin's own flags did not change.
+        if previous_location.is_some_and(|old| {
+            old.tag == tag
+                && old.location() == location
+                && (!location.flags.contains(WindowFlags::FOCUSED)
+                    || (old.class == client.class && old.instance == client.instance))
+        }) {
             return None;
         }
         Some(WindowEntry {
@@ -2514,13 +2519,25 @@ impl crate::jwm::Jwm {
             .iter()
             .position(|entry| entry.client_key == Some(client_key))
         else {
+            // The focused client need not be one of the opening candidates
+            // (for example, when restoring only minimized windows).
+            if self.get_selected_client_key() == Some(client_key) {
+                self.refresh_launcher_locations();
+            }
             return false;
         };
         let tag_mask = crate::config::CONFIG.load().tagmask();
         let Some(updated) = self.launcher_window_entry(client_key, tag_mask, None) else {
             return false;
         };
-        if self
+        // Re-rank peers and the changed origin together. Never briefly
+        // highlight a different application while replacing the identity.
+        if updated.flags.contains(WindowFlags::FOCUSED)
+            && (windows[index].class != updated.class
+                || windows[index].instance != updated.instance)
+        {
+            self.refresh_launcher_locations();
+        } else if self
             .features
             .system_ui
             .update_launcher_window(index, updated)
