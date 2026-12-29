@@ -126,6 +126,21 @@ class BroadFixtureTests(unittest.TestCase):
             with self.assertRaises(probe.ProbeError):
                 probe.verify_special_fold_fixture(original)
 
+    def test_ascii_prefix_fixture_requires_mixed_body_within_admission_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True, short=True, special_fold=True,
+                                           ascii_prefix=True)
+            original = {p.name: p.read_bytes() for p in root.glob("*.txt")}
+            probe.verify_special_fold_fixture(original, ascii_prefix=True)
+            with self.assertRaises(probe.ProbeError):
+                probe.verify_special_fold_fixture(original)
+            original["decoy.txt"] = b"A" * 1024 + original["decoy.txt"]
+            with self.assertRaises(probe.ProbeError):
+                probe.verify_special_fold_fixture(original, ascii_prefix=True)
+            with self.assertRaises(ValueError):
+                probe.write_long_notes_fixture(root, broad=True, ascii_prefix=True)
+
     def test_metadata_touch_preserves_bytes_identity_and_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -270,6 +285,21 @@ class BroadSummaryTests(unittest.TestCase):
         receipts[0]["cross_mapping_witness"] = False
         with self.assertRaises(ValueError):
             summarize(receipts, "a"*40, "b"*40, broad=True, short=True, special_fold=True)
+
+    def test_ascii_prefix_receipts_require_admission_witness(self):
+        receipts = self.fixture()
+        for receipt in receipts:
+            receipt.update(short_fixture=True, late_casefold_witness=True,
+                           special_fold_fixture=True, cross_mapping_witness=True,
+                           ascii_prefix_fixture=True, admission_boundary_witness=True)
+        args = (receipts, "a"*40, "b"*40)
+        self.assertTrue(summarize(*args, broad=True, short=True, special_fold=True,
+                                  ascii_prefix=True)["ascii_prefix_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(*args, broad=True, short=True, special_fold=True)
+        receipts[0]["admission_boundary_witness"] = False
+        with self.assertRaises(ValueError):
+            summarize(*args, broad=True, short=True, special_fold=True, ascii_prefix=True)
 
     def test_strict_abba(self):
         result = summarize(self.fixture(), "a"*40, "b"*40, broad=True)

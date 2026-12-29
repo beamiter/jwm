@@ -427,7 +427,9 @@ BROAD_DECOY = "JWM Broad prefix decoy"
 METADATA_TOUCH_COUNT = 128
 
 
-def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False, short=False, special_fold=False):
+def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False, short=False, special_fold=False, ascii_prefix=False):
+    if ascii_prefix and not special_fold:
+        raise ValueError("ASCII prefix requires special fold fixture")
     if special_fold and not short:
         raise ValueError("special fold requires short fixture")
     if (casefold or tagged or short) and not broad:
@@ -438,6 +440,10 @@ def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False
     # experiment. The broad variant replaces the last bulk note with a
     # high-ranked prefix-only decoy, visible in the unfiltered/partial query.
     body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
+    if ascii_prefix:
+        # Keep titles and rank stable; the first mixed byte lies between
+        # the old 256-byte and new 1-KiB admission samples.
+        body = "ASCII header " * 32 + "\n" + body
     marker = BROAD_FILTER_TERM.upper() if casefold else BROAD_FILTER_TERM
     positive = marker + "\n" if broad and not tagged and not short else ""
     (notebook / "a.txt").write_text(INITIAL+"\n"+EMPTY_FILTER_TERM+"\n"+positive+body, encoding="utf8")
@@ -486,18 +492,23 @@ def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False
 
 
 
-def verify_special_fold_fixture(original):
+def verify_special_fold_fixture(original, ascii_prefix=False):
     # Both mappings must be needed for the two-byte query, and their order
     # matters: İ emits a combining dot after i, whereas K emits only k.
     positives = [body for name, body in original.items() if name != "decoy.txt"]
     decoy = original.get("decoy.txt", b"")
     needle = SPECIAL_FILTER_TERM
+    def valid_admission(body):
+        return (len(body) >= 1024
+                and (body[:256].isascii() and not body[:1024].isascii()
+                     if ascii_prefix else not body[:256].isascii()))
     if (len(original) != 2048 or len(positives) != 2047
-            or any(len(body) < 1024 or body[:256].isascii()
+            or any(not valid_admission(body)
                    or needle.encode("ascii") in body.lower()
                    or not body.endswith("Kİ\n".encode())
                    or needle in body[:-len("Kİ\n".encode())].decode().lower()
                    or needle not in body.decode().lower() for body in positives)
+            or not valid_admission(decoy)
             or not decoy.endswith("İK\n".encode())
             or needle in decoy.decode().lower()):
         raise ProbeError("special-fold-broad-fixture-not-witnessed")
@@ -816,7 +827,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -844,10 +855,10 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
         if empty_error is not None:
-            write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold)
+            write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         if special_fold:
-            verify_special_fold_fixture(original)
+            verify_special_fold_fixture(original, ascii_prefix=ascii_prefix)
         elif short:
             # Verify actual long mixed bodies and late casefold-only hits.
             upper, lower = SHORT_FILTER_TERM.upper().encode("ascii"), SHORT_FILTER_TERM.encode("ascii")
@@ -1019,7 +1030,10 @@ def main():
     special.add_argument("--short-broad", action="store_true")
     special.add_argument("--special-fold-broad", action="store_true")
     special.add_argument("--metadata-broad", action="store_true")
+    args.add_argument("--ascii-prefix", action="store_true")
     opt = args.parse_args()
+    if opt.ascii_prefix and not opt.special_fold_broad:
+        args.error("--ascii-prefix requires --special-fold-broad")
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
         args.error("use a fresh private D-Bus session and Xvfb test display")
@@ -1060,7 +1074,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1077,6 +1091,8 @@ def main():
             result.update(short_fixture=True, late_casefold_witness=True)
         if opt.special_fold_broad:
             result.update(special_fold_fixture=True, cross_mapping_witness=True)
+            if opt.ascii_prefix:
+                result.update(ascii_prefix_fixture=True, admission_boundary_witness=True)
         if opt.tagged_broad:
             result.update(tagged_fixture=True, code_decoy_excluded=True)
         if opt.metadata_broad:

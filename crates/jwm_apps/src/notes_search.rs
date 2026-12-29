@@ -54,7 +54,11 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
         // decide the full text without changing the Unicode fallback.
         if text.len() >= 1024 && needle.len() <= 64 {
             let prefix = &text.as_bytes()[..256];
-            if !prefix.is_ascii() {
+            // A Markdown title or front matter may occupy the first 256
+            // ASCII bytes even when the body is mixed-script. Inspect one
+            // bounded KiB for admission, but keep the cheap positive proof
+            // and the full-text fallback exactly as before.
+            if !text.as_bytes()[..1024].is_ascii() {
                 if prefix
                     .windows(needle.len())
                     .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
@@ -1472,6 +1476,73 @@ mod tests {
                     "{suffix:?} {needle:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ascii_header_admission_preserves_whole_string_lowercase() {
+        // Sample admission is byte-based, including partial UTF-8 at 1 KiB.
+        // The actual match must still account for all source bytes.
+        for header in [0, 254, 255, 256, 257, 1021, 1022, 1023, 1024, 1025, 4096] {
+            for middle in ["中文", "Kİ", "İK", "Σ", "é", ""] {
+                for suffix in ["NeEdLe", "aKB", "aİB", "ΟΣ", ""] {
+                    let text = format!(
+                        "{}{middle}{}{suffix}",
+                        "X".repeat(header),
+                        " Body 中文 ΟΣ ".repeat(300)
+                    );
+                    let reference = text.to_lowercase();
+                    for needle in [
+                        "needle", "body", "missing", "ki", "ik", "akb", "aib", "ai", "k", "i",
+                        "i\u{307}", "οσ", "ος", "Needle", "中文", "",
+                    ] {
+                        assert_eq!(
+                            contains_folded_literal(&text, needle),
+                            reference.contains(needle),
+                            "{header} {middle:?} {suffix:?} {needle:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for text in ["ASCII HEADER X".repeat(200), "Late NeedLe ".repeat(300)] {
+            for needle in ["needle", "header", "missing", "k", "i", "Needle"] {
+                assert_eq!(
+                    contains_folded_literal(&text, needle),
+                    text.to_lowercase().contains(needle)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_ascii_header_mixed_body_preserves_order_and_versions() {
+        let fixture = Fixture::new("ascii-header-mixed-body");
+        let root = fixture.root();
+        let head = "English front matter ".repeat(18);
+        let body = "中文 ΟΣ ".repeat(512);
+        for (name, suffix) in [
+            ("hit.md", "Kİ"),
+            ("reverse.md", "İK"),
+            ("separator.md", "K\u{307}İ"),
+            ("ascii.md", "KI"),
+        ] {
+            let text = format!("{head}\n{body}{suffix}");
+            assert!(text.as_bytes()[..256].is_ascii());
+            assert!(!text.as_bytes()[..1024].is_ascii());
+            fs::write(root.join(name), text).unwrap();
+        }
+        let direct = direct(&root, "ki", &AtomicBool::new(false)).unwrap();
+        for _ in 0..2 {
+            let result = fixture.scan("ki");
+            assert!(!result.metrics.fts_used && result.index_error.is_none());
+            assert_eq!(result.rows, direct.rows);
+            assert_eq!(result.versions, direct.versions);
+            assert_eq!(result.rows.len(), 2);
+            assert!(result.versions.contains_key(&root.join("hit.md")));
+            assert!(result.versions.contains_key(&root.join("ascii.md")));
+            assert!(!result.versions.contains_key(&root.join("reverse.md")));
+            assert!(!result.versions.contains_key(&root.join("separator.md")));
         }
     }
 
