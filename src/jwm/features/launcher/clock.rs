@@ -891,6 +891,39 @@ mod tests {
     }
 
     #[test]
+    fn explicit_month_meetings_use_the_selected_day_in_the_source_city() {
+        assert_eq!(
+            value("time: last Friday of 2024-02 5pm London to Tokyo"),
+            value("time: 2024-02-23 17:00 London to Tokyo")
+        );
+        assert_eq!(
+            parse_for_panel("时间：２０２４年２月最后一个工作日加１天 下午５点 北京到东京、伦敦"),
+            parse_for_panel("time: 2024-03-01 17:00 Beijing to Tokyo, London")
+        );
+        for text in [
+            "2024-02 5pm London",
+            "end of 2024-2 noon London",
+            "last Fri of 2024-02-29 5pm London",
+            "5th Fri of 2024-02 5pm London",
+            "end of 2024-02 2024-03-01 5pm London",
+            "end of 2024-02 London",
+            "2nd Sun of 2025-03 02:30 New York",
+            "1st Sun of 2025-11 01:30 New York",
+            "end of 1969-12 noon London",
+            "start of 2100-01 noon London",
+        ] {
+            let query = format!("time: {text} to Tokyo");
+            assert!(
+                matches!(
+                    parse_for_panel(&query),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_dates_keep_the_same_hint_when_scheduling_a_meeting() {
         for (text, hint) in [
             ("2024-11-31", "Check the month and day"),

@@ -893,6 +893,8 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("month_weekday", "date: last Fri of month 2024-02-14"),
         ("month_workday", "date: 3rd weekday of month 2024-06-15"),
         ("relative_period", "date: end of next month 2024-01-31"),
+        ("specific_month", "date: last Fri of 2024-02"),
+        ("specific_month_ime", "日期：２０２４年２月最后一个工作日"),
     ] {
         group.bench_function(case, |b| b.iter(|| parse_query(black_box(query))));
     }

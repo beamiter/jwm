@@ -407,7 +407,9 @@ for the amount transferred. Date cases cover an ISO week date, two
 consecutive shifts, a month boundary and a Chinese range with a weekday
 adjustment. Another case counts weekdays between month boundaries.
 Monthly queries find the last Friday and the third workday of a given
-month, plus the end of the next month from January 31. Integer conversions
+month, plus the end of the next month from January 31. Two cases specify
+February 2024 directly, asking for the last Friday in English and the last
+workday with full-width Chinese input. Integer conversions
 cover a 64-bit hexadecimal value and a full-width Chinese decimal query.
 Two unit arithmetic cases add a mixed duration and subtract a distance
 using full-width Chinese input. Percentage cases cover a discount on a

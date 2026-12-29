@@ -258,14 +258,36 @@ const MONTH_ORDINALS: [(&str, &str, &str, &str); 23] = [
     ("23rd", "twenty-third", "第23", "第二十三"),
 ];
 
+// A month is only a valid anchor inside a complete selector. Never let a
+// partial YYYY-MM-DD or a time on its own silently select the first day.
+fn month_start(year: &str, month: &str) -> Option<NaiveDate> {
+    if year == "0000"
+        || !(1..=2).contains(&month.len())
+        || !year
+            .bytes()
+            .chain(month.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, 1)
+}
+
 impl Boundary {
-    fn read(text: &str) -> Option<(Self, &str)> {
+    fn read(text: &str) -> Option<(Self, Option<NaiveDate>, &str)> {
         use BoundaryKind::*;
         if !text.starts_with(|c: char| c.is_ascii()) {
-            return Self::read_chinese(text);
+            return Self::read_chinese(text, None);
         }
-        // Require the full "of ... month" suffix for an occurrence. Bare
-        // "last Fri" still means Friday of the previous week.
+        if let Some((year, rest)) = text.split_at_checked(4)
+            && let Some(rest) = rest.strip_prefix('年')
+        {
+            let (month, _) = rest.split_once('月')?;
+            let first = month_start(year, month)?;
+            return Self::read_chinese(&rest[month.len()..], Some(first));
+        }
+        // Require "of" and a month for an occurrence. Bare "last Fri"
+        // still means Friday of the previous week.
         let (word, rest) = text.split_once(char::is_whitespace)?;
         let (day, rest) = match word {
             "start" | "end" => (None, rest),
@@ -287,27 +309,34 @@ impl Boundary {
             .strip_prefix("of")?
             .strip_prefix(char::is_whitespace)?
             .trim_start();
-        let rest = rest.strip_prefix("the ").unwrap_or(rest).trim_start();
-        let (relative, rest) = match rest.split_once(char::is_whitespace) {
-            Some(("last", tail)) => (-1, tail.trim_start()),
-            Some(("next", tail)) => (1, tail.trim_start()),
-            Some(("this", tail)) => (0, tail.trim_start()),
-            _ => (0, rest),
+        let (relative, period, first, tail) = if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let (year, rest) = rest.split_at_checked(4)?;
+            let (month, tail) = rest.strip_prefix('-')?.split_at_checked(2)?;
+            (0, Period::Month, Some(month_start(year, month)?), tail)
+        } else {
+            let rest = rest.strip_prefix("the ").unwrap_or(rest).trim_start();
+            let (relative, rest) = match rest.split_once(char::is_whitespace) {
+                Some(("last", tail)) => (-1, tail.trim_start()),
+                Some(("next", tail)) => (1, tail.trim_start()),
+                Some(("this", tail)) => (0, tail.trim_start()),
+                _ => (0, rest),
+            };
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let period = match &rest[..rest.len() - tail.len()] {
+                "week" => Period::Week,
+                "month" => Period::Month,
+                "quarter" => Period::Quarter,
+                "year" => Period::Year,
+                _ => return None,
+            };
+            (relative, period, None, tail)
         };
-        let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
         if !tail.is_empty()
             && !tail.starts_with(char::is_whitespace)
             && !tail.starts_with(['+', '-'])
         {
             return None;
         }
-        let period = match &rest[..rest.len() - tail.len()] {
-            "week" => Period::Week,
-            "month" => Period::Month,
-            "quarter" => Period::Quarter,
-            "year" => Period::Year,
-            _ => return None,
-        };
         let kind = if let Some(day) = day {
             if !matches!(period, Period::Month) {
                 return None;
@@ -335,10 +364,13 @@ impl Boundary {
                 end: word == "end",
             }
         };
-        Some((Self { relative, kind }, tail))
+        Some((Self { relative, kind }, first, tail))
     }
 
-    fn read_chinese(text: &str) -> Option<(Self, &str)> {
+    fn read_chinese(
+        text: &str,
+        first: Option<NaiveDate>,
+    ) -> Option<(Self, Option<NaiveDate>, &str)> {
         use BoundaryKind::*;
         use Period::*;
         let mut chars = text.chars();
@@ -377,7 +409,10 @@ impl Boundary {
             _ => return None,
         };
         let rest = chars.as_str().trim_start();
-        if matches!(period, Month) && !text.starts_with('月') && rest.starts_with(['第', '最']) {
+        if matches!(period, Month)
+            && (first.is_some() || !text.starts_with('月'))
+            && rest.starts_with(['第', '最'])
+        {
             let (ordinal, rest) = rest.split_once('个')?;
             let nth = match ordinal {
                 "最后一" | "最后1" => None,
@@ -398,7 +433,7 @@ impl Boundary {
                 }
                 (MonthWeekday { day, nth }, tail)
             };
-            return Some((Self { relative, kind }, tail));
+            return Some((Self { relative, kind }, first, tail));
         }
         let end = match chars.next()? {
             '初' => false,
@@ -411,6 +446,7 @@ impl Boundary {
                 relative,
                 kind: Edge { period, end },
             },
+            first,
             chars.as_str(),
         ))
     }
@@ -505,11 +541,15 @@ impl Boundary {
 // after the caller knows the source zone, including at a date boundary.
 pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
     let mut steps = smallvec::SmallVec::new();
-    let (anchor, mut tail) = if let Some((boundary, rest)) = Boundary::read(text) {
+    let (anchor, mut tail) = if let Some((boundary, first, rest)) = Boundary::read(text) {
         steps.push(Offset::Boundary(boundary));
-        match read_anchor(rest.trim_start()) {
-            Err(DATE_HINT) => (Anchor::Relative(0), rest),
-            result => result?,
+        if let Some(first) = first {
+            (Anchor::Exact(first), rest)
+        } else {
+            match read_anchor(rest.trim_start()) {
+                Err(DATE_HINT) => (Anchor::Relative(0), rest),
+                result => result?,
+            }
         }
     } else {
         read_anchor(text)?
@@ -523,7 +563,7 @@ pub(super) fn read_date(text: &str) -> Result<(DateSpec, &str), &'static str> {
             tail = remaining;
         } else if !has_boundary
             && (rest.len() < tail.len() || !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-            && let Some((boundary, remaining)) = Boundary::read(rest)
+            && let Some((boundary, None, remaining)) = Boundary::read(rest)
         {
             steps.push(Offset::Boundary(boundary));
             has_boundary = true;
@@ -1161,6 +1201,92 @@ mod tests {
             pane.unwrap().lines[3],
             "11th workday of month  ·  Mon–Fri only"
         );
+    }
+
+    #[test]
+    fn explicit_months_select_dates_before_shifts_and_ranges() {
+        for (query, expected) in [
+            ("date: start of 0001-01", "0001-01-01"),
+            ("date: end of 9999-12", "9999-12-31"),
+            ("date: end of 2024-02", "2024-02-29"),
+            ("date: last Fri of 2024-02", "2024-02-23"),
+            ("date: fifth Thursday of 2024-02", "2024-02-29"),
+            ("date: 23rd business day of 2024-07", "2024-07-31"),
+            ("date: last workday of 2024-03 +1wd", "2024-04-01"),
+            ("date: 1st weekday of 2024-01-1d", "2023-12-31"),
+            ("日期：２０２４年２月最后一个工作日", "2024-02-29"),
+            ("日期：2024年02月第五个星期四", "2024-02-29"),
+            ("日期：２０２４年３月初减１天", "2024-02-29"),
+            ("日期：2100年2月末", "2100-02-28"),
+            ("日期：2024年12月底加1天", "2025-01-01"),
+        ] {
+            assert_eq!(parse_query(query), date(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, date(expected), "{query}");
+        }
+        for (query, expected) in [
+            (
+                "date: start of 2024-02 to end of 2024-02",
+                QueryMode::DateSpan(28),
+            ),
+            (
+                "日期：工作日2024年2月底至2024年2月初",
+                QueryMode::WeekdaySpan(-20),
+            ),
+            ("date: end of 2020-12 to 2020-W53-5", QueryMode::DateSpan(1)),
+            (
+                "date: weekdays 2024-01-31 to last workday of 2024-02",
+                QueryMode::WeekdaySpan(21),
+            ),
+        ] {
+            assert_eq!(parse_query(query), expected, "{query}");
+            assert_eq!(parse_for_panel(query).0, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn explicit_months_need_one_complete_selector_and_no_other_anchor() {
+        for text in [
+            "2024-02",
+            "2024-02 +1d",
+            "2024年2月",
+            "2024年2月加1天",
+            "end of 2024",
+            "end of 2024-2",
+            "start of 2024-002",
+            "end of 0000-02",
+            "end of 2024-00",
+            "last fri of 2024-13",
+            "last fri of 2024-02-29",
+            "end of 2024-02-",
+            "end of 2024-02-2",
+            "end of 2024-W01-1",
+            "end of month 2024-02",
+            "end of next 2024-02",
+            "last fri of 2024-02 tomorrow",
+            "today start of 2024-02",
+            "2024-02-14 end of 2024-03",
+            "5th Fri of 2024-02",
+            "21st weekday of 2024-06",
+            "start of 0001-01 -1d",
+            "end of 9999-12 +1d",
+            "2024年13月底",
+            "2024年0月初",
+            "0000年1月底",
+            "2024年+2月底",
+            "2024年2月最后一个",
+            "今天2024年2月底",
+            "2024年2月底明天",
+            "2024年2月末至2024年3月",
+        ] {
+            let query = format!("date: {text}");
+            assert!(
+                matches!(
+                    parse_for_panel(&query),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{query}"
+            );
+        }
     }
 
     #[test]
