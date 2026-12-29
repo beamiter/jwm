@@ -69,7 +69,7 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Find unpinned desktop apps](docs/launcher.md#filter-applications) | In **Alt+R**, type `apps: is:desktop -is:pinned name:studio`. Press **Ctrl+P** to pin a result. |
-| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized`, `/tag:current -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
+| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized`, `/is:sameapp -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
 | [Find duplicate lines](docs/clipboard.md#find-a-copy) | In **Ctrl+Alt+V**, try `is:duplicates lines:3-20` or `状态：重复行 行数：３－２０`. With no marks, **F3** copies the first occurrence of each line. |
 | [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:1-5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
@@ -86,7 +86,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Isolate an app while switching](docs/window-switcher.md#isolate-the-highlighted-app) | Hold **Alt** in **Alt+Tab**. Highlight a window and press **F2** to see only that app. Press **F2** again to restore all matches. |
 | [Arrange pinned apps](docs/launcher.md#arrange-pinned-applications) | Open **Alt+R**, press **Ctrl+Shift+Tab** for Pinned and move an app with **Ctrl+Up** or **Ctrl+Down**. |
-| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **Ctrl+A** adds all matching text. **Ctrl+R** reverses the selection. **Ctrl+Up/Down** moves a marked entry one place. Add **Shift** to [move it to the start or end](docs/clipboard.md#reorder-marked-copies). **F1**, **F2** and **F3** choose newlines, spaces or commas. [Use **F4** for tabs or **F5** for a CSV row](docs/clipboard.md#copy-a-table-row). **Enter** copies the marked texts in order. |
+| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **Ctrl+A** adds all matching text. **Ctrl+R** reverses the selection. **Ctrl+Up/Down** moves a marked entry one place. Add **Shift** to [move it to the start or end](docs/clipboard.md#reorder-marked-copies). **F1**, **F2** and **F3** choose newlines, spaces or commas. [Use **F4** for tabs or **F5** for a CSV row](docs/clipboard.md#copy-a-table-row). [**F6** creates a JSON array](docs/clipboard.md#copy-a-json-array). **Enter** copies the marked texts in order. |
 | [Clean up multiline text](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose a multiline copy. **F1** joins lines, **F2** removes shared indentation and **F3** removes duplicate lines. **Enter** keeps the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
@@ -116,8 +116,9 @@ not a new tiling paradigm and not a feature-count race.
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
+| [Add or subtract quantities](docs/launcher.md#add-or-subtract-quantities) | In **Alt+R**, try `1h30min + 45min to min` or `２公里－３５０米转米`. **Enter** copies `135` or `1650`. |
 | [Calculate a discount](docs/launcher.md#percentages-and-discounts) | In **Alt+R**, type `15% off 240` or `调整（２４０，－１５）`. Press **Enter** to copy `204`. |
-| [Find a weekday within a month](docs/launcher.md#find-a-weekday-within-a-month) | Try `date: last Fri of month` in **Alt+R** for this month's last Friday. |
+| [Find a weekday within a month](docs/launcher.md#find-a-weekday-within-a-month) | Try `date: last Fri of month` in **Alt+R** for this month's last Friday or `日期：本月最后一个工作日` for the last weekday (Monday through Friday). |
 | [Find windows on several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, type `/is:multitag` or `窗口：状态：多工作区`. |
 | [Find recent copies](docs/clipboard.md#find-copies-by-age) | In **Ctrl+Alt+V**, type `age:<15m` for items copied in the past 15 minutes. |
 | [Calculate travel time, distance or speed](docs/launcher.md#calculate-travel-time-distance-or-speed) | In **Alt+R**, try `150 km at 60 km/h to min`, `90 km/h for 1h30min to km` or `５公里用时２５分钟转公里／小时`. |

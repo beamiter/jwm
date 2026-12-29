@@ -703,6 +703,21 @@ and `of month`. Without a date, the search uses the current month.
 | `date: last Fri of month 2024-02-14` | `2024-02-23` |
 | `time: last Fri of month 2024-02-14 5pm London to Tokyo` | `2024-02-24 02:00 +09:00` |
 
+To count Monday through Friday, use `weekday`, `workday` or `business day`
+in place of a weekday name. Choose `1st` through `23rd` or `last`.
+The first day of the month counts if it falls on a weekday. Public
+holidays and weekend make-up days do not change the count.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `date: 3rd weekday of month 2024-06-15` | `2024-06-05` |
+| `日期：２０２４－０７－１５本月第２３个工作日` | `2024-07-31` |
+| `date: last workday of month 2024-03-01` | `2024-03-29` |
+| `日期：２０２４－０３－０１本月最后一个工作日` | `2024-03-29` |
+
+June 2024 has only 20 weekdays. Asking for the 21st leaves the query
+open for editing and keeps your clipboard unchanged.
+
 Use one weekday occurrence or period boundary per end of a range.
 You can add shifts after the weekday. A missing fifth occurrence, such
 as the fifth Friday of February 2024, leaves the query open for editing.
@@ -738,15 +753,14 @@ For durations, lengths, mass, volume and bytes, enter multiple decimal
 amounts in descending unit size. Spaces are optional. For example,
 `1h30min` and `1 h 30 min` both represent 1.5 hours. A leading sign
 applies to the entire amount, so `-1h15min to min` gives −75. Use one
-kind of quantity and each unit size only once. For arithmetic, put the
-expression before a single unit, as in `(1 + 15/60) h to min`.
+kind of quantity and each unit size only once per mixed amount.
 
 The answer appears in place of the list. Click it or press `Enter` to
 copy the number alone, ready for a spreadsheet. Typing keeps the
 clipboard unchanged. All calculations run locally. Confirmed copies
 use the same [clipboard history](clipboard.md) as arithmetic.
 
-On a wide display, the detail pane shows the source quantity and up to
+For a single quantity on a wide display, the pane shows the source and up to
 three other equivalent values. For `5公里转英里`, the answer is in miles
 and the pane shows kilometres, metres and feet. The converter uses the
 original quantity for each unit and marks rounded equivalents with `≈`.
@@ -776,6 +790,27 @@ Use a capital `B` for bytes. `1 MB` is 1,000,000 bytes and `1 MiB` is
 1,048,576 bytes. Conversions require compatible quantities and absolute
 temperatures at or above zero kelvin. Prefix with `=` for a hint if a
 conversion is invalid, or use `apps:` for literal application searches.
+
+### Add or subtract quantities
+
+Put a unit on each amount and the target unit at the end. Amounts can
+use different units of the same kind, in any order. For example, `-1h30min`
+means negative 90 minutes, while `-1h + 30min` means negative 30 minutes.
+
+| Query | Result |
+| --- | --- |
+| `1h30min + 45min to min` | 135 min |
+| `1h - 30min + 90s to min` | 31.5 min |
+| `２公里－３５０米转米` | 1650 m |
+| `5 ft 10 in + 2 in to ft` | 6 ft |
+| `1 GiB - 256 MiB to MiB` | 768 MiB |
+| `15% of 2 h + 5 min to min` | 23 min |
+
+Use parentheses for arithmetic within an amount, as in
+`2 h - (10 + 5) min to min`. On wide screens the detail pane shows
+each signed amount in the target unit, abbreviating lists longer than
+four terms. Press `Enter` to copy the numeric total. Absolute temperatures
+and travel or transfer queries still take individual quantities.
 
 ### Calculate travel time, distance or speed
 
@@ -972,6 +1007,11 @@ the window you are using. `/is:focused,urgent` includes both the focused
 window and any urgent windows. With no focused window, `is:focused` alone
 finds nothing.
 
+Try `/is:sameapp -is:focused` to switch to another window of the app
+you are using. Combine it with `tag:other` to look on inactive workspaces.
+The [window switcher](window-switcher.md) uses the same application
+identity. Moving the highlight keeps the original app as the reference.
+
 Use `/tag:current is:minimized` to find minimized windows on active
 workspaces. To see windows on inactive workspaces, try `/tag:other` or
 `窗口：工作区：其他`. You can combine names and numbers. For example,
@@ -993,6 +1033,7 @@ reversed range such as `-tag:4-` or `-tag:4-2` leaves no window to activate.
 | `is:single`, `状态：单工作区` | Assigned to exactly one configured workspace. Excludes sticky windows. |
 | `is:multitag`, `状态：多工作区` | Assigned to at least two configured workspaces. Excludes sticky windows. |
 | `is:focused`, `状态：聚焦` | The window with input focus on the selected screen. A remembered selection on another screen does not match. |
+| `is:sameapp`, `状态：同应用` | Windows of the focused application, including the focused window. With no focus there are no matches. |
 | `is:visible`, `状态：可见` | Showing on an active tag of its own screen, including another screen. |
 | `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |
 | `is:minimized`, `状态：最小化` | Minimized windows only. |

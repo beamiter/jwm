@@ -7,6 +7,15 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Add or subtract quantities in **Alt+R**. Try `1h30min + 45min to min`
+  for 135 minutes or `1 GiB - 256 MiB to MiB` for 768 MiB.
+- Find a month's first, last or numbered workday in dates and meeting
+  times. `日期：本月最后一个工作日` counts Monday through Friday.
+- Find other windows of the focused app with `/is:sameapp -is:focused`
+  in **Alt+R**. The same filter works in the window switcher.
+- In **Ctrl+Alt+V**, mark text entries and press **F6** to preview a
+  JSON array. **Enter** copies the strings in mark order.
+
 - In **Alt+R**, calculate discounts, shares and percentage changes.
   `15% off 240` gives 204 and `change(80,100)` gives 25.
 - Find a weekday within a month in dates, ranges and meeting times.
