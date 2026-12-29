@@ -217,7 +217,13 @@ enum Period {
 }
 
 #[derive(Clone, Copy)]
-enum Boundary {
+struct Boundary {
+    relative: i8,
+    kind: BoundaryKind,
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryKind {
     Edge { period: Period, end: bool },
     // None selects the last occurrence, which may be the fourth or fifth.
     MonthWeekday { day: Weekday, nth: Option<u8> },
@@ -254,39 +260,106 @@ const MONTH_ORDINALS: [(&str, &str, &str, &str); 23] = [
 
 impl Boundary {
     fn read(text: &str) -> Option<(Self, &str)> {
-        use Period::*;
-        if let Some(monthly) = Self::read_month_weekday(text) {
-            return Some(monthly);
+        use BoundaryKind::*;
+        if !text.starts_with(|c: char| c.is_ascii()) {
+            return Self::read_chinese(text);
         }
-        if let Some((which @ ("start" | "end"), rest)) = text.split_once(char::is_whitespace) {
-            let rest = rest
-                .trim_start()
-                .strip_prefix("of")?
-                .strip_prefix(char::is_whitespace)?
-                .trim_start();
-            let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-            let period = match &rest[..rest.len() - tail.len()] {
-                "week" => Week,
-                "month" => Month,
-                "quarter" => Quarter,
-                "year" => Year,
-                _ => return None,
-            };
-            if !tail.is_empty()
-                && !tail.starts_with(char::is_whitespace)
-                && !tail.starts_with(['+', '-'])
-            {
+        // Require the full "of ... month" suffix for an occurrence. Bare
+        // "last Fri" still means Friday of the previous week.
+        let (word, rest) = text.split_once(char::is_whitespace)?;
+        let (day, rest) = match word {
+            "start" | "end" => (None, rest),
+            _ => {
+                let (day, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+                if day == "business" {
+                    let rest = rest
+                        .trim_start()
+                        .strip_prefix("day")?
+                        .strip_prefix(char::is_whitespace)?;
+                    (Some("workday"), rest)
+                } else {
+                    (Some(day), rest)
+                }
+            }
+        };
+        let rest = rest
+            .trim_start()
+            .strip_prefix("of")?
+            .strip_prefix(char::is_whitespace)?
+            .trim_start();
+        let rest = rest.strip_prefix("the ").unwrap_or(rest).trim_start();
+        let (relative, rest) = match rest.split_once(char::is_whitespace) {
+            Some(("last", tail)) => (-1, tail.trim_start()),
+            Some(("next", tail)) => (1, tail.trim_start()),
+            Some(("this", tail)) => (0, tail.trim_start()),
+            _ => (0, rest),
+        };
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        if !tail.is_empty()
+            && !tail.starts_with(char::is_whitespace)
+            && !tail.starts_with(['+', '-'])
+        {
+            return None;
+        }
+        let period = match &rest[..rest.len() - tail.len()] {
+            "week" => Period::Week,
+            "month" => Period::Month,
+            "quarter" => Period::Quarter,
+            "year" => Period::Year,
+            _ => return None,
+        };
+        let kind = if let Some(day) = day {
+            if !matches!(period, Period::Month) {
                 return None;
             }
-            return Some((
-                Self::Edge {
-                    period,
-                    end: which == "end",
+            let nth = match word {
+                "last" => None,
+                _ => Some(
+                    1 + MONTH_ORDINALS
+                        .iter()
+                        .position(|&(digits, name, _, _)| word == digits || word == name)?
+                        as u8,
+                ),
+            };
+            match day {
+                "workday" | "weekday" => MonthWorkday(nth),
+                _ if nth.is_some_and(|n| n > 5) => return None,
+                _ => MonthWeekday {
+                    day: day.parse().ok()?,
+                    nth,
                 },
-                tail,
-            ));
+            }
+        } else {
+            Edge {
+                period,
+                end: word == "end",
+            }
+        };
+        Some((Self { relative, kind }, tail))
+    }
+
+    fn read_chinese(text: &str) -> Option<(Self, &str)> {
+        use BoundaryKind::*;
+        use Period::*;
+        let mut chars = text.chars();
+        let relative = match chars.next()? {
+            '上' => -1,
+            '下' => 1,
+            '本' | '这' => 0,
+            '去' if chars.as_str().starts_with('年') => -1,
+            '明' if chars.as_str().starts_with('年') => 1,
+            '今' if chars.as_str().starts_with('年') => 0,
+            _ => {
+                chars = text.chars();
+                0
+            }
+        };
+        if text.starts_with(['上', '下', '这']) && chars.as_str().starts_with('个') {
+            chars.next();
+            if !chars.as_str().starts_with(['月', '周', '季']) {
+                return None;
+            }
         }
-        let mut chars = text.strip_prefix(['本', '这']).unwrap_or(text).chars();
         let period = match chars.next()? {
             '周' => Week,
             '月' => Month,
@@ -297,24 +370,14 @@ impl Boundary {
                 Quarter
             }
             '年' => Year,
+            '第' | '最' if text.starts_with(['第', '最']) => {
+                chars = text.chars();
+                Month
+            }
             _ => return None,
         };
-        let end = match chars.next()? {
-            '初' => false,
-            '末' => true,
-            '底' if matches!(period, Month | Year) => true,
-            _ => return None,
-        };
-        Some((Self::Edge { period, end }, chars.as_str()))
-    }
-
-    fn read_month_weekday(text: &str) -> Option<(Self, &str)> {
-        if text.starts_with(['本', '这', '第', '最']) {
-            let rest = text
-                .strip_prefix("本月")
-                .or_else(|| text.strip_prefix("这个月"))
-                .unwrap_or(text)
-                .trim_start();
+        let rest = chars.as_str().trim_start();
+        if matches!(period, Month) && !text.starts_with('月') && rest.starts_with(['第', '最']) {
             let (ordinal, rest) = rest.split_once('个')?;
             let nth = match ordinal {
                 "最后一" | "最后1" => None,
@@ -326,81 +389,52 @@ impl Boundary {
                 ),
             };
             let rest = rest.trim_start();
-            if let Some(tail) = rest.strip_prefix("工作日") {
-                return Some((Self::MonthWorkday(nth), tail));
-            }
-            let (day, tail) = chinese_weekday(rest)?;
-            if nth.is_some_and(|n| n > 5) {
-                return None;
-            }
-            return Some((Self::MonthWeekday { day, nth }, tail));
+            let (kind, tail) = if let Some(tail) = rest.strip_prefix("工作日") {
+                (MonthWorkday(nth), tail)
+            } else {
+                let (day, tail) = chinese_weekday(rest)?;
+                if nth.is_some_and(|n| n > 5) {
+                    return None;
+                }
+                (MonthWeekday { day, nth }, tail)
+            };
+            return Some((Self { relative, kind }, tail));
         }
-        // Require the complete suffix. Bare "last Fri" means last week's Friday.
-        let (ordinal, rest) = text.split_once(char::is_whitespace)?;
-        let (day, rest) = rest.trim_start().split_once(char::is_whitespace)?;
-        let (day, rest) = if day == "business" {
-            let rest = rest
-                .trim_start()
-                .strip_prefix("day")?
-                .strip_prefix(char::is_whitespace)?;
-            ("workday", rest)
-        } else {
-            (day, rest)
+        let end = match chars.next()? {
+            '初' => false,
+            '末' => true,
+            '底' if matches!(period, Month | Year) => true,
+            _ => return None,
         };
-        let rest = rest
-            .trim_start()
-            .strip_prefix("of")?
-            .strip_prefix(char::is_whitespace)?
-            .trim_start();
-        let tail = rest
-            .strip_prefix("the ")
-            .unwrap_or(rest)
-            .trim_start()
-            .strip_prefix("month")?;
-        if !tail.is_empty()
-            && !tail.starts_with(char::is_whitespace)
-            && !tail.starts_with(['+', '-'])
-        {
-            return None;
-        }
-        let nth = match ordinal {
-            "last" => None,
-            _ => Some(
-                1 + MONTH_ORDINALS
-                    .iter()
-                    .position(|&(digits, word, _, _)| ordinal == digits || ordinal == word)?
-                    as u8,
-            ),
-        };
-        let boundary = match day {
-            "workday" | "weekday" => Self::MonthWorkday(nth),
-            _ if nth.is_some_and(|n| n > 5) => return None,
-            _ => Self::MonthWeekday {
-                day: day.parse().ok()?,
-                nth,
+        Some((
+            Self {
+                relative,
+                kind: Edge { period, end },
             },
-        };
-        Some((boundary, tail))
+            chars.as_str(),
+        ))
     }
 
     fn apply(self, date: NaiveDate) -> Result<NaiveDate, &'static str> {
-        let (period, end) = match self {
-            Self::Edge { period, end } => (period, end),
-            Self::MonthWorkday(nth) => {
+        let relative = i64::from(self.relative);
+        let (period, end) = match self.kind {
+            BoundaryKind::Edge { period, end } => (period, end),
+            BoundaryKind::MonthWorkday(nth) => {
                 // Count from just outside the month so its first and last
                 // days are eligible even at the edges of years 0001 and 9999.
-                let first = date.with_day(1).ok_or(RANGE_HINT)?;
+                let first = shift_months(date.with_day(1).ok_or(RANGE_HINT)?, relative)?;
                 let (base, count) = match nth {
                     Some(n) => (first.pred_opt(), i64::from(n)),
                     None => (first.checked_add_months(Months::new(1)), -1),
                 };
                 let base = base.ok_or(RANGE_HINT)?;
                 let result = shift(base, weekday_delta(base.weekday(), count))?;
-                return (result.month() == date.month())
+                return (result.month() == first.month())
                     .then_some(result)
                     .ok_or("No such workday in this month (Mon–Fri)");
             }
-            Self::MonthWeekday { day, nth } => {
+            BoundaryKind::MonthWeekday { day, nth } => {
+                let date = shift_months(date, relative)?;
                 let find =
                     |n| NaiveDate::from_weekday_of_month_opt(date.year(), date.month(), day, n);
                 return match nth {
@@ -415,7 +449,7 @@ impl Boundary {
                 let target = if end { 6 } else { 0 };
                 return shift(
                     date,
-                    target - i64::from(date.weekday().num_days_from_monday()),
+                    relative * 7 + target - i64::from(date.weekday().num_days_from_monday()),
                 );
             }
             Period::Month => (date.month(), 1),
@@ -423,6 +457,7 @@ impl Boundary {
             Period::Year => (1, 12),
         };
         let start = NaiveDate::from_ymd_opt(date.year(), month, 1).ok_or(RANGE_HINT)?;
+        let start = shift_months(start, relative * i64::from(months))?;
         if !end {
             return Ok(start);
         }
@@ -436,15 +471,23 @@ impl Boundary {
     }
 
     fn label(self) -> String {
-        let (period, end) = match self {
-            Self::Edge { period, end } => (period, end),
-            Self::MonthWorkday(nth) => {
+        let relative = match self.relative {
+            -1 => "last ",
+            1 => "next ",
+            _ => "",
+        };
+        let (period, end) = match self.kind {
+            BoundaryKind::Edge { period, end } => (period, end),
+            BoundaryKind::MonthWorkday(nth) => {
                 let ordinal = nth.map_or("Last", |n| MONTH_ORDINALS[usize::from(n - 1)].0);
-                return format!("{ordinal} workday of month  ·  Mon–Fri only");
+                return format!("{ordinal} workday of {relative}month  ·  Mon–Fri only");
             }
-            Self::MonthWeekday { day, nth } => {
+            BoundaryKind::MonthWeekday { day, nth } => {
                 let ordinal = ["Last", "First", "Second", "Third", "Fourth", "Fifth"];
-                return format!("{} {day} of month", ordinal[usize::from(nth.unwrap_or(0))]);
+                return format!(
+                    "{} {day} of {relative}month",
+                    ordinal[usize::from(nth.unwrap_or(0))]
+                );
             }
         };
         let edge = if end { "End" } else { "Start" };
@@ -454,7 +497,7 @@ impl Boundary {
             Period::Quarter => "quarter",
             Period::Year => "year",
         };
-        format!("{edge} of {period}")
+        format!("{edge} of {relative}{period}")
     }
 }
 
@@ -561,7 +604,12 @@ fn read_offset(text: &str) -> Result<(Offset, &str), &'static str> {
     let unit = unit.trim_start();
     let last_word = unit.strip_prefix("business ").unwrap_or(unit);
     let tail = last_word.trim_start_matches(|c: char| {
-        !c.is_whitespace() && !matches!(c, '+' | '-' | '加' | '减' | '本' | '这' | '第' | '最')
+        !c.is_whitespace()
+            && !matches!(c, '+' | '-' | '加' | '减')
+            && !matches!(
+                c,
+                '本' | '这' | '上' | '下' | '今' | '明' | '去' | '第' | '最'
+            )
     });
     let offset = match &unit[..unit.len() - tail.len()] {
         "day" | "days" | "d" | "天" | "日" => Offset::Days(n),
@@ -587,15 +635,22 @@ impl Offset {
             Self::Quarters(n) => n * 3,
             Self::Years(n) => n * 12,
         };
-        // Jump directly to the destination. January 31 + 2 months must
-        // reach March 31 even though February would clamp the day.
-        let months = Months::new(delta.unsigned_abs().try_into().map_err(|_| RANGE_HINT)?);
-        checked_date(if delta >= 0 {
-            start.checked_add_months(months)
-        } else {
-            start.checked_sub_months(months)
-        })
+        shift_months(start, delta)
     }
+}
+
+fn shift_months(start: NaiveDate, delta: i64) -> Result<NaiveDate, &'static str> {
+    if delta == 0 {
+        return Ok(start);
+    }
+    // Jump directly to the destination. January 31 + 2 months must
+    // reach March 31 even though February would clamp the day.
+    let months = Months::new(delta.unsigned_abs().try_into().map_err(|_| RANGE_HINT)?);
+    checked_date(if delta >= 0 {
+        start.checked_add_months(months)
+    } else {
+        start.checked_sub_months(months)
+    })
 }
 
 /// Index weekdays from Monday going forward and Friday going backward.
@@ -1109,6 +1164,57 @@ mod tests {
     }
 
     #[test]
+    fn relative_periods_pick_calendar_edges_before_later_shifts() {
+        for (query, expected) in [
+            ("date: end of next month 2024-01-31", "2024-02-29"),
+            ("date: start of last quarter 2024-01-15", "2023-10-01"),
+            ("日期：２０２４－０１－３１下月底", "2024-02-29"),
+            ("日期：上个月末２０２４－０３－３１", "2024-02-29"),
+            ("日期：2024-12-31下个季度初", "2025-01-01"),
+            ("日期：2024-01-31加1个月下季度末减1天", "2024-06-29"),
+            ("date: 2024-02-29 end of next year -1d", "2025-12-30"),
+            ("date: 2020-W53-5 start of this year", "2021-01-01"),
+            ("date: 2020-W53-5 start of next week", "2021-01-04"),
+            ("date: 9999-12-26 start of next week", "9999-12-27"),
+            ("date: 9998-12-31 end of next year", "9999-12-31"),
+            ("date: last workday of next month 2024-02-29", "2024-03-29"),
+            ("日期：2024-03-31上个月第５个星期四", "2024-02-29"),
+            ("date: 2024-03-31 last fri of last month", "2024-02-23"),
+            (
+                "date: 2024-12-31 first weekday of next month +1wd",
+                "2025-01-02",
+            ),
+        ] {
+            assert_eq!(parse_query(query), date(expected), "{query}");
+            assert_eq!(parse_for_panel(query).0, date(expected), "{query}");
+        }
+        let today = NaiveDate::from_ymd_opt(2024, 1, 31).unwrap();
+        for (text, expected) in [
+            ("end of next month", date("2024-02-29")),
+            ("下个月最后一个工作日", date("2024-02-29")),
+            ("上周末", date("2024-01-28")),
+            ("本周初", date("2024-01-29")),
+            ("下周初", date("2024-02-05")),
+            ("去年底", date("2023-12-31")),
+            ("今年初", date("2024-01-01")),
+            ("明年末", date("2025-12-31")),
+            (
+                "start of next month to end of next month",
+                QueryMode::DateSpan(28),
+            ),
+            ("下月底至下月初", QueryMode::DateSpan(-28)),
+            (
+                "工作日下月最后一个工作日至下月第一个工作日",
+                QueryMode::WeekdaySpan(-20),
+            ),
+        ] {
+            assert_eq!(evaluate(text, today, false), Ok((expected, None)), "{text}");
+        }
+        let (_, pane) = evaluate("上季度末", today, true).unwrap();
+        assert_eq!(pane.unwrap().lines[3], "End of last quarter");
+    }
+
+    #[test]
     fn implicit_boundaries_and_ranges_share_today() {
         let today = NaiveDate::from_ymd_opt(2024, 2, 28).unwrap();
         for (text, expected) in [
@@ -1163,6 +1269,23 @@ mod tests {
             "最后一个周",
             "today +",
             "start of",
+            "end of next",
+            "start of last quarters",
+            "end of nextmonth",
+            "end of next month2024-02-01",
+            "start of last next year",
+            "last workday of next week",
+            "5th fri of next month 2024-01-31",
+            "end of next month 2024-02-30",
+            "0001-01-31上月底",
+            "start of last quarter 0001-01-01",
+            "9999-12-31下月第一个工作日",
+            "9999-12-26 end of next week",
+            "下个月",
+            "下个年末",
+            "上本月末",
+            "上季度末下月初",
+            "上个月末至下个",
             "end of month 2024-02-30",
             "end of months",
             "start of year end of year",
