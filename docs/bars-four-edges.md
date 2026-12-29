@@ -74,8 +74,8 @@ Invisible sensors occupy two physical pixels along their entire
 output edge, apart from the shared corner pixels. They are independent of the
 centered capsule's size: approaching the far end of a large display works too.
 Resting on one sensor for 220 ms reveals only its panel. Moving more than
-six physical pixels along the edge restarts the delay. Leaving the strip
-before the delay expires cancels it. See [edge panel motion](shared-desktop-shell.md#edge-panel-motion)
+six physical pixels or gliding steadily along the edge restarts the delay.
+Leaving the strip before the delay expires cancels it. See [edge panel motion](shared-desktop-shell.md#edge-panel-motion)
 for timing options. Moving between the strip and its floating capsule keeps
 the panel open. Leaving both schedules a hide which re-entry cancels.
 

@@ -106,10 +106,17 @@ actually exercised. These changes do not mark pending entries in the
 
 In `hover` mode, rest the pointer on the left, right or bottom edge for
 220 ms to reveal that panel. The default trigger is two physical pixels wide
-and runs along the full edge apart from the corners. Small movements are fine.
-Moving more than six physical pixels along the edge from the start of a
-dwell restarts the timer. Leaving the strip cancels the dwell. Holding a
-mouse button down prevents a hidden panel from opening during a drag.
+and runs along the full edge apart from the corners. Small back-and-forth
+movements are fine. The timer restarts if you move more than six physical
+pixels from the dwell origin or keep moving along the edge in one direction
+for three successive steps of at least one physical pixel each. Leaving
+the strip cancels the dwell.
+
+On native Wayland, pressing a button or scrolling on the hidden trigger
+cancels the dwell until you leave and return. This includes touchpad scrolling.
+Dragging from a panel into the desktop and releasing starts the hide delay
+even if the pointer stays still. If you dismiss keyboard mode with Escape
+after moving away, the next visit to that edge starts a fresh dwell.
 
 Once a panel opens, moving away starts the hide delay (400 ms by default).
 Returning during the slide out reverses it immediately. Existing explicit
@@ -350,7 +357,20 @@ XWayland results must not be reported as native Wayland validation. Screenshots
 must come from JWM's compositor. Missing hardware or toolkit dependencies remain
 explicit unverified gates until exercised on the required environment.
 
-Run the parameterized native fixture after building current JWM, host and bar:
+To check hover behavior in a private nested Wayland session, build JWM with
+`backend-wayland-nested`, the shell and the primary bar. For debug builds run
+
+```sh
+python3 scripts/test-shared-sidebar-shell-wayland.py --hover-only \
+  --bar winit_softbuffer_bar --bin-dir target/debug
+```
+
+This checks slow motion, wheel input, stationary hover and drag release on
+all three edges using compositor screenshots. Xvfb and xdotool provide
+the outer window and pointer input. JWM delivers native Wayland events to
+the panels. No second bar or native app fixture is required in this mode.
+
+The X11 fixture accepts the following frontend and backend selections.
 
 ```sh
 python3 scripts/test-shared-sidebar-shell-x11.py --bar tao_pixels_bar --backend xcb

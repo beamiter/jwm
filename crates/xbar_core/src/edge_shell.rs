@@ -68,10 +68,47 @@ impl EdgeShellConfig {
     }
 }
 
+/// A small tremor may cross the same pixels repeatedly. Sustained travel
+/// in one direction is different, even inside the normal six-pixel tolerance.
+#[derive(Debug, Clone, Copy)]
+struct SensorDwell {
+    origin: f64,
+    last: f64,
+    steps: i8,
+}
+
+impl SensorDwell {
+    fn moving(&mut self, along: f64) -> bool {
+        let delta = along - self.last;
+        let outside = (along - self.origin).abs() > DWELL_TOLERANCE_PX;
+        // Count physical pixels, ignoring duplicate samples and subpixel noise.
+        if !outside && delta.abs() < 1.0 {
+            return false;
+        }
+        self.last = along;
+        let direction = if delta > 0.0 { 1 } else { -1 };
+        self.steps = if self.steps.signum() == direction {
+            self.steps.saturating_add(direction)
+        } else {
+            direction
+        };
+        if outside || self.steps.unsigned_abs() >= 3 {
+            self.origin = along;
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PendingChange {
-    Reveal { at: Instant, anchor: Option<f64> },
-    Hide { at: Instant },
+    Reveal {
+        at: Instant,
+        dwell: Option<SensorDwell>,
+    },
+    Hide {
+        at: Instant,
+    },
 }
 
 #[derive(Debug)]
@@ -127,9 +164,15 @@ impl EdgeReveal {
     /// Hide this edge immediately, and require a fresh pointer entry to reveal
     /// it again. Unmapping beneath the pointer must not reopen it on the same click.
     pub fn dismiss(&mut self) {
+        self.dismiss_with_pointer(true);
+    }
+
+    /// Keyboard dismissal can follow the last pointer exit. In that case
+    /// the next actual entry must not wait for a second exit.
+    pub fn dismiss_with_pointer(&mut self, pointer_inside: bool) {
         self.visible = false;
         self.pending = None;
-        self.dismissed_until_leave = true;
+        self.dismissed_until_leave = pointer_inside;
         self.settle();
     }
 
@@ -144,13 +187,13 @@ impl EdgeReveal {
             if reversing {
                 self.pending = Some(PendingChange::Reveal {
                     at: now,
-                    anchor: None,
+                    dwell: None,
                 });
                 self.frame = Some(now);
             } else if !matches!(self.pending, Some(PendingChange::Reveal { .. })) {
                 self.pending = Some(PendingChange::Reveal {
                     at: now + Duration::from_millis(config.reveal_delay_ms),
-                    anchor: None,
+                    dwell: None,
                 });
             }
         } else {
@@ -183,15 +226,18 @@ impl EdgeReveal {
         if self.presented() || config.reveal_delay_ms == 0 {
             return;
         }
-        if let Some(PendingChange::Reveal { at, anchor }) = &mut self.pending {
+        if let Some(PendingChange::Reveal { at, dwell }) = &mut self.pending {
             let along = if edge.is_vertical() {
                 position.1
             } else {
                 position.0
             };
-            let origin = anchor.get_or_insert(along);
-            if (along - *origin).abs() > DWELL_TOLERANCE_PX {
-                *origin = along;
+            let dwell = dwell.get_or_insert(SensorDwell {
+                origin: along,
+                last: along,
+                steps: 0,
+            });
+            if dwell.moving(along) {
                 *at = now + Duration::from_millis(config.reveal_delay_ms);
             }
         }
@@ -597,6 +643,43 @@ mod tests {
             assert_eq!(reveal.deadline(), Some(stopped + delay));
             assert!(reveal.tick_animated(stopped + delay, 160));
         }
+    }
+
+    #[test]
+    fn slow_directional_motion_inside_the_jitter_radius_defers_reveal_until_rest() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        for direction in [-1.0, 1.0] {
+            let mut reveal = EdgeReveal::new(RevealMode::Hover);
+            reveal.enter_sensor(now, &cfg, BarEdge::Bottom, (300.0, 0.0));
+            // Only five pixels of travel in the first 220 ms. The previous
+            // radius check alone revealed the Dock partway through this glide.
+            for step in 1..=15 {
+                let at = now + Duration::from_millis(40 * step);
+                let x = 300.0 + direction * step as f64;
+                reveal.sensor_motion(at, &cfg, BarEdge::Bottom, (x, 0.0));
+                assert!(!reveal.tick(at));
+            }
+            let stopped = now + Duration::from_millis(600);
+            assert_eq!(
+                reveal.deadline(),
+                Some(stopped + Duration::from_millis(cfg.reveal_delay_ms))
+            );
+            assert!(reveal.tick(reveal.deadline().unwrap()));
+        }
+    }
+
+    #[test]
+    fn dismissal_after_pointer_exit_accepts_the_first_new_dwell() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut reveal = EdgeReveal::new(RevealMode::Hover);
+        reveal.set_mode(RevealMode::Hover, true);
+        reveal.leave(now, &cfg);
+        reveal.dismiss_with_pointer(false);
+        assert!(reveal.deadline().is_none());
+        reveal.enter_sensor(now, &cfg, BarEdge::Left, (1.0, 100.0));
+        assert!(reveal.tick(now + Duration::from_millis(cfg.reveal_delay_ms)));
     }
 
     #[test]
