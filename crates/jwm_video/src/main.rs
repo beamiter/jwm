@@ -1127,9 +1127,12 @@ fn open_window(
         if weak_window.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
         }
-        let queued = engine.queued_paths();
+        let queue_update = engine.queued_paths_if_changed(&shown_queue);
+        let queue_nonempty = queue_update
+            .as_ref()
+            .map_or(!shown_queue.is_empty(), |paths| !paths.is_empty());
         let remote = engine.is_remote();
-        next.set_sensitive(!remote && !queued.is_empty());
+        next.set_sensitive(!remote && queue_nonempty);
         enqueue.set_sensitive(!remote);
         restore_queue.set_sensitive(!remote);
         queue_expander.set_sensitive(!remote);
@@ -1155,7 +1158,7 @@ fn open_window(
             network_state.set_tooltip_text(None);
         }
 
-        if queued != shown_queue {
+        if let Some(queued) = queue_update {
             while let Some(child) = queue_list.first_child() {
                 queue_list.remove(&child);
             }

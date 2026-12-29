@@ -2193,7 +2193,7 @@ impl Engine {
         if events.iter().any(Result::is_ok)
             && self.inner.target_playing.load(Ordering::Relaxed)
             && !self.is_remote()
-            && !self.queued_paths().is_empty()
+            && self.has_queued_paths()
         {
             match self.play_next() {
                 Ok(true) => events.retain(Result::is_err),

@@ -45,9 +45,7 @@ impl Controls for MediaControls {
             .borrow()
             .as_ref()
             .is_some_and(|(engine, window)| {
-                window.upgrade().is_some()
-                    && !engine.is_remote()
-                    && !engine.queued_paths().is_empty()
+                window.upgrade().is_some() && !engine.is_remote() && engine.has_queued_paths()
             })
     }
     fn next(&self) -> Result<(), String> {

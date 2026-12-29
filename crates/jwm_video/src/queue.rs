@@ -11,6 +11,27 @@ struct Entry {
 pub(crate) struct Queue {
     entries: VecDeque<Entry>,
 }
+impl Queue {
+    fn paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn paths_if_changed(&self, shown: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        if self.entries.len() == shown.len()
+            && self
+                .entries
+                .iter()
+                .zip(shown)
+                .all(|(entry, path)| entry.path == *path)
+        {
+            return None;
+        }
+        Some(self.paths())
+    }
+}
 impl Entry {
     fn pin(path: &Path, expected: Option<&[u8]>) -> Result<Self, String> {
         let path = path.canonicalize().map_err(|e| e.to_string())?;
@@ -35,9 +56,26 @@ impl Engine {
         self.inner
             .queue
             .lock()
-            .map(|q| q.entries.iter().map(|e| e.path.clone()).collect())
+            .map(|q| q.paths())
             .unwrap_or_default()
     }
+    /// Clone the ordered paths only when the displayed queue needs to change.
+    /// A poisoned lock retains the existing empty-snapshot behavior.
+    pub fn queued_paths_if_changed(&self, shown: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        self.inner
+            .queue
+            .lock()
+            .map(|queue| queue.paths_if_changed(shown))
+            .unwrap_or_else(|_| (!shown.is_empty()).then(Vec::new))
+    }
+
+    pub fn has_queued_paths(&self) -> bool {
+        self.inner
+            .queue
+            .lock()
+            .is_ok_and(|queue| !queue.entries.is_empty())
+    }
+
     pub fn enqueue(&self, paths: &[PathBuf]) -> Result<(), String> {
         if self.is_remote() {
             return Err("Queues are available for local videos".into());
@@ -168,13 +206,39 @@ mod tests {
         let engine = Engine::new(true).unwrap();
         assert!(engine.enqueue(&[a.clone(), root.join("missing")]).is_err());
         assert!(engine.queued_paths().is_empty());
+        assert!(!engine.has_queued_paths());
+        assert_eq!(engine.queued_paths_if_changed(&[]), None);
         engine.enqueue(&[a.clone(), b.clone()]).unwrap();
         assert!(engine.remove_queued_if(0, &b).is_err());
         assert_eq!(engine.queued_paths(), [a.clone(), b.clone()]);
+        assert!(engine.has_queued_paths());
+        let shown = engine.queued_paths_if_changed(&[]).unwrap();
+        assert_eq!(shown, [a.clone(), b.clone()]);
+        assert_eq!(engine.queued_paths_if_changed(&shown), None);
+        assert_eq!(
+            engine.queued_paths_if_changed(&[b.clone(), a.clone()]),
+            Some(shown.clone())
+        );
         engine.remove_queued_if(0, &a).unwrap();
         assert!(engine.remove_queued_if(0, &a).is_err());
         assert!(engine.enqueue(&vec![a.clone(); 128]).is_err());
         assert_eq!(engine.queued_paths(), std::slice::from_ref(&b));
+        assert_eq!(
+            engine.queued_paths_if_changed(&shown),
+            Some(vec![b.clone()])
+        );
+        let shown = engine.queued_paths();
+        engine.enqueue(&[b.clone(), b.clone()]).unwrap();
+        assert_eq!(
+            engine.queued_paths_if_changed(&shown),
+            Some(vec![b.clone(); 3])
+        );
+        engine.remove_queued_if(1, &b).unwrap();
+        engine.remove_queued_if(1, &b).unwrap();
+        assert_eq!(engine.queued_paths_if_changed(&shown), None);
+        engine.remove_queued_if(0, &b).unwrap();
+        assert!(!engine.has_queued_paths());
+        assert_eq!(engine.queued_paths_if_changed(&shown), Some(vec![]));
         engine.shutdown().unwrap();
         drop(engine);
         std::fs::remove_dir_all(root).unwrap();
