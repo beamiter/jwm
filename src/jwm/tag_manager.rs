@@ -265,6 +265,8 @@ impl Jwm {
             client.mon = Some(target_mon_key);
             client.state.tags = explicit_tags.unwrap_or(active_tags);
         }
+        self.attach_back(client_key);
+        self.attachstack(client_key);
 
         if preserve_drop_geometry {
             // The user chose the live desktop rectangle; only PiP's saved
@@ -290,12 +292,23 @@ impl Jwm {
             // outline for the overview and eventual restore without configuring
             // the window on the visible workspace in between. The normal
             // migration below handles floating, maximized and fullscreen geometry.
-            if explicit_tags.is_some_and(|tags| tags & active_tags == 0)
+            let inactive = explicit_tags.is_some_and(|tags| tags & active_tags == 0);
+            let state = &self.state.clients[client_key].state;
+            let ordinary = !state.is_floating
+                && !state.is_pip
+                && !state.is_fullscreen
+                && !state.is_maximize_realized();
+            // FLOAT has no layout pass for ordinary clients. Respect explicit
+            // pointer drops and keep inactive tags on the restore path below.
+            let place_layout_client = ordinary
+                && !state.is_desktop
+                && !state.is_dock
+                && !preserve_drop_geometry
+                && !inactive
+                && self.state.monitors[target_mon_key].lt.is_float();
+            if inactive
+                && ordinary
                 && let Some(client) = self.state.clients.get_mut(client_key)
-                && !client.state.is_floating
-                && !client.state.is_pip
-                && !client.state.is_fullscreen
-                && !client.state.is_maximize_realized()
             {
                 let g = &mut client.geometry;
                 let rect = g
@@ -308,20 +321,23 @@ impl Jwm {
                     g.border_w,
                 ));
             }
-            // A floating window keeps its place relative to the work area and
-            // a fullscreen one fills the target output, instead of staying
-            // (mostly) on the monitor it just left.
+            // A second ordinary window can make the target's tab strip
+            // appear. Only its new placement needs the post-attach area.
+            let target_work_area = if place_layout_client {
+                self.monitor_migration_areas(target_mon_key)
+                    .map_or(target_work_area, |(_, work)| work)
+            } else {
+                target_work_area
+            };
             self.migrate_visible_client(
                 backend,
                 client_key,
                 source_work_area,
                 target_monitor_rect,
                 target_work_area,
+                place_layout_client,
             );
         }
-
-        self.attach_back(client_key);
-        self.attachstack(client_key);
 
         if explicit_tags.is_some_and(|tags| tags != active_tags) {
             self.retarget_client_spawn_pin(backend, client_key);

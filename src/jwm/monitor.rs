@@ -268,6 +268,9 @@ fn translate_floating_restore(client: &mut WMClient, source_work: Option<Rect>, 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MigrationPolicy {
     PreservePlaced,
+    // A single transfer into FLOAT has no tiling pass to place an
+    // unflagged client. Still respect an already chosen destination.
+    PreservePlacedAll,
     RebaseFloating,
     RebaseAll,
 }
@@ -317,7 +320,11 @@ fn migrate_visible_geometry(
     // Honour a drop on the target. When reattaching without a source
     // output, clients may also be mapped at their chosen position already.
     // Fullscreen windows must fill the entire output in either case.
-    if !parked && (policy == MigrationPolicy::PreservePlaced || source_work.is_none()) {
+    let preserve_placed = matches!(
+        policy,
+        MigrationPolicy::PreservePlaced | MigrationPolicy::PreservePlacedAll
+    );
+    if !parked && (preserve_placed || source_work.is_none()) {
         let already_placed = if client.state.is_fullscreen {
             live == target_monitor
         } else {
@@ -372,7 +379,10 @@ fn migrate_visible_geometry(
         maximize_target(restore, target_work, axes, border_width)
     } else if client.state.is_floating
         || client.state.is_pip
-        || policy == MigrationPolicy::RebaseAll
+        || matches!(
+            policy,
+            MigrationPolicy::RebaseAll | MigrationPolicy::PreservePlacedAll
+        )
     {
         let Some(current) = current else {
             return VisibleMigration::Unchanged;
@@ -987,8 +997,8 @@ impl Jwm {
         }
     }
 
-    /// Carry a visible fullscreen, floating or PiP client to its new output
-    /// and apply the geometry; see [`migrate_visible_geometry`].
+    /// Carry a visible client to its new output and apply the geometry.
+    /// A FLOAT destination also needs to place ordinary layout clients.
     pub(super) fn migrate_visible_client(
         &mut self,
         backend: &mut dyn Backend,
@@ -996,6 +1006,7 @@ impl Jwm {
         source_work: Option<Rect>,
         target_monitor: Rect,
         target_work: Rect,
+        place_layout_client: bool,
     ) -> bool {
         self.apply_visible_client_migration(
             backend,
@@ -1003,7 +1014,11 @@ impl Jwm {
             source_work,
             target_monitor,
             target_work,
-            MigrationPolicy::PreservePlaced,
+            if place_layout_client {
+                MigrationPolicy::PreservePlacedAll
+            } else {
+                MigrationPolicy::PreservePlaced
+            },
         )
     }
 
@@ -3314,6 +3329,103 @@ mod tests {
         jwm.handle_output_changed(&mut backend, output(1, 80, 0, 1920, 1080))
             .unwrap();
         assert_eq!(live_of(&jwm.state.clients[key]), target);
+    }
+
+    #[test]
+    fn sendmon_to_float_layout_places_ordinary_clients_and_keeps_their_float_slot() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, -1280, -100, 1280, 720),
+            output(2, 0, 0, 1920, 1080),
+        ]);
+        let mut jwm = jwm_on(&mut backend);
+        let target = jwm.state.monitor_order[0];
+        let source = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(source);
+        jwm.state.monitors[target].lt = std::rc::Rc::new(crate::core::layout::LayoutEnum::FLOAT);
+        let from = work_of(&jwm, source);
+        let to = work_of(&jwm, target);
+        assert!(to.x < 0 && to.w < from.w);
+        let original = Rect::new(from.x + 100, from.y + 140, 500, 320);
+        let key = floating_client_on(&mut jwm, 0x3b8, source, original);
+        let client = &mut jwm.state.clients[key];
+        client.state.is_floating = false;
+        set_floating(client, Rect::new(from.x + 80, from.y + 40, 300, 200));
+
+        jwm.sendmon(&mut backend, Some(key), Some(target));
+
+        let client = &jwm.state.clients[key];
+        assert_eq!(client.mon, Some(target));
+        assert!(!client.state.is_floating);
+        assert_eq!(live_of(client), Rect::new(to.x + 100, to.y + 140, 500, 320));
+        assert_eq!(
+            floating_of(client),
+            Rect::new(to.x + 80, to.y + 40, 300, 200)
+        );
+
+        let key = floating_client_on(&mut jwm, 0x3b9, source, from);
+        jwm.state.clients[key].state.is_floating = false;
+        jwm.state.clients[key].geometry.border_w = 2;
+        let tags = jwm.state.monitors[target].get_active_tags();
+        jwm.move_client_to_monitor_tag(&mut backend, key, target, tags)
+            .unwrap();
+        // The second arrival can open a tab strip. The entire window,
+        // including both borders, must fit the resulting work area.
+        let after = work_of(&jwm, target);
+        assert_eq!(after.y, to.y + jwm.tab_bar_reserved(target));
+        assert_eq!(
+            live_of(&jwm.state.clients[key]),
+            Rect::new(after.x, after.y, after.w - 4, after.h - 4),
+            "a former large tile must fit below any newly visible tab strip"
+        );
+    }
+
+    #[test]
+    fn sendmon_to_float_layout_preserves_drops_and_rebases_parked_windows_once() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1280, 720),
+        ]);
+        let mut jwm = jwm_on(&mut backend);
+        let source = jwm.state.monitor_order[0];
+        let target = jwm.state.monitor_order[1];
+        jwm.state.monitors[target].lt = std::rc::Rc::new(crate::core::layout::LayoutEnum::FLOAT);
+        let to = work_of(&jwm, target);
+        for (id, after_drop, x) in [(0x3ba, true, to.x - 250), (0x3bb, false, to.x + 70)] {
+            let placed = Rect::new(x, to.y + 100, 400, 200);
+            let key = floating_client_on(&mut jwm, id, source, placed);
+            jwm.state.clients[key].state.is_floating = false;
+            if after_drop {
+                jwm.sendmon_after_drop(&mut backend, key, target);
+            } else {
+                jwm.sendmon(&mut backend, Some(key), Some(target));
+            }
+            assert_eq!(live_of(&jwm.state.clients[key]), placed);
+        }
+
+        for (id, tag) in [(0x3bc, 1), (0x3bd, 2)] {
+            // The first two arrivals can reserve a tab strip on the target.
+            // Restore relative to the work areas at the time of this move.
+            let from = work_of(&jwm, source);
+            let to = work_of(&jwm, target);
+            let saved = Rect::new(from.x + 60, from.y + 100, 400, 200);
+            let key = floating_client_on(&mut jwm, id, source, saved);
+            let client = &mut jwm.state.clients[key];
+            client.state.is_floating = false;
+            client.state.tags = 4;
+            crate::jwm::visibility::stage_hidden_geometry(&mut client.geometry, saved, -5000);
+
+            jwm.move_client_to_monitor_tag(&mut backend, key, target, tag)
+                .unwrap();
+
+            let client = &jwm.state.clients[key];
+            let translated = Rect::new(to.x + 60, to.y + 100, 400, 200);
+            if tag == 1 {
+                assert_eq!(live_of(client), translated);
+                assert!(client.geometry.hidden_restore_rect.is_none());
+            } else {
+                assert_eq!(client.geometry.hidden_restore_rect, Some(translated));
+            }
+        }
     }
 
     #[test]
