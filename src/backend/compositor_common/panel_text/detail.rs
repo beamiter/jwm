@@ -68,6 +68,48 @@ fn link_excerpt(text: &str, desc: &str, size: f32, width: u32, limit: usize) -> 
     excerpt(text, desc, size, width, limit)
 }
 
+// A 64-bit binary literal can exceed a whole row at the user's font
+// size. Keep the copy target intact and split only the drawn digits.
+fn binary_rows(value: &str) -> Option<[&str; 2]> {
+    let digits = value
+        .strip_prefix('-')
+        .unwrap_or(value)
+        .strip_prefix("0b")?;
+    if digits.len() <= 32 || !digits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+        return None;
+    }
+    let (hi, lo) = value.split_at(value.len() - digits.len().div_ceil(8) * 4);
+    Some([hi, lo])
+}
+
+// Both halves share one row texture and therefore a single hit target.
+pub(super) fn compact_binary(
+    value: &str,
+    desc: &str,
+    size: f32,
+    scale: f32,
+    width: u32,
+    pitch: f32,
+) -> Option<Bitmap> {
+    let rows = binary_rows(value)?;
+    // Rows share one pair of outer text pads. Round down before rasterizing
+    // so an odd logical pitch cannot expand the single hit target.
+    let half = (pitch * 0.5).floor();
+    let natural = font::ui_line_height(desc, size);
+    let px = (size * (half / natural.max(1.)).min(1.)).floor();
+    let text = font::render_ui_rows(
+        &rows.join("\n"),
+        desc,
+        px,
+        scale,
+        ui_theme::palette().item_ink,
+        half,
+    );
+    let height = ((pitch + 2. * panel::TEXT_PAD) * scale).ceil();
+    (text.1 != 0 && text.1 as f32 <= width as f32 * scale && text.2 as f32 <= height)
+        .then_some(text)
+}
+
 /// The answer fills the single selectable row. The other pane remains
 /// read-only, so neither individual steps nor alternatives can be copied
 /// in place of the actual result.
@@ -84,16 +126,29 @@ pub(super) fn answer(
     let mut surface = super::surface::Surface::new(w, h, desc, scale)?;
     let width = w - 2. * PAD;
     let large = (size * 2.35).round();
-    let measured = font::measure_ui_text_width(value, desc, large) as f32;
+    let rows = binary_rows(value);
+    let measure = |line| font::measure_ui_text_width(line, desc, large) as f32;
+    let measured = match rows {
+        Some([hi, lo]) => measure(hi).max(measure(lo)),
+        None => measure(value),
+    };
     let px = if measured > width - 1. {
         (large * (width - 2.) / measured).floor().max(size)
     } else {
         large
     };
     let label = surface.label("Result", size, width, ui.hint_ink);
-    let number = surface.label(value, px, width, ui.panel_title_ink);
-    surface.centered(label, w * 0.5, h * 0.34);
-    surface.centered(number, w * 0.5, h * 0.58);
+    if let Some(rows) = rows {
+        surface.centered(label, w * 0.5, h * 0.27);
+        for (line, center) in rows.into_iter().zip([0.49, 0.69]) {
+            let number = surface.label(line, px, width, ui.panel_title_ink);
+            surface.centered(number, w * 0.5, h * center);
+        }
+    } else {
+        let number = surface.label(value, px, width, ui.panel_title_ink);
+        surface.centered(label, w * 0.5, h * 0.34);
+        surface.centered(number, w * 0.5, h * 0.58);
+    }
     Some(surface.image)
 }
 
@@ -716,6 +771,36 @@ mod tests {
                 ))),
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn long_binary_rows_show_every_digit_and_keep_the_sign_with_the_prefix() {
+        for bits in 33..=64 {
+            let literal = format!("-0b{}", "1".repeat(bits));
+            let [hi, lo] = binary_rows(&literal).unwrap();
+            assert!(hi.starts_with("-0b") && hi.len() <= 35);
+            assert!(lo.len() <= 32 && lo.len().is_multiple_of(4));
+            assert_eq!(format!("{hi}{lo}"), literal);
+        }
+        assert!(binary_rows("0b1010").is_none());
+        assert!(binary_rows("0b111111111111111111111111111111111111x").is_none());
+    }
+
+    #[test]
+    fn compact_binary_fits_one_padded_row_at_fractional_scale() {
+        let literal = format!("-0b{}", "10".repeat(32));
+        for scale in [1., 1.25, 1.5, 2.] {
+            for pitch in [30., 33.] {
+                let render = |width| compact_binary(&literal, "Sans 12", 16., scale, width, pitch);
+                assert!(render(48).is_none());
+                let (pixels, w, h) = render(420).expect("both halves fit");
+                assert!(h as f32 <= ((pitch + 2. * panel::TEXT_PAD) * scale).ceil());
+                let (hi, lo) = pixels.split_at((4 * w * (h / 2)) as usize);
+                for half in [hi, lo] {
+                    assert!(half.chunks_exact(4).any(|px| px[3] > 0));
+                }
+            }
         }
     }
 

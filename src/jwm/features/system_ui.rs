@@ -15656,6 +15656,33 @@ Keywords=action-only;
     }
 
     #[test]
+    fn launcher_base_edits_never_copy_a_stale_literal_or_activate_a_search_row() {
+        let mut state = launcher_with_windows(
+            &[("base", false)],
+            &[test_window("base: 0xff to hex", "test")],
+            "",
+        );
+        for ch in "base: 0xff to hex".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.computed_result(), Some("0xFF"));
+        assert_eq!(state.launcher_detail().unwrap().title, "0xFF");
+        assert_eq!(state.overlay_parts().items, ["=  0xFF"]);
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert!(!state.launcher_shortcuts_enabled());
+        state.backspace();
+        assert_eq!(state.overlay_parts().selected, None);
+        assert_eq!(state.select_visible_row(0), None);
+        assert!(state.computed_result().is_none());
+        assert!(state.launcher_detail().is_none());
+        assert!(state.selected_launch().is_none());
+        assert!(state.selected_window().is_none());
+        assert!(state.launcher_command().is_none());
+        state.push_char('x');
+        assert_eq!(state.computed_result(), Some("0xFF"));
+    }
+
+    #[test]
     fn launcher_conversions_copy_only_the_number_and_invalid_hints_have_no_target() {
         let mut state =
             launcher_with_windows(&[("=2", false)], &[test_window("=2 h to min", "clock")], "");

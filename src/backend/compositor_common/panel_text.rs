@@ -581,6 +581,14 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             pitch,
         );
     }
+    if grid_bitmap.is_none()
+        && !overlay.locked
+        && overlay.picker == Some(crate::backend::api::SystemUiPicker::Calculator)
+        && let Some(detail) = &overlay.picker_detail
+    {
+        grid_bitmap =
+            detail::compact_binary(&detail.title, &description, size, scale, items_width, pitch);
+    }
     if let Some(bitmap) = activities::raster(overlay, viewport, &description, size, scale) {
         grid_bitmap = Some(bitmap);
     }

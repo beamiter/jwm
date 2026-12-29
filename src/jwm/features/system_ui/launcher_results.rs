@@ -97,6 +97,7 @@ impl LauncherInline {
         };
         match mode {
             QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
+            QueryMode::Radix(literal) => Some(calculation(literal.clone(), None)),
             QueryMode::Date(date) => Some(calculation(date.to_string(), None)),
             QueryMode::Contrast(answer) => Some(calculation(answer.copy_text(), None)),
             QueryMode::WorldTime(answer) => Some(calculation(

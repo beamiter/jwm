@@ -14,6 +14,7 @@ mod contrast;
 mod conversion;
 mod dates;
 mod pins;
+mod radix;
 pub(super) use contrast::body as contrast_query_body;
 pub(crate) use pins::AppPins;
 
@@ -1010,6 +1011,8 @@ pub enum QueryMode {
     /// Multiple clocks resolved from the same instant, source first.
     Meeting(std::sync::Arc<[crate::backend::api::ClockAnswer]>),
     Contrast(crate::backend::api::ContrastAnswer),
+    /// Exact integer literal, including any sign and base prefix.
+    Radix(String),
     /// Display the target unit but copy only the number.
     Conversion {
         value: f64,
@@ -1089,6 +1092,9 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     let trimmed = query.trim();
     if let Some(body) = contrast_query_body(trimmed) {
         return contrast::parse(body, explain);
+    }
+    if let Some(response) = radix::parse(trimmed, explain) {
+        return response;
     }
     if let Some(response) = clock::parse(trimmed, explain) {
         return response;
@@ -1324,6 +1330,7 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         | QueryMode::WorldTime(_)
         | QueryMode::Meeting(_)
         | QueryMode::Contrast(_)
+        | QueryMode::Radix(_)
         | QueryMode::Conversion { .. }
         | QueryMode::CalculatorHint(_) => return Vec::new(),
         QueryMode::Scenes(_) => return scene_rows(mode, scenes),
