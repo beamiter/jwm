@@ -142,8 +142,14 @@ fn video_frames_pause_seek_eos_and_bad_file() {
     assert_eq!(refreshed_subtitles, engine.subtitle_tracks());
     assert_eq!(refreshed_audio.len(), 2);
     assert_eq!(refreshed_subtitles.len(), 1);
-    let audio_storage: Vec<_> = refreshed_audio.iter().map(String::as_ptr).collect();
-    let subtitle_storage: Vec<_> = refreshed_subtitles.iter().map(String::as_ptr).collect();
+    let audio_storage: Vec<_> = refreshed_audio
+        .iter()
+        .map(|label| label.as_str().as_ptr())
+        .collect();
+    let subtitle_storage: Vec<_> = refreshed_subtitles
+        .iter()
+        .map(|label| label.as_str().as_ptr())
+        .collect();
     for _ in 0..32 {
         engine.audio_tracks_into(&mut refreshed_audio);
         engine.subtitle_tracks_into(&mut refreshed_subtitles);
@@ -152,13 +158,13 @@ fn video_frames_pause_seek_eos_and_bad_file() {
         assert!(
             refreshed_audio
                 .iter()
-                .map(String::as_ptr)
+                .map(|label| label.as_str().as_ptr())
                 .eq(audio_storage.iter().copied())
         );
         assert!(
             refreshed_subtitles
                 .iter()
-                .map(String::as_ptr)
+                .map(|label| label.as_str().as_ptr())
                 .eq(subtitle_storage.iter().copied())
         );
     }
