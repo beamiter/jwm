@@ -254,7 +254,6 @@ fn observe_decoded_scroll(
     );
     rows.push(row);
 }
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1516,7 +1515,7 @@ fn run_client_session(
     {
         return Ok(());
     }
-    let (stream, handshake_timeout) = if let Some(relay) = relay {
+    let stream = if let Some(relay) = relay {
         if startup
             .as_deref()
             .is_some_and(|progress| !progress.update(ClientStage::Relay))
@@ -1532,9 +1531,9 @@ fn run_client_session(
         else {
             return Ok(());
         };
-        (stream, super::relay::DESKTOP_HANDSHAKE_TIMEOUT)
+        stream
     } else {
-        (stream, HANDSHAKE_TIMEOUT)
+        stream
     };
     *stage = ClientStage::Negotiate;
     if startup
@@ -1604,7 +1603,7 @@ fn run_client_session(
                     codec: requested_codec,
                     audio: preferred.audio,
                 },
-                handshake_timeout,
+                super::DESKTOP_HANDSHAKE_TIMEOUT,
             )
         },
     )?

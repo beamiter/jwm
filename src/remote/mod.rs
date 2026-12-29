@@ -15,6 +15,12 @@ macro_rules! eprintln {
 use std::error::Error;
 use std::time::Duration;
 
+/// One absolute budget for the viewer and for a paired relay host.
+/// Receiving HelloAck takes about 3.5 round trips, over five seconds on
+/// a 1.5 s path. A direct listener only waits through the earlier Hello
+/// and keeps its shorter admission timeout.
+pub(super) const DESKTOP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Maximum gap between authenticated video frames once streaming has begun.
 /// The host's unchanged-frame keepalive cadence is tested against this shared
 /// value so the two sides cannot silently drift apart.

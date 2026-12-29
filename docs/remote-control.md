@@ -1013,8 +1013,10 @@ are excluded. Restoring never starts a host. To share a new desktop, use
   authenticate a desktop session or decrypt its contents.
 - After pairing, each desktop has one absolute eight-second deadline for
   desktop authentication and capability negotiation. These exchanges span
-  both network legs several times. Direct desktop negotiation keeps its
-  five-second deadline. Upgrade both desktops to use the longer relay deadline.
+  both network legs several times. A direct viewer also gets eight seconds
+  through the final acknowledgement. A direct host still requires authentication
+  and the initial client request within five seconds. These deadlines never
+  restart on individual reads or writes.
 - A missing host fails immediately. Check the ID and host registration.
   A duplicate host cannot take over an ID. A second viewer is refused
   while the host is busy. Registration failures point to the relay address
@@ -2459,7 +2461,7 @@ one stuck down.
 
 The client bounds its TCP connect. Every later phase already had an absolute
 deadline, but a black-holed address otherwise burned the kernel's full SYN
-retry budget against a five-second negotiation budget.
+retry budget before negotiation could begin.
 
 An overlay readback failure now arms the same bounded retry as an overlay
 acquire failure. Without it, re-acquisition waited for a compositor-owner
@@ -3887,10 +3889,14 @@ pixels through encoding, transport, and drawing.
   confirmation and the queue keeps only the latest pending frame. A slow
   viewer reduces capture, encoding and network work. When two individual
   video ACKs arrive close together after round trips of at least 200 ms,
-  the sender can space out the second frame by waiting up to 120 ms.
-  Newer captures can replace it during that wait. This can reduce visible
-  pauses at the cost of some peak frame rate. Source and geometry changes,
-  native proofs and input repair frames bypass the wait.
+  the first replacement goes out immediately even if both ACKs arrived
+  before the sender woke. The second targets half a round trip (up to
+  250 ms of spacing), with at most 120 ms of extra wait from the second
+  ACK. Newer captures can replace it during that wait. On round trips of
+  200 ms to 2 s, a cheap capture can refresh the queued frame on the last
+  scheduled tick before the expected ACK. This can reduce visible pauses
+  at the cost of some peak frame rate. Source and geometry changes, native
+  proofs and input repair frames bypass the wait.
 - Direct and relayed sessions use encrypted PSK-authenticated transport
   with ephemeral forward secrecy in v3. There is no independent per-device
   identity or automatic key rotation.
