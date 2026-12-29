@@ -134,7 +134,10 @@ fn selected_names(selection: &gtk::MultiSelection, model: &FileRowModel) -> Vec<
         .collect()
 }
 
-fn workspace_parent(root: &gtk::Widget) -> Option<gtk::Button> {
+fn workspace_parent(root: &gtk::Widget, workspace: &std::path::Path) -> Option<gtk::Button> {
+    // TMPDIR may itself be under a directory named "workspace". The overflow
+    // menu is visited first, so identify the intended parent by its full path.
+    let path = jwm_file_core::display_native_name(workspace.as_os_str());
     descendants(root)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
@@ -142,6 +145,8 @@ fn workspace_parent(root: &gtk::Widget) -> Option<gtk::Button> {
             b.child()
                 .and_downcast::<gtk::Label>()
                 .is_some_and(|l| l.text().as_str() == "workspace")
+                && b.tooltip_text()
+                    .is_some_and(|text| text.lines().next() == Some(path.as_str()))
         })
 }
 
@@ -166,13 +171,14 @@ fn inline_target(window: &gtk::Widget, button: &gtk::Button) -> bool {
 fn native_breadcrumb_parent_remaps_after_compact_layout() {
     gtk::init().unwrap();
     let bar = crate::breadcrumb::Breadcrumb::with_new_tab(|_| {}, |_| {});
-    bar.show(std::path::Path::new("/home/workspace/00-dest-folder"));
+    let workspace = std::path::Path::new("/workspace/home/workspace");
+    bar.show(&workspace.join("00-dest-folder"));
     let window = gtk::Window::builder()
         .child(&bar.container)
         .default_width(190)
         .build();
     window.present();
-    let parent = || workspace_parent(bar.container.upcast_ref());
+    let parent = || workspace_parent(bar.container.upcast_ref(), workspace);
     until(
         || {
             window.is_mapped()
@@ -682,7 +688,7 @@ fn native_files_rubberband_multi_drag_middle_click_side_buttons_and_type_ahead()
         .first_child()
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap();
-    let workspace_button = || workspace_parent(viewport.upcast_ref());
+    let workspace_button = || workspace_parent(viewport.upcast_ref(), &workspace);
     // Toolbar text metrics and transfer history can push the parent into
     // the closed overflow menu at 1280. Only this drag needs a wide layout.
     let before = viewport.hadjustment().page_size();
