@@ -266,11 +266,14 @@ fn translate_floating_restore(client: &mut WMClient, source_work: Option<Rect>, 
 /// An individual drop may already have put the window on its target.
 /// A topology change moves the coordinate space beneath the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MigrationPolicy {
+pub(super) enum MigrationPolicy {
     PreservePlaced,
     // A single transfer into FLOAT has no tiling pass to place an
     // unflagged client. Still respect an already chosen destination.
     PreservePlacedAll,
+    // The destination tag is not shown. Keep live geometry on the source
+    // until hidden and only move the eventual restore rectangle.
+    StageRestore,
     RebaseFloating,
     RebaseAll,
 }
@@ -292,6 +295,7 @@ fn migrate_visible_geometry(
         return VisibleMigration::Unchanged;
     }
     let parked = client.geometry.hidden_x.is_some();
+    let stage_restore = policy == MigrationPolicy::StageRestore;
     let live = Rect::new(
         client.geometry.x,
         client.geometry.y,
@@ -324,7 +328,7 @@ fn migrate_visible_geometry(
         policy,
         MigrationPolicy::PreservePlaced | MigrationPolicy::PreservePlacedAll
     );
-    if !parked && (preserve_placed || source_work.is_none()) {
+    if !parked && !stage_restore && (preserve_placed || source_work.is_none()) {
         let already_placed = if client.state.is_fullscreen {
             live == target_monitor
         } else {
@@ -381,7 +385,9 @@ fn migrate_visible_geometry(
         || client.state.is_pip
         || matches!(
             policy,
-            MigrationPolicy::RebaseAll | MigrationPolicy::PreservePlacedAll
+            MigrationPolicy::RebaseAll
+                | MigrationPolicy::PreservePlacedAll
+                | MigrationPolicy::StageRestore
         )
     {
         let Some(current) = current else {
@@ -401,7 +407,7 @@ fn migrate_visible_geometry(
         return VisibleMigration::Unchanged;
     };
 
-    if parked {
+    if parked || stage_restore {
         client.geometry.hidden_restore_rect = Some(moved);
         return VisibleMigration::Parked;
     }
@@ -997,31 +1003,6 @@ impl Jwm {
         }
     }
 
-    /// Carry a visible client to its new output and apply the geometry.
-    /// A FLOAT destination also needs to place ordinary layout clients.
-    pub(super) fn migrate_visible_client(
-        &mut self,
-        backend: &mut dyn Backend,
-        client_key: ClientKey,
-        source_work: Option<Rect>,
-        target_monitor: Rect,
-        target_work: Rect,
-        place_layout_client: bool,
-    ) -> bool {
-        self.apply_visible_client_migration(
-            backend,
-            client_key,
-            source_work,
-            target_monitor,
-            target_work,
-            if place_layout_client {
-                MigrationPolicy::PreservePlacedAll
-            } else {
-                MigrationPolicy::PreservePlaced
-            },
-        )
-    }
-
     /// Moving or shrinking an output may leave the old window centre
     /// inside the new bounds. The window still needs its offset rebased.
     /// Active tiles get their final rectangles from arrange, but parked
@@ -1082,7 +1063,7 @@ impl Jwm {
         )
     }
 
-    fn apply_visible_client_migration(
+    pub(super) fn apply_visible_client_migration(
         &mut self,
         backend: &mut dyn Backend,
         client_key: ClientKey,

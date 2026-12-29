@@ -195,9 +195,12 @@ impl Jwm {
                 .map_or(desktop_left, |area| area.x),
             _ => desktop_left,
         };
-        if let Some(client) = self.state.clients.get_mut(client_key) {
-            restore_hidden_geometry(&mut client.geometry, desktop_left, legacy_fallback_x);
-        }
+        let resized_restore = self.state.clients.get_mut(client_key).and_then(|client| {
+            let geometry = &mut client.geometry;
+            let size = (geometry.w, geometry.h);
+            restore_hidden_geometry(geometry, desktop_left, legacy_fallback_x)
+                .filter(|rect| (rect.w, rect.h) != size)
+        });
 
         let (win, x, y, is_floating, is_fullscreen) =
             if let Some(client) = self.state.clients.get(client_key) {
@@ -221,8 +224,15 @@ impl Jwm {
             })
             .flatten();
         let (show_x, show_y) = shown_window_position(composited, (x, y), visual);
-        if let Err(e) = self.move_window(backend, win, show_x, show_y) {
-            warn!("[show_client] Failed to move window {:?}: {:?}", win, e);
+        // A parked client may now belong to a smaller output. Reveal the
+        // new size and position together, even without a tiling pass.
+        let result = if let Some(rect) = resized_restore {
+            self.refit_keeping_restore_slot(backend, client_key, rect)
+        } else {
+            self.move_window(backend, win, show_x, show_y)
+        };
+        if let Err(e) = result {
+            warn!("[show_client] Failed to restore window {:?}: {:?}", win, e);
         }
 
         if is_floating && !is_fullscreen {
@@ -253,7 +263,16 @@ impl Jwm {
                 .active
                 .get(&client_key)
                 .is_some_and(|animation| animation.kind == AnimationKind::Hide);
-        let animation = (cfg.motion_enabled() && (!self.suppress_layout_animation || named_exit))
+        // A transfer to a background tag stages its destination before the
+        // first hide. Sliding all the way to the desktop's left edge would
+        // carry the outgoing window across unrelated monitors.
+        let staged_transfer = self.state.clients.get(client_key).is_some_and(|client| {
+            !client.state.is_hidden
+                && client.geometry.hidden_x.is_none()
+                && client.geometry.hidden_restore_rect.is_some()
+        });
+        let animation = (cfg.motion_enabled()
+            && ((!self.suppress_layout_animation && !staged_transfer) || named_exit))
             .then(|| (cfg.animation_duration(), cfg.animation_easing()));
         self.hide_client_with_animation(backend, client_key, animation);
     }

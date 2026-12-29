@@ -6,6 +6,7 @@ use crate::backend::api::Backend;
 use crate::config::CONFIG;
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
+use crate::jwm::monitor::MigrationPolicy;
 use crate::jwm::statusbar::StatusBarBuilder;
 use crate::jwm::types::WMArgEnum;
 use log::warn;
@@ -288,54 +289,39 @@ impl Jwm {
                     && !client.state.is_maximize_realized()
             }))
         {
-            // An inactive destination has no tiling pass. Save a translated
-            // outline for the overview and eventual restore without configuring
-            // the window on the visible workspace in between. The normal
-            // migration below handles floating, maximized and fullscreen geometry.
-            let inactive = explicit_tags.is_some_and(|tags| tags & active_tags == 0);
             let state = &self.state.clients[client_key].state;
-            let ordinary = !state.is_floating
+            let policy = if !self.is_client_visible_on_monitor(client_key, target_mon_key) {
+                // Configuring the destination before arrange would briefly
+                // show the window on the wrong tag, then slide it off-screen.
+                MigrationPolicy::StageRestore
+            } else if !state.is_floating
                 && !state.is_pip
                 && !state.is_fullscreen
-                && !state.is_maximize_realized();
-            // FLOAT has no layout pass for ordinary clients. Respect explicit
-            // pointer drops and keep inactive tags on the restore path below.
-            let place_layout_client = ordinary
+                && !state.is_maximize_realized()
                 && !state.is_desktop
                 && !state.is_dock
                 && !preserve_drop_geometry
-                && !inactive
-                && self.state.monitors[target_mon_key].lt.is_float();
-            if inactive
-                && ordinary
-                && let Some(client) = self.state.clients.get_mut(client_key)
+                && self.state.monitors[target_mon_key].lt.is_float()
             {
-                let g = &mut client.geometry;
-                let rect = g
-                    .hidden_restore_rect
-                    .unwrap_or(crate::core::types::Rect::new(g.x, g.y, g.w, g.h));
-                g.hidden_restore_rect = Some(super::monitor::translate_and_clamp_restore_rect(
-                    rect,
-                    source_work_area,
-                    target_work_area,
-                    g.border_w,
-                ));
-            }
+                MigrationPolicy::PreservePlacedAll
+            } else {
+                MigrationPolicy::PreservePlaced
+            };
             // A second ordinary window can make the target's tab strip
             // appear. Only its new placement needs the post-attach area.
-            let target_work_area = if place_layout_client {
+            let target_work_area = if policy == MigrationPolicy::PreservePlacedAll {
                 self.monitor_migration_areas(target_mon_key)
                     .map_or(target_work_area, |(_, work)| work)
             } else {
                 target_work_area
             };
-            self.migrate_visible_client(
+            self.apply_visible_client_migration(
                 backend,
                 client_key,
                 source_work_area,
                 target_monitor_rect,
                 target_work_area,
-                place_layout_client,
+                policy,
             );
         }
 
@@ -1185,6 +1171,99 @@ mod tests {
         assert_eq!(jwm.state.clients[key].state.tags, 2);
         assert_eq!(jwm.state.sel_mon, Some(source));
         assert_eq!(jwm.state.monitors[target].get_active_tags(), 1);
+    }
+
+    #[test]
+    fn sending_to_a_background_tag_defers_the_new_size_until_reveal() {
+        let mut backend = DockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let source = jwm.state.monitor_order[0];
+        let target = add_right_monitor(&mut jwm, source);
+        let (_, from) = jwm.monitor_migration_areas(source).unwrap();
+        let (_, to) = jwm.monitor_migration_areas(target).unwrap();
+        let original = Rect::new(from.x, from.y, to.w + 100, to.h + 100);
+        let key = floating_client(&mut jwm, source, 0x4f2, original);
+        let win = jwm.state.clients[key].win;
+        jwm.state.clients[key].geometry.border_w = 2;
+        let expected = Rect::new(to.x, to.y, to.w - 4, to.h - 4);
+
+        jwm.move_client_to_monitor_tag(&mut backend, key, target, 2)
+            .unwrap();
+
+        let client = &jwm.state.clients[key];
+        assert_eq!(client.geometry.hidden_restore_rect, Some(expected));
+        assert_eq!(floating_rect(client), expected);
+        assert_eq!(client.geometry.w, original.w);
+        assert!(configurations_of(&backend, win).is_empty());
+        assert!(
+            backend
+                .window_ops
+                .positions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(id, x, _)| id == win && x + original.w < from.x),
+            "park immediately instead of sliding across the other displays"
+        );
+
+        jwm.view_on_monitor(&mut backend, target, 2).unwrap();
+        assert_eq!(live_rect(&jwm.state.clients[key]), expected);
+        assert_eq!(configurations_of(&backend, win).first(), Some(&expected));
+        assert_eq!(jwm.state.sel_mon, Some(source));
+    }
+
+    #[test]
+    fn background_transfer_preserves_fullscreen_and_maximize_return_rects() {
+        for fullscreen in [false, true] {
+            let mut backend = DockSpyBackend::new();
+            let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+            let source = jwm.state.monitor_order[0];
+            let target = add_right_monitor(&mut jwm, source);
+            let (_, from) = jwm.monitor_migration_areas(source).unwrap();
+            let (output, to) = jwm.monitor_migration_areas(target).unwrap();
+            let start = Rect::new(from.x + 40, from.y + 30, 400, 250);
+            let expected = Rect::new(to.x + 40, to.y + 30, 400, 250);
+            let key = floating_client(&mut jwm, source, 0x4f3, start);
+            let win = jwm.state.clients[key].win;
+            jwm.state.clients[key].geometry.border_w = 2;
+            let placed = if fullscreen {
+                jwm.setfullscreen(&mut backend, key, true).unwrap();
+                output
+            } else {
+                jwm.set_client_maximized(
+                    &mut backend,
+                    key,
+                    MaximizeAxes::BOTH,
+                    MaximizeOrigin::User,
+                )
+                .unwrap();
+                maximize_target(expected, to, MaximizeAxes::BOTH, 2)
+            };
+            backend.window_ops.configurations.lock().unwrap().clear();
+
+            jwm.move_client_to_monitor_tag(&mut backend, key, target, 2)
+                .unwrap();
+            assert_eq!(
+                jwm.state.clients[key].geometry.hidden_restore_rect,
+                Some(placed)
+            );
+            assert!(configurations_of(&backend, win).is_empty());
+
+            jwm.view_on_monitor(&mut backend, target, 2).unwrap();
+            assert_eq!(live_rect(&jwm.state.clients[key]), placed);
+            if fullscreen {
+                jwm.setfullscreen(&mut backend, key, false).unwrap();
+            } else {
+                jwm.set_client_maximized(
+                    &mut backend,
+                    key,
+                    MaximizeAxes::NONE,
+                    MaximizeOrigin::User,
+                )
+                .unwrap();
+            }
+            assert_eq!(live_rect(&jwm.state.clients[key]), expected);
+        }
     }
 
     #[test]
