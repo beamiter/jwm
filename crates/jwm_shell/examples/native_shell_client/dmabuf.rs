@@ -86,9 +86,7 @@ impl Producer {
         let pitch = dumb.pitch();
         let prime = (|| -> Result<_> {
             let mut mapped = self.card.map_dumb_buffer(&mut dumb)?;
-            for target in mapped.chunks_exact_mut(4) {
-                target.copy_from_slice(&pixel);
-            }
+            mapped.as_chunks_mut::<4>().0.fill(pixel);
             drop(mapped);
             Ok(self
                 .card
