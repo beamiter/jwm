@@ -834,7 +834,7 @@ impl Library {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(&root)?;
-        if identity(&directory.metadata()?) != identity(&root_metadata) {
+        if !same_identity(&directory.metadata()?, &root_metadata) {
             return Err("Music root changed before scanning".into());
         }
         // Only TEMP tables are accessed during this deferred transaction.
@@ -869,7 +869,7 @@ impl Library {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
-        if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
+        if !same_identity(&std::fs::metadata(&root)?, &root_metadata) {
             return Err("Music root changed during scan; retry".into());
         }
         // A fully unchanged scan has nothing to publish. Validate its
@@ -886,7 +886,7 @@ impl Library {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
-        if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
+        if !same_identity(&std::fs::metadata(&root)?, &root_metadata) {
             return Err("Music root changed before publication; retry".into());
         }
         let current_root = transaction
@@ -1133,7 +1133,7 @@ impl Scan<'_> {
                 continue;
             }
             let observed = identity(&metadata);
-            if identity(&std::fs::symlink_metadata(&path)?) != observed {
+            if !same_identity(&std::fs::symlink_metadata(&path)?, &metadata) {
                 return Err("Audio pathname changed during scan; retry".into());
             }
             let prior: Option<String> = self
@@ -1146,8 +1146,8 @@ impl Scan<'_> {
                 continue;
             }
             let track = (self.extract)(&path, &file, self.cancelled);
-            if identity(&file.metadata()?) != observed
-                || identity(&std::fs::symlink_metadata(&path)?) != observed
+            if !same_identity(&file.metadata()?, &metadata)
+                || !same_identity(&std::fs::symlink_metadata(&path)?, &metadata)
             {
                 return Err(
                     "Audio file changed during metadata extraction; scan rolled back".into(),
@@ -1232,6 +1232,18 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
         return Err("Use the registered absolute root path".into());
     }
     Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+// Compare the same seven fields as the persisted decimal identity, without
+// serializing either metadata witness. Do not change the database encoding
+// or omit the pathname/file re-observations around extraction.
+fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 fn identity(m: &std::fs::Metadata) -> String {
     format!(
@@ -2072,6 +2084,105 @@ mod tests {
         drop(other);
         drop(scanner);
         std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn metadata_witness_comparison_matches_persisted_identity() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-metadata-witness-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let first = fixture.join("first");
+        let second = fixture.join("second");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::write(&second, b"abc").unwrap();
+        let file = std::fs::File::open(&first).unwrap();
+        let mut samples = vec![
+            file.metadata().unwrap(),
+            std::fs::symlink_metadata(&first).unwrap(),
+            std::fs::metadata(&second).unwrap(),
+            std::fs::metadata(&fixture).unwrap(),
+        ];
+        std::fs::write(&first, b"longer").unwrap();
+        samples.push(file.metadata().unwrap());
+        std::fs::rename(&first, fixture.join("renamed")).unwrap();
+        std::fs::write(&first, b"longer").unwrap();
+        samples.push(std::fs::metadata(&first).unwrap());
+        samples.push(file.metadata().unwrap());
+        std::os::unix::fs::symlink(&first, fixture.join("link")).unwrap();
+        samples.push(std::fs::symlink_metadata(fixture.join("link")).unwrap());
+        samples.push(std::fs::metadata(fixture.join("link")).unwrap());
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(same_identity(a, b), identity(a) == identity(b));
+            }
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    #[ignore = "paired scan metadata witnesses; run explicitly with a private fixture directory"]
+    fn benchmark_scan_metadata_witnesses() {
+        let fixture = PathBuf::from(std::env::var_os("JWM_MUSIC_SCAN_FIXTURE").unwrap());
+        let root = fixture.join("music");
+        let db = fixture.join(format!("scan-{}.sqlite", std::process::id()));
+        let mut scanner = Library::open(&db).unwrap();
+        scanner.add_root(&root).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_str().unwrap().to_owned(),
+                title: path.file_stem().unwrap().to_str().unwrap().to_owned(),
+                artist: "paired".into(),
+                album: "fixture".into(),
+                duration_seconds: Some(1.0),
+            })
+        };
+        let count = std::fs::read_dir(&root).unwrap().count();
+        let initial = scanner
+            .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!(
+            (initial.indexed, initial.unchanged, initial.removed),
+            (count, 0, 0)
+        );
+        let before = scanner.search("", 200).unwrap();
+        let queued = scanner.enqueue(&root.join("track-00000.wav")).unwrap();
+        for sample in 0..8 {
+            let start = Instant::now();
+            let result = scanner
+                .scan_with_probe(
+                    &root,
+                    &cancelled,
+                    || Ok(()),
+                    |_, _, _| panic!("unchanged data must not re-probe"),
+                )
+                .unwrap();
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(
+                (
+                    result.indexed,
+                    result.unchanged,
+                    result.removed,
+                    result.rejected
+                ),
+                (0, count, 0, 0)
+            );
+            assert_eq!(scanner.search("", 200).unwrap(), before);
+            let queue = scanner.queue().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].id, queued);
+            assert!(queue[0].unchanged);
+            println!("SCAN_WITNESS {sample} {count} {elapsed}");
+        }
+        scanner
+            .connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+        drop(scanner);
+        std::fs::remove_file(db).unwrap();
     }
 
     #[test]

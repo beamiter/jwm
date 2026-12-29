@@ -1,0 +1,5 @@
+variant	comparisons	ns	allocation_or_reallocation_calls	requested_bytes
+baseline	100000	40344046	400000	12000000
+candidate	100000	337249	0	0
+candidate	100000	286572	0	0
+baseline	100000	41867074	400000	12000000
