@@ -1,6 +1,7 @@
-//! A monitor transfer enters inside its destination instead of traversing
-//! unrelated outputs. The input window is already at its final rectangle.
+//! Keep monitor transfers within the destination output. A compositor can
+//! scale a snapshot. Native windows retain their final size throughout entry.
 use super::Jwm;
+use super::monitor::monitor_rect;
 use crate::backend::api::Backend;
 use crate::config::CONFIG;
 use crate::core::{
@@ -9,12 +10,18 @@ use crate::core::{
     types::Rect,
 };
 
-fn arrival_rect(target: Rect, output: Rect, source: Rect) -> Option<Rect> {
+fn arrival_rect(
+    target: Rect,
+    output: Rect,
+    source: Rect,
+    native_border: Option<i32>,
+) -> Option<Rect> {
     if target.w <= 0 || target.h <= 0 || output.w <= 0 || output.h <= 0 {
         return None;
     }
-    let right = i64::from(output.x) + i64::from(output.w);
-    let bottom = i64::from(output.y) + i64::from(output.h);
+    let borders = 2 * i64::from(native_border.unwrap_or(0).max(0));
+    let right = i64::from(output.x) + i64::from(output.w) - borders;
+    let bottom = i64::from(output.y) + i64::from(output.h) - borders;
     if target.x < output.x
         || target.y < output.y
         || i64::from(target.x) + i64::from(target.w) > right
@@ -22,8 +29,12 @@ fn arrival_rect(target: Rect, output: Rect, source: Rect) -> Option<Rect> {
     {
         return None;
     }
-    let inset_x = (target.w / 40).clamp(0, 18);
-    let inset_y = (target.h / 40).clamp(0, 18);
+    // A physical resize at each tick forces clients to reflow their content.
+    let (inset_x, inset_y) = if native_border.is_some() {
+        (0, 0)
+    } else {
+        ((target.w / 40).clamp(0, 18), (target.h / 40).clamp(0, 18))
+    };
     let w = (target.w - 2 * inset_x).max(1);
     let h = (target.h - 2 * inset_y).max(1);
     let dx = (i64::from(source.x) * 2 + i64::from(source.w))
@@ -73,57 +84,73 @@ impl Jwm {
         // All transferred windows retire source-output spring positions,
         // including clients whose destination is not currently visible.
         backend.compositor_reset_window_reflow(win);
-        if backend.has_compositor()
-            && self
-                .animations
-                .active
-                .get(&key)
-                .is_some_and(|a| a.kind == AnimationKind::Layout)
-        {
-            // Even an ineligible or partially clipped transfer cannot retain
-            // a source-output path produced by its intermediate arrange.
+        let composited = backend.has_compositor();
+        let arranged = self
+            .animations
+            .active
+            .get(&key)
+            .is_some_and(|a| a.kind == AnimationKind::Layout);
+        // Native placement without an active layout is already final. A
+        // pointer drop owns its path and must keep the chosen coordinates.
+        if !composited && (!arranged || preserve_drag) {
+            return;
+        }
+        if arranged {
             self.animations.remove(key);
         }
+        if client.mon != Some(destination)
+            || !self.is_client_visible_on_monitor(key, destination)
+            || self.animations.active.contains_key(&key)
+        {
+            return;
+        }
+        let g = &client.geometry;
+        let target = Rect::new(g.x, g.y, g.w, g.h);
         let cfg = CONFIG.load();
-        let eligible = backend.has_compositor()
-            && cfg.motion_enabled()
+        let eligible = cfg.motion_enabled()
             && !preserve_drag
             && !self.monitor_key_is_locked(source)
             && !self.monitor_key_is_locked(destination)
-            && self
-                .state
-                .monitors
-                .get(destination)
-                .is_some_and(|m| m.lt.is_tile())
-            && client.mon == Some(destination)
-            && self.is_client_visible_on_monitor(key, destination)
-            && !client.state.is_hidden
             && !client.state.is_floating
             && !client.state.is_pip
             && !client.state.is_fullscreen
             && !client.state.is_maximize_realized()
             && !client.state.is_dock
             && !client.state.is_desktop
-            && !client.state.is_swallowed
             && !client.is_status_bar(cfg.status_bar_name());
-        if !eligible {
-            return;
+        let start = if eligible
+            && let Some(output) = self.state.monitors.get(destination)
+            && output.lt.is_tile()
+            && let Some(origin) = self.state.monitors.get(source)
+        {
+            arrival_rect(
+                target,
+                monitor_rect(output),
+                monitor_rect(origin),
+                (!composited).then_some(g.border_w),
+            )
+        } else {
+            None
+        };
+        if !composited {
+            // arrange left the native input window at the source until its
+            // next animation tick. Move it now, including clipped transfers
+            // and windows that have no room for an entry animation.
+            let first = start.unwrap_or(target);
+            if let Err(error) = backend.window_ops().configure(
+                win,
+                first.x,
+                first.y,
+                first.w.max(1) as u32,
+                first.h.max(1) as u32,
+                g.border_w.max(0) as u32,
+            ) {
+                log::warn!("Could not place transferred window {win:?}: {error}");
+            }
         }
-        let Some((output, _)) = self.monitor_migration_areas(destination) else {
+        let Some(start) = start else {
             return;
         };
-        let Some((origin, _)) = self.monitor_migration_areas(source) else {
-            return;
-        };
-        let g = &client.geometry;
-        let target = Rect::new(g.x, g.y, g.w, g.h);
-        let Some(start) = arrival_rect(target, output, origin) else {
-            return;
-        };
-        // Do not replace an appearance, dismissal or floating trajectory.
-        if self.animations.active.contains_key(&key) {
-            return;
-        }
         self.animations.start(
             key,
             start,
@@ -142,7 +169,7 @@ mod tests {
     fn configured_entry_curves_keep_every_sample_in_destination() {
         let output = Rect::new(0, 0, 1280, 800);
         let target = Rect::new(0, 0, 700, 600);
-        let from = arrival_rect(target, output, Rect::new(1280, 0, 1920, 1080)).unwrap();
+        let from = arrival_rect(target, output, Rect::new(1280, 0, 1920, 1080), None).unwrap();
         for easing in [
             Easing::Spring,
             Easing::Linear,
@@ -171,7 +198,7 @@ mod tests {
         let dest = Rect::new(1920, 100, 1280, 900);
         let target = Rect::new(1920, 100, 700, 800);
         let source = Rect::new(-1920, 0, 1920, 1080);
-        let start = arrival_rect(target, dest, source).unwrap();
+        let start = arrival_rect(target, dest, source, None).unwrap();
         assert!(start.x >= dest.x && start.y >= dest.y);
         assert!(start.x + start.w <= dest.x + dest.w && start.y + start.h <= dest.y + dest.h);
         assert!(start.w < target.w && start.h < target.h);
@@ -230,12 +257,30 @@ mod tests {
     }
 
     #[test]
+    fn native_entry_keeps_size_and_respects_both_borders_on_every_edge() {
+        let output = Rect::new(-800, 100, 800, 600);
+        let target = Rect::new(-796, 104, 786, 586);
+        for (source, x, y) in [
+            (Rect::new(-2400, 100, 800, 600), -800, 104),
+            (Rect::new(800, 100, 800, 600), -792, 104),
+            (Rect::new(-800, -500, 800, 600), -796, 100),
+            (Rect::new(-800, 700, 800, 600), -796, 108),
+        ] {
+            let entry = arrival_rect(target, output, source, Some(3)).unwrap();
+            assert_eq!(entry, Rect::new(x, y, target.w, target.h));
+        }
+        let full = Rect::new(-800, 100, 794, 594);
+        assert_eq!(arrival_rect(full, output, output, Some(3)), Some(full));
+        assert_eq!(arrival_rect(full, output, output, Some(4)), None);
+    }
+
+    #[test]
     fn invalid_or_foreign_targets_do_not_create_a_cross_output_path() {
         let output = Rect::new(-1280, 0, 1280, 800);
-        assert!(arrival_rect(Rect::new(100, 100, 400, 300), output, output).is_none());
-        assert!(arrival_rect(Rect::new(-1200, 10, 0, 300), output, output).is_none());
+        assert!(arrival_rect(Rect::new(100, 100, 400, 300), output, output, None).is_none());
+        assert!(arrival_rect(Rect::new(-1200, 10, 0, 300), output, output, None).is_none());
         let target = Rect::new(-1200, 10, 400, 300);
-        let start = arrival_rect(target, output, Rect::new(0, 0, 1920, 1080)).unwrap();
+        let start = arrival_rect(target, output, Rect::new(0, 0, 1920, 1080), None).unwrap();
         assert!(start.x > target.x && start.x + start.w <= 0);
     }
 }

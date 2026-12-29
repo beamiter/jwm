@@ -804,6 +804,7 @@ mod tests {
     }
 
     struct DockSpyBackend {
+        composited: bool,
         window_ops: DockSpyWindowOps,
         input_ops: DummyInputOps,
         property_ops: DockSpyPropertyOps,
@@ -818,6 +819,7 @@ mod tests {
     impl DockSpyBackend {
         fn new() -> Self {
             Self {
+                composited: true,
                 window_ops: DockSpyWindowOps::default(),
                 input_ops: DummyInputOps,
                 property_ops: DockSpyPropertyOps::default(),
@@ -857,7 +859,7 @@ mod tests {
     impl DisplayControl for DockSpyBackend {}
     impl RenderScheduler for DockSpyBackend {
         fn has_compositor(&self) -> bool {
-            true
+            self.composited
         }
     }
 
@@ -1264,6 +1266,57 @@ mod tests {
             }
             assert_eq!(live_rect(&jwm.state.clients[key]), expected);
         }
+    }
+
+    #[test]
+    fn native_monitor_transfer_places_the_first_frame_on_the_destination() {
+        use crate::core::animation::{AnimationKind, Easing};
+        use std::time::Duration;
+
+        let mut backend = DockSpyBackend::new();
+        backend.composited = false;
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let source = jwm.state.monitor_order[0];
+        let dest = add_right_monitor(&mut jwm, source);
+        let (output, _) = jwm.monitor_migration_areas(dest).unwrap();
+        let target = Rect::new(output.x + 60, 100, 600, 400);
+        let key = visible_client(&mut jwm, dest, 0x4f5, target);
+        let win = jwm.state.clients[key].win;
+        let from = Rect::new(30, 50, 1100, 700);
+        let arm = |jwm: &mut Jwm| {
+            jwm.animations.start(
+                key,
+                from,
+                target,
+                Duration::from_secs(1),
+                Easing::Linear,
+                AnimationKind::Layout,
+            );
+        };
+        arm(&mut jwm);
+        // A pointer drop already chose its physical position.
+        jwm.animate_layout_arrival(&mut backend, key, source, dest, true);
+        assert_eq!(jwm.animations.active[&key].from, from);
+        assert!(configurations_of(&backend, win).is_empty());
+
+        jwm.animate_layout_arrival(&mut backend, key, source, dest, false);
+        let entry = &jwm.animations.active[&key];
+        assert_eq!(entry.to, target);
+        assert_eq!(
+            entry.from,
+            Rect::new(target.x - 18, target.y, target.w, target.h)
+        );
+        assert_eq!(configurations_of(&backend, win), [entry.from]);
+        assert_eq!(live_rect(&jwm.state.clients[key]), target);
+
+        // A floating window can interrupt its source animation, but must
+        // go directly to the destination without acquiring a tiled entry.
+        jwm.animations.remove(key);
+        jwm.state.clients[key].state.is_floating = true;
+        arm(&mut jwm);
+        jwm.animate_layout_arrival(&mut backend, key, source, dest, false);
+        assert!(!jwm.animations.active.contains_key(&key));
+        assert_eq!(configurations_of(&backend, win).last(), Some(&target));
     }
 
     #[test]

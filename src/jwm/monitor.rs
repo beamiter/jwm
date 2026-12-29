@@ -72,7 +72,7 @@ impl HiddenClientParkRetries {
     }
 }
 
-fn monitor_rect(monitor: &WMMonitor) -> Rect {
+pub(super) fn monitor_rect(monitor: &WMMonitor) -> Rect {
     Rect::new(
         monitor.geometry.m_x,
         monitor.geometry.m_y,
