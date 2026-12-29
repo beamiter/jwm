@@ -7,6 +7,15 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- Find windows assigned to exactly the workspaces you list. Try
+  `/tag:=1,3` or `窗口：工作区：＝１、３` in **Alt+R**.
+- Look up a date or meeting time by year and month. In **Alt+R**,
+  `date: last Fri of 2024-02` gives `2024-02-23` and
+  `日期：２０２４年２月最后一个工作日` gives `2024-02-29`.
+- In **Ctrl+Alt+V**, select one JSON object or array with no entries
+  marked. **F4** copies it with indentation, **F5** removes whitespace
+  between tokens and **Enter** keeps the original.
+
 - Convert integers between binary, octal, decimal and hexadecimal in
   **Alt+R**. `base: 0o755 to dec` gives `493`. `进制：２５５转十六进制`
   copies `0xFF` with **Enter**.

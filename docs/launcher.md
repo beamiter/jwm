@@ -725,6 +725,29 @@ or include it among shifts. For example, `2024-01-15 +1mo end of month -1d`
 moves to February 15, then February 29, then February 28. Chinese forms
 include `周初`, `周末`, `月初`, `月底`, `季初`, `季度末`, `年初` and `年底`.
 
+### Look up a specific month
+
+Use `of YYYY-MM` to select a date in a known month. For example,
+`end of 2024-02` finds leap day. In Chinese, put the year and month
+before the selector, as in `2024年2月初`, `2024年2月底` or `2024年2月末`.
+Use four digits for the year and two for the month. With `年` and `月`,
+a single digit also works for months 1 through 9.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `date: end of 2024-02` | `2024-02-29` |
+| `date: last Fri of 2024-02` | `2024-02-23` |
+| `日期：２０２４年２月最后一个工作日` | `2024-02-29` |
+| `date: last workday of 2024-03 +1wd` | `2024-04-01` |
+| `date: start of 2024-02 to end of 2024-02` | `28` |
+| `date: weekdays 2024-01-31 to last workday of 2024-02` | `21` |
+| `time: last Friday of 2024-02 5pm London to Tokyo` | `2024-02-24 02:00 +09:00` |
+
+Shifts apply after the selected date. To count every weekday in a
+month, start on the previous month's last day. A month by itself
+(`date: 2024-02` or `日期：2024年2月`) leaves the launcher open for
+editing. The same applies to a missing day such as `5th Fri of 2024-02`.
+
 ### Find a weekday within a month
 
 Use `first` through `fifth`, `1st` through `5th`, or `last` with a weekday
@@ -1035,6 +1058,13 @@ with `,`, `，` or `、` and no spaces. For example, `/tag:1,3 -is:urgent,sticky
 includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.
 An empty value, including a trailing comma, leaves no window to activate.
+
+Use `/tag:=1,3` to require **exactly** workspaces 1 and 3. A window on
+1, 2 and 3 matches `/tag:1 tag:3` but drops out of `/tag:=1,3`. Sticky
+windows have no exact assignment. The same filter accepts ranges
+(`/tag:=1-3,5`), exclusions (`/-tag:=1,3`) and Chinese input
+(`窗口：工作区：＝１、３`). Keep relative choices like `tag:current`
+in a separate field.
 
 Changing a window's workspace assignments updates open search results.
 If the highlighted window leaves the results, use the arrow keys to choose

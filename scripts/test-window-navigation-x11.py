@@ -233,6 +233,8 @@ def run_case(binary, backend, work, children):
         ("/is:sameapp instance:personal", "personal"),
         ('/tag:focused -is:focused title:"Sales Report"', "workbox"),
         ("/tag:focused instance:personal", "personal"),
+        ('/tag:=2,1 -is:focused title:"Sales Report"', "workbox"),
+        ("/tag:=1-2 instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -241,6 +243,17 @@ def run_case(binary, backend, work, children):
         xdo("key", "Return")
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target} with {text!r}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
+
+    # Neither a subset nor an unfinished exclusion can switch to the other report.
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "exact workspace assignment")
+    for text in ("/instance:workbox tag:=1", "/instance:workbox -tag:=1,"):
+        xdo("key", "ctrl+u")
+        xdo("type", "--clearmodifiers", "--delay", 30, text)
+        xdo("key", "Return")
+        require(panel() == "launcher" and selected() == targets["personal"], text)
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close exact workspace search")
 
     # The currently focused report is the sole eligible result. Its peer
     # must not be reachable with a numbered shortcut.
@@ -661,6 +674,7 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "launcher", "date calculator")
     for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon",
                     "5th Fri of month 2024-02-14", "23rd workday of month 2024-02-14",
+                    "end of 2024-2", "last Fri of 2024-13",
                     "start of nex month 2024-01-31", "weekdays today", "weekdays today to"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
@@ -689,6 +703,9 @@ def run_case(binary, backend, work, children):
         ("last workday of month 2024-03-01", "2024-03-29"),
         ("end of next month 2024-01-31", "2024-02-29"),
         ("start of last quarter 2024-01-15", "2023-10-01"),
+        ("last Fri of 2024-02", "2024-02-23"),
+        ("end of 2024-02", "2024-02-29"),
+        ("start of 2024-02 to end of 2024-02", "28"),
         ("start of week to end of week", "6"),
         ("weekdays start of week to end of week", "4"),
         ("weekdays 2024-03-01 to 2024-03-03", "0"),
@@ -727,6 +744,12 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 30, "time: end of month 2024-02-14 5pm London to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2024-03-01 02:00 +09:00", "leap day in London")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "last Friday across cities")
+    xdo("type", "--clearmodifiers", "--delay", 30, "time: last Friday of 2024-02 5pm London to Tokyo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2024-02-24 02:00 +09:00", "last Friday in London")
 
     for hour, expected in [
         ("5:30 PM", "2026-01-04 02:30 +09:00"),

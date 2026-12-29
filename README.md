@@ -69,8 +69,8 @@ not a new tiling paradigm and not a feature-count race.
 | Task | How to do it |
 | --- | --- |
 | [Find unpinned desktop apps](docs/launcher.md#filter-applications) | In **Alt+R**, type `apps: is:desktop -is:pinned name:studio`. Press **Ctrl+P** to pin a result. |
-| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:1-3,5 is:urgent,minimized`, `/tag:focused -is:focused`, `/is:sameapp -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
-| [Find copied JSON](docs/clipboard.md#find-json-copies) | In **Ctrl+Alt+V**, type `is:array` to find an **F6** result or `is:object age:<1h` for recent objects. |
+| [Check several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, try `/tag:=1,3` for exactly workspaces 1 and 3, `/tag:1-3,5 is:urgent,minimized`, `/tag:focused -is:focused`, `/is:sameapp -is:focused`, `/tag:other` or `窗口：工作区：当前 状态：最小化`. |
+| [Find copied JSON](docs/clipboard.md#find-json-copies) | In **Ctrl+Alt+V**, type `is:array` to find an **F6** result or `is:object age:<1h` for recent objects. With no marks, **F4** formats the selected JSON, **F5** compacts it and **Enter** copies the original. |
 | [Find duplicate lines](docs/clipboard.md#find-a-copy) | In **Ctrl+Alt+V**, try `is:duplicates lines:3-20` or `状态：重复行 行数：３－２０`. With no marks, **F3** copies the first occurrence of each line. |
 | [Collect recent snippets](docs/clipboard.md#filter-by-position-length-or-size) | In **Ctrl+Alt+V**, type `pos:1-5 lines:1` and press **Ctrl+A** to mark single-line text among the last five copies. |
 | [Review copies before pasting](docs/clipboard.md#review-marked-copies) | Clear the filter with **Ctrl+U**, then type `is:marked` or `状态：已标记`. The row numbers show the paste order. |
@@ -120,7 +120,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
 | [Add or subtract quantities](docs/launcher.md#add-or-subtract-quantities) | In **Alt+R**, try `1h30min + 45min to min` or `２公里－３５０米转米`. **Enter** copies `135` or `1650`. |
 | [Calculate a discount](docs/launcher.md#percentages-and-discounts) | In **Alt+R**, type `15% off 240` or `调整（２４０，－１５）`. Press **Enter** to copy `204`. |
-| [Find a weekday within a month](docs/launcher.md#find-a-weekday-within-a-month) | Try `date: last Fri of month` in **Alt+R** for this month's last Friday or `日期：本月最后一个工作日` for the last weekday (Monday through Friday). |
+| [Find a weekday within a month](docs/launcher.md#find-a-weekday-within-a-month) | Try `date: last Fri of month` in **Alt+R** for this month's last Friday, [`date: last Fri of 2024-02`](docs/launcher.md#look-up-a-specific-month) for February 2024 or `日期：本月最后一个工作日` for the last weekday (Monday through Friday). |
 | [Find windows on several workspaces](docs/launcher.md#find-a-window-by-location-or-state) | In **Alt+R**, type `/is:multitag` or `窗口：状态：多工作区`. |
 | [Find recent copies](docs/clipboard.md#find-copies-by-age) | In **Ctrl+Alt+V**, type `age:<15m` for items copied in the past 15 minutes. |
 | [Calculate travel time, distance or speed](docs/launcher.md#calculate-travel-time-distance-or-speed) | In **Alt+R**, try `150 km at 60 km/h to min`, `90 km/h for 1h30min to km` or `５公里用时２５分钟转公里／小时`. |
