@@ -1199,18 +1199,18 @@ impl<'a> SearchQuery<'a> {
         self.score(folded.iter().filter_map(Option::as_deref), &[])
     }
 
-    fn app_score(&self, search: &str, aliases: &[String]) -> Option<MatchScore> {
+    fn app_score(&self, app: AppFields<'_>) -> Option<MatchScore> {
         // An alias could supply a missing term. For the common single-field
         // case, a missing byte rules out both word and subsequence matching
         // before either has to scan the entire command.
         let required = self.words.first().copied().unwrap_or(self.phrase);
-        if aliases.is_empty()
+        if app.aliases.is_empty()
             && let Some(byte) = required.as_bytes().first()
-            && !search.as_bytes().contains(byte)
+            && !app.search.as_bytes().contains(byte)
         {
             return None;
         }
-        self.score(std::iter::once(search), aliases)
+        self.score(app.search_fields(), app.aliases)
     }
 }
 
@@ -1347,11 +1347,7 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         if text.is_empty() {
             return Some(MatchScore::Subsequence(0));
         }
-        // Desktop entries combine the name and Exec in the search text.
-        if text == entry.name {
-            return Some(MatchScore::Exact);
-        }
-        query.app_score(entry.search, entry.aliases)
+        query.app_score(entry)
     };
     if matches!(mode, QueryMode::Pinned(_)) {
         // In the manually arranged list a query only filters. Keep the
@@ -2996,16 +2992,42 @@ mod tests {
     #[test]
     fn application_aliases_rank_below_literal_names_and_do_not_cross_fields() {
         let aliases = ["相册".to_string(), "alias two".to_string()];
-        let score = |query: &str| SearchQuery::new(query).app_score("gallery", &aliases);
+        let gallery = AppCandidate {
+            aliases: &aliases,
+            ..app("gallery", "gallery", 0)
+        };
+        let score = |query: &str| SearchQuery::new(query).app_score(gallery.fields());
         assert!(score("相册").is_some());
         assert!(score("册alias").is_none());
-        assert!(
-            score("alias two") < SearchQuery::new("alias two").app_score("real alias two", &[])
-        );
+        let named = app("real alias two", "real alias two", 0);
+        assert!(score("alias two") < SearchQuery::new("alias two").app_score(named.fields()));
         assert_eq!(score(""), Some(MatchScore::Subsequence(0)));
         assert_eq!(score("gallery"), Some(MatchScore::Exact));
         assert!(score("gallery") > score("gall"));
         assert_eq!(score("alias"), score("lias"));
+    }
+
+    #[test]
+    fn ranked_app_search_keeps_words_and_phrases_within_real_fields() {
+        use LauncherRow::App;
+        let apps = [
+            AppCandidate {
+                pin_order: Some(0),
+                ..app("fox browser", "fox", 100)
+            },
+            app("fox browser edition start", "fox browser edition", 0),
+        ];
+        let search = |query| rank_rows(&parse_query(query), &apps, &[]);
+        // A single abbreviation can only use letters from one field.
+        for query in ["fxbr", "apps:fxbr", "收藏：fxbr"] {
+            assert!(!search(query).contains(&App(0)), "{query}");
+        }
+        assert_eq!(search("fxbr"), [App(1)]);
+        // A real phrase beats the same words split across the name and Exec.
+        assert_eq!(search("apps:fox browser"), [App(1), App(0)]);
+        assert_eq!(search(r#"apps:"fox browser""#), [App(1)]);
+        assert_eq!(search("pinned:browser fox"), [App(0)]);
+        assert_eq!(search("apps:browser"), [App(0), App(1)]);
     }
 
     #[test]

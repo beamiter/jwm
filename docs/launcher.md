@@ -145,8 +145,11 @@ a match elsewhere in the field. For text with several words, the full phrase
 beats matching all words in any order, followed by fuzzy letter matches.
 Each word can come from a different field on the same result.
 For example, a translated keyword and the original application name can
-both contribute. A single word cannot span two window fields or join
-unrelated keyword aliases.
+both contribute. A single word must match within one field. For example,
+if an app named `Fox` runs `browser`, `apps: fox browser` finds it, while
+`apps: fxbr` only finds entries with those letters in order in one name,
+command or alias. Window titles, classes and instances are also searched
+separately.
 
 ### Filter applications
 

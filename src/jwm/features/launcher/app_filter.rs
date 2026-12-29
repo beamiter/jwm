@@ -12,6 +12,24 @@ pub(crate) struct AppFields<'a> {
     pub desktop: bool,
 }
 
+impl<'a> AppFields<'a> {
+    /// The catalog stores a desktop label and Exec in one string. Keep
+    /// their separator out of phrase and subsequence matches. A PATH
+    /// entry has only the name, which may itself contain spaces.
+    pub(super) fn search_fields(self) -> impl Iterator<Item = &'a str> + Clone {
+        let command = self
+            .search
+            .strip_prefix(self.name)
+            .and_then(|rest| rest.strip_prefix(' '));
+        let first = if command.is_some() {
+            self.name
+        } else {
+            self.search
+        };
+        std::iter::once(first).chain(command)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Field {
     Name,
@@ -73,18 +91,7 @@ impl<'a> AppFilter<'a> {
                 Some(Field::State) => unreachable!("state resolved during parsing"),
                 Some(Field::Name) => app.name.contains(term.value),
                 Some(Field::Alias) => alias(),
-                None => {
-                    // The catalog joins a display label and Exec with a space.
-                    // A strict phrase must fit in one field, never across both.
-                    let command = app
-                        .search
-                        .strip_prefix(app.name)
-                        .and_then(|rest| rest.strip_prefix(' '));
-                    (match command {
-                        Some(exec) => app.name.contains(term.value) || exec.contains(term.value),
-                        None => app.search.contains(term.value),
-                    }) || alias()
-                }
+                None => app.search_fields().any(|field| field.contains(term.value)) || alias(),
             };
             found != term.excluded
         })
