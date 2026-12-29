@@ -47,6 +47,12 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
         if text.contains(needle) {
             return true;
         }
+        // Unicode lowercasing cannot introduce a non-letter ASCII byte
+        // or remove the scalar between two such bytes. Numeric and
+        // punctuation-only literals are therefore fully decided above.
+        if !needle.bytes().any(|byte| byte.is_ascii_lowercase()) {
+            return false;
+        }
         // A case-insensitive ASCII match in an ASCII window is also a
         // positive proof for whole-string Unicode lowercasing. Check only a
         // bounded prefix of long mixed-script notes (typically the heading).
@@ -1430,6 +1436,55 @@ mod tests {
     }
 
     #[test]
+    fn case_free_ascii_literals_keep_exact_whole_string_lowercase() {
+        // All Unicode scalars must preserve an ASCII non-letter or
+        // remain a separator between two such bytes after lowercasing.
+        for ch in (0..=0x10ffff).filter_map(char::from_u32) {
+            let mut lower = ch.to_lowercase();
+            let first = lower.next().expect("lowercase is nonempty");
+            if ch.is_ascii() && !ch.is_ascii_alphabetic() {
+                assert_eq!(first, ch);
+                assert!(lower.next().is_none());
+            } else {
+                assert!(!first.is_ascii() || first.is_ascii_alphabetic());
+                assert!(lower.all(|c| !c.is_ascii() || c.is_ascii_alphabetic()));
+            }
+        }
+        for middle in [
+            "", "K", "İ", "ΟΣ", "９", "中文", "Ａ", "é", "e\u{301}", "💬", "\0",
+        ] {
+            for head in ["中文".repeat(512), "HEADER ".repeat(200), String::new()] {
+                let text = format!("{head}9{middle}7 2026-12-29 12:34 --");
+                let reference = text.to_lowercase();
+                for needle in [
+                    "",
+                    "97",
+                    "9",
+                    "7",
+                    "2026-12-29",
+                    "2026-12-28",
+                    "12:34",
+                    "12:35",
+                    "--",
+                    "---",
+                    " ",
+                    "\0",
+                    "9k7",
+                    "9i7",
+                    "ος",
+                    "９",
+                ] {
+                    assert_eq!(
+                        contains_folded_literal(&text, needle),
+                        reference.contains(needle),
+                        "{middle:?} {needle:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn special_ascii_projection_keeps_exact_substrings_across_mappings() {
         let prefix = "中文 ΟΣ ".repeat(400);
         for suffix in [
@@ -1668,6 +1723,41 @@ mod tests {
                 assert!(result.versions.contains_key(&root.join(name)));
             }
             assert!(result.index_error.is_none());
+        }
+    }
+
+    #[test]
+    fn indexed_case_free_literals_preserve_rows_and_versions() {
+        let fixture = Fixture::new("case-free-ascii");
+        let root = fixture.root();
+        let body = format!("{}{}", "HEADER ".repeat(200), "中文 ΟΣ K İ ".repeat(512));
+        for (name, marker) in [
+            ("actual.md", "17 2026-12-29 12:34"),
+            ("separated.md", "1K7 2026-12-28 12:35"),
+            ("wide.md", "１７ ２０２６-１２-２９"),
+            ("miss.md", "nothing"),
+        ] {
+            fs::write(root.join(name), format!("{body}{marker}")).unwrap();
+        }
+        for (query, expected) in [
+            ("17", Some("actual.md")),
+            ("2026-12-29", Some("actual.md")),
+            ("12:34", Some("actual.md")),
+            ("99", None),
+            ("---", None),
+        ] {
+            let direct = direct(&root, query, &AtomicBool::new(false)).unwrap();
+            for _ in 0..2 {
+                let result = fixture.scan(query);
+                assert!(result.index_error.is_none());
+                assert_eq!(result.rows, direct.rows);
+                assert_eq!(result.versions, direct.versions);
+                assert_eq!(result.rows.len(), usize::from(expected.is_some()));
+                if let Some(name) = expected {
+                    assert_eq!(result.rows[0].0, root.join(name));
+                    assert!(result.versions.contains_key(&root.join(name)));
+                }
+            }
         }
     }
 

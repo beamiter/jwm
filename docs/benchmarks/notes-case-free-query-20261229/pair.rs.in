@@ -1,0 +1,49 @@
+// @BASELINE@
+// @CANDIDATE@
+use std::{hint::black_box,time::Instant};
+fn main() {
+    let needles=["0","42","--","2026-12-29","12:34"," ","\0","42/17","1.5","a","abc","kelvin","k","i","ος","", "A"];
+    let mut count=0;
+    for c in (0..=0x10ffff).filter_map(char::from_u32) {
+        let text=format!("9{c}7");
+        for n in ["97","9","7","-","42","\0","  "] {
+            assert_eq!(candidate(&text,n),text.to_lowercase().contains(n));
+            count+=1;
+        }
+    }
+    let atoms=["中文","Alpha","ALPHA","a","A","abc","ABC","--","123","K","İ","σ","💬","\n","fooBAR","Foo","TaIl","2026-12-29","42/17","12:34","ΟΣ","９"];
+    let mut seed=17u64;
+    for _ in 0..10000 {
+        let mut t=String::new();
+        for _ in 0..(seed%200+1) {seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);t.push_str(atoms[(seed as usize)%atoms.len()]);}
+        for n in needles { assert_eq!(candidate(&t,n),t.to_lowercase().contains(n));count+=1;}
+    }
+    eprintln!("oracle_checks={count}");
+    let workloads=[
+        ("mixed-date-miss","日期 中文 NOTES 2026-12-28 ".repeat(2048),"2026-12-29"),
+        ("mixed-numeric-miss","数据数值 42/16 ".repeat(4096),"42/17"),
+        ("mixed-punct-miss","中文 Greek ΟΣ İ K Α β ".repeat(4096),"---"),
+        ("ascii-date-miss","Date NOTE 2026-12-28 ".repeat(4096),"2026-12-29"),
+        ("ascii-prefix-mixed-miss",format!("{}{}","HEADER ".repeat(256),"中文 Greek ΟΣ İ K ".repeat(4096)),"12:34"),
+        ("mixed-numerical-hit",format!("{}2026-12-29","中文".repeat(15000)),"2026-12-29"),
+        ("mixed-letter-miss","中文 Greek ΟΣ İ K ".repeat(4096),"missing"),
+        ("mixed-letter-hit",format!("{}NEEDLE","中文".repeat(15000)),"needle"),
+        ("unicode-miss","中文 Greek ΟΣ İ K ".repeat(4096),"缺失"),
+        ("short-case-free-miss","中文 2026-12-28".to_string(),"2026-12-29"),
+    ];
+    for (name,t,n) in workloads {
+        assert_eq!(baseline(&t,n),candidate(&t,n));assert_eq!(candidate(&t,n),t.to_lowercase().contains(n));
+        for rep in 0..14 {
+            for ab in [true,false] {
+                let f=[baseline as fn(&str,&str)->bool,if ab {candidate} else {baseline}];
+                let mut times=[0.0;2];
+                for index in if rep%2==0{[0,1]}else{[1,0]} {
+                    let now=Instant::now();
+                    for _ in 0..128 {black_box(f[index](black_box(&t),black_box(n)));}
+                    times[index]=now.elapsed().as_secs_f64()*1e6/128.0;
+                }
+                println!("{name},{rep},{ab},{},{:.4},{:.4}",t.len(),times[0],times[1]);
+            }
+        }
+    }
+}
