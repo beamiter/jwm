@@ -248,6 +248,48 @@ fn dead_pid() -> u32 {
 }
 
 #[test]
+fn unchanged_session_inventory_keeps_the_existing_ledger() {
+    let temp = Temp::new();
+    let root = temp.root();
+    for limit in [None, Some(256)] {
+        if let Some(bytes) = limit {
+            set_limit(&root, bytes).unwrap();
+        }
+        let store = LockedRoot::open(&root, true, None).unwrap();
+        store.load_for_session().unwrap();
+        // Pin the old inode so even an identical rewrite would be visible.
+        let original = File::open(root.join(LEDGER)).unwrap();
+        let ledger = store.load_for_session().unwrap();
+        assert_eq!(ledger.limit_bytes, limit);
+        let current = File::open(root.join(LEDGER)).unwrap();
+        assert_eq!(
+            Identity::file(&original).unwrap(),
+            Identity::file(&current).unwrap()
+        );
+    }
+}
+
+#[test]
+fn session_load_persists_new_legacy_charges_before_cleanup() {
+    let temp = Temp::new();
+    let root = temp.root();
+    let store = LockedRoot::open(&root, true, None).unwrap();
+    store.load_for_session().unwrap();
+    let copy = legacy(&temp, dead_pid());
+    private_file(&copy.join("a"), b"abc");
+    let mut ledger = store.load_for_session().unwrap();
+    let saved = store.load().unwrap().unwrap().status(true).unwrap();
+    assert_eq!(saved.reservations, 1);
+    assert_eq!(saved.reserved_bytes, 23 + 1 + 3);
+    assert_eq!(fs::read(copy.join("a")).unwrap(), b"abc");
+    store.sweep_exited(&mut ledger).unwrap();
+    assert!(!copy.exists());
+    let swept = store.load().unwrap().unwrap().status(true).unwrap();
+    assert_eq!(swept.reservations, 0);
+    assert_eq!(swept.reserved_bytes, 0);
+}
+
+#[test]
 fn inactive_legacy_import_counts_archive_headers_and_relative_names() {
     let temp = Temp::new();
     let copy = legacy(&temp, dead_pid());

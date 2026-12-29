@@ -391,7 +391,9 @@ impl LockedRoot {
         self.import_untracked(&mut ledger, allow_live)?;
         Ok(ledger)
     }
-    fn import_untracked(&self, ledger: &mut Ledger, allow_live: bool) -> io::Result<()> {
+    /// Return whether any inactive legacy sessions were added.
+    fn import_untracked(&self, ledger: &mut Ledger, allow_live: bool) -> io::Result<bool> {
+        let mut imported = false;
         let mut scanned = 0;
         for name in self.root_names()? {
             if ledger.sessions.iter().any(|session| session.name == name) {
@@ -436,8 +438,9 @@ impl LockedRoot {
             }
             ledger.sessions.push(record);
             ledger.status(false)?;
+            imported = true;
         }
-        Ok(())
+        Ok(imported)
     }
     fn save(&self, ledger: &Ledger) -> io::Result<()> {
         self.verify_path()?;
@@ -480,12 +483,18 @@ impl LockedRoot {
         self.directory.sync_all()?;
         self.save(ledger)
     }
-    fn load_or_initialize(&self) -> io::Result<Ledger> {
-        if let Some(ledger) = self.load()? {
+    fn load_for_session(&self) -> io::Result<Ledger> {
+        let Some(mut ledger) = self.load()? else {
+            let ledger = self.import(true)?;
+            self.initialize(&ledger)?;
             return Ok(ledger);
+        };
+        // The first file transfer waits for this transaction. Persist new
+        // legacy charges before sweeping, but don't replace and sync an
+        // unchanged ledger while the receiver is waiting to admit the copy.
+        if self.import_untracked(&mut ledger, true)? {
+            self.save(&ledger)?;
         }
-        let ledger = self.import(true)?;
-        self.initialize(&ledger)?;
         Ok(ledger)
     }
     fn sweep_exited(&self, ledger: &mut Ledger) -> io::Result<()> {
@@ -627,9 +636,8 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn create(root: &Path) -> io::Result<Self> {
         let store = LockedRoot::open(root, true, None)?;
-        let mut ledger = store.load_or_initialize()?;
-        store.import_untracked(&mut ledger, true)?;
-        store.save(&ledger)?;
+        let mut ledger = store.load_for_session()?;
+        store.verify_path()?;
         store.sweep_exited(&mut ledger)?;
         if ledger.sessions.len() >= MAX_SESSIONS {
             return Err(invalid("too many staging sessions"));
