@@ -2,7 +2,7 @@
 """Bounded, user-space TCP fault fixture; not a packet-network emulator."""
 import argparse
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import signal
@@ -62,9 +62,62 @@ async def forward(recv, send, eof, policy, chunk_bytes, sleep=asyncio.sleep):
         transferred += len(data)
 
 
+async def pipelined_forward(recv, send, eof, policy, chunk_bytes, *,
+                            clock=None, sleep=asyncio.sleep):
+    """Serialize bytes at the link rate, then overlap their propagation delays.
+
+    Bound read-ahead to 256 KiB plus the receiving and sending chunks. The
+    default forward() remains useful for deliberately blocking each read.
+    """
+    if clock is None:
+        clock = asyncio.get_running_loop().time
+    chunk_bytes = min(chunk_bytes, 256 * 1024)
+    queue = asyncio.Queue(maxsize=min(128, 262144 // chunk_bytes))
+
+    async def schedule():
+        free = clock()
+
+        async def enqueue(data):
+            nonlocal free
+            free = max(free, clock())
+            if policy.bytes_per_second:
+                free += len(data) / policy.bytes_per_second
+            await queue.put((free + policy.latency_ms / 1000, data))
+
+        faults = replace(policy, latency_ms=0, bytes_per_second=0)
+        try:
+            await forward(recv, enqueue, lambda: None, faults, chunk_bytes, sleep)
+        except Disconnect:
+            await queue.put(Disconnect())
+        else:
+            await queue.put(None)
+
+    async def deliver():
+        while True:
+            item = await queue.get()
+            if item is None:
+                eof()
+                return
+            if isinstance(item, Disconnect):
+                raise item
+            deadline, data = item
+            remaining = deadline - clock()
+            if remaining > 0:
+                await sleep(remaining)
+            await send(data)
+
+    tasks = [asyncio.create_task(pump()) for pump in (schedule, deliver)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class Proxy:
     def __init__(self, upstream, c2s=Direction(), s2c=Direction(), *, chunk_bytes=16384,
-                 max_connections=16, connect_timeout=5, session_seconds=0):
+                 max_connections=16, connect_timeout=5, session_seconds=0, pipelined=False):
         if not 1 <= chunk_bytes <= 1048576:
             raise ValueError('chunk_bytes must be in 1..1048576')
         if not 1 <= max_connections <= 1024:
@@ -73,6 +126,7 @@ class Proxy:
             raise ValueError('connect_timeout must be finite and positive')
         if not math.isfinite(session_seconds) or session_seconds < 0:
             raise ValueError('session_seconds must be finite and nonnegative')
+        self.pipelined = pipelined
         self.upstream = upstream
         self.policies = (c2s, s2c)
         self.chunk_bytes = chunk_bytes
@@ -134,13 +188,17 @@ class Proxy:
                     sock.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
+            pump = pipelined_forward if self.pipelined else forward
+            if self.pipelined:
+                for sock in (client, upstream):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             for source, target, policy in ((client, upstream, self.policies[0]),
                                            (upstream, client, self.policies[1])):
                 async def recv(size, sock=source):
                     return await loop.sock_recv(sock, size)
                 async def send(data, sock=target):
                     await loop.sock_sendall(sock, data)
-                pumps.append(asyncio.create_task(forward(
+                pumps.append(asyncio.create_task(pump(
                     recv, send, lambda sock=target: half_close(sock), policy, self.chunk_bytes)))
             async with asyncio.timeout(self.session_seconds or None):
                 await asyncio.gather(*pumps)
@@ -173,6 +231,8 @@ def parser():
     result.add_argument('--upstream-port', required=True, type=int)
     result.add_argument('--listen-host', default='127.0.0.1')
     result.add_argument('--listen-port', default=0, type=int)
+    result.add_argument('--pipelined', action='store_true',
+                        help='overlap propagation delays using a bounded queue per direction')
     result.add_argument('--chunk-bytes', default=16384, type=int)
     result.add_argument('--max-connections', default=16, type=int)
     result.add_argument('--connect-timeout', default=5, type=float)
@@ -194,7 +254,8 @@ async def main(args):
         raise ValueError('invalid TCP port')
     proxy = Proxy((args.upstream_host, args.upstream_port), *policies,
                   chunk_bytes=args.chunk_bytes, max_connections=args.max_connections,
-                  connect_timeout=args.connect_timeout, session_seconds=args.session_seconds)
+                  connect_timeout=args.connect_timeout, session_seconds=args.session_seconds,
+                  pipelined=args.pipelined)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

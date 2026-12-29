@@ -67,22 +67,99 @@ pub const TRANSFER_CHUNK_BYTES: usize = 128 * 1024;
 /// Unacknowledged copied data a sender may have in flight.
 pub const TRANSFER_WINDOW_BYTES: u64 = 1024 * 1024;
 
+// Keep the initial burst small. Once handed to a socket, even a cancelled
+// transfer has to drain before a newer text copy can reach the peer.
+const INITIAL_WINDOW: u64 = 32 * 1024;
+const MIN_WINDOW: u64 = 16 * 1024;
+
+#[derive(Clone, Copy)]
+struct DeliverySample {
+    at: Instant,
+    consumed: u64,
+    first_ack: Option<Duration>,
+    refilling: bool,
+}
+
 #[derive(Clone, Copy)]
 struct TransferBudget {
     chunk: usize,
     window: u64,
+    // Explicit link budgets stay fixed. Automatic pacing is local to a
+    // transfer and never changes the wire protocol or session flow credit.
+    sample: Option<DeliverySample>,
 }
 
 impl Default for TransferBudget {
     fn default() -> Self {
-        Self {
-            chunk: TRANSFER_CHUNK_BYTES,
-            window: TRANSFER_WINDOW_BYTES,
-        }
+        Self::automatic(Instant::now())
     }
 }
 
 impl TransferBudget {
+    fn automatic(now: Instant) -> Self {
+        Self {
+            chunk: (INITIAL_WINDOW / 2) as usize,
+            window: INITIAL_WINDOW,
+            sample: Some(DeliverySample {
+                at: now,
+                consumed: 0,
+                first_ack: None,
+                refilling: false,
+            }),
+        }
+    }
+
+    // Measure whole windows, not individual ACKs. ACKs are cumulative and
+    // may coalesce or arrive in a burst after a screen update. Allow for the
+    // first return trip plus a short queue, with a cap for stalled links.
+    fn acknowledge(&mut self, consumed: u64, now: Instant) {
+        let Some(sample) = self.sample.as_mut() else {
+            return;
+        };
+        let delivered = consumed.saturating_sub(sample.consumed);
+        if delivered == 0 {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(sample.at);
+        let separate_acks = sample.first_ack.is_some();
+        let first_ack = *sample.first_ack.get_or_insert(elapsed);
+        if delivered < self.window {
+            return;
+        }
+        let first_window = sample.consumed == 0;
+        sample.consumed = consumed;
+        sample.at = now;
+        // A long return trip need not imply a slow link. Look at delivery
+        // time above that baseline, so a fast high-RTT path can still fill
+        // its pipe. Leave a dead band for ordinary jitter.
+        let baseline = first_ack.min(Duration::from_secs(1));
+        let extra = elapsed.saturating_sub(baseline);
+        let previous = self.window;
+        // The first two chunks give a serialization sample without an
+        // intervening credit wait. Never infer a fast path from a single
+        // cumulative ACK or a later burst of returning credit.
+        self.window = if first_window
+            && separate_acks
+            && (Duration::from_millis(1)..Duration::from_millis(30)).contains(&extra)
+        {
+            if baseline >= Duration::from_millis(300) {
+                TRANSFER_WINDOW_BYTES
+            } else {
+                TRANSFER_WINDOW_BYTES / 2
+            }
+        } else if extra < Duration::from_millis(90) {
+            (self.window * 2).min(TRANSFER_WINDOW_BYTES)
+        } else if !sample.refilling && extra > (baseline * 2).max(Duration::from_millis(180)) {
+            // A larger window takes an extra round trip to fill. Only
+            // shrink on a complete window at the new sending rate.
+            (self.window / 2).max(MIN_WINDOW)
+        } else {
+            self.window
+        };
+        sample.refilling = self.window > previous;
+        self.chunk = (self.window as usize / 2).min(TRANSFER_CHUNK_BYTES);
+    }
+
     fn for_link(kbit_per_second: u32) -> Self {
         // At the configured rate, aim for one record per 25 ms and up to
         // 60 ms of queued/unacknowledged data. The minimum permits progress
@@ -93,6 +170,7 @@ impl TransferBudget {
         Self {
             chunk: chunk as usize,
             window,
+            sample: None,
         }
     }
 
@@ -1820,6 +1898,10 @@ impl<T: ClipboardTarget> Worker<T> {
             entries,
             items,
         });
+        let started = Instant::now();
+        if self.transfer_budget.sample.is_some() {
+            self.transfer_budget = TransferBudget::automatic(started);
+        }
         self.sending = Some(Sending {
             id,
             source,
@@ -1828,7 +1910,7 @@ impl<T: ClipboardTarget> Worker<T> {
             sent: 0,
             ended: false,
             label: item_label(kind, items),
-            started: Instant::now(),
+            started,
         });
         self.publish_progress();
     }
@@ -1842,6 +1924,7 @@ impl<T: ClipboardTarget> Worker<T> {
         let Some(sending) = self.sending.as_mut() else {
             return;
         };
+        let sent_before = sending.sent;
         while !sending.ended {
             // End consumes no credit and receives no ACK of its own. If the
             // final Data exhausts the window, queue End before its ACK arrives
@@ -1868,6 +1951,13 @@ impl<T: ClipboardTarget> Worker<T> {
             };
             match chunk {
                 Ok(bytes) if !bytes.is_empty() => {
+                    // A cancelled transfer can have all our credit tied up.
+                    // Start measuring when the first bytes actually leave.
+                    if sending.sent == 0
+                        && let Some(sample) = self.transfer_budget.sample.as_mut()
+                    {
+                        sample.at = Instant::now();
+                    }
                     sending.sent += bytes.len() as u64;
                     let Some(total) = self.sent_total.checked_add(bytes.len() as u64) else {
                         self.out.close();
@@ -1900,7 +1990,9 @@ impl<T: ClipboardTarget> Worker<T> {
                 }
             }
         }
-        if let Some(wake) = &self.wake {
+        if sending.sent != sent_before
+            && let Some(wake) = &self.wake
+        {
             wake();
         }
     }
@@ -2070,6 +2162,10 @@ impl<T: ClipboardTarget> Worker<T> {
                 let Some(sending) = self.sending.as_mut().filter(|s| s.id == id) else {
                     return;
                 };
+                // A cancelled predecessor still consumes session credit, but
+                // its delayed ACKs are not a delivery sample for this copy.
+                self.transfer_budget
+                    .acknowledge(acked_total.saturating_sub(sending.start), Instant::now());
                 if sending.ended && acked_total >= sending.start.saturating_add(sending.length) {
                     eprintln!(
                         "jwm-remote: shared {} ({}) in {:.1} s",
@@ -2534,6 +2630,7 @@ mod tests {
         worker.transfer_budget = TransferBudget {
             chunk: image.len().div_ceil(2),
             window: length,
+            sample: None,
         };
         worker.share_local(CopiedClipboard::Png(image));
         worker.pump();
@@ -3796,6 +3893,121 @@ mod tests {
     }
 
     #[test]
+    fn automatic_budget_measures_whole_windows_and_allows_high_rtt() {
+        let start = Instant::now();
+        let mut budget = TransferBudget::automatic(start);
+        let mut now = start + Duration::from_millis(460);
+        let half = INITIAL_WINDOW / 2;
+        budget.acknowledge(0, start);
+        budget.acknowledge(half, now);
+        budget.acknowledge(half, now);
+        assert_eq!(budget.window, INITIAL_WINDOW);
+        let mut consumed = INITIAL_WINDOW;
+        now += Duration::from_millis(10);
+        budget.acknowledge(consumed, now);
+        assert_eq!(budget.window, TRANSFER_WINDOW_BYTES);
+        budget.acknowledge(half, now);
+        budget.acknowledge(consumed, now);
+        assert_eq!(budget.window, TRANSFER_WINDOW_BYTES);
+        for _ in 0..3 {
+            now += Duration::from_millis(480);
+            consumed += budget.window;
+            budget.acknowledge(consumed, now);
+            assert_eq!(budget.window, TRANSFER_WINDOW_BYTES);
+            assert_eq!(budget.chunk, TRANSFER_CHUNK_BYTES);
+        }
+        for _ in 0..8 {
+            now += Duration::from_secs(2);
+            consumed += budget.window;
+            budget.acknowledge(consumed, now);
+        }
+        assert_eq!(budget.window, MIN_WINDOW);
+        assert_eq!(budget.chunk, MIN_WINDOW as usize / 2);
+    }
+
+    #[test]
+    fn automatic_budget_keeps_refill_time_out_of_the_slow_link_signal() {
+        let start = Instant::now();
+        let mut budget = TransferBudget::automatic(start);
+        let mut now = start + Duration::from_millis(190);
+        budget.acknowledge(INITIAL_WINDOW / 2, now);
+        now += Duration::from_millis(15);
+        let mut consumed = INITIAL_WINDOW;
+        budget.acknowledge(consumed, now);
+        let window = TRANSFER_WINDOW_BYTES / 2;
+        assert_eq!(budget.window, window);
+        // ~1.1 MB/s and 170 ms RTT. The first refill needs both the
+        // return trip and serialization. Steady windows overlap the two.
+        for millis in [680, 480, 480] {
+            now += Duration::from_millis(millis);
+            consumed += window;
+            budget.acknowledge(consumed, now);
+            assert_eq!(budget.window, window);
+        }
+        budget.acknowledge(consumed + window, now + Duration::from_secs(2));
+        assert_eq!(budget.window, window / 2);
+
+        let mut merged = TransferBudget::automatic(start);
+        merged.acknowledge(INITIAL_WINDOW, start + Duration::from_millis(460));
+        assert_eq!(merged.window, INITIAL_WINDOW * 2);
+    }
+
+    #[test]
+    fn delayed_cancelled_credit_does_not_grow_or_wake_a_new_transfer() {
+        let (mut worker, _) = policy_worker(options(u64::MAX));
+        let image = || CopiedClipboard::Png(vec![1; 16 * INITIAL_WINDOW as usize]);
+        worker.share_local(image());
+        worker.pump();
+        let out = worker.out.clone();
+        let next = || TransferOp::decode(&out.try_recv().unwrap().payload).unwrap();
+        assert!(matches!(next(), TransferOp::Begin { id: 1, .. }));
+        for _ in 0..2 {
+            assert!(
+                matches!(next(), TransferOp::Data { id: 1, bytes } if bytes.len() == INITIAL_WINDOW as usize / 2)
+            );
+        }
+        assert_eq!(worker.sent_total, INITIAL_WINDOW);
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: INITIAL_WINDOW,
+        });
+        worker.pump();
+        let outstanding = worker.sent_total - worker.acked_total;
+        assert!(outstanding > INITIAL_WINDOW);
+        while out.try_recv().is_ok() {}
+        worker.share_local(CopiedClipboard::Text("next".into()));
+        assert_eq!(next(), TransferOp::Cancel { id: 1 });
+        let text = out.try_recv().unwrap();
+        assert_eq!(text.kind, MessageKind::Clipboard);
+        assert_eq!(text.payload, b"next");
+        worker.share_local(image());
+        assert!(matches!(next(), TransferOp::Begin { id: 2, .. }));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let count = wakes.clone();
+        worker.wake = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        worker.pump();
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: worker.sent_total - INITIAL_WINDOW,
+        });
+        worker.pump();
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(worker.transfer_budget.window, INITIAL_WINDOW);
+        assert!(out.try_recv().is_err());
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: worker.sent_total,
+        });
+        worker.pump();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.transfer_budget.sample.unwrap().first_ack, None);
+        assert_eq!(worker.sent_total - worker.acked_total, INITIAL_WINDOW);
+        assert!(matches!(next(), TransferOp::Data { id: 2, .. }));
+    }
+
+    #[test]
     fn configured_bulk_budget_limits_chunk_size_and_resumes_after_partial_ack() {
         let (mut worker, _) = policy_worker(options(u64::MAX));
         worker.transfer_budget = TransferBudget::for_link(10_000);
@@ -3835,6 +4047,12 @@ mod tests {
             matches!(TransferOp::decode(&record.payload).unwrap(), TransferOp::Data { id: 1, bytes } if bytes.len() == 8000)
         );
         assert_eq!(worker.sent_total - worker.acked_total, window);
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: worker.sent_total,
+        });
+        assert_eq!(worker.transfer_budget.window, window);
+        assert_eq!(worker.transfer_budget.chunk, width);
     }
 
     #[test]

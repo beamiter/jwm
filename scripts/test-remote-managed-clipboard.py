@@ -70,8 +70,8 @@ class Selection:
         self.command = ['xclip', '-selection', 'clipboard', '-t']
         self.serial = 0
 
-    def paste(self, target='UTF8_STRING'):
-        result = subprocess.run(self.command + [target, '-o'], env=self.env, capture_output=True, timeout=3)
+    def paste(self, target='UTF8_STRING', *, timeout=3):
+        result = subprocess.run(self.command + [target, '-o'], env=self.env, capture_output=True, timeout=timeout)
         return result.stdout if result.returncode == 0 else None
 
     def copy(self, value, target='UTF8_STRING', *, private=False):

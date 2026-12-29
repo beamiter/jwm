@@ -1657,6 +1657,50 @@ struct TimedAckObservation {
     observed_at: Instant,
 }
 
+/// Two consecutive, individually acknowledged video frames held both credits
+/// and arrived far apart. A high propagation delay alone can still produce
+/// tightly grouped ACKs, so do not infer bandwidth from an isolated slow frame.
+#[derive(Default)]
+struct JpegBacklog {
+    last: Option<TimedAckObservation>,
+    extra_steps: u8,
+}
+
+impl JpegBacklog {
+    fn observe(&mut self, sample: TimedAckObservation) {
+        let ack = sample.ack;
+        self.extra_steps = 0;
+        // Tiny updates offer little bandwidth to recover by reducing
+        // quality. Long waits here can reflect scheduling or link stalls.
+        if ack.purpose != FramePurpose::Video
+            || ack.bytes < 4 * 1024
+            || ack.same_epoch_outstanding_before != MAX_OUTSTANDING_FRAMES
+            || ack.retired != 1
+            || ack.send_to_ack < JPEG_QUALITY_CONGESTED_ACK_RTT
+        {
+            self.last = None;
+            return;
+        }
+        let Some(previous) = self.last.replace(sample) else {
+            return;
+        };
+        let gap = sample
+            .observed_at
+            .saturating_duration_since(previous.observed_at);
+        // At high propagation delay, pairs of close ACKs can be separated
+        // by almost a full RTT. Require substantial overlap of the two
+        // frames in flight before accelerating the decrease.
+        let rtt = previous.ack.send_to_ack.min(ack.send_to_ack);
+        if previous.ack.source_epoch == ack.source_epoch
+            && previous.ack.geometry_epoch == ack.geometry_epoch
+            && gap >= JPEG_QUALITY_BACKLOG_ACK_RTT
+            && gap <= rtt - rtt / 4
+        {
+            self.extra_steps = 1 + u8::from(rtt >= JPEG_QUALITY_HARD_ACK_RTT);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JpegQualityAdjustment {
     Decreased,
@@ -1674,6 +1718,7 @@ struct JpegQualityDecision {
 }
 
 struct JpegQualityState {
+    backlog: JpegBacklog,
     current: u8,
     epoch: u64,
     last_evaluated_at: Instant,
@@ -1717,6 +1762,7 @@ impl JpegQualityController {
             adaptive,
             recovery_ack_target: jpeg_quality_recovery_ack_target(frame_interval),
             state: Mutex::new(JpegQualityState {
+                backlog: JpegBacklog::default(),
                 current: maximum,
                 epoch: 0,
                 last_evaluated_at: now,
@@ -1770,6 +1816,7 @@ impl JpegQualityController {
         while let Some(observation) = state.pending_acks.pop_front() {
             let ack = observation.ack;
             if ack.quality_epoch == state.epoch && ack.jpeg_quality == state.current {
+                state.backlog.observe(observation);
                 let pressure = JpegQualitySignals::pressure_for_ack(ack);
                 state.signals.record_ack(ack, pressure);
                 if pressure != 0 {
@@ -1808,7 +1855,11 @@ impl JpegQualityController {
         let signals = std::mem::take(&mut state.signals);
         let accumulated_pressure = state.pressure;
         if state.pressure >= JPEG_QUALITY_PRESSURE_THRESHOLD {
-            state.current = jpeg_quality_decrease(state.current, self.floor);
+            // Keep the same hysteresis, evaluation interval and explicit floor.
+            // At very low throughput each additional epoch costs several RTTs.
+            for _ in 0..=state.backlog.extra_steps {
+                state.current = jpeg_quality_decrease(state.current, self.floor);
+            }
             state.pressure = 0;
             state.healthy_ack_streak = 0;
             state.healthy_since = None;
@@ -1838,6 +1889,7 @@ impl JpegQualityController {
             std::cmp::Ordering::Equal => None,
         };
         if adjustment.is_some() {
+            state.backlog = JpegBacklog::default();
             state.epoch = state.epoch.wrapping_add(1);
         }
         JpegQualityDecision {
@@ -5876,6 +5928,7 @@ fn stream_frames(
     // tacking on a second idle interval. The Damage gate still skips readback
     // when the surface and composited cursor have not changed.
     let mut next_capture_allowed = Instant::now();
+    let mut refresh = BackpressureRefresh::default();
     let mut reported_mode: Option<CaptureMode> = None;
     let mut cursor_sender = CursorSender::default();
     let mut next_cursor_poll = Instant::now();
@@ -5936,7 +5989,6 @@ fn stream_frames(
             #[cfg(not(feature = "remote-h264"))]
             let fps = options.fps;
             let interval = target_frame_interval(fps);
-            let backpressure_refresh = backpressure_refresh_interval(interval);
             if let Some(result) = resize.expire(now) {
                 capture.disable_native_resize();
                 sources.resize_enabled.store(false, Ordering::Release);
@@ -6201,10 +6253,11 @@ fn stream_frames(
                 break;
             }
             let previous_capture_deadline = next_capture_allowed;
-            next_capture_allowed = Instant::now() + interval;
+            let tick = Instant::now();
+            next_capture_allowed = tick + interval;
             telemetry.record_scheduled();
 
-            match mailbox.capture_decision(backpressure_refresh)? {
+            match mailbox.capture_decision(refresh.delay(interval))? {
                 CaptureDecision::Capture => {}
                 CaptureDecision::Skip => {
                     telemetry.record_skipped();
@@ -6405,6 +6458,7 @@ fn stream_frames(
             {
                 *probe.successful_capture.lock().unwrap() = Some(captured);
             }
+            refresh.published(replaced, tick.elapsed());
             telemetry.record_published(replaced);
         }
         Ok(())
@@ -6480,6 +6534,42 @@ fn captured_frame_from_outcome(outcome: CaptureOutcome) -> Option<CapturedFrame>
     match outcome {
         CaptureOutcome::Frame(frame) => Some(frame),
         CaptureOutcome::NoChange | CaptureOutcome::RetainedProofBlocked => None,
+    }
+}
+
+/// A short wait for display credit should deliver a recent capture. Give
+/// the single queued frame two chances to refresh before returning to the
+/// steady throttle. A successful dequeue resets this on the next publish.
+#[derive(Default)]
+struct BackpressureRefresh {
+    replacements: u8,
+    capture_cost: Duration,
+}
+
+impl BackpressureRefresh {
+    fn published(&mut self, replaced: bool, capture_cost: Duration) {
+        self.replacements = if replaced {
+            self.replacements.saturating_add(1)
+        } else {
+            0
+        };
+        self.capture_cost = capture_cost;
+    }
+
+    fn delay(&self, interval: Duration) -> Duration {
+        let steady = backpressure_refresh_interval(interval);
+        if self.replacements >= 2 {
+            return steady;
+        }
+        // The queue clock starts at publication, the FPS clock at capture.
+        // Count readback once or even a small cost misses the intended tick.
+        // Budget one quarter of the time for speculative readback, falling
+        // back to the existing throttle if even that would refresh later.
+        let target = interval.saturating_mul(1 + u32::from(self.replacements));
+        target
+            .saturating_sub(self.capture_cost)
+            .max(self.capture_cost.saturating_mul(3))
+            .min(steady)
     }
 }
 
@@ -14813,6 +14903,85 @@ mod tests {
     }
 
     #[test]
+    fn brief_credit_wait_refreshes_the_pending_frame_on_real_capture_ticks() {
+        let interval = target_frame_interval(30);
+        let cost = Duration::from_millis(4);
+        let mut refresh = BackpressureRefresh::default();
+        // Frames 0 and 1 are in flight. The mailbox first fills at tick 2.
+        // With two display credits, a 120 ms ACK can pick up tick 3 and a
+        // 200 ms ACK can pick up tick 5, without scheduling an extra tick.
+        refresh.published(false, cost);
+        let first = interval * 2 + cost;
+        let second = interval * 3 + cost;
+        assert!(first + refresh.delay(interval) <= interval * 3);
+        assert!(second < Duration::from_millis(120));
+        refresh.published(true, cost);
+        assert!(second + refresh.delay(interval) > interval * 4);
+        assert!(second + refresh.delay(interval) <= interval * 5);
+        assert!(interval * 5 + cost < Duration::from_millis(200));
+
+        // A stalled peer must not keep an eager capture loop running.
+        refresh.published(true, cost);
+        for _ in 0..300 {
+            assert_eq!(
+                refresh.delay(interval),
+                backpressure_refresh_interval(interval)
+            );
+            refresh.published(true, cost);
+        }
+        refresh.published(false, cost);
+        assert_eq!(refresh.delay(interval) + cost, interval);
+    }
+
+    #[test]
+    fn backpressure_refresh_accounts_for_expensive_readback_and_fps_changes() {
+        let mut refresh = BackpressureRefresh::default();
+        for fps in 1..=60 {
+            let interval = target_frame_interval(fps);
+            let steady = backpressure_refresh_interval(interval);
+            for cost in [
+                Duration::ZERO,
+                interval / 2,
+                interval,
+                interval * 2,
+                steady * 2,
+            ] {
+                for replaced in [false, true, true] {
+                    refresh.published(replaced, cost);
+                    let delay = refresh.delay(interval);
+                    assert!(delay >= cost.saturating_mul(3).min(steady));
+                    assert!(delay <= steady);
+                    assert!(cost + delay >= interval);
+                }
+            }
+        }
+        // Under load, avoid paying for a redundant readback every tick.
+        let interval = target_frame_interval(30);
+        refresh.published(false, Duration::from_millis(8));
+        assert_eq!(refresh.delay(interval) + Duration::from_millis(8), interval);
+        refresh.published(false, Duration::from_millis(17));
+        assert_eq!(refresh.delay(interval), Duration::from_millis(51));
+        refresh.published(true, Duration::from_millis(17));
+        assert_eq!(refresh.delay(interval), Duration::from_millis(51));
+        refresh.published(false, interval);
+        assert_eq!(
+            refresh.delay(interval),
+            backpressure_refresh_interval(interval)
+        );
+
+        let cost = Duration::from_millis(3);
+        refresh.published(false, cost);
+        assert_eq!(
+            refresh.delay(target_frame_interval(60)) + cost,
+            target_frame_interval(60)
+        );
+        assert_eq!(
+            refresh.delay(target_frame_interval(12)) + cost,
+            target_frame_interval(12)
+        );
+    }
+
+    #[test]
     fn backpressure_refresh_scales_with_requested_frame_interval() {
         assert_eq!(
             backpressure_refresh_interval(Duration::from_secs(1)),
@@ -15095,6 +15264,123 @@ mod tests {
             quality_epoch,
             capture_to_ack: send_to_ack,
             send_to_ack,
+        }
+    }
+
+    #[test]
+    fn slow_video_credit_turnover_accelerates_only_after_existing_hysteresis() {
+        for (rtt, samples, floor, expected) in
+            [(400, 3, 40, 68), (750, 2, 40, 61), (850, 2, 65, 65)]
+        {
+            let base = Instant::now();
+            let controller =
+                JpegQualityController::new_at(85, floor, true, Duration::from_millis(33), base)
+                    .unwrap();
+            let mut decision = controller.quality_before_encode_at(base);
+            for i in 1..=samples {
+                let now = base + Duration::from_millis(i * 300);
+                assert_eq!(decision.quality, 85);
+                controller.observe_ack_at(
+                    quality_ack(Duration::from_millis(rtt), 60_000, 1, 2, 85, 0),
+                    now,
+                );
+                decision = controller.quality_before_encode_at(now);
+            }
+            if samples == 3 {
+                // The second sample evaluated with pressure 4, then the
+                // third arrived too early to adjust again.
+                assert_eq!(decision.quality, 85);
+                decision = controller.quality_before_encode_at(base + Duration::from_millis(1100));
+            }
+            assert_eq!((decision.quality, decision.epoch), (expected, 1));
+            assert!(controller.state.lock().unwrap().backlog.last.is_none());
+        }
+    }
+
+    #[test]
+    fn propagation_delayed_ack_pairs_keep_the_normal_quality_step() {
+        let base = Instant::now();
+        let controller =
+            JpegQualityController::new_at(85, 40, true, Duration::from_millis(33), base).unwrap();
+        let mut decision = controller.quality_before_encode_at(base);
+        for millis in [600, 633, 1200] {
+            let now = base + Duration::from_millis(millis);
+            controller.observe_ack_at(
+                quality_ack(Duration::from_millis(600), 70_000, 1, 2, 85, 0),
+                now,
+            );
+            decision = controller.quality_before_encode_at(now);
+        }
+        assert_eq!((decision.quality, decision.epoch), (76, 1));
+    }
+
+    #[test]
+    fn ack_bursts_scope_changes_and_repairs_do_not_amplify_quality_reduction() {
+        let at = Instant::now();
+        let video = quality_ack(Duration::from_millis(800), 70_000, 1, 2, 85, 0);
+        let mut backlog = JpegBacklog::default();
+        for (gap_ms, ack) in [
+            (2, video),
+            (900, video),
+            (
+                300,
+                AckObservation {
+                    bytes: 4095,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    source_epoch: 2,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    geometry_epoch: 2,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    purpose: FramePurpose::VisualRepair,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    purpose: FramePurpose::NativeProof,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    retired: 2,
+                    ..video
+                },
+            ),
+            (
+                300,
+                AckObservation {
+                    same_epoch_outstanding_before: 1,
+                    ..video
+                },
+            ),
+        ] {
+            backlog.observe(TimedAckObservation {
+                ack: video,
+                observed_at: at,
+            });
+            backlog.observe(TimedAckObservation {
+                ack,
+                observed_at: at + Duration::from_millis(gap_ms),
+            });
+            assert_eq!(backlog.extra_steps, 0);
         }
     }
 

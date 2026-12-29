@@ -91,6 +91,63 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
 
+    async def test_pipeline_propagation_overlaps_but_serialization_does_not(self):
+        io = MemoryIO(b'0123456789')
+        now = 0
+        times = []
+
+        async def sleep(delay):
+            nonlocal now
+            now += delay
+
+        async def send(data):
+            times.append(round(now * 1000))
+            await io.send(data)
+
+        await proxy_module.pipelined_forward(
+            io.recv, send, io.eof, Direction(latency_ms=100, bytes_per_second=100), 4,
+            clock=lambda: now, sleep=sleep)
+        self.assertEqual(times, [140, 180, 200])
+        self.assertEqual(io.sent, b'0123456789')
+        self.assertTrue(io.closed)
+
+    async def test_pipeline_large_chunks_and_pause_boundary(self):
+        io = MemoryIO(b'x' * (1 << 20))
+        await proxy_module.pipelined_forward(
+            io.recv, io.send, io.eof, Direction(pause_after=3, pause_seconds=7),
+            1 << 20, sleep=io.sleep)
+        self.assertEqual(io.read_sizes[0], 3)
+        self.assertLessEqual(max(io.read_sizes), 256 * 1024)
+        self.assertEqual(io.delays, [7])
+        self.assertEqual(io.sent, b'x' * (1 << 20))
+        self.assertTrue(io.closed)
+
+    async def test_pipeline_disconnect_drains_exact_prefix(self):
+        io = MemoryIO(b'0123456789')
+        with self.assertRaises(proxy_module.Disconnect):
+            await proxy_module.pipelined_forward(
+                io.recv, io.send, io.eof, Direction(disconnect_after=7), 4)
+        self.assertEqual(io.sent, b'0123456')
+        self.assertFalse(io.closed)
+
+    async def test_pipeline_has_bounded_read_ahead_and_cancels_both_tasks(self):
+        io = MemoryIO(b'x' * (1 << 20))
+        entered = asyncio.Event()
+
+        async def blocked(_):
+            entered.set()
+            await asyncio.Future()
+
+        task = asyncio.create_task(proxy_module.pipelined_forward(
+            io.recv, blocked, io.eof, Direction(), 65536))
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.sleep(0)
+        self.assertLessEqual(len(io.read_sizes), 6)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertFalse(io.closed)
+
     async def test_validation(self):
         for value in (-1, float('nan'), float('inf')):
             with self.assertRaises(ValueError):
@@ -159,6 +216,10 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         writer.write_eof()
         self.assertEqual(await asyncio.wait_for(reader.read(), 3), self.payload[::-1])
         self.assertEqual(await asyncio.wait_for(self.received, 3), self.payload)
+
+    async def test_pipeline_bidirectional_half_close(self):
+        self.proxy.pipelined = True
+        await self.test_bidirectional_byte_exact_and_half_close()
 
     async def test_shutdown_stopped_reader(self):
         self.proxy.policies = (Direction(pause_after=0), Direction(pause_after=0))

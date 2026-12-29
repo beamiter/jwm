@@ -134,6 +134,48 @@ struct Queue {
     clipboard_barrier: Option<(Record, usize)>,
 }
 
+/// The socket can accept a long run of absolute positions faster than a
+/// narrow uplink can deliver them, leaving clicks stuck behind stale motion.
+/// Allow a short burst at full speed, then one position per 6 ms (~167 Hz).
+/// The initial burst also absorbs ordinary scheduling jitter at 120 Hz.
+#[derive(Default)]
+struct MotionPacer {
+    next: Option<((u64, u64), Instant)>,
+}
+
+impl MotionPacer {
+    const INTERVAL: Duration = Duration::from_millis(6);
+    const BURST: Duration = Duration::from_millis(30);
+
+    /// Reserve the front record for immediate dequeue, or leave it in place
+    /// for same-scope replacement. Waking early never extends the deadline.
+    fn reserve(&mut self, queue: &Queue, now: Instant) -> Option<Duration> {
+        let front = queue.control.front()?;
+        let Some(scope) = front.motion_scope else {
+            if front.kind == MessageKind::InputBatch {
+                self.next = None;
+            }
+            return None;
+        };
+        let next = match self.next {
+            Some((previous, next)) if previous == scope => next.max(now),
+            _ => now,
+        };
+        // Any other work wakes the writer and immediately drains this point
+        // in FIFO order. Never make an edge, ACK or clipboard wait for a tick.
+        let limit = now + Self::BURST;
+        if next > limit
+            && queue.control.len() == 1
+            && queue.bulk.is_empty()
+            && queue.clipboard_barrier.is_none()
+        {
+            return Some(next - limit);
+        }
+        self.next = Some((scope, next.min(limit) + Self::INTERVAL));
+        None
+    }
+}
+
 impl Queue {
     fn record_worker_error(
         &mut self,
@@ -612,6 +654,7 @@ impl Sender {
                             .into());
                         }
                         let mut clipboard_gate = OutboundGate::default();
+                        let mut motion = MotionPacer::default();
                         loop {
                             let (record, clipboard_policy, mut timing) = {
                                 let (lock, wake) = &*worker_shared;
@@ -619,6 +662,13 @@ impl Sender {
                                 loop {
                                     if queue.stopped {
                                         return Ok(());
+                                    }
+                                    if let Some(delay) = motion.reserve(&queue, Instant::now()) {
+                                        queue = wake
+                                            .wait_timeout(queue, delay)
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .0;
+                                        continue;
                                     }
                                     if let Some(record) = queue.pop() {
                                         let now = Instant::now();
@@ -1126,6 +1176,110 @@ mod tests {
         let mut q = Queue::default();
         assert!(q.push(MessageKind::FrameAck, &1_u64.to_be_bytes()).is_err());
         assert!(q.push(MessageKind::InputBatch, &[1, 4]).is_err());
+    }
+
+    #[test]
+    fn motion_pacing_keeps_normal_cadence_and_a_fixed_tail_deadline() {
+        let mut queue = Queue::default();
+        let mut pacer = MotionPacer::default();
+        let motion = |x| InputEvent::Pointer { x, y: 2 };
+        let start = Instant::now();
+        for x in 0..120 {
+            input(&mut queue, &[motion(x)]);
+            let now = start + Duration::from_millis(u64::from(x) * 8);
+            assert_eq!(pacer.reserve(&queue, now), None);
+            queue.pop().unwrap();
+        }
+        // A short burst is immediate. Steady 500 Hz traffic exhausts the
+        // allowance and replaces only the adjacent unsent position.
+        let burst = start + Duration::from_secs(1);
+        let mut due = None;
+        for x in 0..=100 {
+            let now = burst + Duration::from_millis(u64::from(x) * 2);
+            input(&mut queue, &[motion(x)]);
+            if let Some(delay) = pacer.reserve(&queue, now) {
+                assert!(x >= 6);
+                assert!(delay <= MotionPacer::INTERVAL);
+                assert_eq!(*due.get_or_insert(now + delay), now + delay);
+            } else {
+                if let Some(deadline) = due.take() {
+                    assert_eq!(now, deadline);
+                }
+                assert_eq!(
+                    test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+                    [motion(x)]
+                );
+            }
+        }
+        let deadline = due.unwrap();
+        assert_eq!(pacer.reserve(&queue, deadline), None);
+        assert_eq!(
+            test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+            [motion(100)]
+        );
+        input(&mut queue, &[motion(101)]);
+        assert_eq!(
+            pacer.reserve(&queue, deadline + Duration::from_millis(50)),
+            None
+        );
+    }
+
+    #[test]
+    fn motion_wait_yields_to_scope_edges_ack_bulk_and_shutdown() {
+        let now = Instant::now();
+        let motion = InputEvent::Pointer { x: 4, y: 2 };
+        let pending = || {
+            let mut queue = Queue::default();
+            let mut pacer = MotionPacer::default();
+            for _ in 0..6 {
+                input(&mut queue, &[motion]);
+                assert_eq!(pacer.reserve(&queue, now), None);
+                queue.pop().unwrap();
+            }
+            input(&mut queue, &[motion]);
+            assert_eq!(pacer.reserve(&queue, now), Some(MotionPacer::INTERVAL));
+            (queue, pacer)
+        };
+        let mut edge = Vec::new();
+        test_encode_input(
+            &[InputEvent::Button {
+                button: 1,
+                pressed: false,
+            }],
+            &mut edge,
+        )
+        .unwrap();
+        for (kind, payload) in [
+            (MessageKind::InputBatch, edge.as_slice()),
+            (MessageKind::FrameAck, &[0; 16]),
+            (MessageKind::Clipboard, b"text"),
+        ] {
+            let (mut queue, mut pacer) = pending();
+            queue.push(kind, payload).unwrap();
+            assert_eq!(pacer.reserve(&queue, now), None);
+            assert_eq!(
+                test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+                [motion]
+            );
+            assert_eq!(pacer.reserve(&queue, now), None);
+            assert_eq!(queue.pop().unwrap().payload, payload);
+        }
+        let (mut queue, mut pacer) = pending();
+        let mut changed = Vec::new();
+        encode_source_input_into(1, 2, &[motion], &mut changed).unwrap();
+        queue.push(MessageKind::InputBatch, &changed).unwrap();
+        assert_eq!(pacer.reserve(&queue, now), None);
+        assert_eq!(queue.pop().unwrap().motion_scope, Some((1, 1)));
+        assert_eq!(pacer.reserve(&queue, now), None);
+        assert_eq!(queue.pop().unwrap().motion_scope, Some((1, 2)));
+        let (mut queue, mut pacer) = pending();
+        queue.close(true);
+        assert_eq!(pacer.reserve(&queue, now), None);
+        assert_eq!(
+            test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+            [InputEvent::ReleaseAll]
+        );
+        assert_eq!(queue.pop().unwrap().kind, MessageKind::Close);
     }
 
     #[test]

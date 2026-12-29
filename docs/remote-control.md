@@ -2141,8 +2141,16 @@ jwm-remote host ... --fps 24 --jpeg-quality 80 --max-width 1920
 
 `--jpeg-quality` is the adaptive upper bound. Repeated same-setting pressure
 from display-ACK latency, viewer superseding or exhausted two-frame credit
-causes a multiplicative decrease; isolated slow ACKs are absorbed by a small
-hysteresis score. Recovery is additive (`+1`) only after at least three seconds
+causes a multiplicative decrease. A hysteresis score absorbs isolated slow
+ACKs. Once that score reaches the threshold, the controller can take two
+steps at once if two successive video frames at the same quality, source and
+geometry were each at least 4 KiB, held both credits and took at least
+350 ms to acknowledge.
+It can take three steps if both took at least 750 ms. This acceleration
+requires separate ACKs spaced at least 200 ms and at most three quarters
+of the shorter send-to-ACK time apart. This avoids treating tightly grouped
+ACKs or a long propagation gap between pairs as sustained congestion.
+Recovery is additive (`+1`) only after at least three seconds
 and an FPS-scaled run of healthy ACKs. `--jpeg-quality-floor` changes the
 default floor of 40; when the upper bound is below 40, the implicit floor
 follows that upper bound for backwards compatibility. Use
@@ -2171,9 +2179,12 @@ owned RGB storage; the host validates the current visual masks, byte order and
 row layout before using that path, while all other formats keep the generic
 pixel decoder. Capture and JPEG/network sending run as a two-stage pipeline
 with one queued latest frame. The host permits at most two frames beyond the
-latest one actually drawn by the viewer; while that credit is exhausted,
-redundant X11 readback is automatically reduced to a periodic 250–1000 ms
-refresh. An empty queue resumes the requested rate on its next tick.
+latest one actually drawn by the viewer. While waiting for credit the host
+can refresh the queued frame after one capture period, then after two more.
+Expensive readbacks lengthen these waits. After two replacements the host
+waits three capture periods (capped at one second) from publication between
+refreshes, checked on capture ticks. An empty queue resumes the requested
+rate on its next tick. Damage tracking can still skip unchanged frames.
 
 On JWM Wayland, desktop protocol v7 adds optional output change notifications.
 The compositor arms a notification after delivering an approved image. A
@@ -2253,10 +2264,10 @@ Adaptive quality attaches the exact encoder quality and a local setting epoch
 to each in-flight credit. Only ACKs for the current epoch affect its pressure
 score, and cumulative superseding counts only earlier frames from that same
 epoch; late ACKs from the previous quality therefore cannot cause a second
-decrease. Payload size remains telemetry and diagnostic context rather than a
-discrete quality threshold, avoiding oscillation when JPEG output crosses an
-arbitrary byte boundary. The ACK thread queues only bounded scalar feedback;
-the video sender alone updates and reads quality immediately before encoding,
+decrease. Payload size by itself never adds pressure. Frames below
+4 KiB are ineligible for the extra reduction steps because smaller updates
+offer little bandwidth to recover. The ACK thread queues bounded scalar feedback.
+The video sender alone updates and reads quality immediately before encoding,
 with encoding, logging and frame destruction outside the controller lock.
 
 ### Dirty-tile delta coding
@@ -2627,7 +2638,10 @@ check host consent and make sure at least one direction matches.
 When you copy text locally, `text queued to send` means the viewer has
 queued the text. Delivery can take longer on a slow link. Consecutive
 unsent text copies collapse to the latest value. In the other direction,
-`text ready to paste` confirms local X11 clipboard ownership.
+`text ready to paste` confirms local X11 clipboard ownership. If both
+people copy before either update arrives, the two machines can end up
+with different text. To synchronize again, copy the desired text once
+more on one side and wait for delivery before copying in reverse.
 
 **Your current viewer clipboard may be sent as soon as you connect.**
 Copy again on the host to share something copied there before connecting.
@@ -2844,11 +2858,16 @@ sorting it, so a huge folder cannot first allocate an unbounded child list.
 Exceeding the scan limit rejects the whole copy rather than sharing a truncated
 tree. This bounds enumeration work and retained entries, not filesystem I/O time.
 
-**Flow control.** Images and files travel in 128 KiB chunks. The receiver
-acknowledges a chunk only once it is written, and the sender keeps at most
-1 MiB unacknowledged across the whole session, so a slow disk throttles the
-sender, and a frame or an input batch never waits behind more than a megabyte
-of copied data. A peer that overruns that window ends the session.
+**Flow control.** By default each image or file transfer starts with 16 KiB
+chunks and a 32 KiB window. The sender times whole windows of acknowledged
+bytes against the first ACK, then adjusts the window between 16 KiB and
+1 MiB. Each chunk is at most half the window and at most 128 KiB. Starting
+small limits the data a new text copy must wait behind if you replace an
+image or file before it finishes. Bytes already sent over TCP still drain
+in order. The receiver acknowledges a chunk after writing it. Delayed ACKs
+for cancelled transfers release session credit without training the new
+transfer. The session limit remains 1 MiB of unacknowledged data. A peer
+that overruns this limit ends the session.
 
 **On connect,** if its outgoing direction is enabled, the viewer shares what is already on its clipboard — what you
 copied just before connecting is usually what you mean to paste — and the host
@@ -3123,7 +3142,9 @@ once, by a line that had long since scrolled away.
 
 For repeatable terminal/browser/Isaac Sim workloads and physical latency
 measurement, see [the workload baseline protocol](remote-workload-benchmark.md).
-Offline telemetry analysis does not certify physical input-to-display latency.
+For a local Xvfb comparison with controlled bandwidth and delay, see
+[weak-link measurements](remote-weak-link.zh-CN.md). Offline telemetry
+analysis does not certify physical input-to-display latency.
 
 `jwm-remote host --stats-json` replaces the five-second human statistics line
 with a JSON object on stderr (`type: "jwm_remote_host_stats"`, schema version 1).
@@ -3232,7 +3253,7 @@ includes the time to consume its event.
   kbit/s on the peer sending clipboard files or images. This sizes the records
   and cumulative acknowledgement window using 25 ms and 60 ms budgets.
   For example, `10000` selects 31,250-byte chunks and a 75,000-byte window.
-  Clear the variable to restore the 128 KiB chunks and 1 MiB window.
+  Clear the variable to restore automatic sizing for each transfer.
   Apply the setting separately on each sending endpoint.
 - Set `JWM_REMOTE_X11_REGIONS=1` on an X11 JPEG host to try regional XDamage
   readback. It applies to native-size overlay capture with the independent
@@ -3764,7 +3785,11 @@ postpone that send. Adjacent motion events still coalesce, but key, button,
 wheel and ReleaseAll edges keep their order, including across pass boundaries.
 When a write stalls, consecutive unsent batches containing just one absolute
 pointer position each collapse to the latest point for the same source and
-geometry epoch. Queue age still refers to the first pending move.
+geometry epoch. The input writer allows 30 ms of burst credit, then spaces
+a sustained run of lone absolute positions by 6 ms (about 167 Hz).
+A pending position stays replaceable until its deadline. Other queued
+work wakes the writer and bypasses the wait, preserving input order.
+Queue age still refers to the first pending move.
 Input is flushed before deferred Expose/resize rendering. If a new frame is
 ready, its draw absorbs that repaint instead of first drawing the old frame.
 Rendering still runs on the viewer's main thread, so a slow native draw can
@@ -3772,11 +3797,10 @@ still delay the next input pass; no claim of measured end-to-end mouse latency
 is made by the offline tests.
 
 Clipboard forwarding also yields to the viewer loop: at most sixteen queued
-clipboard records are written per pass — enough for a whole 1 MiB transfer
-window of chunks plus their control records. Remaining records stay in FIFO
-order; a budget yield is not a disconnect, and the clipboard worker wakes the
-loop for each record it queues, so the next pass follows at once. Worker
-closure is still reported once preceding records have been written,
+clipboard records are written per pass. Remaining records stay in FIFO
+order for the next pass. The worker wakes the loop when it queues data
+or control records. Worker closure is still reported once preceding
+records have been written,
 potentially on a later pass. On the host, each clipboard record takes the
 shared writer for exactly one record, so a frame can always go out between two
 chunks of a large copy.
@@ -3817,13 +3841,12 @@ per pass, so encoding/render work cannot indefinitely postpone input edges.
 The adaptive controller still requires at least four healthy same-epoch ACKs,
 a three-second observation span, low send-to-ACK RTT and no remaining pressure
 before increasing quality by one point. Its sample target now follows measured
-ACK cadence (bounded4..24) instead of assuming the configuredFPS still describes
-an idle link. Fast bursts retain the24-sample requirement; four healthy
-four-second keepalives can recover a point in about16seconds rather than96.
-Epoch changes reset that history; congestion thresholds and multiplicative
-quality reduction remain unchanged. These are controller/scheduling bounds,
-not measured two-machine LAN results. Actual latency, text clarity and bandwidth
-still require separate acceptance evidence.
+ACK cadence (bounded to 4–24). Fast bursts retain the 24-sample requirement.
+Four healthy four-second keepalives can recover a point in about 16 seconds.
+Epoch changes reset that history. Sustained congestion can accelerate
+quality reduction as described above. These are controller scheduling bounds.
+Actual latency, text clarity and bandwidth still require separate acceptance
+evidence.
 
 ## Remote Control Hub
 
