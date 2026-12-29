@@ -43,6 +43,7 @@ use wayland_client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use xbar_core::{
     BarEdge, BarPlacement, ControlScroll, ScrollDelta, ScrollPhase, ThemeMode, UserAction,
+    components::DockStep,
     config::BarConfig,
     edge_shell::{EdgeReveal, RevealMode, contains_pointer, panel_geometry, trigger_geometry},
     presentation::{NodeId, PointerAction},
@@ -127,6 +128,7 @@ impl NativeShell {
                         keyboard: None,
                         keyboard_panel: None,
                         keyboard_focus: None,
+                        keyboard_shift: false,
                         bound_output: None,
                         scale: scale.clamp(0.25, 8.0),
                         state: initial,
@@ -230,6 +232,8 @@ impl NativeShell {
                             dirty: true,
                             buffers: Vec::new(),
                             sensor_buffers: Vec::new(),
+                            sensor_size: None,
+                            input_regions: None,
                             buffer_pressure: false,
                         });
                     }
@@ -443,6 +447,9 @@ struct NativePanel {
     dirty: bool,
     buffers: Vec<Buffer>,
     sensor_buffers: Vec<Buffer>,
+    sensor_size: Option<(u32, u32)>,
+    // None until the first explicit region commit (default input is infinite).
+    input_regions: Option<[Option<BarPlacement>; 2]>,
     buffer_pressure: bool,
 }
 impl NativePanel {
@@ -510,6 +517,7 @@ struct Host {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_panel: Option<usize>,
     keyboard_focus: Option<Hit>,
+    keyboard_shift: bool,
     bound_output: Option<wl_output::WlOutput>,
     scale: f64,
     state: ShellState,
@@ -671,67 +679,78 @@ impl Host {
     fn update_input(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let shown = self.shown();
         let config = self.config();
-        for panel in &self.panels {
-            let region = self.compositor.wl_compositor().create_region(qh, ());
-            if shown && panel.presented {
-                let r = input_rect(
-                    self.state.output,
-                    panel.scene.placement,
-                    panel.scene.edge,
-                    self.scale,
-                );
-                region.add(r.x, r.y, r.width as i32, r.height as i32);
+        for panel in &mut self.panels {
+            let edge = panel.scene.edge;
+            let rect = |p| input_rect(self.state.output, p, edge, self.scale);
+            let mode = config.mode(edge);
+            let sensor_active = shown
+                && mode != RevealMode::Disabled
+                && (mode == RevealMode::Hover || !panel.scene.reveal.visible());
+            let regions = [
+                (shown && panel.presented).then(|| rect(panel.scene.placement)),
+                sensor_active.then(|| rect(panel.scene.sensor_rect)),
+            ];
+            for (i, layer) in [&panel.layer, &panel.sensor].into_iter().enumerate() {
+                if panel.input_regions.is_some_and(|old| old[i] == regions[i]) {
+                    continue;
+                }
+                let region = self.compositor.wl_compositor().create_region(qh, ());
+                if let Some(r) = regions[i] {
+                    region.add(r.x, r.y, r.width as i32, r.height as i32);
+                }
+                layer.wl_surface().set_input_region(Some(&region));
+                region.destroy();
+                layer.commit();
             }
-            panel.layer.wl_surface().set_input_region(Some(&region));
-            region.destroy();
-            let sensor = self.compositor.wl_compositor().create_region(qh, ());
-            if shown
-                && config.mode(panel.scene.edge) != RevealMode::Disabled
-                && (config.mode(panel.scene.edge) == RevealMode::Hover
-                    || !panel.scene.reveal.visible())
-            {
-                let r = input_rect(
-                    self.state.output,
-                    panel.scene.sensor_rect,
-                    panel.scene.edge,
-                    self.scale,
-                );
-                sensor.add(r.x, r.y, r.width as i32, r.height as i32);
-            }
-            panel.sensor.wl_surface().set_input_region(Some(&sensor));
-            sensor.destroy();
-            panel.layer.commit();
-            panel.sensor.commit();
+            panel.input_regions = Some(regions);
         }
         Ok(())
     }
     fn update(&mut self, state: ShellState, qh: &QueueHandle<Self>) -> Result<()> {
-        if self.state.snapshot.wm_session_id != state.snapshot.wm_session_id
-            || self.state.snapshot.wm_sequence != state.snapshot.wm_sequence
-        {
+        let new_session = self.state.snapshot.wm_session_id != state.snapshot.wm_session_id;
+        let new_generation = self.state.snapshot.wm_sequence != state.snapshot.wm_sequence;
+        if new_session || new_generation {
             self.set_preview(None);
             self.acknowledged = None;
             self.reported_shelf = None;
             self.reported_dock.clear();
             for panel in &mut self.panels {
-                panel.scene.pressed = None;
-                panel.pointer_down = false;
-                panel.scene.hovered = None;
+                // Projected task identities expire on a new generation.
+                // An unrelated minimize must not interrupt a level drag.
+                if new_session || panel.scene.edge == BarEdge::Bottom {
+                    panel.scene.pressed = None;
+                    panel.pointer_down = false;
+                    panel.scene.hovered = None;
+                }
             }
         }
         if state.visible == Some(false) {
             self.set_preview(None);
         }
-        if self.state.tokens != state.tokens
-            || self.state.font != state.font
-            || self.state.agents != state.agents
-        {
-            for panel in &mut self.panels {
-                panel.dirty = true;
+        let reconfigure = self.state.output != state.output
+            || self.state.visible != state.visible
+            || self.state.config != state.config;
+        let style_changed = self.state.tokens != state.tokens || self.state.font != state.font;
+        let tasks_changed = self.state.tasks != state.tasks;
+        let agents_changed = self.state.agents != state.agents;
+        for panel in &mut self.panels {
+            let edge = panel.scene.edge;
+            if style_changed && Panel::motion_ms(state.tokens) == 0 {
+                panel.scene.reveal.settle();
+            }
+            // A hidden panel draws the latest snapshot on its first frame.
+            // Still retire an outgoing surface when motion is disabled.
+            if panel.presented || panel.scene.reveal.presented() {
+                panel.dirty |= style_changed
+                    || (tasks_changed && edge == BarEdge::Bottom)
+                    || (agents_changed && edge.is_vertical())
+                    || Panel::snapshot_changed(edge, &self.state.snapshot, &state.snapshot);
             }
         }
         self.state = state;
-        self.configure_surfaces(qh)?;
+        if reconfigure {
+            self.configure_surfaces(qh)?;
+        }
         self.draw(qh)
     }
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -836,6 +855,12 @@ impl Host {
                 ctx.set_source_rgba(1.0, 1.0, 1.0, if dark { 0.22 } else { 0.72 });
                 ctx.set_line_width(1.0);
                 ctx.stroke()?;
+                let focus = self
+                    .keyboard_focus
+                    .as_ref()
+                    .filter(|_| keyboard_edge == Some(panel.scene.edge));
+                let unique_before = focus
+                    .is_some_and(|hit| unique_keyboard_target(&panel.scene.hits, hit).is_some());
                 panel.scene.hits.clear();
                 let mut painter = Painter {
                     ctx: &ctx,
@@ -860,11 +885,15 @@ impl Host {
                 } else {
                     painter.draw(x, y, w, h)?;
                 }
-                let focused = self.keyboard_focus.as_ref().filter(|focus| {
-                    keyboard_edge == Some(painter.panel.edge)
-                        && painter.panel.hits.iter().any(|hit| hit.same_control(focus))
+                let focused = focus.and_then(|focus| {
+                    let hits = &painter.panel.hits;
+                    if unique_before && let Some(hit) = unique_keyboard_target(hits, focus) {
+                        return Some(hit);
+                    }
+                    hits.iter().find(|hit| hit.same_control(focus))
                 });
                 if let Some(hit) = focused {
+                    self.keyboard_focus = Some(hit.clone());
                     let [fx, fy, fw, fh] = hit.rect;
                     rounded(
                         &ctx,
@@ -912,7 +941,11 @@ impl Host {
             panel.presented = presented;
             if panel.sensor_configured {
                 let (sw, sh) = surface_extent(output, panel.scene.sensor_rect, panel.scene.edge);
-                if let Some(index) = reusable_buffer(pool, &mut panel.sensor_buffers, sw, sh)? {
+                // A transparent sensor keeps its committed content until resized.
+                // Updating the painted panel does not require another SHM upload.
+                if panel.sensor_size != Some((sw, sh))
+                    && let Some(index) = reusable_buffer(pool, &mut panel.sensor_buffers, sw, sh)?
+                {
                     let buffer = &panel.sensor_buffers[index];
                     if let Some(canvas) = pool.canvas(buffer) {
                         canvas.fill(0);
@@ -922,6 +955,7 @@ impl Host {
                             .wl_surface()
                             .damage_buffer(0, 0, sw as i32, sh as i32);
                         panel.sensor.commit();
+                        panel.sensor_size = Some((sw, sh));
                     }
                 }
             }
@@ -1207,21 +1241,37 @@ impl Host {
             panel.dirty = true;
         }
         self.keyboard_focus = None;
+        self.keyboard_shift = false;
+    }
+
+    fn browse_tasks(&mut self, index: usize, step: DockStep) {
+        let count = self.state.tasks.as_ref().map_or(0, Vec::len);
+        let panel = &mut self.panels[index];
+        if !panel.scene.browse_tasks(count, step) {
+            return;
+        }
+        panel.dirty = true;
+        let leave = panel.scene.dock.reset();
+        self.set_preview(None);
+        if let Some(action) = leave {
+            self.send(action);
+        }
     }
 
     fn keyboard_key(&mut self, key: u32) {
         let Some(index) = self.keyboard_panel else {
             return;
         };
-        if key == 1 {
+        if key == evdev::ESC {
             self.leave_keyboard(true);
             return;
-        } // Esc
-        let hits = &self.panels[index].scene.hits;
+        }
+        let scene = &self.panels[index].scene;
+        let hits = &scene.hits;
         let Some(step) = self
             .keyboard_focus
             .as_ref()
-            .and_then(|focus| keyboard_step(hits, focus, key))
+            .and_then(|focus| keyboard_step(hits, focus, key, scene.edge, self.keyboard_shift))
         else {
             // A disappearing/replaced control must never activate its successor.
             self.leave_keyboard(false);
@@ -1242,22 +1292,12 @@ impl Host {
                         !self.panels[index].scene.agents_expanded;
                     self.panels[index].dirty = true;
                 }
-                Action::CycleTasks => {
-                    self.panels[index].scene.task_offset += 1;
-                    self.panels[index].dirty = true;
-                }
+                Action::CycleTasks => self.browse_tasks(index, DockStep::Page),
                 action => {
                     self.leave_keyboard(false);
                     self.send(action);
                 }
             },
-        }
-    }
-
-    fn slider(&self, hit: &Hit, y: f64) {
-        if let Some((audio, top, height)) = hit.slider {
-            let percent = ((1.0 - (y - top) / height).clamp(0.0, 1.0) * 100.0).round() as i32;
-            self.send(Action::Level { audio, percent });
         }
     }
 
@@ -1348,11 +1388,12 @@ impl Host {
                 }
                 panel.pointer_position = Some(position);
                 let preview = panel.update_hover(now);
-                let hovered = panel.scene.hovered.and_then(|i| panel.scene.hits.get(i));
+                let hovered = panel.scene.scroll_hit(x, y, self.state.tokens);
                 self.scroll
                     .hover(hovered.and_then(scroll_target), panel.scene.edge, now);
-                if let Some(hit) = panel.scene.pressed.clone() {
-                    self.slider(&hit, y);
+                if let Some(action) = panel.scene.drag_level(y, false) {
+                    panel.dirty = true;
+                    self.send(action);
                 }
                 if let Some(preview) = preview {
                     self.set_preview(preview);
@@ -1376,11 +1417,11 @@ impl Host {
                     .iter()
                     .find(|hit| hit.contains(x, y))
                     .cloned();
-                panel.scene.pressed = hit.clone();
+                panel.scene.pressed = hit;
                 panel.scene.dock.pointer(None, now);
                 panel.dirty = true;
-                if let Some(hit) = hit {
-                    self.slider(&hit, y);
+                if let Some(action) = panel.scene.drag_level(y, true) {
+                    self.send(action);
                 }
             }
             PointerEventKind::Release { button, .. } if !sensor => {
@@ -1397,6 +1438,12 @@ impl Host {
                 ) {
                     self.clear_panel_hover(index, now);
                 }
+                if interactive
+                    && button == 0x110
+                    && let Some(action) = self.panels[index].scene.drag_level(y, false)
+                {
+                    self.send(action);
+                }
                 let panel = &mut self.panels[index];
                 let hit = if button == 0x110 {
                     panel.pointer_down = false;
@@ -1405,29 +1452,30 @@ impl Host {
                 } else {
                     None
                 };
-                if interactive && let Some(hit) = hit {
-                    if hit.slider.is_some() {
-                        self.slider(&hit, y);
-                    } else if panel.pointer_inside && hit.contains(x, y) {
-                        if hit.action == Action::KeyboardMode {
-                            self.enter_keyboard(index);
-                        } else if hit.action == Action::HidePanel {
-                            self.leave_keyboard(false);
-                            let panel = &mut self.panels[index];
-                            panel.scene.reveal.dismiss();
-                            panel.scene.hovered = None;
-                            if panel.scene.edge == BarEdge::Bottom {
-                                self.set_preview(None);
-                                self.withdraw_geometry();
-                            }
-                        } else if hit.action == Action::ToggleAgents {
-                            self.panels[index].scene.agents_expanded =
-                                !self.panels[index].scene.agents_expanded;
-                        } else if hit.action == Action::CycleTasks {
-                            self.panels[index].scene.task_offset += 1;
-                        } else {
-                            self.send(hit.action);
+                if interactive
+                    && let Some(hit) = hit
+                    && hit.slider.is_none()
+                    && panel.pointer_inside
+                    && hit.contains(x, y)
+                {
+                    if hit.action == Action::KeyboardMode {
+                        self.enter_keyboard(index);
+                    } else if hit.action == Action::HidePanel {
+                        self.leave_keyboard(false);
+                        let panel = &mut self.panels[index];
+                        panel.scene.reveal.dismiss();
+                        panel.scene.hovered = None;
+                        if panel.scene.edge == BarEdge::Bottom {
+                            self.set_preview(None);
+                            self.withdraw_geometry();
                         }
+                    } else if hit.action == Action::ToggleAgents {
+                        self.panels[index].scene.agents_expanded =
+                            !self.panels[index].scene.agents_expanded;
+                    } else if hit.action == Action::CycleTasks {
+                        self.browse_tasks(index, DockStep::Page);
+                    } else {
+                        self.send(hit.action);
                     }
                 }
                 let panel = &mut self.panels[index];
@@ -1437,17 +1485,27 @@ impl Host {
             }
             PointerEventKind::Axis { .. } if !sensor && interactive => {
                 let scene = &self.panels[index].scene;
-                let hit = scene.hits.iter().find(|hit| hit.contains(x, y));
+                let hit = scene.scroll_hit(x, y, self.state.tokens);
                 if let Some(step) = scroll_step(
                     &mut self.scroll,
                     scene.edge,
                     hit.and_then(scroll_target),
                     &event.kind,
                     now,
-                ) && let Some(action) =
-                    hit.and_then(|hit| hit.scroll_action(&self.state.snapshot, step))
+                ) && let Some(hit) = hit
                 {
-                    self.send(Action::Model(action));
+                    if hit.browses_dock() {
+                        self.browse_tasks(
+                            index,
+                            if step > 0 {
+                                DockStep::Previous
+                            } else {
+                                DockStep::Next
+                            },
+                        );
+                    } else if let Some(action) = hit.scroll_action(&self.state.snapshot, step) {
+                        self.send(Action::Model(action));
+                    }
                 }
             }
             _ => {}
@@ -1464,40 +1522,72 @@ enum KeyboardStep {
     Ignore,
 }
 
+// Smithay sends Linux input-event-codes.h values (XKB keycode minus 8).
+mod evdev {
+    pub const ESC: u32 = 1;
+    pub const TAB: u32 = 15;
+    pub const ENTER: u32 = 28;
+    pub const SPACE: u32 = 57;
+    pub const KP_ENTER: u32 = 96;
+    pub const HOME: u32 = 102;
+    pub const UP: u32 = 103;
+    pub const LEFT: u32 = 105;
+    pub const RIGHT: u32 = 106;
+    pub const END: u32 = 107;
+    pub const DOWN: u32 = 108;
+}
+
+/// Across a layout change, only move focus when its role and action are
+/// unambiguous in both frames. Pointer presses still require the same bounds.
+fn unique_keyboard_target<'a>(hits: &'a [Hit], focus: &Hit) -> Option<&'a Hit> {
+    let mut matching = hits.iter().filter(|hit| {
+        hit.action == focus.action && hit.slider.map(|s| s.0) == focus.slider.map(|s| s.0)
+    });
+    let hit = matching.next()?;
+    (hit.enabled && matching.next().is_none()).then_some(hit)
+}
+
 /// Keep the unfiltered paint order. Sliders and their icon buttons can share
 /// an action, as can several launchers, so the action alone cannot own focus.
-fn keyboard_step(hits: &[Hit], focus: &Hit, key: u32) -> Option<KeyboardStep> {
+fn keyboard_step(
+    hits: &[Hit],
+    focus: &Hit,
+    key: u32,
+    edge: BarEdge,
+    shift: bool,
+) -> Option<KeyboardStep> {
+    use evdev::*;
     let current = hits.iter().position(|hit| hit.same_control(focus))?;
     Some(match (key, focus.slider) {
-        (15 | 103 | 108, _) => {
-            // Tab / Up / Down
-            let next = (1..=hits.len())
-                .map(|offset| {
-                    let step = if key == 103 {
-                        hits.len() - offset
-                    } else {
-                        offset
-                    };
-                    (current + step) % hits.len()
-                })
-                .find(|&index| hits[index].enabled)?;
-            KeyboardStep::Focus(next)
-        }
-        (105 | 106, Some((audio, ..))) => {
-            let step = if key == 105 { -5 } else { 5 };
+        (HOME, _) => KeyboardStep::Focus(hits.iter().position(|hit| hit.enabled)?),
+        (END, _) => KeyboardStep::Focus(hits.iter().rposition(|hit| hit.enabled)?),
+        (LEFT | RIGHT, Some((audio, ..))) => {
+            let amount = if shift { 1 } else { 5 };
+            let step = if key == LEFT { -amount } else { amount };
             KeyboardStep::Adjust(if audio {
                 UserAction::AdjustVolume(step)
             } else {
                 UserAction::AdjustBrightness(step)
             })
         }
-        // Enter on a track must not activate its icon (e.g. mute).
-        (28, None) => KeyboardStep::Activate(focus.action.clone()),
+        (LEFT | RIGHT, _) if edge.is_vertical() => KeyboardStep::Ignore,
+        (TAB | UP | DOWN | LEFT | RIGHT, _) => {
+            let reverse = key == UP || key == LEFT || (key == TAB && shift);
+            let next = (1..=hits.len())
+                .map(|n| (current + if reverse { hits.len() - n } else { n }) % hits.len())
+                .find(|&index| hits[index].enabled)?;
+            KeyboardStep::Focus(next)
+        }
+        // Activating a track must not trigger its icon (e.g. mute).
+        (ENTER | KP_ENTER | SPACE, None) => KeyboardStep::Activate(focus.action.clone()),
         _ => KeyboardStep::Ignore,
     })
 }
 
 fn scroll_target(hit: &Hit) -> Option<NodeId> {
+    if hit.browses_dock() {
+        return Some(NodeId::DockShelf);
+    }
     match (hit.slider, &hit.action) {
         (Some((true, ..)), _) => Some(NodeId::Audio),
         (Some((false, ..)), _) => Some(NodeId::Brightness),
@@ -1785,20 +1875,43 @@ impl SeatHandler for Host {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Host {
     fn event(
         state: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        let Some(index) = state.keyboard_panel else {
+            return;
+        };
+        if state.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         match event {
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                ..
+            } => {
+                // Smithay sends the XKB core modifier mask after Enter too.
+                // This covers held and sticky Shift without replaying keys.
+                const SHIFT_MASK: u32 = 1;
+                state.keyboard_shift =
+                    (mods_depressed | mods_latched | mods_locked) & SHIFT_MASK != 0;
+                return;
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => state.keyboard_key(key),
-            wl_keyboard::Event::Leave { .. } => state.leave_keyboard(false),
-            _ => {} // Key releases/keymap/modifiers are consumed, never forwarded/injected.
+            wl_keyboard::Event::Leave { surface, .. }
+                if state.panels[index].layer.wl_surface() == &surface =>
+            {
+                state.leave_keyboard(false)
+            }
+            _ => return, // Releases and held keys on Enter never activate buttons.
         }
         if let Err(error) = state.update_input(qh).and_then(|_| state.draw(qh)) {
             state.error = Some(error.to_string());
@@ -1863,15 +1976,18 @@ impl ProvidesRegistryState for Host {
 mod tests {
     use super::*;
 
-    #[test]
-    fn duplicate_actions_and_disabled_buttons_do_not_trap_keyboard_focus() {
-        let button = |y, action| Hit {
+    fn button(y: f64, action: Action) -> Hit {
+        Hit {
             rect: [10., y, 40., 32.],
             action,
             slider: None,
             enabled: true,
             slider_value: None,
-        };
+        }
+    }
+
+    #[test]
+    fn duplicate_actions_and_disabled_buttons_do_not_trap_keyboard_focus() {
         let mute = Action::Model(UserAction::ToggleMute);
         let hub = Action::Model(UserAction::OpenShellHub(xbar_core::ShellRoute::Hub));
         let mut hits = [
@@ -1887,47 +2003,101 @@ mod tests {
         hits[1].slider = Some((true, 40., 32.));
         hits[3].slider = Some((false, 120., 32.));
         hits[4].enabled = false;
+        let step =
+            |hits: &[Hit], focus: &Hit, key| keyboard_step(hits, focus, key, BarEdge::Right, false);
         for (from, to) in [(0, 1), (1, 2), (2, 3), (3, 5), (5, 6), (6, 7), (7, 0)] {
             for key in [15, 108] {
-                assert_eq!(
-                    keyboard_step(&hits, &hits[from], key),
-                    Some(KeyboardStep::Focus(to))
-                );
+                assert_eq!(step(&hits, &hits[from], key), Some(KeyboardStep::Focus(to)));
             }
+            assert_eq!(step(&hits, &hits[to], 103), Some(KeyboardStep::Focus(from)));
             assert_eq!(
-                keyboard_step(&hits, &hits[to], 103),
+                keyboard_step(&hits, &hits[to], 15, BarEdge::Right, true),
                 Some(KeyboardStep::Focus(from))
             );
         }
         assert_eq!(
-            keyboard_step(&hits, &hits[0], 28),
+            step(&hits, &hits[0], 28),
             Some(KeyboardStep::Activate(mute))
         );
+        assert_eq!(step(&hits, &hits[0], 106), Some(KeyboardStep::Ignore));
+        assert_eq!(step(&hits, &hits[1], 28), Some(KeyboardStep::Ignore));
         assert_eq!(
-            keyboard_step(&hits, &hits[0], 106),
-            Some(KeyboardStep::Ignore)
-        );
-        assert_eq!(
-            keyboard_step(&hits, &hits[1], 28),
-            Some(KeyboardStep::Ignore)
-        );
-        assert_eq!(
-            keyboard_step(&hits, &hits[3], 105),
+            step(&hits, &hits[3], 105),
             Some(KeyboardStep::Adjust(UserAction::AdjustBrightness(-5)))
         );
         let focus = hits[1].clone();
         hits[1].slider_value = Some(xbar_core::Percent::from_whole(55).unwrap());
         assert_eq!(
-            keyboard_step(&hits, &focus, 106),
+            step(&hits, &focus, 106),
             Some(KeyboardStep::Adjust(UserAction::AdjustVolume(5)))
         );
         hits[1].enabled = false;
-        assert_eq!(keyboard_step(&hits, &focus, 106), None);
+        assert_eq!(step(&hits, &focus, 106), None);
         let focus = hits[5].clone();
         hits[5].rect[1] += 2.;
-        assert_eq!(keyboard_step(&hits, &focus, 28), None);
+        assert_eq!(step(&hits, &focus, 28), None);
         hits[5] = button(200., Action::Files);
-        assert_eq!(keyboard_step(&hits, &focus, 28), None);
+        assert_eq!(step(&hits, &focus, 28), None);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_follow_the_visible_dock_and_skip_disabled_endpoints() {
+        let mut hits = [
+            button(0., Action::MediaPrevious),
+            button(40., Action::MediaOpen),
+            button(80., Action::MediaNext),
+            button(120., Action::HidePanel),
+            button(160., Action::KeyboardMode),
+            button(200., Action::MediaPrevious),
+        ];
+        for index in [0, 2, 5] {
+            hits[index].enabled = false;
+        }
+        let step = |index: usize, key, shift| {
+            keyboard_step(&hits, &hits[index], key, BarEdge::Bottom, shift).unwrap()
+        };
+        assert_eq!(step(3, 102, false), KeyboardStep::Focus(1)); // Home
+        assert_eq!(step(1, 107, false), KeyboardStep::Focus(4)); // End
+        assert_eq!(step(3, 105, false), KeyboardStep::Focus(1)); // Left
+        assert_eq!(step(1, 106, false), KeyboardStep::Focus(3)); // Right
+        assert_eq!(step(1, 105, false), KeyboardStep::Focus(4));
+        assert_eq!(step(4, 106, false), KeyboardStep::Focus(1));
+        for key in [57, 96] {
+            assert_eq!(
+                step(3, key, false),
+                KeyboardStep::Activate(Action::HidePanel)
+            );
+        }
+    }
+
+    #[test]
+    fn focus_survives_slider_reflow_but_never_jumps_to_its_icon_or_replacement() {
+        let mute = Action::Model(UserAction::ToggleMute);
+        let mut old = button(40., mute.clone());
+        old.slider = Some((true, 40., 32.));
+        let mut hits = [button(0., mute.clone()), button(45., mute)];
+        hits[1].slider = Some((true, 45., 32.));
+        let renewed = unique_keyboard_target(&hits, &old).unwrap();
+        assert_eq!(renewed, &hits[1]);
+        assert!(!old.same_control(renewed));
+        for (key, delta) in [(105, -1), (106, 1)] {
+            assert_eq!(
+                keyboard_step(&hits, renewed, key, BarEdge::Right, true),
+                Some(KeyboardStep::Adjust(UserAction::AdjustVolume(delta)))
+            );
+        }
+        for key in [57, 96] {
+            assert_eq!(
+                keyboard_step(&hits, renewed, key, BarEdge::Right, false),
+                Some(KeyboardStep::Ignore)
+            );
+        }
+        hits[1].enabled = false;
+        assert!(unique_keyboard_target(&hits, &old).is_none());
+        hits[1].enabled = true;
+        hits[1].slider = None;
+        assert!(unique_keyboard_target(&hits, &old).is_none());
+        assert!(unique_keyboard_target(&hits, &hits[0]).is_none());
     }
 
     #[test]

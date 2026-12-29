@@ -28,6 +28,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+use xbar_core::components::DockStep;
 use xbar_core::config::BarConfig;
 use xbar_core::edge_shell::{
     EdgeReveal, EdgeShellConfig, RevealMode, panel_geometry, trigger_geometry,
@@ -330,6 +331,17 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
+    pub(crate) fn is_task(&self) -> bool {
+        matches!(
+            self.action,
+            Action::FocusWindow { .. } | Action::Model(UserAction::RestoreWindow { .. })
+        )
+    }
+
+    pub(crate) fn browses_dock(&self) -> bool {
+        self.enabled && (self.is_task() || self.action == Action::CycleTasks)
+    }
+
     /// Several controls open the same page. Keep the physical target and
     /// slider identity, but let provider readings change during a gesture.
     pub(crate) fn same_control(&self, other: &Self) -> bool {
@@ -467,6 +479,89 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    /// Keep the reading under the pointer while providers catch up. Stop
+    /// previewing on release, cancellation, or a change in the hit map.
+    pub(crate) fn drag_level(&mut self, y: f64, initial: bool) -> Option<Action> {
+        let hit = self.pressed.as_mut()?;
+        let (audio, top, height) = hit.slider?;
+        if !hit.enabled || height <= 0.0 || !y.is_finite() {
+            return None;
+        }
+        let percent = ((1.0 - (y - top) / height).clamp(0.0, 1.0) * 100.0).round() as u8;
+        let value = xbar_core::Percent::from_whole(percent).ok()?;
+        if !initial && hit.slider_value == Some(value) {
+            return None;
+        }
+        hit.slider_value = Some(value);
+        Some(Action::Level {
+            audio,
+            percent: i32::from(percent),
+        })
+    }
+
+    pub(crate) fn scroll_hit(
+        &self,
+        x: f64,
+        y: f64,
+        tokens: Option<SemanticTokens>,
+    ) -> Option<&Hit> {
+        if self.edge == BarEdge::Right {
+            let density = tokens
+                .map_or(1.0, |t| f64::from(t.density))
+                .clamp(0.8, 1.25);
+            if let Some(level) = self.hits.iter().find(|hit| {
+                let [left, top, width, height] = hit.rect;
+                hit.slider.is_some()
+                    && hit.enabled
+                    && x >= left
+                    && x < left + width
+                    && y >= top - painter::LEVEL_TOP * density
+                    && y < top + height + painter::LEVEL_FOOT * density
+            }) {
+                return Some(level);
+            }
+        }
+        self.hits.iter().find(|hit| hit.contains(x, y))
+    }
+
+    pub(crate) fn browse_tasks(&mut self, count: usize, step: DockStep) -> bool {
+        if self.edge != BarEdge::Bottom
+            || self.pressed.is_some()
+            || !self.hits.iter().any(|h| h.action == Action::CycleTasks)
+        {
+            return false;
+        }
+        let visible = self.hits.iter().filter(|h| h.is_task()).count();
+        let next = step.offset(self.task_offset, visible, count);
+        if next == self.task_offset {
+            return false;
+        }
+        self.task_offset = next;
+        true
+    }
+
+    /// Keep the invalidation keys next to the shared scene. Clock, CPU and
+    /// network ticks belong to the header and do not change any sidebar.
+    pub(crate) fn snapshot_changed(edge: BarEdge, old: &BarSnapshot, new: &BarSnapshot) -> bool {
+        if old.theme != new.theme
+            || old.monitor != new.monitor
+            || old.wm_session_id != new.wm_session_id
+        {
+            return true;
+        }
+        match edge {
+            BarEdge::Left => old.tags != new.tags || old.active_tag != new.active_tag,
+            BarEdge::Right => old.audio != new.audio || old.brightness != new.brightness,
+            BarEdge::Bottom => {
+                old.wm_sequence != new.wm_sequence
+                    || old.minimized_windows != new.minimized_windows
+                    || old.client_name != new.client_name
+                    || old.media != new.media
+            }
+            BarEdge::Top => true,
+        }
+    }
+
     pub(crate) fn motion_ms(tokens: Option<SemanticTokens>) -> u32 {
         // Keep the old immediate reveal until the user's motion preference
         // arrives. Standalone themes deliberately opt out of this feed.
@@ -963,14 +1058,12 @@ impl Host {
         if let Some(font) = font {
             self.font = font;
         }
-        let changed = self.snapshot.as_ref() != Some(&snapshot)
-            || self.tokens != tokens
-            || font_changed
-            || self.agents != agents;
+        let style_changed = self.tokens != tokens || font_changed;
+        let agents_changed = self.agents != agents;
+        let previous = self.snapshot.replace(snapshot);
         self.agents = agents;
         self.tokens = tokens;
         self.output = output;
-        self.snapshot = Some(snapshot);
         if !self.shown || self.config.mode(BarEdge::Bottom) == RevealMode::Disabled {
             self.withdraw_dock();
             self.set_preview(None);
@@ -1068,7 +1161,17 @@ impl Host {
                 self.panels[index].reveal.settle();
             }
             self.place(index)?;
-            if changed || moved || tasks_changed || config_changed || was_shown != self.shown {
+            let edge = self.panels[index].edge;
+            if style_changed
+                || moved
+                || config_changed
+                || was_shown != self.shown
+                || (tasks_changed && edge == BarEdge::Bottom)
+                || (agents_changed && edge.is_vertical())
+                || previous.as_ref().is_none_or(|old| {
+                    Panel::snapshot_changed(edge, old, self.snapshot.as_ref().unwrap())
+                })
+            {
                 self.paint(index)?;
             }
         }
@@ -1371,6 +1474,17 @@ impl Host {
         changed
     }
 
+    fn browse_tasks(&mut self, index: usize, step: DockStep) -> Result<()> {
+        if self.panels[index].browse_tasks(self.tasks.len(), step) {
+            self.set_preview(None);
+            if let Some(action) = self.panels[index].dock.reset() {
+                self.send(action);
+            }
+            self.paint(index)?;
+        }
+        Ok(())
+    }
+
     fn tick_dock(&mut self, now: Instant) -> Result<()> {
         let Some(index) = self.panels.iter().position(|p| p.edge == BarEdge::Bottom) else {
             return Ok(());
@@ -1526,12 +1640,13 @@ impl Host {
                         continue;
                     }
                     self.pointer = Some((window, e.event_x, e.event_y));
-                    let panel = &self.panels[index];
-                    if let Some(hit) = panel.pressed.as_ref().filter(|hit| hit.slider.is_some()) {
-                        let (_, y) = panel.local(e.event_x, e.event_y);
-                        self.activate_slider(hit, y);
+                    let (_, y) = panel.local(e.event_x, e.event_y);
+                    let level = panel.drag_level(y, false);
+                    let changed = level.is_some();
+                    if let Some(action) = level {
+                        self.send(action);
                     }
-                    if self.update_hover(index, now) {
+                    if self.update_hover(index, now) || changed {
                         self.paint(index)?;
                     }
                 }
@@ -1547,30 +1662,42 @@ impl Host {
                         .find(|hit| hit.contains(x, y))
                         .cloned();
                     if e.detail == 1 {
-                        self.panels[index].pressed = hit.clone();
-                        if self.panels[index].edge == BarEdge::Bottom {
-                            self.panels[index].dock.pointer(None, now);
+                        let panel = &mut self.panels[index];
+                        panel.pressed = hit;
+                        if panel.edge == BarEdge::Bottom {
+                            panel.dock.pointer(None, now);
                         }
-                        if hit.is_some() {
+                        if let Some(action) = panel.drag_level(y, true) {
+                            self.send(action);
+                        }
+                        if self.panels[index].pressed.is_some() {
                             self.paint(index)?;
                         }
-                        if let Some(hit) = hit
-                            && hit.slider.is_some()
-                        {
-                            self.activate_slider(&hit, y);
-                        }
-                    } else if let Some(hit) = hit
-                        && matches!(e.detail, 4 | 5)
-                        && let Some(snapshot) = self.snapshot.as_ref()
-                        && let Some(action) =
-                            hit.scroll_action(snapshot, if e.detail == 4 { 5 } else { -5 })
+                    } else if matches!(e.detail, 4..=7)
+                        && let Some(hit) = panel.scroll_hit(x, y, self.tokens)
                     {
-                        self.send(Action::Model(action));
+                        if hit.browses_dock() {
+                            let step = if matches!(e.detail, 4 | 6) {
+                                DockStep::Previous
+                            } else {
+                                DockStep::Next
+                            };
+                            self.browse_tasks(index, step)?;
+                        } else if matches!(e.detail, 4 | 5)
+                            && let Some(snapshot) = self.snapshot.as_ref()
+                            && let Some(action) =
+                                hit.scroll_action(snapshot, if e.detail == 4 { 5 } else { -5 })
+                        {
+                            self.send(Action::Model(action));
+                        }
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
-                    let pressed = self.panels[index].pressed.take();
                     let (x, y) = self.panels[index].local(e.event_x, e.event_y);
+                    if let Some(action) = self.panels[index].drag_level(y, false) {
+                        self.send(action);
+                    }
+                    let pressed = self.panels[index].pressed.take();
                     if pressed.is_some() {
                         self.paint(index)?;
                     }
@@ -1598,9 +1725,7 @@ impl Host {
                                 !self.panels[index].agents_expanded;
                             self.paint(index)?;
                         } else if pressed.action == Action::CycleTasks {
-                            self.panels[index].task_offset =
-                                (self.panels[index].task_offset + 1) % self.tasks.len().max(1);
-                            self.paint(index)?;
+                            self.browse_tasks(index, DockStep::Page)?;
                         } else {
                             self.send(pressed.action);
                         }
@@ -1713,30 +1838,6 @@ impl Host {
             action
         };
         (self.handler)(action);
-    }
-
-    fn activate_slider(&self, hit: &Hit, y: f64) {
-        let Some((audio, top, height)) = hit.slider else {
-            return;
-        };
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return;
-        };
-        let current = if audio {
-            snapshot.audio.volume_percent
-        } else {
-            snapshot.brightness.percent
-        };
-        let Some(current) = current else {
-            return;
-        };
-        let target = ((1.0 - (y - top) / height).clamp(0.0, 1.0) * 100.0).round() as i32;
-        if audio || target != i32::from(current.rounded()) {
-            self.send(Action::Level {
-                audio,
-                percent: target,
-            });
-        }
     }
 
     /// Atomically present a complete frame. Server-side copy clipping keeps
@@ -2135,6 +2236,33 @@ pub fn inspect_controls_with_keyboard(
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+
+    #[test]
+    fn sidebar_updates_follow_only_their_visible_dependencies() {
+        use BarEdge::{Bottom, Left, Right};
+        let old = xbar_core::BarModel::default().snapshot();
+        let changed = |new: &BarSnapshot| {
+            [Left, Right, Bottom].map(|edge| Panel::snapshot_changed(edge, &old, new))
+        };
+        let mut new = old.clone();
+        new.time.push('1');
+        assert_eq!(changed(&new), [false; 3]);
+        new.tags[0].urgent = !old.tags[0].urgent;
+        assert_eq!(changed(&new), [true, false, false]);
+        new = old.clone();
+        new.audio.muted = !old.audio.muted;
+        assert_eq!(changed(&new), [false, true, false]);
+        new = old.clone();
+        new.wm_sequence = Some(old.wm_sequence.unwrap_or_default() + 1);
+        assert_eq!(changed(&new), [false, false, true]);
+        new = old.clone();
+        new.theme = if old.theme == xbar_core::ThemeMode::Dark {
+            xbar_core::ThemeMode::Light
+        } else {
+            xbar_core::ThemeMode::Dark
+        };
+        assert_eq!(changed(&new), [true; 3]);
+    }
 
     #[test]
     fn retired_epoch_ack_cannot_block_fresh_owner_and_preview_flag_is_respected() {

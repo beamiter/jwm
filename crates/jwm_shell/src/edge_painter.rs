@@ -4,6 +4,10 @@ use cairo::{Context, LinearGradient};
 use xbar_core::components::{DockIndicator, DockTaskLayout, Interaction};
 use xbar_core::model::{BarSnapshot, ShellRoute, UserAction};
 use xbar_core::shell_palette::{Color, ShellPalette};
+// The full level card scrolls. Only the track accepts absolute clicks.
+pub(super) const LEVEL_TOP: f64 = 35.0;
+pub(super) const LEVEL_FOOT: f64 = 23.0;
+
 thread_local! {
     static DRAW_DENSITY: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
     static INHERITED_FONT: std::cell::RefCell<(String,f64,String)> = std::cell::RefCell::new(("Sans".into(),1.0,"Sans 11".into()));
@@ -349,52 +353,92 @@ impl Painter<'_> {
             nav.index,
         );
         let size = layout.size;
-        let bx = x + (w - size) / 2.0;
-        let pitch = size + Layout::GAP;
+        let row = layout.row_height;
+        let gap = layout.gap;
         let mut cy = y + Layout::INSET;
         for (label, action) in shortcuts.into_iter().take(layout.shortcuts) {
-            self.button([bx, cy, size, size], label, action, false)?;
-            cy += pitch;
+            self.button([x + (w - size) / 2.0, cy, size, size], label, action, false)?;
+            cy += size + gap;
         }
+
+        // Wider pills distinguish the session and workspace groups from
+        // application icons and leave room for counts and two-digit labels.
+        let width = (w - 8.0).min(50.0);
+        let bx = x + (w - width) / 2.0;
+        let center = x + w / 2.0;
+        let palette = self.palette();
+        let warning = self.tokens.unwrap_or_else(|| palette.tokens()).warning;
+        let ctx = self.ctx;
+        let diamond = |cx: f64, cy: f64, ink| -> Result<()> {
+            ctx.new_path();
+            ctx.move_to(cx, cy - 3.0);
+            ctx.line_to(cx + 3.0, cy);
+            ctx.line_to(cx, cy + 3.0);
+            ctx.line_to(cx - 3.0, cy);
+            ctx.close_path();
+            color(ctx, warning);
+            ctx.fill_preserve()?;
+            color(ctx, ink);
+            ctx.set_line_width(1.0);
+            ctx.stroke()?;
+            Ok(())
+        };
         if layout.agents
             && let Some(summary) = self.agents
         {
-            self.button(
-                [bx, cy, size, size],
-                "agents",
-                Action::ToggleAgents,
-                self.panel.agents_expanded,
-            )?;
-            color(
-                self.ctx,
-                self.palette()
-                    .button(self.panel.agents_expanded, Interaction::Rest)
-                    .ink,
-            );
-            let label = if summary.available {
-                format!("{}/{}", summary.running, summary.waiting)
+            let expanded = self.panel.agents_expanded;
+            self.button([bx, cy, width, size], "", Action::ToggleAgents, expanded)?;
+            let ink = palette.button(expanded, Interaction::Rest).ink;
+            color(ctx, ink);
+            symbol(ctx, "agents", [bx, cy - 2.0, width, size])?;
+            // Keep disclosure, provider status and counts in separate slots.
+            // The button stays put as sessions update or the picker opens.
+            if width >= 40.0 {
+                let tip = if expanded { -1.5 } else { 1.5 };
+                let ax = bx + width - 8.0;
+                let ay = cy + size * 0.36;
+                ctx.move_to(ax - 2.5, ay - tip);
+                ctx.line_to(ax, ay + tip);
+                ctx.line_to(ax + 2.5, ay - tip);
+                ctx.set_line_width(1.4);
+                ctx.stroke()?;
+                if summary.available && summary.unknown > 0 {
+                    text(ctx, "?", [bx + 2.0, ay - 6.0, 12.0, 12.0], 10.0, true)?;
+                } else if summary.available && summary.waiting > 0 {
+                    diamond(bx + 8.0, ay, ink)?;
+                }
+            }
+            let bottom = cy + size - 14.0;
+            color(ctx, ink);
+            if summary.available {
+                // Fit each count independently, including 3-4 digit values.
+                let half = (width - 6.0) / 2.0;
+                for (left, count) in [(bx, summary.running), (center + 3.0, summary.waiting)] {
+                    text(
+                        ctx,
+                        &count.to_string(),
+                        [left, bottom, half, 13.0],
+                        10.0,
+                        true,
+                    )?;
+                }
+                text(ctx, "/", [center - 3.0, bottom, 6.0, 13.0], 9.0, true)?;
             } else {
-                "?".into()
-            };
-            text(
-                self.ctx,
-                &label,
-                [bx, cy + size - 14.0, size, 13.0],
-                9.0,
-                true,
-            )?;
-            cy += pitch;
-            if self.panel.agents_expanded {
+                text(ctx, "?", [bx, bottom, width, 13.0], 10.0, true)?;
+            }
+            cy += size + gap;
+            if expanded {
                 let action = Action::Model(UserAction::OpenShellHub(ShellRoute::AgentSessions));
                 if summary.picker_available {
-                    self.button([bx, cy, size, 28.0], "↗", action, false)?;
+                    self.button([bx, cy, width, row], "↗", action, false)?;
                 } else {
-                    self.flat_button_enabled([bx, cy, size, 28.0], "", action, false)?;
-                    color(self.ctx, self.palette().muted_ink);
-                    text(self.ctx, "Picker", [x, cy, w, 13.0], 9.0, true)?;
-                    text(self.ctx, "unavailable", [x, cy + 13.0, w, 13.0], 8.0, true)?;
+                    self.flat_button_enabled([bx, cy, width, row], "", action, false)?;
+                    color(ctx, palette.muted_ink);
+                    let top = cy + (row - 26.0) / 2.0;
+                    text(ctx, "Picker", [x, top, w, 13.0], 9.0, true)?;
+                    text(ctx, "unavailable", [x, top + 13.0, w, 13.0], 8.0, true)?;
                 }
-                cy += 28.0 + Layout::GAP;
+                cy += row + gap;
             }
         }
         let view = |tag| {
@@ -404,64 +448,99 @@ impl Painter<'_> {
             })
         };
         if !layout.workspaces.is_empty() {
-            self.rule(bx + size * 0.15, cy + 3.0, size * 0.7)?;
-            cy += Layout::SECTION;
+            self.rule(
+                bx + width * 0.15,
+                cy + (layout.section - gap) / 2.0,
+                width * 0.7,
+            )?;
+            cy += layout.section;
         }
         for tag in &tags[layout.workspaces.clone()] {
             let state = tag.state;
-            let rect = [bx, cy, size, size];
-            self.button(rect, &tag.number.to_string(), view(tag.id), state.selected)?;
-            // Keep the mark under the number, clear of two-digit workspace labels.
-            if state.urgent || state.occupied || state.filled {
-                let ink = self.palette().button(state.selected, Interaction::Rest).ink;
-                let mx = bx + size / 2.0;
-                let my = cy + size - 6.0;
-                self.ctx.new_path();
-                if state.urgent {
-                    let warning = self
-                        .tokens
-                        .unwrap_or_else(|| self.palette().tokens())
-                        .warning;
-                    color(self.ctx, warning);
-                    self.ctx.move_to(mx, my - 3.0);
-                    self.ctx.line_to(mx + 3.0, my);
-                    self.ctx.line_to(mx, my + 3.0);
-                    self.ctx.line_to(mx - 3.0, my);
-                    self.ctx.close_path();
-                    self.ctx.fill_preserve()?;
-                    color(self.ctx, ink);
-                    self.ctx.set_line_width(1.0);
-                    self.ctx.stroke()?;
-                } else {
-                    color(self.ctx, ink);
-                    self.ctx.arc(mx, my, 1.8, 0.0, std::f64::consts::TAU);
-                    self.ctx.fill()?;
-                }
+            self.button([bx, cy, width, row], "", view(tag.id), state.selected)?;
+            let ink = palette.button(state.selected, Interaction::Rest).ink;
+            color(ctx, ink);
+            // The number stays centered above the mark even when occupancy
+            // changes. Selected/urgent workspaces retain both signals.
+            text(
+                ctx,
+                &tag.number.to_string(),
+                [bx, cy, width, row - 5.0],
+                14.0,
+                true,
+            )?;
+            let mark_y = cy + row - 5.5;
+            if state.urgent {
+                diamond(center, mark_y, ink)?;
+            } else if state.occupied || state.filled {
+                ctx.new_path();
+                ctx.arc(center, mark_y, 1.8, 0.0, std::f64::consts::TAU);
+                ctx.fill()?;
             }
-            cy += pitch;
+            cy += row + gap;
         }
-        let fy = y + h - size - Layout::INSET;
+
+        let fy = y + h - row - Layout::INSET;
+        let page = nav.index / layout.page_size;
         let pages = tags.len().div_ceil(layout.page_size);
-        if (2..=6).contains(&pages) && !layout.workspaces.is_empty() {
-            let page = nav.index / layout.page_size;
-            for i in 0..pages {
-                let center = bx + size / 2.0 + (i as f64 - (pages - 1) as f64 / 2.0) * 7.0;
-                let width = if i == page { 6.0 } else { 3.0 };
-                rounded(self.ctx, center - width / 2.0, fy - 10.5, width, 3.0, 1.5);
-                color(
-                    self.ctx,
-                    if i == page {
-                        self.palette().accent
+        let pager_top = if layout.previous.is_some() {
+            fy - row - gap
+        } else {
+            fy
+        };
+        let indicator_y = pager_top - (layout.section + gap) / 2.0;
+        if pages > 1 && !layout.workspaces.is_empty() {
+            // Keep the pager directly above the destination button. A
+            // diamond on a different page locates an urgent hidden window.
+            let spacing = (width / pages as f64).min(9.0);
+            if spacing >= 8.0 {
+                for (i, group) in tags.chunks(layout.page_size).enumerate() {
+                    let cx = center + (i as f64 - (pages - 1) as f64 / 2.0) * spacing;
+                    if i != page && group.iter().any(|tag| tag.state.urgent) {
+                        diamond(cx, indicator_y, palette.ink)?;
+                        continue;
+                    }
+                    let (extent, ink) = if i == page {
+                        (7.0, palette.accent)
                     } else {
-                        self.palette().divider
-                    },
-                );
-                self.ctx.fill()?;
+                        (3.0, palette.muted_ink)
+                    };
+                    rounded(ctx, cx - extent / 2.0, indicator_y - 1.5, extent, 3.0, 1.5);
+                    color(ctx, ink);
+                    ctx.fill()?;
+                }
+            } else {
+                let inset = if width >= 40.0 { 8.0 } else { 0.0 };
+                if inset > 0.0
+                    && tags
+                        .iter()
+                        .enumerate()
+                        .any(|(i, tag)| !layout.workspaces.contains(&i) && tag.state.urgent)
+                {
+                    diamond(bx + 4.0, indicator_y, palette.ink)?;
+                }
+                color(ctx, palette.muted_ink);
+                text(
+                    ctx,
+                    &format!("{}/{}", page + 1, pages),
+                    [bx + inset, indicator_y - 6.0, width - 2.0 * inset, 12.0],
+                    10.0,
+                    true,
+                )?;
             }
         } else if layout.shortcuts > 0 {
-            self.rule(bx + size * 0.15, fy - 9.0, size * 0.7)?;
+            self.rule(bx + width * 0.15, indicator_y, width * 0.7)?;
         }
-        let rect = [bx, fy, size, size];
+        if let Some(previous) = layout.previous {
+            let tag = tags[previous];
+            self.button(
+                [bx, pager_top, width, row],
+                &format!("←{}", tag.number),
+                view(tag.id),
+                false,
+            )?;
+        }
+        let rect = [bx, fy, width, row];
         if let Some(next) = layout.next {
             let tag = tags[next];
             self.button(rect, &format!("→{}", tag.number), view(tag.id), false)?;
@@ -488,7 +567,11 @@ impl Painter<'_> {
         let room = footer - cy - 14.0;
         // A short rail can still accommodate both sliders by dropping
         // the notification shortcut before sacrificing a whole level.
-        if room >= NOTICE && !(PAIR_MIN..PAIR_MIN + NOTICE).contains(&room) {
+        if room >= NOTICE
+            && ![LEVEL_MIN, PAIR_MIN]
+                .iter()
+                .any(|min| (*min..*min + NOTICE).contains(&room))
+        {
             self.flat_button(
                 [bx, cy, size, 36.0],
                 "♧",
@@ -527,7 +610,7 @@ impl Painter<'_> {
             0.0
         };
         let sh = ((available - group + LEVEL_GAP) / levels.max(1) as f64 - LEVEL_GAP).min(180.0);
-        for (audio, label, value) in [
+        let mut controls = [
             (
                 true,
                 if self.snapshot.audio.muted {
@@ -538,10 +621,12 @@ impl Painter<'_> {
                 self.snapshot.audio.volume_percent,
             ),
             (false, "☼", self.snapshot.brightness.percent),
-        ]
-        .into_iter()
-        .take(levels)
-        {
+        ];
+        // A single slot should still be useful on a machine without audio.
+        if levels == 1 && controls[0].2.is_none() && controls[1].2.is_some() {
+            controls.swap(0, 1);
+        }
+        for (audio, label, value) in controls.into_iter().take(levels) {
             let palette = self.palette();
             let hovered = self.panel.hovered.is_some_and(|index| {
                 index == self.panel.hits.len() || index == self.panel.hits.len() + 1
@@ -552,13 +637,23 @@ impl Painter<'_> {
             } else {
                 UserAction::OpenShellHub(ShellRoute::Hub)
             });
-            let pressed =
-                self.pressed(icon, &action)
-                    || self.panel.pressed.as_ref().is_some_and(|hit| {
-                        hit.slider.is_some_and(|(is_audio, ..)| is_audio == audio)
-                    });
+            let dragging = self
+                .panel
+                .pressed
+                .as_ref()
+                .filter(|hit| hit.slider.is_some_and(|(is_audio, ..)| is_audio == audio));
+            let pressed = self.pressed(icon, &action) || dragging.is_some();
+            let reading = value.map(|n| dragging.and_then(|hit| hit.slider_value).unwrap_or(n));
             self.control_surface([bx, cy, size, sh], false, hovered, pressed)?;
-            self.ink();
+            let muted = audio && self.snapshot.audio.muted;
+            color(
+                self.ctx,
+                if muted || value.is_none() {
+                    palette.muted_ink
+                } else {
+                    palette.ink
+                },
+            );
             symbol(self.ctx, label, icon)?;
             self.panel.hits.push(Hit {
                 rect: icon,
@@ -568,14 +663,21 @@ impl Painter<'_> {
                 slider_value: None,
             });
 
-            let top = cy + 35.0;
-            let length = sh - 58.0;
+            let top = cy + LEVEL_TOP;
+            let length = sh - LEVEL_TOP - LEVEL_FOOT;
             let center = bx + size / 2.0;
-            let muted = audio && self.snapshot.audio.muted;
             rounded(self.ctx, center - 6.0, top, 12.0, length, 6.0);
             color(self.ctx, palette.track);
             self.ctx.fill()?;
-            if let Some(value) = value {
+            if let Some(value) = reading {
+                if length >= 48.0 && size >= 32.0 {
+                    for mark in 1..=3 {
+                        let y = top + length * (mark as f64 / 4.0);
+                        let tick = if mark == 2 { 5.0 } else { 3.0 };
+                        self.rule(center - 9.0 - tick, y, tick)?;
+                        self.rule(center + 9.0, y, tick)?;
+                    }
+                }
                 let fill = length * value.as_f64() / 100.0;
                 let accent = if muted {
                     palette.muted_ink
@@ -587,15 +689,22 @@ impl Painter<'_> {
                     color(self.ctx, accent);
                     self.ctx.fill()?;
                 }
-                self.ctx
-                    .arc(center, top + length - fill, 4.0, 0.0, std::f64::consts::TAU);
+                let grip = if hovered || pressed { 21.0 } else { 17.0 };
+                rounded(
+                    self.ctx,
+                    center - grip / 2.0,
+                    top + length - fill - 4.0,
+                    grip,
+                    8.0,
+                    4.0,
+                );
                 color(self.ctx, palette.button(true, Interaction::Rest).ink);
                 self.ctx.fill_preserve()?;
                 color(self.ctx, accent);
                 self.ctx.set_line_width(1.4);
                 self.ctx.stroke()?;
             }
-            let reading = value.map_or_else(|| "—".to_owned(), |n| format!("{}%", n.rounded()));
+            let reading = reading.map_or_else(|| "—".to_owned(), |n| format!("{}%", n.rounded()));
             color(
                 self.ctx,
                 if muted || value.is_none() {
@@ -667,66 +776,97 @@ impl Painter<'_> {
         let skips = media_width >= 164.0;
         let controls_x = x + media_width - if skips { 104.0 } else { 36.0 };
         let media = &self.snapshot.media;
+        let player = media
+            .player
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let playing = media.playback == xbar_core::MediaPlayback::Playing && player.is_some();
+        let palette = self.palette();
         if media_width >= 96.0 {
-            let art = 36.0_f64.min(size);
-            let ax = x + 20.0;
+            // On laptop widths give the track a few more characters without
+            // moving the transport or changing the task budget.
+            let narrow = media_width == 218.0;
+            let art = size.min(if narrow { 28.0 } else { 36.0 });
+            let ax = x + if narrow { 16.0 } else { 20.0 };
             let ay = y + (h - art) / 2.0;
             self.flat_button(
-                [ax - 6.0, cy, controls_x - ax + 2.0, size],
+                [x + 14.0, cy, controls_x - x - 18.0, size],
                 "",
                 Action::MediaOpen,
             )?;
-            // Harmonize the music tile with the live desktop/wallpaper accent
-            // while keeping dark lower depth so the white note glyph pops.
-            let accent = self.palette().accent;
-            rounded(self.ctx, ax, ay, art, art, 9.0);
+            // Shade away from the shared foreground to retain contrast with
+            // light wallpaper accents as well as the default blue.
+            let style = palette.button(true, Interaction::Rest);
+            let mut shade = style.top;
+            for channel in &mut shade[..3] {
+                *channel = if style.ink[0] > 0.5 {
+                    *channel * 0.35
+                } else {
+                    *channel * 0.7 + 0.3
+                };
+            }
+            rounded(self.ctx, ax, ay, art, art, self.button_radius().min(9.0));
             let gradient = LinearGradient::new(ax, ay, ax + art, ay + art);
-            gradient.add_color_stop_rgb(
-                0.0,
-                f64::from((accent[0] * 0.85 + 0.12).min(1.0)),
-                f64::from((accent[1] * 0.85 + 0.12).min(1.0)),
-                f64::from((accent[2] * 0.85 + 0.12).min(1.0)),
-            );
-            gradient.add_color_stop_rgb(
-                1.0,
-                f64::from(accent[0] * 0.28),
-                f64::from(accent[1] * 0.28),
-                f64::from(accent[2] * 0.28),
-            );
+            gradient_stop(&gradient, 0.0, style.top);
+            gradient_stop(&gradient, 1.0, shade);
             self.ctx.set_source(&gradient)?;
             self.ctx.fill()?;
-            self.ctx.set_source_rgba(0.96, 0.98, 1.0, 0.96);
-            symbol(self.ctx, "♫", [ax + 4.0, ay + 4.0, art - 8.0, art - 8.0])?;
-            if media.playback == xbar_core::model::MediaPlayback::Playing && art >= 24.0 {
-                // Subtle 3-bar playing equalizer cue inside the artwork corner.
-                for (i, bh) in [(0, 4.5_f64), (1, 7.5), (2, 5.5)] {
-                    let bar_x = ax + art - 10.5 + f64::from(i) * 2.8;
-                    let bar_y = ay + art - 3.5 - bh;
-                    rounded(self.ctx, bar_x, bar_y, 1.8, bh, 0.9);
+            color(self.ctx, style.ink);
+            if playing {
+                // A static waveform also conveys playback under reduced motion.
+                let unit = art / 16.0;
+                for (i, height) in [4., 7., 10., 6., 3.].into_iter().enumerate() {
+                    let left = ax + (3.5 + 2.0 * i as f64) * unit;
+                    let top = ay + (art - height * unit) / 2.0;
+                    rounded(self.ctx, left, top, unit, height * unit, 0.5 * unit);
                     self.ctx.fill()?;
                 }
+            } else {
+                symbol(self.ctx, "♫", [ax, ay, art, art])?;
             }
             if media_width >= 218.0 {
-                let tx = ax + art + 12.0;
-                let tw = controls_x - tx - 10.0;
-                let two_lines = size >= 36.0;
+                let tx = ax + art + if narrow { 6.0 } else { 10.0 };
+                let tw = controls_x - tx - 4.0;
+                let title = media
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let artist = media
+                    .artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let headline = title.or(player).unwrap_or("JWM Player");
+                let subtitle =
+                    artist
+                        .or(player)
+                        .filter(|s| *s != headline)
+                        .unwrap_or(match player {
+                            None => "Open player",
+                            Some(_) if playing => "Playing",
+                            Some(_) if media.playback == xbar_core::MediaPlayback::Paused => {
+                                "Paused"
+                            }
+                            Some(_) => "Stopped",
+                        });
+                let font_scale = INHERITED_FONT.with(|font| font.borrow().1)
+                    / DRAW_DENSITY.with(std::cell::Cell::get);
+                let two_lines = size >= 36.0 && 16.0 * font_scale <= size * 0.5;
                 self.ink();
                 text(
                     self.ctx,
-                    media.title.as_deref().unwrap_or("Open player"),
+                    headline,
                     [tx, cy, tw, if two_lines { size * 0.5 } else { size }],
-                    11.5,
+                    if narrow { 11.0 } else { 12.5 },
                     false,
                 )?;
                 if two_lines {
-                    color(self.ctx, self.palette().muted_ink);
+                    color(self.ctx, palette.muted_ink);
                     text(
                         self.ctx,
-                        media
-                            .artist
-                            .as_deref()
-                            .or(media.player.as_deref())
-                            .unwrap_or("JWM Media"),
+                        subtitle,
                         [tx, cy + size * 0.5, tw, size * 0.5],
                         10.0,
                         false,
@@ -735,10 +875,7 @@ impl Painter<'_> {
             }
         }
         if media_width > 0.0 {
-            let has_player = media
-                .player
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty());
+            let has_player = player.is_some();
             let transport = |index: f64| [controls_x + index * 34.0, cy, 30.0, size];
             if skips {
                 self.flat_button_enabled(
@@ -748,19 +885,28 @@ impl Painter<'_> {
                     has_player,
                 )?;
             }
-            self.flat_button(
-                transport(if skips { 1.0 } else { 0.0 }),
-                if media.playback == xbar_core::model::MediaPlayback::Playing {
-                    "Ⅱ"
-                } else {
-                    "▶"
-                },
-                Action::Model(UserAction::MediaPlayPause),
-            )?;
+            // Keep a full-height target while centering the primary action
+            // on a square surface between the quieter skip controls.
+            let play = transport(if skips { 1.0 } else { 0.0 });
+            let action = Action::Model(UserAction::MediaPlayPause);
+            let hovered = self.panel.hovered == Some(self.panel.hits.len());
+            let pressed = self.pressed(play, &action);
+            self.flat_button(play, "", action)?;
+            let edge = size.min(play[2]);
+            let key = [
+                play[0] + (play[2] - edge) / 2.0,
+                y + (h - edge) / 2.0,
+                edge,
+                edge,
+            ];
+            let ink = self.control_surface(key, has_player, hovered, pressed)?;
+            color(self.ctx, ink);
+            symbol(self.ctx, if playing { "Ⅱ" } else { "▶" }, key)?;
             if skips {
                 self.flat_button_enabled(transport(2.0), "next", Action::MediaNext, has_player)?;
             }
-            color(self.ctx, self.palette().divider);
+            color(self.ctx, palette.divider);
+            self.ctx.set_line_width(1.0);
             self.ctx.move_to(x + media_width + 8.0, cy + 7.0);
             self.ctx.line_to(x + media_width + 8.0, cy + size - 7.0);
             self.ctx.stroke()?;
@@ -799,13 +945,8 @@ impl Painter<'_> {
             )?;
             cx += layout.task_width + layout.gap;
         }
-        for task in self
-            .tasks
-            .iter()
-            .cycle()
-            .skip(self.panel.task_offset % self.tasks.len().max(1))
-            .take(layout.visible)
-        {
+        let offset = self.panel.task_offset % self.tasks.len().max(1);
+        for task in self.tasks.iter().cycle().skip(offset).take(layout.visible) {
             let item_axis = (cx + layout.task_width * 0.5) as f32;
             let scale = self.panel.dock.motion.scale_for_item(item_axis);
             self.task_button([cx, cy, layout.task_width, size], task, scale)?;
@@ -829,6 +970,32 @@ impl Painter<'_> {
                 },
                 false,
             )?;
+            if hidden > 0 {
+                // The strip marks the visible part of the circular inventory.
+                // A range which crosses the last item continues on the left.
+                let left = cx + 5.0;
+                let width = layout.more_width - 10.0;
+                let top = cy + size + 4.0;
+                let unit = width / self.tasks.len() as f64;
+                let from = offset as f64 * unit;
+                let span = (layout.visible as f64 * unit).clamp(3.0, width - 3.0);
+                rounded(self.ctx, left, top, width, 2.5, 1.25);
+                color(self.ctx, palette.track);
+                self.ctx.fill()?;
+                color(self.ctx, palette.accent);
+                rounded(
+                    self.ctx,
+                    left + from,
+                    top,
+                    span.min(width - from),
+                    2.5,
+                    1.25,
+                );
+                if from + span > width {
+                    rounded(self.ctx, left, top, from + span - width, 2.5, 1.25);
+                }
+                self.ctx.fill()?;
+            }
         }
         if w > 480.0 {
             self.flat_button(
@@ -901,10 +1068,37 @@ impl Painter<'_> {
                 id: task.id,
                 incarnation: task.incarnation,
             });
-        self.button(rect, "", action, task.is_focused)?;
+        let palette = self.palette();
+        let mark = DockIndicator::for_task(task.is_focused, task.is_minimized);
+        let selected = mark == DockIndicator::Focused;
+        if mark == DockIndicator::Minimized {
+            // A thin outline and the hollow mark both signal a restore action.
+            self.flat_button(rect, "", action)?;
+            rounded(
+                self.ctx,
+                x + 0.5,
+                y + 0.5,
+                w - 1.0,
+                h - 1.0,
+                self.button_radius(),
+            );
+            color(self.ctx, palette.divider);
+            self.ctx.set_line_width(1.0);
+            self.ctx.stroke()?;
+        } else {
+            self.button(rect, "", action, selected)?;
+        }
         let compact = w < DockTaskLayout::LABEL_MIN;
-        let base_icon = 24.0_f64.min((h - 8.0).max(1.0)).min((w - 8.0).max(1.0));
-        let max_icon = (h - 3.0).max(base_icon).min((w - 4.0).max(base_icon));
+        // Compact cells can still distinguish several documents from one app.
+        // Reserve a caption below the icon only when the inherited font fits.
+        let font_scale =
+            INHERITED_FONT.with(|font| font.borrow().1) / DRAW_DENSITY.with(std::cell::Cell::get);
+        let caption = compact && w >= 52.0 && h >= 38.0 && 13.0 * font_scale <= h * 0.4;
+        let icon_area = if caption { h * 0.6 } else { h };
+        let base_icon = (icon_area - 6.0).clamp(1.0, 26.0).min((w - 8.0).max(1.0));
+        let max_icon = (icon_area - 2.0)
+            .max(base_icon)
+            .min((w - 4.0).max(base_icon));
         let icon_size = (base_icon * f64::from(icon_scale)).min(max_icon);
         let lift =
             f64::from(xbar_core::components::DockMagnification::DEFAULT.lift_px(icon_scale, 3.0));
@@ -913,32 +1107,51 @@ impl Painter<'_> {
         } else {
             (10.0 - (icon_size - base_icon) * 0.35).max(4.0)
         };
-        let iy = (y + (h - icon_size) / 2.0 - lift).max(y + 1.0);
+        let iy = (y + (icon_area - icon_size) / 2.0 - lift).max(y + 1.0);
+        let class = task
+            .class
+            .trim()
+            .trim_end_matches(".desktop")
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        let title = match (task.name.trim(), class) {
+            ("", "") => "Window",
+            ("", app) => app,
+            (name, _) => name,
+        };
         app_icon(
             self.ctx,
-            &task.class,
-            &task.name,
+            task,
+            class,
             [ix, iy, icon_size, icon_size],
-            task.is_focused,
+            selected,
+            palette,
         )?;
-        color(
-            self.ctx,
-            self.palette()
-                .button(task.is_focused, Interaction::Rest)
-                .ink,
-        );
-        if !compact {
+        let ink = if task.is_minimized {
+            palette.muted_ink
+        } else {
+            palette.button(selected, Interaction::Rest).ink
+        };
+        color(self.ctx, ink);
+        if caption {
             text(
                 self.ctx,
-                &task.name,
-                [x + base_icon + 20.0, y, w - base_icon - 32.0, h],
-                11.0,
+                title,
+                [x + 4.0, y + icon_area - 1.0, w - 8.0, h - icon_area],
+                10.0,
+                true,
+            )?;
+        } else if !compact {
+            text(
+                self.ctx,
+                title,
+                [x + base_icon + 17.0, y, w - base_icon - 25.0, h],
+                12.0,
                 false,
             )?;
         }
-        let mark = DockIndicator::for_task(task.is_focused, task.is_minimized);
         let [mx, my, mw, mh] = mark.bounds(rect.map(|v| v as f32)).map(f64::from);
-        let palette = self.palette();
         let mut ink = match mark {
             DockIndicator::Focused => palette.accent,
             _ => palette.ink,
@@ -1066,53 +1279,78 @@ pub(crate) fn material(
     Ok(())
 }
 
-fn app_icon(ctx: &Context, class: &str, title: &str, rect: [f64; 4], selected: bool) -> Result<()> {
+fn app_icon(
+    ctx: &Context,
+    task: &crate::ipc::Task,
+    app: &str,
+    rect: [f64; 4],
+    selected: bool,
+    palette: ShellPalette,
+) -> Result<()> {
     let [x, y, w, h] = rect;
-    rounded(ctx, x, y, w, h, 7.0);
-    ctx.set_source_rgba(1.0, 1.0, 1.0, if selected { 0.88 } else { 0.72 });
-    ctx.fill()?;
-    ctx.set_source_rgb(0.08, 0.39, 0.80);
-    let initial = class
-        .chars()
-        .chain(title.chars())
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "□".into());
-    text(ctx, &initial, rect, 13.0, true)?;
-    if class.is_empty() {
-        return Ok(());
-    }
     use xbar_core::presentation::{ImageSource, NodeId, Rect, Scene, SceneNode, Size, VisualState};
     thread_local! {
         static ICONS: std::cell::RefCell<(xbar_core::app_icon::AppIconResolver,xbar_core::render::cairo::CairoRenderer)> = std::cell::RefCell::new((
-            xbar_core::app_icon::AppIconResolver::new(24),
+            xbar_core::app_icon::AppIconResolver::new(32),
             xbar_core::render::cairo::CairoRenderer::new(pango::FontDescription::from_string("Sans 11"))));
     }
-    ICONS.with(|cache| -> Result<()> {
-        let mut cache = cache.borrow_mut();
-        let icon = cache.0.resolve(class).cloned();
-        if let Some(icon) = icon {
-            let bounds = Rect::new(x as f32, y as f32, w as f32, h as f32);
-            let scene = Scene {
-                viewport: Size::new((x + w) as f32, (y + h) as f32),
-                clip: bounds,
-                hits: vec![],
-                nodes: vec![SceneNode::Image {
-                    id: NodeId::ClientIcon,
-                    bounds,
-                    source: ImageSource::from(&icon),
-                    state: VisualState::default(),
-                }],
-            };
-            ctx.save()?;
-            rounded(ctx, x, y, w, h, 7.0);
-            ctx.clip();
-            let result = cache.1.render(ctx, &scene);
-            ctx.restore()?;
-            result?;
-        }
-        Ok(())
-    })
+    // Transparent areas in a real icon must show the button, never a letter
+    // from an underlying placeholder. Keep the resolver's bounded cache.
+    if !task.class.is_empty()
+        && let Some(icon) = ICONS.with(|cache| cache.borrow_mut().0.resolve(&task.class).cloned())
+    {
+        let bounds = Rect::new(x as f32, y as f32, w as f32, h as f32);
+        let scene = Scene {
+            viewport: Size::new((x + w) as f32, (y + h) as f32),
+            clip: bounds,
+            hits: vec![],
+            nodes: vec![SceneNode::Image {
+                id: NodeId::ClientIcon,
+                bounds,
+                source: ImageSource::from(&icon),
+                state: VisualState::default(),
+            }],
+        };
+        return ICONS.with(|cache| cache.borrow().1.render(ctx, &scene));
+    }
+    // A missing raster is common for SVG-only icon themes. Reuse the
+    // launcher's symbols first, then the app name from a reverse-DNS id.
+    let app = app.strip_prefix("jwm-").unwrap_or(app);
+    let glyph = [
+        ("terminal", ">_"),
+        ("xterm", ">_"),
+        ("files", "▱"),
+        ("browser", "◎"),
+        ("notes", "clipboard"),
+        ("calendar", "▤"),
+        ("music", "♫"),
+        ("player", "♫"),
+    ]
+    .into_iter()
+    .find(|(name, _)| app.eq_ignore_ascii_case(name));
+    if let Some((_, glyph)) = glyph {
+        color(ctx, palette.button(selected, Interaction::Rest).ink);
+        ctx.save()?;
+        ctx.translate(x, y);
+        ctx.scale(w / 28.0, h / 28.0);
+        symbol(ctx, glyph, [-8.0, -8.0, 44.0, 44.0])?;
+        ctx.restore()?;
+        return Ok(());
+    }
+    let ink = palette.button(selected, Interaction::Rest).ink;
+    let mut tint = ink;
+    tint[3] *= 0.13;
+    rounded(ctx, x, y, w, h, w * 0.3);
+    color(ctx, tint);
+    ctx.fill()?;
+    color(ctx, ink);
+    let initial = app
+        .chars()
+        .chain(task.name.chars())
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "□".into());
+    text(ctx, &initial, rect, 14.0, true)
 }
 
 /// Small vector symbols stay crisp at any scale without private-use fonts.
@@ -1552,6 +1790,19 @@ mod tests {
                             .collect();
                         assert_eq!(sliders.len(), 2);
                         assert_eq!(sliders[0].rect[3], sliders[1].rect[3]);
+                        for slider in &sliders {
+                            let [x, y, w, h] = slider.rect;
+                            for cy in [
+                                y - 18.0 * f64::from(density),
+                                y + h + 12.0 * f64::from(density),
+                            ] {
+                                assert!(!slider.contains(x + w / 2., cy));
+                                assert_eq!(
+                                    panel.scroll_hit(x + w / 2., cy, Some(tokens)),
+                                    Some(*slider)
+                                );
+                            }
+                        }
                         assert_eq!(
                             sliders[1].scroll_action(&snapshot, 5),
                             Some(UserAction::AdjustBrightness(5))
@@ -1562,7 +1813,28 @@ mod tests {
                             .find(|hit| hit.action == Action::Model(UserAction::ToggleMute))
                             .unwrap();
                         assert!(!sliders[0].same_control(mute));
+                        let [_, y, _, h] = sliders[0].rect;
                         panel.pressed = Some(sliders[0].clone());
+                        for (p, percent) in [(0.25, 75), (-0.5, 100), (1.5, 0)] {
+                            assert_eq!(
+                                panel.drag_level(y + h * p, false),
+                                Some(Action::Level {
+                                    audio: true,
+                                    percent
+                                })
+                            );
+                            assert_eq!(panel.drag_level(y + h * p, false), None);
+                            assert_eq!(
+                                panel
+                                    .pressed
+                                    .as_ref()
+                                    .unwrap()
+                                    .slider_value
+                                    .unwrap()
+                                    .rounded(),
+                                percent as u8
+                            );
+                        }
                         panel.hits.retain(|hit| hit.slider.is_none());
                         panel.validate_press();
                         assert!(panel.pressed.is_none());
@@ -1898,6 +2170,138 @@ mod tests {
                 assert_eq!(hit.slider_value, value);
                 let [x, y, w, h] = hit.rect;
                 assert_eq!(hit.contains(x + w / 2.0, y + h / 2.0), available);
+                for cy in [y - 16., y + h + 10.] {
+                    assert_eq!(
+                        panel
+                            .scroll_hit(x + w / 2., cy, None)
+                            .is_some_and(|h| h.slider.is_some()),
+                        available
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_level_rail_prefers_an_available_device_over_the_shortcut() {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 176).unwrap();
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.audio.volume_percent = None;
+        snapshot.brightness.percent = Some(xbar_core::Percent::from_whole(73).unwrap());
+        let mut panel = panel(BarEdge::Right, 0);
+        Painter {
+            ctx: &Context::new(&surface).unwrap(),
+            panel: &mut panel,
+            snapshot: &snapshot,
+            tasks: &[],
+            dark: false,
+            tokens: None,
+            agents: None,
+        }
+        .right(12., 0., 66., 176.)
+        .unwrap();
+        let slider = panel.hits.iter().find(|hit| hit.slider.is_some()).unwrap();
+        assert_eq!(
+            slider.scroll_action(&snapshot, 5),
+            Some(UserAction::AdjustBrightness(5))
+        );
+    }
+
+    #[test]
+    fn left_pager_keeps_direction_monitor_and_keyboard_order_across_pages() {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 680).unwrap();
+        let ctx = Context::new(&surface).unwrap();
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.monitor = xbar_core::MonitorId(3);
+        let mut previous_rect = None;
+        for (index, destinations) in [
+            (1, [0, 1, 2, 6, 3]),
+            (4, [3, 4, 5, 0, 6]),
+            (8, [6, 7, 8, 3, 0]),
+        ] {
+            snapshot.active_tag = TagId::new(index);
+            let mut panel = panel(BarEdge::Left, 0);
+            Painter {
+                ctx: &ctx,
+                panel: &mut panel,
+                snapshot: &snapshot,
+                tasks: &[],
+                dark: false,
+                tokens: None,
+                agents: None,
+            }
+            .draw_with_keyboard(12., 0., 66., 680., false)
+            .unwrap();
+            let hits = &panel.hits[panel.hits.len() - 7..];
+            for (hit, target) in hits.iter().zip(destinations) {
+                assert!(hit.enabled);
+                assert_eq!(
+                    hit.action,
+                    Action::Model(UserAction::ViewTagOn {
+                        tag: TagId::new(target).unwrap(),
+                        monitor: snapshot.monitor,
+                    })
+                );
+            }
+            assert_eq!(hits[5].action, Action::HidePanel);
+            assert_eq!(hits[6].action, Action::KeyboardMode);
+            if let Some(rect) = previous_rect.replace(hits[3].rect) {
+                assert_eq!(rect, hits[3].rect);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_left_shows_hidden_urgency_without_moving_agent_or_workspace_hits() {
+        for dark in [false, true] {
+            for count in [9, 32] {
+                let render = |urgent, expanded| {
+                    let mut snapshot = xbar_core::BarModel::new(xbar_core::model::ModelConfig {
+                        tag_count: count,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .snapshot();
+                    snapshot.tags.last_mut().unwrap().urgent = urgent;
+                    let mut panel = panel(BarEdge::Left, 0);
+                    panel.agents_expanded = expanded;
+                    let mut surface =
+                        cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 504).unwrap();
+                    let ctx = Context::new(&surface).unwrap();
+                    Painter {
+                        ctx: &ctx,
+                        panel: &mut panel,
+                        snapshot: &snapshot,
+                        tasks: &[],
+                        dark,
+                        tokens: Some(ShellPalette::for_dark(dark).tokens()),
+                        agents: Some(xbar_core::agent_summary::AgentSummary {
+                            available: true,
+                            running: 312,
+                            waiting: 102,
+                            total: 414,
+                            ..Default::default()
+                        }),
+                    }
+                    .draw_with_keyboard(12., 0., 66., 504., false)
+                    .unwrap();
+                    drop(ctx);
+                    let pixels = surface.data().unwrap().to_vec();
+                    (panel.hits, pixels)
+                };
+                let (rest, plain) = render(false, false);
+                let (urgent, marked) = render(true, false);
+                assert_eq!(rest, urgent);
+                assert_ne!(plain, marked, "off-page urgent workspace with {count} tags");
+                let (expanded, _) = render(true, true);
+                assert_eq!(rest[5].action, Action::MediaOpen);
+                assert_eq!(rest[6].action, Action::ToggleAgents);
+                assert!(rest[6].same_control(&expanded[6]));
+                assert_eq!(
+                    expanded[7].action,
+                    Action::Model(UserAction::OpenShellHub(ShellRoute::AgentSessions))
+                );
+                assert!(!expanded[7].enabled);
             }
         }
     }
@@ -2222,6 +2626,127 @@ mod tests {
                 tasks.len(),
                 "{width}: compact task list lost reachability"
             );
+        }
+    }
+
+    fn compact_dock_frame(
+        snapshot: &BarSnapshot,
+        tasks: &[crate::ipc::Task],
+        offset: usize,
+    ) -> (Vec<Hit>, Vec<u8>) {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 64).unwrap();
+        let mut panel = panel(BarEdge::Bottom, offset);
+        let mut tokens = ShellPalette::DARK.tokens();
+        tokens.accent = [1., 0.85, 0.5, 1.];
+        tokens.motion_ms = 0;
+        Painter {
+            ctx: &Context::new(&surface).unwrap(),
+            panel: &mut panel,
+            snapshot,
+            tasks,
+            dark: true,
+            tokens: Some(tokens),
+            agents: None,
+        }
+        .bottom(0., 0., 640., 64.)
+        .unwrap();
+        (panel.hits, surface.data().unwrap().to_vec())
+    }
+
+    #[test]
+    fn compact_tasks_reveal_titles_and_position_without_shifting_targets() {
+        let snapshot = xbar_core::BarModel::default().snapshot();
+        // Same class and initial on every window. A monogram alone cannot
+        // distinguish the documents. Use a class with no installed icon.
+        let mut tasks: Vec<_> = (0..7)
+            .map(|id| crate::ipc::Task {
+                id,
+                incarnation: 1,
+                name: "Alpha".into(),
+                class: "org.jwm.DockTest".into(),
+                monitor: 0,
+                is_focused: false,
+                is_minimized: false,
+                is_dock: false,
+                is_desktop: false,
+                is_swallowed: false,
+            })
+            .collect();
+        let (hits, initial) = compact_dock_frame(&snapshot, &tasks, 0);
+        let task = hits
+            .iter()
+            .find(|h| matches!(h.action, Action::FocusWindow { id: 0, .. }))
+            .unwrap();
+        let more = hits
+            .iter()
+            .find(|h| h.action == Action::CycleTasks)
+            .unwrap();
+        assert!(task.rect[2] < DockTaskLayout::LABEL_MIN);
+        let mut dock = panel(BarEdge::Bottom, 0);
+        use xbar_core::components::DockStep;
+        assert!(!dock.browse_tasks(tasks.len(), DockStep::Next));
+        dock.hits = hits.clone();
+        dock.pressed = Some(task.clone());
+        assert!(!dock.browse_tasks(tasks.len(), DockStep::Previous));
+        dock.pressed = None;
+        assert!(dock.browse_tasks(tasks.len(), DockStep::Previous));
+        assert_eq!(dock.task_offset, tasks.len() - 1);
+        assert!(dock.browse_tasks(tasks.len(), DockStep::Next));
+        assert_eq!(dock.task_offset, 0);
+        assert!(dock.browse_tasks(tasks.len(), DockStep::Page));
+        assert_eq!(
+            dock.task_offset,
+            hits.iter().filter(|hit| hit.is_task()).count()
+        );
+        let (wrapped, moved) = compact_dock_frame(&snapshot, &tasks, tasks.len() - 1);
+        assert!(wrapped.iter().any(|h| h.same_control(more)));
+        assert!(
+            wrapped
+                .iter()
+                .any(|h| matches!(h.action, Action::FocusWindow { id: 0, .. }))
+        );
+        let below = ((more.rect[1] + more.rect[3]).ceil() as usize) * 640 * 4;
+        assert!(initial[..below] == moved[..below]);
+        assert!(
+            initial[below..] != moved[below..],
+            "missing overflow position"
+        );
+
+        tasks[0].name = "April".into();
+        let (renamed, caption) = compact_dock_frame(&snapshot, &tasks, 0);
+        assert_eq!(hits, renamed);
+        assert!(initial != caption, "missing compact title");
+        tasks[0].is_minimized = true;
+        let (minimized, outline) = compact_dock_frame(&snapshot, &tasks, 0);
+        assert!(minimized.iter().any(|h| h.rect == task.rect));
+        assert!(
+            caption[..below] != outline[..below],
+            "missing minimized outline"
+        );
+    }
+
+    #[test]
+    fn playback_state_changes_the_card_and_key_but_keeps_their_hits() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.media.player = Some("jwm".into());
+        snapshot.media.playback = xbar_core::MediaPlayback::Paused;
+        let (hits, paused) = compact_dock_frame(&snapshot, &[], 0);
+        snapshot.media.title = Some("  ".into());
+        snapshot.media.artist = Some("".into());
+        assert!(
+            paused == compact_dock_frame(&snapshot, &[], 0).1,
+            "empty metadata must fall back"
+        );
+        snapshot.media.playback = xbar_core::MediaPlayback::Playing;
+        let (playing_hits, playing) = compact_dock_frame(&snapshot, &[], 0);
+        assert_eq!(hits, playing_hits);
+        for action in [Action::MediaOpen, Action::Model(UserAction::MediaPlayPause)] {
+            let [x, y, w, h] = hits.iter().find(|hit| hit.action == action).unwrap().rect;
+            assert!((y as usize..(y + h) as usize).any(|row| {
+                let start = (row * 640 + x as usize) * 4;
+                let end = start + w as usize * 4;
+                paused[start..end] != playing[start..end]
+            }));
         }
     }
 }

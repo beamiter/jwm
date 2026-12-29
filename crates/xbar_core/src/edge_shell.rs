@@ -410,11 +410,16 @@ pub fn contains_pointer(rect: BarPlacement, x: i32, y: i32) -> bool {
 /// Agents borrows one workspace row without moving the disclosure button.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LauncherLayout {
+    /// Square launcher size. Workspace and picker rows are shorter pills.
     pub size: f64,
+    pub row_height: f64,
+    pub gap: f64,
+    pub section: f64,
     pub shortcuts: usize,
     pub agents: bool,
     pub workspaces: std::ops::Range<usize>,
     pub page_size: usize,
+    pub previous: Option<usize>,
     pub next: Option<usize>,
 }
 
@@ -431,40 +436,72 @@ impl LauncherLayout {
         count: usize,
         active: usize,
     ) -> Self {
-        let available = (height - 2.0 * (Self::INSET + Self::SECTION) + Self::GAP).max(0.0);
         // Balance the pages (e.g. 3+3+3 rather than 4+4+1).
         let balanced = |limit: usize| {
             let pages = count.div_ceil(limit.max(1)).max(1);
             count.div_ceil(pages)
         };
-        let rows = balanced(4);
+        const WORKSPACE_SLOTS: usize = 4;
+        let rows = balanced(WORKSPACE_SLOTS);
+        // A single workspace still needs a slot beside the open picker.
+        let rows = if agents.is_some() { rows.max(2) } else { rows };
         let ideal = shortcuts + usize::from(agents.is_some()) + rows + 1;
-        let size = (available / ideal as f64 - Self::GAP)
+        // A numbered pill needs less height than an application icon. Tighten
+        // the gutters before sacrificing a launcher or an entire workspace row.
+        let savings = 4.0 * (rows + 1) as f64;
+        // Two section breaks and no trailing gap after the footer.
+        let section = |gap: f64| Self::SECTION * gap / Self::GAP;
+        let room = |gap: f64| (height - 2.0 * (Self::INSET + section(gap)) + gap).max(0.0);
+        let gap = if room(Self::GAP) + savings < ideal as f64 * (32.0 + Self::GAP) {
+            4.0
+        } else {
+            Self::GAP
+        };
+        let size = ((room(gap) + savings) / ideal as f64 - gap)
             .floor()
             .clamp(32.0, 44.0)
             .min((width - 12.0).max(1.0));
-        let slots = (available / (size + Self::GAP)) as usize;
-        let body = slots.saturating_sub(1);
-        // When space is tight, retain the application picker and up to
-        // two workspace rows. With only the footer it advances one at a time.
-        let show_agents = agents.is_some() && body >= 6;
-        let reserved = usize::from(show_agents) + rows.min(2);
-        let shortcuts = shortcuts.min(body.saturating_sub(reserved).max(body.min(1)));
-        let agent_rows = if show_agents {
-            1 + usize::from(agents == Some(true))
-        } else {
-            0
-        };
-        let capacity = body.saturating_sub(shortcuts + agent_rows).min(rows);
+        let row_height = (size - 4.0).max(28.0).min(size);
+        let pitch = size + gap;
+        let row = row_height + gap;
+        // The numbered arrow remains usable even when nothing else fits.
+        // Otherwise keep Applications and up to two workspaces first.
+        let body = (room(gap) - row).max(0.0);
+        let slots = ((body - rows.min(2) as f64 * row) / pitch) as usize;
+        let show_agents = agents.is_some() && slots >= 4;
+        let shortcuts =
+            shortcuts.min((slots - usize::from(show_agents)).max(usize::from(body >= pitch)));
+        let remaining = body - (shortcuts + usize::from(show_agents)) as f64 * pitch;
+        let expanded = usize::from(show_agents && agents == Some(true));
+        let remaining = remaining - expanded as f64 * row;
+        let slots = ((remaining / row) as usize).min(WORKSPACE_SLOTS);
+        let capacity = slots.min(rows);
         let page_size = balanced(capacity).max(1);
         let start = active.min(count.saturating_sub(1)) / page_size * page_size;
         let end = (start + page_size).min(count);
+        // Reuse a spare slot for reverse navigation only when it would
+        // lead somewhere different. Never displace a numbered workspace.
+        let pages = count.div_ceil(page_size);
+        let previous = (pages > 2 && slots > page_size).then(|| {
+            if start == 0 {
+                (pages - 1) * page_size
+            } else {
+                start - page_size
+            }
+        });
+        let occupied = capacity.min(page_size) + usize::from(previous.is_some());
         Self {
             size,
+            row_height,
+            gap,
+            // Balance surplus above and below the workspace group. Reserve
+            // the last partial page's empty rows so the controls stay put.
+            section: section(gap) + (remaining - occupied as f64 * row) / 2.0,
             shortcuts,
             agents: show_agents,
             workspaces: start..end.min(start + capacity),
             page_size,
+            previous,
             next: (count > capacity).then_some(if end == count { 0 } else { end }),
         }
     }
@@ -527,6 +564,26 @@ pub fn panel_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_borrows_only_spare_rows_for_reverse_navigation() {
+        let compact = LauncherLayout::fit(66., 424., 6, Some(false), 9, 8);
+        assert_eq!(compact.shortcuts, 6);
+        assert!(compact.agents);
+        assert_eq!(compact.workspaces, 6..9);
+        assert_eq!((compact.previous, compact.next), (None, Some(0)));
+
+        let tall = LauncherLayout::fit(66., 640., 6, Some(false), 9, 8);
+        assert_eq!(tall.workspaces, 6..9);
+        assert_eq!((tall.previous, tall.next), (Some(3), Some(0)));
+        let expanded = LauncherLayout::fit(66., 640., 6, Some(true), 9, 8);
+        assert_eq!(expanded.workspaces, tall.workspaces);
+        assert_eq!((expanded.previous, expanded.next), (None, Some(0)));
+
+        let full = LauncherLayout::fit(66., 640., 6, None, 32, 31);
+        assert_eq!(full.workspaces, 28..32);
+        assert_eq!((full.previous, full.next), (None, Some(0)));
+    }
+
     #[test]
     fn launcher_keeps_active_and_wraps_even_when_only_the_footer_fits() {
         for height in [61., 96., 155., 215., 310., 440., 548., 640., 800.] {

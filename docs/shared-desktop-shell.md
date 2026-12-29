@@ -23,24 +23,30 @@ readings can shrink to their symbols. When the center has room, hover a
 compact symbol to see its reading in place of the window title. Moving
 away restores the title. Changing readings leave the click targets in place.
 
-On the **left**, scroll over a workspace number or the numbered arrow to
-step from the active workspace, wrapping at either end. Click the arrow to
-switch to the first workspace on the next page. For example, with nine
-workspaces and three rows, the first page shows 1–3 and the arrow goes to
-4. A dot marks an occupied workspace and a diamond marks an urgent one.
-The music note opens or raises JWM Player.
+On the **left**, scroll over a workspace number or a numbered arrow to
+step from the active workspace, wrapping at either end. Click an arrow
+to go to the workspace it names. With nine workspaces and three rows,
+the first page shows 1–3 and the forward arrow goes to 4. When space
+permits, a back arrow goes to 7. A dot under a number marks an occupied
+workspace. A diamond marks an urgent window, including on the page
+indicator when the workspace is out of view. The music note opens or
+raises JWM Player.
 
-On the **right**, the sliders show percentages. Click the speaker icon to
-mute or unmute, drag a track for an absolute level, or scroll over it to
-adjust in five-point steps. A dash means the device is unavailable.
-When space permits, the pulse, half-circle, calendar and display buttons
-open Live Activities, Appearance, Calendar and Wallpaper. The gear opens
-Control Center.
+On the **right**, click the speaker icon to toggle mute. Scroll anywhere
+on the sound or brightness card to adjust the level in five-point steps.
+Drag the track for an absolute level. The grip and percentage follow the
+pointer during the drag, then show the device reading on release. A dash
+means the device is unavailable. If only one slider fits, an available
+device takes priority. When space permits, the pulse, half-circle, calendar
+and display buttons open Live Activities, Appearance, Calendar and
+Wallpaper. The gear opens Control Center.
 
 On native Wayland, select the keyboard button to enter keyboard mode.
-Tab and Down move forward, Up moves back, and disabled controls are skipped.
-Left and Right adjust the focused slider. Enter activates a button. Escape
-dismisses the panel and returns keyboard control to the desktop.
+Tab and Down move forward. Shift+Tab and Up move back. Home and End jump
+to the first and last enabled controls. Left and Right navigate the Dock
+or adjust a focused slider by five percentage points. Hold Shift for
+one-point adjustments. Space, Enter and keypad Enter activate buttons.
+Escape dismisses the panel and returns keyboard control to the desktop.
 
 ## Live activities
 
@@ -74,10 +80,12 @@ applies only to the backends, themes and input paths actually exercised.
 
 ## Dock tasks and previews
 
-The bottom Dock shortens task labels and then switches to icons as the
-window count grows. Click the overflow count to cycle through hidden
-windows. Narrow Docks keep play/pause first, then add the player shortcut,
-previous and next buttons, and track details as space permits.
+The bottom Dock shortens task labels as the window count grows. If
+windows overflow, scroll over a task or the **+N** button to move one
+window at a time. Click **+N** to advance a page. The line below the count
+shows the current position. Browsing wraps around and leaves the active
+window focused. Narrow Docks keep play/pause first, then add the player
+shortcut, previous and next buttons, and track details as space permits.
 
 The bottom Dock follows the pointer continuously as it moves within a task
 button. Nearby icons scale and lift with a spring, then settle when the
@@ -448,12 +456,11 @@ with the unavailable layout highlighted. Select a session or application to
 use it independently.
 Scenes do not recover arbitrary application content or unsupported cloud sessions.
 
-On native Wayland sidebars, the explicit `⌨` end-cap enters keyboard mode;
-ordinary hover retains application keyboard focus. Tab/Up/Down navigate the
-same controls as the pointer, Left/Right adjust a focused slider, Enter activates,
-and Esc dismisses the panel and returns keyboard focus. Focus is released on
-hide, seat removal, lock takeover, and layer destruction. X11 currently retains
-pointer interaction and does not advertise this native keyboard capability.
+On native Wayland, ordinary hover keeps the application focused. Select
+the `⌨` button to [navigate the sidebar](#using-the-four-edges). Focus
+follows a control across layout changes when its identity is unambiguous.
+Hiding the panel, removing the seat, locking the session or destroying the
+layer releases focus. X11 sidebars use pointer interaction.
 
 ### Semantic appearance and Agent activity
 
@@ -463,6 +470,11 @@ render/input threads take the latest validated snapshot without waiting. Missing
 or incompatible replies retain the last valid appearance. Font family/size and
 surface alpha are separate from text alpha; density changes spacing and control
 geometry while retaining the selected point size and matching pointer regions.
+
+Header-only updates such as the clock leave the sidebars untouched.
+Visible panels repaint when their own content or style changes. A hidden
+Wayland panel draws the latest state when it opens. Its transparent trigger
+reuses its buffer until the surface changes size.
 
 For shared appearance, use top-level `ui_theme = "inherit"` in the bar's TOML.
 `ui_theme = "nord"` (or another named desktop theme) is a frontend override;

@@ -310,6 +310,32 @@ impl DockMotion {
 /// Logical rectangle `[x, y, width, height]`.
 pub type Rect = [f32; 4];
 
+/// Dock browsing never changes window focus. A wheel step moves one slot;
+/// activating the overflow control advances a full page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockStep {
+    Previous,
+    Next,
+    Page,
+}
+
+impl DockStep {
+    pub fn offset(self, current: usize, visible: usize, count: usize) -> usize {
+        if visible == 0 || visible >= count {
+            return 0;
+        }
+        let start = current % count;
+        match self {
+            Self::Previous => start.checked_sub(1).unwrap_or(count - 1),
+            Self::Next => (start + 1) % count,
+            Self::Page => start
+                .checked_add(visible)
+                .filter(|&i| i < count)
+                .unwrap_or(0),
+        }
+    }
+}
+
 /// Running-window slots in the space between the media card and Dock shortcuts.
 /// Keep the final button reachable when long titles collapse into icons. Its
 /// position depends on the inventory size, never on the active window or page.
@@ -606,6 +632,29 @@ mod tests {
         theme.radius = 5.0;
         assert_eq!(theme.list_row_height(18.0, 600.0, 12), 38.0);
         assert_eq!(theme.button_radius(), 5.0);
+    }
+
+    #[test]
+    fn dock_pages_reach_every_task_then_wrap_without_a_partial_page_loop() {
+        for count in 2usize..=50 {
+            for visible in 1..count {
+                let mut offset = 0;
+                let mut visited = vec![false; count];
+                for _ in 0..count.div_ceil(visible) {
+                    for i in offset..offset + visible {
+                        visited[i % count] = true;
+                    }
+                    offset = DockStep::Page.offset(offset, visible, count);
+                }
+                assert!(visited.into_iter().all(|seen| seen));
+                assert_eq!(offset, 0);
+                let last = DockStep::Previous.offset(0, visible, count);
+                assert_eq!(last, count - 1);
+                assert_eq!(DockStep::Next.offset(last, visible, count), 0);
+            }
+        }
+        assert_eq!(DockStep::Next.offset(10, 0, 0), 0);
+        assert_eq!(DockStep::Page.offset(10, 4, 3), 0);
     }
 
     #[test]

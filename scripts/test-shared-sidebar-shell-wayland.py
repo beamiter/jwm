@@ -514,9 +514,28 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 wait_for(lambda: 32 in app_keys(), "Enter dismissal restores application keyboard focus")
                 assert 28 not in app_keys(), "sidebar Enter leaked into the application"
                 assert 103 not in app_keys(), "sidebar Up leaked into the application"
+                record("arrows and Enter activate sidebar dismissal without leaking keys")
+                # Each path lands on Hide. A reverse Tab from Home wraps
+                # to the keyboard button, which is also the End target.
+                for first_key, steps, activate, codes in [
+                    ("Home", ["Shift+Tab", "Up"], "space", {102, 15, 103, 57}),
+                    ("End", ["Up"], "KP_Enter", {107, 103, 96}),
+                ]:
+                    pointer(width / 2, height / 2)
+                    reveal_left()
+                    click_keyboard_control()
+                    before = len(app_keys())
+                    key_and_wait_for_focus(first_key, "leave")
+                    run("xdotool", "key", "--delay", "60", *steps)
+                    key_and_wait_for_focus(activate, "enter")
+                    assert not codes.intersection(app_keys()[before:]), "sidebar keys escaped to the application"
+                record("Home, reverse Tab, End, Space and keypad Enter return focus through Hide")
                 result["native_application_keys"] = app_keys()
                 result["native_keyboard_focus_events"] = focus_events()
-                record("arrows and Enter activate sidebar dismissal without leaking keys")
+                # Hide also dismisses a pinned panel. Restore the initial
+                # state before subsequent density or launcher checks.
+                pointer(width / 2, height / 2)
+                reveal_left()
             if args.theme_transitions:
                 from PIL import Image
                 pointer(width / 2, height / 2)
