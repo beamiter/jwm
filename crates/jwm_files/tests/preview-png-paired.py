@@ -33,11 +33,15 @@ FRACTIONAL_RGBA_SIZE = (2047, 4095)
 # 1792x3584 stays below the 8,388,608-pixel production envelope.
 LARGE_SQUARE_SIZE = (1792, 3584)
 LARGE_SQUARE_LAYOUTS = {f"{name}-square8": color for name, color in (COLORS | ALPHA_COLORS | RGBA_COLORS).items()}
-ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS | LARGE_SQUARE_LAYOUTS
+# 1800x4480 produces an exact 180x448 10x Fit while staying below
+# the unchanged 8,388,608-pixel envelope (8,064,000 source pixels).
+ADDITIONAL_SQUARE_SIZE = (1800, 4480)
+ADDITIONAL_SQUARE_LAYOUTS = {f"{name}-square10": color for name, color in (COLORS | ALPHA_COLORS | RGBA_COLORS).items()}
+ALL_COLORS = COLORS | ALPHA_COLORS | RGBA_COLORS | FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS | LARGE_SQUARE_LAYOUTS | ADDITIONAL_SQUARE_LAYOUTS
 FRACTIONAL_LAYOUTS = FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS
 FRACTIONAL_STREAM_LAYOUTS = FRACTIONAL_COLORS | FRACTIONAL_RGBA_COLORS | {"gray-alpha-fractional": FRACTIONAL_GRAY_COLORS["gray-alpha-fractional"]}
-GRAY_ALPHA_LAYOUTS = ALPHA_COLORS | {"gray-alpha-fractional": FRACTIONAL_GRAY_COLORS["gray-alpha-fractional"], "gray-alpha-square8": LARGE_SQUARE_LAYOUTS["gray-alpha-square8"]}
-RGBA_LAYOUTS = RGBA_COLORS | FRACTIONAL_RGBA_COLORS | {"rgba-square8": LARGE_SQUARE_LAYOUTS["rgba-square8"]}
+GRAY_ALPHA_LAYOUTS = ALPHA_COLORS | {"gray-alpha-fractional": FRACTIONAL_GRAY_COLORS["gray-alpha-fractional"], "gray-alpha-square8": LARGE_SQUARE_LAYOUTS["gray-alpha-square8"], "gray-alpha-square10": ADDITIONAL_SQUARE_LAYOUTS["gray-alpha-square10"]}
+RGBA_LAYOUTS = RGBA_COLORS | FRACTIONAL_RGBA_COLORS | {"rgba-square8": LARGE_SQUARE_LAYOUTS["rgba-square8"], "rgba-square10": ADDITIONAL_SQUARE_LAYOUTS["rgba-square10"]}
 ALL_ALPHA = GRAY_ALPHA_LAYOUTS | RGBA_LAYOUTS
 SEQUENCE = ("baseline", "candidate", "candidate", "baseline")
 TRIALS = 3
@@ -46,6 +50,8 @@ TRIALS = 3
 def source_size(layout):
     if layout in LARGE_SQUARE_LAYOUTS:
         return LARGE_SQUARE_SIZE
+    if layout in ADDITIONAL_SQUARE_LAYOUTS:
+        return ADDITIONAL_SQUARE_SIZE
     if layout in FRACTIONAL_RGBA_COLORS | FRACTIONAL_GRAY_COLORS:
         return FRACTIONAL_RGBA_SIZE
     return FRACTIONAL_SIZE if layout in FRACTIONAL_COLORS else SIZE
@@ -65,7 +71,7 @@ def fixture(root, layout):
             name, size, rgb = ("03-large-alpha.png" if layout in ALL_ALPHA else "03-large-opaque.png",
                                source_size(layout), ALL_COLORS[layout])
         image = corpus.fixture_image(index, size, rgb)
-        if index == 3 and layout in ("gray", "gray-fractional", "gray-square8"):
+        if index == 3 and layout in ("gray", "gray-fractional", "gray-square8", "gray-square10"):
             image = image.convert("L")
         if index == 3 and layout in ALL_ALPHA:
             image = image.convert("RGBA" if layout in RGBA_LAYOUTS else "LA")
@@ -84,7 +90,7 @@ def fixture(root, layout):
         with Image.open(path) as read:
             read.load()
             if index == 3:
-                mode = {"gray-square8": "L", "rgb-square8": "RGB", "gray-alpha-square8": "LA", "rgba-square8": "RGBA", "gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA", "rgb-fractional": "RGB", "rgba-fractional": "RGBA", "gray-fractional": "L", "gray-alpha-fractional": "LA"}[layout]
+                mode = {"gray-square10": "L", "rgb-square10": "RGB", "gray-alpha-square10": "LA", "rgba-square10": "RGBA", "gray-square8": "L", "rgb-square8": "RGB", "gray-alpha-square8": "LA", "rgba-square8": "RGBA", "gray": "L", "rgb": "RGB", "gray-alpha": "LA", "rgba": "RGBA", "rgb-fractional": "RGB", "rgba-fractional": "RGBA", "gray-fractional": "L", "gray-alpha-fractional": "LA"}[layout]
                 if read.mode != mode or "transparency" in read.info or read.size != size:
                     raise ValueError("wrong packed PNG layout")
                 if layout in ALL_ALPHA and any(
@@ -294,17 +300,17 @@ def receipt(report, manifest, binary_sha, layout, allocation=False, streaming=No
     return samples
 
 
-def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, streaming=False, fractional_streaming=False, large_square_streaming=False):
+def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=False, fractional_gray=False, square_gray=False, allocation=False, streaming=False, fractional_streaming=False, large_square_streaming=False, additional_square_streaming=False):
     hashes = {variant: digest(root / variant) for variant in set(SEQUENCE)}
     if len(set(hashes.values())) != 2:
         raise ValueError("identical before/after binaries")
     result = {}
-    for layout in (LARGE_SQUARE_LAYOUTS if large_square_streaming else FRACTIONAL_STREAM_LAYOUTS if fractional_streaming else COLORS | ALPHA_COLORS | RGBA_COLORS if streaming else {"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
+    for layout in (ADDITIONAL_SQUARE_LAYOUTS if additional_square_streaming else LARGE_SQUARE_LAYOUTS if large_square_streaming else FRACTIONAL_STREAM_LAYOUTS if fractional_streaming else COLORS | ALPHA_COLORS | RGBA_COLORS if streaming else {"gray": COLORS["gray"], **ALPHA_COLORS} if square_gray else FRACTIONAL_GRAY_COLORS if fractional_gray else FRACTIONAL_RGBA_COLORS if fractional_rgba else FRACTIONAL_COLORS if fractional else RGBA_COLORS if rgba else ALPHA_COLORS if alpha else COLORS):
         groups = {variant: [] for variant in hashes}
         manifest = root / layout / "manifest.json"
         for index, variant in enumerate(SEQUENCE, 1):
             args = (root / f"{layout}-{index}", manifest, hashes[variant], layout)
-            if streaming or fractional_streaming or large_square_streaming:
+            if streaming or fractional_streaming or large_square_streaming or additional_square_streaming:
                 samples = receipt(*args, streaming=(variant == "candidate"))
             else:
                 samples = receipt(*args, allocation=True) if allocation and variant == "candidate" else receipt(*args)
@@ -315,6 +321,8 @@ def summary(root, alpha=False, rgba=False, fractional=False, fractional_rgba=Fal
             raise ValueError("different fitted output geometry")
         if large_square_streaming and next(iter(outputs)) != (224, 448):
             raise ValueError("large-square fixture did not exercise the 8x reduction")
+        if additional_square_streaming and next(iter(outputs)) != (180, 448):
+            raise ValueError("additional-square fixture did not exercise the 10x reduction")
         if square_gray or streaming:
             if next(iter(outputs)) != (768, 432):
                 raise ValueError("gray/gray-alpha fixture did not exercise the 5x square reduction")
@@ -381,12 +389,13 @@ def main():
     layouts.add_argument("--streaming", action="store_true")
     layouts.add_argument("--fractional-streaming", action="store_true")
     layouts.add_argument("--large-square-streaming", action="store_true")
+    layouts.add_argument("--additional-square-streaming", action="store_true")
     p.add_argument("--allocation", action="store_true", help="require candidate admission receipts")
     args = p.parse_args()
     if args.fixture:
         fixture(args.root, args.fixture)
     else:
-        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, streaming=args.streaming, fractional_streaming=args.fractional_streaming, large_square_streaming=args.large_square_streaming), indent=2))
+        print(json.dumps(summary(args.root, alpha=args.alpha, rgba=args.rgba, fractional=args.fractional, fractional_rgba=args.fractional_rgba, fractional_gray=args.fractional_gray, square_gray=args.square_gray, allocation=args.allocation, streaming=args.streaming, fractional_streaming=args.fractional_streaming, large_square_streaming=args.large_square_streaming, additional_square_streaming=args.additional_square_streaming), indent=2))
 
 
 if __name__ == "__main__":

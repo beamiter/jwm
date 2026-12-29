@@ -93,6 +93,22 @@ jobs:
           /usr/bin/python3 scripts/test-native-image-gallery.py \
             --viewer target/native-apps/debug/jwm-image-viewer \
             --output-dir artifacts/native-apps/gallery --trials 1
+      - name: Exercise exact 10x PNG gallery thumbnail path
+        id: picture-gallery-square10
+        run: |
+          /usr/bin/python3 scripts/test-native-image-gallery.py \
+            --viewer target/native-apps/debug/jwm-image-viewer \
+            --output-dir artifacts/native-apps/gallery-square10 --trials 1 \
+            --fixture png-square10 --source-revision "$GITHUB_SHA"
+      - name: Upload Picture square gallery receipt
+        if: ${{ !cancelled() && (steps.picture-gallery-square10.outcome == 'success' || steps.picture-gallery-square10.outcome == 'failure') }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: picture-gallery-square10-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/native-apps/gallery-square10
+          if-no-files-found: error
+          retention-days: 7
       - name: Exercise large native Viewer regions and worker retirement
         run: |
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
@@ -174,6 +190,7 @@ jobs:
             artifacts/native-apps/advanced-preview
             artifacts/native-apps/mermaid-*
             artifacts/native-apps/gallery
+            artifacts/native-apps/gallery-square10
             artifacts/native-apps/regions
             artifacts/native-apps/tiff-navigation
             artifacts/native-app-theme/*.png

@@ -304,6 +304,15 @@ enum StreamFit {
     Image(SizedImagePreview),
 }
 
+fn streaming_square_factor(source: (u32, u32), width: u32, height: u32) -> Option<u32> {
+    let scale = source.0 / width;
+    (source.0.is_multiple_of(width)
+        && source.1.is_multiple_of(height)
+        && scale == source.1 / height
+        && matches!(scale, 2..=16))
+    .then_some(scale)
+}
+
 /// Fit eligible noninterlaced PNGs one output row at a time. No full
 /// source-size raster is needed; the complete CRC/trailer validation
 /// still completes before any result is returned.
@@ -329,10 +338,7 @@ fn try_stream_png_fit(
     let Ok((width, height)) = size.dimensions(source.0, source.1) else {
         return Ok(StreamFit::Ineligible);
     };
-    let square = source.0.is_multiple_of(width)
-        && source.1.is_multiple_of(height)
-        && source.0 / width == source.1 / height
-        && matches!(source.0 / width, 2..=6 | 8 | 12 | 16);
+    let square = streaming_square_factor(source, width, height).is_some();
     let fractional = !source.0.is_multiple_of(width) || !source.1.is_multiple_of(height);
     if !square && !fractional {
         return Ok(StreamFit::Ineligible);
@@ -379,7 +385,7 @@ fn try_stream_png_fit(
                     16 => {
                         stream_bands::<$channels, 16>(reader, width, height, cancel, &mut timings)
                     }
-                    _ => unreachable!(),
+                    _ => stream_bands::<$channels, 0>(reader, width, height, cancel, &mut timings),
                 }
             }
         };
@@ -414,10 +420,18 @@ fn stream_bands<const C: usize, const S: usize>(
     cancel: &dyn Fn() -> bool,
     timings: &mut PreviewDecodeTimings,
 ) -> Result<ImagePreview, ImageDecodeError> {
-    let stride = width as usize * S * C;
-    let span = S * C;
-    let area = (S * S) as u32;
-    let mut band = vec![0; stride * S];
+    // Other admitted exact factors share one runtime specialization per
+    // layout. Previously measured constant factors retain their specialization.
+    // Admission requires equal, integral axes and a factor in 2..=16.
+    let scale = if S == 0 {
+        reader.info().width as usize / width as usize
+    } else {
+        S
+    };
+    let stride = width as usize * scale * C;
+    let span = scale * C;
+    let area = (scale * scale) as u32;
+    let mut band = vec![0; stride * scale];
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for _ in 0..height {
         let start = Instant::now();
@@ -728,10 +742,43 @@ pub fn decode_viewer_thumbnail(
     };
     match format {
         PreviewFormat::Png => {
-            Ok(
-                fit_viewer_samples(decode_viewer_samples(bytes, format, cancel)?, size, cancel)?
-                    .image,
-            )
+            if edge == 0 {
+                // Preserve original error precedence for invalid dimensions.
+                return Ok(fit_viewer_samples(
+                    decode_viewer_samples(bytes, format, cancel)?,
+                    size,
+                    cancel,
+                )?
+                .image);
+            }
+            let start = Instant::now();
+            // Preserve the Viewer decoder's stricter original admission
+            // (for example 16-bit and EXIF PNGs) before attempting a fit.
+            let (mut reader, source, pixels) = open_png(bytes, Consumer::Viewer, cancel)?;
+            let dimensions = size.dimensions(source.0, source.1)?;
+            // Only the proven exact-square filter is shared with gallery
+            // thumbnails. Keep the original fractional/profiled fallback.
+            // Smaller thumbnails and packed opaque grayscale do not
+            // consistently benefit at the gallery's measured 192px edge.
+            // Keep those original paths; expanded gray-alpha is eligible.
+            let samples = if pixels >= 2_000_000
+                && reader.output_color_type().0 != png::ColorType::Grayscale
+                && streaming_square_factor(source, dimensions.0, dimensions.1).is_some()
+            {
+                match try_stream_png_fit(&mut reader, source, pixels, size, start, cancel)? {
+                    StreamFit::Image(image) if reader.info().exif_metadata.is_none() => {
+                        return Ok(image.image);
+                    }
+                    StreamFit::Image(_) | StreamFit::Restart => {
+                        drop(reader);
+                        decode_png_samples(bytes, Consumer::Viewer, cancel)?
+                    }
+                    StreamFit::Ineligible => decode_png_reader(reader, source, pixels, cancel)?,
+                }
+            } else {
+                decode_png_reader(reader, source, pixels, cancel)?
+            };
+            Ok(fit_viewer_samples(samples, size, cancel)?.image)
         }
         PreviewFormat::Jpeg => Ok(decode_sized_jpeg(bytes, size, Consumer::Viewer, cancel)?.image),
     }
@@ -1693,7 +1740,7 @@ mod streaming_png_probe {
             png::ColorType::Rgb,
             png::ColorType::Rgba,
         ] {
-            for s in [2, 3, 4, 5, 6, 8, 12, 16] {
+            for s in 2..=16 {
                 for (w, h) in [(1, 1), (7, 5), (13, 9), (97, 53)] {
                     let bytes = fixture(w * s, h * s, color);
                     let size = PreviewSize::Fit {
@@ -1706,6 +1753,22 @@ mod streaming_png_probe {
                     assert!(new.timings.streamed);
                     assert!(!old.timings.streamed);
                     assert_eq!(new.image, old.image);
+                    let edge = w.max(h);
+                    let gallery =
+                        decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false)
+                            .unwrap();
+                    let gallery_old = fit_viewer_samples(
+                        decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false).unwrap(),
+                        PreviewSize::Fit {
+                            width: edge,
+                            height: edge,
+                        },
+                        &|| false,
+                    )
+                    .unwrap()
+                    .image;
+                    assert_eq!(gallery, gallery_old);
+                    assert_eq!(gallery, old.image);
                     assert_eq!(
                         (new.source_width, new.source_height),
                         (old.source_width, old.source_height)
@@ -1723,6 +1786,174 @@ mod streaming_png_probe {
                             .is_err()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn additional_square_stream_keeps_cancellation_and_fallback_bounds() {
+        let bytes = fixture(170, 110, png::ColorType::Rgba);
+        let size = PreviewSize::Fit {
+            width: 17,
+            height: 11,
+        };
+        let checks = std::cell::Cell::new(0);
+        assert!(matches!(
+            decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            }),
+            Err(ImageDecodeError::Cancelled)
+        ));
+        assert_eq!(checks.get(), 10);
+        for cut in [8, 32, bytes.len() / 2, bytes.len() - 1] {
+            assert!(full(&bytes[..cut], size, &|| false).is_err());
+            assert!(
+                decode_preview_image(&bytes[..cut], PreviewFormat::Png, size, &|| false).is_err()
+            );
+        }
+        let bytes = fixture(17 * 7, 17 * 5, png::ColorType::Rgba);
+        let size = PreviewSize::Fit {
+            width: 7,
+            height: 5,
+        };
+        let after = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+        assert!(!after.timings.streamed);
+        assert_eq!(after.image, full(&bytes, size, &|| false).unwrap().image);
+    }
+
+    #[test]
+    fn viewer_square_thumbnail_preserves_viewer_admission_and_fallbacks() {
+        let (w, h) = (1920, 1080);
+        let edge = 192;
+        let size = PreviewSize::Fit {
+            width: edge,
+            height: edge,
+        };
+        let bytes = fixture(w, h, png::ColorType::Rgba);
+        let old = |bytes: &[u8]| {
+            fit_viewer_samples(
+                decode_viewer_samples(bytes, PreviewFormat::Png, &|| false)?,
+                size,
+                &|| false,
+            )
+            .map(|out| out.image)
+        };
+        assert_eq!(
+            decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false).unwrap(),
+            old(&bytes).unwrap()
+        );
+        let mut corrupt = bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        for input in [&bytes[..], &corrupt[..]] {
+            let before = decode_viewer_samples(input, PreviewFormat::Png, &|| false)
+                .and_then(|samples| {
+                    fit_viewer_samples(
+                        samples,
+                        PreviewSize::Fit {
+                            width: 0,
+                            height: 0,
+                        },
+                        &|| false,
+                    )
+                })
+                .map(|out| out.image);
+            let after = decode_viewer_thumbnail(input, PreviewFormat::Png, 0, &|| false);
+            assert_eq!(before, after);
+        }
+        for bad in [&corrupt[..], &bytes[..bytes.len() - 1]] {
+            assert!(old(bad).is_err());
+            assert!(decode_viewer_thumbnail(bad, PreviewFormat::Png, edge, &|| false).is_err());
+        }
+        // The full Viewer path rejects these inputs, even though Preview
+        // may normalize sixteen-bit samples or disregard orientation.
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let mut info = png::Info::with_size(w, h);
+            info.color_type = png::ColorType::Grayscale;
+            info.bit_depth = depth;
+            if depth == png::BitDepth::Eight {
+                info.exif_metadata =
+                    Some(vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0].into());
+            }
+            let mut encoded = Vec::new();
+            png::Encoder::with_info(&mut encoded, info)
+                .unwrap()
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![
+                    42;
+                    (w * h) as usize
+                        * if depth == png::BitDepth::Sixteen {
+                            2
+                        } else {
+                            1
+                        }
+                ])
+                .unwrap();
+            assert!(old(&encoded).is_err());
+            assert!(
+                decode_viewer_thumbnail(&encoded, PreviewFormat::Png, edge, &|| false).is_err()
+            );
+        }
+        let mut info = png::Info::with_size(w, h);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(srgb_icc_profile().unwrap().into());
+        let mut profiled = Vec::new();
+        png::Encoder::with_info(&mut profiled, info)
+            .unwrap()
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![123; (w * h * 4) as usize])
+            .unwrap();
+        assert_eq!(
+            decode_viewer_thumbnail(&profiled, PreviewFormat::Png, edge, &|| false).unwrap(),
+            old(&profiled).unwrap()
+        );
+        let checks = std::cell::Cell::new(0);
+        assert!(matches!(
+            decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 10
+            }),
+            Err(ImageDecodeError::Cancelled)
+        ));
+        assert_eq!(checks.get(), 10);
+        // A fractional size and a square factor above the admitted envelope
+        // still use the original consumer with identical result.
+        for (sw, sh) in [(171, 111), (17 * 192, 17 * 108)] {
+            let bytes = fixture(sw, sh, png::ColorType::Rgb);
+            assert_eq!(
+                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false).unwrap(),
+                old(&bytes).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn large_exact_viewer_gallery_matches_original_all_channels() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for factor in [10, 15] {
+                let bytes = fixture(192 * factor, 108 * factor, color);
+                let size = PreviewSize::Fit {
+                    width: 192,
+                    height: 192,
+                };
+                let original = fit_viewer_samples(
+                    decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false).unwrap(),
+                    size,
+                    &|| false,
+                )
+                .unwrap()
+                .image;
+                let actual =
+                    decode_viewer_thumbnail(&bytes, PreviewFormat::Png, 192, &|| false).unwrap();
+                assert_eq!((actual.width, actual.height), (192, 108));
+                assert_eq!(actual, original);
             }
         }
     }
@@ -2014,6 +2245,117 @@ mod streaming_png_probe {
         }
     }
     #[test]
+    #[ignore = "paired additional exact-square PNG reductions"]
+    fn compare_additional_square_streaming() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for scale in [7, 9, 10, 11, 13, 14, 15] {
+                let (width, height) = (3840 / scale, 2160 / scale);
+                let bytes = fixture(width * scale, height * scale, color);
+                assert!(bytes.len() <= IMAGE_PREVIEW_BYTE_LIMIT);
+                let size = PreviewSize::Fit { width, height };
+                for trial in 0..12 {
+                    for control in [trial % 2 != 0, trial % 2 == 0] {
+                        let measure = |old: bool| {
+                            let start = Instant::now();
+                            let out = if old || control {
+                                full(&bytes, size, &|| false).unwrap()
+                            } else {
+                                let decoded =
+                                    decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                                        false
+                                    })
+                                    .unwrap();
+                                assert!(decoded.timings.streamed);
+                                decoded
+                            };
+                            (out.image, start.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "ADDITIONAL_SQUARE,{color:?},{scale},{control},{trial},{:.6},{:.6}",
+                            a.1, b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired actual Picture gallery thumbnail decoding"]
+    fn compare_viewer_square_thumbnail() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            for factor in [5, 8, 10, 15] {
+                let production_edge = std::env::var_os("JWM_GALLERY_EDGE_192").is_some();
+                let (sw, sh, edge) = if production_edge {
+                    (192 * factor, 108 * factor, 192)
+                } else {
+                    (3840, 2160, 3840 / factor)
+                };
+                let bytes = fixture(sw, sh, color);
+                let size = PreviewSize::Fit {
+                    width: edge,
+                    height: edge,
+                };
+                for trial in 0..10 {
+                    for control in [trial % 2 != 0, trial % 2 == 0] {
+                        let measure = |old: bool| {
+                            let start = Instant::now();
+                            let image = if old || control {
+                                fit_viewer_samples(
+                                    decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false)
+                                        .unwrap(),
+                                    size,
+                                    &|| false,
+                                )
+                                .unwrap()
+                                .image
+                            } else {
+                                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false)
+                                    .unwrap()
+                            };
+                            (image, start.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "{},{color:?},{factor},{control},{trial},{:.6},{:.6}",
+                            if production_edge {
+                                "VIEWER_EDGE192"
+                            } else {
+                                "VIEWER_SQUARE"
+                            },
+                            a.1,
+                            b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "paired large exact-square PNG reductions"]
     fn compare_large_square_streaming() {
         for color in [
@@ -2067,26 +2409,43 @@ mod streaming_png_probe {
     fn isolated_large_square_memory() {
         let bytes = std::fs::read(std::env::var_os("PNG_FIXTURE").unwrap()).unwrap();
         let scale: u32 = std::env::var("PNG_SCALE").unwrap().parse().unwrap();
-        assert!([8, 12, 16].contains(&scale));
-        let size = PreviewSize::Fit {
-            width: 3840 / scale,
-            height: 2160 / scale,
+        assert!([8, 10, 12, 15, 16].contains(&scale));
+        let (sw, sh) = if std::env::var_os("PNG_VIEWER_EDGE_192").is_some() {
+            (192 * scale, 108 * scale)
+        } else {
+            (3840, 2160)
         };
-        let out = if std::env::var("PNG_ARM").unwrap() == "full" {
-            full(&bytes, size, &|| false).unwrap()
+        let size = PreviewSize::Fit {
+            width: sw / scale,
+            height: sh / scale,
+        };
+        let full_arm = std::env::var("PNG_ARM").unwrap() == "full";
+        let image = if std::env::var("PNG_CONSUMER").as_deref() == Ok("viewer") {
+            if full_arm {
+                fit_viewer_samples(
+                    decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false).unwrap(),
+                    size,
+                    &|| false,
+                )
+                .unwrap()
+                .image
+            } else {
+                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, sw / scale, &|| false).unwrap()
+            }
+        } else if full_arm {
+            full(&bytes, size, &|| false).unwrap().image
         } else {
             let decoded =
                 decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
             assert!(decoded.timings.streamed);
-            decoded
+            decoded.image
         };
-        let image = out.image;
         assert_eq!(
             (image.width, image.height, image.rgba.len()),
             (
-                3840 / scale,
-                2160 / scale,
-                (3840 / scale * 2160 / scale * 4) as usize
+                sw / scale,
+                sh / scale,
+                (sw / scale * sh / scale * 4) as usize
             )
         );
         let digest = std::hint::black_box(
