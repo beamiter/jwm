@@ -1,0 +1,161 @@
+round,query,aa,trial,old_ms,new_ms,matches,source_reads,fts_used
+pilot,tag:work,false,0,398.462783,352.280418,384,0,false
+pilot,tag:work,true,0,378.415486,473.026708,384,0,false
+pilot,tag:work,true,1,443.229674,603.713580,384,0,false
+pilot,tag:work,false,1,383.964584,303.627406,384,0,false
+pilot,tag:work,false,2,530.026171,263.744862,384,0,false
+pilot,tag:work,true,2,340.282767,349.659838,384,0,false
+pilot,tag:work,true,3,359.800758,358.974481,384,0,false
+pilot,tag:work,false,3,328.587137,336.614088,384,0,false
+pilot,tag:work,false,4,329.755110,237.568253,384,0,false
+pilot,tag:work,true,4,297.005708,477.671219,384,0,false
+pilot,tag:work,true,5,282.148879,425.552807,384,0,false
+pilot,tag:work,false,5,264.426852,220.307191,384,0,false
+pilot,tag:work,false,6,404.071980,240.692602,384,0,false
+pilot,tag:work,true,6,547.184839,382.162558,384,0,false
+pilot,tag:work,true,7,446.051663,359.972470,384,0,false
+pilot,tag:work,false,7,351.313411,251.786569,384,0,false
+pilot,tag:work,false,8,387.222772,203.027083,384,0,false
+pilot,tag:work,true,8,289.712041,362.314041,384,0,false
+pilot,tag:work,true,9,312.293729,300.943425,384,0,false
+pilot,tag:work,false,9,494.860556,209.137946,384,0,false
+pilot,tag:missing,false,0,730.193912,237.172690,0,0,false
+pilot,tag:missing,true,0,306.657379,331.529069,0,0,false
+pilot,tag:missing,true,1,476.222362,478.184289,0,0,false
+pilot,tag:missing,false,1,290.003090,265.020206,0,0,false
+pilot,tag:missing,false,2,317.651312,195.477712,0,0,false
+pilot,tag:missing,true,2,502.183057,318.377010,0,0,false
+pilot,tag:missing,true,3,399.586663,426.040858,0,0,false
+pilot,tag:missing,false,3,305.311818,234.334484,0,0,false
+pilot,tag:missing,false,4,385.076095,189.751104,0,0,false
+pilot,tag:missing,true,4,309.350660,293.496324,0,0,false
+pilot,tag:missing,true,5,287.409691,307.971559,0,0,false
+pilot,tag:missing,false,5,486.312288,212.913607,0,0,false
+pilot,tag:missing,false,6,379.937256,239.048683,0,0,false
+pilot,tag:missing,true,6,315.548450,424.441793,0,0,false
+pilot,tag:missing,true,7,664.230304,649.221835,0,0,false
+pilot,tag:missing,false,7,315.223422,373.858992,0,0,false
+pilot,tag:missing,false,8,333.802741,362.634027,0,0,false
+pilot,tag:missing,true,8,574.955676,276.504739,0,0,false
+pilot,tag:missing,true,9,345.981699,400.153246,0,0,false
+pilot,tag:missing,false,9,434.675567,207.553210,0,0,false
+pilot,tag:work 17,false,0,627.833952,465.061434,24,0,false
+pilot,tag:work 17,true,0,433.373778,511.867999,24,0,false
+pilot,tag:work 17,true,1,448.177858,361.156719,24,0,false
+pilot,tag:work 17,false,1,489.659612,285.450935,24,0,false
+pilot,tag:work 17,false,2,437.216176,207.020787,24,0,false
+pilot,tag:work 17,true,2,355.841587,403.995338,24,0,false
+pilot,tag:work 17,true,3,376.795539,375.289887,24,0,false
+pilot,tag:work 17,false,3,301.895441,270.893828,24,0,false
+pilot,tag:work 17,false,4,288.506153,210.271191,24,0,false
+pilot,tag:work 17,true,4,304.459395,374.699290,24,0,false
+pilot,tag:work 17,true,5,430.020105,395.692001,24,0,false
+pilot,tag:work 17,false,5,589.752962,297.259002,24,0,false
+pilot,tag:work 17,false,6,365.214457,261.262127,24,0,false
+pilot,tag:work 17,true,6,590.898043,399.959431,24,0,false
+pilot,tag:work 17,true,7,298.289918,336.524336,24,0,false
+pilot,tag:work 17,false,7,257.848081,201.456686,24,0,false
+pilot,tag:work 17,false,8,368.776798,253.837681,24,0,false
+pilot,tag:work 17,true,8,497.673222,438.757734,24,0,false
+pilot,tag:work 17,true,9,355.107075,412.394091,24,0,false
+pilot,tag:work 17,false,9,333.920271,182.447544,24,0,false
+pilot,17,false,0,194.932564,221.207533,31,0,false
+pilot,17,true,0,164.569913,251.859371,31,0,false
+pilot,17,true,1,164.281483,222.740185,31,0,false
+pilot,17,false,1,207.330367,223.796410,31,0,false
+pilot,17,false,2,236.822551,200.677540,31,0,false
+pilot,17,true,2,219.418945,146.825357,31,0,false
+pilot,17,true,3,145.268944,147.960831,31,0,false
+pilot,17,false,3,165.908222,129.637972,31,0,false
+pilot,17,false,4,136.360725,128.839447,31,0,false
+pilot,17,true,4,174.801618,143.952979,31,0,false
+pilot,17,true,5,159.750522,139.783890,31,0,false
+pilot,17,false,5,165.352207,192.904699,31,0,false
+pilot,17,false,6,212.127775,208.040549,31,0,false
+pilot,17,true,6,160.132319,204.611892,31,0,false
+pilot,17,true,7,189.237342,173.402178,31,0,false
+pilot,17,false,7,159.104427,193.037916,31,0,false
+pilot,17,false,8,173.936174,164.006397,31,0,false
+pilot,17,true,8,132.849467,146.295879,31,0,false
+pilot,17,true,9,159.170933,165.910627,31,0,false
+pilot,17,false,9,122.779407,134.577855,31,0,false
+final,tag:work,false,0,440.341190,334.982586,384,0,false
+final,tag:work,true,0,365.657140,309.503255,384,0,false
+final,tag:work,true,1,369.759114,333.890944,384,0,false
+final,tag:work,false,1,465.001337,227.251442,384,0,false
+final,tag:work,false,2,335.839076,283.151253,384,0,false
+final,tag:work,true,2,386.963730,317.615571,384,0,false
+final,tag:work,true,3,397.542885,338.702731,384,0,false
+final,tag:work,false,3,375.614475,208.771162,384,0,false
+final,tag:work,false,4,299.543105,246.084328,384,0,false
+final,tag:work,true,4,588.822912,398.581217,384,0,false
+final,tag:work,true,5,273.650999,236.974143,384,0,false
+final,tag:work,false,5,442.778198,207.644353,384,0,false
+final,tag:work,false,6,311.151988,211.932953,384,0,false
+final,tag:work,true,6,572.604383,490.369942,384,0,false
+final,tag:work,true,7,279.053496,300.870797,384,0,false
+final,tag:work,false,7,330.511980,297.410302,384,0,false
+final,tag:work,false,8,356.713788,190.643026,384,0,false
+final,tag:work,true,8,354.363356,353.392782,384,0,false
+final,tag:work,true,9,314.210040,302.471103,384,0,false
+final,tag:work,false,9,483.687708,219.365862,384,0,false
+final,tag:missing,false,0,279.886794,203.706515,0,0,false
+final,tag:missing,true,0,291.584083,296.280879,0,0,false
+final,tag:missing,true,1,390.842199,328.543822,0,0,false
+final,tag:missing,false,1,313.785023,255.083376,0,0,false
+final,tag:missing,false,2,344.530727,200.410522,0,0,false
+final,tag:missing,true,2,308.812391,316.117798,0,0,false
+final,tag:missing,true,3,335.028605,516.449131,0,0,false
+final,tag:missing,false,3,337.175740,202.966900,0,0,false
+final,tag:missing,false,4,385.394562,186.077716,0,0,false
+final,tag:missing,true,4,498.159224,480.755436,0,0,false
+final,tag:missing,true,5,343.587356,406.675323,0,0,false
+final,tag:missing,false,5,333.962359,234.661160,0,0,false
+final,tag:missing,false,6,535.707008,214.417097,0,0,false
+final,tag:missing,true,6,285.647005,385.704965,0,0,false
+final,tag:missing,true,7,354.401547,440.532224,0,0,false
+final,tag:missing,false,7,360.162529,341.516166,0,0,false
+final,tag:missing,false,8,335.071963,223.920877,0,0,false
+final,tag:missing,true,8,439.403997,340.364133,0,0,false
+final,tag:missing,true,9,390.242787,516.212927,0,0,false
+final,tag:missing,false,9,541.457867,235.528146,0,0,false
+final,tag:work 17,false,0,368.093910,309.018027,24,0,false
+final,tag:work 17,true,0,359.288355,331.232474,24,0,false
+final,tag:work 17,true,1,297.699851,426.001895,24,0,false
+final,tag:work 17,false,1,469.441601,203.245646,24,0,false
+final,tag:work 17,false,2,350.491677,234.354333,24,0,false
+final,tag:work 17,true,2,490.186614,311.812854,24,0,false
+final,tag:work 17,true,3,470.946982,455.419735,24,0,false
+final,tag:work 17,false,3,353.907491,255.077644,24,0,false
+final,tag:work 17,false,4,436.302046,254.785123,24,0,false
+final,tag:work 17,true,4,289.747392,517.684002,24,0,false
+final,tag:work 17,true,5,323.855578,271.946197,24,0,false
+final,tag:work 17,false,5,306.527075,201.406457,24,0,false
+final,tag:work 17,false,6,369.680745,191.802943,24,0,false
+final,tag:work 17,true,6,294.817659,385.844493,24,0,false
+final,tag:work 17,true,7,312.076312,329.972076,24,0,false
+final,tag:work 17,false,7,338.986797,350.566162,24,0,false
+final,tag:work 17,false,8,451.558376,295.696244,24,0,false
+final,tag:work 17,true,8,350.849820,345.622719,24,0,false
+final,tag:work 17,true,9,432.099158,315.012772,24,0,false
+final,tag:work 17,false,9,341.994375,285.834826,24,0,false
+final,17,false,0,160.309993,158.175484,31,0,false
+final,17,true,0,161.282420,160.267374,31,0,false
+final,17,true,1,215.636952,222.806713,31,0,false
+final,17,false,1,250.921500,166.129258,31,0,false
+final,17,false,2,146.454069,130.747372,31,0,false
+final,17,true,2,167.639584,149.342669,31,0,false
+final,17,true,3,159.130916,160.559196,31,0,false
+final,17,false,3,189.753359,129.831262,31,0,false
+final,17,false,4,155.587761,138.947126,31,0,false
+final,17,true,4,190.317329,393.379957,31,0,false
+final,17,true,5,229.177996,194.136927,31,0,false
+final,17,false,5,174.577867,187.053865,31,0,false
+final,17,false,6,142.402038,153.228061,31,0,false
+final,17,true,6,217.068225,145.232898,31,0,false
+final,17,true,7,187.796630,220.181912,31,0,false
+final,17,false,7,184.543148,184.902489,31,0,false
+final,17,false,8,145.167334,123.106966,31,0,false
+final,17,true,8,153.706983,139.781238,31,0,false
+final,17,true,9,167.306236,207.290758,31,0,false
+final,17,false,9,233.142941,169.474598,31,0,false

@@ -89,18 +89,47 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
 /// YAML frontmatter `tags:` fields, and Obsidian-style inline `#tag` tokens
 /// outside fenced/inline code spans.
 pub fn tags(text: &str) -> std::collections::BTreeSet<String> {
+    tags_with_span_policy::<true>(text)
+}
+
+fn can_join_tag_spans(text: &str) -> bool {
+    // Early code markers are common in code-heavy notes. Do not search
+    // the full body twice to decide a fallback we already know is safe.
+    // Any tilde in this bounded prefix is conservative (including one
+    // that is not a fence); the full parser handles that case unchanged.
+    let prefix = &text.as_bytes()[..text.len().min(256)];
+    if prefix.contains(&b'`') || prefix.contains(&b'~') {
+        return false;
+    }
+    text.len() <= prefix.len() || (!text.contains('`') && !text.contains("~~~"))
+}
+
+fn tags_with_span_policy<const FAST: bool>(text: &str) -> std::collections::BTreeSet<String> {
     let has_comment = text.contains(TAG_PREFIX);
     let has_frontmatter = text.starts_with("---\n") || text.starts_with("---\r\n");
     let has_inline = text.contains('#');
     if !has_comment && !has_frontmatter && !has_inline {
         return std::collections::BTreeSet::new();
     }
-    let spans = outside_code_spans(text);
+    // Without a backtick or a possible tilde fence, all source lines are
+    // outside code. Adjacent ordinary lines can be treated as one span for
+    // tags only: newline is already an inline-tag boundary, and a standalone
+    // comment still has to occupy its entire original line. Preserve the
+    // public outside_code_spans() per-line representation for other callers.
+    let whole = 0..text.len();
+    let split_spans;
+    let spans = if FAST && !has_comment && !has_inline {
+        // YAML-only metadata does not consult code spans at all.
+        &[][..]
+    } else if FAST && can_join_tag_spans(text) {
+        std::slice::from_ref(&whole)
+    } else {
+        split_spans = outside_code_spans(text);
+        &split_spans
+    };
     let mut result = std::collections::BTreeSet::new();
-    let mut offset = 0;
     if has_comment {
-        for raw in text.split_inclusive('\n') {
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let mut accept_line = |offset: usize, line: &str| {
             let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(value) = line
                 .strip_prefix(TAG_PREFIX)
@@ -118,13 +147,34 @@ pub fn tags(text: &str) -> std::collections::BTreeSet<String> {
                             .all(|tag| tag.chars().count() <= 64 && valid_tag(tag))
                     {
                         result.extend(values.into_iter().map(str::to_lowercase));
-                        if result.len() > 64 {
-                            return std::collections::BTreeSet::new();
-                        }
+                        return result.len() <= 64;
                     }
                 }
             }
-            offset += raw.len();
+            true
+        };
+        if FAST {
+            // Jump to comment prefixes rather than visiting every line in a
+            // long notebook body. An embedded prefix cannot become metadata.
+            for (offset, _) in text.match_indices(TAG_PREFIX) {
+                if offset != 0 && text.as_bytes()[offset - 1] != b'\n' {
+                    continue;
+                }
+                let tail = &text[offset..];
+                let line = &tail[..tail.find('\n').unwrap_or(tail.len())];
+                if !accept_line(offset, line) {
+                    return std::collections::BTreeSet::new();
+                }
+            }
+        } else {
+            let mut offset = 0;
+            for raw in text.split_inclusive('\n') {
+                let line = raw.strip_suffix('\n').unwrap_or(raw);
+                if !accept_line(offset, line) {
+                    return std::collections::BTreeSet::new();
+                }
+                offset += raw.len();
+            }
         }
     }
     let frontmatter_end = if has_frontmatter {
@@ -133,7 +183,7 @@ pub fn tags(text: &str) -> std::collections::BTreeSet<String> {
         0
     };
     if has_inline && result.len() < 64 {
-        extract_inline_tags(text, frontmatter_end, &spans, &mut result);
+        extract_inline_tags(text, frontmatter_end, spans, &mut result);
     }
     if result.len() > 64 {
         return std::collections::BTreeSet::new();
@@ -279,6 +329,129 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_tag_spans_and_comment_jumps_match_original() {
+        let items = [
+            "",
+            "\n",
+            "\r\n",
+            "plain text 中文",
+            " #Rust",
+            "# Heading",
+            "#first\n#second",
+            "~~literal~~ #tag",
+            "~~~markdown\n#hidden\n~~~\n",
+            "`#code` #visible",
+            "``a\n#code`` #visible",
+            "`unmatched #literal",
+            "<!-- jwm-tags: Work, 中文, İ -->",
+            "x<!-- jwm-tags: hidden -->",
+            "\n<!-- jwm-tags: last -->\r\n",
+            "<!-- jwm-tags: invalid, two words -->",
+            "---\ntags: [Work, 中文]\n---\n",
+            "---\r\ntags:\r\n  - x\r\n...\r\n",
+            "正文，#复盘；#É #a/b #123 #-/x",
+            "<!-- jwm-tags: \u{212a}, İ, Σ -->\n",
+            "  <!-- jwm-tags: indented -->",
+            "<!-- jwm-tags: one --> trailing\n",
+            "\n<!-- jwm-tags: two -->\n",
+        ];
+        for x in items {
+            for y in items {
+                for z in items {
+                    let text = format!("{x}{y}{z}");
+                    assert_eq!(
+                        tags(&text),
+                        tags_with_span_policy::<false>(&text),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+        for n in 250..260 {
+            for tail in [
+                "
+~~~
+#hide
+~~~
+#show",
+                "`#hide` #show",
+                "~~literal~~ #show",
+                " #show",
+            ] {
+                let text = format!("{}中{tail}", "x".repeat(n));
+                assert_eq!(tags(&text), tags_with_span_policy::<false>(&text));
+            }
+        }
+        let tags64 = (0..64)
+            .map(|n| format!("tag-{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let excess = format!("<!-- jwm-tags: {tags64} -->\n<!-- jwm-tags: extra -->");
+        assert_eq!(tags(&excess), tags_with_span_policy::<false>(&excess));
+        assert!(tags(&excess).is_empty());
+        let body = "ordinary line 中文, no code.\n".repeat(4096);
+        for tail in [
+            "#Rust #中文",
+            "<!-- jwm-tags: Work -->",
+            "`#code` #actual",
+            "~~~\n#hide\n~~~",
+        ] {
+            let text = format!("---\ntags: [first]\n---\n{body}{tail}");
+            assert_eq!(tags(&text), tags_with_span_policy::<false>(&text));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired portable Notes tag parsing, not display latency"]
+    fn benchmark_joined_tag_spans() {
+        let plain = "ordinary notebook line 中文, no code.\n".repeat(4096);
+        let many_short = "x\n".repeat(30_000);
+        let code = "ordinary line `#hidden` #actual\n".repeat(2048);
+        for (name, body) in [
+            ("heading", format!("# Heading\n{plain}")),
+            ("comment", format!("<!-- jwm-tags: work -->\n{plain}")),
+            (
+                "sparse-inline",
+                format!("# Heading\n{plain}末尾 #Rust，#复盘"),
+            ),
+            (
+                "yaml-only",
+                format!("---\ntags: [Work, 中文]\n---\n{plain}"),
+            ),
+            ("short-lines", format!("# Heading\n{many_short}末尾 #Rust")),
+            ("code", format!("<!-- jwm-tags: work -->\n{code}")),
+            ("tilde-fence", format!("~~~\n#hidden\n~~~\n{plain}#visible")),
+            (
+                "short",
+                "<!-- jwm-tags: work -->\n# Heading\nhello #Rust".into(),
+            ),
+            ("no-tags", plain.clone()),
+        ] {
+            for trial in 0..24 {
+                for aa in [trial % 2 != 0, trial % 2 == 0] {
+                    let measure = |baseline| {
+                        let start = std::time::Instant::now();
+                        let out = if baseline {
+                            tags_with_span_policy::<false>(std::hint::black_box(&body))
+                        } else {
+                            tags(std::hint::black_box(&body))
+                        };
+                        (out, start.elapsed().as_secs_f64() * 1e6)
+                    };
+                    let (a, b) = if trial % 2 == 0 {
+                        (measure(true), measure(aa))
+                    } else {
+                        let b = measure(aa);
+                        (measure(true), b)
+                    };
+                    assert_eq!(a.0, b.0);
+                    println!("TAG_PAIR,{name},{aa},{trial},{:.6},{:.6}", a.1, b.1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn authored_tags_keep_notes_case_and_code_rules() {

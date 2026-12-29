@@ -1,0 +1,42 @@
+#[test]
+#[ignore="paired actual indexed tag search including reconciliation"]
+fn paired_tag_scan() {
+    use std::{fs,time::{Instant,SystemTime,UNIX_EPOCH},sync::{Arc,atomic::AtomicBool}};
+    let dir=std::env::temp_dir().join(format!("jwm-tag-pair-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root=dir.join("root");let cache=dir.join("cache");
+    fs::create_dir_all(&root).unwrap();
+    struct Guard(PathBuf);impl Drop for Guard{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _guard=Guard(dir);
+    let body="x 中文\n".repeat(10_000);
+    for i in 0..512{
+        let note=match i%4{
+          0=>format!("<!-- jwm-tags: Work -->\n# Note\n{body}"),
+          1=>format!("---\ntags: [Work]\n---\n{body}"),
+          2=>format!("# Note\n{body}末尾 #work\n"),
+          _=>format!("# Note\n{body}```\n#work\n```\n"),
+        };
+        let suffix=if i%17==0{"17"}else{"99"};
+        fs::write(root.join(format!("note-{i:04}.md")),format!("{note}{suffix}")).unwrap();
+    }
+    let first=notes_search::scan(&root,&cache,"",Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(first.index_error.is_none()); assert_eq!(first.rows.len(),512);
+    for query in ["tag:work","tag:missing","tag:work 17","17"]{
+        let expected=match query {"tag:work"=>384,"tag:missing"=>0,"tag:work 17"=>(0..512).filter(|i|i%4!=3&&i%17==0).count(),"17"=>(0..512).filter(|i|i%17==0).count(),_=>unreachable!()};
+        for trial in 0..10{
+          for aa in [trial%2!=0,trial%2==0]{
+            let measure=|old:bool|{
+              let start=Instant::now();
+              let (rows,versions,read,reused,fts)=if old{
+                let s=baseline::scan(&root,&cache,query,Arc::new(AtomicBool::new(false))).unwrap();assert!(s.index_error.is_none());(s.rows,s.versions,s.metrics.read_files,s.metrics.reused,s.metrics.fts_used)
+              }else{
+                let s=notes_search::scan(&root,&cache,query,Arc::new(AtomicBool::new(false))).unwrap();assert!(s.index_error.is_none());(s.rows,s.versions,s.metrics.read_files,s.metrics.reused,s.metrics.fts_used)
+              };
+              ((rows,versions,read,reused,fts),start.elapsed().as_secs_f64()*1000.)
+            };
+            let (a,b)=if trial%2==0{(measure(true),measure(aa))}else{let b=measure(aa);(measure(true),b)};
+            assert_eq!(a.0,b.0);assert_eq!(a.0.0.len(),expected);assert_eq!(a.0.2,0);assert_eq!(a.0.3,512);
+            println!("TAG_SCAN,{query},{aa},{trial},{:.6},{:.6},{},{},{}",a.1,b.1,a.0.0.len(),a.0.2,a.0.4);
+          }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+mod before;
+mod after;
+use std::alloc::{GlobalAlloc,Layout,System};
+use std::sync::atomic::{AtomicUsize,Ordering};
+struct Count;
+static CALLS:AtomicUsize=AtomicUsize::new(0);
+static BYTES:AtomicUsize=AtomicUsize::new(0);
+unsafe impl GlobalAlloc for Count {
+    unsafe fn alloc(&self,l:Layout)->*mut u8{
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        BYTES.fetch_add(l.size(),Ordering::Relaxed);
+        unsafe{System.alloc(l)}
+    }
+    unsafe fn alloc_zeroed(&self,l:Layout)->*mut u8{
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        BYTES.fetch_add(l.size(),Ordering::Relaxed);
+        unsafe{System.alloc_zeroed(l)}
+    }
+    unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8{
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        BYTES.fetch_add(n,Ordering::Relaxed);
+        unsafe{System.realloc(p,l,n)}
+    }
+    unsafe fn dealloc(&self,p:*mut u8,l:Layout){unsafe{System.dealloc(p,l)}}
+}
+#[global_allocator] static A:Count=Count;
+fn counted<F:FnOnce()->std::collections::BTreeSet<String>>(f:F)->(std::collections::BTreeSet<String>,usize,usize){
+    CALLS.store(0,Ordering::SeqCst);BYTES.store(0,Ordering::SeqCst);
+    let v=std::hint::black_box(f());
+    let n=CALLS.load(Ordering::SeqCst);let b=BYTES.load(Ordering::SeqCst);
+    (v,n,b)
+}
+fn main(){
+ let plain="ordinary notebook line 中文, no code.\n".repeat(4096);
+ let short="x\n".repeat(30000);
+ let code="ordinary line `#hidden` #actual\n".repeat(2048);
+ for (name,body) in [
+   ("heading",format!("# Heading\n{plain}")),
+   ("comment",format!("<!-- jwm-tags: work -->\n{plain}")),
+   ("sparse-inline",format!("# Heading\n{plain}末尾 #Rust，#复盘")),
+   ("yaml-only",format!("---\ntags: [Work, 中文]\n---\n{plain}")),
+   ("short-lines",format!("# Heading\n{short}末尾 #Rust")),
+   ("code",format!("<!-- jwm-tags: work -->\n{code}")),
+   ("tilde-fence",format!("~~~\n#hidden\n~~~\n{plain}#visible")),
+   ("short","<!-- jwm-tags: work -->\n# Heading\nhello #Rust".into()),
+   ("no-tags",plain.clone()),
+ ]{
+    for trial in 0..4{
+      let (a,b)=if trial%2==0{(counted(||before::tags(&body)),counted(||after::tags(&body)))}else{let b=counted(||after::tags(&body));(counted(||before::tags(&body)),b)};
+      assert_eq!(a.0,b.0);
+      println!("TAG_ALLOC,{name},{trial},{},{},{},{},{}",a.1,b.1,a.2,b.2,a.0.len());
+    }
+ }
+}
