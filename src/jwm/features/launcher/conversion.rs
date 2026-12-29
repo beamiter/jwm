@@ -168,6 +168,9 @@ pub(super) fn convert(
     if let Some(query) = transfer::RateQuery::parse(source, to.dimension) {
         return query.solve(unit_start, tokens, to, explain);
     }
+    if let Some(at) = operator(source, unit_start) {
+        return combine(source, unit_start, tokens, at, &to, explain);
+    }
     let (input, from) = quantity(source, unit_start, tokens, to.dimension)?;
     let value = convert_value(input, &from, &to)?;
     let mode = QueryMode::Conversion {
@@ -175,6 +178,168 @@ pub(super) fn convert(
         unit: to.symbol,
     };
     Ok((mode, explain.then(|| equivalents(input, &from, &to))))
+}
+
+// The arithmetic tokenizer has already consumed the numeric prefix, including
+// exponent signs and operators inside functions. Only split after a unit.
+fn operator(text: &str, start: usize) -> Option<usize> {
+    text.get(start..)?.find(['+', '-']).map(|at| start + at)
+}
+
+// Use a common integral multiple of every unit in the dimension. This keeps
+// 1 ft − 12 in and 1 h − 60 min at zero regardless of the output unit.
+// Area includes thirds (亩), volume includes 1/128 of a US gallon.
+fn increments(unit: &Unit) -> f64 {
+    use Dimension::*;
+    let factor = match unit.dimension {
+        Length => 1e7,
+        Area => 3e8,
+        Volume => 16e12,
+        Speed => 36e6,
+        Mass => 1e9,
+        Time => 1e3,
+        Storage | DataRate => 8.0,
+        Temperature => unreachable!("absolute temperatures are not additive"),
+    };
+    (unit.scale * factor).round()
+}
+
+fn combine(
+    source: &str,
+    start: usize,
+    tokens: &[Token],
+    at: usize,
+    to: &Unit,
+    explain: bool,
+) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
+    if to.dimension == Dimension::Temperature {
+        return Err("Convert one absolute temperature at a time");
+    }
+    let (first, mut rest) = source.split_at(at);
+    let mut parts = smallvec::SmallVec::<[(f64, f64); 8]>::new();
+    let mut ends = smallvec::SmallVec::<[usize; 4]>::new();
+    let mut push = |sign: f64, text: &str, start, tokens: &[Token]| {
+        visit_quantity(text, start, tokens, to.dimension, |input, part, _| {
+            parts.push((sign * input, increments(part)));
+            Ok(())
+        })?;
+        ends.push(parts.len());
+        Ok::<_, &'static str>(())
+    };
+    push(1.0, first, start, tokens)?;
+    while !rest.is_empty() {
+        let sign = if rest.starts_with('-') { -1.0 } else { 1.0 };
+        let next = rest[1..].trim_start();
+        if next.starts_with(['+', '-']) {
+            return Err(UNITS);
+        }
+        let (tokens, start) = super::tokenize(next).ok_or(UNITS)?;
+        // Do not silently interpret "1 h - 2 + 3 min" as subtracting
+        // five minutes. Require parentheses around a nested sum.
+        let mut depth = 0;
+        for token in &tokens {
+            match token {
+                Token::Open | Token::Call(_) => depth += 1,
+                Token::Close => depth -= 1,
+                Token::Plus | Token::Minus if depth == 0 => return Err(UNITS),
+                _ => {}
+            }
+        }
+        let (term, tail) = next.split_at(operator(next, start).unwrap_or(next.len()));
+        push(sign, term, start, &tokens)?;
+        rest = tail;
+    }
+    // The largest factor is below 2^76. Leave room for up to 256
+    // components. Only rescale huge inputs so subnormals usually pass
+    // through an integral scale without an intermediate rounding.
+    let divisor = if parts
+        .iter()
+        .any(|(x, _)| x.abs() > f64::MAX / 2.0_f64.powi(84))
+    {
+        2.0_f64.powi(84)
+    } else {
+        1.0
+    };
+    let scale = increments(to) / divisor;
+    let mut amounts = smallvec::SmallVec::<[f64; 8]>::new();
+    amounts.resize(parts.len(), 0.0);
+    for (i, (input, ticks)) in parts.into_iter().enumerate() {
+        // Snap decimal amounts such as 0.07 m to a whole increment only
+        // when the reverse conversion gives exactly the original input.
+        let nearest = (input * ticks).round();
+        let amount = if nearest / ticks == input {
+            nearest / divisor
+        } else {
+            input * (ticks / divisor)
+        };
+        if !amount.is_finite() || (amount == 0.0 && input != 0.0) {
+            return Err("Result out of range");
+        }
+        amounts[i] = amount;
+        // At 2^53 the product can lose whole increments. Keep its low
+        // bits for the total without changing the preview boundaries.
+        if amount.abs() >= 2.0_f64.powi(53) {
+            amounts.push(input.mul_add(ticks / divisor, -amount));
+        }
+    }
+    // Sum every component together, so a small part survives cancellation
+    // of two much larger terms. Group only the displayed breakdown.
+    let converted = |values: &[f64]| {
+        let sum = super::total(values, false);
+        let value = sum / scale;
+        if !value.is_finite() || (sum != 0.0 && value == 0.0) {
+            return Err("Result out of range");
+        }
+        Ok(value)
+    };
+    let value = converted(&amounts)?;
+    // A displayed term can overflow even when the final answer is zero.
+    let mut terms = smallvec::SmallVec::<[f64; 4]>::new();
+    let mut begin = 0;
+    for end in ends {
+        terms.push(converted(&amounts[begin..end])?);
+        begin = end;
+    }
+    let details = explain.then(|| {
+        let n = terms.len();
+        let line = |i: usize| {
+            let amount = terms[i];
+            let prefix = if amount < 0.0 {
+                "− "
+            } else if i == 0 {
+                ""
+            } else {
+                "+ "
+            };
+            format!(
+                "{prefix}{} {}",
+                super::format_conversion(amount.abs()),
+                to.symbol
+            )
+        };
+        let lines = if n > 4 {
+            vec![
+                line(0),
+                line(1),
+                format!("…  {} more terms", n - 3),
+                line(n - 1),
+            ]
+        } else {
+            (0..n).map(line).collect()
+        };
+        CalculationDetails {
+            heading: "Unit arithmetic",
+            caption: format!("{n} terms in {}", to.symbol),
+            lines,
+        }
+    });
+    Ok((
+        QueryMode::Conversion {
+            value,
+            unit: to.symbol,
+        },
+        details,
+    ))
 }
 
 // A complete unit always wins, including m2, ft3 and US fl oz. Only
@@ -185,46 +350,64 @@ fn quantity(
     tokens: &[Token],
     dimension: Dimension,
 ) -> Result<(f64, Unit), &'static str> {
+    let mut total = 0.0;
+    let first = visit_quantity(text, unit_start, tokens, dimension, |value, part, first| {
+        if part.scale == first.scale {
+            total = value;
+        } else {
+            total += convert_value(value, part, first)?;
+        }
+        Ok(())
+    })?;
+    Ok((total, first))
+}
+
+// Conversions and rates use the largest unit. Sums instead scale each
+// component directly so that e.g. 1h1min − 61min cancels exactly.
+fn visit_quantity(
+    text: &str,
+    unit_start: usize,
+    tokens: &[Token],
+    dimension: Dimension,
+    mut visit: impl FnMut(f64, &Unit, &Unit) -> Result<(), &'static str>,
+) -> Result<Unit, &'static str> {
     let name = text.get(unit_start..).ok_or(CALCULATOR_EXAMPLE)?;
     if let Some(from) = unit(name.trim()) {
         if from.dimension != dimension {
             return Err(UNITS);
         }
         let value = evaluate_tokens(tokens, false, None).ok_or_else(|| expression_hint(tokens))?;
-        Ok((value, from))
-    } else {
-        mixed_quantity(text.trim(), dimension).ok_or(UNITS)
+        visit(value, &from, &from)?;
+        return Ok(from);
     }
-}
 
-// Accept a descending series of decimal quantities such as 1h30min or
-// 5 feet 10 inches. A leading sign applies to the whole series. Operators
-// between components would make the scope of a sign ambiguous.
-fn mixed_quantity(text: &str, dimension: Dimension) -> Option<(f64, Unit)> {
+    // A leading sign applies to the whole descending series of decimal
+    // quantities. Each explicit addition or subtraction starts a new one.
     use Dimension::*;
     if !matches!(dimension, Length | Mass | Time | Volume | Storage) {
-        return None;
+        return Err(UNITS);
     }
-    let negative = text.starts_with('-');
+    let text = text.trim();
+    let sign = if text.starts_with('-') { -1.0 } else { 1.0 };
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start();
-    let (mut total, first, mut rest) = component(unsigned, dimension)?;
+    let (value, first, mut rest) = component(unsigned, dimension).ok_or(UNITS)?;
     if rest.is_empty() {
-        return None;
+        return Err(UNITS);
     }
-    // Sum in the largest unit for the normal conversion and preview.
+    visit(sign * value, &first, &first)?;
     let mut previous_scale = first.scale;
     while !rest.is_empty() {
-        let (value, part, tail) = component(rest, dimension)?;
+        let (value, part, tail) = component(rest, dimension).ok_or(UNITS)?;
         // Cubing a length can round an equal unit size up by one ULP
         // (cm³ versus mL). Neither spelling may repeat the same size.
         if previous_scale - part.scale <= previous_scale * f64::EPSILON {
-            return None;
+            return Err(UNITS);
         }
-        total += convert_value(value, &part, &first).ok()?;
+        visit(sign * value, &part, &first)?;
         previous_scale = part.scale;
         rest = tail;
     }
-    Some((if negative { -total } else { total }, first))
+    Ok(first)
 }
 
 fn component(text: &str, dimension: Dimension) -> Option<(f64, Unit, &str)> {
@@ -412,6 +595,67 @@ mod tests {
     }
 
     #[test]
+    fn add_and_subtract_compatible_quantities_before_copying() {
+        use crate::jwm::features::launcher::parse_for_panel;
+        for (query, expected, symbol) in [
+            ("1 m + 1 m to cm", "200", "cm"),
+            ("1h + 2min to s", "3720", "s"),
+            ("1h-2min to s", "3480", "s"),
+            ("1 km^2 + 1 m^2 to ha", "100.0001", "ha"),
+            ("1h30min + 45min to min", "135", "min"),
+            ("-1h30min + 20min - 1min30s → s", "-4290", "s"),
+            ("＝２公里－３５０米转米", "1650", "m"),
+            ("１小时３０分＋４５分钟转分钟", "135", "min"),
+            ("1 GiB - 256 MiB to MiB", "768", "MiB"),
+            ("8 Mbps + 1 MB/s to Mbps", "16", "Mbps"),
+            ("1 GB - 8 Gbit -> B", "0", "B"),
+            ("36 km/h - 1 m/s in km/h", "32.4", "km/h"),
+            ("(2+3)*2 kg - (1+2) g to g", "9997", "g"),
+            ("15% of 2 h + avg(2,4) min to min", "21", "min"),
+            ("1s + 1e-3s - 1e+2ms to ms", "901", "ms"),
+            ("1 ft - 12 in to mi", "0", "mi"),
+            ("5 ft 10 in + 2 in in ft", "6", "ft"),
+            ("1h1min - 61min to h", "0", "h"),
+            ("0.07 m - 7 cm to mm", "0", "mm"),
+            ("1.1 ft - 13.2 in to in", "0", "in"),
+            ("10000000000000000m 1cm - 1e16m to cm", "1", "cm"),
+            ("1000000000000000m-999999999999999m to m", "1", "m"),
+            ("1e-323 m - 5e-324 m to m", "4.9406564584125e-324", "m"),
+            ("1 m + 1e-19 m - 1 m to m", "1e-19", "m"),
+            ("1 US gal - 128 US fl oz to L", "0", "L"),
+            ("1L250mL - 500cm³ to mL", "750", "mL"),
+            ("1e16 m + 1 m - 1e16 m to m", "1", "m"),
+            ("1e308 h + 1 h to h", "1e308", "h"),
+        ] {
+            let (mode, details) = parse_for_panel(query);
+            assert_eq!(mode, parse_query(query));
+            let QueryMode::Conversion { value, unit } = mode else {
+                panic!("expected conversion for {query}, got {mode:?}");
+            };
+            assert_eq!(
+                (format_conversion(value).as_str(), unit),
+                (expected, symbol),
+                "{query}"
+            );
+            assert_eq!(details.unwrap().heading, "Unit arithmetic");
+        }
+        let overflow = "=9e307 kg - 9e307 kg to lb";
+        let hint = QueryMode::CalculatorHint("Result out of range");
+        assert_eq!(parse_query(overflow), hint);
+        assert_eq!(parse_for_panel(overflow), (hint, None));
+
+        let (_, details) = parse_for_panel("1h - 30min + 90s to min");
+        let details = details.unwrap();
+        assert_eq!(details.caption, "3 terms in min");
+        assert_eq!(details.lines, ["60 min", "− 30 min", "+ 1.5 min"]);
+        let (_, details) = parse_for_panel("1h+1h+1h+1h+2h-3h to h");
+        assert_eq!(
+            details.unwrap().lines,
+            ["1 h", "+ 1 h", "…  3 more terms", "− 3 h"]
+        );
+    }
+
+    #[test]
     fn powered_units_keep_their_dimension_and_can_be_typed_with_ascii_keys() {
         for base in ["mm", "cm", "m", "km", "in", "ft", "yd", "mi"] {
             for (exponent, suffix) in [(2, '²'), (3, '³')] {
@@ -474,11 +718,25 @@ mod tests {
             "(1+2 kg to g",
             "5km to mi extra",
             "5 km to m to cm",
-            "1 m + 1 m to cm",
             "1h30 to s",
+            "1h + 1 m to min",
+            "1h + 2 to min",
+            "1h + min to s",
+            "1h - 2 + 3min to s",
+            "1h +- 1min to s",
+            "1h - -1min to s",
+            "1h + to s",
+            "1h + 15min - to s",
+            "1h + 1/0 min to s",
+            "1h + 1min30h to s",
+            "1h + 1min extra to s",
+            "1 C + 2 F to K",
+            "1 K - 1 K to K",
+            "1 MB - 1 Mb to B",
+            "1 m + 2 m at 1 m/s to s",
+            "1e308 h + 1e308 h to h",
+            "1e-320 B + 1e-320 B to TiB",
             "1h 2min extra to s",
-            "1h + 2min to s",
-            "1h-2min to s",
             "--1h30min to s",
             "1min30h to s",
             "1h30hours to s",
@@ -495,7 +753,6 @@ mod tests {
             "1 km/h to km²",
             "1 ft2 to ft3",
             "1 ft^3 to acre",
-            "1 km^2 + 1 m^2 to ha",
             "1 ms2 to m²",
             "1 m22 to m2",
             "1 m^3^2 to cm³",
