@@ -65,6 +65,8 @@ Use quotes for a phrase, a minus sign to exclude a term and `title:`,
 `class:` or `instance:` to search a single field. For example,
 `title:"Sales Report" -instance:personal` skips personal windows. Chinese
 field names also work, as in `标题：“销售报告” -实例：个人`.
+Use `app:editor` or `应用：editor` to check class or instance together,
+and `-app:browser` to exclude browser identities without checking titles.
 
 Use the [location and state filters](launcher.md#find-a-window-by-location-or-state)
 to find, for example, `screen:other is:minimized` or `工作区：３ 状态：紧急`.

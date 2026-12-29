@@ -7378,7 +7378,7 @@ impl SystemUiState {
                         "↑/↓ select a result   Ctrl+Tab scope   Esc close".into()
                     } else if matches!(mode, Some(QueryMode::Windows(_))) {
                         if self.launcher_shortcuts_enabled() {
-                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance:   tag:1,3 screen:0 is:floating".into()
+                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: app: class: instance:   tag:1,3 screen:0 is:floating".into()
                         } else {
                             self.launcher_filter_suggestions().map_or_else(
                                 || r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into(),
@@ -15469,6 +15469,29 @@ Keywords=action-only;
         assert_eq!(state.overlay_parts().selected, None);
         state.move_selection(1);
         assert!(state.selected_window().is_some());
+    }
+
+    #[test]
+    fn launcher_application_filter_keeps_identity_and_disarms_a_removed_match() {
+        let mut first = test_window("Editor manual", "Browser");
+        let mut second = test_window("Report", "Other");
+        second.id = 75;
+        second.instance = "Editor".into();
+        let mut state = launcher_with_windows(&[], &[first.clone(), second.clone()], "");
+        for ch in "/app:editor".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.selected_window(), Some(75));
+        assert_eq!(state.overlay_parts().items.len(), 1);
+        first.class = "Editor".into();
+        assert!(state.update_launcher_window(0, first));
+        assert_eq!(state.selected_window(), Some(75));
+        second.instance = "Viewer".into();
+        assert!(state.update_launcher_window(1, second));
+        assert_eq!(state.overlay_parts().items.len(), 1);
+        assert_eq!(state.selected_window(), None);
+        state.move_selection(1);
+        assert_eq!(state.selected_window(), Some(42));
     }
 
     #[test]

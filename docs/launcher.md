@@ -892,6 +892,18 @@ case-insensitive substrings and can be combined or repeated. For example,
 `/title:build title:linux` requires both words in the same title, while
 `/title:"linux build"` requires them together in that order.
 
+Use `/app:firefox` or `窗口：应用：Firefox` when the application identity
+may appear in either class or instance. `application:` is an alias for `app:`.
+The value matches a substring in either identity field and leaves the title
+out of that condition. For example, `/app:editor -title:draft` finds editor
+windows, while `/report -app:browser` skips browsers even if another window
+has “browser” in its document title. Repeat the field to require several
+identity terms. A quoted phrase must fit within one identity field.
+
+In the launcher, keep the initial `/`, `windows:` or `窗口：` scope.
+A top-level `app:` or `应用：` still selects the application-launching provider.
+Alt+Tab, Exposé and the workspace overview accept `app:` directly.
+
 ### Narrow a window search
 
 - Use `/"sales report"` to require the phrase in any single field. Double

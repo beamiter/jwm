@@ -216,6 +216,8 @@ def run_case(binary, backend, work, children):
     for text, target in [
         ("windows: class:xmessage title:report instance:work", "workbox"),
         ("/screen:current tag:1 is:visible class:xmessage instance:personal", "personal"),
+        ("/app:xmessage title:report -app:personal", "workbox"),
+        ('/application:"personal" -app:sales', "personal"),
         ('/title:"Sales Report" -instance:personal', "workbox"),
         ('/"Sales Report" -workbox', "personal"),
         ("/tag:9,1 is:minimized,visible instance:workbox", "workbox"),

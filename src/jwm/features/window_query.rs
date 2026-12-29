@@ -16,6 +16,7 @@ pub(super) enum WindowField {
     Title,
     Class,
     Instance,
+    Application,
     Tag,
     Screen,
     State,
@@ -44,6 +45,7 @@ fn matches_field(
         Some(WindowField::Title) => contains(0),
         Some(WindowField::Class) => contains(1),
         Some(WindowField::Instance) => contains(2),
+        Some(WindowField::Application) => (1..3).any(contains),
         _ => return false, // Location predicates never search a title.
     };
     found != excluded
@@ -54,6 +56,7 @@ fn window_field(key: &str) -> Option<WindowField> {
         "title" | "标题" => Some(WindowField::Title),
         "class" | "类名" => Some(WindowField::Class),
         "instance" | "实例" => Some(WindowField::Instance),
+        "app" | "application" | "应用" => Some(WindowField::Application),
         "tag" | "标签" | "工作区" => Some(WindowField::Tag),
         "screen" | "屏幕" => Some(WindowField::Screen),
         "is" | "状态" => Some(WindowField::State),
@@ -778,6 +781,99 @@ mod tests {
             "editor"
         ));
         assert!(matches("  ", "", "", ""));
+    }
+
+    #[test]
+    fn application_filters_search_identity_without_matching_document_titles() {
+        for query in ["app:editor", "application:EDITOR", "应用：Editor"] {
+            assert!(
+                matches(query, "Unrelated document", "org.Editor", "work"),
+                "{query}"
+            );
+            assert!(
+                matches(query, "Unrelated document", "", "Editor"),
+                "{query}"
+            );
+            assert!(
+                !matches(query, "Editor user guide", "Browser", "work"),
+                "{query}"
+            );
+        }
+        assert!(matches("-app:browser", "Browser manual", "Editor", "work"));
+        assert!(!matches("-app:browser", "Notes", "Editor", "Browser"));
+        assert!(matches(
+            "应用：editor -应用：personal title:report",
+            "Report",
+            "Editor",
+            "Work"
+        ));
+        assert!(!matches(
+            "app:editor -app:personal",
+            "Report",
+            "Editor",
+            "Personal"
+        ));
+        assert!(matches("app:editor app:work", "Report", "Editor", "Work"));
+        assert!(matches(
+            r#"app:"visual studio""#,
+            "Report",
+            "Visual Studio",
+            ""
+        ));
+        assert!(!matches(
+            r#"app:"visual studio""#,
+            "Report",
+            "Visual",
+            "Studio"
+        ));
+        assert!(matches(r#""app:editor""#, "app:editor", "Browser", ""));
+        for query in [
+            "app:",
+            "-application:",
+            "应用：",
+            "－应用：",
+            r#"app:"unclosed"#,
+        ] {
+            assert!(!matches(query, "Editor", "Editor", "Work"), "{query}");
+        }
+    }
+
+    #[test]
+    fn live_and_ranked_application_filters_share_unicode_and_lazy_field_matching() {
+        for query in [
+            "app:café",
+            "应用：cafe\u{301}",
+            "-app:café",
+            "app:editor -app:home",
+        ] {
+            let normalized = lowercase_key(query);
+            let live = LiveFilter::parse(&normalized);
+            let (_, ranked) = WindowFilter::ranked(&normalized).unwrap();
+            for fields in [
+                ["Café guide", "Browser", "Home"],
+                ["Report", "CAFE\u{301}", "Work"],
+                ["Report", "Editor", "work"],
+            ] {
+                assert_eq!(
+                    live.matches(fields[0], fields[1], fields[2]),
+                    ranked.matches(fields, &mut [None, None, None], || panic!(
+                        "application text read location"
+                    )),
+                    "{query} on {fields:?}",
+                );
+            }
+        }
+        let (_, filter) = WindowFilter::ranked("app:editor -app:home").unwrap();
+        let mut folded = [None, None, None];
+        assert!(filter.matches(
+            [&"ΟΣ".repeat(20_000), "Editor", "Work"],
+            &mut folded,
+            || panic!("application text read location")
+        ));
+        assert_eq!(
+            folded[0], None,
+            "identity filters must not lowercase the title"
+        );
     }
 
     #[test]

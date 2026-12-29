@@ -24,7 +24,10 @@ each word matching somewhere in those fields. The header shows the number
 of matches and the total remaining windows in that opening set.
 
 For example, type `title:"Sales Report" -instance:personal` to find the
-report in a work window. Quotes keep the words together. A minus sign
+report in a work window. Quotes keep the words together.
+Try `app:editor -app:personal` to
+search class and instance together, excluding personal application identities.
+A title containing “editor” alone does not satisfy `app:editor`. A minus sign
 excludes any window matching the term. The [window switcher](window-switcher.md#find-a-window-while-switching)
 and [workspace grid](tags-overview.md#find-a-workspace) share these fields
 and the [location and state filters](launcher.md#find-a-window-by-location-or-state).

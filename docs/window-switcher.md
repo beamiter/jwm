@@ -150,6 +150,9 @@ Type `"sales report" -draft` to keep the words together in one field
 and skip drafts. Use `title:`, `class:` or `instance:` to check only
 that field. For example, `class:editor -title:notes` excludes notes
 from editor windows. Chinese forms work too, such as `标题：“工作报告” -草稿`.
+Use `app:editor` or `应用：editor` to match class or instance together while
+leaving document titles out of that condition. `-app:browser` excludes any
+window whose class or instance contains “browser”. `application:` is an alias.
 Start directly with a quote or minus sign. Until a quote is closed or
 a missing field value is supplied, releasing the modifier cancels the
 switch. If a window stops matching before you release the modifier,

@@ -17298,6 +17298,48 @@ mod tests {
     }
 
     #[test]
+    fn application_filter_is_shared_by_switcher_and_expose_with_live_action_guards() {
+        let query = "app:editor -instance:personal";
+        let (mut jwm, mut backend, input, clients) = switcher_search_history_fixture(Mods::ALT);
+        jwm.state.clients[clients[0]].name = "Editor manual".into();
+        jwm.state.clients[clients[1]].class = "Other".into();
+        jwm.state.clients[clients[1]].instance = "Editor Work".into();
+        jwm.state.clients[clients[2]].instance = "Personal".into();
+        for ch in query.chars() {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, ch as u32, Mods::ALT, false);
+        }
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(101));
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().1.len(),
+            1
+        );
+        jwm.state.clients[clients[1]].instance = "Viewer".into();
+        jwm.commit_window_switcher(&mut backend).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        for (index, &key) in clients.iter().enumerate() {
+            jwm.state.clients[key].class = if index == 2 { "Editor" } else { "Other" }.into();
+            jwm.state.clients[key].instance = if index == 1 {
+                "Editor Work"
+            } else {
+                "Personal"
+            }
+            .into();
+        }
+        jwm.state.clients[clients[0]].name = "Editor manual".into();
+        let focus = jwm.get_selected_client_key();
+        enter_expose_query(&mut jwm, &mut backend, query);
+        assert_eq!(backend.expose_windows, [windows[1]]);
+        jwm.state.clients[clients[1]].instance = "Viewer".into();
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        assert!(backend.expose_windows.is_empty());
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        assert_eq!(jwm.get_selected_client_key(), focus);
+    }
+
+    #[test]
     fn expose_state_filters_only_narrow_the_open_grid_and_recheck_close() {
         let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
         let windows = backend.expose_windows.clone();
