@@ -52,7 +52,7 @@ fn font_scale(font: &pango::FontDescription) -> f64 {
         1.0
     }
 }
-fn chrome_scale() -> f64 {
+pub(crate) fn chrome_scale() -> f64 {
     THEME.with(|theme| font_scale(&pango::FontDescription::from_string(&theme.borrow().font)))
 }
 pub fn header() -> f64 {
@@ -79,6 +79,69 @@ impl Rect {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 }
+/// Resizable, two-pane Cairo layout. Use the same divider for paint, pointer
+/// capture and scrolling. Reflow clamps the visible split without forgetting
+/// the user's preferred ratio when space becomes available again.
+pub(crate) struct SplitPane {
+    ratio: f64,
+    drag_offset: Option<f64>,
+}
+
+impl Default for SplitPane {
+    fn default() -> Self {
+        Self {
+            ratio: 0.5,
+            drag_offset: None,
+        }
+    }
+}
+
+impl SplitPane {
+    pub fn divider(&self, left: f64, right: f64) -> f64 {
+        let width = (right - left).max(0.);
+        let min = (width / 2.).min(172.);
+        left + (width * self.ratio).clamp(min, width - min)
+    }
+
+    pub fn handle(&self, body: Rect, left: f64) -> Rect {
+        Rect::new(
+            self.divider(left, body.x + body.w) - 5.,
+            body.y,
+            11.,
+            body.h,
+        )
+    }
+
+    pub fn press(&mut self, x: f64, left: f64, right: f64) {
+        self.drag_offset = Some(x - self.divider(left, right));
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag_offset.is_some()
+    }
+    pub fn release(&mut self) {
+        self.drag_offset = None;
+    }
+
+    pub fn drag(&mut self, x: f64, left: f64, right: f64) {
+        if let Some(offset) = self.drag_offset
+            && x.is_finite()
+            && right > left
+        {
+            self.ratio = ((x - offset - left) / (right - left)).clamp(0.15, 0.85);
+        }
+    }
+
+    pub fn step(&mut self, direction: i8) {
+        self.release();
+        self.ratio = if direction == 0 {
+            0.5
+        } else {
+            (self.ratio + f64::from(direction) * 0.05).clamp(0.15, 0.85)
+        };
+    }
+}
+
 pub fn color(cr: &Context, c: Color) {
     cr.set_source_rgb(c.0, c.1, c.2);
 }
@@ -172,6 +235,22 @@ pub fn layout(cr: &Context, text: &str, size: f64, width: f64, wrap: bool) -> pa
     }
     layout
 }
+/// Shared single-line entry chrome. The inner box is also the text hit origin.
+pub(crate) fn field(cr: &Context, bounds: Rect, focused: bool) -> Rect {
+    rounded(cr, bounds, if focused { accent() } else { line() });
+    rounded(
+        cr,
+        Rect::new(bounds.x + 1., bounds.y + 1., bounds.w - 2., bounds.h - 2.),
+        panel(),
+    );
+    Rect::new(
+        bounds.x + 10.,
+        bounds.y + (bounds.h - 22.) / 2.,
+        (bounds.w - 20.).max(1.),
+        22.,
+    )
+}
+
 pub fn text(cr: &Context, text: &str, r: Rect, size: f64, c: Color) {
     let layout = layout(cr, text, size, r.w, false);
     color(cr, c);

@@ -57,7 +57,8 @@ support. File drops use the window backend's drop events.
 
 ## Notes
 
-Run `jwm-notes` for the notebook, or `jwm-notes -- FILE…` to edit text files.
+Run `jwm-notes` for the notebook, or `jwm-notes -- FILE…` to edit UTF-8
+documents and preview local media.
 The notebook stores individual UTF-8 files under
 `$XDG_DATA_HOME/jwm/notes` (normally `~/.local/share/jwm/notes`), with private
 file permissions. New notes use Markdown (`.md`). The notebook also discovers
@@ -76,17 +77,27 @@ directory is replaced while editing, Notes keeps pending edits for recovery.
 Moving a scoped note to the trash requires a source directory controlled by
 the current user.
 
-Save As preserves an opened Markdown file’s extension and defaults new managed
-notes to `.md`. External plain text files default to `.txt`.
+External HTML (`.html`, `.htm`, `.xhtml`), TSX/JSX and checksum files open with
+split preview and a monospace source pane. Checksum detection accepts `.md5`,
+`.sha1`, `.sha256`, `.sha512`, matching `*SUMS` names such as `MD5SUMS`, and
+extensions such as `.md5sum`. Other recognized source files open in monospace
+and offer a source preview. Plain `.txt` files retain Markdown preview.
+Markdown notes containing supported local images open with split preview.
+Ctrl+Shift+P toggles the preview for the current format.
 
-Externally opened files use explicit save and prompt before closing unsaved
+Save As preserves recognized external source extensions, including Markdown,
+HTML, TSX and checksum files. Compound names such as `report.canvas.tsx` and names such as `MD5SUMS`
+are preserved. New managed notes default to `.md`, and external
+plain text files default to `.txt`.
+
+Externally opened text files use explicit save and prompt before closing unsaved
 changes. Saving checks the file's etag to detect external modifications;
 conflicts keep the editor open so the user can save a separate copy. UTF-8 BOM
 and Windows CRLF line endings are preserved. Editing does not silently
 normalize unrelated lines in mixed LF/CRLF files. Enter follows the current
 line's terminator, or inherits the preceding line's terminator on an unterminated
 last line. Without an existing line break it defaults to LF. Invalid UTF-8,
-directories and files over 8 MiB are rejected. Automatic note saves use atomic replacement and
+NUL-containing text, directories and files over 8 MiB are rejected. Automatic note saves use atomic replacement and
 retain a previous version as a `~` backup beside the file. In-place saves
 confirm file and directory sync before marking the editor clean. If confirmation
 fails, the editor keeps the pending changes available for retry or recovery.
@@ -154,32 +165,89 @@ In a managed notebook, use **Ctrl+Shift+A** to import a file and insert a
 portable relative Markdown link at the caret. The private `.jwm-attachments`
 directory stores immutable SHA-256 objects. Files with identical bytes share
 one object. Keep this directory with the notebook when moving its Markdown.
-Ctrl+Enter inside a link opens a verified read-only text or byte preview. The
+Ctrl+Enter inside a link opens verified media or a read-only text/byte preview. The
 background import and open jobs check source identity and can be cancelled.
+Imported images use Markdown image syntax and open the inline preview.
 Each attachment can be up to 64 MiB. The notebook store is limited to 256 MiB
 and 1024 objects. Stored objects are retained for history and external links.
+
+### Media and voice notes
+
+Open images, audio or video through the command line, Ctrl+O or file drop for a
+read-only media preview. In a managed notebook, Ctrl+Shift+A imports the same
+files as attachments. Ctrl+Enter opens media attachments and local Markdown
+media links at the caret, including `![image](photos/example.png)`. Relative
+links resolve inside the document's directory and subdirectories. Remote URLs,
+absolute paths, parent traversal, symlinks and unrelated hidden paths are
+excluded. The private `.jwm-attachments` store is handled separately with
+content verification. Opening media preserves pending source edits.
+
+Paste an image with Ctrl+V in a managed note or an external `.md`/`.markdown`
+source pane. Notes stores it as a PNG attachment and inserts an image link,
+opens preview and scrolls to the new image. Managed notes save the link
+automatically. External Markdown uses a sibling `.jwm-attachments` directory
+and keeps the document dirty until Ctrl+S. Text clipboard content keeps its
+usual paste behavior. Keep the Markdown file and attachment directory together.
+
+Markdown previews render up to 16 local images and retain at most 48 MiB of
+image rasters. They support `![]` relative image paths and verified attachment
+objects. Earlier regular attachment links such as
+`[photo.png](.jwm-attachments/<digest>)` also render as images when their visible
+label has an image extension. Image loading runs in the background and does
+not contact the network. Click an inline image to open its larger preview.
+Use the wheel or +/− to zoom, drag an enlarged image to pan, and press 0 or
+**适应** to fit it again.
+
+Space starts, pauses or resumes audio/video through `ffplay`. Use ←/→ or the
+−5/+5-second buttons to seek, click the timeline for a position, and press S or
+**停止** to stop. Moving the playhead while stopped does not start playback.
+The displayed playhead is a local time estimate and does not track controls
+used directly in ffplay's separate video window. `ffmpeg` and `ffprobe` provide
+video first frames, waveforms for the first 30 seconds of audio, and duration
+metadata. Preview work runs in the background. External media is limited to
+4 GiB, with a 64 MiB image limit. Managed attachments retain the 64 MiB import
+limit. Missing decoder or player tools produce an actionable error.
+
+In a managed note, Ctrl+Shift+R explicitly starts microphone recording. Press
+Enter to stop and insert a WAV attachment, or Escape to discard it. Recording
+stops after five minutes and is limited to 32 MiB. It uses `ffmpeg` with PulseAudio
+input, including PipeWire's PulseAudio compatibility server. If `ffmpeg` is
+absent, it falls back to ALSA `arecord`. A working default microphone and its
+normal session permissions are required. Temporary recordings use a private
+directory and are removed after import, cancellation or failure.
 
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+L | Copy stable wiki link, adding document metadata on first use |
-| Ctrl+Enter | Open the wiki link, attachment, or Files excerpt citation at the caret |
+| Ctrl+Enter | Open a wiki link, attachment, relative media link or Files excerpt citation at the caret |
 | Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+Shift+A | Import a managed notebook attachment |
+| Ctrl+Shift+R | Record a voice attachment in a managed note |
 | Ctrl+Shift+D | Open today's managed daily note |
 | Ctrl+Shift+T | Create a separate draft from a built-in or configured template |
 | Ctrl+Shift+Q | Capture a separate note without changing the current editor |
 | Ctrl+N | New note |
-| Ctrl+O | Open text file in another window |
+| Ctrl+O | Open a text file or read-only media preview |
 | Ctrl+S | Save |
 | Ctrl+Shift+S | Export note / save text file as |
 | Ctrl+F | Search the notebook, or find text in an external document |
+| Ctrl+H | Find and replace in the current document; seed a selected term |
+| Tab in expanded find | Switch between query and replacement fields |
+| Enter / Ctrl+Enter in replacement | Replace current / replace all |
 | F5 | Refresh the notebook list, or reload a clean external file from disk |
 | Enter / Shift+Enter in find, F3 / Shift+F3 | Next / previous document match (wraps) |
 | Escape | Close document find and return to the selected source match |
 | Ctrl+G | Jump to a source line or to a line and column |
-| Ctrl+Shift+O | Search the current document's Markdown headings and jump to the source |
-| Ctrl+Shift+P | Toggle Markdown split preview |
-| F6 | Switch focus between the source and visible Markdown preview |
+| Ctrl+Shift+O | Search the current format's headings, declarations or checksum entries |
+| Ctrl+Shift+P | Toggle split preview for the current document format |
+| F6 | Switch focus between the source and visible document preview |
+| Alt+← / Alt+→ / Alt+0 | Adjust the split / restore equal panes |
+| Ctrl+V in a Markdown source pane | Paste a clipboard image as a PNG attachment |
+| Space in media preview | Start, pause or resume audio/video |
+| ← / → in media preview | Seek backward / forward by five seconds |
+| S in media preview | Stop playback |
+| + / − / 0 in image preview | Zoom in / out / fit |
+| Enter / Escape while recording | Stop and insert / discard the recording |
 | Ctrl+Backspace / Ctrl+Delete | Delete the previous / next word (or the selection) |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+W | Close, checking unsaved changes |
@@ -205,36 +273,63 @@ intact.
 ### Document outline
 
 Press **Ctrl+Shift+O** in a notebook note or external file, or search **大纲**
-or **outline** in the command palette. The outline starts at the heading
-above the caret and includes unsaved text. Each row shows the heading level
-and source line so that repeated titles remain distinguishable. The list
-follows document order. Type words in any order to filter by title, level or
-line number. For example, `h2 计划` finds second-level headings containing 计划.
+or **outline** in the command palette. The outline includes unsaved text and
+starts at the entry above the caret. Entries follow source order and show their
+kind and source line so repeated titles remain distinguishable.
 
-Use Up/Down, Page Up/Page Down or the wheel to browse. Press Enter or click
-a heading to place the caret at its source. Escape preserves the original
-selection and focus, including in the preview. Navigation leaves the text
-and undo history untouched. The outline parses documents up to 256 KiB
-and displays the first 256 nonempty headings, with up to 160 characters
-per title. Text in code fences and front matter is excluded.
+| Format | Outline entries |
+| --- | --- |
+| Markdown | Headings outside code fences and front matter |
+| HTML | Visible headings, with entities decoded |
+| TSX/JSX, TypeScript, JavaScript | Functions, components and named declarations |
+| Rust, Python, Go | Supported function, type and module declarations |
+| MD5 and SHA manifests | Filenames and malformed records |
 
-### Markdown preview
+Type words in any order to filter by title, kind or line number. For example,
+`h2 计划` finds matching second-level headings. Use Up/Down, Page Up/Page Down
+or the wheel to browse. Enter or a click moves the caret to the source.
+Escape preserves the selection and focus, including preview focus. Navigation
+leaves document bytes and undo history intact. The parser ignores supported
+string and comment forms in source declarations. It reads up to 256 KiB and
+shows the first 256 entries, with up to 160 characters per title. Other source
+formats may have no outline.
 
-Use **MD 预览** in the toolbar or Ctrl+Shift+P for a live, independently
+### Document preview
+
+Use the format-specific preview button or Ctrl+Shift+P for a live, independently
 scrollable source/preview split. The preview follows unsaved edits and never
 changes the document. With the split visible, press **F6** to switch between the
 editor and preview without moving the caret or selection. In the preview, use
 Up/Down, Page Up/Down, or Home/End to navigate; press Escape or F6 to resume
 editing. Clicks and IME commits in the read-only preview do not edit the source.
 Opening another note resets preview state and scroll position.
+Drag the divider to give either pane more space. Ctrl+click the divider or
+Alt+0 restores equal panes. Alt+←/→ adjusts the split in steps while the source
+or preview has focus. The split follows window resizing and display scale.
 
-The native Pango renderer supports headings, emphasis, inline/fenced code,
+The native Markdown renderer supports headings, emphasis, inline/fenced code,
 lists, task markers, quotes and basic table text (not a browser table layout).
-Raw HTML is displayed literally; links are underlined but not opened, and images
-show alt-text placeholders without reading local files or contacting the network.
-Preview parsing is cached by document revision and limited to 256 KiB. Larger
-sources remain editable. Opening, saving and Save As enforce an 8 MiB limit on
-actual encoded file bytes, including UTF-8 BOM and CRLF expansion. Reads are
+Raw HTML within Markdown is displayed literally. Links are underlined. Supported
+local images render inline; remote or unavailable images retain readable alt
+text. Use Ctrl+Enter in the source to open supported local media links.
+
+HTML files render headings, paragraphs, inline formatting, lists, table text,
+entities, preformatted code and image alt text. Their preview ignores CSS and
+embedded programs and does not fetch resources. TSX/JSX previews show the first
+complete static JSX structure, replace dynamic expressions with placeholders and
+fall back to highlighted source when extraction fails. Components, hooks and
+project imports are not evaluated. Both static renderers cap nesting at 128
+levels. React execution and browser layout are outside this preview's scope.
+
+Checksum previews list filenames and digests, identify malformed rows and display
+up to 1024 records. They check manifest syntax only, without opening listed files
+or verifying their contents. Source previews share the editor's theme-aware
+lexical highlighting. Unknown languages and inputs exceeding 4096 styled spans
+retain a plain source display.
+
+Preview parsing is cached by document revision, format and relevant theme colors,
+and limited to 256 KiB. Larger sources remain editable. Opening, saving and Save As
+enforce an 8 MiB limit on actual encoded file bytes, including UTF-8 BOM and CRLF expansion. Reads are
 bounded even if the file grows after the initial metadata check; changes during
 reading are rejected. If edits exceed the save limit, saving reports an error
 without modifying the original/destination file or discarding the unsaved buffer.
@@ -255,9 +350,8 @@ upstream conformance. The own-executable worker is Linux-specific and prepares
 bounded regular DejaVu/Noto CJK system fonts before denying further file and
 socket access; missing required fonts leaves the source fallback visible.
 
-This is Markdown rendering, **not TSX execution**. React/TSX live preview needs a
-separate isolated runtime and remains planned; the editor does not run project
-scripts, install npm dependencies or execute embedded JavaScript.
+All document previews are offline and read-only. Opening a document never runs
+project scripts, installs packages or executes embedded JavaScript.
 
 ## Image viewer
 
@@ -363,7 +457,9 @@ also skips these apps. The desktop IDs are `org.jwm.Notes.desktop` and
 To install only these two apps for the current user, without rebuilding JWM or
 requiring sudo, run `bash scripts/install-native-apps.sh`. This installs binaries
 to `~/.local/bin`, desktop entries to the user's applications directory, and
-sets JWM-specific text/image defaults. Use `--debug` for a development build.
+sets JWM-specific text/image defaults. Notes is also offered in Open With for
+source files, HTML and media. These additional associations leave existing default
+handlers in place. Use `--debug` for a development build.
 
 Add `--with-media` to install the native GTK4/GStreamer
 [Music](../crates/jwm_music/README.md) and [Video](../crates/jwm_video/README.md)
@@ -377,28 +473,62 @@ Run the data-model/editor tests and isolated native-window regressions:
 
 ```bash
 cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
+cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
+python3 scripts/test-native-notes-formats.py
+python3 scripts/test-native-notes-replace.py
+python3 scripts/test-native-notes-images.py
+python3 scripts/test-native-notes-images-wayland.py --scale 1
+python3 scripts/test-native-notes-images-wayland.py --scale 2
 python3 scripts/test-native-apps.py
 python3 scripts/test-native-apps-wayland.py --scale 1
 python3 scripts/test-native-apps-wayland.py --scale 2
 ```
 
-The X11 test needs Xvfb, xdotool, xclip, ImageMagick and Pillow; the Wayland test needs
-Sway, wtype, grim and Pillow. Each creates a private display, session bus and
-application-data directory, and never controls an existing desktop.
+X11 checks need Xvfb, xdotool, xprop, xclip, ImageMagick and Pillow. Wayland
+checks use Sway, wtype, grim and Pillow; image clipboard checks also need
+wl-copy and wl-paste. Format/media checks exercise playback with dummy audio
+when FFmpeg tools are installed. Each check creates a private display, session
+bus and application-data directory. Run these checks locally for JWM.
+
+For a microphone-free recording check, use the accessibility build and
+the system Python with PyGObject and AT-SPI. The test substitutes a private
+recorder that produces a known WAV and checks both import and cancellation.
+
+```bash
+cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps --features accessibility --bin jwm-notes
+/usr/bin/python3 scripts/test-native-notes-voice.py
+```
 
 ### External-document find
 
 External UTF-8 documents have a **查找 Ctrl+F** toolbar button and a single-line
 find bar with match count, previous/next and close controls. Search is literal,
-case-sensitive and non-overlapping (not regular expressions). Unicode matches
-are selected and scrolled into view; query input, including IME, never dirties
-the source or enters its undo history. Escape retains the selected match so
-ordinary editing can continue. Empty and missing queries do not change source
-selection. To search the selected text without copying it, select a short,
-single-line term in the document and press Ctrl+E. The selected occurrence
-stays current and the clipboard is unchanged. In the notebook, Ctrl+F
-focuses the notebook filter. Press Down
-(or Up to start at the last result) to highlight a matching note, then Up/Down
+case-sensitive and non-overlapping. Unicode matches are selected and scrolled
+into view. Query input, including IME, does not dirty the source or enter its
+undo history. Escape retains the selected match for normal editing. Empty and
+missing queries preserve the source selection. Ctrl+E seeds find from a short,
+single-line selection while keeping the clipboard unchanged. F3 and Shift+F3
+reuse the document's match cache and wrap forward or backward. The cache is
+invalidated by document/query edits and retains the first 100,000 matches.
+
+Ctrl+H opens find and replace for the current document, including a managed
+note. A selected single-line term seeds the query and focuses replacement.
+Otherwise enter a query, then press Tab to reach replacement. Enter replaces
+the selected current match; Ctrl+Enter replaces all matches. The buttons offer
+the same actions. An empty replacement deletes matches. A stale or unrelated
+selection first reveals a match without changing text. Each current or all
+replacement is one undo transaction. Press Escape to return to the source,
+then Ctrl+Z or Ctrl+Shift+Z to undo or redo. Managed notes autosave replacements;
+external files use Ctrl+S.
+
+Queries are limited to 4096 bytes. Queries and replacements must be single-line
+and contain no NUL bytes. Complete IME composition before replacing. Replacement
+preserves BOM and existing LF/CRLF/CR separators and checks the final encoded
+8 MiB document limit before editing. More than 100,000 matches disables replace
+all until the query is narrowed.
+
+In the notebook, Ctrl+F focuses the notebook filter. Press Down (or Up to start
+at the last result) to highlight a matching note, then Up/Down
 to move and Enter to open it. If you scroll the highlighted note out of view,
 the first Enter only brings it back into view. Ctrl+F returns to the filter;
 Escape returns focus to the editor without opening the highlighted note.
@@ -412,16 +542,20 @@ the original; use a genuinely different filename. Saving to the original through
 a symbolic link still checks for outside edits, and Save As refuses a destination
 already open in another Notes window. When the disk text changes,
 reloading resets the selection, undo history and find state but keeps the code-font
-and Markdown-preview toggles. A failed reload leaves the existing buffer unchanged.
+and document-preview toggles. A failed reload leaves the existing buffer unchanged.
 
 ### Code-text view and document status
 
 External documents have an **等宽代码** button to switch the source pane to
 Pango's `monospace` font family. The **主题正文** button restores the theme font.
 Theme font size, soft wrapping, selection and UTF-8 editing remain unchanged;
-notebook prose keeps its theme font. This is a presentation toggle, not syntax
-highlighting or TSX execution. No project scripts, packages or network requests
-are run.
+notebook prose keeps its theme font. Recognized external source files default
+to monospace. This view applies lexical highlighting for supported languages,
+including HTML, TSX/JSX, TypeScript, JavaScript, JSON, Rust and Python, plus MD5
+manifest accents. Colors follow the active theme and explicit app overrides.
+Highlighting is limited to 256 KiB and 4096 styled spans; larger inputs retain
+ordinary source text. Switching language, preview or font leaves the source
+bytes, undo history, caret and IME composition intact.
 
 The external-document status bar reports one-based logical line and Unicode
 extended-grapheme column (字素列), UTF-8/BOM and saved newline convention. CRLF
@@ -432,7 +566,9 @@ document revision and cursor location. Moving the cursor recalculates its logica
 position from the text prefix, so very large files can incur extra work per move.
 Home/End use the same logical line boundaries, including bare CR. Changing
 views does not dirty the file.
-Line-number gutters and an unwrapped horizontal-scroll mode are not included.
+Recognized source files up to 256 KiB show logical line numbers in code view.
+The current line uses the theme accent. Soft wraps leave the number blank and
+narrow panes hide the gutter to preserve editing space.
 
 ### Code-view indentation
 
@@ -453,18 +589,25 @@ execute source code.
 
 ### Experimental Notes accessibility
 
-Build the native app with `--features accessibility` in `crates/jwm_apps` to
-enable its AccessKit adapter. This is opt-in; neither the default build nor the
-image viewer exposes a new accessibility tree.
+Build the native apps with `--features accessibility` in `crates/jwm_apps` to
+enable their opt-in AccessKit adapter and AT-SPI controls.
 
-The Notes tree exposes focus on the notebook search field, activation of named
-result buttons currently visible in the sidebar, and focus on the editor after
-a successful document switch. Scroll the sidebar to expose more results. A
-result retains its identity while visible even if it is reordered; a result
-that leaves the viewport is published as a new node if it later comes back.
-Result names are the same visible note titles shown by the sidebar. The
-accessibility tree does not provide the note body, editable text protocol,
-selection, deletion, overwrite, or file chooser actions. Dialogs replace the
-normal accessible controls with a separate named scope, rather than leaving
-underlying result buttons available. The regular keyboard and pointer controls
-still work. This MVP is not a claim of full screen-reader support.
+Notes exposes notebook search, visible result buttons, source-editor focus,
+document navigation, find/replace controls, media actions and inline-image
+buttons. Find and replacement fields expose their own current values and
+receive native keyboard focus. Their descriptions contain match statistics.
+Input identities persist while typing and navigating matches. Replacement actions validate the document version, revisions and
+selection before acting. Stale image and media actions are scoped to the current
+source or preview session.
+
+Media progress is an accessible slider with numeric seconds, five-second
+increment/decrement and explicit value setting. Setting a stopped playhead does
+not start audio. Media and recording dialogs expose their visible buttons and
+native button focus. Dialogs replace the underlying actionable controls while
+open. Sidebar results retain identity while visible; scrolling away and back
+creates a new result node. Result labels match the visible notebook titles.
+
+The source body remains unavailable through the accessibility text/value and
+selection interfaces. File chooser, deletion and overwrite actions are not
+fully exposed. Regular keyboard and pointer controls remain available; this
+adapter does not yet provide complete screen-reader text editing.

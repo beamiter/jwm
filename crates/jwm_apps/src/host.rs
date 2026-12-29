@@ -361,6 +361,7 @@ fn note_path(native: &NativeWindow) -> Option<PathBuf> {
     match &native.app.document {
         crate::app::Document::Notes(notes) => notes.document.as_ref()?.file.path(),
         crate::app::Document::Image(_) => None,
+        crate::app::Document::Media(view) => Some(view.path().to_path_buf()),
     }
 }
 
@@ -728,6 +729,7 @@ impl ApplicationHandler<UserEvent> for Host {
             WindowEvent::Focused(focused) => {
                 native.app.focused = focused;
                 if !focused {
+                    native.app.release();
                     native.app.clear_preedit();
                 }
             }
@@ -739,7 +741,7 @@ impl ApplicationHandler<UserEvent> for Host {
                     native
                         .resize_direction()
                         .map(CursorIcon::from)
-                        .unwrap_or(CursorIcon::Default),
+                        .unwrap_or_else(|| native.app.cursor_icon()),
                 );
             }
             WindowEvent::MouseInput {

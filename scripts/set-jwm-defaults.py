@@ -34,9 +34,16 @@ def main():
     for filename in sys.argv[2:]:
         desktop_file = Path(filename)
         desktop = read_config(desktop_file.read_text(encoding="utf-8"))
-        for mime in desktop["Desktop Entry"]["MimeType"].split(";"):
+        entry = desktop["Desktop Entry"]
+        supported = {mime for mime in entry["MimeType"].split(";") if mime}
+        # Applications can advertise optional Open With support independently
+        # from the types they own by default in a JWM session.
+        defaults = entry.get("X-JWM-DefaultMimeTypes", entry["MimeType"])
+        for mime in defaults.split(";"):
             if not mime:
                 continue
+            if mime not in supported:
+                raise SystemExit(f"Default MIME type is not advertised by {desktop_file}: {mime}")
             value = desktop_file.name + ";"
             if config.get(section, mime, fallback=None) != value:
                 config.set(section, mime, value)

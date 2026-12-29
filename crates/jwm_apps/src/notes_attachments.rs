@@ -1,13 +1,14 @@
 //! Content-addressed, private, descriptor-pinned notebook attachments.
 use super::storage::{anchored, child, private, rename};
+use image::ImageEncoder;
 use jwm_content_core::FileVersion;
 use pulldown_cmark::{Event, Parser, Tag};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd},
         unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path},
@@ -118,22 +119,27 @@ impl Store {
         Ok((count, bytes))
     }
     fn object(&self, digest: &str) -> Result<(File, FileVersion), String> {
-        if !valid_digest(digest) {
-            return Err("附件摘要无效。".into());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(anchored(&self.directory, digest))
-            .map_err(|e| e.to_string())?;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        private(&metadata, false)?;
-        if metadata.len() > MAX_BYTES {
-            return Err("附件超过读取上限。".into());
-        }
-        Ok((file, FileVersion::from(&metadata)))
+        open_object(&self.directory, digest)
     }
 }
+
+fn open_object(directory: &File, digest: &str) -> Result<(File, FileVersion), String> {
+    if !valid_digest(digest) {
+        return Err("附件摘要无效。".into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(anchored(directory, digest))
+        .map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    private(&metadata, false)?;
+    if metadata.len() > MAX_BYTES {
+        return Err("附件超过读取上限。".into());
+    }
+    Ok((file, FileVersion::from(&metadata)))
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
         // The owning operation has ended. A concurrent fork may still hold a
@@ -218,6 +224,105 @@ pub(super) fn import(
     import_until(root, identity, source, &AtomicBool::new(false))
 }
 
+/// Encode RGBA received from the clipboard on the attachment worker. No
+/// temporary pathname is published, and the normal store owns deduplication.
+pub(super) fn import_clipboard(
+    root: &Path,
+    identity: (u64, u64),
+    image: arboard::ImageData<'static>,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    const MAX_PIXELS: usize = 16 * 1024 * 1024;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("图片粘贴已取消。".into());
+    }
+    let pixels = image
+        .width
+        .checked_mul(image.height)
+        .filter(|&pixels| pixels > 0 && pixels <= MAX_PIXELS);
+    if image.width > 16384
+        || image.height > 16384
+        || pixels.and_then(|pixels| pixels.checked_mul(4)) != Some(image.bytes.len())
+    {
+        return Err("剪贴板图片尺寸或像素无效，最多支持 1600 万像素。".into());
+    }
+    // SAFETY: memfd_create returns a newly owned descriptor without a pathname.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"jwm-notes-clipboard".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "无法创建图片编码缓冲区：{}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+    let writer = ClipboardWriter {
+        file: &mut file,
+        cancelled,
+        written: 0,
+    };
+    image::codecs::png::PngEncoder::new_with_quality(
+        writer,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(
+        &image.bytes,
+        image.width as u32,
+        image.height as u32,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|error| format!("无法编码剪贴板图片：{error}"))?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("图片粘贴已取消。".into());
+    }
+    // The hash and the second streaming pass read the same immutable bytes.
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(format!(
+            "无法封存图片编码缓冲区：{}",
+            io::Error::last_os_error()
+        ));
+    }
+    let version = FileVersion::from(&file.metadata().map_err(|error| error.to_string())?);
+    let source = PinnedSource {
+        file,
+        version,
+        label: "粘贴图片.png".into(),
+    };
+    import_until(root, identity, &source, cancelled)
+}
+
+struct ClipboardWriter<'a> {
+    file: &'a mut File,
+    cancelled: &'a AtomicBool,
+    written: u64,
+}
+
+impl Write for ClipboardWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("图片粘贴已取消"));
+        }
+        if bytes.len() as u64 > MAX_BYTES.saturating_sub(self.written) {
+            return Err(io::Error::other("PNG 编码超过 64 MiB 上限"));
+        }
+        let count = self.file.write(bytes)?;
+        self.written += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub(super) fn import_until(
     root: &Path,
     identity: (u64, u64),
@@ -296,12 +401,76 @@ fn prefix(root: &Path, note: &Path) -> Result<String, String> {
     result.push('/');
     Ok(result)
 }
+/// Resolve only this note's authored attachment prefix. This helper performs
+/// no I/O, including for parent-relative links in a nested notebook directory.
+pub(crate) fn image_digest(root: &Path, note: &Path, destination: &str) -> Option<String> {
+    let prefix = prefix(root, note).ok()?;
+    let destination = destination.strip_prefix("./").unwrap_or(destination);
+    destination
+        .strip_prefix(&prefix)
+        .filter(|digest| valid_digest(digest))
+        .map(str::to_owned)
+}
+
+/// Hash the pinned object before handing it to a native image decoder.
+pub(crate) fn verified_image(
+    root: &Path,
+    identity: (u64, u64),
+    digest: &str,
+    cancelled: &AtomicBool,
+) -> Result<(File, FileVersion), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("图片预览已取消。".into());
+    }
+    if !valid_digest(digest) {
+        return Err("附件摘要无效。".into());
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
+        .map_err(|error| error.to_string())?;
+    let metadata = directory.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_dir() || FileVersion::from(&metadata).identity() != identity {
+        return Err("笔记本目录已被替换。".into());
+    }
+    // The notebook itself can be a shared directory such as /tmp. Only the
+    // attachment subdirectory and its objects require private ownership.
+    // Preview reads existing immutable objects without creating a lock file or
+    // competing with an attachment import for the store's exclusive lock.
+    let objects = child(&directory, DIRECTORY, false)?;
+    let object_directory =
+        FileVersion::from(&objects.metadata().map_err(|error| error.to_string())?).identity();
+    let (file, version) = open_object(&objects, digest)?;
+    if stream_until(&file, version, cancelled, |_| Ok(()))?.0 != digest {
+        return Err("图片附件摘要校验失败。".into());
+    }
+    let named_root = fs::symlink_metadata(root).map_err(|error| error.to_string())?;
+    let named_directory =
+        fs::symlink_metadata(anchored(&directory, DIRECTORY)).map_err(|error| error.to_string())?;
+    let named_object =
+        fs::symlink_metadata(anchored(&objects, digest)).map_err(|error| error.to_string())?;
+    private(&named_directory, true)?;
+    private(&named_object, false)?;
+    if !named_root.is_dir()
+        || FileVersion::from(&named_root).identity() != identity
+        || FileVersion::from(&named_directory).identity() != object_directory
+        || FileVersion::from(&named_object) != version
+    {
+        return Err("图片附件在读取期间已被替换。".into());
+    }
+    Ok((file, version))
+}
+
 pub(super) fn markdown(
     root: &Path,
     note: &Path,
     digest: &str,
     label: &str,
 ) -> Result<String, String> {
+    if !valid_digest(digest) {
+        return Err("附件摘要无效。".into());
+    }
     let mut escaped = String::new();
     for character in label.chars() {
         if character.is_ascii_punctuation() {
@@ -313,7 +482,15 @@ pub(super) fn markdown(
             character
         });
     }
-    Ok(format!("[{escaped}](<{}{digest}>)", prefix(root, note)?))
+    let image = if crate::image_path(Path::new(label)) {
+        "!"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{image}[{escaped}](<{}{digest}>)",
+        prefix(root, note)?
+    ))
 }
 pub(super) fn reference(
     root: &Path,
@@ -321,25 +498,27 @@ pub(super) fn reference(
     text: &str,
     cursor: usize,
 ) -> Option<(String, String)> {
-    let prefix = prefix(root, note).ok()?;
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
     let mut label = String::new();
     let mut selected = None;
     for (event, range) in Parser::new(text).into_offset_iter() {
         match event {
-            Event::Start(Tag::Link { dest_url, .. })
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. })
                 if range.start <= cursor && cursor <= range.end =>
             {
-                let target = dest_url.strip_prefix("./").unwrap_or(&dest_url);
-                if let Some(digest) = target
-                    .strip_prefix(&prefix)
-                    .filter(|digest| valid_digest(digest))
-                {
-                    selected = Some(digest.to_owned());
+                if let Some(digest) = image_digest(root, note, &dest_url) {
+                    selected = Some(digest);
                     label.clear();
                 }
             }
-            Event::Text(text) if selected.is_some() => label.push_str(&text),
-            Event::End(pulldown_cmark::TagEnd::Link) if selected.is_some() => break,
+            Event::Text(text) | Event::Code(text) if selected.is_some() => label.push_str(&text),
+            Event::End(pulldown_cmark::TagEnd::Link | pulldown_cmark::TagEnd::Image)
+                if selected.is_some() =>
+            {
+                break;
+            }
             _ => (),
         }
     }
@@ -350,7 +529,19 @@ pub(crate) struct Preview {
     pub body: String,
     pub digest: String,
     pub bytes: u64,
-    _file: File,
+    file: File,
+    version: FileVersion,
+}
+
+impl Preview {
+    /// Hand off the descriptor whose bytes were hashed, never a path from the link label.
+    pub(crate) fn into_media(self) -> Result<crate::notes_media::MediaPreview, String> {
+        crate::notes_media::MediaPreview::from_verified(
+            Path::new(&self.title),
+            self.file,
+            self.version,
+        )
+    }
 }
 pub(super) fn preview(
     root: &Path,
@@ -407,7 +598,8 @@ pub(super) fn preview_until(
         body,
         digest: digest.into(),
         bytes: version.byte_len(),
-        _file: file,
+        version,
+        file,
     })
 }
 
@@ -439,6 +631,173 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    fn clipboard_image() -> arboard::ImageData<'static> {
+        arboard::ImageData {
+            width: 2,
+            height: 2,
+            bytes: std::borrow::Cow::Owned(vec![
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 255, 255, 255, 255,
+            ]),
+        }
+    }
+
+    #[test]
+    fn clipboard_png_roundtrips_pixels_deduplicates_and_keeps_private_storage() {
+        let fixture = Fixture::new();
+        let cancelled = AtomicBool::new(false);
+        let digest = import_clipboard(
+            &fixture.0,
+            fixture.identity(),
+            clipboard_image(),
+            &cancelled,
+        )
+        .unwrap();
+        let bytes = fs::read(fixture.0.join(DIRECTORY).join(&digest)).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(
+            decoded.as_raw().as_slice(),
+            clipboard_image().bytes.as_ref()
+        );
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            import_clipboard(
+                &fixture.0,
+                fixture.identity(),
+                clipboard_image(),
+                &cancelled
+            )
+            .unwrap(),
+            digest
+        );
+        let object = fixture.0.join(DIRECTORY).join(&digest);
+        assert_eq!(object.metadata().unwrap().mode() & 0o777, 0o400);
+        assert!(
+            !fs::read_dir(fixture.0.join(DIRECTORY))
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".pending-"))
+        );
+        let store = Store::open(&fixture.0, fixture.identity(), false).unwrap();
+        assert_eq!(store.usage().unwrap(), (1, bytes.len() as u64));
+        // Native preview can read an existing object during an import lock.
+        let (_, version) =
+            verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).unwrap();
+        assert_eq!(version.byte_len(), bytes.len() as u64);
+        drop(store);
+        fs::remove_file(fixture.0.join(DIRECTORY).join(".lock")).unwrap();
+        verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).unwrap();
+        assert!(!fixture.0.join(DIRECTORY).join(".lock").exists());
+        fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o777)).unwrap();
+        verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).unwrap();
+        assert!(!fixture.0.join(DIRECTORY).join(".lock").exists());
+        assert!(verified_image(&fixture.0, (0, 0), &digest, &cancelled).is_err());
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).is_err());
+    }
+
+    #[test]
+    fn clipboard_invalid_and_cancelled_images_leave_no_attachment_store() {
+        let fixture = Fixture::new();
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            import_clipboard(
+                &fixture.0,
+                fixture.identity(),
+                clipboard_image(),
+                &cancelled
+            )
+            .is_err()
+        );
+        cancelled.store(false, Ordering::Relaxed);
+        let mut image = clipboard_image();
+        image.width = usize::MAX;
+        assert!(import_clipboard(&fixture.0, fixture.identity(), image, &cancelled).is_err());
+        let mut image = clipboard_image();
+        image.bytes = std::borrow::Cow::Owned(vec![0; 3]);
+        assert!(import_clipboard(&fixture.0, fixture.identity(), image, &cancelled).is_err());
+        assert!(!fixture.0.join(DIRECTORY).exists());
+        let mut file = File::create(fixture.0.join("writer")).unwrap();
+        let mut writer = ClipboardWriter {
+            file: &mut file,
+            cancelled: &cancelled,
+            written: MAX_BYTES,
+        };
+        assert!(writer.write_all(b"overflow").is_err());
+        writer.written = 0;
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(writer.write_all(b"cancelled").is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn image_references_are_portable_and_verified_reads_never_create_or_trust_replacements() {
+        let fixture = Fixture::new();
+        let note = fixture.0.join("nested/deeper/note.md");
+        let digest = "ab".repeat(32);
+        assert!(
+            verified_image(
+                &fixture.0,
+                fixture.identity(),
+                &digest,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert!(!fixture.0.join(DIRECTORY).exists());
+        for label in ["照片 [新].PNG", "image.jpg"] {
+            let markdown = markdown(&fixture.0, &note, &digest, label).unwrap();
+            assert!(markdown.starts_with("!["));
+            assert_eq!(
+                reference(&fixture.0, &note, &markdown, markdown.len()),
+                Some((digest.clone(), label.into()))
+            );
+            let example = format!("`{markdown}`");
+            assert!(reference(&fixture.0, &note, &example, example.len() - 1).is_none());
+            let legacy = markdown.strip_prefix('!').unwrap();
+            assert_eq!(
+                reference(&fixture.0, &note, legacy, legacy.len()),
+                Some((digest.clone(), label.into()))
+            );
+        }
+        let target = format!("../../{DIRECTORY}/{digest}");
+        assert_eq!(
+            image_digest(&fixture.0, &note, &target),
+            Some(digest.clone())
+        );
+        assert_eq!(
+            image_digest(&fixture.0, &note, &format!("./{target}")),
+            Some(digest.clone())
+        );
+        for invalid in [
+            format!("../../../{DIRECTORY}/{digest}"),
+            format!("../../{DIRECTORY}/{digest}/extra"),
+            format!("../../{DIRECTORY}/{}", digest.to_uppercase()),
+            format!("https://example.invalid/{digest}"),
+            format!("../../{DIRECTORY}/../{digest}"),
+        ] {
+            assert!(image_digest(&fixture.0, &note, &invalid).is_none());
+        }
+        let cancelled = AtomicBool::new(false);
+        let digest = import_clipboard(
+            &fixture.0,
+            fixture.identity(),
+            clipboard_image(),
+            &cancelled,
+        )
+        .unwrap();
+        let object = fixture.0.join(DIRECTORY).join(&digest);
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&object, b"changed bytes").unwrap();
+        assert!(verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).is_err());
+        fs::remove_file(&object).unwrap();
+        std::os::unix::fs::symlink(fixture.0.join("outside"), &object).unwrap();
+        assert!(verified_image(&fixture.0, fixture.identity(), &digest, &cancelled).is_err());
+    }
+
     #[test]
     fn content_hash_dedup_private_reopen_and_standard_markdown_ranges() {
         let fixture = Fixture::new();

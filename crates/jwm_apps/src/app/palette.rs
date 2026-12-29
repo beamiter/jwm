@@ -1,4 +1,5 @@
 //! Command and document navigation panels share focus and stale-hit checks.
+mod outline;
 use super::{Action, App, Document, Hit};
 use crate::editor::Editor;
 use crate::ui::{self, Icon, Rect};
@@ -13,6 +14,7 @@ pub(super) const LINE_BREAKS: [char; 5] = ['\r', '\n', '\u{85}', '\u{2028}', '\u
 pub(super) enum Scope {
     Notes(Option<PathBuf>, u64),
     Image(Option<PathBuf>, usize),
+    Media(PathBuf),
 }
 impl Scope {
     pub fn current(app: &App) -> Self {
@@ -24,6 +26,7 @@ impl Scope {
                     .and_then(|document| document.file.path()),
                 notes.editor.revision,
             ),
+            Document::Media(media) => Self::Media(media.path().to_owned()),
             Document::Image(viewer) => {
                 Self::Image(viewer.paths.get(viewer.index).cloned(), viewer.index)
             }
@@ -186,6 +189,43 @@ impl Catalog {
         })
     }
 
+    pub fn document_outline(
+        editor: &Editor,
+        format: crate::preview::Format,
+    ) -> Result<Self, String> {
+        if format == crate::preview::Format::Markdown {
+            return Self::outline(editor);
+        }
+        let text = &editor.text;
+        if text.len() > crate::preview::MAX_PREVIEW_BYTES {
+            return Err("文档超过 256 KiB，无法显示大纲。".into());
+        }
+        let outline = outline::parse(text, format);
+        let mut previous = 0;
+        let mut line = 1;
+        let sections = outline
+            .entries
+            .into_iter()
+            .map(|entry| {
+                line += line_breaks(&text[previous..entry.offset]).count();
+                previous = entry.offset;
+                let detail = format!("{} · 第 {line} 行", entry.kind);
+                Section {
+                    level: entry.level,
+                    search: format!("{} {detail}", entry.title).to_lowercase(),
+                    title: entry.title,
+                    detail,
+                    offset: entry.offset,
+                }
+            })
+            .collect();
+        Ok(Self::Outline {
+            source: text.as_str().into(),
+            sections,
+            truncated: outline.truncated,
+        })
+    }
+
     fn matches(&mut self, query: &str) -> Vec<usize> {
         match self {
             Self::Commands(commands) => matching(commands, query),
@@ -237,7 +277,7 @@ impl Catalog {
             Self::LineJump(_) => "跳转到行",
             Self::Outline {
                 truncated: true, ..
-            } => "文档大纲 · 仅显示前 256 个标题",
+            } => "文档大纲 · 仅显示前 256 项",
             Self::Outline { .. } => "文档大纲",
         }
     }
@@ -253,7 +293,7 @@ impl Catalog {
     pub fn placeholder(&self) -> &'static str {
         match self {
             Self::Commands(_) => "搜索命令名称、关键词或快捷键",
-            Self::Outline { .. } => "搜索标题、级别或行号",
+            Self::Outline { .. } => "搜索标题、符号、类型或行号",
             Self::LineJump(_) => "输入行号或行号:列号，例如 12:3",
         }
     }
@@ -271,8 +311,8 @@ impl Catalog {
         match self {
             Self::Commands(_) => "没有匹配的命令",
             Self::LineJump(jump) => &jump.status,
-            Self::Outline { sections, .. } if sections.is_empty() => "当前文档没有 Markdown 标题",
-            Self::Outline { .. } => "没有匹配的标题",
+            Self::Outline { sections, .. } if sections.is_empty() => "当前文档没有可导航的结构",
+            Self::Outline { .. } => "没有匹配的文档结构",
         }
     }
 }
@@ -657,14 +697,23 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                 ),
                 command(
                     Action::TogglePreview,
-                    "切换 Markdown 预览",
-                    &["markdown", "preview", "预览"],
+                    notes.preview.format.command(),
+                    &["preview", "预览"],
                     Some("Ctrl+Shift+P"),
                 ),
                 command(
+                    Action::FindReplace,
+                    "查找替换",
+                    &["replace", "find", "查找替换", "替换"],
+                    Some("Ctrl+H"),
+                ),
+                command(
                     Action::Outline,
-                    "跳转到文档标题",
-                    &["outline", "heading", "markdown", "大纲", "目录", "章节"],
+                    "跳转到文档结构",
+                    &[
+                        "outline", "heading", "symbol", "markdown", "大纲", "目录", "章节", "函数",
+                        "符号",
+                    ],
                     Some("Ctrl+Shift+O"),
                 ),
                 command(
@@ -740,9 +789,25 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         Some("Ctrl+Shift+H"),
                     ),
                     command(
+                        Action::RecordVoice,
+                        "开始录制语音便签",
+                        &["record", "voice", "microphone", "录音", "麦克风"],
+                        Some("Ctrl+Shift+R"),
+                    ),
+                    command(
                         Action::Attach,
                         "插入附件",
-                        &["attach", "attachment", "附件"],
+                        &[
+                            "attach",
+                            "attachment",
+                            "附件",
+                            "图片",
+                            "视频",
+                            "语音",
+                            "image",
+                            "video",
+                            "audio",
+                        ],
                         Some("Ctrl+Shift+A"),
                     ),
                     command(
@@ -813,6 +878,47 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     &["follow", "link", "attachment", "链接"],
                     Some("Ctrl+Enter"),
                 ));
+            }
+        }
+        Document::Media(view) => {
+            if view.is_playable() {
+                result.extend([
+                    command(
+                        Action::TogglePlayback,
+                        view.playback_label(),
+                        &["play", "pause", "resume", "播放", "暂停", "继续"],
+                        Some("Space"),
+                    ),
+                    command(Action::MediaStop, "停止播放", &["stop", "停止"], Some("S")),
+                    command(
+                        Action::MediaSkip(false),
+                        "快退 10 秒",
+                        &["seek", "back", "快退"],
+                        Some("Left"),
+                    ),
+                    command(
+                        Action::MediaSkip(true),
+                        "快进 10 秒",
+                        &["seek", "forward", "快进"],
+                        Some("Right"),
+                    ),
+                ]);
+            } else {
+                result.extend([
+                    command(
+                        Action::ZoomIn,
+                        "放大图片",
+                        &["zoom", "in", "放大"],
+                        Some("+"),
+                    ),
+                    command(
+                        Action::ZoomOut,
+                        "缩小图片",
+                        &["zoom", "out", "缩小"],
+                        Some("-"),
+                    ),
+                    command(Action::Fit, "图片适应窗口", &["fit", "适应"], Some("0")),
+                ]);
             }
         }
         Document::Image(viewer) => {
@@ -959,9 +1065,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn document_outline_uses_unsaved_source_and_preserves_utf8_offsets_and_logical_lines() {
+        let mut editor = Editor::new("<h1>Saved</h1>".into());
+        editor.select_all();
+        editor.insert("<!-- ignored -->\r\n<p>prose</p>\r<h2>新 <b>标题</b></h2>\n<h3>Last</h3>");
+        let revision = editor.revision;
+        let source = editor.text.clone();
+        let mut catalog = Catalog::document_outline(&editor, crate::preview::Format::Html).unwrap();
+        assert_eq!(catalog.matches("新 h2 3"), [0]);
+        let Catalog::Outline {
+            source: snapshot,
+            sections,
+            truncated,
+        } = &catalog
+        else {
+            unreachable!()
+        };
+        assert_eq!(snapshot.as_ref(), source);
+        assert!(!truncated);
+        assert_eq!(sections[0].detail, "H2 · 第 3 行");
+        assert_eq!(sections[0].offset, source.find("<h2>").unwrap());
+        assert_eq!(sections[1].detail, "H3 · 第 4 行");
+        assert_eq!(editor.text, source);
+        assert_eq!(editor.revision, revision);
+        let digest = "a".repeat(32);
+        let source = format!("# manifest\n{digest} *中文.wav\r\nwrong");
+        let mut catalog = Catalog::document_outline(
+            &Editor::new(source),
+            crate::preview::Format::Checksums("MD5", 32),
+        )
+        .unwrap();
+        assert_eq!(catalog.matches("格式错误 3"), [1]);
+        let mut markdown = Catalog::document_outline(
+            &Editor::new("# Markdown\n".into()),
+            crate::preview::Format::Markdown,
+        )
+        .unwrap();
+        assert_eq!(markdown.matches("h1 markdown"), [0]);
+        assert!(
+            Catalog::document_outline(
+                &Editor::new("a".repeat(crate::preview::MAX_PREVIEW_BYTES + 1)),
+                crate::preview::Format::Html
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn shortcut_filters_select_the_matching_command_in_each_app() {
         for (notes, query, expected) in [
             (true, "key:Ctrl+S", Action::Save),
+            (true, "key:Ctrl+H", Action::FindReplace),
             (true, "快捷键：Shift＋Ctrl＋Ｓ", Action::SaveAs(false)),
             (true, "key:none minimize", Action::Minimize),
             (false, "快捷键：有 全屏", Action::Fullscreen),

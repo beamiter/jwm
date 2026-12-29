@@ -1,6 +1,6 @@
 pub use jwm_content_mermaid::worker_entry as mermaid_worker_entry;
 #[path = "notes_attachments.rs"]
-mod attachments;
+pub(crate) mod attachments;
 #[path = "notes_history.rs"]
 mod history;
 #[path = "notes_knowledge.rs"]
@@ -20,6 +20,7 @@ use crate::{
     editor::Editor,
     note_title,
     notes_scope::{NotebookScope, descriptor_path},
+    preview::{Format, Preview},
 };
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
@@ -266,6 +267,9 @@ fn sync_saved_note(path: &Path, version: FileVersion, encoded: &[u8]) -> Result<
 
 fn decode_note_bytes(bytes: &[u8]) -> Result<(String, bool, bool), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "文件不是 UTF-8 文本，未修改原文件。")?;
+    if text.contains('\0') {
+        return Err("文件含有空字节，无法作为文本编辑。".into());
+    }
     let bom = text.starts_with('\u{feff}');
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let crlf = uses_only_crlf(text);
@@ -292,17 +296,18 @@ fn uses_only_crlf(mut text: &str) -> bool {
     seen
 }
 
-fn encode_text(text: &str, bom: bool, crlf: bool) -> Result<String, String> {
-    // Check final bytes before allocating another copy or touching the target.
+fn encoding_overhead(text: &str, bom: bool, crlf: bool) -> usize {
     let extra_newlines = if crlf {
         text.bytes().filter(|byte| *byte == b'\n').count()
     } else {
         0
     };
-    let size = text
-        .len()
-        .checked_add(extra_newlines)
-        .and_then(|size| size.checked_add(if bom { 3 } else { 0 }));
+    extra_newlines + if bom { 3 } else { 0 }
+}
+
+fn encode_text(text: &str, bom: bool, crlf: bool) -> Result<String, String> {
+    // Check final bytes before allocating another copy or touching the target.
+    let size = text.len().checked_add(encoding_overhead(text, bom, crlf));
     if size.is_none_or(|size| size as u64 > MAX_TEXT_BYTES) {
         return Err(SIZE_ERROR.into());
     }
@@ -844,16 +849,30 @@ impl Notes {
                     });
             }
         }
+        let format = document
+            .file
+            .path()
+            .as_deref()
+            .map(Format::detect)
+            .unwrap_or_default();
         self.document = Some(document);
         self.editor = Editor::new(text);
-        self.preview = crate::preview::Preview::default();
+        self.editor.set_language(format.language());
+        self.editor.monospace = format.language().is_some();
+        let split = matches!(
+            format,
+            Format::Html | Format::Jsx(_) | Format::Checksums(..)
+        );
+        self.preview = Preview::new(format, split);
+        self.bind_preview_images();
+        self.preview.reveal_images_on_open(&self.editor.text);
         self.find = crate::find::Find::default();
         self.dirty = false;
         self.due = None;
         self.status = if self.managed {
             "自动保存已开启 · Ctrl+N 新建"
         } else {
-            "UTF-8 · Ctrl+S 保存 · Ctrl+Shift+S 另存为"
+            "Ctrl+S 保存 · Ctrl+Shift+S 另存为"
         }
         .into();
     }
@@ -868,7 +887,10 @@ impl Notes {
                 "当前有未保存的修改，未重新载入。请先保存，或另存副本后重新打开原文件。".into(),
             );
         }
-        if !self.editor.preedit.is_empty() || !self.find.query.preedit.is_empty() {
+        if !self.editor.preedit.is_empty()
+            || !self.find.query.preedit.is_empty()
+            || !self.find.replacement.preedit.is_empty()
+        {
             return Ok(false);
         }
         let file = self
@@ -885,14 +907,14 @@ impl Notes {
             self.editor = Editor::new(text);
             self.editor.monospace = monospace;
             self.editor.move_to_position(line, column);
-            let preview_enabled = self.preview.enabled;
-            self.preview = crate::preview::Preview::default();
-            self.preview.enabled = preview_enabled;
+            self.editor.set_language(self.preview.format.language());
+            self.preview = Preview::new(self.preview.format, self.preview.enabled);
             self.find = crate::find::Find::default();
         }
         // Even a byte-for-byte replacement may have a new inode/etag.
         // Also adopt any new BOM/newline format when decoded text matches.
         self.document = Some(document);
+        self.bind_preview_images();
         self.status = "已从磁盘重新载入".into();
         Ok(changed)
     }
@@ -926,11 +948,20 @@ impl Notes {
             _ => raw_endings,
         };
         format!(
-            "行 {line} · 字素列 {column} · UTF-8{} · {endings} · {}",
+            "行 {line} · 字素列 {column} · UTF-8{} · {endings} · {} · {}",
             if bom { " BOM" } else { "" },
+            self.preview.format.title(),
             self.status
         )
     }
+    // A single-line replacement cannot change the number of encoded line endings.
+    pub(crate) fn replacement_limit(&self) -> usize {
+        let extra = self.document.as_ref().map_or(0, |file| {
+            encoding_overhead(&self.editor.text, file.bom, file.crlf)
+        });
+        (MAX_TEXT_BYTES as usize).saturating_sub(extra)
+    }
+
     pub fn edited(&mut self) {
         self.cancel_knowledge();
         self.cancel_attachment();
@@ -1195,17 +1226,104 @@ impl Notes {
             .capture(primary, legacy, &bytes, history::Reason::Legacy)
             .map_err(SaveError::Other)
     }
+    pub(crate) fn accepts_image_paste(&self) -> bool {
+        self.preview.format == Format::Markdown
+            && (self.managed
+                || self
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.file.path())
+                    .is_some_and(|p| {
+                        p.extension().is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                        })
+                    }))
+    }
+
+    fn bind_preview_images(&mut self) {
+        if !self.accepts_image_paste() {
+            return;
+        }
+        let Some(path) = self.document.as_ref().and_then(|d| d.file.path()) else {
+            return;
+        };
+        let scope = if self.managed {
+            self.history_scope.clone()
+        } else {
+            path.parent().and_then(|parent| {
+                let meta = parent.metadata().ok()?;
+                Some((parent.to_owned(), FileVersion::from(&meta).identity()))
+            })
+        };
+        if let Some((root, identity)) = scope {
+            self.preview.bind_images(root, identity, path);
+        }
+    }
+
+    pub(crate) fn paste_image(
+        &mut self,
+        image: arboard::ImageData<'static>,
+    ) -> Result<(), SaveError> {
+        if !self.accepts_image_paste() || !self.editor.preedit.is_empty() {
+            return Err(SaveError::Other(
+                "请在笔记或 Markdown 正文中粘贴图片。".into(),
+            ));
+        }
+        if self.attachment_active.is_some() {
+            return Err(SaveError::Other(
+                "另一个附件仍在处理，请稍后再粘贴。".into(),
+            ));
+        }
+        if self.managed {
+            self.persist()?;
+        }
+        let target = self.attachment_target()?;
+        let label = "粘贴图片.png".to_owned();
+        if self.search_wake.is_none() {
+            let digest = attachments::import_clipboard(
+                &target.root,
+                target.identity,
+                image,
+                &AtomicBool::new(false),
+            )
+            .map_err(SaveError::Other)?;
+            return self.insert_imported_attachment(&target, &digest, &label);
+        }
+        let root = target.root.clone();
+        let identity = target.identity;
+        self.start_attachment(target, move |cancelled| {
+            let digest = attachments::import_clipboard(&root, identity, image, cancelled)?;
+            Ok(AttachmentResult::Imported(digest, label))
+        })
+    }
+
     fn attachment_target(&self) -> Result<AttachmentTarget, SaveError> {
-        let source = self.history_source()?;
+        let document = self.document.as_ref().ok_or(SaveError::Conflict)?;
+        let (root, identity, path, file) = if self.managed {
+            let source = self.history_source()?;
+            (source.root, source.identity, source.path, source.file)
+        } else {
+            // External Markdown shares the private sibling store. Never autosave its source.
+            let path = document.file.path().ok_or(SaveError::Conflict)?;
+            let scope = NotebookScope::open(path.parent().ok_or(SaveError::Conflict)?)
+                .map_err(SaveError::Other)?;
+            let file = search::open_scoped_member(&scope, &path).map_err(SaveError::Other)?;
+            if FileVersion::from(&file.metadata().map_err(|_| SaveError::Conflict)?)
+                != document.stamp
+            {
+                return Err(SaveError::Conflict);
+            }
+            (scope.root().to_owned(), scope.identity(), path, file)
+        };
         Ok(AttachmentTarget {
-            root: source.root,
-            path: source.path,
-            identity: source.identity,
-            stamp: self.document.as_ref().expect("document").stamp,
+            root,
+            path,
+            identity,
+            stamp: document.stamp,
             revision: self.editor.revision,
             cursor: self.editor.cursor,
             anchor: self.editor.anchor,
-            _source: source.file,
+            _source: file,
         })
     }
     fn attachment_is_current(&self, target: &AttachmentTarget) -> bool {
@@ -1221,7 +1339,35 @@ impl Notes {
                 .ok()
                 .is_some_and(|metadata| FileVersion::from(&metadata).identity() == target.identity)
     }
+    pub(crate) fn can_record(&self) -> bool {
+        self.managed
+            && self.document.is_some()
+            && self.attachment_active.is_none()
+            && self.attachment_ready.is_none()
+            && self.attachment_error.is_none()
+            && self.knowledge_active.is_none()
+            && self.knowledge_pending.is_none()
+            && self.editor.cursor == self.editor.anchor
+            && self.editor.preedit.is_empty()
+    }
+
     pub(crate) fn attach_file(&mut self, path: &Path) -> Result<(), SaveError> {
+        self.import_file(path, None)
+    }
+
+    pub(crate) fn attach_recording(
+        &mut self,
+        path: &Path,
+        recording: crate::notes_recording::Recording,
+    ) -> Result<(), SaveError> {
+        self.import_file(path, Some(recording))
+    }
+
+    fn import_file(
+        &mut self,
+        path: &Path,
+        recording: Option<crate::notes_recording::Recording>,
+    ) -> Result<(), SaveError> {
         if !self.managed {
             return Err(SaveError::Other("请在笔记本内插入附件。".into()));
         }
@@ -1241,6 +1387,8 @@ impl Notes {
         let root = target.root.clone();
         let identity = target.identity;
         self.start_attachment(target, move |cancelled| {
+            // Keep the WAV's directory entry (and therefore ctime) stable through import.
+            let _recording = recording;
             let digest = attachments::import_until(&root, identity, &input, cancelled)?;
             Ok(AttachmentResult::Imported(digest, input.label))
         })
@@ -1309,10 +1457,24 @@ impl Notes {
         }
         let link = attachments::markdown(&target.root, &target.path, digest, label)
             .map_err(SaveError::Other)?;
+        let start = self.editor.selection().start;
+        let after = self.editor.text.len() - self.editor.selection().len();
+        if after.saturating_add(link.len()) > self.replacement_limit() {
+            return Err(SaveError::Other(
+                "插入附件后将超过 8 MiB，未修改正文。".into(),
+            ));
+        }
         self.editor.insert(&link);
         self.edited();
-        self.save_with_refresh()?;
-        self.status = "附件已存入笔记本，链接已保存 · Ctrl+Enter 打开".into();
+        if crate::image_path(Path::new(label)) {
+            self.preview.show_image(start);
+        }
+        if self.managed {
+            self.save_with_refresh()?;
+            self.status = "附件已存入笔记本，链接已保存 · Ctrl+Enter 打开".into();
+        } else {
+            self.status = "图片已存入同目录的 .jwm-attachments · Ctrl+S 保存正文".into();
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -1341,7 +1503,10 @@ impl Notes {
         attachments::preview(&source.root, source.identity, &digest, label).map(Some)
     }
     pub(crate) fn open_attachment(&mut self) -> Result<bool, String> {
-        if !self.managed {
+        self.open_attachment_at(self.editor.cursor)
+    }
+    pub(crate) fn open_attachment_at(&mut self, offset: usize) -> Result<bool, String> {
+        if !self.managed && !self.accepts_image_paste() {
             return Ok(false);
         }
         let Some(path) = self
@@ -1355,9 +1520,15 @@ impl Notes {
             .history_scope
             .as_ref()
             .map(|(root, _)| root)
-            .unwrap_or(&self.directory);
-        let Some((digest, label)) =
-            attachments::reference(root, &path, &self.editor.text, self.editor.cursor)
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| {
+                if self.managed {
+                    &self.directory
+                } else {
+                    path.parent().unwrap_or(Path::new("."))
+                }
+            });
+        let Some((digest, label)) = attachments::reference(root, &path, &self.editor.text, offset)
         else {
             return Ok(false);
         };
@@ -1440,7 +1611,10 @@ impl Notes {
                     self.attachment_error = Some(error);
                 }
             }
-            Ok(AttachmentResult::Opened(preview)) => self.attachment_ready = Some(preview),
+            Ok(AttachmentResult::Opened(preview)) => {
+                self.status = "已校验附件 · Ctrl+Enter 重新打开".into();
+                self.attachment_ready = Some(preview);
+            }
             Ok(AttachmentResult::VideoCitation(insertion)) => {
                 self.editor.insert(&insertion);
                 self.edited();
@@ -1668,6 +1842,7 @@ impl Notes {
         document.bom = bom;
         document.crlf = crlf;
         self.document = Some(document);
+        self.bind_preview_images();
         self.dirty = false;
         self.due = None;
         if self.managed {
@@ -1704,6 +1879,12 @@ impl Notes {
                 bom,
                 crlf,
             });
+            let format = Format::detect(path);
+            if self.preview.format != format {
+                self.editor.set_language(format.language());
+                self.preview = Preview::new(format, self.preview.enabled);
+            }
+            self.bind_preview_images();
             self.dirty = false;
         }
         self.status = "已导出 / 保存文本文件".into();
@@ -2342,8 +2523,32 @@ impl Notes {
             .flatten()
             .is_some()
     }
+    pub(crate) fn media_link(&self) -> Option<PathBuf> {
+        if self.preview.format != Format::Markdown || self.document.is_none() {
+            return None;
+        }
+        crate::notes_media::links::target(&self.editor.text, self.editor.cursor)
+    }
+
+    pub(crate) fn open_media_link(
+        &self,
+    ) -> Result<Option<crate::notes_media::MediaPreview>, String> {
+        let Some(relative) = self.media_link() else {
+            return Ok(None);
+        };
+        if let Some(scope) = &self.notebook {
+            scope.verify()?;
+        }
+        let document = self
+            .document
+            .as_ref()
+            .and_then(|d| d.file.path())
+            .ok_or("没有打开的文件。")?;
+        crate::notes_media::links::open(&document, &relative).map(Some)
+    }
+
     pub(crate) fn has_followable_link(&self) -> bool {
-        if self.excerpt_at_caret().is_some() {
+        if self.excerpt_at_caret().is_some() || self.media_link().is_some() {
             return true;
         }
         if !self.managed {

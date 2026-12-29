@@ -1,4 +1,6 @@
 //! UTF-8 editor shared by the document, search and file-path fields.
+mod gutter;
+pub(crate) mod syntax;
 use crate::ui::{self, Rect};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -22,6 +24,9 @@ struct LayoutKey {
     revision: u64,
     rendering: ui::TextLayoutKey,
     monospace: bool,
+    language: Option<&'static str>,
+    syntax_palette: Option<[u64; 12]>,
+    numbered: bool,
 }
 
 #[derive(Default)]
@@ -35,10 +40,12 @@ pub(crate) struct Editor {
     pub preedit: String,
     pub highlight_selection: bool,
     pub monospace: bool,
+    language: Option<&'static str>,
     metrics: Box<Metrics>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     layout: Option<pango::Layout>,
+    gutter: Option<gutter::Gutter>,
     layout_key: Option<LayoutKey>,
     area: Rect,
     reveal: bool,
@@ -56,6 +63,14 @@ impl Editor {
         self.layout = None;
         self.horizontal = 0.;
         self.reveal = true;
+    }
+    /// Select lexical accents without changing text, history, caret or IME state.
+    pub(crate) fn set_language(&mut self, language: Option<&'static str>) {
+        if self.language != language {
+            self.language = language;
+            self.layout = None;
+            self.layout_key = None;
+        }
     }
     /// Logical lines, not visual wraps; one-based extended grapheme columns.
     /// Tabs count as one column. CRLF is a single line break.
@@ -402,6 +417,9 @@ impl Editor {
                         .ok_or("剪贴板不可用")?
                         .get_text()
                         .map_err(|e| e.to_string())?;
+                    if value.contains('\0') {
+                        return Err("剪贴板包含空字节，未插入。".into());
+                    }
                     self.insert(&if multiline {
                         value.replace("\r\n", "\n")
                     } else {
@@ -530,12 +548,17 @@ impl Editor {
         cr: &cairo::Context,
         width: f64,
         multiline: bool,
+        numbered: bool,
     ) -> pango::Layout {
         let key = if multiline {
             ui::TextLayoutKey::for_draw(cr, width).map(|rendering| LayoutKey {
                 revision: self.revision,
                 rendering,
                 monospace: self.monospace,
+                language: self.language,
+                numbered,
+                syntax_palette: (self.monospace && self.language.is_some())
+                    .then(syntax::palette_key),
             })
         } else {
             None
@@ -558,11 +581,15 @@ impl Editor {
             let mut font = layout.font_description().unwrap_or_default();
             font.set_family("monospace");
             layout.set_font_description(Some(&font));
+            if let Some(language) = self.language {
+                layout.set_attributes(Some(&syntax::attributes(&self.text, language)));
+            }
         }
         if !multiline {
             layout.set_width(-1);
             layout.set_ellipsize(pango::EllipsizeMode::None);
         }
+        self.gutter = numbered.then(|| gutter::Gutter::new(cr, &layout, &self.text));
         layout
     }
     pub fn draw(
@@ -573,7 +600,25 @@ impl Editor {
         caret: bool,
         multiline: bool,
     ) {
-        let layout = self.layout_for_draw(cr, area.w, multiline);
+        let mut area = area;
+        let gutter = (multiline
+            && self.monospace
+            && self.language.is_some()
+            && self.text.len() <= crate::preview::MAX_PREVIEW_BYTES
+            && area.w >= 240.)
+            .then(|| {
+                // Even a file consisting only of LF cannot have more rows than this.
+                let digits = (self.text.len() + 1).ilog10() + 1;
+                18. + f64::from(digits.max(2)) * 8. * ui::chrome_scale()
+            })
+            .filter(|width| area.w - width >= 180.)
+            .map(|width| {
+                let gutter = Rect::new(area.x, area.y, width, area.h);
+                area.x += width;
+                area.w -= width;
+                gutter
+            });
+        let layout = self.layout_for_draw(cr, area.w, multiline, gutter.is_some());
         let pos = layout.index_to_pos(self.cursor as i32);
         let cx = pos.x() as f64 / pango::SCALE as f64;
         let cy = pos.y() as f64 / pango::SCALE as f64;
@@ -596,6 +641,9 @@ impl Editor {
         self.scroll = self
             .scroll
             .clamp(0., (layout.pixel_size().1 as f64 - area.h).max(0.));
+        if let (Some(gutter), Some(bounds)) = (&self.gutter, gutter) {
+            gutter.draw(cr, bounds, self.scroll, self.cursor);
+        }
         let _ = cr.save();
         cr.rectangle(area.x, area.y, area.w, area.h);
         cr.clip();
@@ -668,6 +716,29 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_replace_all_and_current_each_create_one_undo_transaction() {
+        let original = "cat\r\n中cat\ncat\r尾";
+        let mut editor = Editor::new(original.into());
+        let mut find = crate::find::Find::default();
+        find.query.insert("cat");
+        find.replacement.insert("🙂");
+        assert_eq!(find.replace_all(&mut editor, 8 * 1024 * 1024).unwrap(), 3);
+        assert_eq!(editor.undo.len(), 1);
+        let replaced = editor.text.clone();
+        editor.undo(false);
+        assert_eq!(editor.text, original);
+        editor.undo(true);
+        assert_eq!(editor.text, replaced);
+        find.query = Editor::new("🙂".into());
+        find.replacement = Editor::new("x".into());
+        find.sync(&mut editor);
+        assert!(find.replace_current(&mut editor, 8 * 1024 * 1024).unwrap());
+        assert_eq!(editor.undo.len(), 2);
+        editor.undo(false);
+        assert_eq!(editor.text, replaced);
+    }
+
     #[test]
     fn word_erase_uses_navigation_boundaries_and_is_one_undo_step() {
         let mut editor = Editor::new("cafe\u{301}  déjà!".into());
@@ -1002,6 +1073,72 @@ mod tests {
         cr.set_font_options(&options);
         editor.draw(&cr, area, true, false, true);
         assert_ne!(editor.layout.as_ref(), Some(&transformed));
+    }
+
+    #[test]
+    fn syntax_accents_preserve_source_selection_history_and_preedit() {
+        let mut editor = Editor::new("const 问候 = <h1>你好</h1>;\n".into());
+        editor.insert("// edited\n");
+        editor.select(3..8);
+        editor.preedit = "正在输入".into();
+        let source = editor.text.clone();
+        let selection = editor.selection();
+        let revision = editor.revision;
+        let history = editor.undo.len();
+        editor.set_language(Some("tsx"));
+        editor.toggle_monospace();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 300).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let area = Rect::new(0., 0., 300., 200.);
+        editor.draw(&cr, area, true, false, true);
+        let first = editor.layout.as_ref().unwrap().clone();
+        assert_eq!(first.text().as_str(), source);
+        assert!(first.attributes().is_some());
+        editor.draw(&cr, area, true, true, true);
+        assert_eq!(editor.layout.as_ref(), Some(&first));
+        assert_eq!(editor.text, source);
+        assert_eq!(editor.selection(), selection);
+        assert_eq!(editor.revision, revision);
+        assert_eq!(editor.undo.len(), history);
+        assert_eq!(editor.preedit, "正在输入");
+
+        editor.set_language(Some("html"));
+        editor.draw(&cr, area, true, false, true);
+        assert_ne!(editor.layout.as_ref(), Some(&first));
+        editor.toggle_monospace();
+        editor.draw(&cr, area, true, false, true);
+        assert!(editor.layout.as_ref().unwrap().attributes().is_none());
+        assert_eq!(editor.text, source);
+    }
+
+    #[test]
+    fn syntax_layout_cache_tracks_theme_colors() {
+        let restore = crate::theme::NativeTheme::default();
+        // Theme state is thread-local, matching the native window event thread.
+        ui::apply_theme(restore.clone());
+        let mut editor = Editor::new("let value = 42;".into());
+        editor.monospace = true;
+        editor.set_language(Some("rs"));
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 300).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let area = Rect::new(0., 0., 300., 200.);
+        editor.draw(&cr, area, true, false, true);
+        let first = editor.layout.as_ref().unwrap().clone();
+        let first_key = syntax::palette_key();
+        let mut light = restore.clone();
+        light.colors[0] = (0.98, 0.98, 0.98);
+        light.colors[4] = (0.05, 0.05, 0.05);
+        light.colors[6] = (0.10, 0.30, 0.60);
+        ui::apply_theme(light);
+        editor.draw(&cr, area, true, false, true);
+        let changed = editor.layout.as_ref().unwrap().clone();
+        ui::apply_theme(restore);
+        assert_ne!(
+            first_key,
+            editor.layout_key.as_ref().unwrap().syntax_palette.unwrap()
+        );
+        assert_ne!(changed, first);
+        assert_eq!(changed.text(), first.text());
     }
 
     #[test]

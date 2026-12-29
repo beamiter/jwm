@@ -26,6 +26,7 @@ pub(crate) use gallery::GridMove;
 pub(crate) use metadata::ImageMetadataView;
 pub(crate) use search::PhotoSearch;
 pub use worker::decode_worker_entry;
+pub(crate) use worker::preview_from_file;
 
 pub struct DecodedImage {
     pub pixels: Vec<u8>,
@@ -238,7 +239,7 @@ fn prepare_image(image: image::DynamicImage) -> PreparedImage {
 }
 
 // Only worker-prepared native-endian pixels may cross into the Cairo path.
-struct PreparedImage {
+pub(crate) struct PreparedImage {
     region: Option<Box<region::Source>>,
     pixels: PreparedPixels,
     width: u32,
@@ -1483,7 +1484,7 @@ impl Viewer {
         }
     }
 }
-fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
+pub(crate) fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
     for p in decoded.pixels.as_chunks_mut::<4>().0 {
         if p[3] == 255 {
             #[cfg(target_endian = "little")]
@@ -1502,7 +1503,7 @@ fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
     decoded.into()
 }
 
-fn surface(decoded: PreparedImage) -> Result<ImageSurface, String> {
+pub(crate) fn surface(decoded: PreparedImage) -> Result<ImageSurface, String> {
     ImageSurface::create_for_data(
         decoded.pixels,
         Format::ARgb32,

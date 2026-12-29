@@ -13,6 +13,11 @@ pub fn supports_code(path: &Path) -> bool {
         "makefile",
         "rakefile",
     ];
+    matches_name(path, NAMES, &[]) || code_extension(path).is_some()
+}
+
+/// The canonical extension for the shared code reader and editor.
+pub fn code_extension(path: &Path) -> Option<&'static str> {
     const EXTENSIONS: &[&str] = &[
         "asm", "bazel", "bash", "c", "cc", "clj", "cmake", "cpp", "cs", "css", "cxx", "dart", "el",
         "erl", "ex", "exs", "fish", "fs", "go", "h", "hpp", "hs", "htm", "html", "java", "jl",
@@ -20,7 +25,11 @@ pub fn supports_code(path: &Path) -> bool {
         "proto", "py", "r", "rb", "rs", "scala", "sh", "sql", "svelte", "swift", "tf", "toml",
         "ts", "tsx", "vim", "vue", "xml", "yaml", "yml", "zig", "zsh",
     ];
-    matches_name(path, NAMES, EXTENSIONS)
+    let extension = path.extension()?;
+    EXTENSIONS
+        .iter()
+        .copied()
+        .find(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// File names commonly used for plain logs and captured process output.

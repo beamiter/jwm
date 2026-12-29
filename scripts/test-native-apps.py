@@ -1350,7 +1350,6 @@ def main():
                 indent_app = launch("jwm-notes", indent_path)
                 indent_window = window("indent.tsx.*JWM 备忘录")
                 focus(indent_window)
-                command("xdotool", "mousemove", "--window", indent_window, 540, 86, "click", "1")
                 key("ctrl+a", "Tab", "ctrl+s")
                 indented = b"\xef\xbb\xbf\t    first\r\n\tsecond\r\n"
                 wait(lambda: indent_path.read_bytes() == indented, "Selected lines were not indented")

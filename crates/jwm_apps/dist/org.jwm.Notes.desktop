@@ -2,8 +2,8 @@
 Type=Application
 Name=JWM Notes
 Name[zh_CN]=JWM 备忘录
-Comment=Write notes and edit text files
-Comment[zh_CN]=记录备忘、自动保存并编辑文本文件
+Comment=Write notes, edit source files and preview local media
+Comment[zh_CN]=记录备忘、编辑源文件并预览本地图片、语音和视频
 Exec=jwm-notes -- %F
 TryExec=jwm-notes
 Icon=accessories-text-editor
@@ -11,5 +11,7 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=org.jwm.Notes
 Categories=Utility;TextEditor;
-MimeType=text/plain;text/markdown;text/x-markdown;
-Keywords=Notes;Memo;Text;Editor;备忘录;
+MimeType=text/plain;text/markdown;text/x-markdown;text/html;application/xhtml+xml;text/css;text/javascript;application/javascript;application/ecmascript;text/typescript;application/typescript;text/x-typescript;text/tsx;text/jsx;application/json;application/ld+json;application/xml;text/xml;application/yaml;application/x-yaml;text/yaml;application/toml;text/x-toml;application/x-md5;application/x-md5sum;text/x-md5;image/png;image/jpeg;image/gif;image/webp;image/bmp;image/x-bmp;image/x-ms-bmp;image/tiff;image/vnd.microsoft.icon;image/x-icon;image/x-portable-anymap;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/vnd.wave;audio/x-wav;audio/wav;audio/wave;audio/mp4;audio/x-m4a;audio/aac;audio/x-aiff;audio/x-aifc;audio/AMR;audio/x-ms-wma;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-ms-wmv;video/mp2t;
+# Additional supported formats remain optional Open With choices.
+X-JWM-DefaultMimeTypes=text/plain;text/markdown;text/x-markdown;
+Keywords=Notes;Memo;Text;Editor;Markdown;HTML;TypeScript;Media;备忘录;

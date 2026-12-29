@@ -1,4 +1,4 @@
-//! Top-level Mermaid fences compose with cached Pango blocks, never source edits.
+//! Flow layout for Pango text, top-level Mermaid fences and local images.
 use super::*;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::sync::{
@@ -8,6 +8,7 @@ use std::sync::{
 };
 enum Block {
     Text(pango::Layout),
+    Picture(usize),
     Diagram {
         code: String,
         fallback: pango::Layout,
@@ -78,26 +79,49 @@ fn text(cr: &cairo::Context, source: &str, width: f64) -> pango::Layout {
     layout
 }
 impl Diagrams {
-    pub fn new(cr: &cairo::Context, width: f64, source: &str, revision: u64) -> Option<Self> {
+    pub fn new(
+        cr: &cairo::Context,
+        width: f64,
+        source: &str,
+        revision: u64,
+        pictures: &mut images::Pictures,
+    ) -> Option<Self> {
         if source.len() > MAX_PREVIEW_BYTES {
+            pictures.clear();
             return None;
         }
-        let ranges = fences(source);
+        let mut ranges: Vec<_> = fences(source)
+            .into_iter()
+            .map(|(range, code)| {
+                let fallback = text(cr, &source[range.clone()], width);
+                (
+                    range,
+                    Block::Diagram {
+                        code,
+                        fallback,
+                        image: None,
+                        done: false,
+                    },
+                )
+            })
+            .collect();
+        ranges.extend(
+            pictures
+                .refresh(source)
+                .into_iter()
+                .map(|(range, i)| (range, Block::Picture(i))),
+        );
+        ranges.sort_by_key(|(range, _)| range.start);
         if ranges.is_empty() {
             return None;
         }
         let mut blocks = Vec::new();
         let mut start = 0;
-        for (range, code) in ranges {
+        for (range, block) in ranges {
             if start < range.start {
                 blocks.push(Block::Text(text(cr, &source[start..range.start], width)));
             }
-            blocks.push(Block::Diagram {
-                code,
-                fallback: text(cr, &source[range.clone()], width),
-                image: None,
-                done: false,
-            });
+            blocks.push(block);
             start = range.end;
         }
         if start < source.len() {
@@ -202,32 +226,57 @@ impl Diagrams {
         self.start();
         true
     }
-    pub fn height(&self) -> f64 {
+    fn block_height(&self, block: &Block, pictures: &images::Pictures) -> f64 {
+        match block {
+            Block::Picture(i) => pictures.height(*i, self.width),
+            Block::Text(layout) => f64::from(layout.pixel_size().1),
+            Block::Diagram {
+                fallback, image, ..
+            } => {
+                image.as_ref().map_or_else(
+                    || f64::from(fallback.pixel_size().1),
+                    |image| f64::from(image.height()) / self.scale,
+                ) + 16.
+            }
+        }
+    }
+
+    pub fn height(&self, pictures: &images::Pictures) -> f64 {
         self.blocks
             .iter()
-            .map(|block| match block {
-                Block::Text(layout) => layout.pixel_size().1 as f64,
-                Block::Diagram {
-                    fallback, image, ..
-                } => {
-                    image
-                        .as_ref()
-                        .map_or(fallback.pixel_size().1 as f64, |image| {
-                            image.height() as f64 / self.scale
-                        })
-                        + 16.
-                }
-            })
+            .map(|block| self.block_height(block, pictures))
             .sum()
     }
-    pub fn draw(&self, cr: &cairo::Context, x: f64, mut y: f64) {
+
+    pub fn image_top(&self, pictures: &images::Pictures, offset: usize) -> Option<f64> {
+        let mut top = 0.;
+        for block in &self.blocks {
+            if let Block::Picture(index) = block
+                && pictures.starts_at(*index, offset)
+            {
+                return Some(top);
+            }
+            top += self.block_height(block, pictures);
+        }
+        None
+    }
+
+    pub fn draw(
+        &self,
+        cr: &cairo::Context,
+        area: Rect,
+        scroll: f64,
+        pictures: &mut images::Pictures,
+    ) {
+        let x = area.x;
+        let mut y = area.y - scroll;
         for block in &self.blocks {
             match block {
+                Block::Picture(index) => pictures.draw(*index, cr, area, y),
                 Block::Text(layout) => {
                     cr.move_to(x, y);
                     ui::color(cr, ui::text_color());
                     pangocairo::functions::show_layout(cr, layout);
-                    y += layout.pixel_size().1 as f64;
                 }
                 Block::Diagram {
                     fallback, image, ..
@@ -239,15 +288,14 @@ impl Diagrams {
                         let _ = cr.set_source_surface(image, 0., 0.);
                         let _ = cr.paint();
                         let _ = cr.restore();
-                        y += image.height() as f64 / self.scale + 16.;
                     } else {
                         cr.move_to(x, y);
                         ui::color(cr, ui::text_color());
                         pangocairo::functions::show_layout(cr, fallback);
-                        y += fallback.pixel_size().1 as f64 + 16.;
                     }
                 }
             }
+            y += self.block_height(block, pictures);
         }
     }
 }

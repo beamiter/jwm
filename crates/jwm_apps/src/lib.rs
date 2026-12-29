@@ -11,6 +11,8 @@ mod editor;
 mod find;
 mod host;
 pub mod notes;
+mod notes_media;
+mod notes_recording;
 mod notes_scope;
 mod picture_capture;
 mod preview;
@@ -56,7 +58,7 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
         match launch {
             Launch::Version => println!("{name} {}", env!("CARGO_PKG_VERSION")),
             Launch::Help if notes => println!(
-                "Usage: {name} [--] [FILE…]\n       {name} --notebook DIR [--expect-member TOKEN] [-- FILE]\nNative JWM notes and UTF-8 text editor"
+                "Usage: {name} [--] [FILE…]\n       {name} --notebook DIR [--expect-member TOKEN] [-- FILE]\nNative JWM Notes · UTF-8, Markdown, HTML, TSX, MD5 and local media"
             ),
             Launch::Help => println!("Usage: {name} [--] [FILE…]\nNative JWM image viewer"),
             Launch::Open { .. } => unreachable!(),

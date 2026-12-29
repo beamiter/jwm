@@ -11,3 +11,8 @@ shell and built-in apps. For UI changes, start with the
 - Migrate existing controls as their features change. Keep unrelated screens
   out of scope. Check the [UI validation guidance](CONTRIBUTING.md#ui-changes)
   for the affected consumers.
+
+# JWM testing
+
+Run JWM tests locally on the user's machine. This project overrides the
+general DSW test preference.

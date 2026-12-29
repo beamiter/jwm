@@ -47,6 +47,7 @@ const HEADER_BYTES: u64 = 12;
 const MAX_WORKERS: usize = 8;
 const BACKGROUND_WORKERS: usize = 6;
 const THUMBNAIL_EDGE: u32 = 192;
+const PREVIEW_EDGE: u32 = 1440;
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 // The codec's entire address-space ceiling is charged, not an optimistic
 // estimate from compressed size or the output rectangle. This admits one
@@ -60,6 +61,7 @@ enum Purpose {
     Display,
     CacheSamples,
     Thumbnail,
+    Preview,
     Metadata,
     Crop(CropPlan),
     Region(super::region::Plan),
@@ -68,6 +70,14 @@ enum Purpose {
 }
 
 impl Purpose {
+    fn fitted_edge(self) -> Option<u32> {
+        match self {
+            Self::Thumbnail => Some(THUMBNAIL_EDGE),
+            Self::Preview => Some(PREVIEW_EDGE),
+            _ => None,
+        }
+    }
+
     fn is_tiff(self) -> bool {
         matches!(self, Self::TiffProbe | Self::TiffRegion(_))
     }
@@ -88,8 +98,8 @@ impl Purpose {
             let (width, height) = plan.dimensions();
             return u64::from(width) * u64::from(height) * 4;
         }
-        if self == Self::Thumbnail {
-            return u64::from(THUMBNAIL_EDGE).pow(2) * 4;
+        if let Some(edge) = self.fitted_edge() {
+            return u64::from(edge).pow(2) * 4;
         }
         if self == Self::TiffProbe {
             return 8;
@@ -641,6 +651,32 @@ pub(super) fn decode_for_view(
     Ok((output, version))
 }
 
+/// A pinned, read-only source from another native surface, including
+/// extensionless attachment objects. Never populate the viewer's disk cache.
+pub(crate) fn preview_from_file(
+    source: &File,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<PreparedImage, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消图片预览。".into());
+    }
+    #[cfg(not(test))]
+    match decode_isolated(
+        source,
+        path.extension().unwrap_or_default(),
+        None,
+        Purpose::Preview,
+        cancelled,
+    )? {
+        Frame::Cairo(image) => Ok(image),
+        _ => Err("图片预览像素格式无效。".into()),
+    }
+    #[cfg(test)]
+    decode_source(source, image::ImageFormat::from_path(path).ok(), None)
+        .map(|image| reduce_thumbnail(image, PREVIEW_EDGE))
+}
+
 #[cfg(not(test))]
 pub(super) fn thumbnail(
     path: &Path,
@@ -667,7 +703,7 @@ pub(super) fn thumbnail(
     _cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
     super::decode_versioned_image(path, None)
-        .map(|(image, version)| (reduce_thumbnail(image), version))
+        .map(|(image, version)| (reduce_thumbnail(image, THUMBNAIL_EDGE), version))
 }
 
 #[cfg(test)]
@@ -807,6 +843,9 @@ fn decode_isolated_until(
         }
         Purpose::Thumbnail => {
             command.arg("thumbnail");
+        }
+        Purpose::Preview => {
+            command.arg("preview");
         }
         Purpose::Metadata => {
             command.arg("metadata");
@@ -1229,32 +1268,29 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
             };
             return plan.apply(&image).map(Frame::Samples);
         }
-        if purpose == Purpose::Thumbnail
+        if let Some(edge) = purpose.fitted_edge()
             && let Some(header) = super::region::Header::probe_size(&source, metadata.len())
                 .ok()
                 .flatten()
             && u64::from(header.width) * u64::from(header.height) > 16 * 1024 * 1024
         {
             let mut plan = header.overview();
-            while plan.width.div_ceil(plan.step) > THUMBNAIL_EDGE
-                || plan.height.div_ceil(plan.step) > THUMBNAIL_EDGE
-            {
+            while plan.width.div_ceil(plan.step) > edge || plan.height.div_ceil(plan.step) > edge {
                 plan.step *= 2;
             }
             return super::region::read_cairo_with_len(
                 &source,
                 plan,
-                u64::from(THUMBNAIL_EDGE).pow(2),
+                u64::from(edge).pow(2),
                 &AtomicBool::new(false),
                 metadata.len(),
             )
             .map(Frame::Cairo);
         }
-        if purpose == Purpose::Thumbnail {
+        if let Some(edge) = purpose.fitted_edge() {
             if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
                 && let Some((format, bytes)) = read_common(&source, metadata.len() as usize)?
-                && let Ok(image) =
-                    decode_viewer_thumbnail(&bytes, format, THUMBNAIL_EDGE, &|| false)
+                && let Ok(image) = decode_viewer_thumbnail(&bytes, format, edge, &|| false)
             {
                 return Ok(Frame::Cairo(prepare_surface_pixels(DecodedImage {
                     pixels: image.rgba,
@@ -1264,7 +1300,7 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
             }
             let format = image::ImageFormat::from_extension(extension);
             return decode_source(&source, format, None)
-                .map(reduce_thumbnail)
+                .map(|image| reduce_thumbnail(image, edge))
                 .map(Frame::Cairo);
         }
         if budget.is_none()
@@ -1326,9 +1362,9 @@ fn decode_common(source: &File, length: usize) -> Result<Option<ImageSamples>, S
         .and_then(|(format, bytes)| decode_viewer_samples(&bytes, format, &|| false).ok()))
 }
 
-fn reduce_thumbnail(image: image::DynamicImage) -> PreparedImage {
-    if image.width() > THUMBNAIL_EDGE || image.height() > THUMBNAIL_EDGE {
-        prepare_image(image.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE))
+fn reduce_thumbnail(image: image::DynamicImage, edge: u32) -> PreparedImage {
+    if image.width() > edge || image.height() > edge {
+        prepare_image(image.thumbnail(edge, edge))
     } else {
         prepare_image(image)
     }
@@ -1380,6 +1416,7 @@ fn parse_args(
         None => Purpose::Display,
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
+        Some(arg) if arg == "preview" && budget.is_none() => Purpose::Preview,
         Some(arg) if arg == "metadata" && budget.is_none() => Purpose::Metadata,
         Some(arg) if arg == "tiff-probe" && budget.is_none() => Purpose::TiffProbe,
         Some(arg) if arg == "tiff-region" && budget.is_none() => {

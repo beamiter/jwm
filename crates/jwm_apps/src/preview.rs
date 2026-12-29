@@ -1,4 +1,9 @@
-//! Inert, bounded Markdown rendering: no HTML, script, file or network execution.
+//! Bounded, inert previews. Never resolve source URLs or execute scripts.
+mod format;
+mod html;
+mod images;
+mod tsx;
+pub(crate) use format::Format;
 mod diagrams;
 use crate::ui::{self, Rect};
 
@@ -11,6 +16,13 @@ pub(crate) fn markup(source: &str) -> String {
     .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
 }
 
+fn code_markup(source: &str, language: &str) -> String {
+    format!(
+        "<tt>{}</tt>",
+        crate::editor::syntax::code_markup(source, language)
+    )
+}
+
 struct ParsedMarkup {
     text: gio::glib::GString,
     attributes: pango::AttrList,
@@ -19,16 +31,52 @@ struct ParsedMarkup {
 #[derive(Default)]
 pub(crate) struct Preview {
     pub enabled: bool,
+    pub(crate) format: Format,
     pub scroll: f64,
     diagrams: Option<diagrams::Diagrams>,
+    pictures: images::Pictures,
     diagram_revision: Option<u64>,
     scroll_limit: f64,
     page_height: f64,
     revision: Option<u64>,
+    palette: Option<[u64; 12]>,
     parsed: Option<ParsedMarkup>,
     layout: Option<(ui::TextLayoutKey, pango::Layout)>,
 }
 impl Preview {
+    pub(crate) fn new(format: Format, enabled: bool) -> Self {
+        Self {
+            format,
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn bind_images(
+        &mut self,
+        root: std::path::PathBuf,
+        identity: (u64, u64),
+        note: std::path::PathBuf,
+    ) {
+        self.pictures.bind(images::Scope {
+            root,
+            identity,
+            note,
+        });
+        self.diagrams = None;
+        self.diagram_revision = None;
+    }
+    pub(crate) fn reveal_images_on_open(&mut self, source: &str) {
+        self.enabled |= self.pictures.has_images(source);
+    }
+    pub(crate) fn show_image(&mut self, offset: usize) {
+        self.enabled = true;
+        self.pictures.reveal = Some(offset);
+    }
+    pub(crate) fn image_hits(&self) -> &[(Rect, usize, String)] {
+        &self.pictures.hits
+    }
+
     pub fn poll(&mut self, revision: u64) -> bool {
         if !self.enabled
             || self
@@ -38,9 +86,13 @@ impl Preview {
         {
             self.diagrams = None;
             self.diagram_revision = None;
+            self.pictures.hits.clear();
+            if !self.enabled {
+                self.pictures.clear();
+            }
             return false;
         }
-        self.diagrams.as_mut().is_some_and(diagrams::Diagrams::poll)
+        self.diagrams.as_mut().is_some_and(diagrams::Diagrams::poll) | self.pictures.poll()
     }
 
     pub(crate) fn scroll_by(&mut self, delta: f64) {
@@ -71,8 +123,11 @@ impl Preview {
         source: &str,
         revision: u64,
     ) -> pango::Layout {
-        if self.revision != Some(revision) {
-            self.parsed = pango::parse_markup(&markup(source), '\0')
+        let palette = matches!(self.format, Format::Source(_) | Format::Jsx(_))
+            .then(crate::editor::syntax::palette_key);
+        if self.revision != Some(revision) || self.palette != palette {
+            self.palette = palette;
+            self.parsed = pango::parse_markup(&self.format.render(source), '\0')
                 .ok()
                 .map(|(attributes, text, _)| ParsedMarkup { text, attributes });
             self.revision = Some(revision);
@@ -90,12 +145,15 @@ impl Preview {
         if let Some(parsed) = &self.parsed {
             layout.set_text(parsed.text.as_str());
             layout.set_attributes(Some(&parsed.attributes));
+        } else {
+            layout.set_text("无法排版预览，源文件仍可编辑。");
         }
         self.layout = key.map(|key| (key, layout.clone()));
         layout
     }
 
     pub fn draw(&mut self, cr: &cairo::Context, area: Rect, source: &str, revision: u64) {
+        self.pictures.hits.clear();
         if self.diagram_revision != Some(revision)
             || self
                 .diagrams
@@ -103,14 +161,21 @@ impl Preview {
                 .is_some_and(|diagrams| !diagrams.current(cr, area.w, revision))
         {
             self.diagrams = None;
-            self.diagrams = diagrams::Diagrams::new(cr, area.w, source, revision);
+            if self.format == Format::Markdown {
+                self.diagrams =
+                    diagrams::Diagrams::new(cr, area.w, source, revision, &mut self.pictures);
+            }
             self.diagram_revision = Some(revision);
         }
         if let Some(diagrams) = &self.diagrams {
             self.page_height = area.h;
             let at_end = self.scroll_limit > 0. && self.scroll >= self.scroll_limit - 0.5;
-            self.scroll_limit = (diagrams.height() - area.h).max(0.);
-            self.scroll = if at_end {
+            self.scroll_limit = (diagrams.height(&self.pictures) - area.h).max(0.);
+            self.scroll = if let Some(offset) = self.pictures.reveal.take()
+                && let Some(top) = diagrams.image_top(&self.pictures, offset)
+            {
+                (top - 8.).clamp(0., self.scroll_limit)
+            } else if at_end {
                 self.scroll_limit
             } else {
                 self.scroll.clamp(0., self.scroll_limit)
@@ -118,7 +183,7 @@ impl Preview {
             let _ = cr.save();
             cr.rectangle(area.x, area.y, area.w, area.h);
             cr.clip();
-            diagrams.draw(cr, area.x, area.y - self.scroll);
+            diagrams.draw(cr, area, self.scroll, &mut self.pictures);
             let _ = cr.restore();
             return;
         }
@@ -343,6 +408,76 @@ mod tests {
         }
         assert!(markup("3. one\n4. two").contains("4. two"));
     }
+    #[test]
+    fn unsaved_edits_and_same_revision_save_as_switch_format_without_reusing_markup() {
+        use std::fs;
+        let root = std::env::temp_dir().join(jwm_knowledge::markdown::new_id().unwrap());
+        fs::create_dir(&root).unwrap();
+        let path = root.join("draft.HTML");
+        let new_path = root.join("draft.TSX");
+        let original = "\u{feff}<h1>Original</h1>\r\n";
+        fs::write(&path, original).unwrap();
+        let mut notes = crate::notes::Notes::new(Some(path.clone())).unwrap();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 540, 360).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let read = |n: &mut crate::notes::Notes| {
+            n.preview.draw(
+                &cr,
+                Rect::new(0., 0., 240., 200.),
+                &n.editor.text,
+                n.editor.revision,
+            );
+            n.preview.parsed.as_ref().unwrap().text.to_string()
+        };
+        assert!(notes.preview.enabled && notes.editor.monospace);
+        assert!(read(&mut notes).contains("Original"));
+        notes.editor.select_all();
+        notes.editor.insert("<h1>Updated {value}</h1>\n");
+        notes.edited();
+        assert!(read(&mut notes).contains("Updated {value}"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let revision = notes.editor.revision;
+        notes.save_as(&new_path).unwrap();
+        assert_eq!(notes.editor.revision, revision);
+        assert!(read(&mut notes).contains("Updated ⟦value⟧"));
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "\u{feff}<h1>Updated {value}</h1>\r\n"
+        );
+        notes.editor.toggle_monospace();
+        fs::write(&new_path, "return <p>After reload</p>").unwrap();
+        assert!(notes.reload_external().unwrap());
+        assert!(notes.preview.enabled && !notes.editor.monospace);
+        assert!(read(&mut notes).contains("After reload"));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_markdown_snippets_never_spawn_diagrams_and_oversize_sources_remain_editable() {
+        let cr = cairo::Context::new(
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 200).unwrap(),
+        )
+        .unwrap();
+        let oversized = "a".repeat(MAX_PREVIEW_BYTES + 1);
+        for format in [
+            Format::Html,
+            Format::Jsx("tsx"),
+            Format::Source("ts"),
+            Format::Checksums("MD5", 32),
+        ] {
+            let mut preview = Preview::new(format, true);
+            preview.draw(
+                &cr,
+                Rect::new(0., 0., 280., 200.),
+                "```mermaid\ngraph TD; A-->B\n```",
+                1,
+            );
+            assert!(preview.diagrams.is_none());
+            assert!(format.render(&oversized).contains("256 KiB"));
+        }
+    }
+
     #[test]
     fn same_revision_document_switch_resets_preview_cache() {
         let path =

@@ -1,5 +1,7 @@
 #[cfg(feature = "accessibility")]
 pub(crate) mod accessibility;
+mod find_bar;
+mod media;
 mod palette;
 mod photo_search;
 mod sync_import;
@@ -80,6 +82,7 @@ fn notes_visible_hit_rect(rect: Rect, body: Rect) -> Option<Rect> {
 pub(crate) enum Document {
     Notes(Box<Notes>),
     Image(Box<Viewer>),
+    Media(Box<crate::notes_media::MediaPreview>),
 }
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -102,6 +105,13 @@ enum Action {
     Save,
     History,
     Attach,
+    TogglePlayback,
+    MediaStop,
+    MediaSkip(bool),
+    MediaTimeline(u64),
+    InlineImage(u64, usize),
+    RecordVoice,
+    FinishRecording,
     CaptureVideo,
     CapturePicture,
     SyncPreview,
@@ -147,6 +157,10 @@ enum Action {
     FollowLink,
     ReloadExternal,
     Find,
+    FindReplace,
+    ReplacementField,
+    ToggleReplace,
+    ReplaceMatch(bool, Box<find_bar::Target>),
     FindSelection,
     FindField,
     FindNext(bool),
@@ -246,6 +260,7 @@ enum Focus {
     Search,
     Results,
     Find,
+    Replace,
 }
 enum PickerMode {
     Notes,
@@ -262,9 +277,9 @@ enum PickerMode {
 impl PickerMode {
     fn title(&self) -> &'static str {
         match self {
-            Self::Notes => "打开 UTF-8 文本文件",
+            Self::Notes => "打开文档、图片、语音或视频",
             Self::Images => "打开图片",
-            Self::Attachment => "插入笔记本附件",
+            Self::Attachment => "插入图片、语音、视频或其他附件",
             Self::VideoCitation => "选择已收录的 Video 文件",
             Self::PictureCitation => "选择已收录的 Picture 文件",
             Self::SyncPair => "选择可信 SSH 配对 JSON（只读预览）",
@@ -299,6 +314,8 @@ enum Dialog {
     Picker(Box<Picker>),
     History(Box<HistoryView>),
     Attachment(Box<AttachmentPreview>),
+    Media(Box<crate::notes_media::MediaPreview>),
+    Recording(Box<crate::notes_recording::Recording>),
     Capture(Box<CaptureView>),
     CreateMenu,
     Palette(Box<palette::Palette>),
@@ -363,6 +380,7 @@ pub(crate) struct App {
     conflict_revision: u64,
     palette_revision: u64,
     sync_revision: u64,
+    media_revision: u64,
     sync_import: Option<sync_import::SyncImport>,
     focus: Focus,
     result_path: Option<PathBuf>,
@@ -373,6 +391,8 @@ pub(crate) struct App {
     pub pointer: (f64, f64),
     pub size: (f64, f64),
     dragging: bool,
+    split: ui::SplitPane,
+    media_drag: Option<u64>,
     pub focused: bool,
     pub caret: bool,
     next_blink: Instant,
@@ -380,7 +400,12 @@ pub(crate) struct App {
 impl App {
     pub fn new(notes: bool, paths: Vec<PathBuf>) -> Result<Self, String> {
         let document = if notes {
-            Document::Notes(Box::new(Notes::new(paths.into_iter().next())?))
+            match paths.into_iter().next() {
+                Some(path) if crate::notes_media::kind(&path).is_some() => {
+                    Document::Media(Box::new(crate::notes_media::MediaPreview::open(&path)?))
+                }
+                path => Document::Notes(Box::new(Notes::new(path)?)),
+            }
         } else {
             Document::Image(Box::new(Viewer::new(paths)))
         };
@@ -414,6 +439,7 @@ impl App {
             conflict_revision: 0,
             palette_revision: 0,
             sync_revision: 0,
+            media_revision: 0,
             sync_import: None,
             focus: Focus::Editor,
             result_path: None,
@@ -424,6 +450,8 @@ impl App {
             pointer: (0., 0.),
             size: (960., 680.),
             dragging: false,
+            split: ui::SplitPane::default(),
+            media_drag: None,
             focused: true,
             caret: true,
             next_blink: Instant::now() + Duration::from_millis(500),
@@ -432,6 +460,7 @@ impl App {
     pub fn title(&self) -> String {
         match &self.document {
             Document::Notes(n) => format!("{} — JWM 备忘录", n.title()),
+            Document::Media(view) => format!("{} — JWM 备忘录", media::title(view)),
             Document::Image(v) if v.picture_capture() => {
                 format!("{} — JWM Picture 引用", v.title())
             }
@@ -461,17 +490,23 @@ impl App {
                     };
                     self.result_path = None;
                 }
+                // An asynchronous open must not displace a newer modal or a save prompt.
+                if self.dialog.is_some() {
+                    return changed;
+                }
                 let ready = notes.attachment_ready.take();
                 let error = notes.attachment_error.take();
-                if let Some(preview) = ready {
-                    self.dialog = Some(Dialog::Attachment(Box::new(preview)));
-                }
                 if let Some(error) = error {
                     self.show_save_error(error);
+                    return true;
+                }
+                if let Some(preview) = ready {
+                    self.show_attachment(preview);
+                    return true;
                 }
                 changed
             }
-            Document::Image(_) => false,
+            Document::Image(_) | Document::Media(_) => false,
         }
     }
     pub fn apply_knowledge_clipboard(&mut self, clipboard: &mut Option<arboard::Clipboard>) {
@@ -494,6 +529,8 @@ impl App {
     pub fn loading(&self) -> bool {
         self.sync_import.as_ref().is_some_and(|job| job.pending())
             || matches!(&self.document,Document::Image(v) if v.loading())
+            || matches!(&self.document,Document::Media(v) if v.loading())
+            || matches!(&self.dialog,Some(Dialog::Media(v)) if v.loading())
             || matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.pending())
             || matches!(&self.dialog, Some(Dialog::ImageMetadata(view)) if view.loading())
             || matches!(&self.dialog, Some(Dialog::PhotoSearch(view)) if view.loading())
@@ -538,7 +575,7 @@ impl App {
             // external dialog must never discard its terminal receipt.
             let notes = match &mut self.document {
                 Document::Notes(notes) => Some(notes.as_mut()),
-                Document::Image(_) => None,
+                Document::Image(_) | Document::Media(_) => None,
             };
             let was_pending = job.pending();
             let changed = job.poll(notes);
@@ -551,6 +588,10 @@ impl App {
             return changed;
         }
         let mut dirty = self.poll_search();
+        dirty |= self.poll_recording();
+        if let Some(Dialog::Media(view)) = &mut self.dialog {
+            dirty |= view.poll();
+        }
         match &mut self.document {
             // The host already polls at a fixed bounded interval. Defer a
             // due write during an active dialog instead of replacing it or
@@ -565,6 +606,7 @@ impl App {
                 dirty = true;
             }
             Document::Image(v) => dirty = v.poll(),
+            Document::Media(view) => dirty |= view.poll(),
             _ => (),
         }
         if let Some(Dialog::ImageMetadata(view)) = &mut self.dialog {
@@ -586,7 +628,7 @@ impl App {
         if let Some(Dialog::SyncPreview(view)) = &mut self.dialog {
             let current = match &self.document {
                 Document::Notes(notes) => notes.sync_scope(),
-                Document::Image(_) => None,
+                Document::Image(_) | Document::Media(_) => None,
             };
             dirty |= view.poll(current);
         }
@@ -610,11 +652,7 @@ impl App {
         }
     }
     fn body(&self) -> Rect {
-        let find_height = if matches!(&self.document, Document::Notes(n) if n.find.enabled) {
-            48.
-        } else {
-            0.
-        };
+        let find_height = self.find_height();
         Rect::new(
             0.,
             ui::header() + ui::tools() + find_height,
@@ -665,19 +703,45 @@ impl App {
         action: Action,
         accent: bool,
     ) {
-        ui::rounded(cr, rect, if accent { ui::select() } else { ui::hover() });
+        self.text_button_state(cr, rect, label, Some(action), accent);
+    }
+    fn text_button_state(
+        &mut self,
+        cr: &cairo::Context,
+        rect: Rect,
+        label: &str,
+        action: Option<Action>,
+        accent: bool,
+    ) {
+        ui::rounded(
+            cr,
+            rect,
+            if action.is_none() {
+                ui::panel()
+            } else if accent {
+                ui::select()
+            } else {
+                ui::hover()
+            },
+        );
         ui::text(
             cr,
             label,
             Rect::new(rect.x + 12., rect.y, rect.w - 20., rect.h),
             13.,
-            ui::text_color(),
+            if action.is_some() {
+                ui::text_color()
+            } else {
+                ui::muted()
+            },
         );
-        self.hits.push(Hit {
-            rect,
-            action,
-            label: label.into(),
-        });
+        if let Some(action) = action {
+            self.hits.push(Hit {
+                rect,
+                action,
+                label: label.into(),
+            });
+        }
     }
     pub fn draw(&mut self, cr: &cairo::Context, width: f64, height: f64, maximized: bool) {
         let resized = self.size != (width, height);
@@ -693,7 +757,7 @@ impl App {
         self.hits.clear();
         ui::fill(cr, Rect::new(0., 0., width, height), ui::canvas());
         ui::fill(cr, Rect::new(0., 0., width, ui::header()), ui::panel());
-        let notes = matches!(self.document, Document::Notes(_));
+        let notes = !matches!(self.document, Document::Image(_));
         ui::icon(
             cr,
             if notes { Icon::Notes } else { Icon::Image },
@@ -713,6 +777,7 @@ impl App {
         );
         let title = match &self.document {
             Document::Notes(n) => n.title(),
+            Document::Media(view) => media::title(view),
             Document::Image(v) => v.title(),
         };
         ui::text(
@@ -777,6 +842,7 @@ impl App {
                     tools.push((Icon::Trash, Action::Trash, "移至废纸篓", true));
                 }
             }
+            Document::Media(_) => (),
             Document::Image(v) => {
                 let loaded = v.has_navigation_source() && !v.gallery.grid;
                 let multiple = v.paths.len() > 1;
@@ -891,145 +957,80 @@ impl App {
                 enabled,
             );
         }
+        if let Document::Media(view) = &self.document {
+            let buttons = media::controls(view);
+            self.draw_media_buttons(cr, 58., ui::header() + (ui::tools() - 32.) / 2., &buttons);
+        }
         if let Document::Notes(n) = &self.document {
-            let label = if n.preview.enabled {
-                "关闭 MD 预览"
+            let managed = n.managed;
+            let split = n.preview.enabled;
+            let code = n.editor.monospace;
+            let format = n.preview.format;
+            let name = if format == crate::preview::Format::Markdown {
+                "MD"
             } else {
-                "MD 预览"
+                format.title()
             };
-            self.text_button(
-                cr,
-                Rect::new(220., ui::header() + 6., 134., ui::tools() - 12.),
-                label,
-                Action::TogglePreview,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if n.managed) {
-            self.text_button(
-                cr,
-                Rect::new(366., ui::header() + 6., 119., ui::tools() - 12.),
-                "刷新列表 F5",
-                Action::RefreshNotebook,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if n.managed) {
-            self.text_button(
-                cr,
-                Rect::new(488., ui::header() + 6., 110., ui::tools() - 12.),
-                "反向链接",
-                Action::Backlinks,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(_)) {
-            self.text_button(
-                cr,
-                Rect::new(610., ui::header() + 6., 110., ui::tools() - 12.),
-                "打开链接",
-                Action::FollowLink,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if n.managed) {
-            self.text_button(
-                cr,
-                Rect::new(732., ui::header() + 6., 110., ui::tools() - 12.),
-                "版本历史",
-                Action::History,
-                false,
-            );
-        }
-        if matches!(&self.document,Document::Notes(notes) if notes.managed) {
-            self.text_button(
-                cr,
-                Rect::new(854., ui::header() + 6., 94., ui::tools() - 12.),
-                "附件",
-                Action::Attach,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if !n.managed) {
-            self.button(
-                cr,
-                Rect::new(164., ui::header() + (ui::tools() - 32.) / 2., 32., 32.),
-                Icon::Reload,
-                Action::ReloadExternal,
-                "从磁盘重新载入 (F5)",
-                true,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if !n.managed) {
-            self.text_button(
-                cr,
-                Rect::new(366., ui::header() + 6., 110., ui::tools() - 12.),
-                "查找 Ctrl+F",
-                Action::Find,
-                false,
-            );
-        }
-        if let Document::Notes(n) = &self.document
-            && !n.managed
-        {
-            let label = if n.editor.monospace {
-                "主题正文"
+            let label = if split {
+                format!("关闭 {name} 预览")
             } else {
-                "等宽代码"
+                format!("{name} 预览")
             };
-            self.text_button(
-                cr,
-                Rect::new(488., ui::header() + 6., 110., ui::tools() - 12.),
-                label,
-                Action::ToggleCodeView,
-                false,
-            );
-        }
-        if matches!(&self.document, Document::Notes(n) if n.find.enabled) {
-            let y = ui::header() + ui::tools();
-            let field_width = (width - 370.).max(80.);
-            ui::rounded(cr, Rect::new(12., y + 6., field_width, 36.), ui::canvas());
-            if let Document::Notes(n) = &mut self.document {
-                n.find.query.draw(
-                    cr,
-                    Rect::new(20., y + 13., field_width - 16., 22.),
-                    self.dialog.is_none() && self.focus == Focus::Find,
-                    self.caret,
-                    false,
-                );
-                ui::text(
-                    cr,
-                    &n.find.label(&n.editor),
-                    Rect::new(field_width + 24., y + 6., 146., 36.),
-                    12.,
-                    ui::muted(),
-                );
-            }
-            self.hits.push(Hit {
-                rect: Rect::new(12., y + 6., field_width, 36.),
-                action: Action::FindField,
-                label: "文内查找".into(),
-            });
-            for (offset, icon, action, label) in [
-                (
-                    132.,
-                    Icon::Previous,
-                    Action::FindNext(true),
-                    "上一处 (Shift+Enter)",
-                ),
-                (92., Icon::Next, Action::FindNext(false), "下一处 (Enter)"),
-                (52., Icon::Close, Action::FindClose, "关闭查找 (Esc)"),
-            ] {
+            if !managed {
                 self.button(
                     cr,
-                    Rect::new(width - offset, y + 8., 32., 32.),
-                    icon,
-                    action,
-                    label,
+                    Rect::new(164., ui::header() + (ui::tools() - 32.) / 2., 32., 32.),
+                    Icon::Reload,
+                    Action::ReloadExternal,
+                    "从磁盘重新载入 (F5)",
                     true,
                 );
             }
+            // Compact windows keep the primary controls. All actions remain in Ctrl+K.
+            let mut x = 212.;
+            let mut add = |label: &str, w: f64, action, selected| {
+                if x + w <= width - 8. {
+                    self.text_button(
+                        cr,
+                        Rect::new(x, ui::header() + 6., w, ui::tools() - 12.),
+                        label,
+                        action,
+                        selected,
+                    );
+                }
+                x += w + 8.;
+            };
+            add(
+                &label,
+                if managed { 116. } else { 160. },
+                Action::TogglePreview,
+                split,
+            );
+            if managed {
+                add("插入附件", 86., Action::Attach, false);
+                add("录音", 66., Action::RecordVoice, false);
+                add("打开链接", 88., Action::FollowLink, false);
+                add("刷新列表 F5", 110., Action::RefreshNotebook, false);
+                add("反向链接", 88., Action::Backlinks, false);
+                add("版本历史", 88., Action::History, false);
+                add("查找替换", 92., Action::FindReplace, false);
+                add("大纲", 68., Action::Outline, false);
+            } else {
+                add("查找 Ctrl+F", 108., Action::Find, false);
+                add(
+                    if code { "主题正文" } else { "等宽代码" },
+                    100.,
+                    Action::ToggleCodeView,
+                    false,
+                );
+                add("大纲", 68., Action::Outline, false);
+                add("替换 Ctrl+H", 111., Action::FindReplace, false);
+                if format == crate::preview::Format::Markdown {
+                    add("打开链接", 96., Action::FollowLink, false);
+                }
+            }
         }
+        self.draw_find_bar(cr, width);
         let body = self.body();
         let sidebar = self.sidebar();
         match &mut self.document {
@@ -1145,7 +1146,7 @@ impl App {
                     let _ = cr.restore();
                 }
                 let split = if n.preview.enabled {
-                    sidebar + (body.w - sidebar) / 2.
+                    self.split.divider(sidebar, body.w)
                 } else {
                     body.w
                 };
@@ -1155,9 +1156,8 @@ impl App {
                     (split - sidebar - 48.).max(1.),
                     (body.h - 48.).max(1.),
                 );
-                n.editor.highlight_selection = n.find.enabled
-                    && self.focus == Focus::Find
-                    && n.find.has_current_match(&n.editor);
+                n.editor.highlight_selection =
+                    n.find.enabled && self.focus.in_find() && n.find.has_current_match(&n.editor);
                 n.editor.draw(
                     cr,
                     edit,
@@ -1177,10 +1177,28 @@ impl App {
                         } else {
                             ui::line()
                         };
+                    let handle = self.split.handle(body, sidebar);
+                    let active = self.dialog.is_none()
+                        && (self.split.dragging()
+                            || handle.contains(self.pointer.0, self.pointer.1));
+                    let divider = if active { ui::accent() } else { divider };
                     ui::fill(cr, Rect::new(split, body.y, 1., body.h), divider);
+                    ui::rounded(
+                        cr,
+                        Rect::new(split - 1.5, body.y + body.h / 2. - 16., 4., 32.),
+                        if active { divider } else { ui::muted() },
+                    );
                     ui::text(
                         cr,
-                        "Markdown · 只读 / 无网络",
+                        &format!(
+                            "{} · {}",
+                            n.preview.format.title(),
+                            if n.preview.image_hits().is_empty() {
+                                "只读 / 无网络"
+                            } else {
+                                "单击图片放大 · 拖动分隔线调整宽度"
+                            }
+                        ),
                         Rect::new(split + 20., body.y, (body.w - split - 40.).max(1.), 30.),
                         12.,
                         ui::muted(),
@@ -1201,6 +1219,19 @@ impl App {
                         action: Action::Preview,
                         label: String::new(),
                     });
+                    for (rect, offset, label) in n.preview.image_hits() {
+                        self.hits.push(Hit {
+                            rect: *rect,
+                            action: Action::InlineImage(n.editor.revision, *offset),
+                            label: format!("查看图片 {label}"),
+                        });
+                    }
+                }
+            }
+            Document::Media(view) => {
+                view.draw(cr, body);
+                if let Some(rect) = view.timeline_rect(body) {
+                    self.hits.push(media::timeline(rect, self.media_revision));
                 }
             }
             Document::Image(v) => {
@@ -1281,6 +1312,13 @@ impl App {
         );
         let status = match &mut self.document {
             Document::Notes(n) => n.editor_status(),
+            Document::Media(view) if view.is_playable() => {
+                "空格 播放 / 暂停 · ← → 前后 5 秒 · S 停止 · Ctrl+O 打开".into()
+            }
+            Document::Media(view) => format!(
+                "图片 · {:.0}% · 滚轮缩放 · 0 适应窗口 · Ctrl+O 打开",
+                view.zoom() * 100.
+            ),
             Document::Image(v) => v.status.clone(),
         };
         let tooltip = self
@@ -1327,6 +1365,7 @@ impl App {
                     Dialog::Picker(_)
                         | Dialog::History(_)
                         | Dialog::Attachment(_)
+                        | Dialog::Media(_)
                         | Dialog::Capture(_)
                         | Dialog::Palette(_)
                         | Dialog::ImageMetadata(_)
@@ -1500,6 +1539,14 @@ impl App {
                     true,
                 );
                 self.dialog = Some(Dialog::Capture(view));
+            }
+            Dialog::Media(view) => {
+                self.draw_media_dialog(cr, r, &view);
+                self.dialog = Some(Dialog::Media(view));
+            }
+            Dialog::Recording(recording) => {
+                self.draw_recording_dialog(cr, r, &recording);
+                self.dialog = Some(Dialog::Recording(recording));
             }
             Dialog::Attachment(preview) => {
                 ui::text(
@@ -1784,7 +1831,17 @@ impl App {
                 vec![Action::Cancel, Action::HistoryRestore(view.selected)]
             }
             Some(Dialog::History(_)) => vec![Action::Cancel],
-            Some(Dialog::Attachment(_)) => vec![Action::Cancel],
+            Some(Dialog::Media(view)) => media::controls(view)
+                .into_iter()
+                .map(|(_, action, _)| action)
+                .chain(std::iter::once(Action::Cancel))
+                .collect(),
+            Some(Dialog::Recording(recording)) if !recording.finishing() => {
+                vec![Action::Cancel, Action::FinishRecording]
+            }
+            Some(Dialog::Attachment(_) | Dialog::Recording(_)) => {
+                vec![Action::Cancel]
+            }
             Some(Dialog::ImageMetadata(_)) => vec![Action::Cancel],
             Some(Dialog::PhotoSearch(_)) => vec![Action::Cancel],
             Some(Dialog::Capture(_)) => vec![Action::Cancel, Action::SaveCapture],
@@ -1832,21 +1889,29 @@ impl App {
         let path = match (&self.document, &mode) {
             (Document::Notes(n), PickerMode::Save(_)) => {
                 let source = n.document.as_ref().and_then(|d| d.file.path());
-                let extension = source
-                    .as_ref()
-                    .and_then(|path| path.extension())
-                    .filter(|extension| {
-                        ["md", "markdown"]
-                            .iter()
-                            .any(|supported| extension.eq_ignore_ascii_case(supported))
-                    })
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or(if n.managed { "md" } else { "txt" });
-                gio::glib::home_dir().join(format!(
-                    "{}.{}",
-                    crate::note_title(&n.editor.text).replace(['/', '\\'], "_"),
-                    extension
-                ))
+                if !n.managed
+                    && n.preview.format != crate::preview::Format::Markdown
+                    && let Some(name) = source.as_deref().and_then(Path::file_name)
+                {
+                    // Preserve compound and extensionless names, e.g. foo.canvas.tsx or MD5SUMS.
+                    gio::glib::home_dir().join(name)
+                } else {
+                    let extension = source
+                        .as_ref()
+                        .and_then(|path| path.extension())
+                        .filter(|extension| {
+                            ["md", "markdown"]
+                                .iter()
+                                .any(|supported| extension.eq_ignore_ascii_case(supported))
+                        })
+                        .and_then(|extension| extension.to_str())
+                        .unwrap_or(if n.managed { "md" } else { "txt" });
+                    gio::glib::home_dir().join(format!(
+                        "{}.{}",
+                        crate::note_title(&n.editor.text).replace(['/', '\\'], "_"),
+                        extension
+                    ))
+                }
             }
             (Document::Notes(n), PickerMode::Template) => n.template_directory(),
             (Document::Notes(n), _) => n
@@ -1854,6 +1919,11 @@ impl App {
                 .as_ref()
                 .and_then(|d| d.file.path())
                 .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(gio::glib::home_dir),
+            (Document::Media(view), _) => view
+                .path()
+                .parent()
+                .map(Path::to_owned)
                 .unwrap_or_else(gio::glib::home_dir),
             (Document::Image(v), PickerMode::CropExport) => {
                 v.crop_destination().unwrap_or_else(gio::glib::home_dir)
@@ -1916,7 +1986,7 @@ impl App {
             PickerMode::SyncPair | PickerMode::SyncOfferPair => {
                 let scope = match &self.document {
                     Document::Notes(notes) => notes.sync_scope().cloned(),
-                    Document::Image(_) => None,
+                    Document::Image(_) | Document::Media(_) => None,
                 };
                 let Some(scope) = scope else {
                     self.error("请先打开明确指定的笔记本目录。".into());
@@ -1950,9 +2020,7 @@ impl App {
                     }
                 }
             }
-            PickerMode::Notes => {
-                self.effects.push(Effect::OpenNote(path));
-            }
+            PickerMode::Notes => self.open_notes_path(path),
             PickerMode::Images => {
                 if let Document::Image(v) = &mut self.document {
                     v.open(vec![path]);
@@ -2030,8 +2098,10 @@ impl App {
                 .push(Effect::OpenResearchExcerpt(id.to_owned()));
         } else if notes.open_attachment()? {
             if let Some(preview) = notes.attachment_ready.take() {
-                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
+                self.show_attachment(preview);
             }
+        } else if let Some(media) = notes.open_media_link()? {
+            self.show_media(media);
         } else {
             notes.follow_knowledge_link()?;
             self.focus = Focus::Editor;
@@ -2180,7 +2250,7 @@ impl App {
                 }
                 self.effects.push(Effect::Close);
             }
-            Action::Open => self.picker(if matches!(self.document, Document::Notes(_)) {
+            Action::Open => self.picker(if !matches!(self.document, Document::Image(_)) {
                 PickerMode::Notes
             } else {
                 PickerMode::Images
@@ -2260,13 +2330,17 @@ impl App {
                         if !notes.editor.preedit.is_empty()
                             || !notes.search.preedit.is_empty()
                             || !notes.find.query.preedit.is_empty()
+                            || !notes.find.replacement.preedit.is_empty()
                         {
                             return;
                         }
                         if action == Action::GoToLine {
                             palette::Catalog::LineJump(palette::LineJump::new(&notes.editor.text))
                         } else {
-                            match palette::Catalog::outline(&notes.editor) {
+                            match palette::Catalog::document_outline(
+                                &notes.editor,
+                                notes.preview.format,
+                            ) {
                                 Ok(catalog) => catalog,
                                 Err(message) => return self.error(message),
                             }
@@ -2381,7 +2455,27 @@ impl App {
                 }
             }
             Action::CaptureField => (),
+            Action::ReplaceMatch(all, target) => self.replace_match(all, &target),
             Action::Attach => self.picker(PickerMode::Attachment),
+            Action::TogglePlayback
+            | Action::MediaStop
+            | Action::MediaSkip(_)
+            | Action::MediaTimeline(_) => self.media_action(action),
+            Action::ZoomIn | Action::ZoomOut | Action::Fit if self.active_media().is_some() => {
+                self.media_action(action)
+            }
+            Action::InlineImage(revision, offset) => {
+                if let Err(error) = self.inline_image(revision, offset) {
+                    self.error(error);
+                }
+            }
+            Action::RecordVoice => self.record_voice(),
+            Action::FinishRecording => {
+                if let Some(Dialog::Recording(recording)) = &mut self.dialog {
+                    recording.request_stop();
+                    self.hits.clear();
+                }
+            }
             Action::CaptureVideo => self.picker(PickerMode::VideoCitation),
             Action::CapturePicture => self.picker(PickerMode::PictureCitation),
             Action::SyncPreview => {
@@ -2538,6 +2632,7 @@ impl App {
                             n.editor.preedit.clear();
                             n.search.preedit.clear();
                             n.find.query.preedit.clear();
+                            n.find.replacement.preedit.clear();
                             self.dragging = false;
                             Ok(())
                         }
@@ -2546,6 +2641,7 @@ impl App {
                             n.editor.preedit.clear();
                             n.search.preedit.clear();
                             n.find.query.preedit.clear();
+                            n.find.replacement.preedit.clear();
                             Ok(())
                         }
                         Action::ConfirmTrash => {
@@ -2554,6 +2650,37 @@ impl App {
                                 self.focus = Focus::Editor;
                                 self.dragging = false;
                             })
+                        }
+                        Action::FindReplace | Action::ToggleReplace => {
+                            if !n.editor.preedit.is_empty()
+                                || !n.find.query.preedit.is_empty()
+                                || !n.find.replacement.preedit.is_empty()
+                                || !n.search.preedit.is_empty()
+                            {
+                                return;
+                            }
+                            let seeded =
+                                self.focus == Focus::Editor && n.find.use_selection(&n.editor);
+                            n.find.replace_enabled =
+                                action == Action::FindReplace || !n.find.replace_enabled;
+                            n.find.enabled = true;
+                            n.find.sync(&mut n.editor);
+                            if n.find.replace_enabled
+                                && (seeded || self.focus.in_find() && !n.find.query.text.is_empty())
+                            {
+                                self.focus = Focus::Replace;
+                                n.find.replacement.select_all();
+                            } else {
+                                self.focus = Focus::Find;
+                                n.find.query.select_all();
+                            }
+                            self.dragging = false;
+                            self.hits.clear();
+                            Ok(())
+                        }
+                        Action::ReplacementField if n.find.enabled && n.find.replace_enabled => {
+                            self.focus = Focus::Replace;
+                            Ok(())
                         }
                         Action::Find | Action::FindField => {
                             n.find.enabled = true;
@@ -2583,7 +2710,10 @@ impl App {
                         }
                         Action::FindClose => {
                             n.find.enabled = false;
+                            n.find.replace_enabled = false;
+                            self.hits.clear();
                             n.find.query.preedit.clear();
+                            n.find.replacement.preedit.clear();
                             self.focus = Focus::Editor;
                             self.dragging = false;
                             Ok(())
@@ -2622,6 +2752,7 @@ impl App {
                         }
                         _ => Ok(()),
                     },
+                    Document::Media(_) => Ok(()),
                     Document::Image(v) => {
                         let area = v.gallery.photo_area(body, v.paths.len());
                         match action {
@@ -2666,8 +2797,53 @@ impl App {
     pub fn close(&mut self) {
         self.action(Action::Close);
     }
+    fn over_divider(&self) -> bool {
+        self.dialog.is_none()
+            && matches!(&self.document, Document::Notes(n) if n.preview.enabled)
+            && self
+                .split
+                .handle(self.body(), self.sidebar())
+                .contains(self.pointer.0, self.pointer.1)
+    }
+
+    pub(crate) fn cursor_icon(&self) -> winit::window::CursorIcon {
+        use winit::window::CursorIcon;
+        if self.split.dragging() || self.over_divider() {
+            return CursorIcon::ColResize;
+        }
+        if self.media_drag.is_some() {
+            return CursorIcon::Grabbing;
+        }
+        if self.over_zoomed_image() {
+            return CursorIcon::Grab;
+        }
+        if self.hits.iter().any(|hit| {
+            matches!(
+                hit.action,
+                Action::InlineImage(..) | Action::MediaTimeline(_)
+            ) && hit.rect.contains(self.pointer.0, self.pointer.1)
+        }) {
+            return CursorIcon::Pointer;
+        }
+        CursorIcon::Default
+    }
+
     pub fn press(&mut self, mods: ModifiersState) -> bool {
         let (x, y) = self.pointer;
+        if self.over_divider() {
+            self.dragging = false;
+            if mods.control_key() {
+                self.split.step(0);
+            } else {
+                self.split.press(x, self.sidebar(), self.body().w);
+            }
+            return false;
+        }
+        if self.over_zoomed_image() {
+            self.media_drag = Some(self.media_revision);
+            self.dragging = false;
+            return false;
+        }
         if self.sync_import_active() {
             if let Some(action) = self
                 .hits
@@ -2708,7 +2884,10 @@ impl App {
                 }
                 return false;
             }
-            let edit = matches!(action, Action::Edit | Action::Search | Action::FindField);
+            let edit = matches!(
+                action,
+                Action::Edit | Action::Search | Action::FindField | Action::ReplacementField
+            );
             self.action(action);
             if edit {
                 self.editor_click(x, y, mods.shift_key());
@@ -2753,6 +2932,8 @@ impl App {
         if let Document::Notes(n) = &mut self.document {
             if self.focus == Focus::Find {
                 n.find.query.click(x, y, extend);
+            } else if self.focus == Focus::Replace {
+                n.find.replacement.click(x, y, extend);
             } else if self.focus == Focus::Search {
                 n.search.click(x, y, extend);
             } else {
@@ -2761,6 +2942,8 @@ impl App {
         }
     }
     pub fn release(&mut self) {
+        self.split.release();
+        self.media_drag = None;
         self.dragging = false;
         if let Document::Image(v) = &mut self.document {
             v.crop_release();
@@ -2769,6 +2952,26 @@ impl App {
     pub fn motion(&mut self, x: f64, y: f64) {
         let previous = self.pointer;
         self.pointer = (x, y);
+        if self.split.dragging() {
+            if self.dialog.is_none()
+                && matches!(&self.document, Document::Notes(n) if n.preview.enabled)
+            {
+                self.split.drag(x, self.sidebar(), self.body().w);
+            } else {
+                self.split.release();
+            }
+            return;
+        }
+        if let Some(session) = self.media_drag {
+            if session == self.media_revision
+                && let Some(view) = self.active_media_mut()
+            {
+                view.pan_by(x - previous.0, y - previous.1);
+            } else {
+                self.media_drag = None;
+            }
+            return;
+        }
         // A stationary pointer should not light up a second result while typing.
         if previous != self.pointer
             && let Some(Dialog::Palette(view)) = &mut self.dialog
@@ -2786,6 +2989,7 @@ impl App {
             let body = self.body();
             match &mut self.document {
                 Document::Notes(_) => self.editor_click(x, y, true),
+                Document::Media(_) => (),
                 Document::Image(v) => {
                     if v.cropping() {
                         let area = v.gallery.photo_area(body, v.paths.len());
@@ -2801,6 +3005,9 @@ impl App {
     }
     pub fn scroll(&mut self, (dx, dy): (f64, f64), mods: ModifiersState) {
         if self.sync_import_active() {
+            return;
+        }
+        if self.media_scroll(dy) {
             return;
         }
         if matches!(self.dialog, Some(Dialog::Picker(_))) {
@@ -2855,12 +3062,14 @@ impl App {
                 if self.pointer.0 < sidebar {
                     n.list_scroll = (n.list_scroll - dy * 36.)
                         .clamp(0., (n.rows.len() as f64 * 48. - body.h + 60.).max(0.));
-                } else if n.preview.enabled && self.pointer.0 >= sidebar + (body.w - sidebar) / 2. {
+                } else if n.preview.enabled && self.pointer.0 >= self.split.divider(sidebar, body.w)
+                {
                     n.preview.scroll_by(-dy * 36.);
                 } else {
                     n.editor.scroll = (n.editor.scroll - dy * 36.).max(0.);
                 }
             }
+            Document::Media(_) => (),
             Document::Image(v) => {
                 let (x, y) = self.pointer;
                 if v.gallery.grid {
@@ -3031,12 +3240,30 @@ impl App {
         if self.dialog.is_some() || !matches!(self.document, Document::Notes(_)) {
             return false;
         }
+        if mods == ModifiersState::ALT
+            && matches!(self.focus, Focus::Editor | Focus::Preview)
+            && matches!(&self.document, Document::Notes(n) if n.preview.enabled && n.editor.preedit.is_empty())
+        {
+            let direction = match key {
+                Key::Named(NamedKey::ArrowLeft) => -1,
+                Key::Named(NamedKey::ArrowRight) => 1,
+                Key::Character(k) if k == "0" => 0,
+                _ => return false,
+            };
+            self.split.step(direction);
+            return true;
+        }
         let action = match key {
             Key::Character(key)
                 if key.eq_ignore_ascii_case("o")
                     && mods == (ModifiersState::CONTROL | ModifiersState::SHIFT) =>
             {
                 Action::Outline
+            }
+            Key::Character(key)
+                if key.eq_ignore_ascii_case("h") && mods == ModifiersState::CONTROL =>
+            {
+                Action::FindReplace
             }
             Key::Character(key)
                 if key.eq_ignore_ascii_case("g") && mods == ModifiersState::CONTROL =>
@@ -3156,6 +3383,8 @@ impl App {
         mods: ModifiersState,
         clipboard: &mut Option<arboard::Clipboard>,
     ) {
+        self.split.release();
+        self.media_drag = None;
         self.caret = true;
         self.next_blink = Instant::now() + Duration::from_millis(500);
         if self.sync_import_active() {
@@ -3195,6 +3424,9 @@ impl App {
             if !event.repeat {
                 self.action(Action::Palette);
             }
+            return;
+        }
+        if self.media_key(&event.logical_key, mods, event.repeat) {
             return;
         }
         if self.photo_search_key(event, mods, clipboard) {
@@ -3347,13 +3579,29 @@ impl App {
                     .dialog_focus
                     .and_then(|i| self.dialog_actions().get(i).cloned())
                 {
-                    if !event.repeat || !matches!(action, Action::SyncConfirm(..)) {
+                    if !event.repeat
+                        || !matches!(
+                            action,
+                            Action::SyncConfirm(..)
+                                | Action::TogglePlayback
+                                | Action::MediaSkip(_)
+                                | Action::MediaStop
+                                | Action::FinishRecording
+                        )
+                    {
                         self.action(action);
                     }
                     return;
                 }
                 match self.dialog {
                     Some(Dialog::Picker(_)) => self.action(Action::Accept),
+                    Some(Dialog::Recording(_)) if !event.repeat => {
+                        self.action(Action::FinishRecording)
+                    }
+                    Some(Dialog::Media(ref view)) if !event.repeat && view.is_playable() => {
+                        self.action(Action::TogglePlayback)
+                    }
+                    Some(Dialog::Media(_)) if !event.repeat => self.action(Action::Cancel),
                     Some(Dialog::SyncPreview(ref view)) if !view.pending() => self.dialog = None,
                     Some(Dialog::Error(_) | Dialog::Attachment(_) | Dialog::ImageMetadata(_)) => {
                         self.dialog = None;
@@ -3382,6 +3630,24 @@ impl App {
             }
             return;
         }
+        // Only the source editor accepts images. Plain-text clipboard formats
+        // keep using the editor's normal paste and undo behavior.
+        if mods == ModifiersState::CONTROL
+            && self.focus == Focus::Editor
+            && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
+            && let Document::Notes(notes) = &mut self.document
+            && notes.accepts_image_paste()
+            && notes.editor.preedit.is_empty()
+            && let Some(clipboard) = clipboard.as_mut()
+            && let Ok(image) = clipboard.get_image()
+        {
+            if !event.repeat
+                && let Err(error) = notes.paste_image(image)
+            {
+                self.show_save_error(error);
+            }
+            return;
+        }
         if mods.control_key()
             && !mods.alt_key()
             && !mods.super_key()
@@ -3391,6 +3657,12 @@ impl App {
                 Key::Character(key) => key.to_lowercase(),
                 _ => String::new(),
             };
+            if mods.shift_key() && key == "r" && notes.managed {
+                if !event.repeat {
+                    self.action(Action::RecordVoice);
+                }
+                return;
+            }
             let result = if mods.shift_key() && key == "l" {
                 Some(if event.repeat {
                     Ok(())
@@ -3503,17 +3775,8 @@ impl App {
             self.action(action);
             return;
         }
-        if matches!(&self.document, Document::Notes(n) if n.find.enabled) {
-            if event.logical_key == Key::Named(NamedKey::Escape) {
-                self.action(Action::FindClose);
-                return;
-            }
-            if event.logical_key == Key::Named(NamedKey::F3)
-                || (self.focus == Focus::Find && event.logical_key == Key::Named(NamedKey::Enter))
-            {
-                self.action(Action::FindNext(mods.shift_key()));
-                return;
-            }
+        if self.find_bar_key(&event.logical_key, mods, event.repeat) {
+            return;
         }
         if let Document::Notes(n) = &mut self.document {
             if event.logical_key == Key::Named(NamedKey::Escape) {
@@ -3528,9 +3791,11 @@ impl App {
             if self.focus == Focus::Results {
                 return;
             }
-            let find = self.focus == Focus::Find;
+            let find = self.focus.in_find();
             let search = self.focus == Focus::Search;
-            let editor = if find {
+            let editor = if self.focus == Focus::Replace {
+                &mut n.find.replacement
+            } else if find {
                 &mut n.find.query
             } else if search {
                 &mut n.search
@@ -3659,7 +3924,9 @@ impl App {
         }
         match &mut self.document {
             Document::Notes(_) if matches!(self.focus, Focus::Preview | Focus::Results) => None,
-            Document::Notes(n) => Some(if self.focus == Focus::Find {
+            Document::Notes(n) => Some(if self.focus == Focus::Replace {
+                &mut n.find.replacement
+            } else if self.focus == Focus::Find {
                 &mut n.find.query
             } else if self.focus == Focus::Search {
                 &mut n.search
@@ -3683,7 +3950,7 @@ impl App {
             view.paste_position(&text);
             return;
         }
-        let text = if (self.focus == Focus::Find && self.dialog.is_none())
+        let text = if (self.focus.in_find() && self.dialog.is_none())
             || matches!(self.dialog, Some(Dialog::PhotoSearch(_)))
         {
             text.replace(['\r', '\n'], "")
@@ -3725,7 +3992,7 @@ impl App {
             && self.dialog.is_none()
             && let Document::Notes(n) = &mut self.document
         {
-            if self.focus == Focus::Find {
+            if self.focus.in_find() {
                 n.find.sync(&mut n.editor);
             } else if self.focus == Focus::Search {
                 if changed {
@@ -3759,6 +4026,8 @@ impl App {
                 Document::Notes(_) => {
                     if matches!(self.focus, Focus::Preview | Focus::Results) {
                         0
+                    } else if self.focus == Focus::Replace {
+                        8
                     } else if self.focus == Focus::Find {
                         4
                     } else if self.focus == Focus::Editor {
@@ -3776,6 +4045,7 @@ impl App {
             n.editor.preedit.clear();
             n.search.preedit.clear();
             n.find.query.preedit.clear();
+            n.find.replacement.preedit.clear();
         }
         if let Some(Dialog::Picker(p)) = &mut self.dialog {
             p.path.preedit.clear();
@@ -3792,7 +4062,7 @@ impl App {
             return;
         }
         match &mut self.document {
-            Document::Notes(_) => self.effects.push(Effect::OpenNote(path)),
+            Document::Notes(_) | Document::Media(_) => self.open_notes_path(path),
             Document::Image(v) => v.open(vec![path]),
         }
     }
@@ -5666,9 +5936,8 @@ mod tests {
         let source = "\u{feff}const value = <div>中</div>;\r\n";
         std::fs::write(&path, source).unwrap();
         let mut app = App::new(true, vec![path.clone()]).unwrap();
-        app.action(Action::ToggleCodeView);
         if let Document::Notes(n) = &mut app.document {
-            assert!(n.editor.monospace);
+            assert!(n.editor.monospace && n.preview.enabled);
             n.editor.cursor = n.editor.text.len();
             n.editor.anchor = n.editor.cursor;
             let status = n.editor_status();
