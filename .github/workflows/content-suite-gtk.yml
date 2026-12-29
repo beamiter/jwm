@@ -198,6 +198,15 @@ jobs:
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_metadata_scan_gate.py -v
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --metadata-scan --tracks 100000 --bin-dir "$CARGO_TARGET_DIR/debug" \
             2>&1 | tee artifacts/content-suite/music-gtk-metadata-scan.log
+      - name: Exercise native Music Cancel while metadata is pinned and a scan is queued
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --cancel-metadata-scan --tracks 10000 --bin-dir "$CARGO_TARGET_DIR/debug" \
+            2>&1 | tee artifacts/content-suite/music-gtk-cancel-scan.log
+          grep -F 'PASS accepted queued scan while original metadata child parked' artifacts/content-suite/music-gtk-cancel-scan.log
+          grep -F 'PASS native Cancel input reaped pinned metadata child' artifacts/content-suite/music-gtk-cancel-scan.log
+          grep -F 'PASS 10000 native Cancel queued scan skipped; fresh retry indexed exactly once; queue IDs, epoch, paused checkpoint and no-op barrier preserved' artifacts/content-suite/music-gtk-cancel-scan.log
       - name: Verify Video chooser and subtitle evidence driver contracts
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v

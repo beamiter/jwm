@@ -14,7 +14,7 @@ PROBE_ARGUMENTS = [
 ]
 
 
-def install_metadata_gate(shim):
+def install_metadata_gate(shim, *, count_preflights=False):
     source = """#!/usr/bin/python3
 import os
 from pathlib import Path
@@ -22,8 +22,12 @@ import sys
 import time
 """
     source += "expected = " + repr(PROBE_ARGUMENTS) + "\n"
+    source += "count_preflights = " + repr(count_preflights) + "\n"
     source += """real = os.environ["JWM_TEST_REAL_PROBE"]
 if sys.argv[1:] == ["-version"]:
+    if count_preflights:
+        with Path(os.environ["JWM_TEST_PREFLIGHT_LOG"]).open("a") as receipt:
+            receipt.write(f"{os.getpid()} {time.monotonic_ns()}\\n")
     os.execv(real, [real, *sys.argv[1:]])
 target = Path(os.environ["JWM_TEST_METADATA_TARGET"])
 if sys.argv[1:] != expected or not os.path.samestat(target.stat(), os.fstat(0)):

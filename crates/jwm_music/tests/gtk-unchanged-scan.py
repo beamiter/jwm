@@ -17,7 +17,8 @@ from unchanged_scan_pressure import catalog_digest, identity, seed
 from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_metadata_gate
 
 
-def run(binaries, count, metadata_scan=False):
+def run(binaries, count, metadata_scan=False, cancel_scan=False):
+    assert not cancel_scan or metadata_scan
     with tempfile.TemporaryDirectory(prefix="jwm-music-unchanged-gtk-") as temp:
         work = Path(temp)
         runtime = work / "runtime"
@@ -53,7 +54,7 @@ def run(binaries, count, metadata_scan=False):
         shims.mkdir()
         shim = shims / "ffprobe"
         if metadata_scan:
-            install_metadata_gate(shim)
+            install_metadata_gate(shim, count_preflights=cancel_scan)
         else:
             shim.write_text(r"""#!/usr/bin/python3
 import os
@@ -86,6 +87,7 @@ os.execv(real, [real, *sys.argv[1:]])
             "JWM_TEST_PROBE_READY": str(ready), "JWM_TEST_PROBE_RELEASE": str(release),
             "JWM_TEST_REAL_PROBE": real_probe,
             "JWM_TEST_METADATA_TARGET": str(new_track),
+            "JWM_TEST_PREFLIGHT_LOG": str(work / "preflights"),
         }
         for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
             environment.pop(name, None)
@@ -144,6 +146,48 @@ os.execv(real, [real, *sys.argv[1:]])
             def button(name):
                 activate_button(name, nodes, wait, process.pid)
 
+            def owned_window():
+                windows = subprocess.check_output(
+                    ["xdotool", "search", "--onlyvisible", "--all", "--pid",
+                     str(process.pid), "--name", "^JWM Music$"], text=True, timeout=5
+                ).splitlines()
+                assert len(windows) == 1, windows
+                return windows[0]
+
+            def pointer_button(name):
+                # Deliberately use XTEST pointer input for this focused
+                # regression, not AT-SPI action activation or a direct job.
+                node = wait(lambda: next((n for n in nodes()
+                    if n.name == name and n.getRoleName() == "push button"
+                    and n.getState().contains(pyatspi.STATE_SHOWING)
+                    and n.getState().contains(pyatspi.STATE_SENSITIVE)), None))
+                bounds = node.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
+                assert bounds.x >= 0 and bounds.y >= 0 and bounds.width > 0 and bounds.height > 0
+                window = owned_window()
+                subprocess.run(["xdotool", "windowfocus", "--sync", window,
+                                "mousemove", "--window", window,
+                                str(bounds.x + bounds.width // 2),
+                                str(bounds.y + bounds.height // 2), "click", "1"],
+                               check=True, timeout=5)
+
+            def queue_input():
+                subprocess.run(["xdotool", "windowfocus", "--sync", owned_window(),
+                                "key", "--clearmodifiers", "ctrl+Return"],
+                               check=True, timeout=5)
+
+            def named_status(name):
+                return any(n.name == name and n.getState().contains(pyatspi.STATE_SHOWING)
+                           for n in nodes())
+
+            def preflights():
+                log_path = work / "preflights"
+                if not log_path.exists():
+                    return []
+                records = [tuple(map(int, line.split())) for line in log_path.read_text().splitlines()]
+                assert all(pid > 0 and stamp > 0 for pid, stamp in records)
+                assert all(a[1] < b[1] for a, b in zip(records, records[1:]))
+                return records
+
             def library_target():
                 for node in nodes():
                     if (node.getRoleName() == "list" and node.name == "Library"
@@ -174,6 +218,25 @@ os.execv(real, [real, *sys.argv[1:]])
                                            and n.getRoleName() == "entry"), None))
                 search.queryEditableText().setTextContents("Pressure Target")
                 wait(library_target)
+                if cancel_scan:
+                    queue_input()
+                    first_id = wait(lambda: state()[0][0][0]
+                                    if len(state()[0]) == 1 else False)
+                    button("Play queue")
+                    wait(lambda: prop("PlaybackStatus") == "Playing"
+                         and prop("Metadata").get("xesam:url") == target.as_uri()
+                         and prop("Position") > 50_000)
+                    call(player, "Pause")
+                    wait(lambda: prop("PlaybackStatus") == "Paused")
+                    def original_pause():
+                        rows, cursor, checkpoint = state()
+                        if (rows == [(first_id, str(target), 1)] and cursor == first_id
+                                and checkpoint and checkpoint[0] == first_id
+                                and checkpoint[2] > 0 and checkpoint[3] == "Paused"):
+                            return checkpoint
+                        return False
+                    original_checkpoint = wait(original_pause)
+                    assert not preflights()
                 button("Scan folder")
                 wait(ready.is_file)
                 if metadata_scan:
@@ -197,6 +260,88 @@ os.execv(real, [real, *sys.argv[1:]])
                                                    (str(new_track),)).fetchone() == (0,)
 
                 assert_parked()
+                if cancel_scan:
+                    assert len(preflights()) == 1
+                    old_started, old_pid = started, probe_pid
+                    queue_input()
+                    def extra_queue():
+                        rows, cursor, checkpoint = state()
+                        if (len(rows) == 2 and rows[0] == (first_id, str(target), 1)
+                                and rows[1][0] > first_id and rows[1][1:] == (str(target), 1)):
+                            return rows
+                        return False
+                    expected_rows = wait(extra_queue)
+                    wait(lambda: named_status("Track added to queue"))
+                    assert_parked()
+                    # The status must change from the queue acknowledgment to
+                    # the successful scan admission, while the original
+                    # metadata child is still pinned. This witnesses a second
+                    # accepted job instead of guessing from duplicate clicks.
+                    pointer_button("Scan folder")
+                    wait(lambda: named_status("Scanning music in the background…"))
+                    assert_parked()
+                    print("PASS accepted queued scan while original metadata child parked", flush=True)
+
+                    def unchanged_pause():
+                        rows, cursor, checkpoint = state()
+                        assert rows == expected_rows and cursor == first_id
+                        assert checkpoint and checkpoint[:2] == original_checkpoint[:2]
+                        assert checkpoint[3] == "Paused"
+                        assert abs(checkpoint[2] - original_checkpoint[2]) < 100_000
+                        assert prop("PlaybackStatus") == "Paused"
+                        assert prop("Metadata").get("xesam:url") == target.as_uri()
+
+                    cancel_at = time.monotonic_ns()
+                    pointer_button("Cancel scan")
+                    # Both the explicit cancellation event and reaping must
+                    # arrive before the unchanged gate's real deadline.
+                    remaining = (old_started + 2_500_000_000 - time.monotonic_ns()) / 1e9
+                    assert remaining > 0, "cancel input missed the metadata gate"
+                    wait(lambda: named_status("Music scan cancelled")
+                         and not Path(f"/proc/{old_pid}").exists(), seconds=remaining)
+                    assert time.monotonic_ns() - old_started < 2_500_000_000
+                    assert not release.exists()
+                    assert len(preflights()) == 1
+                    print(f"PASS native Cancel input reaped pinned metadata child {(time.monotonic_ns()-cancel_at)/1e6:.1f}ms", flush=True)
+                    assert catalog_digest(database) == before
+                    unchanged_pause()
+
+                    # Re-arm only the private test fixture after its first
+                    # actual child has exited; do not edit production state.
+                    ready.unlink()
+                    pointer_button("Scan folder")
+                    wait(ready.is_file)
+                    probe_pid, started = read_metadata_gate(ready)
+                    assert started > old_started
+                    assert len(preflights()) == 2
+                    assert_parked()
+                    assert catalog_digest(database) == before
+                    release.touch()
+                    expected = f"Indexed 1, unchanged {existing_count}, removed 0, rejected 0"
+                    wait(lambda: named_status(expected), seconds=30)
+                    with sqlite3.connect(database, timeout=1) as observe:
+                        assert observe.execute(
+                            "SELECT identity,title,artist,album,duration FROM tracks WHERE path=?",
+                            (str(new_track),)).fetchone() == (
+                                expected_new_identity, "New Metadata Pressure", "", "", 1.)
+                    assert catalog_digest(database, exclude=new_track) == before
+                    unchanged_pause()
+                    # A final real no-op scan is an ordered worker barrier.
+                    # Exactly three preflights prove the earlier queued scan
+                    # never reached probing, rather than being allowed to
+                    # fail on the one-use gate or stealing the retry.
+                    final_digest = catalog_digest(database)
+                    pointer_button("Scan folder")
+                    wait(lambda: named_status(f"Indexed 0, unchanged {count}, removed 0, rejected 0"), seconds=30)
+                    assert len(preflights()) == 3
+                    assert catalog_digest(database) == final_digest
+                    unchanged_pause()
+                    wait(library_target)
+                    call("org.mpris.MediaPlayer2", "Quit")
+                    assert process.wait(timeout=8) == 0
+                    print(f"PASS {count} native Cancel queued scan skipped; fresh retry indexed exactly once; queue IDs, epoch, paused checkpoint and no-op barrier preserved", flush=True)
+                    return
+
                 start = time.monotonic_ns()
                 windows = subprocess.check_output(
                     ["xdotool", "search", "--onlyvisible", "--all", "--pid",
@@ -286,8 +431,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
+    parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan)

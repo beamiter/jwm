@@ -94,6 +94,43 @@ class MetadataScanGateTest(unittest.TestCase):
                 child.kill()
                 child.communicate()
 
+    def test_cancel_fixture_counts_only_real_preflights_and_can_rearm_after_exit(self):
+        install_metadata_gate(self.shim, count_preflights=True)
+        log = self.root / "preflights"
+        self.env["JWM_TEST_PREFLIGHT_LOG"] = str(log)
+        for attempt in range(2):
+            result = subprocess.run([self.shim, "-version"], env=self.env,
+                                    capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(b"ffprobe version", result.stdout)
+            records = [tuple(map(int, line.split())) for line in log.read_text().splitlines()]
+            self.assertEqual(len(records), attempt + 1)
+            self.assertTrue(all(pid > 0 and stamp > 0 for pid, stamp in records))
+            if attempt:
+                self.assertGreater(records[1][1], records[0][1])
+            with self.target.open("rb") as source:
+                child = subprocess.Popen([self.shim, *PROBE_ARGUMENTS], stdin=source,
+                                         env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.wait_ready(child)
+                if attempt == 0:
+                    child.kill()
+                    out, _ = child.communicate(timeout=3)
+                    self.assertNotEqual(child.returncode, 0)
+                    self.assertEqual(out, b"")
+                    self.assertFalse(self.release.exists())
+                    self.ready.unlink()
+                else:
+                    self.release.touch()
+                    out, err = child.communicate(timeout=3)
+                    self.assertEqual(child.returncode, 0, err)
+                    self.assertEqual(json.loads(out)["streams"][0]["codec_type"], "audio")
+                self.assertEqual(len(log.read_text().splitlines()), attempt + 1)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+
     def test_existing_marker_or_release_never_authorizes_another_probe(self):
         self.release.touch()
         with self.target.open("rb") as f:
