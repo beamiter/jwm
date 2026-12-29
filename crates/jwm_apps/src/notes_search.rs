@@ -53,6 +53,16 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
         if !needle.bytes().any(|byte| byte.is_ascii_lowercase()) {
             return false;
         }
+        // A one-byte lowercase ASCII letter can be introduced only by
+        // its ASCII uppercase counterpart or one of the two Unicode
+        // mappings below. No whole-note allocation is needed, including
+        // when the first typed character has no matching note.
+        if needle.len() == 1 {
+            let letter = char::from(needle.as_bytes()[0]);
+            return text.contains(letter.to_ascii_uppercase())
+                || (letter == 'k' && text.contains('K'))
+                || (letter == 'i' && text.contains('İ'));
+        }
         // A case-insensitive ASCII match in an ASCII window is also a
         // positive proof for whole-string Unicode lowercasing. Check only a
         // bounded prefix of long mixed-script notes (typically the heading).
@@ -1599,6 +1609,77 @@ mod tests {
             assert!(!result.versions.contains_key(&root.join("reverse.md")));
             assert!(!result.versions.contains_key(&root.join("separator.md")));
         }
+    }
+
+    #[test]
+    fn single_ascii_letter_fold_preserves_unicode_matches() {
+        // The exhaustive Unicode mapping-table guard above proves that
+        // no other non-ASCII scalar introduces an ASCII lowercase byte.
+        for value in (0..=0x10ffff).filter_map(char::from_u32) {
+            let mut buffer = [0; 4];
+            let text = value.encode_utf8(&mut buffer);
+            let original = text.to_lowercase();
+            for query in ["a", "i", "k", "z"] {
+                assert_eq!(
+                    contains_folded_literal(text, query),
+                    original.contains(query),
+                    "{value:?} {query}"
+                );
+            }
+        }
+        for body in ["中文 Σ Body", "ASCII BODY", "Kİ", "é K", "İ̇", "ı", "\0"] {
+            let text = body.repeat(4096);
+            let original = text.to_lowercase();
+            for byte in b'a'..=b'z' {
+                let needle = char::from(byte).to_string();
+                assert_eq!(
+                    contains_folded_literal(&text, &needle),
+                    original.contains(&needle)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_single_ascii_letter_fold_keeps_exact_versions_and_order() {
+        let fixture = Fixture::new("single-ascii-letter-fold");
+        let root = fixture.root();
+        for (name, tail) in [
+            ("lower.md", "k"),
+            ("upper.md", "K"),
+            ("kelvin.md", "K"),
+            ("miss.md", "İı"),
+        ] {
+            fs::write(
+                root.join(name),
+                format!("{}{tail}", "中文 Body ".repeat(8192)),
+            )
+            .unwrap();
+        }
+        let expected = direct(&root, "k", &AtomicBool::new(false)).unwrap();
+        assert_eq!(expected.rows.len(), 3);
+        assert!(expected.versions.contains_key(&root.join("lower.md")));
+        assert!(expected.versions.contains_key(&root.join("upper.md")));
+        assert!(expected.versions.contains_key(&root.join("kelvin.md")));
+        for _ in 0..2 {
+            let result = fixture.scan("k");
+            assert!(!result.metrics.fts_used && result.index_error.is_none());
+            assert_eq!(result.rows, expected.rows);
+            assert_eq!(result.versions, expected.versions);
+        }
+        let replacement = root.join("replacement.tmp");
+        fs::write(&replacement, "中文 Body ".repeat(8192)).unwrap();
+        fs::rename(replacement, root.join("kelvin.md")).unwrap();
+        let result = fixture.scan("k");
+        assert!(result.index_error.is_none());
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(
+            result.versions,
+            direct(&root, "k", &AtomicBool::new(false))
+                .unwrap()
+                .versions
+        );
+        assert!(!result.versions.contains_key(&root.join("kelvin.md")));
     }
 
     #[test]

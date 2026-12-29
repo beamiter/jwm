@@ -36,6 +36,7 @@ jobs:
       - name: Compile exact Notes binary and check worker lifecycle
         run: |
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir "$RUNNER_TEMP/notes-target" --lib --no-default-features --features accessibility notes::tests::preview_never_unlocks_actions_or_replaces_a_newer_query -- --exact
+          cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir "$RUNNER_TEMP/notes-target" --lib --no-default-features --features accessibility single_ascii_letter_fold
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir "$RUNNER_TEMP/notes-target" --bin jwm-notes --no-default-features --features accessibility
       - name: Observe read-only search preview, then keyboard-open verified result
         shell: bash
