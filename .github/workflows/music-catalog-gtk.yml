@@ -6,6 +6,7 @@ on:
     branches: [master]
     paths:
       - '.github/workflows/music-catalog-gtk.yml'
+      - 'crates/jwm_music/src/rebuild_*.sql'
       - 'scripts/test-music-catalog-gtk.py'
       - 'scripts/bench-music-fts-removal.py'
       - 'scripts/bench-music-catalog-locks.py'
@@ -35,6 +36,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: crates/jwm_music -> ../../target/content-media
+      - name: Verify SQL eligibility, rollback and raw receipts
+        run: /usr/bin/python3 docs/benchmarks/music-catalog-scale-20261229/check.py
       - name: Verify Music and compare indexed deletion strategies
         run: |
           set -euo pipefail

@@ -543,12 +543,20 @@ fn scan_removal_upgrades_legacy_queue_index_and_keeps_live_other_track() {
         .pragma_query_value(None, "busy_timeout", |r| r.get(0))
         .unwrap();
     assert_eq!(budget, 5000);
+    let custom = Duration::from_millis(731);
+    lib.connection.busy_timeout(custom).unwrap();
+    assert!(lib.try_save_queue_playback(&playback).unwrap());
+    assert_eq!(busy_budget(&lib.connection).unwrap(), custom);
+    assert_eq!(other.search_revision().unwrap(), revision);
     // A tag replacement covers a prior path and cannot need a delete.
     fs::write(&remove, b"new identity").unwrap();
     let result = lib
         .scan_with_probe(&root, &cancelled, || Ok(()), extract)
         .unwrap();
-    assert_eq!((result.unchanged, result.indexed, result.removed), (1, 1, 0));
+    assert_eq!(
+        (result.unchanged, result.indexed, result.removed),
+        (1, 1, 0)
+    );
     assert!(!queue_index_present(&lib.connection));
     assert!(!lib.queue().unwrap()[0].unchanged);
     fs::remove_file(&remove).unwrap();

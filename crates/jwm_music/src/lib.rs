@@ -493,9 +493,10 @@ impl Library {
     /// transport and handover requests behind a busy catalog writer for it.
     /// Final saves still use save_queue_playback with the full wait budget.
     pub fn try_save_queue_playback(&mut self, playback: &QueuePlayback) -> Result<bool> {
+        let budget = busy_budget(&self.connection)?;
         self.connection.busy_timeout(Duration::ZERO)?;
         let result = self.save_queue_playback(playback);
-        self.connection.busy_timeout(Duration::from_secs(5))?;
+        self.connection.busy_timeout(budget)?;
         result
     }
 
@@ -925,14 +926,19 @@ impl Library {
         Ok(summary)
     }
 }
+fn busy_budget(db: &Connection) -> rusqlite::Result<Duration> {
+    let millis: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+    Ok(Duration::from_millis(millis))
+}
+
 // SQLite's VM progress hook cannot interrupt a busy-handler sleep. Only
 // retry BEGIN (no statements have run) and preserve shorter caller budgets.
 fn begin_scan_write<'a>(
     db: &'a Connection,
     cancelled: &AtomicBool,
 ) -> Result<rusqlite::Transaction<'a>> {
-    let millis: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
-    let budget = Duration::from_millis(millis);
+    let budget = busy_budget(db)?;
+    let busy = Some(rusqlite::ErrorCode::DatabaseBusy);
     let deadline = Instant::now() + budget;
     let result = loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -943,9 +949,14 @@ fn begin_scan_write<'a>(
             break Err(error.into());
         }
         match rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate) {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && Instant::now() < deadline => {}
+            Err(error) if error.sqlite_error_code() == busy => {
+                if cancelled.load(Ordering::Relaxed) {
+                    break Err("Music scan cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    break Err(error.into());
+                }
+            }
             other => break other.map_err(Into::into),
         }
     };
