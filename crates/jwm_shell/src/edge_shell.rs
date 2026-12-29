@@ -75,6 +75,21 @@ pub enum Action {
     MediaNext,
 }
 
+impl Action {
+    /// Only minimized-window actions depend on the current projection.
+    /// Ordinary tasks carry their own window incarnation.
+    pub fn requires_minimized_generation(&self) -> bool {
+        matches!(
+            self,
+            Self::Model(
+                UserAction::RestoreWindow { .. }
+                    | UserAction::PreviewWindow { .. }
+                    | UserAction::SetDockGeometry { .. }
+            )
+        )
+    }
+}
+
 /// One coalesced, authoritative state. Superseded snapshots never queue up.
 pub struct ShellState {
     pub output: MonitorGeometry,
@@ -607,6 +622,19 @@ impl Panel {
         tokens.map_or(0, |t| t.motion_ms)
     }
 
+    /// Retire stale presses immediately, even if repaint has to wait for a buffer.
+    /// The next committed hit map revalidates the remaining controls.
+    pub(crate) fn invalidate_projection_press(&mut self, new_session: bool) {
+        if new_session
+            || self
+                .pressed
+                .as_ref()
+                .is_some_and(|hit| hit.action.requires_minimized_generation())
+        {
+            self.pressed = None;
+        }
+    }
+
     /// A repaint can move, replace or disable a target during a gesture.
     /// A live level change alone must not interrupt a slider drag.
     pub(crate) fn validate_press(&mut self) {
@@ -1045,19 +1073,7 @@ impl Host {
             self.last_task_refresh = None;
             self.visibility_known = false;
             for panel in &mut self.panels {
-                let stale_window = panel.pressed.as_ref().is_some_and(|hit| {
-                    matches!(
-                        hit.action,
-                        Action::Model(
-                            UserAction::RestoreWindow { .. }
-                                | UserAction::PreviewWindow { .. }
-                                | UserAction::SetDockGeometry { .. }
-                        )
-                    )
-                });
-                if new_session || stale_window {
-                    panel.pressed = None;
-                }
+                panel.invalidate_projection_press(new_session);
             }
         }
         let config_changed = if let Some(config) = config {

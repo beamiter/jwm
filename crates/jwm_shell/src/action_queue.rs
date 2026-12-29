@@ -81,10 +81,8 @@ impl LatestActions {
                 && snapshot.outputs.iter().any(|output| {
                     output.id == *id
                         && output.identity == *identity
-                        && (!matches!(
-                            action.as_ref(),
-                            Action::Model(UserAction::SetDockGeometry { .. })
-                        ) || output.snapshot.wm_sequence.unwrap_or_default() == *generation)
+                        && (!action.requires_minimized_generation()
+                            || output.snapshot.wm_sequence.unwrap_or_default() == *generation)
                 })
         });
     }

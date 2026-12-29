@@ -467,14 +467,18 @@ impl NativePanel {
         contains_pointer(rect, position.0.floor() as i32, position.1.floor() as i32)
     }
 
-    fn reset_pointer(&mut self, now: Instant) {
+    fn cancel_press(&mut self) {
+        self.pointer_down = false;
         self.scene.pressed = None;
+    }
+
+    fn reset_pointer(&mut self, now: Instant) {
+        self.cancel_press();
         self.scene.hovered = None;
         self.scene.dock.pointer(None, now);
         self.pointer_inside = false;
         self.sensor_inside = false;
         self.pointer_position = None;
-        self.pointer_down = false;
     }
 
     fn commit_view(&mut self, output: xbar_core::MonitorGeometry, view: SlideView) {
@@ -725,11 +729,13 @@ impl Host {
             self.reported_shelf = None;
             self.reported_dock.clear();
             for panel in &mut self.panels {
-                // Projected task identities expire on a new generation.
-                // An unrelated minimize must not interrupt a level drag.
-                if new_session || panel.scene.edge == BarEdge::Bottom {
-                    panel.scene.pressed = None;
+                panel.scene.invalidate_projection_press(new_session);
+                // Keep the implicit grab until release even if its action expired.
+                // Hover and reveal timers must wait for the physical release.
+                if new_session {
                     panel.pointer_down = false;
+                }
+                if new_session || panel.scene.edge == BarEdge::Bottom {
                     panel.scene.hovered = None;
                 }
             }
@@ -1346,9 +1352,7 @@ impl Host {
         self.scroll.observe_buttons(&event.kind, now);
         let config = self.config();
         if !self.shown() || config.mode(self.panels[index].scene.edge) == RevealMode::Disabled {
-            let panel = &mut self.panels[index];
-            panel.pointer_down = false;
-            panel.scene.pressed = None;
+            self.panels[index].cancel_press();
             return Ok(());
         }
         let position = (event.position.0 * self.scale, event.position.1 * self.scale);
@@ -1391,6 +1395,9 @@ impl Host {
                 if sensor {
                     self.panels[index].sensor_inside = false;
                 } else {
+                    // A compositor may revoke the grab on focus loss or lock
+                    // without sending a release. Let the hide timer run again.
+                    self.panels[index].cancel_press();
                     self.clear_panel_hover(index, now);
                 }
                 let panel = &mut self.panels[index];

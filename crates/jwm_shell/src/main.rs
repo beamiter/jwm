@@ -576,15 +576,8 @@ fn dispatch(
         bail!("stale output identity");
     }
     let view = &current_output.snapshot;
-    let projection_bound = matches!(
-        action.as_ref(),
-        Action::Model(
-            UserAction::RestoreWindow { .. }
-                | UserAction::PreviewWindow { .. }
-                | UserAction::SetDockGeometry { .. }
-        )
-    );
-    if projection_bound && generation != view.wm_sequence.unwrap_or_default() {
+    if action.requires_minimized_generation() && generation != view.wm_sequence.unwrap_or_default()
+    {
         bail!("stale shell window generation");
     }
     let invoke = |name: &str, args: Value| -> Result<()> {

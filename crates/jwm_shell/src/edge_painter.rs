@@ -1957,6 +1957,9 @@ mod tests {
             panel.pressed = Some(hit);
             assert_ne!(frame, draw(&mut panel));
             assert_eq!(panel.hits, hits);
+            // A restore must expire even before a fresh buffer is available.
+            panel.invalidate_projection_press(false);
+            assert!(panel.pressed.is_none());
         }
     }
 
@@ -2809,6 +2812,26 @@ mod tests {
     }
 
     #[test]
+    fn dock_shortcut_press_survives_minimized_generation_but_not_session_change() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.wm_sequence = Some(4);
+        let mut dock = panel(BarEdge::Bottom, 0);
+        let (hits, _) = compact_dock_frame(&snapshot, &[], 0);
+        let hub = hits
+            .into_iter()
+            .find(|hit| hit.action == Action::Model(UserAction::OpenShellHub(ShellRoute::Hub)))
+            .unwrap();
+        dock.pressed = Some(hub.clone());
+        snapshot.wm_sequence = Some(5);
+        dock.invalidate_projection_press(false);
+        dock.hits = compact_dock_frame(&snapshot, &[], 0).0;
+        dock.validate_press();
+        assert_eq!(dock.pressed.as_ref(), Some(&hub));
+        dock.invalidate_projection_press(true);
+        assert!(dock.pressed.is_none());
+    }
+
+    #[test]
     fn compact_tasks_reveal_titles_and_position_without_shifting_targets() {
         let snapshot = xbar_core::BarModel::default().snapshot();
         // Same class and initial on every window. A monogram alone cannot
@@ -2930,6 +2953,7 @@ mod tests {
         tasks[5].name.push_str(" renamed");
         assert_eq!(draw(&mut dock, &tasks, 640.), [6, 0]);
         dock.pressed = dock.hits.iter().find(|h| h.is_task()).cloned();
+        dock.invalidate_projection_press(false);
         assert!(dock.pressed.is_some());
         tasks[5].incarnation += 1;
         assert_eq!(draw(&mut dock, &tasks, 640.), [4, 5]);
