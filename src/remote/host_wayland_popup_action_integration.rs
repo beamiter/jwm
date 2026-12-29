@@ -823,6 +823,36 @@ fn authenticated_popup_click_requires_arm_new_proof_and_actual_family_presentati
         None,
         Some(barrier.hook.clone()),
     );
+    // Dispatch only the viewer's local compositor. It must create the
+    // toplevel without a host capture or any pointer or presentation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.local.state.toplevels.is_empty() {
+        assert!(Instant::now() < deadline, "waiting for local popup viewer");
+        h.local.roundtrip();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.popup_host_lifetime.lock().unwrap().is_none());
+    assert!(!remote_popup::active(&h.native.state));
+    let prepared = h
+        .local
+        .state
+        .toplevels
+        .values()
+        .next()
+        .unwrap()
+        .wl_surface()
+        .clone();
+    assert!(take_feedback(&prepared).is_empty());
+    assert!(
+        h.local
+            .state
+            .seat
+            .get_pointer()
+            .unwrap()
+            .client_pointers(&prepared.client().unwrap())
+            .next()
+            .is_none()
+    );
     h.wait(&mut gl, "initial real commit withheld", None, |s| {
         s.private_pointer.is_some() && s.input.is_some() && !s.feedback.is_empty()
     });
@@ -833,6 +863,7 @@ fn authenticated_popup_click_requires_arm_new_proof_and_actual_family_presentati
     );
     assert!(h.ready.lock().unwrap().is_none());
     // A frame callback is not presentation. No synthetic ACK or native grant.
+    assert_eq!(h.local.state.toplevels.len(), 1);
     let surface = h
         .local
         .state
@@ -842,6 +873,7 @@ fn authenticated_popup_click_requires_arm_new_proof_and_actual_family_presentati
         .unwrap()
         .wl_surface()
         .clone();
+    assert_eq!(surface, prepared);
     frame_callback_only(&surface);
     h.tick(&mut gl, None);
     assert!(h.private_events.is_empty());

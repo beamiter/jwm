@@ -1415,6 +1415,19 @@ fn run_client_session(
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
+    // The first popup proof ages while the viewer opens its local display.
+    // Finish the initial xdg configure before dialing, without attaching a
+    // buffer or binding input. This viewer already uses a fixed initial box
+    // independent of the dimensions of the first decoded frame.
+    let popup_viewer = if options.wayland_popup_pointer {
+        *stage = ClientStage::Display;
+        let (width, height) = initial_viewport;
+        Some(Viewer::connect(
+            &options, width, height, false, false, None,
+        )?)
+    } else {
+        None
+    };
     *stage = if relay.is_some() {
         ClientStage::Relay
     } else {
@@ -1822,7 +1835,7 @@ fn run_client_session(
         }
         Some(viewer)
     } else {
-        desktop_viewer
+        desktop_viewer.or(popup_viewer)
     };
     let mut viewer = if let Some(mut viewer) = prepared {
         if options.viewer_backend == ViewerBackend::WaylandDesktop {
@@ -13263,9 +13276,9 @@ mod explicit_resize_tests {
 #[cfg(test)]
 mod native_viewer_permission_tests {
     use super::*;
-    #[test]
-    fn native_wayland_viewer_permissions_are_checked_before_any_io() {
-        let mut options = ClientOptions {
+
+    fn scoped_options() -> ClientOptions {
+        ClientOptions {
             stats_json: false,
             control_duration: Default::default(),
             viewer_backend: crate::remote::viewer_backend::ViewerBackend::Wayland,
@@ -13303,7 +13316,39 @@ mod native_viewer_permission_tests {
             clipboard_file_limit: 0,
             escape_key: "F12".into(),
             scaling: super::super::scaling::ScalingPolicy::Auto,
+        }
+    }
+
+    #[cfg(all(feature = "remote-wayland", feature = "backend-wayland-udev"))]
+    #[test]
+    fn unavailable_popup_display_fails_before_contacting_the_one_shot_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let options = ClientOptions {
+            address: listener.local_addr().unwrap().to_string().into(),
+            key: KeySource::Bytes(vec![0; super::super::key::KEY_BYTES]),
+            view_only: false,
+            wayland_popup_pointer: true,
+            ..scoped_options()
         };
+        let (local, viewer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(local);
+        let result =
+            super::super::viewer_backend::with_wayland_test_stream(viewer, || run_client(options));
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ClientFailure>().unwrap().stage,
+            ClientStage::Display
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn native_wayland_viewer_permissions_are_checked_before_any_io() {
+        let mut options = scoped_options();
         assert_eq!(
             validate_viewer_backend(&options).is_ok(),
             cfg!(feature = "remote-wayland")

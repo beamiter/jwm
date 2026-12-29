@@ -66,6 +66,13 @@ actual canvas rather than silently resizing it.
 
 ## Network proof and lifetime boundaries
 
+The viewer configures its local Wayland window before dialing. If this fails,
+the one-shot host has received no connection from this attempt. You can
+correct the local display and try again while the host is still waiting.
+The prepared window has no image or input binding. Reusing it after
+negotiation keeps local window setup outside the first proof's freshness
+budget. A click still requires mutual permission and real presentation.
+
 One native lease is created after explicit negotiation and retains its original
 30-second deadline. Successful captures, ACKs, arm completion, clicks and idle
 refreshes do not renew it. Each proof has a separate one-second freshness bound
