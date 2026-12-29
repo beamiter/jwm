@@ -3,8 +3,9 @@
 //! notebook is used; the daemon binds only an ephemeral loopback port.
 #![cfg(all(target_os = "linux", feature = "local"))]
 use jwm_knowledge::notes_sync::{
-    DesktopPullCompletion, DesktopPullJob, NewNoteOutcome, open_notebook_root,
-    run_desktop_bound_offers,
+    DesktopPullCompletion, DesktopPullError, DesktopPullJob, NewNoteOutcome, PairPreviewError,
+    SelectedDesktopOffer, SelectedPullError, Side, open_notebook_root, run_desktop_bound_offers,
+    run_desktop_selected_pull,
 };
 use std::{
     fs, io,
@@ -289,4 +290,184 @@ fn confirmed_owner_real_ssh_each_gate_both_lock_orders() {
             }
         }
     }
+    overlapping_pair_transfers(dir, &home, user, port);
+}
+
+// Unlike the immediate-success check above, the losing SSH process can
+// disconnect before its remote helper observes EOF. Accept only an actual
+// lock receipt, retrying the explicit busy response within a fixed deadline.
+fn await_release(root: &Path) {
+    use std::io::Write;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut child = Command::new(HELPER)
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"JWMNS\x01LQ")
+            .unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("triad lock release timed out");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        match result.stdout.as_slice() {
+            b"RL" => return,
+            b"RB" => (),
+            other => panic!("unexpected lock response: {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "triad lock remained busy");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Run actual scoped production preview and transfer code, not a simulated
+// SSH command or a stand-in flock. The fourth eligibility call is the
+// pre-body checkpoint: both locks and the peer inventory already exist.
+// Nested transfer attempts keep the owner suspended at that checkpoint
+// without consuming its permit or altering the production session budget.
+fn overlapping_pair_transfers(dir: &Path, home: &Path, user: &str, port: u16) {
+    let triad = dir.join("triad");
+    fs::create_dir(&triad).unwrap();
+    // C orders before A and B, so overlap attempts exercise rollback of
+    // either a local first lock or a remote first lock on a second refusal.
+    let roots = ["a", "b", "c"].map(|name| triad.join(name));
+    let ids = [(3u8, 4u8), (5, 6), (1, 2)].map(|(replica, root)| {
+        let mut id = [replica; 32];
+        id[16..].fill(root);
+        id
+    });
+    let names = ["A.md", "B.md", "C.md"];
+    let bodies = [b"# A\r\n".as_slice(), BODY, b"# C\n".as_slice()];
+    for i in 0..3 {
+        fs::create_dir(&roots[i]).unwrap();
+        fs::write(roots[i].join(".jwm-notes-replica"), ids[i]).unwrap();
+        fs::write(roots[i].join(names[i]), bodies[i]).unwrap();
+    }
+    let helper = home.join(".local/lib/jwm/notes-sync/current/jwm-notes-sync-lock");
+    let selection = |local: usize, peer: usize| -> SelectedDesktopOffer {
+        let witness = fs::metadata(&roots[peer]).unwrap();
+        let hex = |id: &[u8]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let config = triad.join(format!("{local}-{peer}.json"));
+        fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({
+                "local_root": roots[local], "local_identity": hex(&ids[local]),
+                "peer_identity": hex(&ids[peer]), "peer_host": "127.0.0.1",
+                "peer_user": user, "peer_port": port, "peer_root": roots[peer],
+                "peer_helper": helper, "known_hosts": dir.join("known_hosts"),
+                "identity_file": dir.join("client"),
+                "peer_body_read": {"device": witness.dev(), "inode": witness.ino()}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pinned = open_notebook_root(&roots[local], None).unwrap();
+        let offers = run_desktop_bound_offers(
+            home,
+            &config,
+            &roots[local],
+            &pinned,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(offers.preview().offers.len(), 1);
+        assert_eq!(offers.preview().offers[0].path, names[peer]);
+        offers.select(0).unwrap()
+    };
+    let ab = selection(0, 1);
+    let ba = selection(1, 0);
+    let ac = selection(0, 2);
+    let cb = selection(2, 1);
+    let unchanged = || {
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(roots[i].join(".jwm-notes-replica")).unwrap(),
+                ids[i]
+            );
+            for j in 0..3 {
+                if i == j {
+                    assert_eq!(fs::read(roots[i].join(names[j])).unwrap(), bodies[j]);
+                } else {
+                    assert!(!roots[i].join(names[j]).exists());
+                }
+            }
+        }
+    };
+    for owner in [&ab, &ba] {
+        let mut checks = 0;
+        let result = run_desktop_selected_pull(owner, || {
+            checks += 1;
+            if checks == 4 {
+                for (candidate, expected) in [
+                    (&ab, Side::Local),
+                    (&ba, Side::Peer),
+                    (&ac, Side::Local),
+                    (&cb, Side::Peer),
+                ] {
+                    let refused = run_desktop_selected_pull(candidate, || Ok(()));
+                    assert!(
+                        matches!(&refused, Err(DesktopPullError::Transfer(
+                            SelectedPullError::Transport(PairPreviewError::Busy(side))
+                        )) if *side == expected),
+                        "expected exactly {expected:?} busy: {refused:?}"
+                    );
+                    // C must remain available even when it was acquired as
+                    // the first lock by the contender before refusal.
+                    await_release(&roots[2]);
+                    unchanged();
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        assert_eq!(checks, 4);
+        assert!(
+            matches!(
+                result,
+                Err(DesktopPullError::Transfer(SelectedPullError::Transport(
+                    PairPreviewError::Io(Side::Local, io::ErrorKind::Interrupted)
+                )))
+            ),
+            "{result:?}"
+        );
+        for root in &roots {
+            await_release(root);
+        }
+        unchanged();
+        eprintln!(
+            "PASS real SSH held pair refused reverse and overlapping transfers; all replica locks released"
+        );
+    }
+    let result = run_desktop_selected_pull(&ab, || Ok(())).unwrap();
+    assert_eq!(result.outcome, NewNoteOutcome::Published);
+    assert!(result.release.is_ok());
+    assert_eq!(fs::read(roots[0].join(names[1])).unwrap(), bodies[1]);
+    for i in 0..3 {
+        assert_eq!(
+            fs::read(roots[i].join(".jwm-notes-replica")).unwrap(),
+            ids[i]
+        );
+        assert_eq!(fs::read(roots[i].join(names[i])).unwrap(), bodies[i]);
+        for (j, name) in names.iter().enumerate() {
+            if i != j && (i, j) != (0, 1) {
+                assert!(!roots[i].join(name).exists());
+            }
+        }
+        await_release(&roots[i]);
+    }
+    eprintln!(
+        "PASS real SSH triad two lock orders, eight Busy refusals, cancellation and exact single-note retry"
+    );
 }

@@ -61,6 +61,18 @@ jobs:
           /usr/bin/python3 -m unittest discover -s scripts/notes-atspi -p 'test_sync_import.py' -v
           /usr/bin/python3 scripts/notes-atspi/sync_import.py --fixture-only \
             --bin-dir target/native-import/debug --evidence-dir artifacts/notes-sync-fixture
+      - name: Exercise real SSH overlapping replica transfers and lock release
+        timeout-minutes: 4
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/notes-sync-triad
+          cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml --features local \
+            --target-dir target/native-import --test notes_sync_desktop_job_ssh -- --ignored --nocapture \
+            2>&1 | tee artifacts/notes-sync-triad/real-ssh.log
+          test "$(grep -c '^PASS real SSH held pair refused reverse and overlapping transfers; all replica locks released$' artifacts/notes-sync-triad/real-ssh.log)" = 2
+          grep -Fx 'PASS real SSH triad two lock orders, eight Busy refusals, cancellation and exact single-note retry' artifacts/notes-sync-triad/real-ssh.log
       - name: Exercise actual Notes palette, review, confirmation and late close
         timeout-minutes: 5
         run: |
