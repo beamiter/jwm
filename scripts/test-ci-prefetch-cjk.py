@@ -153,6 +153,26 @@ class PrefetchTests(unittest.TestCase):
                 self.assertEqual(existing.read_bytes(), DATA)
                 self.assertFalse(existing.is_symlink())
 
+    def test_streamed_verification_covers_later_chunks_and_preserves_cache(self):
+        data = b"CJK verification chunk\n" * 100_000 + b"tail"
+        digest = "SHA256:" + hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            cache = folder / "cache"
+            cache.mkdir()
+            archive = folder / NAME
+            archive.write_bytes(data)
+            with patch.object(prefetch, "CACHE", cache):
+                prefetch.cache_verified_archive(archive, len(data), digest)
+                installed = cache / NAME
+                self.assertEqual(installed.read_bytes(), data)
+                self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+                archive.write_bytes(data[:-1] + b"x")
+                with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                    prefetch.cache_verified_archive(archive, len(data), digest)
+                self.assertEqual(installed.read_bytes(), data)
+                self.assertEqual(list(cache.iterdir()), [installed])
+
     def test_fifo_without_writer_is_rejected_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -259,6 +279,37 @@ class PrefetchTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertNotIn("unsandboxed", result.stderr)
                 self.assertNotIn("can not drop privileges", result.stderr)
+
+    def test_chrome_focus_prefetch_default_has_narrow_scope(self):
+        workflow = (ROOT / ".github/workflows/files-jwm-chrome-focus.yml").read_text()
+        name = "Files Chrome focus on nested JWM"
+        self.assertIn(f"name: {name}\n", workflow)
+        self.assertIn("bash scripts/ci-install-deps.sh", workflow)
+        self.assertIn("fonts-noto-cjk", workflow)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "ubuntu.sources"
+            source.write_text("fixture")
+            sudo = folder / "sudo"
+            sudo.write_text('#!/bin/sh\necho "$1"\n')
+            sudo.chmod(0o755)
+            for actions, job, package, override, expected in [
+                ("true", name, "fonts-noto-cjk", None, True),
+                ("true", name, "fonts-noto-cjk", "0", False),
+                ("true", name, "fonts-dejavu-core", None, False),
+                ("true", "Other job", "fonts-noto-cjk", None, False),
+                ("false", name, "fonts-noto-cjk", None, False),
+            ]:
+                with self.subTest(actions=actions, job=job, package=package, override=override):
+                    env = dict(PATH=str(folder) + ":/usr/bin:/bin", GITHUB_ACTIONS=actions,
+                               GITHUB_WORKFLOW=job, JWM_CI_APT_SOURCES=str(source))
+                    if override is not None:
+                        env["JWM_CI_PREFETCH_CJK"] = override
+                    result = subprocess.run(
+                        ["/bin/bash", str(ROOT / "scripts/ci-install-deps.sh"), "xvfb", package],
+                        env=env, capture_output=True, text=True, check=True, timeout=5)
+                    prefetch = ["/usr/bin/python3"] if expected else []
+                    self.assertEqual(result.stdout.splitlines(), ["apt-get", *prefetch, "apt-get"])
 
     def test_only_native_job_opts_in_with_bounded_step_and_job_deadlines(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

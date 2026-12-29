@@ -116,8 +116,11 @@ def cache_verified_archive(archive, size, digest):
                     staged.write(chunk)
                     remaining -= len(chunk)
             staged.flush()
+            checksum = hashlib.sha256()
             with staging.open("rb") as copied:
-                actual = hashlib.file_digest(copied, "sha256").hexdigest()
+                for chunk in iter(lambda: copied.read(1024 * 1024), b""):
+                    checksum.update(chunk)
+            actual = checksum.hexdigest()
             if staging.stat().st_size != size or actual.lower() != digest.removeprefix("SHA256:").lower():
                 raise RuntimeError("CJK staging archive verification failed")
             staging.chmod(0o644)

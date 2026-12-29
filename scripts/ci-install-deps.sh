@@ -26,9 +26,22 @@ apt_options=(
     -o Acquire::Retries=2
     -o DPkg::Lock::Timeout=60
 )
+# The Chrome chooser job has a ten-minute dependency budget. Bound its
+# large font download using the same verified archive helper as native UI.
+# Other callers and explicit choices (including 0) keep their own policy.
+prefetch_cjk=${JWM_CI_PREFETCH_CJK:-0}
+if [[ ! -v JWM_CI_PREFETCH_CJK && ${GITHUB_ACTIONS:-} == true &&
+      ${GITHUB_WORKFLOW:-} == 'Files Chrome focus on nested JWM' ]]; then
+    for package in "$@"; do
+        if [[ $package == fonts-noto-cjk ]]; then
+            prefetch_cjk=1
+            break
+        fi
+    done
+fi
 # The two CI opt-ins deliberately use different caches and must not be mixed.
 bridge_retry=${JWM_CI_BRIDGE_DOWNLOAD_RETRY:-0}
-if [[ $bridge_retry == 1 && ${JWM_CI_PREFETCH_CJK:-0} == 1 ]]; then
+if [[ $bridge_retry == 1 && $prefetch_cjk == 1 ]]; then
     printf 'ci-install-deps: Bridge download retry cannot be combined with CJK prefetch\n' >&2
     exit 2
 fi
@@ -84,8 +97,7 @@ if [[ $bridge_retry == 1 ]]; then
     sudo -n apt-get "${apt_options[@]}" --no-download "${install_args[@]}"
     exit
 fi
-# Only the native UI job opts in; all other callers keep the original path.
-if [[ ${JWM_CI_PREFETCH_CJK:-0} == 1 ]]; then
+if [[ $prefetch_cjk == 1 ]]; then
     sudo /usr/bin/python3 "$(dirname "$0")/ci-prefetch-cjk.py" "${apt_options[@]}"
 fi
 sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "$@"
