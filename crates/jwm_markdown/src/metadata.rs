@@ -10,7 +10,11 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut fence = None;
     let mut offset = 0;
     let mut inline = 0;
-    let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Only the final position of each run length is queried in the
+    // forward parse. Keep one witness per distinct length rather than
+    // retaining all positions in a code-heavy notebook.
+    let mut short_runs = [None; 8];
+    let mut long_runs: HashMap<usize, usize> = HashMap::new();
     let mut position = 0;
     // Jump between ASCII delimiters rather than visiting every ordinary byte.
     // Each new cursor is a UTF-8 boundary immediately after a backtick run.
@@ -20,7 +24,11 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
             .iter()
             .take_while(|byte| **byte == b'`')
             .count();
-        runs.entry(count).or_default().push(position);
+        if let Some(last) = short_runs.get_mut(count) {
+            *last = Some(position);
+        } else {
+            long_runs.insert(count, position);
+        }
         position += count;
     }
     for line in text.split_inclusive('\n') {
@@ -59,9 +67,11 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
                     .take_while(|b| **b == b'`')
                     .count();
                 if inline == 0 {
-                    let has_close = runs.get(&count).is_some_and(|positions| {
-                        positions.last().is_some_and(|last| *last > offset + index)
-                    });
+                    let last = match short_runs.get(count) {
+                        Some(last) => *last,
+                        None => long_runs.get(&count).copied(),
+                    };
+                    let has_close = last.is_some_and(|last| last > offset + index);
                     if !has_close {
                         index += count;
                         continue;
@@ -517,6 +527,49 @@ mod tests {
             tags(&text).into_iter().collect::<Vec<_>>(),
             ["rust", "work"]
         );
+    }
+
+    #[test]
+    fn final_backtick_witness_preserves_repeated_and_unmatched_runs() {
+        let row = "前缀 `#hidden` ``#also-hidden`` #visible\r\n";
+        let mut text = row.repeat(8192);
+        let tail = text.len();
+        text.push_str("末尾 `unmatched #literal");
+        let spans = outside_code_spans(&text);
+        let first = "前缀 ".len();
+        let second = "`#hidden`".len();
+        let third = " ``#also-hidden``".len();
+        assert_eq!(spans.len(), 8192 * 3 + 1);
+        for (index, group) in spans[..spans.len() - 1]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let start = index * row.len();
+            assert_eq!(
+                group,
+                &[
+                    start..start + first,
+                    start + first + second..start + first + second + 1,
+                    start + first + second + third..start + row.len()
+                ]
+            );
+        }
+        assert_eq!(spans.last().unwrap(), &(tail..text.len()));
+        assert_eq!(
+            tags(&text).into_iter().collect::<Vec<_>>(),
+            ["literal", "visible"]
+        );
+        // Both sides of the short-run table boundary and a long
+        // unmatched delimiter must retain their original semantics.
+        for count in [7, 8, 9, 127, 1024] {
+            let run = "`".repeat(count);
+            let closed = format!("prefix {run}#hidden{run} #shown");
+            let open = format!("prefix {run}unmatched #literal");
+            assert_eq!(tags(&closed).into_iter().collect::<Vec<_>>(), ["shown"]);
+            assert_eq!(tags(&open).into_iter().collect::<Vec<_>>(), ["literal"]);
+        }
     }
 
     #[test]

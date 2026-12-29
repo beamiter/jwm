@@ -429,7 +429,19 @@ BROAD_DECOY = "JWM Broad prefix decoy"
 METADATA_TOUCH_COUNT = 128
 
 
-def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False, short=False, special_fold=False, ascii_prefix=False, case_free=False):
+CODE_DENSE_LINE = "Long notebook paragraph `#hidden` and ``#also-hidden``, 中文 repeated words.\n"
+CODE_DENSE_ROWS = 1024
+
+
+def verify_code_dense_fixture(original):
+    row = CODE_DENSE_LINE.encode("utf8")
+    if len(original) != 2048 or any(body.count(row) != CODE_DENSE_ROWS for body in original.values()):
+        raise ProbeError("code-dense-fixture-not-witnessed")
+
+
+def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False, short=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False):
+    if code_dense and not tagged:
+        raise ValueError("code dense requires tagged fixture")
     if ascii_prefix and not special_fold:
         raise ValueError("ASCII prefix requires special fold fixture")
     if special_fold and not short:
@@ -442,6 +454,8 @@ def write_long_notes_fixture(notebook, broad=False, casefold=False, tagged=False
     # experiment. The broad variant replaces the last bulk note with a
     # high-ranked prefix-only decoy, visible in the unfiltered/partial query.
     body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
+    if code_dense:
+        body = CODE_DENSE_LINE * CODE_DENSE_ROWS
     if ascii_prefix:
         # Keep titles and rank stable; the first mixed byte lies between
         # the old 256-byte and new 1-KiB admission samples.
@@ -853,7 +867,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -881,8 +895,10 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
         if empty_error is not None:
-            write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free)
+            write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
+        if code_dense:
+            verify_code_dense_fixture(original)
         if case_free:
             verify_case_free_fixture(original)
         if special_fold:
@@ -1060,7 +1076,10 @@ def main():
     special.add_argument("--metadata-broad", action="store_true")
     special.add_argument("--case-free-broad", action="store_true")
     args.add_argument("--ascii-prefix", action="store_true")
+    args.add_argument("--code-dense", action="store_true")
     opt = args.parse_args()
+    if opt.code_dense and not opt.tagged_broad:
+        args.error("--code-dense requires --tagged-broad")
     if opt.ascii_prefix and not opt.special_fold_broad:
         args.error("--ascii-prefix requires --special-fold-broad")
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
@@ -1103,7 +1122,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1126,6 +1145,8 @@ def main():
                 result.update(ascii_prefix_fixture=True, admission_boundary_witness=True)
         if opt.tagged_broad:
             result.update(tagged_fixture=True, code_decoy_excluded=True)
+            if opt.code_dense:
+                result.update(code_dense_fixture=True, code_dense_rows=CODE_DENSE_ROWS)
         if opt.metadata_broad:
             result.update(metadata_fixture=True, metadata_touched=METADATA_TOUCH_COUNT)
     print(json.dumps(result))

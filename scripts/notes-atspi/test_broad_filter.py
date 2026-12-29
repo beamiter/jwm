@@ -111,6 +111,26 @@ class BroadFixtureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.write_long_notes_fixture(root, broad=True, casefold=True, tagged=True)
 
+    def test_code_dense_tagged_fixture_has_exact_body_and_decoy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True, tagged=True, code_dense=True)
+            original = {p.name: p.read_bytes() for p in root.glob("*.txt")}
+            probe.verify_code_dense_fixture(original)
+            marker = probe.BROAD_FILTER_TERM
+            self.assertTrue(original["decoy.txt"].endswith(
+                f"`#{marker}`\n".encode("utf8")))
+            self.assertTrue(original["a.txt"].endswith(
+                f"<!-- jwm-tags: {marker.upper()} -->\n".encode("utf8")))
+            self.assertTrue(original["z.txt"].endswith(
+                f"正文 #{marker}\n".encode("utf8")))
+            original["a.txt"] = original["a.txt"].replace(
+                probe.CODE_DENSE_LINE.encode("utf8"), b"x\n", 1)
+            with self.assertRaisesRegex(probe.ProbeError, "code-dense-fixture"):
+                probe.verify_code_dense_fixture(original)
+            with self.assertRaises(ValueError):
+                probe.write_long_notes_fixture(root, broad=True, code_dense=True)
+
     def test_short_fixture_late_mixed_case_and_prefix_only_decoy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -288,6 +308,21 @@ class BroadSummaryTests(unittest.TestCase):
         receipts[-1]["code_decoy_excluded"] = False
         with self.assertRaises(ValueError):
             summarize(receipts, "a"*40, "b"*40, broad=True, tagged=True)
+
+    def test_code_dense_receipts_require_all_actual_body_witnesses(self):
+        receipts = self.fixture()
+        for receipt in receipts:
+            receipt.update(tagged_fixture=True, code_decoy_excluded=True,
+                           code_dense_fixture=True, code_dense_rows=1024)
+        result = summarize(receipts, "a"*40, "b"*40, broad=True,
+                           tagged=True, code_dense=True)
+        self.assertTrue(result["code_dense_fixture"])
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True, tagged=True)
+        receipts[-1]["code_dense_rows"] = 1023
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True,
+                      tagged=True, code_dense=True)
 
     def test_short_receipt_requires_late_casefold_witness(self):
         receipts = self.fixture()

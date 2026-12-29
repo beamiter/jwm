@@ -14,7 +14,9 @@ ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False):
+    if code_dense and not tagged:
+        raise ValueError("code dense requires tagged fixture")
     if ascii_prefix and not special_fold:
         raise ValueError("ASCII prefix requires special fold fixture")
     if special_fold and not short:
@@ -50,6 +52,9 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         if receipt.get("tagged_fixture", False) is not tagged or (
                 tagged and receipt.get("code_decoy_excluded") is not True):
             raise ValueError("mislabelled tagged fixture or missing code-decoy witness")
+        if receipt.get("code_dense_fixture", False) is not code_dense or (
+                code_dense and receipt.get("code_dense_rows") != 1024):
+            raise ValueError("mislabelled code-dense fixture")
         if receipt.get("metadata_fixture", False) is not metadata or (
                 metadata and receipt.get("metadata_touched") != 128):
             raise ValueError("mislabelled metadata fixture")
@@ -93,6 +98,8 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         result.update(ascii_prefix_fixture=True, admission_boundary_witness=True)
     if tagged:
         result.update(tagged_fixture=True, code_decoy_excluded=True)
+    if code_dense:
+        result.update(code_dense_fixture=True, code_dense_rows=1024)
     return result
 
 
@@ -111,6 +118,7 @@ def main():
     special.add_argument("--metadata",action="store_true")
     special.add_argument("--case-free",action="store_true")
     p.add_argument("--ascii-prefix",action="store_true")
+    p.add_argument("--code-dense",action="store_true")
     args = p.parse_args()
     receipts=[]
     for path in args.receipts:
@@ -118,7 +126,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free,code_dense=args.code_dense)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")
