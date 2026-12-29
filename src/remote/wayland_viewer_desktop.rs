@@ -154,6 +154,10 @@ impl Dispatch<wl_callback::WlCallback, BackgroundSync> for State {
 }
 
 impl State {
+    fn input_waiting_after_ack(&self, acknowledged: bool) -> bool {
+        acknowledged && self.desktop.as_deref().is_some_and(Desktop::pending)
+    }
+
     fn waiting_in_background(&self) -> bool {
         !self.closed
             && self.source_change.is_none()
@@ -331,10 +335,16 @@ impl Desktop {
         self.events.push(event);
     }
 
+    fn queue_release_all(&mut self) {
+        if !matches!(self.events.last(), Some(ViewerEvent::ReleaseAll)) {
+            self.push(ViewerEvent::ReleaseAll);
+        }
+    }
+
     fn release(&mut self) {
         self.cancel_viewer_press();
         if !self.keys.is_empty() || !self.buttons.is_empty() {
-            self.push(ViewerEvent::ReleaseAll);
+            self.queue_release_all();
         }
         self.keys.clear();
         self.buttons.clear();
@@ -359,8 +369,8 @@ impl Desktop {
     }
 
     fn invalidate_events(&mut self) {
-        // Input that has not reached the client loop belongs to the old
-        // viewport. Do not allow a queued down to survive loss of its map.
+        // Keep local intent, but never replay input from the previous
+        // viewport or keyboard focus.
         let before = self.events.len();
         self.events.retain(|event| {
             matches!(
@@ -372,11 +382,28 @@ impl Desktop {
             )
         });
         // Removing an unsent up can leave a previously sent down held.
-        if self.events.len() != before
-            && !matches!(self.events.last(), Some(ViewerEvent::ReleaseAll))
-        {
-            self.push(ViewerEvent::ReleaseAll);
+        if self.events.len() != before {
+            self.queue_release_all();
         }
+    }
+
+    fn release_control(&mut self, user: bool) {
+        // Discard the local backlog and fence the sender even if a poll
+        // already took the last up. Managed release discards that poll.
+        if self.pointer_enabled || self.negotiated.is_some() {
+            self.invalidate_events();
+            self.queue_release_all();
+        }
+        self.ungrab(user);
+    }
+
+    fn keyboard_leave(&mut self) {
+        self.focused = false;
+        self.hide_menu();
+        self.release_control(false);
+        self.grab.paused = true;
+        self.local_keys.clear();
+        self.keys_on_enter.clear();
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -706,7 +733,7 @@ impl Desktop {
             MenuAction::Pass => return false,
             MenuAction::Consume => {}
             MenuAction::Release => {
-                self.ungrab(false);
+                self.release_control(false);
                 // Dismissing the chooser is not a new hover entry. Otherwise
                 // the next title update can immediately reacquire the grab.
                 self.grab.paused = true;
@@ -922,12 +949,31 @@ impl Desktop {
     }
 
     fn scroll(&mut self) {
-        let (detents, _) = self.axes.finish();
+        let (mut detents, _) = self.axes.finish();
+        // X11 dismisses the single-source notice on the first wheel press.
+        // A Wayland frame can batch more steps after that press.
+        if self.presented.is_some()
+            && self.position.is_some()
+            && let Some(first) = detents.iter_mut().find(|count| **count != 0)
+            && self.menu.as_mut().is_some_and(DisplayMenu::dismiss_notice)
+        {
+            *first -= first.signum();
+            self.axes = Scroll::default();
+        }
+        let steps = [4, 6]
+            .into_iter()
+            .zip(detents)
+            .filter(|&(_, count)| count != 0)
+            .map(|(base, count)| (base + u8::from(count > 0), count.abs()));
         if self.menu.as_ref().is_some_and(DisplayMenu::owns_pointer) {
+            // Either axis can dismiss the chooser outside its panel. Keep
+            // the entire frame local even if the first step closes it.
             if let Some((x, y)) = self.position {
-                let button = if detents[0] > 0 { 5 } else { 4 };
-                for _ in 0..detents[0].abs() {
-                    self.menu_input(MenuInput::Press(button, x.floor() as i16, y.floor() as i16));
+                let (x, y) = (x.floor() as i16, y.floor() as i16);
+                for (button, count) in steps {
+                    for _ in 0..count {
+                        self.menu_input(MenuInput::Press(button, x, y));
+                    }
                 }
             }
             return;
@@ -939,13 +985,9 @@ impl Desktop {
             self.axes = Scroll::default();
             return;
         };
-        for (axis, count) in detents.into_iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
+        for (button, count) in steps {
             self.push(ViewerEvent::Pointer { x, y });
-            let button = if axis == 0 { 4 } else { 6 } + u8::from(count > 0);
-            for _ in 0..count.abs() {
+            for _ in 0..count {
                 self.push(ViewerEvent::Button {
                     button,
                     pressed: true,
@@ -1015,7 +1057,7 @@ impl Desktop {
             }
             (false, false) if self.grab.requested => {
                 self.hide_menu();
-                self.ungrab(true);
+                self.release_control(true);
             }
             _ => return false,
         }
@@ -1193,12 +1235,7 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
                 d.grab(qh, false);
             }
             kb::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
-                d.focused = false;
-                d.hide_menu();
-                d.ungrab(false);
-                d.grab.paused = true;
-                d.local_keys.clear();
-                d.keys_on_enter.clear();
+                d.keyboard_leave();
             }
             kb::Event::Key {
                 key,
@@ -1364,6 +1401,10 @@ impl Dispatch<Confined, Device> for State {
 }
 
 impl WaylandViewer {
+    pub(in crate::remote) fn input_waiting_after_ack(&self, acknowledged: bool) -> bool {
+        self.state.input_waiting_after_ack(acknowledged)
+    }
+
     pub(in crate::remote) fn observe_follow_redraw(
         &self,
         follow: &mut crate::remote::follow_source_size::FollowSourceSize,
@@ -1565,8 +1606,7 @@ impl WaylandViewer {
             .as_mut()
             .filter(|d| d.grab.requested)
             .ok_or("managed release requires an active desktop grab")?;
-        d.ungrab(true);
-        d.invalidate_events();
+        d.release_control(true);
         events.extend(d.events(false));
         self.desktop_title();
         self.prepare_wait()
@@ -1624,6 +1664,20 @@ impl WaylandViewer {
         };
         d.grab(&self.queue.handle(), false);
         d.update_cursor();
+        self.publish_desktop_title();
+    }
+
+    pub(super) fn publish_desktop_title(&mut self) {
+        if let Some(title) = self.state.changed_desktop_title(&self.base_title) {
+            self.role.toplevel.set_title(title);
+        }
+    }
+}
+
+impl State {
+    pub(super) fn changed_desktop_title(&mut self, label: &str) -> Option<String> {
+        let d = self.desktop.as_mut()?;
+        let switching = self.source_change.is_some();
         let control = match (d.pointer_enabled, d.negotiated.is_some()) {
             (true, true) => "Control",
             (true, false) => "Pointer only · Keyboard disabled",
@@ -1631,15 +1685,22 @@ impl WaylandViewer {
             (false, false) => "View only",
         };
         let mut title = d.identity.clone();
-        if self.base_title != d.identity {
+        if switching {
+            if label.trim().is_empty() {
+                title.push_str(" · Switching source");
+            } else {
+                title.push_str(" · Switching to ");
+                title.push_str(label);
+            }
+        } else if !label.is_empty() && label != d.identity {
             title.push_str(" · ");
-            title.push_str(&self.base_title);
+            title.push_str(label);
         }
         title.push_str(" — ");
         title.push_str(control);
         if d.reconnecting {
             title.push_str(" · Disconnected · Reconnecting");
-        } else if d.presented.is_none() {
+        } else if switching || d.presented.is_none() {
             title.push_str(" · Waiting for frame");
         } else if d.grab.requested {
             if d.grab.ready() {
@@ -1674,12 +1735,15 @@ impl WaylandViewer {
             title.push_str(" · ");
             title.push_str(activity);
         }
-        if d.title.as_ref() != Some(&title) {
-            self.role.toplevel.set_title(title.clone());
-            d.title = Some(title);
+        if d.title.as_ref() == Some(&title) {
+            return None;
         }
+        d.title = Some(title.clone());
+        Some(title)
     }
+}
 
+impl WaylandViewer {
     pub(super) fn cleanup_desktop(&mut self) -> bool {
         if let Some(d) = &mut self.state.desktop {
             d.begin_cleanup();
@@ -1770,6 +1834,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_desktop_title_keeps_the_target_pending_until_presentation() {
+        let mut s = State::new(640, 360);
+        let label = WaylandViewer::clean_source_label("DP-2\n\0");
+        assert_eq!(label, "DP-2");
+        assert_eq!(
+            WaylandViewer::clean_source_label(&"x".repeat(300)).len(),
+            256
+        );
+        s.source_change = Some(super::super::SourceChange {
+            started: Instant::now(),
+            accepted: false,
+        });
+        assert!(s.changed_desktop_title(&label).is_none());
+        s.desktop = Some(Box::new(Desktop {
+            identity: "Office".into(),
+            pointer_enabled: true,
+            clipboard_status: "off".into(),
+            ..Default::default()
+        }));
+        let switching = s.changed_desktop_title(&label).unwrap();
+        assert!(switching.starts_with("Office · Switching to DP-2"));
+        assert!(
+            switching
+                .ends_with("Pointer only · Keyboard disabled · Waiting for frame · Clipboard off")
+        );
+        s.source_change.as_mut().unwrap().accepted = true;
+        assert!(s.changed_desktop_title(&label).is_none());
+        s.desktop.as_mut().unwrap().presented(presented());
+        assert!(s.changed_desktop_title(&label).is_none());
+        s.source_change = None;
+        let shown = s.changed_desktop_title(&label).unwrap();
+        assert!(shown.starts_with("Office · DP-2 — Pointer only · Keyboard disabled"));
+        assert!(!shown.contains("Switching") && !shown.contains("Waiting for frame"));
+        assert!(s.changed_desktop_title(&label).is_none());
+    }
+
+    #[test]
     fn native_desktop_titles_keep_clipboard_scope_alongside_host_restrictions() {
         use crate::remote::clipboard_policy::{label, viewer_notice};
         let mut desktop = Desktop::default();
@@ -1820,6 +1921,31 @@ mod tests {
             presented: false,
             started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn native_desktop_yields_one_frame_only_for_input_waiting_after_ack() {
+        let mut state = State::new(160, 120);
+        assert!(!state.input_waiting_after_ack(true));
+        state.desktop = Some(Box::new(entering_hover()));
+        assert!(!state.input_waiting_after_ack(true));
+        let key = ViewerEvent::Key {
+            keycode: 38,
+            pressed: true,
+        };
+        let d = state.desktop.as_mut().unwrap();
+        d.shortcuts_active();
+        d.push(key);
+        state.scope = Some((1, 1));
+        state.pending = Some(pending(7, state.generation));
+        assert!(state.finish_feedback(7, true).is_ok());
+        assert_eq!(std::mem::take(&mut state.completed), [1]);
+        assert!(state.input_waiting_after_ack(true));
+        let d = state.desktop.as_mut().unwrap();
+        assert_eq!(d.events(false), [key]);
+        // Continuous motion on the next pass must not starve the frame.
+        d.push(ViewerEvent::Pointer { x: 80, y: 60 });
+        assert!(!state.input_waiting_after_ack(false));
     }
 
     #[test]
@@ -2195,6 +2321,60 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_focus_loss_fences_balanced_input_before_and_after_poll() {
+        for polled in [false, true] {
+            let mut d = entering_hover();
+            d.shortcuts_active();
+            d.axes.observe(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value120: 120,
+            });
+            d.scroll();
+            if polled {
+                assert_eq!(d.events(false).len(), 3);
+            }
+            d.keyboard_leave();
+            assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+            assert!(!d.focused && !d.grab.ready() && d.grab.paused);
+        }
+
+        // The down reached the peer and its up is still local.
+        let mut d = Desktop {
+            admitted: true,
+            focused: true,
+            negotiated: Some(KeymapTable::empty()),
+            keys: HashSet::from([38]),
+            ..Default::default()
+        };
+        d.key(38, false);
+        d.keyboard_leave();
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        let mut passive = Desktop::default();
+        passive.keyboard_leave();
+        assert!(!passive.pending());
+    }
+
+    #[test]
+    fn native_desktop_managed_release_fences_an_up_taken_by_poll() {
+        let mut d = entering_hover();
+        d.shortcuts_active();
+        d.negotiated = Some(KeymapTable::empty());
+        d.keys.insert(38);
+        d.key(38, false);
+        assert_eq!(
+            d.events(false),
+            [ViewerEvent::Key {
+                keycode: 38,
+                pressed: false
+            }]
+        );
+        // The client discards the polled events on a managed release.
+        d.release_control(true);
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        assert!(d.grab.user_released && d.grab.paused);
+    }
+
+    #[test]
     fn native_desktop_scroll_does_not_carry_from_the_margin_or_an_unready_grab() {
         let mut d = Desktop {
             pointer_enabled: true,
@@ -2221,6 +2401,87 @@ mod tests {
         assert!(!d.pending());
         half(&mut d);
         assert!(d.pending());
+    }
+
+    #[test]
+    fn native_desktop_single_source_notice_consumes_one_wheel_step() {
+        let mut catalog = crate::remote::display_menu::tests::catalog();
+        catalog.entries.truncate(1);
+        let size = (640, 360);
+        let mut d = Desktop {
+            pointer_enabled: true,
+            position: Some((320., 12.)),
+            presented: Some(Mapping {
+                viewport: size,
+                ..presented()
+            }),
+            menu: Some(DisplayMenu::new(&catalog, size)),
+            ..Default::default()
+        };
+        let wheel = |d: &mut Desktop, axis, value120| {
+            d.axes.observe(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            });
+            d.scroll();
+        };
+        assert!(d.menu_input(MenuInput::Next));
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        wheel(&mut d, ptr::Axis::VerticalScroll, 60);
+        assert!(d.menu.as_ref().unwrap().hide_at.is_some());
+        wheel(&mut d, ptr::Axis::VerticalScroll, 60);
+        assert!(!d.pending());
+        assert!(d.menu.as_ref().unwrap().hide_at.is_none());
+
+        assert!(d.menu_input(MenuInput::Next));
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        wheel(&mut d, ptr::Axis::HorizontalScroll, -240);
+        assert!(d.menu.as_ref().unwrap().hide_at.is_none());
+        // The second notch still sends a motion and a press/release pair.
+        assert_eq!(d.events(false).len(), 3);
+    }
+
+    #[test]
+    fn native_desktop_display_menu_fences_old_scroll_and_consumes_horizontal_exit() {
+        let size = (640, 360);
+        let catalog = crate::remote::display_menu::tests::catalog();
+        let wheel = |d: &mut Desktop, value120| {
+            d.axes.observe(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(ptr::Axis::HorizontalScroll),
+                value120,
+            });
+            d.scroll();
+        };
+        for polled in [false, true] {
+            let mut d = Desktop {
+                admitted: true,
+                pointer_enabled: true,
+                position: Some((580., 180.)),
+                presented: Some(Mapping {
+                    viewport: size,
+                    ..presented()
+                }),
+                menu: Some(DisplayMenu::new(&catalog, size)),
+                ..Default::default()
+            };
+            wheel(&mut d, 120);
+            if polled {
+                assert_eq!(d.events(false).len(), 3);
+            }
+            d.position = Some((320., 2.));
+            assert!(d.menu_input(MenuInput::Motion(320, 2)));
+            assert!(d.menu_input(MenuInput::Press(1, 320, 2)));
+            assert!(d.menu_input(MenuInput::Release(1, 320, 2)));
+            assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+
+            d.position = Some((580., 180.));
+            assert!(d.menu_input(MenuInput::Motion(580, 180)));
+            wheel(&mut d, 60);
+            assert!(d.menu.as_ref().unwrap().is_open());
+            wheel(&mut d, 180);
+            assert!(!d.menu.as_ref().unwrap().is_open());
+            assert!(d.events(false).is_empty());
+        }
     }
 
     #[test]
@@ -2625,6 +2886,18 @@ mod tests {
             let mut release = run(&[37, 96]);
             assert!(release.grab.user_released && release.grab.paused);
             assert_eq!(release.events(false), [ViewerEvent::ReleaseAll]);
+
+            // Local escape also works in pointer-only sessions. There may
+            // be no held modifier in the remote keyboard state.
+            let mut pointer = entering_hover();
+            pointer.escape = KEY_F12;
+            pointer.local_map = release.local_map.take();
+            pointer.shortcuts_active();
+            pointer.push(ViewerEvent::Pointer { x: 30, y: 40 });
+            for code in [37, 133, 96] {
+                pointer.key(code, true);
+            }
+            assert_eq!(pointer.events(false), [ViewerEvent::ReleaseAll]);
             assert_eq!(
                 run(&[37, 50, 96]).events(false),
                 [ViewerEvent::ReleaseAll, ViewerEvent::CycleSource]
@@ -2680,7 +2953,7 @@ mod tests {
         d.key(37, false);
         d.key(38, false);
         assert!(!d.pending());
-        for code in [38, 38, 37, 133, 96] {
+        for code in [38, 38, 37, 133] {
             d.key(code, true);
         }
         assert!(matches!(
@@ -2698,9 +2971,10 @@ mod tests {
                     keycode: 133,
                     pressed: true
                 },
-                ViewerEvent::ReleaseAll,
             ]
         ));
+        d.key(96, true);
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
         assert!(d.grab.user_released);
         for code in [96, 133, 37, 38] {
             d.key(code, false);

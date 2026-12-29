@@ -421,8 +421,9 @@ impl Session {
 
     fn close_invitation(&mut self) -> RemoteResult<()> {
         if let Some((mut window, _)) = self.invitation.take() {
-            window.dismiss_invitation()?;
+            let dismissed = window.dismiss_invitation();
             self.device.as_mut().unwrap().cancel_invite();
+            dismissed?;
         }
         Ok(())
     }
@@ -469,8 +470,11 @@ impl Session {
                     Some(&device.name),
                     false,
                 )?;
-                window.poll(false, PAIR_WINDOW.as_secs(), device.attempts())?;
+                let keep = window.poll(false, PAIR_WINDOW.as_secs(), device.attempts())?;
                 self.invitation = Some((window, now + PAIR_WINDOW));
+                if !keep {
+                    self.close_invitation()?;
+                }
             }
         }
         Ok(())

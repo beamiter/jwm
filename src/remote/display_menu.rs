@@ -198,6 +198,14 @@ impl DisplayMenu {
         self.dirty = true;
     }
 
+    pub(super) fn dismiss_notice(&mut self) -> bool {
+        if self.entries.len() != 1 || !self.visible || self.layout.is_none() {
+            return false;
+        }
+        self.hide();
+        true
+    }
+
     fn focus(&mut self, index: usize, layout: Layout) {
         self.focus = index;
         self.offset = self
@@ -232,8 +240,7 @@ impl DisplayMenu {
             return Action::Pass;
         };
         if self.entries.len() == 1 {
-            if self.visible && matches!(event, Input::Press(..)) {
-                self.hide();
+            if matches!(event, Input::Press(..)) && self.dismiss_notice() {
                 return Action::Consume;
             }
             return Action::Pass;

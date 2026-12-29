@@ -87,7 +87,37 @@ fn capture_type(
     None
 }
 
+// A browser can advertise both a URI list and its plain-text URL. Keep the
+// original offer alive only while deciding whether to request that alias.
+struct CopyOffer(Offer);
+
+impl Drop for CopyOffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+enum BrowserLink {
+    Offered(CopyOffer, String),
+    Verify(Vec<u8>),
+}
+
+fn web_link(bytes: &[u8]) -> Option<&str> {
+    let link = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    let (scheme, rest) = link.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !host.is_empty()
+        && !host.contains('@')
+        && !link.contains('\\')
+        && !link.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then_some(link)
+}
+
 struct ReadCopy {
+    link: Option<BrowserLink>,
     bit: u8,
     mime: String,
     pipe: File,
@@ -102,6 +132,7 @@ impl ReadCopy {
         let pipe = nonblocking(read)?;
         offer.receive(mime.clone(), write.as_fd());
         Ok(Self {
+            link: None,
             bit,
             mime,
             pipe,
@@ -113,6 +144,11 @@ impl ReadCopy {
             bytes: Vec::new(),
             deadline: Instant::now() + PIPE_TIMEOUT,
         })
+    }
+
+    fn allowed(&self, policy: &RuntimeClipboardPolicy) -> bool {
+        // Narrowing files also cancels an alias read that started as a URI list.
+        policy.allows(if self.link.is_some() { 4 | 1 } else { self.bit })
     }
 
     fn finish(mut self) -> Option<CopiedClipboard> {
@@ -143,6 +179,11 @@ impl ReadCopy {
                 } else {
                     String::from_utf8(self.bytes).ok()?
                 };
+                if let Some(BrowserLink::Verify(uri)) = self.link
+                    && web_link(&uri)? != text.trim_end_matches(['\r', '\n'])
+                {
+                    return None;
+                }
                 Some(CopiedClipboard::Text(text))
             }
             _ => None,
@@ -294,7 +335,7 @@ struct State {
     synced: bool,
     started: bool,
     finished: bool,
-    incoming: Option<(Offer, Vec<String>)>,
+    incoming: Option<(CopyOffer, Vec<String>)>,
     reading: Option<ReadCopy>,
     selection: Option<Selection>,
 }
@@ -410,7 +451,7 @@ impl State {
         if self
             .reading
             .as_ref()
-            .is_some_and(|r| !self.policy.allows(r.bit))
+            .is_some_and(|r| !r.allowed(&self.policy))
         {
             self.reading = None;
         }
@@ -418,17 +459,31 @@ impl State {
 
     fn read_copy(&mut self) -> Option<CopiedClipboard> {
         let mut copy = self.reading.take()?;
-        if Instant::now() >= copy.deadline || !self.policy.allows(copy.bit) {
+        if Instant::now() >= copy.deadline || !copy.allowed(&self.policy) {
             return None;
         }
         if copy.progress().ok()? {
+            // A restriction or timeout can race the last bytes on the pipe.
+            if Instant::now() >= copy.deadline || !copy.allowed(&self.policy) {
+                return None;
+            }
+            if let Some(BrowserLink::Offered(offer, mime)) = &copy.link
+                && web_link(&copy.bytes).is_some()
+            {
+                // One same-offer text read, without renewing the deadline.
+                let mut text = ReadCopy::request(&offer.0, 1, mime.clone(), 0).ok()?;
+                text.deadline = copy.deadline;
+                text.link = Some(BrowserLink::Verify(copy.bytes));
+                self.reading = Some(text);
+                return None;
+            }
             return copy.finish();
         }
         self.reading = Some(copy);
         None
     }
 
-    fn selection_changed(&mut self, offer: &Offer, mimes: &[String]) {
+    fn selection_changed(&mut self, offer: CopyOffer, mimes: &[String]) {
         self.reading = None;
         if let Some(s) = &mut self.selection
             && mimes.contains(&s.marker)
@@ -439,8 +494,15 @@ impl State {
         }
         if (self.started || self.profile.capture_existing())
             && let Some((bit, mime)) = capture_type(self.profile, &self.policy, mimes)
+            && let Ok(mut copy) = ReadCopy::request(&offer.0, bit, mime, self.profile.image_bytes)
         {
-            self.reading = ReadCopy::request(offer, bit, mime, self.profile.image_bytes).ok();
+            if bit == 4
+                && copy.mime == URI_LIST_MIME
+                && let Some(text) = preferred_text_mime(mimes)
+            {
+                copy.link = Some(BrowserLink::Offered(offer, text));
+            }
+            self.reading = Some(copy);
         }
     }
 
@@ -515,24 +577,17 @@ impl Dispatch<Device, ()> for State {
     ) {
         match event {
             device::Event::DataOffer { id } => {
-                if let Some((old, _)) = state.incoming.replace((id, Vec::new())) {
-                    old.destroy();
-                }
+                state.incoming = Some((CopyOffer(id), Vec::new()));
             }
             device::Event::Selection { id } => {
                 state.reading = None;
-                if let Some((offer, mimes)) = state.incoming.take() {
-                    if Some(&offer) == id.as_ref() {
-                        state.selection_changed(&offer, &mimes);
-                    }
-                    offer.destroy();
+                if let Some((offer, mimes)) = state.incoming.take()
+                    && Some(&offer.0) == id.as_ref()
+                {
+                    state.selection_changed(offer, &mimes);
                 }
             }
-            device::Event::PrimarySelection { .. } => {
-                if let Some((offer, _)) = state.incoming.take() {
-                    offer.destroy();
-                }
-            }
+            device::Event::PrimarySelection { .. } => state.incoming = None,
             device::Event::Finished => state.finished = true,
             _ => {}
         }
@@ -549,11 +604,11 @@ impl Dispatch<Offer, ()> for State {
     ) {
         if let offer::Event::Offer { mime_type } = event
             && let Some((current, mimes)) = &mut state.incoming
-            && current == offer
+            && &current.0 == offer
         {
             // A secret marker can be last. Discard the entire offer on overflow.
             if mimes.len() == MAX_MIMES || mime_type.len() > 512 {
-                state.incoming.take().unwrap().0.destroy();
+                state.incoming = None;
             } else {
                 mimes.push(mime_type);
             }
@@ -782,10 +837,47 @@ mod tests {
     }
 
     #[test]
+    fn uri_list_fallback_requires_the_same_single_web_link_and_both_permissions() {
+        let uri = b"https://example.invalid/page\r\n";
+        assert_eq!(web_link(uri), Some("https://example.invalid/page"));
+        for invalid in [
+            "file:///local",
+            "https://example.invalid/page\r\nfile:///local",
+            "https://example.invalid/one\nhttps://example.invalid/two",
+            "https://user@example.invalid/page",
+            "https://example.invalid\\page",
+            "https:///page",
+        ] {
+            assert_eq!(web_link(invalid.as_bytes()), None);
+        }
+        let read = |text: &str| ReadCopy {
+            link: Some(BrowserLink::Verify(uri.to_vec())),
+            bit: 1,
+            mime: "text/plain".into(),
+            pipe: pipe2(OFlag::O_CLOEXEC).unwrap().0.into(),
+            limit: MAX_TEXT_BYTES,
+            bytes: text.as_bytes().to_vec(),
+            deadline: Instant::now() + PIPE_TIMEOUT,
+        };
+        let link = "https://example.invalid/page";
+        let policy = RuntimeClipboardPolicy::new(7);
+        assert!(read(link).allowed(&policy));
+        assert_eq!(
+            read(link).finish(),
+            Some(CopiedClipboard::Text(link.into()))
+        );
+        assert_eq!(read("file:///local").finish(), None);
+        assert_eq!(read("https://example.invalid/other").finish(), None);
+        policy.narrow(3).unwrap();
+        assert!(!read(link).allowed(&policy));
+    }
+
+    #[test]
     fn native_desktop_clipboard_pipe_never_truncates_or_waits_for_a_stalled_source() {
         let (read, write) = pipe2(OFlag::O_CLOEXEC).unwrap();
         let mut writer = File::from(write);
         let mut copy = ReadCopy {
+            link: None,
             bit: 1,
             mime: "text/plain".into(),
             pipe: nonblocking(read).unwrap(),

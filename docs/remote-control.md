@@ -113,6 +113,10 @@ removed before streaming. Its replacement Stop button leaves keyboard
 focus with the application. Paste a one-time invitation with **Ctrl+V**
 in the hub using the local clipboard.
 
+When a desktop connection takes a moment, the picker shows **Connecting**
+with the current stage. Press **Esc** or click **Cancel** to stop while
+waiting for the first frame. Fast connections open the viewer directly.
+
 On a scaled output the hub, sharing dialogs and Stop button use the
 surface's preferred scale for text and icons. Controls and pointer events
 stay in logical coordinates. This works at fractional scales with
@@ -128,8 +132,10 @@ the same controls use a 1× buffer.
 - Use `--monitor NAME` or `--region=WIDTHxHEIGHT+X+Y` for a single view.
   With `--share-all-monitors`, press **Ctrl+Super+Shift+F12** to cycle the
   authorized outputs and the combined desktop. To pick a specific display,
-  move to the viewer's top center and click **Displays**. Keyboard input follows the
-  focused application. Cropping the image does not isolate keys or clipboard.
+  move to the viewer's top center and click **Displays**. The native desktop
+  viewer shows **Switching to** and the target name in its title until the
+  new picture is on screen. Keyboard input follows the focused application.
+  Cropping the image does not isolate keys or clipboard.
 - Desktop protocol v8 keeps adjacent monitors together at different scales.
   Update both the compositor and helper on the host. A combined desktop
   uses the pixel extents after rotation for the picture, cursor, input and
@@ -2731,6 +2737,11 @@ With the default all/both settings, whatever you copy on either desktop is what
 you paste on the other:
 
 - **Text** in any application, as UTF-8, up to 256 KiB.
+  With file sharing enabled, a browser can offer both a URI list and plain
+  text for a copied link. The native Wayland clipboard shares the text if
+  both formats contain the same single HTTP or HTTPS link. It skips this
+  fallback for mixed lists, private offers and links with account details
+  in the URL authority.
 - **Images** — a screenshot, an image copied in a browser or an image
   editor — as PNG, up to 32 MiB. JPEG and BMP offers are converted to PNG.
 - **Files and folders** copied in a file manager (Nautilus, Thunar, PCManFM,
@@ -2738,10 +2749,10 @@ you paste on the other:
   `text/uri-list` of local files). Paste them in the other machine's file
   manager. A terminal or editor pastes their paths there instead.
 
-Each side watches CLIPBOARD on **its own X connection and thread**, and the
-copy itself is moved by a separate worker: a selection conversion blocks until
-the current owner answers, reading files can be slow, and neither may delay a
-frame or an input event.
+Each side watches its local clipboard on a separate connection and thread.
+X11 uses CLIPBOARD and native Wayland uses the compositor's data control
+protocol. A separate worker moves the files so clipboard reads can proceed
+without blocking video or input.
 
 #### Drag files between desktops
 

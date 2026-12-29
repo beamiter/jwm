@@ -351,12 +351,8 @@ impl Surface {
             control: event.state.contains(KeyButMask::CONTROL),
         })
     }
-}
-impl Window for Surface {
-    fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>> {
-        let Some(event) = self.raw_event(timeout_ms)? else {
-            return Ok(None);
-        };
+
+    fn translate_event(&mut self, event: XEvent, polling: bool) -> RemoteResult<Option<Event>> {
         Ok(match event {
             XEvent::Expose(e) if e.count == 0 => Some(Event::Redraw),
             XEvent::ClientMessage(e) if e.data.as_data32()[0] == self.wm_delete => {
@@ -365,7 +361,7 @@ impl Window for Surface {
             XEvent::DestroyNotify(_) => Some(Event::Close),
             XEvent::UnmapNotify(_) if self.role == Role::Sharing => Some(Event::Close),
             XEvent::FocusOut(e) if self.role != Role::Sharing => Some(Event::FocusOut {
-                lost: e.mode == NotifyMode::NORMAL && !self.keep_dialog_focus()?,
+                lost: e.mode == NotifyMode::NORMAL && (polling || !self.keep_dialog_focus()?),
             }),
             XEvent::MotionNotify(e) => Some(Event::Motion(e.event_x, e.event_y)),
             XEvent::LeaveNotify(_) => Some(Event::Leave),
@@ -386,6 +382,28 @@ impl Window for Surface {
             XEvent::KeyPress(e) => self.key(e),
             _ => None,
         })
+    }
+}
+
+impl Window for Surface {
+    fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>> {
+        if timeout_ms == Some(0) {
+            // Don't let an ignored native event hide a queued close or Esc.
+            // Never query or reclaim focus in a nonblocking poll.
+            for _ in 0..64 {
+                let Some(event) = self.conn.poll_for_event()? else {
+                    break;
+                };
+                if let Some(event) = self.translate_event(event, true)? {
+                    return Ok(Some(event));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(event) = self.raw_event(timeout_ms)? else {
+            return Ok(None);
+        };
+        self.translate_event(event, false)
     }
     fn focus_click(&self, time: u32) -> RemoteResult<()> {
         self.conn

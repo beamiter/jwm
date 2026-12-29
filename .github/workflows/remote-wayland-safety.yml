@@ -47,13 +47,14 @@ jobs:
       - name: Native viewer damage mapping and upload regressions
         run: |
           set -euo pipefail
-          # Pin the full inventory: damage gained the fragmented-slot coverage test.
+          # Pin the full inventory, including repeated rows across upload chunks.
           for filter in 'remote::wayland_viewer::damage::tests::' 'remote::wayland_viewer::upload_tests::'; do
             case "$filter" in
               *::damage::tests::)
                 names=(
                   every_small_pixel_patch_matches_complete_upload_at_odd_scaling_boundaries
                   unscaled_chunks_and_clipped_patches_preserve_black_bars_and_untouched_bytes
+                  repeated_rows_restart_at_chunk_boundaries_and_preserve_letterboxing
                   sparse_updates_write_only_spans_and_keepalive_writes_nothing
                   alternating_slots_accumulate_updates_while_held_and_unknown_delta_rebuilds
                   fragmented_slot_damage_stays_bounded_and_covers_all_changes

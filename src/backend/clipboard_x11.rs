@@ -1866,8 +1866,11 @@ impl Watcher {
     #[cfg(feature = "remote-x11")]
     fn answer_deferred(&mut self, serve: bool) {
         for request in std::mem::take(&mut self.deferred) {
-            let served =
-                serve && self.serve_target(request.requestor, request.property, request.target);
+            // Fulfil can run before expiry in the same wake, and the
+            // ownership round trip can cross an individual paste's deadline.
+            let served = serve
+                && std::time::Instant::now() < request.deadline
+                && self.serve_target(request.requestor, request.property, request.target);
             self.notify_requestor(
                 request.time,
                 request.requestor,
@@ -5127,6 +5130,57 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn a_fulfil_checks_the_deadline_of_each_waiting_paste() {
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let mut watcher = Watcher::new(Some(x11.name()), CaptureProfile::HISTORY).unwrap();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let requestor = input_only_window(&conn, conn.setup().roots[screen].root);
+        let selection = watcher.atoms.clipboard;
+        let target = watcher.atoms.uri_list;
+        watcher
+            .conn
+            .set_selection_owner(watcher.window, selection, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        watcher.offered = Some(OfferedData::Pending {
+            token: 7,
+            kind: PendingKind::Files,
+        });
+        // One wake can deliver data and expire only the older request.
+        let expired = DeferredRequest {
+            requestor,
+            selection,
+            target,
+            property: intern(&conn, "JWM_EXPIRED").unwrap(),
+            time: x11rb::CURRENT_TIME,
+            deadline: std::time::Instant::now(),
+        };
+        let fresh = DeferredRequest {
+            property: intern(&conn, "JWM_FRESH").unwrap(),
+            deadline: expired.deadline + DEFERRED_REQUEST_TIMEOUT,
+            ..expired
+        };
+        watcher.deferred.extend([expired, fresh]);
+        watcher.fulfil(7, OfferedData::files(&["/test.txt".into()]), None, None);
+        let notify = || {
+            selection_notify_within(&conn, requestor, target, std::time::Duration::from_secs(3))
+                .expect("each paste gets its own reply")
+        };
+        assert_eq!(notify().property, x11rb::NONE);
+        assert_eq!(notify().property, fresh.property);
+        let value = |property| {
+            conn.get_property(true, requestor, property, AtomEnum::ANY, 0, 64)
+                .unwrap()
+                .reply()
+                .unwrap()
+        };
+        assert_eq!(value(expired.property).type_, x11rb::NONE);
+        assert_eq!(value(fresh.property).type_, target);
     }
 
     #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]

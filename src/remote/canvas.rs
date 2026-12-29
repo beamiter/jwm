@@ -282,6 +282,7 @@ pub trait Window {
         Canvas::new(width, height, color, font)
     }
 
+    /// Some(0) polls a bounded batch of native events without waiting.
     fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>>;
     fn draw(&mut self, canvas: &Canvas<'_>) -> RemoteResult<()>;
     fn focus_click(&self, _time: u32) -> RemoteResult<()> {

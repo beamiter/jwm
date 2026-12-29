@@ -4162,6 +4162,7 @@ fn viewer_loop(
         }
 
         apply_pending_cursor(viewer, state, source_epoch)?;
+        let mut acknowledged = false;
         for sequence in viewer.take_presented_sequences()? {
             let timing = pending_presentations
                 .iter_mut()
@@ -4242,6 +4243,7 @@ fn viewer_loop(
                 viewer.wayland_pointer_presented(sequence);
             }
             acknowledge_presentation(writer, sequence, pending_presentations, &state.telemetry)?;
+            acknowledged = true;
             if !source_ready {
                 OUTBOUND_HISTORY.with_borrow_mut(|history| {
                     if let Some(history) = history {
@@ -4440,10 +4442,20 @@ fn viewer_loop(
             switching = false;
             source_ready = true;
         }
+        let mut defer_frame = false;
         if viewer.can_submit_frame() {
             let item = match preparation.as_deref_mut() {
                 Some(worker) => {
                     worker.next_frame(state, source_epoch, requested_source.is_none())?
+                }
+                None if viewer.input_waiting_after_ack(acknowledged) => {
+                    let (frame, deferred) = state
+                        .latest
+                        .lock()
+                        .unwrap()
+                        .take_before_input(source_epoch, presented_scope);
+                    defer_frame = deferred;
+                    frame.map(|frame| (frame, None))
                 }
                 None => take_latest(state, source_epoch).map(|frame| (frame, None)),
             };
@@ -4491,8 +4503,9 @@ fn viewer_loop(
                 {
                     worker.recycle(output);
                 }
-            } else if preparation.as_ref().is_none_or(|worker| !worker.busy())
-                || matches!(viewer, Viewer::X11(x11) if x11.can_refresh_while_preparing())
+            } else if !defer_frame
+                && (preparation.as_ref().is_none_or(|worker| !worker.busy())
+                    || matches!(viewer, Viewer::X11(x11) if x11.can_refresh_while_preparing()))
             {
                 #[cfg(all(feature = "remote-h264", feature = "remote-wayland"))]
                 if let Some(presenter) = native.as_deref_mut()
@@ -4577,7 +4590,8 @@ fn viewer_loop(
             }
         };
         viewer.prepare_wait()?;
-        if viewer.has_pending_events()? {
+        // Still revisit the mailbox if this pump invalidated the input.
+        if viewer.has_pending_events()? || defer_frame {
             continue;
         }
         let mut deadline = next_heartbeat.min(telemetry_reporter.next_deadline());
@@ -5345,6 +5359,24 @@ impl PresentationMailbox {
 
     fn take(&mut self, epoch: u64) -> Option<QueuedFrame> {
         self.take_when(epoch, |_| true)
+    }
+
+    // A completion on every poll could keep desktop input waiting for
+    // the next ACK forever. Yield one pass only for ordinary video in the
+    // displayed scope. Geometry changes must still release old input now.
+    fn take_before_input(
+        &mut self,
+        epoch: u64,
+        displayed: (u64, u64),
+    ) -> (Option<QueuedFrame>, bool) {
+        let mut deferred = false;
+        let frame = self.take_when(epoch, |next| {
+            deferred = next.purpose == FramePurpose::Video
+                && epoch == displayed.0
+                && (next.frame.source_epoch(), next.frame.geometry_epoch()) == displayed;
+            !deferred
+        });
+        (frame, deferred)
     }
 
     fn take_when(
@@ -10404,6 +10436,34 @@ pub(super) mod tests {
             frame: FrameLease::Cpu(decoded_test_frame(sequence)),
             ready_at: Instant::now(),
             decode_elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn input_yield_keeps_only_same_scope_video_in_the_mailbox() {
+        let mut mailbox = PresentationMailbox::default();
+        assert!(!mailbox.take_before_input(1, (1, 1)).1);
+        for (purpose, source, geometry, defer) in [
+            (FramePurpose::Video, 1, 1, true),
+            (FramePurpose::Video, 2, 1, false),
+            (FramePurpose::Video, 1, 2, false),
+            (FramePurpose::VisualRepair, 1, 1, false),
+            (FramePurpose::NativeProof, 1, 1, false),
+        ] {
+            mailbox.latest = Some(QueuedFrame {
+                purpose,
+                frame: FrameLease::Cpu(
+                    decoded_test_frame(9)
+                        .with_source_epoch(source)
+                        .with_geometry_epoch(geometry),
+                ),
+                ready_at: Instant::now(),
+                decode_elapsed: Duration::ZERO,
+            });
+            let (frame, deferred) = mailbox.take_before_input(source, (1, 1));
+            assert_eq!(deferred, defer);
+            assert_eq!(frame.is_none(), defer);
+            assert_eq!(mailbox.take(source).is_some(), defer);
         }
     }
 

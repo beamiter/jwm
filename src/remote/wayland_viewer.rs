@@ -2033,7 +2033,7 @@ impl WaylandViewer {
         self.state.retire_presentation()
     }
 
-    pub(super) fn begin_source_change(&mut self) -> RemoteResult<()> {
+    pub(super) fn begin_source_change(&mut self, label: String) -> RemoteResult<()> {
         if (!self.state.is_view_only_session() && self.state.desktop.is_none())
             || !self.state.configured
             || self.state.source_change.is_some()
@@ -2069,8 +2069,17 @@ impl WaylandViewer {
         {
             self.state.gpu.reset_role();
         }
-        self.base_title = "jwm-remote — switching source".into();
-        self.role = ViewerSurface::create(&self.state, &self.queue.handle(), &self.base_title);
+        self.base_title = if self.state.desktop.is_some() {
+            Self::clean_source_label(&label)
+        } else {
+            "jwm-remote — switching source".into()
+        };
+        let title = self.state.changed_desktop_title(&self.base_title);
+        self.role = ViewerSurface::create(
+            &self.state,
+            &self.queue.handle(),
+            title.as_deref().unwrap_or(&self.base_title),
+        );
         let menu_scale = self
             .state
             .desktop
@@ -2110,14 +2119,21 @@ impl WaylandViewer {
         self.state.check()
     }
     pub(super) fn source_presented(&mut self, _epoch: u64) {
-        self.state.source_change = None;
+        if self.state.source_change.take().is_some() {
+            // Only an acknowledged presentation ends the switch. Publishing a
+            // title must not trigger hover entry or change input ownership.
+            self.publish_desktop_title();
+        }
     }
-    pub(super) fn set_source_label(&mut self, label: String) {
-        let label: String = label
+    fn clean_source_label(label: &str) -> String {
+        label
             .chars()
             .filter(|c| !c.is_control())
-            .take(256)
-            .collect();
+            .take(super::source_wire::MAX_SOURCE_LABEL_LEN)
+            .collect()
+    }
+    pub(super) fn set_source_label(&mut self, label: String) {
+        let label = Self::clean_source_label(&label);
         if label != self.base_title {
             self.base_title = label;
             self.pointer_title_status = None;

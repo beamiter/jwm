@@ -336,6 +336,13 @@ impl Viewer {
             Self::Wayland(v) => v.draw_recyclable(frame),
         }
     }
+    pub(super) fn input_waiting_after_ack(&self, _acknowledged: bool) -> bool {
+        match self {
+            Self::X11(_) => false,
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(v) => v.input_waiting_after_ack(_acknowledged),
+        }
+    }
     pub(super) fn can_submit_frame(&self) -> bool {
         match self {
             Self::X11(v) => v.can_submit_frame(),
@@ -455,7 +462,7 @@ impl Viewer {
         match self {
             Self::X11(v) => v.invalidate_source(label),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(v) => v.begin_source_change(),
+            Self::Wayland(v) => v.begin_source_change(label),
         }
     }
     pub(super) fn confirm_source_change(

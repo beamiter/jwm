@@ -213,12 +213,16 @@ pub fn wait_for<T>(
     Dialog::new(title, Mode::Waiting(message, None))?.run_until(&[], |_| {
         if last_lock_check.elapsed() >= Duration::from_millis(500) {
             if !super::phone::can_return_to_hub() {
-                return Ok(true);
+                return Ok(DialogStep::Stop);
             }
             last_lock_check = Instant::now();
         }
         result = check();
-        Ok(result.is_some())
+        Ok(if result.is_some() {
+            DialogStep::Stop
+        } else {
+            DialogStep::Wait
+        })
     })?;
     Ok(result)
 }
@@ -266,17 +270,19 @@ pub(super) fn wait_for_connection(
     let mut shown = (stage, started.elapsed().as_secs());
     let mut dialog = Dialog::new("Connecting", Mode::Waiting(target, Some(shown)))?;
     let mut last_lock_check = Instant::now();
-    let mut finished = false;
-    dialog.run_until(&[], |dialog| {
+    let answer = dialog.run_until(&[], |dialog| {
         if last_lock_check.elapsed() >= Duration::from_millis(500) {
             if !super::phone::can_return_to_hub() {
-                return Ok(true);
+                return Ok(DialogStep::Stop);
             }
             last_lock_check = Instant::now();
         }
         if drain(&mut stage) {
-            finished = super::phone::can_return_to_hub();
-            return Ok(true);
+            return Ok(if super::phone::can_return_to_hub() {
+                DialogStep::Handoff
+            } else {
+                DialogStep::Stop
+            });
         }
         let now = (stage, started.elapsed().as_secs());
         if shown != now {
@@ -284,9 +290,9 @@ pub(super) fn wait_for_connection(
             dialog.mode = Mode::Waiting(target, Some(shown));
             dialog.draw(&[])?;
         }
-        Ok(false)
+        Ok(DialogStep::Wait)
     })?;
-    Ok(finished)
+    Ok(matches!(answer, Answer::Finished))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -312,8 +318,14 @@ enum Mode<'a> {
     // Has its own non-blocking event loop alongside the phone session.
     Phone,
 }
+enum DialogStep {
+    Wait,
+    Stop,
+    Handoff,
+}
 enum Answer {
     Cancelled,
+    Finished,
     Choice(usize),
     Quality(usize, isize),
     Options(usize),
@@ -374,7 +386,6 @@ impl<'a> Dialog<'a> {
         let (mut width, mut height, mut message_lines) = (0, 0, Vec::new());
         // Keep disk I/O out of the X11 focus handoff and first paint.
         let config = Config::load_from_file(Config::resolve_load_path()).unwrap_or_default();
-        let palette = ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper"));
         let surface = canvas::open(
             crate::wayland_session(),
             title,
@@ -411,6 +422,24 @@ impl<'a> Dialog<'a> {
                 Ok((width, height))
             },
         )?;
+        Ok(Self::from_surface(
+            title,
+            mode,
+            surface,
+            (width, height),
+            message_lines,
+            &config,
+        ))
+    }
+
+    fn from_surface(
+        title: &'a str,
+        mode: Mode<'a>,
+        surface: Box<dyn canvas::Window>,
+        (width, height): (usize, usize),
+        message_lines: Vec<String>,
+        config: &Config,
+    ) -> Self {
         // Reserve the full admitted input so typing never reallocates a secret.
         let mut typed = Zeroizing::new(String::with_capacity(MAX_INPUT));
         if let Mode::Input { initial, .. } = &mode {
@@ -420,7 +449,7 @@ impl<'a> Dialog<'a> {
             Mode::Choose(rows) => (0..rows.len()).collect(),
             _ => Vec::new(),
         };
-        Ok(Self {
+        Self {
             surface,
             width,
             height,
@@ -434,14 +463,14 @@ impl<'a> Dialog<'a> {
             message_lines,
             message_offset: 0,
             font: config.system_ui_font().to_owned(),
-            palette,
+            palette: ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper")),
             quality_error: None,
             shortcuts: Vec::new(),
             pressed: None,
             hover: None,
             hub: None,
             devices: None,
-        })
+        }
     }
 
     fn filter(&mut self) {
@@ -519,24 +548,50 @@ impl<'a> Dialog<'a> {
     }
 
     fn run(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Answer> {
-        self.run_until(qualities, |_| Ok(false))
+        self.run_until(qualities, |_| Ok(DialogStep::Wait))
     }
 
     fn run_until(
         &mut self,
         qualities: &[StreamQuality],
-        mut stop: impl FnMut(&mut Self) -> RemoteResult<bool>,
+        mut step: impl FnMut(&mut Self) -> RemoteResult<DialogStep>,
     ) -> RemoteResult<Answer> {
         self.draw(qualities)?;
+        let mut handoff = None;
         loop {
-            if stop(self)? {
-                return Ok(Answer::Cancelled);
+            if handoff.is_none() {
+                match step(self)? {
+                    DialogStep::Wait => {}
+                    DialogStep::Stop => return Ok(Answer::Cancelled),
+                    // A cancel may already be queued behind a slow stage redraw.
+                    // Reuse normal event handling without repainting or refocusing
+                    // a closing dialog. Bound the work even under constant motion.
+                    DialogStep::Handoff => handoff = Some(64u8),
+                }
             }
-            let Some(event) = self.next_event(qualities)? else {
+            let event = if let Some(left) = &mut handoff {
+                if *left == 0 {
+                    return Ok(Answer::Finished);
+                }
+                *left -= 1;
+                let Some(event) = self.surface.next_event(Some(0))? else {
+                    return Ok(Answer::Finished);
+                };
+                event
+            } else if let Some(event) = self.next_event(qualities)? {
+                event
+            } else {
                 continue;
             };
+            let redraw = |dialog: &mut Self| {
+                if handoff.is_none() {
+                    dialog.draw(qualities)
+                } else {
+                    Ok(())
+                }
+            };
             match event {
-                Event::Redraw => self.draw(qualities)?,
+                Event::Redraw => redraw(self)?,
                 Event::Close => return Ok(Answer::Cancelled),
                 Event::FocusOut { lost: lost_focus } => {
                     // A grab can temporarily take focus, e.g. for the lock
@@ -557,17 +612,17 @@ impl<'a> Dialog<'a> {
                         }
                     }
                     if changed {
-                        self.draw(qualities)?;
+                        redraw(self)?;
                     }
                 }
                 Event::Motion(x, y) => {
                     let hover = self.hit(x, y);
                     if hover != self.hover {
                         self.hover = hover;
-                        self.draw(qualities)?;
+                        redraw(self)?;
                     }
                 }
-                Event::Leave if self.hover.take().is_some() => self.draw(qualities)?,
+                Event::Leave if self.hover.take().is_some() => redraw(self)?,
                 Event::Button {
                     detail: 1,
                     pressed: false,
@@ -581,7 +636,7 @@ impl<'a> Dialog<'a> {
                         {
                             return Ok(answer);
                         }
-                        self.draw(qualities)?;
+                        redraw(self)?;
                     }
                 }
                 Event::Button {
@@ -592,7 +647,7 @@ impl<'a> Dialog<'a> {
                     time,
                 } => {
                     self.pressed = None;
-                    if detail == 1 && self.hub.is_none() {
+                    if detail == 1 && self.hub.is_none() && handoff.is_none() {
                         self.surface.focus_click(time)?;
                     }
                     if matches!(detail, 4 | 5) && self.grouped() {
@@ -609,7 +664,7 @@ impl<'a> Dialog<'a> {
                         1 => self.pressed = self.hit(x, y),
                         _ => continue,
                     }
-                    self.draw(qualities)?;
+                    redraw(self)?;
                 }
                 Event::Key {
                     base,
@@ -630,7 +685,7 @@ impl<'a> Dialog<'a> {
                     {
                         self.typed.clear();
                         self.filter();
-                        self.draw(qualities)?;
+                        redraw(self)?;
                         continue;
                     }
                     if control
@@ -734,7 +789,7 @@ impl<'a> Dialog<'a> {
                         }
                         _ => {}
                     }
-                    self.draw(qualities)?;
+                    redraw(self)?;
                 }
                 _ => {}
             }
@@ -920,6 +975,83 @@ fn pop_secret(value: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_handoff_honours_queued_cancel_without_redrawing_or_waiting() {
+        struct Surface {
+            events: std::vec::IntoIter<Event>,
+            drawn: bool,
+            polls: usize,
+        }
+        impl canvas::Window for Surface {
+            fn next_event(&mut self, timeout: Option<u16>) -> RemoteResult<Option<Event>> {
+                assert_eq!(timeout, Some(0));
+                self.polls += 1;
+                assert!(self.polls <= 64);
+                Ok(self.events.next())
+            }
+            fn draw(&mut self, _: &Canvas<'_>) -> RemoteResult<()> {
+                assert!(!self.drawn, "handoff must not repaint the closing window");
+                self.drawn = true;
+                Ok(())
+            }
+            fn focus_click(&self, _: u32) -> RemoteResult<()> {
+                panic!("handoff must not take focus back");
+            }
+            fn focus_invitation(&mut self) -> RemoteResult<()> {
+                unreachable!()
+            }
+            fn status_strip(&mut self, _: (usize, usize)) -> RemoteResult<()> {
+                unreachable!()
+            }
+            fn dismiss(&mut self) -> RemoteResult<()> {
+                unreachable!()
+            }
+        }
+        let finish = |events: Vec<Event>| {
+            let mut dialog = Dialog::from_surface(
+                "Connecting",
+                Mode::Waiting("Office", Some((ClientStage::FirstFrame, 1))),
+                Box::new(Surface {
+                    events: events.into_iter(),
+                    drawn: false,
+                    polls: 0,
+                }),
+                (520, 280),
+                vec!["Office".into()],
+                &Config::default(),
+            );
+            dialog.run_until(&[], |_| Ok(DialogStep::Handoff)).unwrap()
+        };
+        let escape = Event::Key {
+            base: 0xff1b,
+            symbol: 0xff1b,
+            control: false,
+            shift: false,
+        };
+        let click = |pressed, x| Event::Button {
+            detail: 1,
+            pressed,
+            x,
+            y: 240,
+            time: 1,
+        };
+        let (down, up) = (click(true, 45), click(false, 45));
+        for queued in [
+            vec![Event::Motion(10, 20), escape],
+            vec![Event::Redraw, Event::Close],
+            vec![down, up],
+        ] {
+            assert!(matches!(finish(queued), Answer::Cancelled));
+        }
+        for queued in [
+            vec![down, Event::FocusOut { lost: true }, up],
+            vec![down, click(false, 1)],
+            vec![Event::Motion(10, 20); 128],
+        ] {
+            assert!(matches!(finish(queued), Answer::Finished));
+        }
+    }
 
     #[test]
     fn wrapped_instructions_preserve_unicode_and_unbroken_names() {

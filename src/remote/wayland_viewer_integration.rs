@@ -906,30 +906,28 @@ fn actual_wayland_viewer_rapid_read_only_resize_retires_feedback_and_storage_sep
     peer.stop(&mut server);
 }
 
-/// Production authenticated TCP client, decoder and native viewer. The scripted
-/// peer uses production authentication/encoding; only display completion timing
-/// belongs to the explicitly test-owned compositor, not a claimed KMS device.
-#[test]
-fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
+struct ViewerTcpFixture {
+    _directory: SocketDirectory,
+    native_listener: std::os::unix::net::UnixListener,
+    options: crate::remote::client::ClientOptions,
+    host: thread::JoinHandle<()>,
+    observed: mpsc::Receiver<(crate::remote::protocol::MessageKind, Vec<u8>)>,
+}
+
+struct SocketDirectory(std::path::PathBuf);
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn viewer_tcp_fixture(cancel_after_decode: bool) -> ViewerTcpFixture {
     use super::*;
     use crate::remote::{
-        engine::{RemoteSession, SessionCommand, SessionState},
         source_wire::{SourceRequest, encode_source_changed},
         tile::{TileEncodeRequest, TileEncoder},
     };
     use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
-    struct SocketDirectory(std::path::PathBuf);
-    impl Drop for SocketDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let Some(mut gl) = HeadlessSmithayGles::new() else {
-        return;
-    };
-    let mut server = Server::new();
-    register_test_presentation(&mut server);
-    server.state.image_capture_pending = Some(init_image_copy_capture(&server.display.handle()));
     let path = std::env::temp_dir().join(format!("jwm-viewer-{:016x}", rand::random::<u64>()));
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -1011,6 +1009,16 @@ fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
             )
             .unwrap();
         peer.writer.flush().unwrap();
+        if cancel_after_decode {
+            // Cancelling before admission closes the stream without giving
+            // the host any frame credit or starting input.
+            let stream = peer.reader.get_mut();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            return;
+        }
         let previous_payload = payload;
         loop {
             let (kind, payload) = peer.reader.read_message().unwrap();
@@ -1076,6 +1084,96 @@ fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
         }
     });
     let options = readonly_options(address, key, Some(path.to_str().unwrap().into()));
+    ViewerTcpFixture {
+        _directory: directory,
+        native_listener,
+        options,
+        host,
+        observed,
+    }
+}
+
+#[test]
+fn actual_wayland_desktop_cancel_after_first_decode_never_submits() {
+    use crate::remote::{
+        client::{run_client_with_progress, with_frame_purpose_observer},
+        messages::FrameCodec,
+        source_wire::FramePurpose,
+        usability::ClientStage,
+        viewer_backend::ViewerBackend,
+    };
+    let mut server = Server::new();
+    register_test_presentation(&mut server);
+    let ViewerTcpFixture {
+        _directory,
+        native_listener,
+        mut options,
+        host,
+        ..
+    } = viewer_tcp_fixture(true);
+    options.viewer_backend = ViewerBackend::WaylandDesktop;
+    let viewer = thread::spawn(move || {
+        let decoded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        with_frame_purpose_observer(Arc::clone(&decoded), || {
+            run_client_with_progress(options, 0, FrameCodec::JpegTiles.into(), move |updates| {
+                // Wait for the actual handoff, not just the first-frame status.
+                assert_eq!(updates.into_iter().last(), Some(ClientStage::FirstFrame));
+                assert_eq!(*decoded.lock().unwrap(), [(71, FramePurpose::Video)]);
+                Ok(false)
+            })
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !viewer.is_finished() {
+        if let Ok((native, _)) = native_listener.accept() {
+            server
+                .display
+                .handle()
+                .insert_client(native, Arc::new(JwmClientState::default()))
+                .unwrap();
+        }
+        server.roundtrip();
+        for top in server.state.toplevels.values() {
+            if !top.is_initial_configure_sent() {
+                top.with_pending_state(|s| s.size = Some((800, 600).into()));
+                top.send_configure();
+            }
+            assert!(take_feedback(top.wl_surface()).is_empty());
+            assert!(
+                !with_renderer_surface_state(top.wl_surface(), |s| s.buffer().is_some())
+                    .unwrap_or(false)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "viewer did not cancel at handoff"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!viewer.join().unwrap().unwrap());
+    host.join().unwrap();
+}
+
+/// Production authenticated TCP client, decoder and native viewer. The scripted
+/// peer uses production authentication/encoding; only display completion timing
+/// belongs to the explicitly test-owned compositor, not a claimed KMS device.
+#[test]
+fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
+    use super::*;
+    use crate::remote::engine::{RemoteSession, SessionCommand, SessionState};
+    let Some(mut gl) = HeadlessSmithayGles::new() else {
+        return;
+    };
+    let mut server = Server::new();
+    register_test_presentation(&mut server);
+    server.state.image_capture_pending = Some(init_image_copy_capture(&server.display.handle()));
+    let ViewerTcpFixture {
+        _directory,
+        native_listener,
+        options,
+        host,
+        observed,
+    } = viewer_tcp_fixture(false);
     let viewer =
         RemoteSession::connect(options, crate::remote::messages::FrameCodec::JpegTiles, 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

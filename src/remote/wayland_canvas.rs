@@ -131,6 +131,7 @@ impl CanvasBuffers {
 }
 
 struct Panel {
+    cancel_only: bool,
     surface: wl_surface::WlSurface,
     role: ZwlrLayerSurfaceV1,
     sizing: Option<(WpFractionalScaleV1, WpViewport)>,
@@ -173,6 +174,40 @@ impl State {
             return;
         }
         self.events.push_back(event);
+    }
+
+    // Only the waiting panel has a single Cancel action. An Esc or a
+    // completed click before wl_keyboard.leave must still reach the picker.
+    // A press may already be held there. Keep hit testing in the picker.
+    fn retain_waiting_cancel(&mut self) {
+        let mut prior_press = true;
+        let mut down = None;
+        for event in std::mem::take(&mut self.events) {
+            match event {
+                Event::Key { symbol, .. } if symbol == xkb::keysyms::KEY_Escape => {
+                    self.emit(event);
+                    break;
+                }
+                Event::Button {
+                    detail: 1, pressed, ..
+                } => {
+                    if pressed {
+                        down = Some(event);
+                        continue;
+                    }
+                    if let Some(press) = down {
+                        self.emit(press);
+                    }
+                    if down.is_some() || prior_press {
+                        self.emit(event);
+                    }
+                }
+                Event::Redraw | Event::Motion(..) | Event::Leave => continue,
+                _ => {}
+            }
+            prior_press = false;
+            down = None;
+        }
     }
 
     fn scroll_event(&mut self, event: ptr::Event) {
@@ -348,6 +383,7 @@ impl Surface {
             });
         surface.commit();
         s.panel = Some(Panel {
+            cancel_only: self.role == Role::Waiting,
             surface,
             role,
             sizing,
@@ -441,7 +477,8 @@ impl Window for Surface {
 
     fn next_event(&mut self, timeout_ms: Option<u16>) -> RemoteResult<Option<Event>> {
         let now = Instant::now();
-        let timeout = timeout_ms.map(|ms| now + Duration::from_millis(u64::from(ms.max(1))));
+        let timeout = timeout_ms.map(|ms| now + Duration::from_millis(u64::from(ms)));
+        let mut polls = 2;
         loop {
             if self.state.closed {
                 return Ok(Some(Event::Close));
@@ -450,6 +487,17 @@ impl Window for Surface {
                 return Ok(Some(event));
             }
             let now = Instant::now();
+            if timeout_ms == Some(0) {
+                // Pending callbacks may consume a pump before we reach the
+                // socket. Bound both passes and don't synthesize key repeats.
+                if polls == 0
+                    || !pump_wayland(&self.conn, &mut self.queue, &mut self.state, now, None)?
+                {
+                    return Ok(None);
+                }
+                polls -= 1;
+                continue;
+            }
             if let Some((key, at)) = self.state.repeat
                 && at <= now
             {
@@ -757,7 +805,11 @@ impl Dispatch<kb::WlKeyboard, ()> for State {
             {
                 s.focused = false;
                 s.repeat = None;
-                s.events.clear();
+                if s.panel.as_ref().is_some_and(|panel| panel.cancel_only) {
+                    s.retain_waiting_cancel();
+                } else {
+                    s.events.clear();
+                }
                 s.emit(Event::FocusOut { lost: true });
             }
             kb::Event::Modifiers {
@@ -850,6 +902,36 @@ mod tests {
     use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
     #[cfg(feature = "backend-wayland-udev")]
     use smithay::reexports::wayland_server::Client;
+
+    #[test]
+    fn waiting_cancel_cannot_join_a_click_across_intervening_input() {
+        let mut state = State::default();
+        let button = |pressed| Event::Button {
+            detail: 1,
+            pressed,
+            x: 41,
+            y: 24,
+            time: 1,
+        };
+        let down = button(true);
+        let up = button(false);
+        let enter = Event::Key {
+            base: xkb::keysyms::KEY_Return,
+            symbol: xkb::keysyms::KEY_Return,
+            shift: false,
+            control: false,
+        };
+        for interrupted in [enter, Event::FocusOut { lost: true }] {
+            state.events.extend([down, interrupted, up]);
+            state.retain_waiting_cancel();
+            assert!(state.events.is_empty());
+        }
+        // The picker already consumed the press. Motion alone does not
+        // invalidate it. A separate, unfinished press must be discarded.
+        state.events.extend([Event::Motion(41, 24), up, down]);
+        state.retain_waiting_cancel();
+        assert_eq!(state.events, [up]);
+    }
 
     #[test]
     fn stop_strip_faces_away_from_the_prompt_and_fits_compact_outputs() {
@@ -999,9 +1081,11 @@ mod tests {
     #[cfg(feature = "backend-wayland-udev")]
     #[test]
     fn dialog_dispatches_pending_input_before_an_overdue_repeat() {
-        use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState;
+        use smithay::reexports::wayland_server::protocol::{
+            wl_keyboard::KeyState, wl_pointer::ButtonState,
+        };
 
-        let (mut server, client, mut dialog) = wire_dialog(Role::Dialog);
+        let (mut server, client, mut dialog) = wire_dialog(Role::Waiting);
         let seat = &server.state.seat;
         let keyboard = seat
             .get_keyboard()
@@ -1073,6 +1157,9 @@ mod tests {
         server.roundtrip();
         assert_eq!(dialog.next_event(Some(500)).unwrap(), down);
         dialog.state.repeat.as_mut().unwrap().1 = Instant::now();
+        // A connection handoff only considers real input, even with an
+        // overdue repeat. It must still service a readable socket.
+        assert_eq!(dialog.next_event(Some(0)).unwrap(), None);
         keyboard.leave(9, layer.wl_surface());
         server.roundtrip();
         assert_eq!(
@@ -1080,6 +1167,41 @@ mod tests {
             Some(Event::FocusOut { lost: true })
         );
         assert!(dialog.state.repeat.is_none());
+
+        keyboard.enter(10, layer.wl_surface(), Vec::new());
+        keyboard.key(11, 11, 28, KeyState::Pressed); // Return must not survive leave.
+        keyboard.key(12, 12, 28, KeyState::Released);
+        keyboard.key(13, 13, 1, KeyState::Pressed); // Escape
+        keyboard.key(14, 14, 1, KeyState::Released);
+        keyboard.leave(15, layer.wl_surface());
+        server.roundtrip();
+        assert!(matches!(
+            dialog.next_event(Some(0)).unwrap(),
+            Some(Event::Key {
+                symbol: xkb::keysyms::KEY_Escape,
+                ..
+            })
+        ));
+        assert_eq!(
+            dialog.next_event(Some(0)).unwrap(),
+            Some(Event::FocusOut { lost: true })
+        );
+
+        keyboard.enter(16, layer.wl_surface(), Vec::new());
+        pointer.button(17, 17, 272, ButtonState::Pressed);
+        pointer.button(18, 18, 272, ButtonState::Released);
+        keyboard.leave(19, layer.wl_surface());
+        server.roundtrip();
+        for expected in [true, false] {
+            assert!(matches!(
+                dialog.next_event(Some(0)).unwrap(),
+                Some(Event::Button { detail: 1, pressed, .. }) if pressed == expected
+            ));
+        }
+        assert_eq!(
+            dialog.next_event(Some(0)).unwrap(),
+            Some(Event::FocusOut { lost: true })
+        );
     }
 
     #[test]
