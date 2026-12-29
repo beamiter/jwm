@@ -70,6 +70,9 @@ impl Process {
     pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().unwrap()).into_owned()
     }
+    pub(super) fn listener_address(&self) -> Option<std::net::SocketAddr> {
+        announced_listener(&self.text())
+    }
     pub(super) fn exited(&mut self) -> bool {
         if self.status.is_none() {
             self.status = self.child.try_wait().unwrap();
@@ -77,6 +80,26 @@ impl Process {
         self.status.is_some()
     }
 }
+// The stderr reader may stop between formatting arguments or even in
+// the middle of a valid port. Wait for the line terminator before parsing.
+fn announced_listener(log: &str) -> Option<std::net::SocketAddr> {
+    let (_, tail) = log.split_once("listening on ")?;
+    let (address, _) = tail.split_once('\n')?;
+    address.trim().parse().ok()
+}
+
+#[test]
+fn listener_requires_the_entire_announced_port() {
+    let line = "jwm-remote: listening on 127.0.0.1:45321\n";
+    for i in 0..line.len() {
+        assert_eq!(announced_listener(&line[..i]), None);
+    }
+    assert_eq!(
+        announced_listener(line),
+        Some("127.0.0.1:45321".parse().unwrap())
+    );
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
@@ -371,18 +394,12 @@ impl CliFixture {
         }
     }
     fn viewer_command(&mut self, gl: &mut HeadlessSmithayGles, subcommand: &str) -> ProcessCommand {
+        let mut listener = None;
         self.wait(gl, "actual host listener announcement", |s| {
-            s.host.text().contains("listening on ")
+            listener = s.host.listener_address();
+            listener.is_some()
         });
-        let text = self.host.text();
-        let address = text
-            .split("listening on ")
-            .nth(1)
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap();
-        let address: std::net::SocketAddr = address.parse().unwrap();
+        let address = listener.unwrap();
         assert!(address.ip().is_loopback());
         let (width, height) = self.viewer_initial_size;
         let mut command = cli(&self.binary, &self.directory.0);
@@ -653,7 +670,6 @@ impl CliFixture {
         crate::backend::wayland_udev::backend::refresh_viewer_handoff_pointer_input(
             &mut self.local.state,
         );
-        let surface = self.surface.clone().expect("real CLI viewer toplevel");
         let location = location.into();
         self.local.state.pointer_location = location;
         let focus = self
@@ -661,10 +677,13 @@ impl CliFixture {
             .state
             .surface_under(location)
             .map(|(_, hit, origin)| (hit, origin));
+        // The expiry test also sends outside motion after the viewer has
+        // exited. Only an inside hit requires a still-mapped toplevel.
         if inside {
+            let surface = self.surface.as_ref().expect("real CLI viewer toplevel");
             assert_eq!(
                 focus.as_ref().map(|(hit, _)| hit),
-                Some(&surface),
+                Some(surface),
                 "actual mapped viewer must win compositor scene hit-testing"
             );
         }

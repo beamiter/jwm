@@ -188,19 +188,12 @@ impl ApplicationSession {
             .write_all(b"1\n")
             .unwrap();
         session.host = Some(host);
+        let mut listener = None;
         session.wait(gl, "host publishes its authenticated TCP listener", |s| {
-            s.host.as_ref().unwrap().text().contains("listening on ")
+            listener = s.host.as_ref().unwrap().listener_address();
+            listener.is_some()
         });
-        let log = session.host.as_ref().unwrap().text();
-        let address: std::net::SocketAddr = log
-            .split("listening on ")
-            .nth(1)
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
+        let address = listener.unwrap();
         assert!(address.ip().is_loopback());
         let mut viewer_command = cli(&binary, &session.directory.0);
         viewer_command
