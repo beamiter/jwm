@@ -812,7 +812,7 @@ impl AgentEntry {
             {
                 let pane = one_line(&self.pane_id);
                 if pane.chars().nth(10).is_some() {
-                    format!("…{}", grapheme_tail(&pane, 8))
+                    format!("…{}", grapheme_tail(&pane, 8)).into()
                 } else {
                     pane
                 }
@@ -1576,32 +1576,48 @@ pub(super) fn window_row_text(
 /// selection highlight — so a title with a newline in it would put the
 /// highlight on a different row than the one Enter activates. The
 /// notifications module collapses control characters for the same reason.
-fn one_line(text: &str) -> String {
-    text.chars()
-        .filter(|&ch| !directional_control(ch))
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = text.trim();
+    let line_break = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+    // Most row labels can go straight into the final row. Only copy a
+    // field when its contents change, including after a live title update.
+    let first = if text.is_ascii() {
+        text.as_bytes().iter().position(u8::is_ascii_control)
+    } else {
+        text.find(|ch| directional_control(ch) || line_break(ch))
+    };
+    let Some(first) = first else {
+        return text.into();
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first]);
+    for ch in text[first..].chars().filter(|&ch| !directional_control(ch)) {
+        let ch = if line_break(ch) { ' ' } else { ch };
+        if !out.is_empty() || !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out.into()
 }
 
-fn ellipsize(text: &str, limit: usize) -> String {
+fn ellipsize(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     if limit == 0 {
-        return String::new();
+        return "".into();
+    }
+    if text.len() <= limit {
+        return text.into();
     }
     let Some((end, _)) = text.char_indices().nth(limit) else {
-        return text.to_string();
+        return text.into();
     };
-    let mut out = text[..end].to_owned();
+    // Replacing a single ASCII character with the ellipsis needs two
+    // more bytes. Reserve them before copying the prefix.
+    let mut out = String::with_capacity(end + 2);
+    out.push_str(&text[..end]);
     pop_grapheme(&mut out);
     out.push('\u{2026}');
-    out
+    out.into()
 }
 
 // -------------------------------------------------------------------------
@@ -3838,6 +3854,20 @@ mod tests {
         ] {
             assert_eq!(window_heading(title, 48), title);
         }
+    }
+
+    #[test]
+    fn clean_row_fields_borrow_and_controls_never_expose_outer_whitespace() {
+        use std::borrow::Cow;
+        assert!(matches!(one_line("  系统 🪟  "), Cow::Borrowed("系统 🪟")));
+        assert!(matches!(ellipsize("系统 🪟", 4), Cow::Borrowed("系统 🪟")));
+        assert!(matches!(ellipsize("Session", 8), Cow::Borrowed("Session")));
+        assert_eq!(ellipsize("hello", 0), "");
+        let original = "\u{2067} \0\n开\u{202e}始\u{2029}测试\t \u{2069}";
+        assert_eq!(one_line(original), "开始 测试");
+        assert_eq!(one_line("\u{2066}\t\u{2069}"), "");
+        assert_eq!(one_line("x\t\u{2028}\u{0080}y"), "x   y");
+        assert_eq!(one_line("\0 name\x7finfo\0"), "name info");
     }
 
     #[test]
