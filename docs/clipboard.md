@@ -129,6 +129,7 @@ Mark one or more texts, press **F6** and then **Enter**. Each copy becomes
 a string in a compact JSON array, in mark order. For example, marking
 `He said "hi"`, `東京` and `42` produces `["He said \"hi\"","東京","42"]`.
 Even one marked entry produces an array. Filtered-out marks stay included.
+To find the result again, open the picker and type [`is:array`](#find-json-copies).
 
 The preview shortens long entries and hides web link paths and queries.
 The copied array contains the full originals. Decoding it restores spaces,
@@ -343,6 +344,9 @@ Combine any of these fields with a phrase. Every field must match.
 | `type:color` | `类型：颜色` | A standalone HEX, RGB(A) or HSL(A) value with a [color preview](#copy-a-color-in-another-format) |
 | `is:multiline` | `状态：多行` | Copies with two or more lines, as counted in the row label |
 | `is:duplicates` | `状态：重复行` | Text eligible for [Unique lines](#join-lines-or-remove-shared-indentation) |
+| `is:json` | `状态：JSON` | [One complete JSON array or object](#find-json-copies) |
+| `is:array` | `状态：数组` | A JSON array, including copies made with **F6** |
+| `is:object` | `状态：对象` | A JSON object |
 
 Use `type:link guide` to find a copied web address or `状态：多行 项目`
 to find a passage containing 项目. Link matching checks the text locally.
@@ -379,6 +383,21 @@ words `is:pinned` themselves, use `literal:is:pinned` or `原文：is:pinned`.
 If a pin change or removal takes the highlighted copy out of the results,
 choose another row with the arrows or edit the query. Until then, Enter,
 Delete and Ctrl+P leave the remaining copies alone.
+
+### Find JSON copies
+
+Try `is:array text:東京` to find a [combined copy](#copy-a-json-array)
+containing 東京, or `is:object age:<1h` to find objects copied in the
+last hour. Use `type:text -is:json` to leave out arrays and objects.
+These filters use the outermost value. For example, `[{"id":1}]` matches
+`is:array` and `is:json`, while `{"ids":[1]}` matches `is:object` and `is:json`.
+
+JWM checks the syntax of the entire copy locally. Spaces, tabs and line
+breaks may surround the value. Plain numbers, booleans, strings, `null`,
+trailing commas and extra content after the value do not match.
+The check does not enforce a schema, unique keys or Unicode surrogate
+pairing. Text searches still use the original spelling, including escape
+sequences. Copying keeps the original formatting.
 
 ### Find copies by age
 

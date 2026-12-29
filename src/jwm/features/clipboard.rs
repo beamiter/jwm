@@ -773,6 +773,26 @@ pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
     matches_normalized_query(entry, &needle)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum JsonKind {
+    Array,
+    Object,
+}
+
+impl JsonKind {
+    fn parse(text: &str) -> Option<Self> {
+        let kind = match text.trim_ascii().as_bytes() {
+            [b'[', .., b']'] => Self::Array,
+            [b'{', .., b'}'] => Self::Object,
+            _ => return None,
+        };
+        // Validate the entire original, including JSON's whitespace rules.
+        // Skipping values avoids allocating decoded strings or a value tree.
+        serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+        Some(kind)
+    }
+}
+
 // Check cheap metadata before fields that can inspect the entire payload.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ClipboardField {
@@ -787,6 +807,7 @@ enum ClipboardField {
     Host(link::HostFilter),
     Cleanable,
     Multiline,
+    Json(Option<JsonKind>),
     Duplicates,
     Text(String, Option<String>),
 }
@@ -812,6 +833,9 @@ impl ClipboardCondition {
             ("is" | "状态", "unpinned" | "未置顶") => Pinned(false),
             ("is" | "状态", "marked" | "已标记") => ClipboardField::Marked(true),
             ("is" | "状态", "unmarked" | "未标记") => ClipboardField::Marked(false),
+            ("is" | "状态", "json" | "ｊｓｏｎ") => ClipboardField::Json(None),
+            ("is" | "状态", "array" | "数组") => ClipboardField::Json(Some(JsonKind::Array)),
+            ("is" | "状态", "object" | "对象") => ClipboardField::Json(Some(JsonKind::Object)),
             ("is" | "状态", "duplicates" | "重复行") => ClipboardField::Duplicates,
             ("is" | "状态", "cleanable" | "可清理") => ClipboardField::Cleanable,
             // A partial state filter must not arm an unrelated row, even
@@ -822,6 +846,12 @@ impl ClipboardCondition {
                     "unmarked",
                     "已标记",
                     "未标记",
+                    "json",
+                    "ｊｓｏｎ",
+                    "array",
+                    "数组",
+                    "object",
+                    "对象",
                     "duplicates",
                     "重复行",
                     "cleanable",
@@ -891,6 +921,14 @@ impl ClipboardCondition {
             }
             ClipboardField::Cleanable => copy.link_info().is_some_and(link::Link::cleanable),
             ClipboardField::Multiline => copy.is_multiline(),
+            ClipboardField::Json(expected) => match &copy.payload {
+                ClipboardEntry::Text { text, .. } => copy
+                    .search
+                    .json
+                    .get_or_init(|| JsonKind::parse(text))
+                    .is_some_and(|kind| expected.is_none_or(|wanted| kind == wanted)),
+                ClipboardEntry::Png { .. } => false,
+            },
             ClipboardField::Duplicates => copy.text_actions().is_some_and(|preview| {
                 matches!(preview.actions[2], Some((ClipboardAction::UniqueLines, _)))
             }),
@@ -950,6 +988,7 @@ impl ClipboardQuery {
                 | ClipboardField::Age(_)
                 | ClipboardField::Measure(..)
                 | ClipboardField::Duplicates
+                | ClipboardField::Json(_)
                 | ClipboardField::Host(_)
                 | ClipboardField::Cleanable
                 | ClipboardField::Text(..)
@@ -972,8 +1011,7 @@ impl ClipboardQuery {
         query: &str,
         select: impl FnOnce(ClipboardScope) -> ClipboardScope,
     ) -> Result<String, &'static str> {
-        let (current, phrase) =
-            Self::scope(query).ok_or("Custom search. Ctrl+U clears it before cycling filters.")?;
+        let (current, phrase) = Self::scope(query).ok_or("Custom search · Ctrl+U to clear")?;
         let target = select(current);
         if current == target {
             // Preserve the spelling and separator of a hand-typed field.
@@ -1273,6 +1311,7 @@ fn prefix_hit(text: &str, needle: &str) -> Option<usize> {
 /// 12.5 MiB of text. Never retain a folded copy or a previous query.
 #[derive(Debug, Default)]
 struct SearchFacts {
+    json: OnceLock<Option<JsonKind>>,
     link: OnceLock<Option<link::Link>>,
     lines: OnceLock<usize>,
     chars: OnceLock<usize>,
@@ -2610,6 +2649,91 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_json_requires_one_complete_array_or_object() {
+        for (text, kind) in [
+            (" \r\n[\t]\n", JsonKind::Array),
+            (
+                r#"["a\"b","上海",{"x":[-1.5e+2,true,null]}]"#,
+                JsonKind::Array,
+            ),
+            ("{}", JsonKind::Object),
+            (r#"{"\u006b":[false,{"id":1}]}"#, JsonKind::Object),
+        ] {
+            assert_eq!(JsonKind::parse(text), Some(kind));
+        }
+        for invalid in [
+            "42",
+            "true",
+            "null",
+            r#""[]""#,
+            "prefix []",
+            "[1] [2]",
+            "[{}] suffix",
+            "[1,]",
+            "[01]",
+            "[NaN]",
+            "[1e]",
+            "[/*hi*/]",
+            "{unquoted:1}",
+            r#"{"x":true,}"#,
+            r#"["\q"]"#,
+            r#"{"\u12xy":0}"#,
+            "[\"raw\ntab\t\"]",
+            "\u{a0}[]",
+            "{}\u{b}",
+        ] {
+            assert_eq!(JsonKind::parse(invalid), None, "{invalid:?}");
+        }
+        let large = format!(r#"["{}"]"#, "x".repeat(MAX_TEXT_BYTES - 4));
+        assert_eq!(JsonKind::parse(&large), Some(JsonKind::Array));
+    }
+
+    #[test]
+    fn clipboard_json_filters_share_lazy_results_and_follow_the_original_order() {
+        let mut history = ClipboardHistory::new();
+        let array = r#"["Paris","東京","42"]"#;
+        for text in [
+            array,
+            "{\n\"city\":\"Paris\"\n}",
+            "[1,]",
+            "is:json is:array is:object",
+        ] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.record_png(&sample_png(20, 10, 0), 1));
+        assert!(history.toggle_pin(4).unwrap());
+        let indices = |query: &str| history.picker_rows(query).map(|r| r.0).collect::<Vec<_>>();
+        assert_eq!(indices("type:text"), [4, 1, 2, 3]);
+        assert!(indices("is:json pos:1").is_empty());
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|copy| copy.search.json.get().is_none())
+        );
+        for query in ["IS:JSON", "状态：ＪＳＯＮ", "type:text is:json text:paris"] {
+            assert_eq!(indices(query), [4, 3], "{query}");
+            assert_eq!(ClipboardQuery::scope(query), None);
+        }
+        assert_eq!(indices("状态：数组 is:pinned"), [4]);
+        assert_eq!(indices("is:array 東京"), [4]);
+        assert_eq!(indices("is:json －状态：数组"), [3]);
+        assert_eq!(indices("状态：对象 is:multiline"), [3]);
+        assert_eq!(indices("is:object -is:array"), [3]);
+        assert_eq!(indices("-is:json"), [0, 1, 2]);
+        assert_eq!(indices("type:text -is:json"), [1, 2]);
+        assert!(indices("is:array is:object").is_empty());
+        assert_eq!(indices("literal:is:json"), [1]);
+        assert_eq!(history.entries[2].search.json.get(), Some(&None));
+        assert!(history.record(array, 2));
+        assert_eq!(
+            history.entries[0].search.json.get(),
+            Some(&Some(JsonKind::Array))
+        );
+        assert_eq!(history.picker_rows("is:array").next().unwrap().0, 0);
+    }
+
+    #[test]
     fn clipboard_duplicates_follow_cached_unique_lines_eligibility() {
         let mut history = ClipboardHistory::new();
         let source = "Alpha\r\nBeta\nAlpha";
@@ -2681,6 +2805,12 @@ mod tests {
             "-size:2..4KB",
             "-is:dup",
             "－状态：重复",
+            "-is:jso",
+            "is:arr",
+            "-is:obj",
+            "－状态：数",
+            "状态：对",
+            "－状态：ＪＳ",
         ] {
             assert_eq!(ClipboardQuery::scope(query), None, "{query}");
             assert_eq!(history.picker_rows(query).count(), 0, "{query}");
