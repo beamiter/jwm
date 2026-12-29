@@ -927,8 +927,10 @@ impl Library {
     }
 }
 fn busy_budget(db: &Connection) -> rusqlite::Result<Duration> {
-    let millis: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
-    Ok(Duration::from_millis(millis))
+    // SQLite's busy timeout is a nonnegative signed 32-bit millisecond
+    // value. rusqlite implements checked FromSql for u32, not u64.
+    let millis: u32 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+    Ok(Duration::from_millis(u64::from(millis)))
 }
 
 // SQLite's VM progress hook cannot interrupt a busy-handler sleep. Only
@@ -1337,6 +1339,282 @@ fn probe(path: &Path, file: &std::fs::File, cancelled: &AtomicBool) -> Result<Tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_busy_budget_round_trips_all_supported_timeout_boundaries() {
+        let db = Connection::open_in_memory().unwrap();
+        for millis in [0, 1, 24, 25, 26, 250, 5_000, i32::MAX as u64] {
+            let expected = Duration::from_millis(millis);
+            db.busy_timeout(expected).unwrap();
+            assert_eq!(busy_budget(&db).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn scan_writer_cancel_timeout_and_success_restore_the_exact_busy_budget() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-busy-budget-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let db_path = fixture.join("catalog.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE witness(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO witness VALUES(1);")
+            .unwrap();
+
+        // Failure with no time to wait or with a short caller budget must
+        // restore the exact timeout, without starting a transaction.
+        for budget in [Duration::ZERO, Duration::from_millis(35)] {
+            db.busy_timeout(budget).unwrap();
+            let error = begin_scan_write(&db, &AtomicBool::new(false)).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            assert!(db.is_autocommit());
+            assert_eq!(busy_budget(&db).unwrap(), budget);
+        }
+
+        let budget = Duration::from_secs(5);
+        db.busy_timeout(budget).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let (error, elapsed) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            let error = begin_scan_write(&db, &cancelled).unwrap_err();
+            (error, start.elapsed())
+        });
+        assert!(error.to_string().contains("Music scan cancelled"));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(!blocker.is_autocommit());
+        assert!(db.is_autocommit());
+        assert_eq!(busy_budget(&db).unwrap(), budget);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM witness", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        println!(
+            "MUSIC_BUSY_CANCEL elapsed_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.
+        );
+
+        // The held writer's work remains intact; a fresh scan can acquire
+        // the same database, and the old cancelled token is independent.
+        blocker.execute_batch("COMMIT").unwrap();
+        let tx = begin_scan_write(&db, &AtomicBool::new(false)).unwrap();
+        assert_eq!(busy_budget(&tx).unwrap(), budget);
+        tx.execute("INSERT INTO witness VALUES(2)", []).unwrap();
+        tx.commit().unwrap();
+        assert!(db.is_autocommit());
+        assert_eq!(busy_budget(&db).unwrap(), budget);
+        assert_eq!(
+            db.query_row("SELECT sum(id) FROM witness", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        drop(blocker);
+        drop(db);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    #[ignore = "paired cancellation during a held SQLite writer; run explicitly"]
+    fn benchmark_scan_busy_cancellation() {
+        let fixture = std::env::temp_dir().join(format!(
+            "jwm-music-busy-cancel-bench-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&fixture).unwrap();
+        let db_path = fixture.join("catalog.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE witness(id INTEGER PRIMARY KEY); INSERT INTO witness VALUES(1);").unwrap();
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO witness VALUES(2);")
+            .unwrap();
+        let budget = Duration::from_millis(250);
+        db.busy_timeout(budget).unwrap();
+
+        println!("MUSIC_BUSY_PAIR control,trial,warmup,arm,elapsed_ms,cancel_to_return_ms");
+        for control in [false, true] {
+            for trial in 0..12 {
+                for arm in [trial % 2, 1 - trial % 2] {
+                    let candidate = arm == 1 && !control;
+                    let cancelled = AtomicBool::new(false);
+                    let (notify, elapsed, error) = std::thread::scope(|scope| {
+                        let start = Instant::now();
+                        let flag = &cancelled;
+                        let signal = scope.spawn(move || {
+                            std::thread::sleep(Duration::from_millis(50));
+                            let notified = start.elapsed();
+                            flag.store(true, Ordering::Relaxed);
+                            notified
+                        });
+                        let error = if candidate {
+                            begin_scan_write(&db, &cancelled).unwrap_err()
+                        } else {
+                            // Previous publication path: SQLite waits for the full
+                            // caller budget before the scan sees the cancel flag.
+                            rusqlite::Transaction::new_unchecked(
+                                &db,
+                                TransactionBehavior::Immediate,
+                            )
+                            .unwrap_err()
+                            .into()
+                        };
+                        let elapsed = start.elapsed();
+                        (signal.join().unwrap(), elapsed, error)
+                    });
+                    assert!(elapsed >= notify, "cancellation must occur before return");
+                    if candidate {
+                        assert!(error.to_string().contains("Music scan cancelled"));
+                    } else {
+                        assert_eq!(
+                            error
+                                .downcast_ref::<rusqlite::Error>()
+                                .and_then(rusqlite::Error::sqlite_error_code),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        );
+                    }
+                    assert!(db.is_autocommit() && !blocker.is_autocommit());
+                    assert_eq!(busy_budget(&db).unwrap(), budget);
+                    assert_eq!(
+                        db.query_row("SELECT count(*) FROM witness", [], |r| r.get::<_, i64>(0))
+                            .unwrap(),
+                        1
+                    );
+                    println!(
+                        "MUSIC_BUSY_PAIR {control},{trial},{},{arm},{:.6},{:.6}",
+                        trial < 2,
+                        elapsed.as_secs_f64() * 1000.,
+                        (elapsed - notify).as_secs_f64() * 1000.
+                    );
+                }
+            }
+        }
+        blocker.execute_batch("COMMIT").unwrap();
+        assert_eq!(
+            db.query_row("SELECT sum(id) FROM witness", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let retry = begin_scan_write(&db, &AtomicBool::new(false)).unwrap();
+        retry.execute("INSERT INTO witness VALUES(3)", []).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(
+            db.query_row("SELECT sum(id) FROM witness", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        drop(blocker);
+        drop(db);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn periodic_checkpoint_busy_refusal_does_not_erase_old_state_or_wait_budget() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-periodic-budget-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let root = fixture.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("fixture.wav");
+        std::fs::write(&path, b"synthetic indexed track").unwrap();
+        let db = fixture.join("catalog.db");
+        let mut library = Library::open(&db).unwrap();
+        library.add_root(&root).unwrap();
+        library
+            .scan_with_probe(
+                &root,
+                &AtomicBool::new(false),
+                || Ok(()),
+                |path, _, _| {
+                    Ok(Track {
+                        path: path.to_string_lossy().into_owned(),
+                        title: "Fixture".into(),
+                        artist: String::new(),
+                        album: String::new(),
+                        duration_seconds: Some(5.),
+                    })
+                },
+            )
+            .unwrap();
+        let id = library.enqueue(&path).unwrap();
+        let session = library.open_queued_session(Some(id)).unwrap();
+        let before = QueuePlayback {
+            queue_id: id,
+            session_epoch: session.session_epoch,
+            position_us: 1_400_000,
+            state: "Paused".into(),
+        };
+        assert!(library.save_queue_playback(&before).unwrap());
+        let budget = Duration::from_millis(713);
+        library.connection.busy_timeout(budget).unwrap();
+        let blocker = Connection::open(&db).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let next = QueuePlayback {
+            position_us: 2_300_000,
+            ..before.clone()
+        };
+        let error = library.try_save_queue_playback(&next).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(busy_budget(&library.connection).unwrap(), budget);
+        assert!(library.connection.is_autocommit());
+        let (restored, restored_path, _) = library.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(restored_path, path);
+        assert_eq!(
+            (
+                restored.queue_id,
+                restored.session_epoch,
+                restored.position_us,
+                restored.state
+            ),
+            (
+                before.queue_id,
+                before.session_epoch,
+                before.position_us,
+                before.state.clone()
+            )
+        );
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert!(library.try_save_queue_playback(&next).unwrap());
+        assert_eq!(busy_budget(&library.connection).unwrap(), budget);
+        let (restored, restored_path, _) = library.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(restored_path, path);
+        assert_eq!(
+            (
+                restored.queue_id,
+                restored.session_epoch,
+                restored.position_us,
+                restored.state
+            ),
+            (
+                next.queue_id,
+                next.session_epoch,
+                next.position_us,
+                next.state.clone()
+            )
+        );
+        drop(blocker);
+        drop(library);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     fn wave(path: &Path, title: &str) {
         assert!(
             Command::new("ffmpeg")
