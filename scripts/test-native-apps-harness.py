@@ -14,6 +14,26 @@ SPEC.loader.exec_module(HARNESS)
 
 
 class NativeAppsHarnessTests(unittest.TestCase):
+    def test_list_fixture_types_second_content_after_native_return(self):
+        events = []
+        HARNESS.type_block_fixture("list", "- block one\n- block two",
+                                  lambda value: events.append(("type", value)),
+                                  lambda value: events.append(("key", value)))
+        self.assertEqual(events, [("type", "- block one"), ("key", "Return"),
+                                  ("type", "block two")])
+
+    def test_other_block_fixtures_keep_original_input(self):
+        for kind, fixture in (("heading", "# Block heading"),
+                              ("quote", "> one\n> two"),
+                              ("fence", "```text\ncode\n```"),
+                              ("indent", "    code"), ("table", "a | b\n--|--\nc | d"),
+                              ("rule", "---")):
+            with self.subTest(kind=kind):
+                typed, key = Mock(), Mock()
+                HARNESS.type_block_fixture(kind, fixture, typed, key)
+                typed.assert_called_once_with(fixture)
+                key.assert_not_called()
+
     def test_missing_probe_fails_before_starting_a_session(self):
         for tool in ("dbus-run-session", "Xvfb", "xdotool", "xprop", "import"):
             with self.subTest(tool=tool):

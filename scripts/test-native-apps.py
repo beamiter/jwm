@@ -37,6 +37,21 @@ def find_window(command, name):
                  if re.search(name, command("xprop", "-id", identifier, "_NET_WM_NAME"))), None)
 
 
+def type_block_fixture(kind, fixture, type_text, key):
+    # This acceptance tests block-link selection, but the list fixture is
+    # entered through the real Markdown editor: Return already inserts "- ".
+    # Typing the full second marker again creates a different nested list.
+    # The existing exact saved-byte gate also verifies native continuation.
+    if kind == "list":
+        first, second = fixture.split("\n")
+        assert first.startswith("- ") and second.startswith("- ")
+        type_text(first)
+        key("Return")
+        type_text(second.removeprefix("- "))
+    else:
+        type_text(fixture)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/native-apps/debug")
@@ -354,7 +369,7 @@ def main():
                         ("rule", "---"),
                     ]:
                         key("ctrl+n")
-                        type_text(fixture)
+                        type_block_fixture(kind, fixture, type_text, key)
                         wait(lambda: any(path.read_text() == fixture for path in notes_dir.glob("*.md")), "Native block fixture not saved: " + kind)
                         key("ctrl+Home", "Right", "ctrl+k")
                         type_text("block")
