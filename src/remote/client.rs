@@ -4,6 +4,11 @@
 #[path = "client_cleanup_probe.rs"]
 pub(super) mod cleanup_probe;
 
+#[path = "client_startup.rs"]
+mod startup;
+use startup::Startup;
+pub use startup::run_client_with_progress;
+
 #[path = "client_control.rs"]
 mod control;
 #[path = "client_popup.rs"]
@@ -664,7 +669,7 @@ pub(super) fn run_client_with_video_codec(
     options: ClientOptions,
     preferred: FrameCodec,
 ) -> RemoteResult<()> {
-    run_client_attempt(options, preferred.into(), None, None)
+    run_client_attempt(options, preferred.into(), None, None, None)
 }
 
 pub(super) fn run_ssh_client(options: ClientOptions, preferred: FrameCodec) -> RemoteResult<()> {
@@ -674,7 +679,7 @@ pub(super) fn run_ssh_client(options: ClientOptions, preferred: FrameCodec) -> R
             options.viewer_wayland_display.as_deref(),
             &options.peer_label,
         )?;
-        return run_client_attempt(options, preferred.into(), Some(&owner), None);
+        return run_client_attempt(options, preferred.into(), Some(&owner), None, None);
     }
     run_client_with_video_codec(options, preferred)
 }
@@ -684,15 +689,20 @@ fn run_client_attempt(
     preferred: ClientMedia,
     toggle: Option<&ConnectToggle>,
     window: Option<&mut Option<Viewer>>,
+    startup: Option<&mut Startup>,
 ) -> RemoteResult<()> {
-    if toggle.is_some_and(|toggle| !toggle.begin_attempt()) {
+    if toggle.is_some_and(|toggle| !toggle.begin_attempt())
+        || startup
+            .as_deref()
+            .is_some_and(|progress| !progress.update(ClientStage::Setup))
+    {
         return Ok(());
     }
     let mut stage = ClientStage::Setup;
     if options.wayland_gestures && !toggle.is_some_and(ConnectToggle::is_managed) {
         return Err(invalid_data("Wayland gestures require a managed session").into());
     }
-    let result = run_client_session(options, preferred, &mut stage, toggle, window);
+    let result = run_client_session(options, preferred, &mut stage, toggle, window, startup);
     match result {
         Ok(()) => {
             eprintln!("jwm-remote: session ended");
@@ -776,7 +786,24 @@ pub(super) fn reconnect_client(
     toggle: Option<&ConnectToggle>,
     retain_window: bool,
 ) -> RemoteResult<()> {
-    let mut preferred = preferred.into();
+    reconnect_with_startup(
+        options,
+        attempts,
+        preferred.into(),
+        toggle,
+        retain_window,
+        None,
+    )
+}
+
+fn reconnect_with_startup(
+    options: ClientOptions,
+    attempts: u8,
+    mut preferred: ClientMedia,
+    toggle: Option<&ConnectToggle>,
+    retain_window: bool,
+    mut startup: Option<&mut Startup>,
+) -> RemoteResult<()> {
     if (options.follow_source_size
         || options.resize_source.is_some()
         || options.wayland_keyboard
@@ -815,6 +842,7 @@ pub(super) fn reconnect_client(
                 preferred,
                 toggle,
                 keep_window.then_some(&mut *window),
+                startup.as_deref_mut(),
             );
             if outcome.as_ref().err().is_some_and(|error| {
                 error
@@ -831,6 +859,7 @@ pub(super) fn reconnect_client(
                     preferred,
                     toggle,
                     keep_window.then_some(&mut *window),
+                    startup.as_deref_mut(),
                 );
             }
             outcome
@@ -1306,6 +1335,7 @@ fn run_client_session(
     stage: &mut ClientStage,
     toggle: Option<&ConnectToggle>,
     mut recovery_window: Option<&mut Option<Viewer>>,
+    startup: Option<&mut Startup>,
 ) -> RemoteResult<()> {
     if let Some(viewer) = recovery_window.as_deref_mut().and_then(Option::as_mut)
         && !viewer.poll_disconnected_window()?
@@ -1433,6 +1463,12 @@ fn run_client_session(
     } else {
         ClientStage::Connect
     };
+    if startup
+        .as_deref()
+        .is_some_and(|progress| !progress.update(ClientStage::Connect))
+    {
+        return Ok(());
+    }
     eprintln!("jwm-remote: connecting to {}", options.peer_label);
     // Re-evaluate the selected LAN on every permitted connection attempt.
     // Only transport reachability can trigger this fallback. Once the peer
@@ -1447,7 +1483,11 @@ fn run_client_session(
             eprintln!("jwm-remote: LAN unreachable; using relay");
         }
         (
-            connect_with_timeout(options.address.tcp_address(), CONNECT_TIMEOUT)?,
+            connect::connect_for_viewer(
+                options.address.tcp_address(),
+                CONNECT_TIMEOUT,
+                startup.as_deref().filter(|progress| progress.pending()),
+            )?,
             relay,
         )
     };
@@ -1456,7 +1496,18 @@ fn run_client_session(
     {
         return Ok(());
     }
+    if let Some(progress) = startup.as_deref()
+        && !progress.watch(&stream)?
+    {
+        return Ok(());
+    }
     let (stream, handshake_timeout) = if let Some(relay) = relay {
+        if startup
+            .as_deref()
+            .is_some_and(|progress| !progress.update(ClientStage::Relay))
+        {
+            return Ok(());
+        }
         let Some(stream) = run_recovery_io(
             recovery_window.as_deref_mut().and_then(Option::as_mut),
             stream,
@@ -1471,6 +1522,12 @@ fn run_client_session(
         (stream, HANDSHAKE_TIMEOUT)
     };
     *stage = ClientStage::Negotiate;
+    if startup
+        .as_deref()
+        .is_some_and(|progress| !progress.update(*stage))
+    {
+        return Ok(());
+    }
     eprintln!("jwm-remote: connection opened; authenticating and negotiating permissions");
     let popup_requested_at = Instant::now();
     #[cfg(feature = "remote-wayland")]
@@ -1554,6 +1611,12 @@ fn run_client_session(
         return Err(invalid_data("host has not authorized native window resizing").into());
     }
     *stage = ClientStage::FirstFrame;
+    if startup
+        .as_deref()
+        .is_some_and(|progress| !progress.update(*stage))
+    {
+        return Ok(());
+    }
     eprintln!("jwm-remote: authenticated; waiting for the first desktop frame");
     if request_input && !(hello.pointer_enabled || hello.keyboard_enabled) {
         eprintln!("jwm-remote: host accepted a view-only session; input will not be forwarded");
@@ -1827,6 +1890,11 @@ fn run_client_session(
     let last_sequence = first_frame.frame.sequence();
     *stage = ClientStage::Display;
     if toggle.is_some_and(ConnectToggle::close_requested) {
+        return Ok(());
+    }
+    if let Some(progress) = startup
+        && !progress.finish()?
+    {
         return Ok(());
     }
     let prepared = if let Some(mut viewer) = recovery_window.as_deref_mut().and_then(Option::take) {

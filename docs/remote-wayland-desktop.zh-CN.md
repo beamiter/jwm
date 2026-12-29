@@ -198,8 +198,15 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 | 单向接收文本 | 被控端允许剪贴板，控制端用 `--receive-clipboard=text` |
 | 逐步缩小剪贴板权限 | 控制端按 **Ctrl+Super+Alt+F12**，依次停用文件、图片、文本。重新扩大权限需要新会话 |
 
-使用 `--grab-input --seamless-input=click` 时，点击画面接管。指针滑进窗口内的
-黑边后，半秒内滑回画面可保持控制。移出画面达到 24 个逻辑像素会立即释放。
+单独使用 `--grab-input` 或搭配 `--seamless-input=click` 时，先点击远程画面接管。
+按 **Ctrl+Super+F12** 释放后，需要再次点击才能恢复控制。在 X11 和原生 Wayland
+查看器中，横向或纵向滚动都不会触发点击接管。
+
+原生 Wayland 桌面查看器分别累计横向和纵向的高精度滚动。反向滚动或停顿达到
+250 毫秒时，该方向之前不足一格的滚动量会清零。鼠标和触控板之间也不会累加。
+
+使用 `--seamless-input=click` 时，指针滑进窗口内的黑边后，半秒内滑回画面可
+保持控制。移出画面达到 24 个逻辑像素会立即释放。
 拖动时先把最后一次松键送到被控端，再判断是否释放。黑边本身不能点击远端内容。
 
 使用 `--seamless-input=hover` 时，窗口要有键盘焦点，进入时还按着的本地按键或

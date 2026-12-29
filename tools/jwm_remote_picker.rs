@@ -1,7 +1,6 @@
 use super::{
     Cli, Command, SeamlessInput, StreamQuality, command_from_profile, load_profiles, picker_ui,
-    profile_directory, profile_error, profile_from_command, run, run_with_ssh_prompt,
-    validated_profile,
+    profile_directory, profile_error, profile_from_command, run_with_ssh_prompt, validated_profile,
 };
 use crate::{
     access_ui::{Clipboard, CopyPreset, Side},
@@ -572,10 +571,9 @@ fn manage_devices(directory: &Path, entries: &[Candidate], now: u64) -> RemoteRe
         "Phone connection…   Ctrl+P  |  Pair a browser or change automatic access".to_owned(),
         "Add a wake target…  |  Register a computer on this LAN".to_owned(),
     ]);
-    let Some(index) = picker_ui::choose_with_shortcuts(
-        "Devices",
+    let Some(index) = picker_ui::choose_device(
         &rows,
-        0,
+        [first_browser, first_wake, actions],
         vec![
             (actions + 1, b'v', "Join   Ctrl+V"),
             (actions + 2, b'n', "+ Add   Ctrl+N"),
@@ -610,6 +608,7 @@ fn quick_guide() -> RemoteResult<()> {
         "\
 Ctrl+J   Set up a computer, invite another desktop or move connections.\n\
 Ctrl+D   Manage computers, browsers and wake targets.    Ctrl+V   Join by code.\n\
+In Devices, Tab switches categories and keeps your search. Esc clears it.\n\
 Ctrl+P   Share with a phone. Choose permissions before scanning the QR code.\n\
 Ctrl+N   Add a known ID, SSH destination, LAN address or relay route.\n\
 Ctrl+B   Back up saved relay connections.    Ctrl+R   Restore a backup.\n\n\
@@ -659,8 +658,9 @@ fn connect(
         if let Some(name) = name {
             unchanged_profile(directory, name, original)?;
         }
-        let Err(error) = open(session) else {
-            return Ok(true);
+        let error = match open(session, name) {
+            Ok(opened) => return Ok(opened || !super::phone::can_return_to_hub()),
+            Err(error) => error,
         };
         if !super::phone::can_return_to_hub() {
             return Ok(true);
@@ -891,7 +891,7 @@ fn manage(
                         *reconnect_attempts = 2;
                     }
                     *audio = mode != 1;
-                    return run(command);
+                    return open_desktop(command, original, Some(name)).map(|_| ());
                 }
             }
             return Ok(());
@@ -1068,14 +1068,30 @@ fn check_connection(profile: &Profile, computer: Computer) -> RemoteResult<()> {
     picker_ui::notice("Connection check", &result)
 }
 
-fn open(profile: &Profile) -> RemoteResult<()> {
+fn open(profile: &Profile, name: Option<&str>) -> RemoteResult<bool> {
     let command = picker_command(profile)?;
     if matches!(profile.connection, Connection::Ssh { .. }) {
         let askpass = crate::child::installed_executable()?;
-        run_with_ssh_prompt(command, Some(&askpass))
+        run_with_ssh_prompt(command, Some(&askpass)).map(|_| true)
     } else {
-        run(command)
+        open_desktop(command, profile, name)
     }
+}
+
+fn open_desktop(mut command: Command, profile: &Profile, name: Option<&str>) -> RemoteResult<bool> {
+    super::select_session_viewer(&mut command);
+    let target = Target::from_profile(profile);
+    let access = if profile.viewer.view_only {
+        "View only"
+    } else {
+        "Control requested"
+    };
+    let label = format!(
+        "{} · {access}\n{}",
+        name.unwrap_or(target.label()),
+        target.address()
+    );
+    super::run_connect(command, Some(label))
 }
 
 fn picker_command(profile: &Profile) -> RemoteResult<Command> {

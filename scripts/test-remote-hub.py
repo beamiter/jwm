@@ -179,6 +179,15 @@ def run(binary, work, screenshots, jwm):
 
         def snapshot(window, name):
             if screenshots:
+                # Mapping and focus can precede the first paint on a cold
+                # start. Wait for the accent strip and panel to differ.
+                surface = screen.create_resource_object('window', int(window))
+
+                def painted():
+                    pixels = surface.get_image(0, 0, 1, 8, X.ZPixmap, 0xffffffff).data
+                    return pixels[:4] != pixels[-4:]
+
+                wait_for(f'{name} first paint', painted, picker)
                 time.sleep(.12)
                 cmd('import', '-window', window, str(screenshots / f'{name}.png'))
 
@@ -319,7 +328,7 @@ def run(binary, work, screenshots, jwm):
         assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
         # A status count is a real filter. Switching it preserves the rest
         # of the query. A single check never opens a desktop or runs SSH.
-        send('type', 'via:relay')
+        send('type', '--delay', '95' if screenshots else '12', 'via:relay')
         send('mousemove', '--window', win, '550', '161', 'click', '1')
         send('mousemove', '--window', win, '670', '161', 'click', '1')
         snapshot(win, 'status-filter')
@@ -611,8 +620,19 @@ def run(binary, work, screenshots, jwm):
         dialog()
         for action in ('network route', 'clipboard'):
             send('key', 'ctrl+d')
-            dialog('Devices')
-            send('type', 'multi-path')
+            devices = dialog('Devices')
+            if action == 'network route':
+                # A nonmatching category must not activate a tool. Returning
+                # to Computers retains both search words and the real row ID.
+                send('type', '--delay', '95' if screenshots else '12', 'path MULTI')
+                send('key', '--delay', '150' if screenshots else '12',
+                     'Tab', 'Tab', 'Return', 'shift+Tab')
+                snapshot(devices, 'device-search')
+            else:
+                # Esc clears a search before dismissing the device list.
+                send('type', 'no-such-computer')
+                send('key', 'Escape')
+                send('type', 'multi-path')
             send('key', 'Return')
             dialog('Options · multi-path')
             send('type', action)
@@ -744,6 +764,32 @@ def run(binary, work, screenshots, jwm):
         close_viewer()
         assert json.loads(cmd(binary, 'profile', 'show', 'retry-laptop'))['viewer']['clipboard']
         cmd(binary, 'profile', 'remove', 'retry-laptop')
+        # A real login stalled before authentication must give control back
+        # to the picker on Esc, without waiting for the handshake timeout.
+        with socket.socket() as stalled:
+            stalled.bind(('127.0.0.1', 0))
+            stalled.listen()
+            stalled.settimeout(3)
+            cmd(binary, 'profile', 'save', 'slow-login', '--', 'connect', '--view-only',
+                '--key-file', desk, f'127.0.0.1:{stalled.getsockname()[1]}')
+            picker = start('login', 'pick')
+            dialog()
+            send('type', 'slow-login')
+            send('key', 'Return')
+            progress = dialog('Connecting')
+            snapshot(progress, 'connecting')
+            assert cmd(binary, 'profile', 'show', 'slow-login')
+            with stalled.accept()[0] as peer:
+                peer.settimeout(2)
+                send('key', 'Escape')
+                # The client can have sent the initial handshake message.
+                while peer.recv(4096):
+                    pass
+            dialog()
+            send('key', 'Escape')
+            assert picker.wait(timeout=5) == 0
+            assert 'connected;' not in log('login')
+            cmd(binary, 'profile', 'remove', 'slow-login')
         # A narrow laptop has room for two header shortcuts. Leave setup
         # and phone visible and keep all other tools available by keyboard.
         cmd('xrandr', '--setmonitor', 'MEDIUM', '640/172x480/128+0+0', 'screen')

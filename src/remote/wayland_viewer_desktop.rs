@@ -2147,6 +2147,42 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_scroll_reversal_delivers_the_first_opposite_notch() {
+        let mut d = Desktop {
+            pointer_enabled: true,
+            position: Some((80., 60.)),
+            presented: Some(presented()),
+            ..Default::default()
+        };
+        for (axis, fragments, button) in [
+            (ptr::Axis::VerticalScroll, [90, -60, -60], 4),
+            (ptr::Axis::HorizontalScroll, [-90, 60, 60], 7),
+        ] {
+            for value120 in fragments {
+                d.axes.observe(ptr::Event::AxisValue120 {
+                    axis: WEnum::Value(axis),
+                    value120,
+                });
+                d.scroll();
+            }
+            assert_eq!(
+                d.events(false).as_slice(),
+                [
+                    ViewerEvent::Pointer { x: 320, y: 180 },
+                    ViewerEvent::Button {
+                        button,
+                        pressed: true
+                    },
+                    ViewerEvent::Button {
+                        button,
+                        pressed: false
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
     fn native_desktop_high_resolution_scroll_uses_one_axis_representation() {
         let mut d = Desktop {
             pointer_enabled: true,

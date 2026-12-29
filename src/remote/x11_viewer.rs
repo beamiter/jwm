@@ -130,6 +130,12 @@ pub enum WaylandPointerEventKind {
 #[derive(Default)]
 struct ForwardedButtons(HashSet<u8>);
 
+// Core X11 reports wheel detents as button impulses. They are neither
+// clicks that can initiate a local grab nor buttons that can hold a drag.
+fn is_click_button(button: u8) -> bool {
+    !matches!(button, 4..=7)
+}
+
 impl ForwardedButtons {
     fn press(&mut self, button: u8, inside_image: bool) -> bool {
         if !inside_image {
@@ -144,8 +150,7 @@ impl ForwardedButtons {
     }
 
     fn drag_held(&self) -> bool {
-        // Core X11 represents scroll notches as button 4–7 impulses.
-        self.0.iter().any(|button| !(4..=7).contains(button))
+        self.0.iter().copied().any(is_click_button)
     }
 
     fn clear(&mut self) {
@@ -2186,7 +2191,9 @@ impl Viewer {
                     }
                     if self.source_switching
                         || (self.seamless_input == Some(SeamlessInput::Hover) && !self.grabbed)
-                        || (self.grab_input && !self.grabbed && !self.acquire_local_grab()?)
+                        || (self.grab_input
+                            && !self.grabbed
+                            && (!is_click_button(event.detail) || !self.acquire_local_grab()?))
                     {
                         continue;
                     }
@@ -8522,12 +8529,30 @@ mod tests {
                 .check()
                 .unwrap();
         };
-        let button = |event| {
+        let send_button = |event, detail| {
             driver
-                .xtest_fake_input(event, 1, CURRENT_TIME, root, 0, 0, 0)
+                .xtest_fake_input(event, detail, CURRENT_TIME, root, 0, 0, 0)
                 .unwrap()
                 .check()
                 .unwrap();
+        };
+        let button = |event| send_button(event, 1);
+        let check_wheel = |viewer: &mut Viewer, captured: bool| {
+            for detail in 4..=7 {
+                send_button(xproto::BUTTON_PRESS_EVENT, detail);
+                send_button(xproto::BUTTON_RELEASE_EVENT, detail);
+                let events = viewer.poll_events().unwrap();
+                assert_eq!(viewer.grabbed, captured, "wheel {detail} changed capture");
+                for pressed in [true, false] {
+                    assert_eq!(
+                        events.contains(&ViewerEvent::Button {
+                            button: detail,
+                            pressed
+                        }),
+                        captured,
+                    );
+                }
+            }
         };
         driver.xfixes_query_version(5, 0).unwrap().reply().unwrap();
         let local_cursor_visible = || {
@@ -8554,6 +8579,7 @@ mod tests {
             local_cursor_visible(),
             "the local pointer must be visible before clicking the remote image"
         );
+        check_wheel(&mut viewer, false);
         button(xproto::BUTTON_PRESS_EVENT);
         let events = viewer.poll_events().unwrap();
         assert!(viewer.grabbed, "the initial click starts capture");
@@ -8567,6 +8593,7 @@ mod tests {
         }));
         button(xproto::BUTTON_RELEASE_EVENT);
         viewer.poll_events().unwrap();
+        check_wheel(&mut viewer, true);
 
         // The 180-pixel image begins 30 pixels down in the 240-pixel window.
         move_pointer(window, 20, 22);
@@ -8775,6 +8802,11 @@ mod tests {
         assert!(viewer.click_edge_deadline.is_none());
         assert!(events.contains(&ViewerEvent::ReleaseAll));
         assert!(local_cursor_visible(), "escape restores the local pointer");
+        move_pointer(window, 20, 70);
+        viewer.poll_events().unwrap();
+        check_wheel(&mut viewer, false);
+        assert!(viewer.user_released_grab());
+        assert!(local_cursor_visible());
     }
 
     #[test]

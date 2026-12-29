@@ -81,6 +81,33 @@ pub fn rgb_to_xrgb(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Sample a horizontal span of a nearest-neighbor scaled RGB row into XRGB.
+/// `src` is the entire source row. `width` excludes any destination padding,
+/// and `x` is relative to that content, including for a partial update.
+pub fn scale_rgb_row_to_xrgb(src: &[u8], width: u16, x: u16, dst: &mut [u8]) {
+    let (pixels, tail) = src.as_chunks::<3>();
+    assert!(tail.is_empty() && (1..=usize::from(u16::MAX)).contains(&pixels.len()));
+    assert!(width > 0 && x <= width && dst.len() <= usize::from(width - x) * 4);
+    if pixels.len() == usize::from(width) {
+        let start = usize::from(x) * 3;
+        rgb_to_xrgb(&src[start..start + dst.len() / 4 * 3], dst);
+        return;
+    }
+
+    // Rounding the 32-bit fractional step up gives exactly floor(i * src / width).
+    // For i < width <= u16::MAX the excess is < width / 2^32 < 1 / width,
+    // too small to cross even the nearest non-integral sample boundary.
+    let step = ((pixels.len() as u64) << 32).div_ceil(u64::from(width));
+    let mut position = u64::from(x) * step;
+    let (output, tail) = dst.as_chunks_mut::<4>();
+    assert!(tail.is_empty());
+    for out in output {
+        let [r, g, b] = pixels[(position >> 32) as usize];
+        *out = u32::from_be_bytes([0, r, g, b]).to_ne_bytes();
+        position += step;
+    }
+}
+
 /// Full sum of squared byte differences for lossless repair measurements.
 /// Keep the comparison off the hot path of the test compositor's dispatch
 /// loop when thousands of scanlines need to be checked before its next tick.
@@ -138,6 +165,37 @@ mod tests {
                 }
                 assert_eq!((output[0], output[count * 4 + 1]), (0xa5, 0xa5));
             }
+        }
+    }
+
+    #[test]
+    fn scaled_clipped_spans_match_integer_sampling_through_u16_bounds() {
+        for (source, target) in [
+            (1, u16::MAX),
+            (u16::MAX, 1),
+            (u16::MAX - 1, u16::MAX),
+            (u16::MAX, u16::MAX - 1),
+            (u16::MAX, u16::MAX),
+            (257, 65521),
+            (3840, 1366),
+            (641, 1280),
+            (5, 9),
+        ] {
+            // Encode the entire column index so a one-pixel mismatch cannot hide.
+            let rgb: Vec<_> = (0..source)
+                .flat_map(|i| [i as u8, (i >> 8) as u8, 0xf3])
+                .collect();
+            let len = usize::from(target) * 4;
+            let mut out = vec![0xa5; len + 2];
+            for (i, span) in out[1..=len].chunks_mut(137 * 4).enumerate() {
+                scale_rgb_row_to_xrgb(&rgb, target, (i * 137) as u16, span);
+            }
+            for (i, &pixel) in out[1..=len].as_chunks::<4>().0.iter().enumerate() {
+                let at = (i * usize::from(source) / usize::from(target)) * 3;
+                let expected = u32::from_be_bytes([0, rgb[at], rgb[at + 1], rgb[at + 2]]);
+                assert_eq!(pixel, expected.to_ne_bytes(), "{source} to {target} at {i}");
+            }
+            assert_eq!((out[0], out[len + 1]), (0xa5, 0xa5));
         }
     }
 

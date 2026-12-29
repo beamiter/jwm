@@ -163,6 +163,32 @@ fn unscaled_chunks_and_clipped_patches_preserve_black_bars_and_untouched_bytes()
 }
 
 #[test]
+fn repeated_rows_restart_at_chunk_boundaries_and_preserve_letterboxing() {
+    let source = (11, 7);
+    let rgb = pixels(source);
+    for destination in [(37, 29), (61, 27), (33, 21)] {
+        let (w, h) = destination;
+        let expected = reference(&rgb, source, destination);
+        let stride = usize::from(w) * 4;
+        // Split runs of identical rows mid-run and start chunks in black bars.
+        for rows in [1, 2, 3, 5, 32] {
+            let mut scratch = vec![0xbd; rows * stride + 3];
+            let mut actual = Cursor::new(vec![0xa5; expected.len()]);
+            upload_regions(
+                &mut actual,
+                &rgb,
+                source,
+                destination,
+                &regions((0, 0, w, h)),
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(actual.get_ref(), &expected, "{destination:?} {rows} rows");
+        }
+    }
+}
+
+#[test]
 fn sparse_updates_write_only_spans_and_keepalive_writes_nothing() {
     let size = (100, 80);
     let rgb = pixels(size);

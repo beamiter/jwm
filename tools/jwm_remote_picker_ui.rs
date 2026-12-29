@@ -5,7 +5,9 @@ use jwm::config::Config;
 use jwm::remote::RemoteResult;
 use jwm::remote::canvas::{self, Canvas, Event, Role};
 use jwm::remote::quality::StreamQuality;
+use jwm::remote::usability::ClientStage;
 use std::io;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 use xbar_core::components::Interaction;
 use xbar_core::shell_palette::ShellPalette;
@@ -19,7 +21,7 @@ pub use phone_window::{PhoneCode, PhoneWindow};
 mod hub;
 use crate::access_ui::CopyPreset;
 use crate::checks::Computer;
-use hub::{Hit, Hub};
+use hub::{Devices, Hit, Hub};
 
 pub enum Selection {
     Open(usize),
@@ -65,17 +67,27 @@ pub fn choose_with_shortcuts(
     }
     let mut dialog = choices(title, rows, selected, false)?;
     dialog.shortcuts = shortcuts;
-    match dialog.run(&[])? {
-        Answer::Choice(index) => Ok(Some(index)),
-        _ => Ok(None),
-    }
+    dialog.run_choice()
+}
+
+/// The category boundaries come from the lists themselves. Display names
+/// and localized row labels must never determine which device is opened.
+pub fn choose_device(
+    rows: &[String],
+    starts: [usize; 3],
+    shortcuts: Vec<(usize, u8, &'static str)>,
+) -> RemoteResult<Option<usize>> {
+    let mut dialog = choices("Devices", rows, 0, true)?;
+    dialog.devices = Some(Devices::new(starts, rows.len()));
+    dialog.shortcuts = shortcuts;
+    dialog.run_choice()
 }
 
 fn choices<'a>(
     title: &'a str,
     rows: &'a [String],
     selected: usize,
-    hub: bool,
+    grouped: bool,
 ) -> RemoteResult<Dialog<'a>> {
     if rows.len() > 520 {
         return Err(invalid("at most 520 remote choices are supported").into());
@@ -83,7 +95,7 @@ fn choices<'a>(
     for row in rows {
         validate_line(row)?;
     }
-    let mut dialog = Dialog::with_layout(title, Mode::Choose(rows), hub)?;
+    let mut dialog = Dialog::with_layout(title, Mode::Choose(rows), grouped)?;
     dialog.move_selection(selected as isize);
     Ok(dialog)
 }
@@ -198,17 +210,83 @@ pub fn wait_for<T>(
     }
     let mut result = None;
     let mut last_lock_check = Instant::now();
-    Dialog::new(title, Mode::Waiting(message))?.run_until(&[], || {
+    Dialog::new(title, Mode::Waiting(message, None))?.run_until(&[], |_| {
         if last_lock_check.elapsed() >= Duration::from_millis(500) {
             if !super::phone::can_return_to_hub() {
-                return true;
+                return Ok(true);
             }
             last_lock_check = Instant::now();
         }
         result = check();
-        result.is_some()
+        Ok(result.is_some())
     })?;
     Ok(result)
+}
+
+fn connection_message(stage: ClientStage) -> &'static str {
+    match stage {
+        ClientStage::Setup => "Preparing viewer",
+        ClientStage::Connect => "Contacting server",
+        ClientStage::Relay => "Waiting for relay",
+        ClientStage::Negotiate => "Verifying desktop",
+        ClientStage::FirstFrame => "Waiting for first frame",
+        _ => "Opening desktop",
+    }
+}
+
+/// Fast local connections should never flash a second window. Once visible,
+/// redraw only on a stage change or elapsed second, preserving user scrolling.
+pub(super) fn wait_for_connection(
+    target: &str,
+    updates: Receiver<ClientStage>,
+) -> RemoteResult<bool> {
+    let started = Instant::now();
+    let grace = Duration::from_millis(350);
+    let mut stage = ClientStage::Setup;
+    loop {
+        match updates.recv_timeout(grace.saturating_sub(started.elapsed())) {
+            Ok(next) => stage = next,
+            Err(RecvTimeoutError::Disconnected) => return Ok(super::phone::can_return_to_hub()),
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    if !super::phone::can_return_to_hub() {
+        return Ok(false);
+    }
+    let drain = |stage: &mut ClientStage| loop {
+        match updates.try_recv() {
+            Ok(next) => *stage = next,
+            Err(TryRecvError::Disconnected) => return true,
+            Err(TryRecvError::Empty) => return false,
+        }
+    };
+    if drain(&mut stage) {
+        return Ok(true);
+    }
+    let mut shown = (stage, started.elapsed().as_secs());
+    let mut dialog = Dialog::new("Connecting", Mode::Waiting(target, Some(shown)))?;
+    let mut last_lock_check = Instant::now();
+    let mut finished = false;
+    dialog.run_until(&[], |dialog| {
+        if last_lock_check.elapsed() >= Duration::from_millis(500) {
+            if !super::phone::can_return_to_hub() {
+                return Ok(true);
+            }
+            last_lock_check = Instant::now();
+        }
+        if drain(&mut stage) {
+            finished = super::phone::can_return_to_hub();
+            return Ok(true);
+        }
+        let now = (stage, started.elapsed().as_secs());
+        if shown != now {
+            shown = now;
+            dialog.mode = Mode::Waiting(target, Some(shown));
+            dialog.draw(&[])?;
+        }
+        Ok(false)
+    })?;
+    Ok(finished)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -230,7 +308,7 @@ enum Mode<'a> {
     },
     Confirm(&'a str, &'a str, &'a str),
     Notice(&'a str),
-    Waiting(&'a str),
+    Waiting(&'a str, Option<(ClientStage, u64)>),
     // Has its own non-blocking event loop alongside the phone session.
     Phone,
 }
@@ -267,6 +345,7 @@ struct Dialog<'a> {
     pressed: Option<Hit>,
     hover: Option<Hit>,
     hub: Option<Hub>,
+    devices: Option<Devices>,
 }
 
 impl<'a> Dialog<'a> {
@@ -274,12 +353,12 @@ impl<'a> Dialog<'a> {
         Self::with_layout(title, mode, false)
     }
 
-    fn with_layout(title: &'a str, mode: Mode<'a>, hub: bool) -> RemoteResult<Self> {
+    fn with_layout(title: &'a str, mode: Mode<'a>, grouped: bool) -> RemoteResult<Self> {
         validate_line(title)?;
         let message = match &mode {
             Mode::Confirm(message, ..)
             | Mode::Notice(message)
-            | Mode::Waiting(message)
+            | Mode::Waiting(message, _)
             | Mode::Input { message, .. } => *message,
             _ => "",
         };
@@ -288,11 +367,14 @@ impl<'a> Dialog<'a> {
         }
         let role = match mode {
             Mode::Phone => Role::Sharing,
-            Mode::Waiting(_) => Role::Waiting,
+            Mode::Waiting(..) => Role::Waiting,
             Mode::Input { secret: true, .. } => Role::Secret,
             _ => Role::Dialog,
         };
         let (mut width, mut height, mut message_lines) = (0, 0, Vec::new());
+        // Keep disk I/O out of the X11 focus handoff and first paint.
+        let config = Config::load_from_file(Config::resolve_load_path()).unwrap_or_default();
+        let palette = ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper"));
         let surface = canvas::open(
             crate::wayland_session(),
             title,
@@ -305,19 +387,20 @@ impl<'a> Dialog<'a> {
                     .saturating_sub(48)
                     .clamp(
                         320,
-                        if matches!(mode, Mode::Phone) {
-                            760
-                        } else {
-                            1040
+                        match mode {
+                            Mode::Phone => 760,
+                            Mode::Waiting(_, Some(_)) => 520,
+                            _ => 1040,
                         },
                     )
                     .min(usize::from(available_width));
                 message_lines = wrap_message(message, width - PAD * 2);
                 let preferred_height = match mode {
                     Mode::Phone => 424,
-                    Mode::Choose(rows) => hub::preferred_list_height(rows.len(), hub),
+                    Mode::Choose(rows) => hub::preferred_list_height(rows.len(), grouped),
                     Mode::Input { .. } => (280 + message_lines.len().min(12) * 25).clamp(330, 600),
-                    Mode::Confirm(..) | Mode::Notice(_) | Mode::Waiting(_) => {
+                    Mode::Waiting(_, Some(_)) => 204 + message_lines.len().clamp(2, 8) * 25,
+                    Mode::Confirm(..) | Mode::Notice(_) | Mode::Waiting(..) => {
                         (200 + message_lines.len().min(16) * 25).clamp(300, 690)
                     }
                 };
@@ -328,8 +411,6 @@ impl<'a> Dialog<'a> {
                 Ok((width, height))
             },
         )?;
-        let config = Config::load_from_file(Config::resolve_load_path()).unwrap_or_default();
-        let palette = ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper"));
         // Reserve the full admitted input so typing never reallocates a secret.
         let mut typed = Zeroizing::new(String::with_capacity(MAX_INPUT));
         if let Mode::Input { initial, .. } = &mode {
@@ -359,13 +440,14 @@ impl<'a> Dialog<'a> {
             pressed: None,
             hover: None,
             hub: None,
+            devices: None,
         })
     }
 
     fn filter(&mut self) {
         if let Mode::Choose(rows) = self.mode {
-            if self.hub.is_some() {
-                self.filter_hub(false);
+            if self.grouped() {
+                self.filter_grouped(false);
                 return;
             }
             self.pressed = None;
@@ -429,18 +511,25 @@ impl<'a> Dialog<'a> {
         }
     }
 
+    fn run_choice(&mut self) -> RemoteResult<Option<usize>> {
+        match self.run(&[])? {
+            Answer::Choice(index) => Ok(Some(index)),
+            _ => Ok(None),
+        }
+    }
+
     fn run(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Answer> {
-        self.run_until(qualities, || false)
+        self.run_until(qualities, |_| Ok(false))
     }
 
     fn run_until(
         &mut self,
         qualities: &[StreamQuality],
-        mut stop: impl FnMut() -> bool,
+        mut stop: impl FnMut(&mut Self) -> RemoteResult<bool>,
     ) -> RemoteResult<Answer> {
         self.draw(qualities)?;
         loop {
-            if stop() {
+            if stop(self)? {
                 return Ok(Answer::Cancelled);
             }
             let Some(event) = self.next_event(qualities)? else {
@@ -506,6 +595,12 @@ impl<'a> Dialog<'a> {
                     if detail == 1 && self.hub.is_none() {
                         self.surface.focus_click(time)?;
                     }
+                    if matches!(detail, 4 | 5) && self.grouped() {
+                        self.hover = None;
+                        if let Some(hub) = &mut self.hub {
+                            hub.last_click = None;
+                        }
+                    }
                     match detail {
                         4 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(-1),
                         5 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(1),
@@ -549,7 +644,7 @@ impl<'a> Dialog<'a> {
                     let accepts_text =
                         matches!(self.mode, Mode::Choose(_) | Mode::Input { .. }) && !control;
                     match symbol {
-                        0xff1b if self.hub.is_some() && !self.typed.is_empty() => {
+                        0xff1b if self.grouped() && !self.typed.is_empty() => {
                             self.activate(Hit::Clear);
                         }
                         0xff1b => return Ok(Answer::Cancelled),
@@ -572,14 +667,16 @@ impl<'a> Dialog<'a> {
                                 return Ok(Answer::Copies(index, preset));
                             }
                         }
-                        0xff09 | 0xfe20 if self.hub.is_some() => self.next_group(shift),
+                        0xff09 | 0xfe20 if self.grouped() => {
+                            self.next_group(shift || symbol == 0xfe20)
+                        }
                         0xff0d | 0xff8d if self.hub.is_some() && control => {
                             if let Some(index) = self.selected_saved() {
                                 return Ok(Answer::View(index));
                             }
                         }
                         0xff0d | 0xff8d => match self.mode {
-                            Mode::Phone | Mode::Waiting(_) => {}
+                            Mode::Phone | Mode::Waiting(..) => {}
                             Mode::Choose(_) => {
                                 if let Some(choice) = self.matches.get(self.selected) {
                                     return Ok(Answer::Choice(*choice));
@@ -649,12 +746,12 @@ impl<'a> Dialog<'a> {
             self.surface
                 .canvas(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
-        let left = if self.hub.is_some() && self.width < 600 {
+        let left = if self.grouped() && self.width < 600 {
             12
         } else {
             PAD
         };
-        let right = if self.hub.is_some() {
+        let right = if self.grouped() {
             self.shortcut_buttons()
                 .map(|(_, _, x)| x.saturating_sub(8))
                 .min()
@@ -664,7 +761,7 @@ impl<'a> Dialog<'a> {
         };
         canvas.title(
             left,
-            if self.hub.is_some() && self.height < 355 {
+            if self.grouped() && self.height < 355 {
                 7
             } else {
                 23
@@ -695,7 +792,7 @@ impl<'a> Dialog<'a> {
                 );
                 self.draw_prompt_actions(&mut canvas);
             }
-            Mode::Notice(_) | Mode::Waiting(_) | Mode::Confirm(..) => {
+            Mode::Notice(_) | Mode::Waiting(..) | Mode::Confirm(..) => {
                 self.draw_message(&mut canvas);
                 self.draw_prompt_actions(&mut canvas);
             }
@@ -704,7 +801,13 @@ impl<'a> Dialog<'a> {
     }
 
     fn message_layout(&self) -> (usize, usize, usize) {
-        let y = if self.height < 270 { 62 } else { 82 };
+        let y = if matches!(self.mode, Mode::Waiting(_, Some(_))) {
+            106
+        } else if self.height < 270 {
+            62
+        } else {
+            82
+        };
         let field = if matches!(self.mode, Mode::Input { .. }) {
             65
         } else {
@@ -726,6 +829,28 @@ impl<'a> Dialog<'a> {
     fn draw_message(&self, canvas: &mut Canvas<'_>) {
         let (mut y, bottom, count) = self.message_layout();
         let available = self.width - PAD * 2;
+        if let Mode::Waiting(_, Some((stage, seconds))) = self.mode {
+            // Keep the current phase visible even when a long address scrolls.
+            let p = self.palette;
+            canvas.rect(PAD, 56, available, 38, p.field);
+            canvas.rect(PAD, 56, 4, 38, p.accent);
+            canvas.text(
+                PAD + 13,
+                64,
+                connection_message(stage),
+                16.0,
+                p.ink,
+                available - 80,
+            );
+            canvas.text(
+                self.width - PAD - 54,
+                65,
+                &format!("{seconds}s"),
+                15.0,
+                p.muted_ink,
+                50,
+            );
+        }
         for line in self
             .message_lines
             .iter()

@@ -1909,10 +1909,14 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
     }
 }
 
-fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
-    prefer_session_viewer(&mut command, || {
+fn select_session_viewer(command: &mut Command) {
+    prefer_session_viewer(command, || {
         capabilities::NATIVE_WAYLAND && wayland_session() && desktop_monitors(true, None).is_ok()
     });
+}
+
+fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
+    select_session_viewer(&mut command);
     match command {
         Command::Terminal { action } => phone::terminal::run(action),
         Command::Phone(args) => phone::run(args),
@@ -2272,38 +2276,51 @@ fn run_with_ssh_prompt(mut command: Command, askpass: Option<&Path>) -> RemoteRe
                 None => run_ssh_with_jpeg_override(options, jpeg),
             })
         }
-        command @ Command::Connect {
-            jpeg,
-            audio,
-            toggle,
-            next_source,
-            ..
-        } => {
-            let (options, reconnect_attempts) = connect_options(command)?;
-            let history_target = options.address.history_target();
-            let preferred = if jpeg || !cfg!(feature = "remote-h264") {
-                FrameCodec::JpegTiles
-            } else {
-                FrameCodec::Hevc444
-            };
-            let preferred = jwm::remote::client::ClientMedia {
-                codec: preferred,
-                audio,
-            };
-            with_outbound_history(history_target, || {
-                if toggle {
-                    run_client_toggling_with_video_codec(
-                        options,
-                        reconnect_attempts,
-                        preferred,
-                        next_source,
-                    )
-                } else {
-                    run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)
-                }
-            })
-        }
+        command @ Command::Connect { .. } => run_connect(command, None).map(|_| ()),
     }
+}
+
+fn run_connect(command: Command, waiting_for: Option<String>) -> RemoteResult<bool> {
+    let Command::Connect {
+        jpeg,
+        audio,
+        toggle,
+        next_source,
+        ..
+    } = command
+    else {
+        unreachable!("only desktop connections use the direct viewer");
+    };
+    let (options, reconnect_attempts) = connect_options(command)?;
+    let history_target = options.address.history_target();
+    let preferred = jwm::remote::client::ClientMedia {
+        codec: if jpeg || !cfg!(feature = "remote-h264") {
+            FrameCodec::JpegTiles
+        } else {
+            FrameCodec::Hevc444
+        },
+        audio,
+    };
+    with_outbound_history(history_target, || {
+        if toggle {
+            run_client_toggling_with_video_codec(
+                options,
+                reconnect_attempts,
+                preferred,
+                next_source,
+            )?;
+        } else if let Some(target) = waiting_for {
+            return jwm::remote::client::run_client_with_progress(
+                options,
+                reconnect_attempts,
+                preferred,
+                move |updates| picker_ui::wait_for_connection(&target, updates),
+            );
+        } else {
+            run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)?;
+        }
+        Ok(true)
+    })
 }
 
 fn wayland_session() -> bool {

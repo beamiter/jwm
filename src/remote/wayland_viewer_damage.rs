@@ -92,39 +92,40 @@ impl Layout {
             return;
         }
 
-        chunk.fill(0);
         let left = x.max(self.offset.0);
         let right = (x + width).min(self.offset.0 + self.content.0);
         if left >= right {
+            chunk.fill(0);
             return;
         }
         let top = usize::from(self.offset.1);
         let bottom = top + usize::from(self.content.1);
-        for (row, output) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+        let start = usize::from(left - x) * 4;
+        let end = usize::from(right - x) * 4;
+        let mut previous_sy = None;
+        for (row, at) in (0..chunk.len()).step_by(row_bytes).enumerate() {
             let dy = first_y + row;
             if dy < top || dy >= bottom {
-                continue;
-            }
-            if self.source == self.content {
-                let start = ((dy - top) * stride + usize::from(left - self.offset.0)) * 3;
-                let count = usize::from(right - left);
-                let at = usize::from(left - x) * 4;
-                jwm_remote_pixels::rgb_to_xrgb(
-                    &rgb[start..start + count * 3],
-                    &mut output[at..at + count * 4],
-                );
+                chunk[at..at + row_bytes].fill(0);
                 continue;
             }
             let sy = (dy - top) * usize::from(self.source.1) / usize::from(self.content.1);
-            for dx in left..right {
-                let sx = usize::from(dx - self.offset.0) * stride / usize::from(self.content.0);
-                let at = (sy * stride + sx) * 3;
-                let pixel = (u32::from(rgb[at]) << 16)
-                    | (u32::from(rgb[at + 1]) << 8)
-                    | u32::from(rgb[at + 2]);
-                let out = usize::from(dx - x) * 4;
-                output[out..out + 4].copy_from_slice(&pixel.to_ne_bytes());
+            // During enlargement, reuse the previous packed row, including
+            // both margins. Never read scratch from an earlier upload.
+            if previous_sy == Some(sy) {
+                chunk.copy_within(at - row_bytes..at, at);
+                continue;
             }
+            previous_sy = Some(sy);
+            let output = &mut chunk[at..at + row_bytes];
+            output[..start].fill(0);
+            output[end..].fill(0);
+            jwm_remote_pixels::scale_rgb_row_to_xrgb(
+                &rgb[sy * stride * 3..(sy + 1) * stride * 3],
+                self.content.0,
+                left - self.offset.0,
+                &mut output[start..end],
+            );
         }
     }
 }

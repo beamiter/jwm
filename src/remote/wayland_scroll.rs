@@ -1,6 +1,7 @@
 //! Wheel detents for the native remote dialogs and desktop viewer.
 //! A single wl_pointer frame can carry the same motion in several units.
 use wayland_client::{WEnum, protocol::wl_pointer as ptr};
+use xbar_core::SCROLL_GESTURE_IDLE;
 
 const MAX_STEPS: i32 = 16;
 const UNIT: f64 = 120.0;
@@ -8,6 +9,7 @@ const UNIT: f64 = 120.0;
 #[derive(Default)]
 pub(super) struct Scroll {
     axes: [Axis; 2],
+    source: Option<WEnum<ptr::AxisSource>>,
     time: u32,
 }
 
@@ -18,6 +20,7 @@ struct Axis {
     v120: Option<i32>,
     stop: bool,
     remainder: f64,
+    last_time: Option<u32>,
 }
 
 impl Axis {
@@ -36,9 +39,17 @@ impl Axis {
             return 0;
         }
         let limit = f64::from(MAX_STEPS) * UNIT;
-        let value = (frame.remainder + delta).clamp(-limit, limit);
+        // A direction change starts a fresh notch. Otherwise a trailing
+        // fraction can swallow an entire detent in the opposite direction.
+        let value = if frame.remainder * delta < 0.0 {
+            delta
+        } else {
+            frame.remainder + delta
+        }
+        .clamp(-limit, limit);
         if !frame.stop {
             self.remainder = value % UNIT;
+            self.last_time = frame.last_time;
         }
         (value / UNIT).trunc() as i32
     }
@@ -58,7 +69,23 @@ impl Scroll {
             ptr::Event::Axis { axis, value, time } => {
                 self.time = time;
                 if let Some(a) = self.axis(axis) {
+                    // Wheels may omit axis_stop. Time each axis separately
+                    // using the compositor's wrapping millisecond clock.
+                    if a.last_time.is_some_and(|last| {
+                        time.wrapping_sub(last) >= SCROLL_GESTURE_IDLE.as_millis() as u32
+                    }) {
+                        a.remainder = 0.0;
+                    }
+                    a.last_time = Some(time);
                     a.continuous += value;
+                }
+            }
+            ptr::Event::AxisSource { axis_source } if self.source != Some(axis_source) => {
+                self.source = Some(axis_source);
+                // Source applies to the entire frame, including any axis
+                // events already received. Drop only earlier fragments.
+                for axis in &mut self.axes {
+                    axis.remainder = 0.0;
                 }
             }
             ptr::Event::AxisDiscrete { axis, discrete } => {
@@ -94,6 +121,48 @@ mod tests {
 
     const V: WEnum<ptr::Axis> = WEnum::Value(ptr::Axis::VerticalScroll);
     const H: WEnum<ptr::Axis> = WEnum::Value(ptr::Axis::HorizontalScroll);
+
+    #[test]
+    fn fragments_expire_per_axis_even_when_the_other_axis_keeps_moving() {
+        let mut scroll = Scroll::default();
+        let idle = SCROLL_GESTURE_IDLE.as_millis() as u32;
+        let mut half = |time, axis| {
+            scroll.observe(ptr::Event::Axis {
+                time,
+                axis,
+                value: 7.5,
+            });
+            scroll.finish().0
+        };
+        assert_eq!(half(0, V), [0, 0]);
+        assert_eq!(half(idle - 1, H), [0, 0]);
+        assert_eq!(half(idle, V), [0, 0]);
+        assert_eq!(half(idle + 1, H), [0, 1]);
+        assert_eq!(half(idle + 2, V), [1, 0]);
+        // Event time is an unsigned millisecond counter and may wrap.
+        assert_eq!(half(u32::MAX - 1, V), [0, 0]);
+        assert_eq!(half(1, V), [1, 0]);
+    }
+
+    #[test]
+    fn wheel_and_touchpad_fragments_never_complete_each_others_notch() {
+        let mut scroll = Scroll::default();
+        let mut half = |time, source| {
+            scroll.observe(ptr::Event::Axis {
+                time,
+                axis: V,
+                value: 7.5,
+            });
+            // The source can arrive after motion in the same frame.
+            scroll.observe(ptr::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            });
+            scroll.finish().0
+        };
+        assert_eq!(half(1, ptr::AxisSource::Wheel), [0, 0]);
+        assert_eq!(half(2, ptr::AxisSource::Finger), [0, 0]);
+        assert_eq!(half(3, ptr::AxisSource::Finger), [1, 0]);
+    }
 
     #[test]
     fn fine_wheel_counts_every_notch_once() {

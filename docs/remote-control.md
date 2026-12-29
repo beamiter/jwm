@@ -802,8 +802,14 @@ under **Ctrl+J** or [back up all saved connections](#move-to-another-controller)
 
 ### Desktop devices and connection options
 
-**Ctrl+D** lists saved computers, paired browsers and registered wake
-targets. Choose a computer there or press **F2** on its row in the hub.
+**Ctrl+D** opens **Devices** with all computers, paired browsers, wake
+targets and tools. Select a category or use **Tab** and **Shift+Tab** to
+switch categories. Search words can appear in any order. Switching
+categories keeps your search. Click **×** or press **Esc** to clear it,
+then press **Esc** to return to the hub. **Ctrl+N**, **Ctrl+P** and
+**Ctrl+V** stay available even when no rows match.
+
+Choose a computer in **Devices** or press **F2** on its row in the hub.
 On the desktop being shared, select **Desktop access → Customize…**
 to grant clipboard content and direction, sound or a private LAN listener.
 For control with one-way text and images, choose **Control + send copies**
@@ -3846,8 +3852,12 @@ Press **F5** to [check relay status](#check-status), then try
 `is:online` includes both and any hosts registered on older relays. Use
 `is:offline` for free relay IDs or `is:unknown` for entries
 without a verified result, including LAN and SSH. The equivalent filters
-are `状态：在线`, `状态：离线` and `状态：未知`. Typing a filter sends no new
-network requests. If a status update removes the highlighted computer,
+include `状态：就绪`, `状态：忙碌`, `状态：在线`, `状态：离线` and `状态：未知`.
+After **F5**, wider windows show clickable status counts. **Ready** and
+**Busy** count subsets of **Online**. Click a count to filter, another to
+switch, or the same count to remove that filter. Other search words stay
+in place. Filtering sends no new network requests.
+If a status update removes the highlighted computer,
 choose another row before connecting.
 
 Add a connection method or list to narrow a search. For example,

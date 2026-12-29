@@ -2,16 +2,33 @@
 //! DNS resolution and the authenticated handshake have separate lifetimes.
 
 use super::super::RemoteResult;
+use super::Startup;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, SockaddrStorage};
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(in crate::remote) fn connect_with_timeout(
     address: &str,
     timeout: Duration,
 ) -> RemoteResult<TcpStream> {
-    let resolved = resolve_address(address)
-        .map_err(|error| super::invalid_data(format!("cannot resolve {address}: {error}")))?;
+    connect_for_viewer(address, timeout, None)
+}
+
+pub(super) fn connect_for_viewer(
+    address: &str,
+    timeout: Duration,
+    startup: Option<&Startup>,
+) -> RemoteResult<TcpStream> {
+    let resolved = match startup {
+        Some(progress) => resolve_for_picker(address, progress),
+        None => resolve_address(address),
+    }
+    .map_err(|error| super::invalid_data(format!("cannot resolve {address}: {error}")))?;
     if resolved.is_empty() {
         return Err(super::invalid_data(format!("{address} resolved to no addresses")).into());
     }
@@ -20,7 +37,10 @@ pub(in crate::remote) fn connect_with_timeout(
         &resolved,
         timeout,
         || started.elapsed(),
-        TcpStream::connect_timeout,
+        |address, allowance| match startup {
+            Some(progress) => connect_for_picker(address, allowance, progress),
+            None => TcpStream::connect_timeout(address, allowance),
+        },
     )
     .map_err(|error| {
         io::Error::new(
@@ -29,6 +49,98 @@ pub(in crate::remote) fn connect_with_timeout(
         )
         .into()
     })
+}
+
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+fn resolve_for_picker(address: &str, progress: &Startup) -> io::Result<Vec<SocketAddr>> {
+    progress.check_cancelled()?;
+    if let Ok(address) = address.parse() {
+        return Ok(vec![address]);
+    }
+    // The system resolver is synchronous. Only the name may outlive Cancel:
+    // this worker has no keys, cannot dial and cannot start a session.
+    // A stalled NSS module must not accumulate an unlimited number of
+    // threads when the user cancels several attempts in succession.
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let previous = LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    let slot = Slot;
+    if previous >= 4 {
+        return Err(io::Error::other(
+            "previous name lookups are still pending, try again shortly",
+        ));
+    }
+    let name = address.to_owned();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("jwm-remote-resolve".into())
+        .spawn(move || {
+            let result = resolve_address(&name);
+            drop(slot);
+            let _ = sender.send(result);
+        })?;
+    loop {
+        progress.check_cancelled()?;
+        match receiver.recv_timeout(CANCEL_POLL) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => return Err(io::Error::other("name resolver stopped")),
+        }
+    }
+}
+
+/// Poll a single connection, never redial in slices. Hosts may accept just
+/// one session. Keep the same per-address and overall budgets as the CLI.
+fn connect_for_picker(
+    address: &SocketAddr,
+    allowance: Duration,
+    progress: &Startup,
+) -> io::Result<TcpStream> {
+    progress.check_cancelled()?;
+    let deadline = Instant::now() + allowance;
+    let family = if address.is_ipv4() {
+        AddressFamily::Inet
+    } else {
+        AddressFamily::Inet6
+    };
+    let fd = socket::socket(
+        family,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    let stream = TcpStream::from(fd);
+    match socket::connect(stream.as_raw_fd(), &SockaddrStorage::from(*address)) {
+        Ok(()) => {}
+        Err(Errno::EINPROGRESS) => loop {
+            progress.check_cancelled()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let timeout = super::poll_timeout_until(now, deadline.min(now + CANCEL_POLL));
+            let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
+            match poll(&mut fds, timeout) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    if let Some(error) = stream.take_error()? {
+                        return Err(error);
+                    }
+                    break;
+                }
+            }
+        },
+        Err(error) => return Err(error.into()),
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Rust's string endpoint resolver keeps the brackets for a named IPv6 zone
