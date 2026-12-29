@@ -2926,6 +2926,14 @@ for cancelled transfers release session credit without training the new
 transfer. The session limit remains 1 MiB of unacknowledged data. A peer
 that overruns this limit ends the session.
 
+The sender initially counts at most one second of the first ACK time as
+round-trip delay. On longer paths it also times a record queued after that
+ACK. Once a cumulative ACK covers that record, the shortest confirmed time
+can raise the limit to at most five seconds. This lets the window grow on
+links with sustained delays above one second. An isolated startup stall
+cannot raise the limit by itself. The sender tracks one record at a time
+using offsets within the current copy, without sending extra packets.
+
 The clipboard worker reads files directly into outgoing records. The viewer
 passes those buffers to its writer queue, where adjacent cumulative ACKs for
 the same transfer can share a slot. A replacement preserves the original
@@ -2953,8 +2961,9 @@ between visible frames at the cost of longer copies. If the first ACK
 takes at least 500 ms, video ACKs are recent and the window is at least
 64 KiB, the host spreads one window over three quarters of the first ACK
 time (measured up to one second). Each gap scales with the record's share
-of the window and is capped at 100 ms. If the receiver confirms all sent
-bytes before the next slot, the host skips further waits for that copy.
+of the window and is capped at 100 ms. The host skips further waits for
+that copy if a subsequent timed record is acknowledged in under 500 ms
+or if the receiver confirms all sent bytes before the next slot.
 A replacement copy, permission change or disconnect can interrupt the wait.
 
 For baselines of at least 80 ms, the host also limits queued file data
