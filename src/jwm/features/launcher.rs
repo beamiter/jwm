@@ -1655,7 +1655,7 @@ fn score_nonprefix(haystack: &str, needle: &str) -> Option<usize> {
     let mut score = 0;
     // ASCII bytes cannot occur inside multibyte UTF-8 characters. A byte scan
     // keeps the exact gap penalties even for multilingual titles.
-    if needle.is_ascii() {
+    let end = if needle.is_ascii() {
         let mut bytes = haystack.as_bytes().iter();
         for (i, byte) in needle.as_bytes().iter().enumerate() {
             let gap = bytes.position(|candidate| candidate == byte)?;
@@ -1664,6 +1664,7 @@ fn score_nonprefix(haystack: &str, needle: &str) -> Option<usize> {
             }
             score = (score + 100usize.saturating_sub(gap)).min(9_999);
         }
+        haystack.len() - bytes.len()
     } else {
         if haystack.is_ascii() {
             return None;
@@ -1685,10 +1686,28 @@ fn score_nonprefix(haystack: &str, needle: &str) -> Option<usize> {
             }
             score = (score + 100usize.saturating_sub(rel)).min(9_999);
         }
+        at
+    };
+    // The greedy subsequence ends no later than any literal. Often a
+    // literal ends exactly there, even if earlier letters were scattered.
+    // Only a later end can still improve the score on a miss.
+    let first = end - needle.len();
+    if haystack[..end].ends_with(needle) {
+        return Some(usize::MAX - first);
     }
-    // The earliest scattered match can precede a later literal. Preserve
-    // the literal's rank and its original byte offset even in long titles.
-    Some(haystack.find(needle).map_or(score, |at| usize::MAX - at))
+    if end == haystack.len() {
+        return Some(score);
+    }
+    // A scattered match can put this byte offset inside a UTF-8 scalar.
+    let mut start = first + 1;
+    while !haystack.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(
+        haystack[start..]
+            .find(needle)
+            .map_or(score, |at| usize::MAX - (start + at)),
+    )
 }
 
 // -------------------------------------------------------------------------
@@ -3024,6 +3043,27 @@ mod tests {
         assert_eq!(fs::read(&occupied).unwrap(), b"other writer");
         assert_eq!(fs::read(&occupied_two).unwrap(), b"second writer");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scattered_matches_keep_the_first_possible_literal_and_original_byte_offsets() {
+        for (haystack, needle) in [
+            ("compile cplus task", "cplus"),
+            ("a-b-c abc abc", "abc"),
+            ("a界bc abc", "abc"),
+            ("abc🐕de xyz abcde", "abcde"),
+            ("中🐕文 中文中文", "中文"),
+            ("a🐕b", "ab"),
+            ("中🐕文", "中文"),
+            ("aaa", "aa"),
+        ] {
+            let score = fuzzy_score(haystack, needle).unwrap();
+            if let Some(at) = haystack.find(needle) {
+                assert_eq!(score, usize::MAX - at, "{haystack:?}");
+            } else {
+                assert_eq!(score, 196, "{haystack:?}");
+            }
+        }
     }
 
     #[test]
