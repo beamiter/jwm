@@ -304,13 +304,23 @@ enum StreamFit {
     Image(SizedImagePreview),
 }
 
-fn streaming_square_factor(source: (u32, u32), width: u32, height: u32) -> Option<u32> {
+fn streaming_square_factor(
+    source: (u32, u32),
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Option<u32> {
     let scale = source.0 / width;
+    // 4K (3840×2160) to the 192px gallery edge is exactly 20:1.
+    // Keep the previous worst-case band allocation (8192 × 16 × RGBA)
+    // and do not admit other previously unmeasured large factors.
+    let eligible = matches!(scale, 2..=16)
+        || (scale == 20 && u64::from(source.0) * 20 * channels as u64 <= 8192 * 16 * 4);
     (source.0.is_multiple_of(width)
         && source.1.is_multiple_of(height)
         && scale == source.1 / height
-        && matches!(scale, 2..=16))
-    .then_some(scale)
+        && eligible)
+        .then_some(scale)
 }
 
 /// Fit eligible noninterlaced PNGs one output row at a time. No full
@@ -338,16 +348,16 @@ fn try_stream_png_fit(
     let Ok((width, height)) = size.dimensions(source.0, source.1) else {
         return Ok(StreamFit::Ineligible);
     };
-    let square = streaming_square_factor(source, width, height).is_some();
-    let fractional = !source.0.is_multiple_of(width) || !source.1.is_multiple_of(height);
-    if !square && !fractional {
-        return Ok(StreamFit::Ineligible);
-    }
     let (color, depth) = reader.output_color_type();
     if depth != png::BitDepth::Eight || color == png::ColorType::Indexed {
         return Ok(StreamFit::Ineligible);
     }
     let channels = color.samples();
+    let square = streaming_square_factor(source, width, height, channels).is_some();
+    let fractional = !source.0.is_multiple_of(width) || !source.1.is_multiple_of(height);
+    if !square && !fractional {
+        return Ok(StreamFit::Ineligible);
+    }
     // The packed grayscale filter was already fast; streamed weighted
     // grayscale did not improve the paired 5x latency. Small footprints
     // are outside this measured optimization.
@@ -422,7 +432,7 @@ fn stream_bands<const C: usize, const S: usize>(
 ) -> Result<ImagePreview, ImageDecodeError> {
     // Other admitted exact factors share one runtime specialization per
     // layout. Previously measured constant factors retain their specialization.
-    // Admission requires equal, integral axes and a factor in 2..=16.
+    // Admission requires equal, integral axes and a bounded band.
     let scale = if S == 0 {
         reader.info().width as usize / width as usize
     } else {
@@ -763,7 +773,13 @@ pub fn decode_viewer_thumbnail(
             // Keep those original paths; expanded gray-alpha is eligible.
             let samples = if pixels >= 2_000_000
                 && reader.output_color_type().0 != png::ColorType::Grayscale
-                && streaming_square_factor(source, dimensions.0, dimensions.1).is_some()
+                && streaming_square_factor(
+                    source,
+                    dimensions.0,
+                    dimensions.1,
+                    reader.output_color_type().0.samples(),
+                )
+                .is_some()
             {
                 match try_stream_png_fit(&mut reader, source, pixels, size, start, cancel)? {
                     StreamFit::Image(image) if reader.info().exif_metadata.is_none() => {
@@ -1740,7 +1756,7 @@ mod streaming_png_probe {
             png::ColorType::Rgb,
             png::ColorType::Rgba,
         ] {
-            for s in 2..=16 {
+            for s in (2..=16).chain([20]) {
                 for (w, h) in [(1, 1), (7, 5), (13, 9), (97, 53)] {
                     let bytes = fixture(w * s, h * s, color);
                     let size = PreviewSize::Fit {
@@ -1820,6 +1836,27 @@ mod streaming_png_probe {
         let after = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
         assert!(!after.timings.streamed);
         assert_eq!(after.image, full(&bytes, size, &|| false).unwrap().image);
+    }
+
+    #[test]
+    fn square_twenty_admission_keeps_the_previous_band_budget() {
+        for (source_width, color, streamed) in [
+            (6540, png::ColorType::Rgba, true),
+            (6560, png::ColorType::Rgba, false),
+            (8180, png::ColorType::Rgb, true),
+        ] {
+            let bytes = fixture(source_width, 20, color);
+            let size = PreviewSize::Fit {
+                width: source_width / 20,
+                height: 1,
+            };
+            let out = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+            assert_eq!(out.timings.streamed, streamed);
+            assert_eq!(out.image, full(&bytes, size, &|| false).unwrap().image);
+        }
+        for factor in [17, 19, 21, 32] {
+            assert_eq!(streaming_square_factor((factor * 2, factor), 2, 1, 4), None);
+        }
     }
 
     #[test]
@@ -1937,7 +1974,7 @@ mod streaming_png_probe {
             png::ColorType::Rgb,
             png::ColorType::Rgba,
         ] {
-            for factor in [10, 15] {
+            for factor in [10, 15, 20] {
                 let bytes = fixture(192 * factor, 108 * factor, color);
                 let size = PreviewSize::Fit {
                     width: 192,
@@ -2293,6 +2330,77 @@ mod streaming_png_probe {
     }
 
     #[test]
+    #[ignore = "paired 4K exact 20x gallery and preview decodes"]
+    fn compare_square_twenty() {
+        let size = PreviewSize::Fit {
+            width: 192,
+            height: 108,
+        };
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            let bytes = fixture(3840, 2160, color);
+            assert!(bytes.len() <= IMAGE_PREVIEW_BYTE_LIMIT);
+            for viewer in [false, true] {
+                for trial in 0..12 {
+                    for control in [trial % 2 != 0, trial % 2 == 0] {
+                        let measure = |old: bool| {
+                            let start = Instant::now();
+                            let image = if viewer {
+                                if old || control {
+                                    fit_viewer_samples(
+                                        decode_viewer_samples(&bytes, PreviewFormat::Png, &|| {
+                                            false
+                                        })
+                                        .unwrap(),
+                                        size,
+                                        &|| false,
+                                    )
+                                    .unwrap()
+                                    .image
+                                } else {
+                                    decode_viewer_thumbnail(
+                                        &bytes,
+                                        PreviewFormat::Png,
+                                        192,
+                                        &|| false,
+                                    )
+                                    .unwrap()
+                                }
+                            } else if old || control {
+                                full(&bytes, size, &|| false).unwrap().image
+                            } else {
+                                let out =
+                                    decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                                        false
+                                    })
+                                    .unwrap();
+                                assert!(out.timings.streamed);
+                                out.image
+                            };
+                            (image, start.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "SQUARE20,{color:?},{viewer},{control},{trial},{:.6},{:.6}",
+                            a.1, b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "paired actual Picture gallery thumbnail decoding"]
     fn compare_viewer_square_thumbnail() {
         for color in [
@@ -2301,7 +2409,7 @@ mod streaming_png_probe {
             png::ColorType::Rgb,
             png::ColorType::Rgba,
         ] {
-            for factor in [5, 8, 10, 15] {
+            for factor in [5, 8, 10, 15, 20] {
                 let production_edge = std::env::var_os("JWM_GALLERY_EDGE_192").is_some();
                 let (sw, sh, edge) = if production_edge {
                     (192 * factor, 108 * factor, 192)
@@ -2409,7 +2517,7 @@ mod streaming_png_probe {
     fn isolated_large_square_memory() {
         let bytes = std::fs::read(std::env::var_os("PNG_FIXTURE").unwrap()).unwrap();
         let scale: u32 = std::env::var("PNG_SCALE").unwrap().parse().unwrap();
-        assert!([8, 10, 12, 15, 16].contains(&scale));
+        assert!([8, 10, 12, 15, 16, 20].contains(&scale));
         let (sw, sh) = if std::env::var_os("PNG_VIEWER_EDGE_192").is_some() {
             (192 * scale, 108 * scale)
         } else {

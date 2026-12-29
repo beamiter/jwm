@@ -383,7 +383,7 @@ def main():
     parser.add_argument("--source-revision", help="Revision used to build the measured binary")
     parser.add_argument("--memory-soak-seconds", type=int, default=0,
                         help="Keep navigating for this many seconds and record viewer RSS")
-    parser.add_argument("--fixture", choices=("png", "png-square10", "jpeg-4k"), default="png")
+    parser.add_argument("--fixture", choices=("png", "png-square10", "png-square20", "jpeg-4k"), default="png")
     parser.add_argument("--private-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.navigation_only and not args.switch_trials:
@@ -412,7 +412,7 @@ def main():
         home = Path(temporary)
         images = home / "photos"
         images.mkdir()
-        dimensions = {"jpeg-4k": (3840, 2160), "png-square10": (1920, 1080), "png": (640, 400)}[args.fixture]
+        dimensions = {"jpeg-4k": (3840, 2160), "png-square10": (1920, 1080), "png-square20": (3840, 2160), "png": (640, 400)}[args.fixture]
         suffix = "jpg" if args.fixture == "jpeg-4k" else "png"
         for index in range(72):
             Image.new("RGB", dimensions, colors(index)).save(images / f"frame{index:02}.{suffix}")
@@ -426,11 +426,11 @@ def main():
             "source_revision": args.source_revision,
             "physical_refresh_verified": False,
             "binary_sha256": hashlib.sha256(args.viewer.read_bytes()).hexdigest()}
-    if args.fixture == "png-square10":
-        # Worker thumbnail edge is 192. This fixture's expected raster is
-        # exactly 192x108, not a larger 4K source outside the tested factors.
+    if args.fixture in ("png-square10", "png-square20"):
+        # Worker thumbnail edge is 192. Both fixtures have the same expected
+        # raster; only their source dimensions and exact factors differ.
         data["fixture"]["expected_thumbnail"] = [192, 108]
-        data["fixture"]["square_factor"] = 10
+        data["fixture"]["square_factor"] = dimensions[0] // 192
     if not args.navigation_only:
         data.update({"cases": ["grid", "end-enter", "filmstrip click", "escape", "source replacement", "mirror", "crop export"],
                      "scope": "warm files, fresh viewer process, key to all 24 first-page X11 window pixels",
