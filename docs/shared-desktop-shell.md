@@ -104,11 +104,18 @@ actually exercised. These changes do not mark pending entries in the
 
 ## Edge panel motion
 
-Move the pointer to the left or right screen edge or to the bottom Dock.
-In `hover` mode each panel slides in after its reveal delay. Move away and
-the panel slides back after its hide delay. Returning during that slide
-reverses it from the current position without waiting for a second reveal.
-The screen edge stays sensitive along its full length, apart from the corners.
+In `hover` mode, rest the pointer on the left, right or bottom edge for
+220 ms to reveal that panel. The default trigger is two physical pixels wide
+and runs along the full edge apart from the corners. Small movements are fine.
+Moving more than six physical pixels along the edge from the start of a
+dwell restarts the timer. Leaving the strip cancels the dwell. Holding a
+mouse button down prevents a hidden panel from opening during a drag.
+
+Once a panel opens, moving away starts the hide delay (400 ms by default).
+Returning during the slide out reverses it immediately. Existing explicit
+`reveal_delay_ms` values are preserved. To use the new timing, remove an old
+`reveal_delay_ms = 80` override or set it to `220`. Set it to `0` for immediate
+activation without a dwell.
 
 Press a moving control to hold it in place. Release on the same button to
 activate it, or drag away before releasing to cancel. Sliders continue to
@@ -228,7 +235,7 @@ enabled = true
 left = "hover"
 right = "hover"
 bottom = "hover"
-reveal_delay_ms = 80
+reveal_delay_ms = 220
 hide_delay_ms = 400
 ```
 

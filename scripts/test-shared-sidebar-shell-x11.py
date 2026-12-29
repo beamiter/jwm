@@ -1020,6 +1020,19 @@ def main():
                     wait_for(panels_ready, "pin before dismissal tests")
                 for edge, sensor in (("left", (0, height // 2)), ("right", (width - 1, height // 2)), ("bottom", (width // 2, height - 1))):
                     window = next(p["window"] for p in state()["host"]["panels"] if p["role"] == edge)
+                    if mode == "hover":
+                        # Stay in the strip longer than the reveal delay without
+                        # settling. A timer based only on entry would map here.
+                        glide = []
+                        for offset in range(-80, 81, 16):
+                            x, y = sensor
+                            if edge == "bottom":
+                                x += offset
+                            else:
+                                y += offset
+                            glide.extend(("mousemove", x, y, "sleep", "0.04"))
+                        run("xdotool", *glide)
+                        assert not visible(window), edge + " revealed during a glide"
                     run("xdotool", "mousemove", *sensor)
                     wait_for(lambda: visible(window), edge + " revealed")
                     target = wait_for(

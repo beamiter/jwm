@@ -24,7 +24,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat,
-    PropMode, WindowClass,
+    KeyButMask, PropMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -1076,22 +1076,30 @@ impl Host {
         Ok(())
     }
 
-    fn pointer_window(&self) -> Result<u32> {
+    fn query_pointer(&self) -> Result<xproto::QueryPointerReply> {
         let root = self.conn.setup().roots[self.screen].root;
-        let p = self.conn.query_pointer(root)?.reply()?;
         // Query the sprite window, not just its coordinates. Rootless
         // XWayland can retain the last X11 coordinates after a native client
         // receives the pointer, but clears the root's child in that case.
         // This also reports the actual window during an X11 pointer grab,
         // whose synthetic crossing events describe a different destination.
-        Ok(p.child)
+        Ok(self.conn.query_pointer(root)?.reply()?)
     }
 
-    fn pointer_in_panel(&self, index: usize) -> Result<bool> {
+    fn pointer_keeps_hover(&self, index: usize) -> Result<bool> {
         let panel = &self.panels[index];
-        let window = self.pointer_window()?;
-        Ok((panel.sensor_mapped && window == panel.sensor)
-            || (panel.mapped && window == panel.window))
+        let pointer = self.query_pointer()?;
+        // Check held buttons at the reveal deadline without intercepting
+        // desktop clicks or disturbing drags on an already open panel.
+        if !panel.reveal.presented()
+            && pointer
+                .mask
+                .intersects(KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3)
+        {
+            return Ok(false);
+        }
+        Ok((panel.sensor_mapped && pointer.child == panel.sensor)
+            || (panel.mapped && pointer.child == panel.window))
     }
 
     fn reload_config(&mut self) -> Result<bool> {
@@ -1121,7 +1129,7 @@ impl Host {
         if next == self.config {
             return Ok(false);
         }
-        let pointer = self.pointer_window()?;
+        let pointer = self.query_pointer()?.child;
         for panel in &mut self.panels {
             let old = self.config.mode(panel.edge);
             let mode = next.mode(panel.edge);
@@ -1270,7 +1278,7 @@ impl Host {
                 .any(|panel| panel.mapped && self.config.mode(panel.edge) == RevealMode::Hover)
         {
             self.last_pointer_check = Instant::now();
-            let pointer = self.pointer_window()?;
+            let pointer = self.query_pointer()?.child;
             for panel in &mut self.panels {
                 if !panel.mapped
                     || self.config.mode(panel.edge) != RevealMode::Hover
@@ -1293,7 +1301,7 @@ impl Host {
                     .reveal
                     .deadline()
                     .is_some_and(|deadline| deadline <= now)
-                && !self.pointer_in_panel(index)?
+                && !self.pointer_keeps_hover(index)?
             {
                 self.panels[index].reveal.leave(now, &self.config);
             }
@@ -1302,7 +1310,7 @@ impl Host {
                     .reveal
                     .deadline()
                     .is_some_and(|deadline| deadline <= now)
-                && self.pointer_in_panel(index)?
+                && self.pointer_keeps_hover(index)?
             {
                 self.panels[index].reveal.enter(now, &self.config);
             }
@@ -1470,8 +1478,15 @@ impl Host {
                 // while another client's grab suppressed our crossing events.
                 Event::EnterNotify(e) if e.mode != xproto::NotifyMode::GRAB => {
                     let panel = &mut self.panels[index];
-                    panel.reveal.enter(now, &self.config);
-                    if e.event == panel.window {
+                    if e.event == panel.sensor {
+                        panel.reveal.enter_sensor(
+                            now,
+                            &self.config,
+                            panel.edge,
+                            (f64::from(e.event_x), f64::from(e.event_y)),
+                        );
+                    } else {
+                        panel.reveal.enter(now, &self.config);
                         self.pointer = Some((window, e.event_x, e.event_y));
                         if self.update_hover(index, now) {
                             self.paint(index)?;
@@ -1482,7 +1497,14 @@ impl Host {
                     if self.pointer.is_some_and(|(w, ..)| w == window) {
                         self.pointer = None;
                     }
-                    if !self.pointer_in_panel(index)? {
+                    // A queued exit still breaks an unfinished dwell even if
+                    // the pointer has already returned by the time we read it.
+                    let panel = &mut self.panels[index];
+                    if e.event == panel.sensor && !panel.reveal.presented() {
+                        panel.reveal.leave(now, &self.config);
+                        continue;
+                    }
+                    if !self.pointer_keeps_hover(index)? {
                         self.panels[index].reveal.leave(now, &self.config);
                     }
                     self.panels[index].hovered = None;
@@ -1493,7 +1515,14 @@ impl Host {
                     self.paint(index)?;
                 }
                 Event::MotionNotify(e) => {
-                    if e.event == self.panels[index].sensor {
+                    let panel = &mut self.panels[index];
+                    if e.event == panel.sensor {
+                        panel.reveal.sensor_motion(
+                            now,
+                            &self.config,
+                            panel.edge,
+                            (f64::from(e.event_x), f64::from(e.event_y)),
+                        );
                         continue;
                     }
                     self.pointer = Some((window, e.event_x, e.event_y));

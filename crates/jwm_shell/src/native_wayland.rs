@@ -446,6 +446,16 @@ struct NativePanel {
     buffer_pressure: bool,
 }
 impl NativePanel {
+    fn reset_pointer(&mut self, now: Instant) {
+        self.scene.pressed = None;
+        self.scene.hovered = None;
+        self.scene.dock.pointer(None, now);
+        self.pointer_inside = false;
+        self.sensor_inside = false;
+        self.pointer_position = None;
+        self.pointer_down = false;
+    }
+
     fn commit_view(&mut self, output: xbar_core::MonitorGeometry, view: SlideView) {
         let p = self.scene.placement;
         let offset = self.scene.reveal.offset(self.scene.edge, p);
@@ -570,14 +580,8 @@ impl Host {
                     panel.layer.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
                 }
                 panel.scene.reveal.set_mode(mode, false);
-                panel.scene.pressed = None;
-                panel.scene.hovered = None;
+                panel.reset_pointer(Instant::now());
                 panel.scene.hits.clear();
-                panel.scene.dock.pointer(None, Instant::now());
-                panel.pointer_inside = false;
-                panel.sensor_inside = false;
-                panel.pointer_position = None;
-                panel.pointer_down = false;
                 panel.presented = false;
             }
             panel.scene.placement = p;
@@ -1265,10 +1269,8 @@ impl Host {
             return Ok(());
         }
         let now = Instant::now();
-        let (x, y) = presented_point(
-            (event.position.0 * self.scale, event.position.1 * self.scale),
-            self.panels[index].presented_offset,
-        );
+        let position = (event.position.0 * self.scale, event.position.1 * self.scale);
+        let (x, y) = presented_point(position, self.panels[index].presented_offset);
         let interactive = self.shown()
             && self.panels[index].presented
             && self.panels[index].scene.reveal.visible();
@@ -1277,14 +1279,17 @@ impl Host {
                 let panel = &mut self.panels[index];
                 if sensor {
                     panel.sensor_inside = true;
-                } else {
-                    panel.pointer_inside = true;
-                    panel.pointer_position =
-                        Some((event.position.0 * self.scale, event.position.1 * self.scale));
+                    panel
+                        .scene
+                        .reveal
+                        .enter_sensor(now, &config, panel.scene.edge, position);
+                    return Ok(());
                 }
+                panel.pointer_inside = true;
+                panel.pointer_position = Some(position);
                 panel.scene.reveal.enter(now, &config);
                 panel.dirty = true;
-                if !sensor && let Some(preview) = panel.update_hover(now) {
+                if let Some(preview) = panel.update_hover(now) {
                     self.set_preview(preview);
                 }
             }
@@ -1302,13 +1307,20 @@ impl Host {
                 if !panel.sensor_inside && !panel.pointer_inside {
                     panel.scene.reveal.leave(now, &config);
                 }
-                panel.dirty = true;
-                self.set_preview(None);
+                if !sensor {
+                    panel.dirty = true;
+                    self.set_preview(None);
+                }
             }
-            PointerEventKind::Motion { .. } if !sensor => {
+            PointerEventKind::Motion { .. } if sensor => {
+                let scene = &mut self.panels[index].scene;
+                scene
+                    .reveal
+                    .sensor_motion(now, &config, scene.edge, position);
+            }
+            PointerEventKind::Motion { .. } => {
                 let panel = &mut self.panels[index];
-                panel.pointer_position =
-                    Some((event.position.0 * self.scale, event.position.1 * self.scale));
+                panel.pointer_position = Some(position);
                 let preview = panel.update_hover(now);
                 let hovered = panel.scene.hovered.and_then(|i| panel.scene.hits.get(i));
                 self.scroll
@@ -1320,7 +1332,15 @@ impl Host {
                     self.set_preview(preview);
                 }
             }
-            PointerEventKind::Press { button: 0x110, .. } if !sensor && interactive => {
+            PointerEventKind::Press { .. } if sensor => {
+                // An implicit grab can keep the pointer on the sensor during
+                // a drag. Only a new entry should start another dwell.
+                let reveal = &mut self.panels[index].scene.reveal;
+                if !reveal.presented() {
+                    reveal.leave(now, &config);
+                }
+            }
+            PointerEventKind::Press { button: 0x110, .. } if interactive => {
                 self.scroll.reset();
                 let panel = &mut self.panels[index];
                 panel.pointer_down = true;
@@ -1689,6 +1709,14 @@ impl SeatHandler for Host {
             && let Some(pointer) = self.pointer.take()
         {
             self.scroll.reset();
+            self.set_preview(None);
+            let now = Instant::now();
+            let config = self.config();
+            for panel in &mut self.panels {
+                panel.reset_pointer(now);
+                panel.scene.reveal.leave(now, &config);
+                panel.dirty |= panel.presented;
+            }
             pointer.release();
         }
     }

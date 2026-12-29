@@ -2,7 +2,7 @@
 //! dependencies: hosts and compositors share configuration and state validation.
 use serde::{Deserialize, Serialize};
 
-use crate::edge_shell::{EdgeShellConfig, RevealMode};
+use crate::edge_shell::{DEFAULT_REVEAL_DELAY_MS, EdgeShellConfig, RevealMode};
 use crate::{BarEdge, BarSnapshot, MonitorGeometry};
 
 pub const SHELL_PROTOCOL_VERSION: u32 = 1;
@@ -29,7 +29,7 @@ impl Default for DesktopShellConfig {
             left: RevealMode::Hover,
             right: RevealMode::Hover,
             bottom: RevealMode::Hover,
-            reveal_delay_ms: 80,
+            reveal_delay_ms: DEFAULT_REVEAL_DELAY_MS,
             hide_delay_ms: 400,
             trigger_pixels: 2,
         }
@@ -299,6 +299,7 @@ mod tests {
     #[test]
     fn default_edges_auto_hide_but_legacy_four_edge_stays_pinned() {
         let config = DesktopShellConfig::default();
+        assert_eq!(config.as_edge_shell(), EdgeShellConfig::default());
         assert!(config.enabled);
         assert_eq!(
             [config.left, config.right, config.bottom],
