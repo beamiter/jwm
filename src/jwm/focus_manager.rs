@@ -800,6 +800,16 @@ impl Jwm {
         );
     }
 
+    /// Moving windows under a stationary pointer can enqueue stale enters.
+    /// After the focus guard, recheck the destination on real motion even
+    /// if the pointer never crosses another window boundary.
+    pub(super) fn guard_monitor_transfer_focus(&mut self, destination: MonitorKey) {
+        self.guard_explicit_focus();
+        if self.state.motion_mon == Some(destination) {
+            self.state.motion_mon = None;
+        }
+    }
+
     /// The screen a parked or minimized scratchpad will open on, independent
     /// of its current Dock or saved placement.
     pub(crate) fn scratchpad_reveal_monitor(

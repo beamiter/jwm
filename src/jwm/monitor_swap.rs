@@ -1,7 +1,6 @@
 //! Exchange workspaces without switching the physical output being viewed.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use crate::backend::api::Backend;
 use crate::config::CONFIG;
@@ -155,7 +154,7 @@ impl Jwm {
                 self.animate_layout_arrival(backend, key, origin, destination, false);
             }
         }
-        self.suppress_mouse_focus_until = Some(Instant::now() + Duration::from_millis(300));
+        self.guard_monitor_transfer_focus(target);
         let incoming = self.state.monitors[source].sel.filter(|key| {
             self.state
                 .clients
@@ -458,6 +457,45 @@ mod tests {
         assert_eq!(jwm.get_selected_client_key(), Some(a));
         assert_eq!(jwm.state.clients[hidden_tag].mon, Some(left));
         assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+    }
+
+    #[test]
+    fn monitor_swap_rechecks_the_destination_on_motion_after_the_focus_guard() {
+        let (mut jwm, mut backend, [source, target, _]) = desktop();
+        let outgoing = client(&mut jwm, source, 505, 1, Rect::new(100, 100, 400, 300));
+        let incoming = client(&mut jwm, target, 506, 1, Rect::new(-1400, 200, 400, 300));
+        jwm.state.monitors[source].set_selected_client_for_current_tag(Some(outgoing));
+        jwm.state.monitors[target].set_selected_client_for_current_tag(Some(incoming));
+        jwm.state.motion_mon = Some(target);
+        let window = jwm.state.clients[outgoing].win;
+        jwm.swapmon(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        let area = rect(&jwm, outgoing);
+        let (x, y) = (area.x + area.w / 2, area.y + area.h / 2);
+
+        // Layout events must not undo the keyboard's monitor selection.
+        jwm.handle_regular_enter_generic(&mut backend, window)
+            .unwrap();
+        jwm.on_motion_notify_internal(&mut backend, Some(window), x, y, 0)
+            .unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(source));
+        assert_eq!(jwm.get_selected_client_key(), Some(incoming));
+
+        jwm.suppress_mouse_focus_until = Some(std::time::Instant::now());
+        jwm.on_motion_notify_internal(&mut backend, Some(window), x + 9, y + 11, 0)
+            .unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(target));
+        assert_eq!(jwm.get_selected_client_key(), Some(outgoing));
+    }
+
+    #[test]
+    fn monitor_swap_preserves_unrelated_pointer_history_and_longer_guards() {
+        let (mut jwm, mut backend, [_, _, third]) = desktop();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        jwm.suppress_mouse_focus_until = Some(until);
+        jwm.state.motion_mon = Some(third);
+        jwm.swapmon(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_eq!(jwm.suppress_mouse_focus_until, Some(until));
+        assert_eq!(jwm.state.motion_mon, Some(third));
     }
 
     #[test]

@@ -373,15 +373,7 @@ impl Jwm {
                 && self.state.sel_mon == Some(origin)
                 && self.is_client_visible_on_monitor(client_key, target_mon_key)
             {
-                // A transfer can put the window under a stationary pointer
-                // on the other output. Its queued enter must not take the
-                // keyboard away from the source's next window.
-                self.guard_explicit_focus();
-                if self.state.motion_mon == Some(target_mon_key) {
-                    // Reconsider that output on the next real motion, even
-                    // if the pointer never crosses another window boundary.
-                    self.state.motion_mon = None;
-                }
+                self.guard_monitor_transfer_focus(target_mon_key);
             }
         }
         if is_hidden && let Err(error) = self.persist_minimized_restore_state(backend, client_key) {
