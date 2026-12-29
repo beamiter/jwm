@@ -17,11 +17,12 @@ use crate::{
     },
     remote::{
         RemoteResult,
-        wayland_io::{pump_wayland, pump_wayland_with_input},
+        wayland_io::{TransferPipes, pump_wayland, pump_wayland_with_transfers},
     },
 };
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     unistd::pipe2,
 };
 use std::{
@@ -345,6 +346,34 @@ impl Paste {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
         }
     }
+}
+
+// A client can cancel a paste while the remote file is still arriving.
+// There is no write to discover EPIPE until fulfilment. Reclaim cancelled
+// requests at admission so they cannot exclude a live reader for 25 s.
+fn paste_slot_available(pastes: &mut Vec<Paste>, now: Instant) -> bool {
+    if pastes.len() >= MAX_PASTES {
+        pastes.retain(|paste| {
+            let fd = PollFd::new(paste.pipe.as_fd(), PollFlags::empty());
+            now < paste.deadline && !matches!(poll(&mut [fd], PollTimeout::ZERO), Ok(1))
+        });
+    }
+    pastes.len() < MAX_PASTES
+}
+
+fn transfer_pipes<'a>(read: Option<&'a ReadCopy>, pastes: &'a [Paste]) -> TransferPipes<'a> {
+    let mut pipes = TransferPipes::new();
+    if let Some(copy) = read {
+        pipes.push(PollFd::new(copy.pipe.as_fd(), PollFlags::POLLIN));
+    }
+    for paste in pastes {
+        // A deferred pipe can be writable before there is anything to
+        // send. The command wakeup signals fulfilment or cancellation.
+        if !paste.deferred {
+            pipes.push(PollFd::new(paste.pipe.as_fd(), PollFlags::POLLOUT));
+        }
+    }
+    pipes
 }
 
 // Give each pipe one turn. Only a partial, successful write merits an
@@ -726,9 +755,9 @@ impl Dispatch<Source, ()> for State {
         match event {
             source::Event::Cancelled => state.selection = None,
             source::Event::Send { mime_type, fd }
-                if s.pastes.len() < MAX_PASTES
-                    && state.policy.allows(s.data.content_bit())
-                    && targets(&s.data).contains(&mime_type.as_str()) =>
+                if state.policy.allows(s.data.content_bit())
+                    && targets(&s.data).contains(&mime_type.as_str())
+                    && paste_slot_available(&mut s.pastes, Instant::now()) =>
             {
                 if let Ok(pipe) = nonblocking(fd) {
                     s.pastes
@@ -825,29 +854,31 @@ pub(super) fn run(
         {
             break;
         }
-        let mut transfer = state.reading.is_some();
-        let mut retry_paste = false;
-        if let Some(s) = &mut state.selection {
-            retry_paste = advance_pastes(&s.data, &mut s.pastes);
-            transfer |= !s.pastes.is_empty();
+        let mut deadline = Instant::now() + Duration::from_millis(500);
+        if let Some(copy) = &state.reading {
+            deadline = deadline.min(copy.deadline);
         }
-        // Pipe progress is budgeted. Stop and restriction notifications
-        // interrupt even the idle wait. A refused paste closes its fd.
-        let millis = if retry_paste || commands.has_backlog() {
-            0
-        } else if transfer {
-            2
-        } else {
-            500
-        };
-        let deadline = Instant::now() + Duration::from_millis(millis);
-        if pump_wayland_with_input(
+        if let Some(s) = &mut state.selection {
+            if advance_pastes(&s.data, &mut s.pastes) {
+                deadline = Instant::now();
+            }
+            for paste in &s.pastes {
+                deadline = deadline.min(paste.deadline);
+            }
+        }
+        if commands.has_backlog() {
+            deadline = Instant::now();
+        }
+        if pump_wayland_with_transfers(
             &conn,
             &mut queue,
             &mut state,
             deadline,
             Some(wake.as_fd()),
-            |state| state.reading.as_ref().map(|read| read.pipe.as_fd()),
+            |state| {
+                let pastes = state.selection.as_ref().map_or(&[][..], |s| &s.pastes);
+                transfer_pipes(state.reading.as_ref(), pastes)
+            },
         )
         .is_err()
         {
@@ -950,6 +981,70 @@ mod tests {
         assert!(pastes.is_empty());
         stalled.read_exact(&mut chunk).unwrap();
         assert_eq!(stalled.read(&mut chunk).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancelled_deferred_pastes_leave_room_for_a_live_file_request() {
+        let pending = OfferedData::Pending {
+            token: 7,
+            kind: PendingKind::Files,
+        };
+        let now = Instant::now();
+        let (mut pastes, mut readers): (Vec<_>, Vec<_>) = (0..MAX_PASTES)
+            .map(|_| paste_pipe(&pending, URI_LIST_MIME, now))
+            .unzip();
+        assert!(!paste_slot_available(&mut pastes, now));
+        // Writable but still waiting for the file. Do not spin on POLLOUT.
+        assert!(transfer_pipes(None, &pastes).is_empty());
+        drop(readers.remove(1));
+        assert!(paste_slot_available(&mut pastes, now));
+        assert_eq!(pastes.len(), MAX_PASTES - 1);
+        let (new, reader) = paste_pipe(&pending, URI_LIST_MIME, now);
+        pastes.push(new);
+        readers.push(reader);
+        let ready = OfferedData::files(&["/copy/a b".into()]);
+        assert!(!advance_pastes(&ready, &mut pastes));
+        assert!(pastes.is_empty());
+        for mut reader in readers {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, payload(&ready, URI_LIST_MIME).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn either_paste_can_wake_a_stalled_wayland_pump() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut queue = conn.new_event_queue::<Vec<Paste>>();
+        let data = OfferedData::Png(vec![1; 512 * 1024].into());
+        let (first, stalled) = paste_pipe(&data, "image/png", Instant::now());
+        let (second, mut reader) = paste_pipe(&data, "image/png", Instant::now());
+        for pipe in [&stalled, &reader] {
+            fcntl(pipe, FcntlArg::F_SETPIPE_SZ(4096)).unwrap();
+        }
+        let mut pastes = vec![first, second];
+        let mut awake = |pastes: &mut Vec<Paste>| {
+            pump_wayland_with_transfers(&conn, &mut queue, pastes, Instant::now(), None, |pastes| {
+                transfer_pipes(None, pastes)
+            })
+            .unwrap()
+        };
+        assert!(advance_pastes(&data, &mut pastes));
+        assert!(!awake(&mut pastes));
+        let mut bytes = vec![0; pastes[1].written];
+        reader.read_exact(&mut bytes).unwrap();
+        assert!(awake(&mut pastes));
+        assert!(advance_pastes(&data, &mut pastes));
+        assert!(!awake(&mut pastes));
+        // A closed paste wakes the writer without ending the session.
+        drop(stalled);
+        assert!(awake(&mut pastes));
+        assert!(!advance_pastes(&data, &mut pastes));
+        assert_eq!(pastes.len(), 1);
+        assert!(!awake(&mut pastes));
     }
 
     #[test]

@@ -150,19 +150,22 @@ pub(crate) fn pump_wayland<D: 'static>(
     deadline: Instant,
     wake: Option<BorrowedFd<'_>>,
 ) -> RemoteResult<bool> {
-    pump_wayland_with_input(conn, queue, state, deadline, wake, |_| None)
+    pump_wayland_with_transfers(conn, queue, state, deadline, wake, |_| TransferPipes::new())
 }
 
-/// The optional transfer pipe belongs to the current selection. Borrow it
-/// only across poll, after dispatching any pending replacement or revocation.
-/// Its EOF wakes the caller to finish the transfer.
-pub(crate) fn pump_wayland_with_input<D: 'static>(
+// Keep the ordinary display, wake and one read/write pair on the stack.
+pub(crate) type TransferPipes<'a> = smallvec::SmallVec<[PollFd<'a>; 4]>;
+
+/// Borrow the current selection's pipes only across poll, after dispatching
+/// any replacement or revocation. Pipe events wake the caller to advance
+/// transfers. Only the display and activity descriptors can fail the pump.
+pub(crate) fn pump_wayland_with_transfers<D: 'static>(
     conn: &Connection,
     queue: &mut EventQueue<D>,
     state: &mut D,
     deadline: Instant,
     wake: Option<BorrowedFd<'_>>,
-    input: impl FnOnce(&D) -> Option<BorrowedFd<'_>>,
+    transfers: impl FnOnce(&D) -> TransferPipes<'_>,
 ) -> RemoteResult<bool> {
     let dispatched = queue.dispatch_pending(state)?;
 
@@ -189,21 +192,12 @@ pub(crate) fn pump_wayland_with_input<D: 'static>(
     if needs_write {
         flags |= PollFlags::POLLOUT;
     }
-    // Ordinary pumps still poll only the native fd and any explicit wake.
-    let input = input(state);
-    let mut storage = [
-        PollFd::new(backend.poll_fd(), flags),
-        PollFd::new(
-            wake.or(input).unwrap_or_else(|| backend.poll_fd()),
-            PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP,
-        ),
-        PollFd::new(
-            input.unwrap_or_else(|| backend.poll_fd()),
-            PollFlags::POLLIN,
-        ),
-    ];
-    let count = 1 + usize::from(wake.is_some()) + usize::from(input.is_some());
-    let fds = &mut storage[..count];
+    let mut fds = transfers(state);
+    let native = fds.len();
+    fds.push(PollFd::new(backend.poll_fd(), flags));
+    if let Some(fd) = wake {
+        fds.push(PollFd::new(fd, PollFlags::POLLIN));
+    }
     loop {
         // A zero wait still services already readable messages. In
         // particular a desktop with no video changes must keep processing
@@ -218,7 +212,7 @@ pub(crate) fn pump_wayland_with_input<D: 'static>(
                 PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX)
             },
         );
-        match poll(fds, timeout) {
+        match poll(&mut fds, timeout) {
             Ok(0) => return Ok(false),
             Ok(_) => break,
             Err(nix::errno::Errno::EINTR) if Instant::now() >= deadline => return Ok(false),
@@ -227,10 +221,11 @@ pub(crate) fn pump_wayland_with_input<D: 'static>(
         }
     }
     let ready = activity_readiness(
-        fds[0].revents().unwrap_or(PollFlags::empty()),
-        wake.and_then(|_| fds[1].revents())
+        fds[native].revents().unwrap_or(PollFlags::empty()),
+        wake.and_then(|_| fds[native + 1].revents())
             .unwrap_or(PollFlags::empty()),
     );
+    drop(fds);
     if ready.native_failed {
         return Err(invalid("Wayland compositor disconnected").into());
     }
@@ -308,8 +303,8 @@ mod activity_wake_tests {
         let command = File::from(command);
         let mut signal = File::from(signal);
         let poll = |queue: &mut EventQueue<File>, input: &mut File, wake| {
-            pump_wayland_with_input(&conn, queue, input, Instant::now(), wake, |pipe| {
-                Some(pipe.as_fd())
+            pump_wayland_with_transfers(&conn, queue, input, Instant::now(), wake, |pipe| {
+                smallvec::smallvec![PollFd::new(pipe.as_fd(), PollFlags::POLLIN)]
             })
         };
         assert!(!poll(&mut queue, &mut input, None).unwrap());
