@@ -1355,6 +1355,9 @@ impl Host {
         let (x, y) = presented_point(position, self.panels[index].presented_offset);
         let interactive =
             !sensor && self.panels[index].presented && self.panels[index].scene.reveal.visible();
+        if matches!(event.kind, PointerEventKind::Press { .. }) {
+            self.scroll.button_press(now);
+        }
         if sensor
             && matches!(
                 event.kind,
@@ -1431,7 +1434,6 @@ impl Host {
                 }
             }
             PointerEventKind::Press { button: 0x110, .. } if interactive => {
-                self.scroll.reset();
                 let panel = &mut self.panels[index];
                 panel.pointer_down = true;
                 let hit = panel

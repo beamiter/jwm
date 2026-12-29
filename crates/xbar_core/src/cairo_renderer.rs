@@ -1259,7 +1259,7 @@ impl CairoBar {
                 }
             }
             PointerInput::Press { point, button } => {
-                self.scroll.reset();
+                self.scroll.button_press(Instant::now());
                 self.last_pointer = Some(point);
                 let hover_changed = self.interaction.update_hover(&self.scene, point);
                 let press_changed = if self.scene.action_at(point, button.action()).is_some() {
@@ -3355,6 +3355,15 @@ mod tests {
                     .runtime
                     .is_empty()
             );
+            // A click in the gap does not start a new touchpad gesture.
+            let _ = bar.handle_pointer(PointerInput::Press {
+                point: gap,
+                button: PointerButton::Primary,
+            });
+            let _ = bar.handle_pointer(PointerInput::Release {
+                point: gap,
+                button: PointerButton::Primary,
+            });
             let _ = bar.handle_pointer(PointerInput::Move(brightness));
             assert!(
                 bar.handle_pointer(packet(brightness, ScrollPhase::Moved))

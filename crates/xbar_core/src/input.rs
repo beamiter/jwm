@@ -354,6 +354,16 @@ impl ControlScroll {
         self.last_update = Some(now);
     }
 
+    /// A click interrupts precision scrolling without starting a new gesture
+    /// or extending its idle deadline. Whole wheel notches stay independent.
+    pub fn button_press(&mut self, now: Instant) {
+        if self.precise {
+            self.accumulator.cancel(now);
+        } else {
+            self.reset();
+        }
+    }
+
     /// A real End/Cancelled event releases the explicit physical lifetime.
     pub fn cancel(&mut self, now: Instant) {
         self.accumulator.cancel(now);
@@ -513,6 +523,33 @@ fn scroll_group(id: NodeId) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_fence_momentum_without_delaying_the_next_scroll() {
+        let mut scroll = ControlScroll::default();
+        let now = Instant::now();
+        let edge = BarEdge::Right;
+        let moved = ScrollPhase::Moved;
+        let touch = ScrollDelta::Pixels { x: 0.0, y: 16.0 };
+        let wheel = ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let up = Some(PointerAction::ScrollUp);
+        assert_eq!(scroll.step(NodeId::Audio, edge, touch, moved, now), up);
+        scroll.button_press(now);
+        assert_eq!(
+            scroll.step(NodeId::Brightness, edge, touch, moved, now),
+            None
+        );
+        scroll.button_press(now + SCROLL_GESTURE_IDLE / 2);
+        let next = now + SCROLL_GESTURE_IDLE;
+        assert_eq!(scroll.step(NodeId::Audio, edge, touch, moved, next), up);
+        scroll.button_press(next);
+        assert_eq!(
+            scroll.step(NodeId::Brightness, edge, wheel, moved, next),
+            up
+        );
+        scroll.button_press(next);
+        assert_eq!(scroll.step(NodeId::Audio, edge, wheel, moved, next), up);
+    }
 
     #[test]
     fn precision_scroll_started_in_a_gap_cannot_activate_a_later_target() {
