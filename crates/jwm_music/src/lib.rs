@@ -814,19 +814,20 @@ impl Library {
         }
         preflight()?;
         // The temporary snapshot and staging tables are private to this
-        // connection. The prior table needs only its path key, so it can
-        // store identity directly in that B-tree rather than a second rowid
-        // table. Keep scan_seen layout unchanged for new track publication.
+        // connection. Preserve the unique path lookup used during traversal
+        // and record the original track ID as an integer lookup hint for the
+        // publication comparison. The ID is not part of catalog equality.
+        // Keep scan_seen layout unchanged for new track publication.
         // Walk and probe without keeping the main writer locked.
         self.connection.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL) WITHOUT ROWID;
+            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(track_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, identity TEXT NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
                  title TEXT, artist TEXT, album TEXT, duration REAL);
              DELETE FROM scan_prior;
              DELETE FROM scan_seen;",
         )?;
         let original_tracks = self.connection.execute(
-            "INSERT INTO scan_prior SELECT path, identity FROM tracks WHERE root_id=?1",
+            "INSERT INTO scan_prior(track_id,path,identity) SELECT id,path,identity FROM tracks WHERE root_id=?1",
             [root_id],
         )?;
         let directory = std::fs::OpenOptions::new()
@@ -893,7 +894,7 @@ impl Library {
                 row.get::<_, i64>(0)
             })
             .optional()?;
-        if current_root != Some(root_id) || scan_catalog_changed(&transaction, root_id)? {
+        if current_root != Some(root_id) || scan_catalog_changed_by_id(&transaction, root_id)? {
             return Err("Music catalog changed during scan; retry".into());
         }
         if summary.indexed != 0 {
@@ -1040,6 +1041,27 @@ fn scan_catalog_changed(connection: &Connection, root_id: i64) -> rusqlite::Resu
         [root_id],
         |row| row.get(0),
     )
+}
+
+// The rowid join is an exact positive proof, not a new catalog identity
+// rule. Equal counts and identical path/identity per original ID imply
+// identical unique path sets. A changed ID alone is not a conflict under
+// the established path-set policy. Fall back to the original comparison
+// for an ambiguous same-count result, in the same read/write transaction.
+fn scan_catalog_changed_by_id(connection: &Connection, root_id: i64) -> rusqlite::Result<bool> {
+    let proof: Option<bool> = connection.query_row(
+        "SELECT CASE
+            WHEN (SELECT count(*) FROM tracks WHERE root_id=?1) != (SELECT count(*) FROM scan_prior) THEN 1
+            WHEN EXISTS(SELECT 1 FROM tracks t LEFT JOIN scan_prior p ON p.track_id=t.id
+              WHERE t.root_id=?1 AND (p.path IS NULL OR p.path != t.path OR p.identity != t.identity))
+            THEN NULL ELSE 0 END",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    match proof {
+        Some(changed) => Ok(changed),
+        None => scan_catalog_changed(connection, root_id),
+    }
 }
 
 type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + 'a;
@@ -2876,6 +2898,55 @@ mod publication_comparison_probe {
     }
 
     #[test]
+    fn rowid_proof_preserves_original_path_identity_equality() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "CREATE INDEX tracks_by_root ON tracks(root_id);
+             INSERT INTO roots VALUES(1,'/music'),(2,'/other');
+             INSERT INTO tracks VALUES(1,1,'/music/一.flac','old-a','a','','',NULL),
+              (2,1,'/music/二.flac','old-b','b','','',NULL),
+              (3,2,'/other/一.flac','other','c','','',NULL);
+             CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+             INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;"
+        ).unwrap();
+        for (edit, expected) in [
+            ("SELECT 1", false),
+            ("UPDATE tracks SET identity='new-a' WHERE id=1", true),
+            ("UPDATE tracks SET path='/music/new.flac' WHERE id=1", true),
+            ("DELETE FROM tracks WHERE id=2", true),
+            (
+                "INSERT INTO tracks VALUES(4,1,'/music/new.flac','new','d','','',NULL)",
+                true,
+            ),
+            ("UPDATE tracks SET root_id=2 WHERE id=2", true),
+            (
+                "UPDATE tracks SET root_id=2 WHERE id=2; UPDATE tracks SET root_id=1 WHERE id=3",
+                true,
+            ),
+            ("UPDATE tracks SET id=4 WHERE id=1", false),
+            (
+                "UPDATE tracks SET id=4 WHERE id=1; UPDATE tracks SET id=1 WHERE id=2; UPDATE tracks SET id=2 WHERE id=4",
+                false,
+            ),
+            ("UPDATE tracks SET id=4,identity='other' WHERE id=1", true),
+            ("UPDATE tracks SET identity='changed' WHERE id=3", false),
+        ] {
+            c.execute_batch("SAVEPOINT compare").unwrap();
+            c.execute_batch(edit).unwrap();
+            assert_eq!(changed(&c, OLD), expected, "{edit}");
+            assert_eq!(scan_catalog_changed(&c, 1).unwrap(), expected, "{edit}");
+            assert_eq!(
+                scan_catalog_changed_by_id(&c, 1).unwrap(),
+                expected,
+                "{edit}"
+            );
+            c.execute_batch("ROLLBACK TO compare; RELEASE compare")
+                .unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "100K WAL queue latency during unchanged catalog validation; run explicitly"]
     fn unchanged_scan_queue_latency() {
         let fixture =
@@ -3016,5 +3087,254 @@ mod publication_comparison_probe {
             "equal 100K root; EXCEPT/indexed ms p50,p95 {:?}",
             times.map(|v| ((v[9] + v[10]) / 2., v[18]))
         );
+    }
+}
+
+#[cfg(test)]
+mod scan_identity_pair {
+    use super::*;
+
+    #[test]
+    #[ignore = "owned 30K file Music scan AB/AA; run explicitly"]
+    fn scan_identity_pair() {
+        let base = PathBuf::from(std::env::var_os("JWM_SCAN_PAIR_FIXTURE").unwrap());
+        assert_eq!(
+            std::fs::read(base.join(".jwm-scan-benchmark")).unwrap(),
+            b"owned synthetic scan fixture\n"
+        );
+        let root = base.join("music");
+        let mut lib = Library::open(&base.join("catalog.db")).unwrap();
+        lib.add_root(&root).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                artist: "artist".into(),
+                album: "album".into(),
+                duration_seconds: Some(60.0),
+            })
+        };
+        let initial = lib
+            .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!(initial.indexed + initial.unchanged, 30_000);
+        type Row = (
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<f64>,
+        );
+        let rows = |c: &Connection| {
+            let mut q = c.prepare("SELECT id,root_id,path,identity,title,artist,album,duration FROM tracks ORDER BY id").unwrap();
+            q.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<Row>>>()
+            .unwrap()
+        };
+        let before = rows(&lib.connection);
+        assert_eq!(before.len(), 30_000);
+        if lib.queue().unwrap().is_empty() {
+            let id = lib.enqueue(Path::new(&before[0].2)).unwrap();
+            let source = lib.open_queued_session(Some(id)).unwrap();
+            assert!(
+                lib.save_queue_playback(&QueuePlayback {
+                    queue_id: id,
+                    session_epoch: source.session_epoch,
+                    position_us: 1_400_000,
+                    state: "Paused".into()
+                })
+                .unwrap()
+            );
+        }
+        let queue = serde_json::to_string(&lib.queue().unwrap()).unwrap();
+        let state = |c: &Connection| -> (i64, i64, i64, String) {
+            c.query_row("SELECT queue_id,session_epoch,position_us,state FROM queue_playback WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+        };
+        let checkpoint = state(&lib.connection);
+        let started = Instant::now();
+        let summary = lib
+            .scan_with_probe(
+                &root,
+                &cancelled,
+                || Ok(()),
+                |_, _, _| panic!("unchanged source unexpectedly re-probed"),
+            )
+            .unwrap();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            (
+                summary.visited,
+                summary.unchanged,
+                summary.indexed,
+                summary.removed,
+                summary.rejected
+            ),
+            (30_000, 30_000, 0, 0, 0)
+        );
+        assert_eq!(rows(&lib.connection), before);
+        assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
+        assert_eq!(state(&lib.connection), checkpoint);
+        lib.connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+        println!("SCAN_IDENTITY_PAIR,{ms:.6}");
+    }
+}
+
+#[cfg(test)]
+mod rowid_lock_pair {
+    use super::*;
+
+    #[test]
+    #[ignore = "100K track real WAL writer contention; run explicitly"]
+    fn rowid_lock_pair() {
+        let base = PathBuf::from(std::env::var_os("JWM_ROWID_LOCK_FIXTURE").unwrap());
+        assert!(
+            std::fs::read_dir(&base).unwrap().next().is_none(),
+            "use an empty owned directory for this benchmark"
+        );
+        for shuffled in [false, true] {
+            let db = base.join(if shuffled {
+                "shuffled.db"
+            } else {
+                "ordered.db"
+            });
+            let mut scanner = Library::open(&db).unwrap();
+            scanner
+                .connection
+                .execute_batch("INSERT INTO roots VALUES(1,'/music'),(2,'/other')")
+                .unwrap();
+            let insert = if shuffled {
+                "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<200000)
+                 INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration)
+                 SELECT n,CASE WHEN n<=100000 THEN 1 ELSE 2 END,printf('/music/%07d 歌曲.wav',n*7919%1000000),printf('identity-%d',n),'title','artist','album',60.0 FROM i"
+            } else {
+                "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<200000)
+                 INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration)
+                 SELECT n,CASE WHEN n<=100000 THEN 1 ELSE 2 END,printf('/music/%07d 歌曲.wav',n),printf('identity-%d',n),'title','artist','album',60.0 FROM i"
+            };
+            scanner.connection.execute(insert, []).unwrap();
+            scanner.connection.execute_batch("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=200000; UPDATE queue_state SET cursor=last_insert_rowid() WHERE singleton=1; INSERT INTO queue_playback(singleton,queue_id,session_epoch,position_us,state)
+                SELECT 1,cursor,epoch,1400000,'Paused' FROM queue_state CROSS JOIN queue_session").unwrap();
+            let checkpoint = |db: &Connection| -> (i64, i64, i64, String) {
+                db.query_row("SELECT queue_id,session_epoch,position_us,state FROM queue_playback WHERE singleton=1",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+            };
+            let initial_checkpoint = checkpoint(&scanner.connection);
+            let mut prior_id = initial_checkpoint.0;
+            let stage = |db: &Connection, proposed: bool| {
+                db.execute_batch("DROP TABLE IF EXISTS temp.scan_prior")
+                    .unwrap();
+                let started = Instant::now();
+                if proposed {
+                    db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL); INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1").unwrap();
+                } else {
+                    db.execute_batch("CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY,identity TEXT NOT NULL) WITHOUT ROWID; INSERT INTO scan_prior SELECT path,identity FROM tracks WHERE root_id=1").unwrap();
+                }
+                started.elapsed().as_secs_f64() * 1000.0
+            };
+            for trial in 0..8 {
+                for aa in [trial % 2 != 0, trial % 2 == 0] {
+                    for slot in [trial % 2, 1 - trial % 2] {
+                        let proposed = slot == 1 && !aa;
+                        let stage_ms = stage(&scanner.connection, proposed);
+                        let pages: i64 = scanner
+                            .connection
+                            .query_row("PRAGMA temp.page_count", [], |r| r.get(0))
+                            .unwrap();
+                        let free: i64 = scanner
+                            .connection
+                            .query_row("PRAGMA temp.freelist_count", [], |r| r.get(0))
+                            .unwrap();
+                        let page_size: i64 = scanner
+                            .connection
+                            .query_row("PRAGMA temp.page_size", [], |r| r.get(0))
+                            .unwrap();
+                        let temp_bytes = (pages - free) * page_size;
+                        let mut writer = Library::open(&db).unwrap();
+                        writer.connection.busy_timeout(Duration::ZERO).unwrap();
+                        let tx = scanner
+                            .connection
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .unwrap();
+                        let held = writer
+                            .connection
+                            .transaction_with_behavior(TransactionBehavior::Immediate);
+                        assert!(
+                            held.err().is_some_and(|e| e.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy))
+                        );
+                        writer
+                            .connection
+                            .busy_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+                        let (writer_ms, id, validation_ms, publish_ms) = std::thread::scope(
+                            |scope| {
+                                let worker=scope.spawn(move ||{
+                                ready_tx.send(()).unwrap();
+                                let start=Instant::now();
+                                let next=writer.connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                                next.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=200000",[]).unwrap();
+                                let id=next.last_insert_rowid();
+                                next.commit().unwrap();
+                                (start.elapsed().as_secs_f64()*1000.0,id)
+                            });
+                                ready_rx.recv().unwrap();
+                                let start = Instant::now();
+                                assert!(!if proposed {
+                                    scan_catalog_changed_by_id(&tx, 1).unwrap()
+                                } else {
+                                    scan_catalog_changed(&tx, 1).unwrap()
+                                });
+                                let validation_ms = start.elapsed().as_secs_f64() * 1000.0;
+                                tx.execute("UPDATE tracks SET duration=duration+1 WHERE id=1", [])
+                                    .unwrap();
+                                tx.commit().unwrap();
+                                let publish_ms = start.elapsed().as_secs_f64() * 1000.0;
+                                let (writer_ms, id) = worker.join().unwrap();
+                                (writer_ms, id, validation_ms, publish_ms)
+                            },
+                        );
+                        assert_eq!(id, prior_id + 1);
+                        prior_id = id;
+                        assert_eq!(checkpoint(&scanner.connection), initial_checkpoint);
+                        println!(
+                            "ROWID_LOCK,{shuffled},{aa},{trial},{slot},{stage_ms:.6},{validation_ms:.6},{publish_ms:.6},{writer_ms:.6},{temp_bytes}"
+                        );
+                    }
+                }
+            }
+            let queue = scanner.queue().unwrap();
+            assert_eq!(queue.len(), 33);
+            assert!(queue.iter().all(|item| item.unchanged));
+            assert_eq!(queue.iter().filter(|item| item.current).count(), 1);
+            assert_eq!(checkpoint(&scanner.connection), initial_checkpoint);
+            scanner
+                .connection
+                .execute(
+                    "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                    [],
+                )
+                .unwrap();
+        }
     }
 }
