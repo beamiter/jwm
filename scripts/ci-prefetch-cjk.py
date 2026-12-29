@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 ATTEMPT_SECONDS = 90
 APT_HELPER = "/usr/lib/apt/apt-helper"
@@ -56,7 +56,17 @@ def archive_record(output):
         unquote(match.group(1).rsplit("/", 1)[-1]),
     ):
         raise ValueError("unexpected Ubuntu CJK archive path")
-    return filename, int(size), digest, uri, "https://archive.ubuntu.com/ubuntu" + match.group(1)
+    # The Native Apps job can already select archive.ubuntu.com as its
+    # primary. Repeating that same host after a timeout is not failover.
+    # Use the distinct Ubuntu Azure archive in that case; for other primary
+    # mirrors keep the original official archive fallback. The authenticated
+    # mirror-independent pool path, exact size and SHA256 remain unchanged.
+    fallback_host = (
+        "azure.archive.ubuntu.com"
+        if urlsplit(uri).hostname == "archive.ubuntu.com"
+        else "archive.ubuntu.com"
+    )
+    return filename, int(size), digest, uri, f"https://{fallback_host}/ubuntu" + match.group(1)
 
 
 def prepare_download_directory(folder):
@@ -86,7 +96,7 @@ def prefetch(options):
                           str(archive), digest], cwd=folder)
         if status:
             archive.unlink(missing_ok=True)
-            print(f"CJK primary download failed ({status}); trying official archive", flush=True)
+            print(f"CJK primary download failed ({status}); trying a distinct official archive", flush=True)
             status = bounded([APT_HELPER, *options, "download-file", fallback,
                               str(archive), digest], cwd=folder)
         if status:

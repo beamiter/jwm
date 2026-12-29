@@ -85,7 +85,7 @@ class PrefetchTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 prefetch.archive_record(bad)
 
-    def exercise(self, statuses, data=DATA):
+    def exercise(self, statuses, data=DATA, record=RECORD):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory)
             calls = []
@@ -96,7 +96,7 @@ class PrefetchTests(unittest.TestCase):
                     target = Path(command[-2])
                     target.write_bytes(data)
                 return status
-            selected = subprocess.CompletedProcess([], 0, RECORD, "")
+            selected = subprocess.CompletedProcess([], 0, record, "")
             with patch.object(prefetch, "CACHE", cache), patch.object(prefetch, "bounded", acquire), \
                  patch.object(prefetch, "prepare_download_directory"), \
                  patch.object(prefetch.subprocess, "run", return_value=selected) as select:
@@ -123,6 +123,21 @@ class PrefetchTests(unittest.TestCase):
             self.assertEqual(calls[1][-3], prefetch.archive_record(RECORD)[4])
             self.assertEqual(calls[1][-1], HASH)
             self.assertTrue(all("install" not in call for call in calls))
+
+    def test_selected_official_archive_has_distinct_fallback(self):
+        for primary_host in ("https://archive.ubuntu.com", "http://archive.ubuntu.com",
+                             "https://ARCHIVE.ubuntu.com"):
+            primary = URL.replace("http://us-east-2.ec2.archive.ubuntu.com", primary_host)
+            record = RECORD.replace(URL, primary)
+            name, size, digest, selected, fallback = prefetch.archive_record(record)
+            self.assertEqual((name, size, digest, selected), (NAME, len(DATA), HASH, primary))
+            self.assertEqual(fallback, URL.replace("http://us-east-2.ec2.archive.ubuntu.com",
+                                                 "https://azure.archive.ubuntu.com"))
+            calls = self.exercise([124, 0], record=record)
+            self.assertEqual([call[-3] for call in calls], [primary, fallback])
+            self.assertTrue(all(call[-1] == HASH for call in calls))
+            self.assertEqual(calls[0][-2], calls[1][-2])
+            self.exercise([124, 100], record=record)
 
     def test_both_mirrors_failed_never_populates_cache(self):
         self.exercise([124, 100])
