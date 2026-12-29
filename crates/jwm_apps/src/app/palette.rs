@@ -723,6 +723,39 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     Some("Ctrl+G"),
                 ),
             ]);
+            result.push(command(
+                Action::ToggleReading,
+                "打开阅读模式",
+                &["reader", "reading", "阅读", "沉浸"],
+                Some("F8"),
+            ));
+            if app.markdown_source() {
+                result.push(command(
+                    Action::ToggleFormatBar,
+                    "切换格式工具栏",
+                    &["format", "toolbar", "格式", "markdown"],
+                    Some("Ctrl+Shift+M"),
+                ));
+                if app.focus == super::Focus::Editor {
+                    result.extend(super::writing::commands());
+                }
+            }
+            if notes.find.enabled {
+                result.extend([
+                    command(
+                        Action::FindCase,
+                        "切换区分大小写",
+                        &["match case", "大小写"],
+                        Some("Alt+C"),
+                    ),
+                    command(
+                        Action::FindWord,
+                        "切换全词匹配",
+                        &["whole word", "全词", "整词"],
+                        Some("Alt+W"),
+                    ),
+                ]);
+            }
             if notes.sync_scope().is_some() {
                 result.push(command(
                     Action::SyncPreview,

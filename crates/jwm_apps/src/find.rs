@@ -1,5 +1,6 @@
 //! Literal document search and explicit, undoable replacement operations.
 use crate::editor::Editor;
+use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_QUERY_BYTES: usize = 4096;
@@ -10,6 +11,119 @@ fn valid_query(query: &str) -> bool {
     !query.is_empty() && query.len() <= MAX_QUERY_BYTES && !query.contains(['\r', '\n', '\0'])
 }
 
+/// Advance through Unicode word boundaries without allocating a second index
+/// for the entire document. Separate cursors handle overlapping candidates.
+struct Boundaries<'a> {
+    cursor: unicode_segmentation::UWordBoundIndices<'a>,
+    current: usize,
+    end: usize,
+}
+impl<'a> Boundaries<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            cursor: text.split_word_bound_indices(),
+            current: 0,
+            end: text.len(),
+        }
+    }
+    fn contains(&mut self, at: usize) -> bool {
+        while self.current < at {
+            self.current = self.cursor.next().map_or(self.end, |(offset, _)| offset);
+        }
+        self.current == at
+    }
+}
+
+/// Unicode lowercase matching streams through the source with a bounded KMP
+/// window. No folded copy of a potentially 8 MiB document is retained.
+fn matches(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> (Vec<Range<usize>>, bool) {
+    let mut output = Vec::new();
+    let mut starts = Boundaries::new(text);
+    let mut ends = Boundaries::new(text);
+    let mut accept = |range: Range<usize>| {
+        if output
+            .last()
+            .is_some_and(|previous: &Range<usize>| range.start < previous.end)
+            || whole_word && !(starts.contains(range.start) && ends.contains(range.end))
+        {
+            return true;
+        }
+        if output.len() == MAX_MATCHES {
+            return false;
+        }
+        output.push(range);
+        true
+    };
+    if case_sensitive && !whole_word {
+        for (at, value) in text.match_indices(query) {
+            if !accept(at..at + value.len()) {
+                return (output, true);
+            }
+        }
+    } else {
+        // Filtering a candidate for word boundaries must not discard a later
+        // overlapping candidate. KMP advances one source scalar at a time.
+        let needle: Vec<char> = if case_sensitive {
+            query.chars().collect()
+        } else {
+            query.chars().flat_map(char::to_lowercase).collect()
+        };
+        let mut prefix = vec![0; needle.len()];
+        let mut matched = 0;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        matched = 0;
+        let mut window = VecDeque::with_capacity(needle.len());
+        for (at, ch) in text.char_indices() {
+            let end = at + ch.len_utf8();
+            let mut folded = ch.to_lowercase();
+            let fold_len = if case_sensitive {
+                1
+            } else {
+                folded.clone().count()
+            };
+            for index in 0..fold_len {
+                let fold = if case_sensitive {
+                    ch
+                } else {
+                    folded.next().unwrap()
+                };
+                window.push_back((at, end, index == 0, index + 1 == fold_len));
+                if window.len() > needle.len() {
+                    window.pop_front();
+                }
+                while matched > 0 && fold != needle[matched] {
+                    matched = prefix[matched - 1];
+                }
+                if fold == needle[matched] {
+                    matched += 1;
+                }
+                if matched == needle.len() {
+                    let first = window.front().unwrap();
+                    let last = window.back().unwrap();
+                    if first.2 && last.3 && !accept(first.0..last.1) {
+                        return (output, true);
+                    }
+                    matched = prefix[matched - 1];
+                }
+            }
+        }
+    }
+    (output, false)
+}
+
 #[derive(Default)]
 pub(crate) struct Find {
     pub enabled: bool,
@@ -17,12 +131,37 @@ pub(crate) struct Find {
     pub replace_enabled: bool,
     pub replacement: Editor,
     pub total: usize,
-    offsets: Vec<usize>,
+    offsets: Vec<Range<usize>>,
+    ignore_case: bool,
+    whole_word: bool,
     truncated: bool,
     current: Option<(usize, usize)>,
     revisions: Option<(u64, u64)>,
 }
 impl Find {
+    pub fn case_sensitive(&self) -> bool {
+        !self.ignore_case
+    }
+    pub fn whole_word(&self) -> bool {
+        self.whole_word
+    }
+    pub fn toggle_case(&mut self, editor: &mut Editor) {
+        if self.composing(editor) {
+            return;
+        }
+        self.ignore_case = !self.ignore_case;
+        self.revisions = None;
+        self.sync(editor);
+    }
+    pub fn toggle_word(&mut self, editor: &mut Editor) {
+        if self.composing(editor) {
+            return;
+        }
+        self.whole_word = !self.whole_word;
+        self.revisions = None;
+        self.sync(editor);
+    }
+
     /// Seed a literal query without editing or moving the source selection.
     pub fn use_selection(&mut self, editor: &Editor) -> bool {
         let range = editor.selection();
@@ -32,16 +171,12 @@ impl Find {
         if !valid_query(query) {
             return false;
         }
-        let mut offsets = Vec::new();
-        let mut truncated = false;
-        for (offset, _) in editor.text.match_indices(query) {
-            if offsets.len() == MAX_MATCHES {
-                truncated = true;
-                break;
-            }
-            offsets.push(offset);
-        }
-        let current = offsets.binary_search(&range.start).ok();
+        let (offsets, truncated) =
+            matches(&editor.text, query, self.case_sensitive(), self.whole_word);
+        let current = offsets
+            .binary_search_by_key(&range.start, |range| range.start)
+            .ok()
+            .filter(|&i| offsets[i] == range);
         // Do not move to a different result if existing non-overlap semantics
         // would skip the chosen occurrence.
         let Some(current) = current else {
@@ -79,19 +214,20 @@ impl Find {
         if !valid_query(&self.query.text) {
             return;
         }
-        for (offset, _) in editor.text.match_indices(&self.query.text) {
-            if self.offsets.len() == MAX_MATCHES {
-                self.truncated = true;
-                break;
-            }
-            self.offsets.push(offset);
-        }
+        (self.offsets, self.truncated) = matches(
+            &editor.text,
+            &self.query.text,
+            self.case_sensitive(),
+            self.whole_word,
+        );
         self.total = self.offsets.len();
         let selection = editor.selection();
         if select_match {
             self.select_after(editor, selection.start);
-        } else if selection.len() == self.query.text.len()
-            && let Ok(index) = self.offsets.binary_search(&selection.start)
+        } else if let Ok(index) = self
+            .offsets
+            .binary_search_by_key(&selection.start, |range| range.start)
+            && self.offsets[index] == selection
         {
             self.current = Some((index, selection.start));
         }
@@ -102,10 +238,10 @@ impl Find {
             self.current = None;
             return;
         }
-        let index = self.offsets.partition_point(|&offset| offset < at) % self.offsets.len();
-        let offset = self.offsets[index];
-        self.current = Some((index, offset));
-        editor.select(offset..offset + self.query.text.len());
+        let index = self.offsets.partition_point(|range| range.start < at) % self.offsets.len();
+        let range = self.offsets[index].clone();
+        self.current = Some((index, range.start));
+        editor.select(range);
     }
 
     pub fn navigate(&mut self, editor: &mut Editor, backwards: bool) {
@@ -117,21 +253,24 @@ impl Find {
         if backwards {
             let before = self
                 .offsets
-                .partition_point(|&offset| offset < selection.start);
+                .partition_point(|range| range.start < selection.start);
             let index = before.checked_sub(1).unwrap_or(self.offsets.len() - 1);
-            let offset = self.offsets[index];
-            self.current = Some((index, offset));
-            editor.select(offset..offset + self.query.text.len());
+            let range = self.offsets[index].clone();
+            self.current = Some((index, range.start));
+            editor.select(range);
         } else {
             self.select_after(editor, selection.end);
         }
     }
 
-    fn validate_replacement(&self, editor: &Editor) -> Result<(), String> {
-        if !editor.preedit.is_empty()
+    fn composing(&self, editor: &Editor) -> bool {
+        !editor.preedit.is_empty()
             || !self.query.preedit.is_empty()
             || !self.replacement.preedit.is_empty()
-        {
+    }
+
+    fn validate_replacement(&self, editor: &Editor) -> Result<(), String> {
+        if self.composing(editor) {
             return Err("请先完成输入法组词，再执行替换。".into());
         }
         if !valid_query(&self.query.text) {
@@ -148,13 +287,17 @@ impl Find {
         Ok(())
     }
 
-    fn result_length(&self, editor: &Editor, count: usize, limit: usize) -> Result<usize, String> {
-        let length = self
-            .query
+    fn result_length(
+        &self,
+        editor: &Editor,
+        count: usize,
+        removed: usize,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let length = editor
             .text
             .len()
-            .checked_mul(count)
-            .and_then(|removed| editor.text.len().checked_sub(removed))
+            .checked_sub(removed)
             .zip(self.replacement.text.len().checked_mul(count))
             .and_then(|(remaining, inserted)| remaining.checked_add(inserted));
         length
@@ -170,18 +313,25 @@ impl Find {
         self.validate_replacement(editor)?;
         self.document_edited(editor);
         let selection = editor.selection();
-        let exact = selection.len() == self.query.text.len()
-            && self.offsets.binary_search(&selection.start).is_ok()
-            && editor.text.get(selection.clone()) == Some(self.query.text.as_str());
+        let exact = self
+            .offsets
+            .binary_search_by_key(&selection.start, |range| range.start)
+            .ok()
+            .is_some_and(|index| self.offsets[index] == selection);
         if !exact {
             self.select_after(editor, selection.start);
             return Ok(false);
         }
-        if self.query.text == self.replacement.text {
+        if editor.text[selection.clone()] == self.replacement.text {
             self.select_after(editor, selection.end);
             return Ok(false);
         }
-        self.result_length(editor, 1, limit)?;
+        self.current = self
+            .offsets
+            .binary_search_by_key(&selection.start, |range| range.start)
+            .ok()
+            .map(|i| (i, selection.start));
+        self.result_length(editor, 1, selection.len(), limit)?;
         let end = selection.start + self.replacement.text.len();
         editor.insert(&self.replacement.text);
         self.document_edited(editor);
@@ -199,12 +349,22 @@ impl Find {
         if self.truncated {
             return Err("匹配超过 100000 处，请缩小查找范围后再全部替换。".into());
         }
-        if self.total == 0 || self.query.text == self.replacement.text {
+        if self.total == 0
+            || self
+                .offsets
+                .iter()
+                .all(|range| editor.text[range.clone()] == self.replacement.text)
+        {
             return Ok(0);
         }
-        let length = self.result_length(editor, self.total, limit)?;
-        let start = self.offsets[0];
-        let end = self.offsets[self.total - 1] + self.query.text.len();
+        let length = self.result_length(
+            editor,
+            self.total,
+            self.offsets.iter().map(Range::len).sum(),
+            limit,
+        )?;
+        let start = self.offsets[0].start;
+        let end = self.offsets[self.total - 1].end;
         let replaced_len = length - (editor.text.len() - (end - start));
         let mut replacement = String::with_capacity(replaced_len);
         let mut previous = start;
@@ -212,23 +372,27 @@ impl Find {
         let mut mapped_cursor = old_cursor;
         let mut prior_removed = 0;
         let mut prior_inserted = 0;
-        for &offset in &self.offsets {
-            replacement.push_str(&editor.text[previous..offset]);
+        for range in &self.offsets {
+            replacement.push_str(&editor.text[previous..range.start]);
             replacement.push_str(&self.replacement.text);
-            previous = offset + self.query.text.len();
-            if old_cursor >= offset {
+            previous = range.end;
+            if old_cursor >= range.start {
                 mapped_cursor = if old_cursor < previous {
-                    offset - prior_removed + prior_inserted + self.replacement.text.len()
+                    range.start - prior_removed + prior_inserted + self.replacement.text.len()
                 } else {
-                    old_cursor - prior_removed - self.query.text.len()
+                    old_cursor - prior_removed - range.len()
                         + prior_inserted
                         + self.replacement.text.len()
                 };
             }
-            prior_removed += self.query.text.len();
+            prior_removed += range.len();
             prior_inserted += self.replacement.text.len();
         }
-        let count = self.total;
+        let count = self
+            .offsets
+            .iter()
+            .filter(|range| editor.text[(*range).clone()] != self.replacement.text)
+            .count();
         editor.select(start..end);
         editor.insert(&replacement);
         // Replacement text may join a combining sequence across either edge.
@@ -245,10 +409,10 @@ impl Find {
         Ok(count)
     }
     fn current_index(&self, editor: &Editor) -> Option<usize> {
-        let (index, offset) = self.current?;
+        let (index, _) = self.current?;
         (self.revisions == Some((editor.revision, self.query.revision))
-            && editor.selection() == (offset..offset + self.query.text.len()))
-            .then_some(index)
+            && self.offsets.get(index) == Some(&editor.selection()))
+        .then_some(index)
     }
 
     pub fn has_current_match(&self, editor: &Editor) -> bool {
@@ -257,7 +421,13 @@ impl Find {
 
     pub fn label(&self, editor: &Editor) -> String {
         if self.query.text.is_empty() {
-            "区分大小写 · 文本查找".into()
+            match (self.case_sensitive(), self.whole_word) {
+                (true, false) => "区分大小写 · 文本查找",
+                (false, false) => "忽略大小写 · 文本查找",
+                (true, true) => "区分大小写 · 全字匹配",
+                (false, true) => "忽略大小写 · 全字匹配",
+            }
+            .into()
         } else if !valid_query(&self.query.text) {
             "请输入不超过 4096 字节的单行文本".into()
         } else if self.truncated {
@@ -275,6 +445,174 @@ impl Find {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn word_filter_keeps_later_overlapping_candidates_in_both_case_modes() {
+        for case_sensitive in [true, false] {
+            assert_eq!(matches("ax x x", "x x", case_sensitive, true).0, vec![3..6]);
+        }
+        let mut editor = Editor::new("ax x x".into());
+        let mut find = Find::default();
+        find.query.insert("x x");
+        find.replacement.insert("ok");
+        find.toggle_word(&mut editor);
+        assert_eq!(editor.selection(), 3..6);
+        assert_eq!(
+            find.replace_all(&mut editor, MAX_DOCUMENT_BYTES).unwrap(),
+            1
+        );
+        assert_eq!(editor.text, "ax ok");
+    }
+
+    #[test]
+    fn insensitive_replace_all_reports_only_changed_source_ranges() {
+        let mut editor = Editor::new("cat CAT Cat cat".into());
+        let mut find = Find::default();
+        find.query.insert("cat");
+        find.replacement.insert("cat");
+        find.toggle_case(&mut editor);
+        assert_eq!(find.total, 4);
+        assert_eq!(
+            find.replace_all(&mut editor, MAX_DOCUMENT_BYTES).unwrap(),
+            2
+        );
+        assert_eq!(editor.text, "cat cat cat cat");
+        assert_eq!(editor.revision, 1);
+        assert_eq!(
+            find.replace_all(&mut editor, MAX_DOCUMENT_BYTES).unwrap(),
+            0
+        );
+        assert_eq!(editor.revision, 1);
+    }
+
+    #[test]
+    fn modes_refresh_ranges_without_edits_and_whole_word_uses_unicode_boundaries() {
+        let mut editor = Editor::new("cat Cat cats cat_1 猫猫 café cafe\u{301}".into());
+        let mut find = Find::default();
+        assert!(find.case_sensitive() && !find.whole_word());
+        find.query.insert("cat");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 3);
+        find.toggle_case(&mut editor);
+        assert_eq!(find.total, 4);
+        find.toggle_word(&mut editor);
+        assert_eq!(find.total, 2);
+        find.navigate(&mut editor, false);
+        assert_eq!(&editor.text[editor.selection()], "Cat");
+        find.toggle_case(&mut editor);
+        assert_eq!(find.total, 1);
+        find.query.select_all();
+        find.query.insert("猫");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 2);
+        find.query.select_all();
+        find.query.insert("cafe");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 0, "combining mark belongs to the word");
+        find.query.select_all();
+        find.query.insert("cafe\u{301}");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 1);
+        let selected = editor.selection();
+        find.query.preedit = "组词".into();
+        find.toggle_case(&mut editor);
+        find.toggle_word(&mut editor);
+        assert!(find.case_sensitive() && find.whole_word());
+        assert_eq!(editor.selection(), selected);
+        assert_eq!(editor.revision, 0);
+    }
+
+    #[test]
+    fn lowercase_expansion_matches_complete_scalars_and_replaces_real_byte_lengths() {
+        let mut editor = Editor::new("K K k\r\nİ i\u{307}".into());
+        let mut find = Find::default();
+        find.query.insert("k");
+        find.toggle_case(&mut editor);
+        assert_eq!(find.total, 3);
+        assert_eq!(editor.selection(), 0..3);
+        find.replacement.insert("X");
+        let before = editor.text.clone();
+        assert!(find.replace_all(&mut editor, before.len() - 3).is_err());
+        assert_eq!(editor.text, before);
+        assert_eq!(find.replace_all(&mut editor, before.len() - 2).unwrap(), 3);
+        assert_eq!(editor.text, "X X X\r\nİ i\u{307}");
+        find.query.select_all();
+        find.query.insert("i");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 1, "plain i cannot match a partial İ expansion");
+        assert_eq!(&editor.text[editor.selection()], "i");
+        find.query.select_all();
+        find.query.insert("i\u{307}");
+        find.sync(&mut editor);
+        assert_eq!(find.total, 2);
+        assert_eq!(&editor.text[editor.selection()], "i\u{307}");
+        find.navigate(&mut editor, false);
+        assert_eq!(&editor.text[editor.selection()], "İ");
+        assert!(
+            find.replace_current(&mut editor, MAX_DOCUMENT_BYTES)
+                .unwrap()
+        );
+        assert_eq!(editor.text, "X X X\r\nX i\u{307}");
+        find.sync(&mut editor);
+        assert_eq!(
+            find.replace_all(&mut editor, MAX_DOCUMENT_BYTES).unwrap(),
+            1
+        );
+        assert_eq!(editor.text, "X X X\r\nX X");
+    }
+
+    #[test]
+    fn folded_stream_agrees_with_a_scalar_aligned_reference_and_keeps_nonoverlap() {
+        fn reference(text: &str, query: &str, whole: bool) -> Vec<Range<usize>> {
+            let needle = query
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            let bounds: Vec<_> = text
+                .split_word_bound_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            for (at, _) in text.char_indices() {
+                if ranges.last().is_some_and(|previous| previous.end > at) {
+                    continue;
+                }
+                let mut folded = String::new();
+                for (n, ch) in text[at..].char_indices() {
+                    folded.extend(ch.to_lowercase());
+                    let end = at + n + ch.len_utf8();
+                    if folded == needle {
+                        if !whole || bounds.contains(&at) && bounds.contains(&end) {
+                            ranges.push(at..end);
+                        }
+                        break;
+                    }
+                    if !needle.starts_with(&folded) {
+                        break;
+                    }
+                }
+            }
+            ranges
+        }
+        let alphabet = ['K', 'k', 'K', 'İ', 'i', '\u{307}', '中', 'A', 'a', '_', ' '];
+        let mut seed = 9_u32;
+        let mut character = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            alphabet[(seed as usize) % alphabet.len()]
+        };
+        for _ in 0..500 {
+            let source: String = (0..24).map(|_| character()).collect();
+            let query: String = (0..3).map(|_| character()).collect();
+            for whole in [false, true] {
+                assert_eq!(
+                    matches(&source, &query, false, whole).0,
+                    reference(&source, &query, whole),
+                    "{source:?} {query:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn replace_current_requires_a_live_match_and_moves_past_inserted_text() {
         let mut editor = Editor::new("cat and cat".into());

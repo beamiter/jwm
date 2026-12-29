@@ -57,7 +57,7 @@ fn dialog_body(r: Rect) -> Rect {
 }
 
 impl App {
-    pub(super) fn inline_image(&mut self, revision: u64, offset: usize) -> Result<(), String> {
+    pub(super) fn inline_media(&mut self, revision: u64, offset: usize) -> Result<(), String> {
         let Document::Notes(notes) = &mut self.document else {
             return Ok(());
         };
@@ -66,7 +66,7 @@ impl App {
             || !notes.preview.enabled
             || !notes
                 .preview
-                .image_hits()
+                .media_hits()
                 .iter()
                 .any(|(_, at, _)| *at == offset)
         {

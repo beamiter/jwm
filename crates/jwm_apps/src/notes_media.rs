@@ -103,11 +103,11 @@ fn demuxer(path: &Path) -> Option<&'static str> {
     )
 }
 
-struct Loaded {
-    pixels: Option<viewer::PreparedImage>,
-    peaks: Vec<f64>,
-    status: String,
-    duration: Option<f64>,
+pub(crate) struct Loaded {
+    pub(crate) pixels: Option<viewer::PreparedImage>,
+    pub(crate) peaks: Vec<f64>,
+    pub(crate) status: String,
+    pub(crate) duration: Option<f64>,
 }
 
 pub(crate) struct MediaPreview {
@@ -150,13 +150,7 @@ impl MediaPreview {
         version: FileVersion,
     ) -> Result<Self, String> {
         let kind = kind(path).ok_or("此文件类型尚不支持媒体预览。")?;
-        // Keep the pinned input away from stdin/stdout/stderr replaced at spawn.
-        let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-        if duplicate < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: fcntl returned a new descriptor, uniquely owned by this File.
-        let file = unsafe { File::from_raw_fd(duplicate) };
+        let file = duplicate_source(&file)?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file()
             || metadata.len() > MAX_MEDIA_BYTES
@@ -590,6 +584,16 @@ impl Drop for MediaPreview {
     }
 }
 
+fn duplicate_source(file: &File) -> Result<File, String> {
+    // Preserve the pinned file when child stdio replaces descriptors 0, 1 or 2.
+    let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: fcntl returned a descriptor uniquely owned by this File.
+    Ok(unsafe { File::from_raw_fd(duplicate) })
+}
+
 fn verify(file: &File, version: FileVersion) -> Result<(), String> {
     if FileVersion::from(&file.metadata().map_err(|e| e.to_string())?) != version {
         Err("媒体内容已改变，请重新打开。".into())
@@ -735,6 +739,27 @@ fn run_bounded(
     } else {
         Ok(bytes)
     }
+}
+
+/// Read-only inline media uses the same local decoder as the explicit player.
+/// Returning pixels and metadata cannot start a playback process.
+pub(crate) fn inline_preview(
+    path: &Path,
+    file: File,
+    version: FileVersion,
+    cancelled: &AtomicBool,
+) -> Result<Loaded, String> {
+    let kind = kind(path)
+        .filter(|kind| *kind != MediaKind::Image)
+        .ok_or("此链接不是音频或视频。")?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return Err("行内媒体预览限于 64 MiB 的本地文件。".into());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("媒体预览已取消。".into());
+    }
+    load(path, duplicate_source(&file)?, kind, version, cancelled)
 }
 
 fn load(

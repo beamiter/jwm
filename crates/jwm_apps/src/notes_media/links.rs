@@ -91,8 +91,8 @@ fn safe_relative(text: &str) -> Option<PathBuf> {
     (!relative.as_os_str().is_empty()).then_some(relative)
 }
 
-pub(crate) fn relative_image(destination: &str) -> Option<PathBuf> {
-    safe_relative(&percent_decode(destination)?).filter(|path| crate::image_path(path))
+pub(crate) fn relative_media(destination: &str) -> Option<PathBuf> {
+    safe_relative(&percent_decode(destination)?).filter(|path| kind(path).is_some())
 }
 
 pub(crate) fn open(document: &Path, relative: &Path) -> Result<MediaPreview, String> {

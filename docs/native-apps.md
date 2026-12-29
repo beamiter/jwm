@@ -82,7 +82,7 @@ split preview and a monospace source pane. Checksum detection accepts `.md5`,
 `.sha1`, `.sha256`, `.sha512`, matching `*SUMS` names such as `MD5SUMS`, and
 extensions such as `.md5sum`. Other recognized source files open in monospace
 and offer a source preview. Plain `.txt` files retain Markdown preview.
-Markdown notes containing supported local images open with split preview.
+Markdown notes containing supported local images, audio or video open with split preview.
 Ctrl+Shift+P toggles the preview for the current format.
 
 Save As preserves recognized external source extensions, including Markdown,
@@ -189,14 +189,19 @@ automatically. External Markdown uses a sibling `.jwm-attachments` directory
 and keeps the document dirty until Ctrl+S. Text clipboard content keeps its
 usual paste behavior. Keep the Markdown file and attachment directory together.
 
-Markdown previews render up to 16 local images and retain at most 48 MiB of
-image rasters. They support `![]` relative image paths and verified attachment
-objects. Earlier regular attachment links such as
-`[photo.png](.jwm-attachments/<digest>)` also render as images when their visible
-label has an image extension. Image loading runs in the background and does
-not contact the network. Click an inline image to open its larger preview.
-Use the wheel or +/− to zoom, drag an enlarged image to pan, and press 0 or
-**适应** to fit it again.
+Markdown previews show local pictures, audio waveform cards and video first-frame
+cards with names and duration. They accept `![]` relative image paths, local
+audio/video links and verified attachment objects. Earlier regular attachment
+links such as `[photo.png](.jwm-attachments/<digest>)` also render when their
+label identifies a supported media format. Opening a note and loading a card do
+not start playback. Click a card to open its media controls, then press Space
+to play. Click an image for its larger preview; use the wheel or +/− to zoom,
+drag to pan, and press 0 or **适应** to fit it again.
+
+Inline media loading runs in the background without network access. A preview
+shows at most 16 pictures and cards combined, retains at most 48 MiB of decoded
+media data, and accepts local inputs up to 64 MiB each. Unsupported, unavailable
+or oversized entries keep readable labels.
 
 Space starts, pauses or resumes audio/video through `ffplay`. Use ←/→ or the
 −5/+5-second buttons to seek, click the timeline for a position, and press S or
@@ -232,6 +237,7 @@ directory and are removed after import, cancellation or failure.
 | Ctrl+Shift+S | Export note / save text file as |
 | Ctrl+F | Search the notebook, or find text in an external document |
 | Ctrl+H | Find and replace in the current document; seed a selected term |
+| Alt+C / Alt+W in find | Toggle case-sensitive / whole-word matching |
 | Tab in expanded find | Switch between query and replacement fields |
 | Enter / Ctrl+Enter in replacement | Replace current / replace all |
 | F5 | Refresh the notebook list, or reload a clean external file from disk |
@@ -240,6 +246,11 @@ directory and are removed after import, cancellation or failure.
 | Ctrl+G | Jump to a source line or to a line and column |
 | Ctrl+Shift+O | Search the current format's headings, declarations or checksum entries |
 | Ctrl+Shift+P | Toggle split preview for the current document format |
+| Ctrl+Shift+M in Markdown | Show or hide the formatting toolbar |
+| Ctrl+B / Ctrl+I / Ctrl+&#96; in Markdown | Toggle bold / italic / inline code |
+| Ctrl+Shift+X in Markdown | Toggle task completion |
+| F8 | Enter or leave full-width read-only reading |
+| Escape in reading | Restore the normal document view |
 | F6 | Switch focus between the source and visible document preview |
 | Alt+← / Alt+→ / Alt+0 | Adjust the split / restore equal panes |
 | Ctrl+V in a Markdown source pane | Paste a clipboard image as a PNG attachment |
@@ -269,6 +280,28 @@ of a line, including column one on an empty line. For an invalid address,
 the panel shows a correction and keeps the field open. Escape preserves your
 original focus and selection. Jumping leaves the document and undo history
 intact.
+
+### Markdown writing
+
+In a managed Markdown note or external `.md`/`.markdown` source pane, press
+Ctrl+Shift+M to show the formatting toolbar. Its eight actions toggle bold,
+italic, inline code, second-level headings, bullets, quotes, tasks and task
+completion. The same commands are available through Ctrl+K. Ctrl+B, Ctrl+I
+and Ctrl+backtick apply inline formatting. Ctrl+Shift+X toggles completion.
+
+Press Enter at the end of a bullet, task or numbered list item to continue
+the list. New tasks start unchecked. Enter on an empty item removes the marker.
+Shift+Enter inserts a plain line break. Automatic continuation is limited to
+Markdown source up to 256 KiB in the regular text view. It skips code fences
+and respects the current line ending.
+
+Inline actions wrap the selection, or insert markers around the caret when
+nothing is selected. Repeating an action removes its matching markers. Line
+actions apply to touched lines while preserving indentation, selection direction
+and existing line endings. Each action is one undo transaction. Inline formatting
+requires a single-line selection, batch actions accept at most 100,000 lines,
+and changes respect the document's 8 MiB encoded limit. Complete IME composition
+before applying a format. Managed notes autosave. External Markdown uses Ctrl+S.
 
 ### Document outline
 
@@ -303,6 +336,12 @@ editor and preview without moving the caret or selection. In the preview, use
 Up/Down, Page Up/Down, or Home/End to navigate; press Escape or F6 to resume
 editing. Clicks and IME commits in the read-only preview do not edit the source.
 Opening another note resets preview state and scroll position.
+
+Press F8 for a full-width read-only view of the current live preview. It includes
+unsaved changes, pictures and media cards. F8 or Escape restores the normal
+view, source selection and prior split state. Reading does not insert typed or
+IME text into the document. Its scroll keys match the split preview.
+
 Drag the divider to give either pane more space. Ctrl+click the divider or
 Alt+0 restores equal panes. Alt+←/→ adjusts the split in steps while the source
 or preview has focus. The split follows window resizing and display scale.
@@ -310,8 +349,9 @@ or preview has focus. The split follows window resizing and display scale.
 The native Markdown renderer supports headings, emphasis, inline/fenced code,
 lists, task markers, quotes and basic table text (not a browser table layout).
 Raw HTML within Markdown is displayed literally. Links are underlined. Supported
-local images render inline; remote or unavailable images retain readable alt
-text. Use Ctrl+Enter in the source to open supported local media links.
+local images render inline, and supported audio/video links render media cards.
+Remote or unavailable media retain readable labels. Use Ctrl+Enter in the source
+or click a rendered card to open local media controls.
 
 HTML files render headings, paragraphs, inline formatting, lists, table text,
 entities, preformatted code and image alt text. Their preview ignores CSS and
@@ -476,6 +516,8 @@ cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir targ
 cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
 python3 scripts/test-native-notes-formats.py
 python3 scripts/test-native-notes-replace.py
+python3 scripts/test-native-notes-writing.py
+python3 scripts/test-native-notes-media-cards.py
 python3 scripts/test-native-notes-images.py
 python3 scripts/test-native-notes-images-wayland.py --scale 1
 python3 scripts/test-native-notes-images-wayland.py --scale 2
@@ -503,13 +545,22 @@ cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir tar
 
 External UTF-8 documents have a **查找 Ctrl+F** toolbar button and a single-line
 find bar with match count, previous/next and close controls. Search is literal,
-case-sensitive and non-overlapping. Unicode matches are selected and scrolled
-into view. Query input, including IME, does not dirty the source or enter its
-undo history. Escape retains the selected match for normal editing. Empty and
+case-sensitive and non-overlapping by default. Alt+C toggles case sensitivity.
+Alt+W toggles whole-word matching. Matching uses original UTF-8 source ranges,
+including when Unicode lowercase mapping changes the number of bytes or
+characters. Whole-word mode uses Unicode word boundaries, which can separate
+adjacent Chinese characters. Case-insensitive mode applies Unicode lowercase
+mapping without locale-specific rules, normalization or full case folding such
+as `ß` to `ss`.
+
+Matches are selected and scrolled into view. Query and mode changes, including
+IME input, do not dirty the source or enter its undo history. Escape retains
+the selected match for normal editing. Empty and
 missing queries preserve the source selection. Ctrl+E seeds find from a short,
 single-line selection while keeping the clipboard unchanged. F3 and Shift+F3
 reuse the document's match cache and wrap forward or backward. The cache is
-invalidated by document/query edits and retains the first 100,000 matches.
+invalidated by document, query or mode changes and retains the first 100,000
+matches. Mode toggles wait for IME composition to finish.
 
 Ctrl+H opens find and replace for the current document, including a managed
 note. A selected single-line term seeds the query and focuses replacement.
@@ -517,15 +568,16 @@ Otherwise enter a query, then press Tab to reach replacement. Enter replaces
 the selected current match; Ctrl+Enter replaces all matches. The buttons offer
 the same actions. An empty replacement deletes matches. A stale or unrelated
 selection first reveals a match without changing text. Each current or all
-replacement is one undo transaction. Press Escape to return to the source,
+replacement is one undo transaction and reports the number of changed matches.
+Press Escape to return to the source,
 then Ctrl+Z or Ctrl+Shift+Z to undo or redo. Managed notes autosave replacements;
 external files use Ctrl+S.
 
 Queries are limited to 4096 bytes. Queries and replacements must be single-line
 and contain no NUL bytes. Complete IME composition before replacing. Replacement
-preserves BOM and existing LF/CRLF/CR separators and checks the final encoded
-8 MiB document limit before editing. More than 100,000 matches disables replace
-all until the query is narrowed.
+uses each match's actual source range, preserves BOM and existing LF/CRLF/CR
+separators, and checks the final encoded 8 MiB document limit before editing.
+More than 100,000 matches disables replace all until the query is narrowed.
 
 In the notebook, Ctrl+F focuses the notebook filter. Press Down (or Up to start
 at the last result) to highlight a matching note, then Up/Down
@@ -593,8 +645,8 @@ Build the native apps with `--features accessibility` in `crates/jwm_apps` to
 enable their opt-in AccessKit adapter and AT-SPI controls.
 
 Notes exposes notebook search, visible result buttons, source-editor focus,
-document navigation, find/replace controls, media actions and inline-image
-buttons. Find and replacement fields expose their own current values and
+document navigation, find/replace modes, writing actions, reading controls,
+media actions and inline-media buttons. Find and replacement fields expose their own current values and
 receive native keyboard focus. Their descriptions contain match statistics.
 Input identities persist while typing and navigating matches. Replacement actions validate the document version, revisions and
 selection before acting. Stale image and media actions are scoped to the current

@@ -1,5 +1,6 @@
 //! UTF-8 editor shared by the document, search and file-path fields.
 mod gutter;
+pub(crate) mod markdown;
 pub(crate) mod syntax;
 use crate::ui::{self, Rect};
 use std::ops::Range;
@@ -339,7 +340,7 @@ impl Editor {
     /// Use the line's terminator, or inherit the previous line's at EOF.
     /// Do not rewrite existing mixed line endings or introduce a mixed
     /// ending into a uniform document merely because the user pressed Enter.
-    fn insert_newline(&mut self, auto_indent: bool) {
+    fn local_newline(&self) -> &'static str {
         let selection = self.selection();
         let (before, after) = self.text.split_at(selection.start);
         let previous = before.rfind(['\r', '\n']);
@@ -355,16 +356,20 @@ impl Editor {
         };
         // A bare inserted break must not pair with the other half of a
         // neighboring CRLF when editing a mixed document.
-        let newline = if (newline == "\n" && before.ends_with('\r'))
+        if (newline == "\n" && before.ends_with('\r'))
             || (newline == "\r" && self.text[selection.end..].starts_with('\n'))
         {
             "\r\n"
         } else {
             newline
-        };
+        }
+    }
+
+    fn insert_newline(&mut self, auto_indent: bool) {
+        let newline = self.local_newline();
         if auto_indent {
-            let start = previous.map_or(0, |index| index + 1);
-            let indentation: String = before[start..]
+            let at = self.selection().start;
+            let indentation: String = self.text[self.line_start_at(at)..at]
                 .chars()
                 .take_while(|ch| matches!(ch, ' ' | '\t'))
                 .collect();

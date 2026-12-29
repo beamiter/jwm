@@ -34,6 +34,8 @@ enum ControlScope {
         version: Option<FileVersion>,
         source_revision: u64,
         find: (bool, bool, u64, u64),
+        modes: (bool, bool),
+        reading: bool,
         selection: std::ops::Range<usize>,
     },
 }
@@ -54,6 +56,8 @@ fn control_scope(app: &App) -> Option<ControlScope> {
                     .and_then(|document| document.file.path()),
                 version: notes.open_version(),
                 source_revision: notes.editor.revision,
+                modes: (notes.find.case_sensitive(), notes.find.whole_word()),
+                reading: app.reading.is_some(),
                 find: (
                     notes.find.enabled,
                     notes.find.replace_enabled,
@@ -109,9 +113,12 @@ fn media_control(action: &Action, revision: u64) -> bool {
 
 fn notes_control(notes: &super::Notes, action: &Action) -> bool {
     match action {
-        Action::FindField | Action::FindNext(_) | Action::FindClose | Action::ToggleReplace => {
-            notes.find.enabled
-        }
+        Action::FindCase
+        | Action::FindWord
+        | Action::FindField
+        | Action::FindNext(_)
+        | Action::FindClose
+        | Action::ToggleReplace => notes.find.enabled,
         Action::ReplacementField => notes.find.enabled && notes.find.replace_enabled,
         Action::ReplaceMatch(..) => {
             notes.find.enabled
@@ -121,10 +128,13 @@ fn notes_control(notes: &super::Notes, action: &Action) -> bool {
                 && notes.find.query.preedit.is_empty()
                 && notes.find.replacement.preedit.is_empty()
         }
-        Action::InlineImage(revision, _) => {
+        Action::InlineMedia(revision, _) => {
             notes.preview.enabled && *revision == notes.editor.revision
         }
-        Action::RecordVoice
+        Action::ToggleReading
+        | Action::ToggleFormatBar
+        | Action::Format(_)
+        | Action::RecordVoice
         | Action::Find
         | Action::FindReplace
         | Action::Outline
@@ -537,6 +547,9 @@ impl Semantics {
             }
             children.push(MODAL);
             nodes.push((MODAL, modal));
+        } else if app.reading.is_some() {
+            self.rows.clear();
+            root.set_description("阅读模式 · F8 或 Esc 返回");
         } else if let Document::Notes(notes) = &app.document {
             if notes.managed {
                 let mut search = named(Role::TextInput, "搜索备忘录");
@@ -777,7 +790,7 @@ impl Semantics {
             }
             return dispatch_control(app, action, &request);
         }
-        if request.data.is_some() {
+        if request.data.is_some() || app.reading.is_some() {
             return false;
         }
         let Document::Notes(notes) = &app.document else {
@@ -1088,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_image_nodes_keep_editor_focus_and_expire_when_source_changes() {
+    fn inline_media_nodes_keep_editor_focus_and_expire_when_source_changes() {
         let mut app = App::new(true, Vec::new()).unwrap();
         let Document::Notes(notes) = &mut app.document else {
             unreachable!()
@@ -1096,7 +1109,7 @@ mod tests {
         notes.preview.enabled = true;
         let revision = notes.editor.revision;
         app.focus = Focus::Editor;
-        app.hits = vec![native_hit(Action::InlineImage(revision, 0), "打开内嵌图片")];
+        app.hits = vec![native_hit(Action::InlineMedia(revision, 0), "打开内嵌图片")];
         let mut semantics = Semantics::default();
         let tree = semantics.update(&app, 1.5);
         let image = node_with_label(&tree, "打开内嵌图片");

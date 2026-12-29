@@ -246,12 +246,14 @@ and reopen Files to use the updated program. See [Files installation](docs/file-
 The source installer includes native **JWM Notes** (`jwm-notes`) and
 **JWM Image Viewer** (`jwm-image-viewer`). Both share the sidebars' Cairo/Pango
 self-drawn GUI route, with native X11/Wayland windows and no GTK dependency.
-Notes provides searchable, automatically saved notes, a UTF-8 code editor with
-find/replace and format-aware outlines, and adjustable offline previews for
-Markdown, HTML, TSX/JSX and checksum manifests. Paste images into Markdown with
-Ctrl+V, view local pictures inline, attach audio/video and record voice notes.
-Media previews include playback, pause, seeking and image zoom. External files
-use explicit saves. Notebook notes autosave.
+Notes provides searchable, automatically saved notes and a UTF-8 code editor.
+It includes find/replace with Unicode case and word modes, format-aware outlines,
+and adjustable offline previews for Markdown, HTML, TSX/JSX and checksum manifests.
+Markdown writing tools offer eight formatting actions, and F8 opens read-only
+reading. Paste images with Ctrl+V, view pictures, audio waveforms and video
+first frames inline, attach media and record voice notes. Media controls include
+playback, pause, seeking and image zoom. External files use explicit saves.
+Notebook notes autosave.
 The viewer supports PNG, JPEG, WebP, GIF (first frame), BMP,
 TIFF, ICO and portable bitmaps, with zoom, rotation, fullscreen, drag and drop,
 and browsing adjacent images. See [native applications](docs/native-apps.md).

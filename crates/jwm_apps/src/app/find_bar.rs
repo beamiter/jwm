@@ -9,6 +9,7 @@ use jwm_content_core::FileVersion;
 pub(super) struct Target {
     version: Option<FileVersion>,
     revisions: (u64, u64, u64),
+    modes: (bool, bool),
     selection: std::ops::Range<usize>,
 }
 
@@ -23,6 +24,7 @@ impl Target {
             && notes.editor.preedit.is_empty())
         .then(|| Self {
             version: notes.open_version(),
+            modes: (find.case_sensitive(), find.whole_word()),
             revisions: (
                 notes.editor.revision,
                 find.query.revision,
@@ -58,7 +60,10 @@ impl App {
             return;
         }
         let y = ui::header() + ui::tools();
-        let w = (width - 374.).max(130.);
+        let compact = width < 690.;
+        let w = (width - if compact { 420. } else { 508. }).max(92.);
+        let case = notes.find.case_sensitive();
+        let word = notes.find.whole_word();
         let active = self.dialog.is_none() && self.focused;
         let expanded = notes.find.replace_enabled;
         let target = Target::current(notes);
@@ -82,7 +87,12 @@ impl App {
         .take(if expanded { 2 } else { 1 })
         .enumerate()
         {
-            let row = Rect::new(12., y + index as f64 * ROW + 5., w, ROW - 10.);
+            let field_width = if index == 0 {
+                w
+            } else {
+                (width - 374.).max(92.)
+            };
+            let row = Rect::new(12., y + index as f64 * ROW + 5., field_width, ROW - 10.);
             let focused = active && self.focus == focus;
             let content = ui::field(cr, row, focused);
             if editor.text.is_empty() && editor.preedit.is_empty() {
@@ -98,10 +108,33 @@ impl App {
         ui::text(
             cr,
             &notes.find.label(&notes.editor),
-            Rect::new(w + 24., y, 118., ROW),
+            Rect::new(w + 22., y, if compact { 60. } else { 119. }, ROW),
             12.,
             ui::muted(),
         );
+        let start = if compact { width - 332. } else { width - 360. };
+        let case_w = if compact { 43. } else { 71. };
+        for (rect, title, action, selected, hint) in [
+            (
+                Rect::new(start, y + 7., case_w, 32.),
+                if compact { "Aa" } else { "大小写" },
+                Action::FindCase,
+                case,
+                "区分大小写 (Alt+C)",
+            ),
+            (
+                Rect::new(width - 282., y + 7., 52., 32.),
+                "全词",
+                Action::FindWord,
+                word,
+                "全词匹配 (Alt+W)",
+            ),
+        ] {
+            self.text_button(cr, rect, title, action, selected);
+            if let Some(hit) = self.hits.last_mut() {
+                hit.label = format!("{} · {}", hint, if selected { "开" } else { "关" });
+            }
+        }
         self.text_button(
             cr,
             Rect::new(width - 224., y + 7., 80., 32.),
@@ -130,8 +163,8 @@ impl App {
         }
         if expanded {
             for (x, width, label, all) in [
-                (w + 24., 144., "替换当前 · Enter", false),
-                (w + 176., 178., "全部替换 · Ctrl+Enter", true),
+                (width - 350., 144., "替换当前 · Enter", false),
+                (width - 198., 178., "全部替换 · Ctrl+Enter", true),
             ] {
                 self.text_button_state(
                     cr,
@@ -192,6 +225,12 @@ impl App {
         }
         let composing = !n.find.query.preedit.is_empty() || !n.find.replacement.preedit.is_empty();
         let action = match key {
+            Key::Character(k) if mods == ModifiersState::ALT && k.eq_ignore_ascii_case("c") => {
+                Action::FindCase
+            }
+            Key::Character(k) if mods == ModifiersState::ALT && k.eq_ignore_ascii_case("w") => {
+                Action::FindWord
+            }
             Key::Named(NamedKey::Escape) => Action::FindClose,
             Key::Named(NamedKey::F3) => Action::FindNext(mods.shift_key()),
             Key::Named(NamedKey::Tab) if self.focus.in_find() && n.find.replace_enabled => {

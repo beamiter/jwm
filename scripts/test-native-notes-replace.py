@@ -3,7 +3,8 @@
 
 Uses private HOME/XDG directories and Xvfb. Checks exact BOM/CRLF saves,
 current/all replacement, grouped undo/redo, selection seeding, pointer fields
-and actions, empty replacement, managed-note autosave, and normal editing.
+and actions, empty replacement, managed-note autosave, Unicode search modes,
+and normal editing.
 Requires Xvfb, xdotool, xprop, xclip, ImageMagick import, D-Bus and Pillow.
 """
 import argparse
@@ -221,6 +222,65 @@ def main():
                 key("ctrl+shift+z", "ctrl+s")
                 expect(selected, bom + deleted.encode(), "delete-all redo")
                 record("pointer-replace-all-empty-replacement-and-undo")
+                close(app)
+
+                modes = work / "search-modes.md"
+                mode_source = "# 匹配模式\r\ncat Cat CAT cats concatenate cat_1\r\n"
+                mode_original = bom + mode_source.encode()
+                modes.write_bytes(mode_original)
+                app = launch(modes)
+                open_replace("cat", "鹭鸟")
+                key("alt+c", "alt+w")
+                screenshot("replace-ignore-case-whole-word")
+                key("ctrl+Return", "ctrl+s")
+                expected_modes = bom + mode_source.replace("cat Cat CAT", "鹭鸟 鹭鸟 鹭鸟").encode()
+                expect(modes, expected_modes, "case and whole-word mode replacement")
+                key("Escape", "ctrl+z", "ctrl+s")
+                expect(modes, mode_original, "mode replacement one-step undo")
+                key("ctrl+shift+z", "ctrl+s")
+                expect(modes, expected_modes, "mode replacement redo")
+                record("case-and-word-shortcuts-replace-undo-redo")
+                close(app)
+
+                unicode_path = work / "unicode-modes.md"
+                unicode_source = "# Unicode 原文边界\r\nK K k\r\nİ i\u0307 I i\r\n猫猫 猫咪\r\n"
+                unicode_original = bom + unicode_source.encode()
+                unicode_path.write_bytes(unicode_original)
+                app = launch(unicode_path)
+                open_replace("k", "X")
+                key("alt+c", "ctrl+Return", "ctrl+s")
+                expect(unicode_path, bom + unicode_source.replace("K K k", "X X X").encode(),
+                       "Unicode case mapping kept original source byte lengths")
+                key("Escape", "ctrl+z", "ctrl+s")
+                expect(unicode_path, unicode_original, "Unicode case replacement undo")
+                # Existing query and replacement fields remain available after
+                # closing the bar. Pointer selection explicitly chooses each one.
+                key("ctrl+h")
+                command("xdotool", "mousemove", "--window", active, 100, 130, "click", "1")
+                key("ctrl+a")
+                paste("i\u0307")
+                command("xdotool", "mousemove", "--window", active, 100, 178, "click", "1")
+                key("ctrl+a")
+                paste("点")
+                key("ctrl+Return", "ctrl+s")
+                dotted = bom + unicode_source.replace("İ i\u0307 I i", "点 点 I i").encode()
+                expect(unicode_path, dotted, "expanded lowercase match selected complete source scalars")
+                key("Escape", "ctrl+z", "ctrl+s")
+                expect(unicode_path, unicode_original, "expanded lowercase replacement undo")
+                key("ctrl+h")
+                command("xdotool", "mousemove", "--window", active, 100, 130, "click", "1")
+                key("ctrl+a")
+                paste("猫")
+                command("xdotool", "mousemove", "--window", active, 100, 178, "click", "1")
+                key("ctrl+a")
+                paste("鸟")
+                key("alt+w", "ctrl+Return", "ctrl+s")
+                expect(unicode_path, bom + unicode_source.replace("猫", "鸟").encode(),
+                       "Unicode whole-word boundaries kept Chinese source offsets")
+                screenshot("replace-unicode-source-ranges")
+                key("Escape", "ctrl+z", "ctrl+s")
+                expect(unicode_path, unicode_original, "Chinese whole-word replace undo")
+                record("unicode-case-expansion-and-chinese-word-ranges")
                 close(app)
 
                 notebook = work / "notebook"

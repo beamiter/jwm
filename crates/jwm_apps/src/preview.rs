@@ -52,7 +52,7 @@ impl Preview {
         }
     }
 
-    pub(crate) fn bind_images(
+    pub(crate) fn bind_media(
         &mut self,
         root: std::path::PathBuf,
         identity: (u64, u64),
@@ -66,14 +66,14 @@ impl Preview {
         self.diagrams = None;
         self.diagram_revision = None;
     }
-    pub(crate) fn reveal_images_on_open(&mut self, source: &str) {
-        self.enabled |= self.pictures.has_images(source);
+    pub(crate) fn reveal_media_on_open(&mut self, source: &str) {
+        self.enabled |= self.pictures.has_media(source);
     }
-    pub(crate) fn show_image(&mut self, offset: usize) {
+    pub(crate) fn show_media_at(&mut self, offset: usize) {
         self.enabled = true;
         self.pictures.reveal = Some(offset);
     }
-    pub(crate) fn image_hits(&self) -> &[(Rect, usize, String)] {
+    pub(crate) fn media_hits(&self) -> &[(Rect, usize, String)] {
         &self.pictures.hits
     }
 

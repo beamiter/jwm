@@ -864,8 +864,8 @@ impl Notes {
             Format::Html | Format::Jsx(_) | Format::Checksums(..)
         );
         self.preview = Preview::new(format, split);
-        self.bind_preview_images();
-        self.preview.reveal_images_on_open(&self.editor.text);
+        self.bind_preview_media();
+        self.preview.reveal_media_on_open(&self.editor.text);
         self.find = crate::find::Find::default();
         self.dirty = false;
         self.due = None;
@@ -914,7 +914,7 @@ impl Notes {
         // Even a byte-for-byte replacement may have a new inode/etag.
         // Also adopt any new BOM/newline format when decoded text matches.
         self.document = Some(document);
-        self.bind_preview_images();
+        self.bind_preview_media();
         self.status = "已从磁盘重新载入".into();
         Ok(changed)
     }
@@ -1226,7 +1226,7 @@ impl Notes {
             .capture(primary, legacy, &bytes, history::Reason::Legacy)
             .map_err(SaveError::Other)
     }
-    pub(crate) fn accepts_image_paste(&self) -> bool {
+    pub(crate) fn is_markdown_document(&self) -> bool {
         self.preview.format == Format::Markdown
             && (self.managed
                 || self
@@ -1240,8 +1240,8 @@ impl Notes {
                     }))
     }
 
-    fn bind_preview_images(&mut self) {
-        if !self.accepts_image_paste() {
+    fn bind_preview_media(&mut self) {
+        if !self.is_markdown_document() {
             return;
         }
         let Some(path) = self.document.as_ref().and_then(|d| d.file.path()) else {
@@ -1256,7 +1256,7 @@ impl Notes {
             })
         };
         if let Some((root, identity)) = scope {
-            self.preview.bind_images(root, identity, path);
+            self.preview.bind_media(root, identity, path);
         }
     }
 
@@ -1264,7 +1264,7 @@ impl Notes {
         &mut self,
         image: arboard::ImageData<'static>,
     ) -> Result<(), SaveError> {
-        if !self.accepts_image_paste() || !self.editor.preedit.is_empty() {
+        if !self.is_markdown_document() || !self.editor.preedit.is_empty() {
             return Err(SaveError::Other(
                 "请在笔记或 Markdown 正文中粘贴图片。".into(),
             ));
@@ -1466,8 +1466,8 @@ impl Notes {
         }
         self.editor.insert(&link);
         self.edited();
-        if crate::image_path(Path::new(label)) {
-            self.preview.show_image(start);
+        if crate::notes_media::kind(Path::new(label)).is_some() {
+            self.preview.show_media_at(start);
         }
         if self.managed {
             self.save_with_refresh()?;
@@ -1506,7 +1506,7 @@ impl Notes {
         self.open_attachment_at(self.editor.cursor)
     }
     pub(crate) fn open_attachment_at(&mut self, offset: usize) -> Result<bool, String> {
-        if !self.managed && !self.accepts_image_paste() {
+        if !self.managed && !self.is_markdown_document() {
             return Ok(false);
         }
         let Some(path) = self
@@ -1842,7 +1842,7 @@ impl Notes {
         document.bom = bom;
         document.crlf = crlf;
         self.document = Some(document);
-        self.bind_preview_images();
+        self.bind_preview_media();
         self.dirty = false;
         self.due = None;
         if self.managed {
@@ -1884,7 +1884,7 @@ impl Notes {
                 self.editor.set_language(format.language());
                 self.preview = Preview::new(format, self.preview.enabled);
             }
-            self.bind_preview_images();
+            self.bind_preview_media();
             self.dirty = false;
         }
         self.status = "已导出 / 保存文本文件".into();
