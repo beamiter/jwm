@@ -1122,6 +1122,8 @@ fn open_window(
     let mut checkpoint_at = std::time::Instant::now();
     let mut audio_labels = Vec::new();
     let mut subtitle_labels = Vec::new();
+    let mut current_audio = Vec::new();
+    let mut current_subtitles = Vec::new();
     let mut shown_queue = Vec::new();
     gtk::glib::timeout_add_local(Duration::from_millis(33), move || {
         if weak_window.upgrade().is_none() {
@@ -1207,24 +1209,24 @@ fn open_window(
                 && !engine.subtitles_loading()
                 && (engine.is_paused() || engine.is_playing()),
         );
-        let current_audio = engine.audio_tracks();
+        engine.audio_tracks_into(&mut current_audio);
         if current_audio != audio_labels {
             audio.remove_all();
             for (index, label) in current_audio.iter().enumerate() {
                 audio.append(Some(&index.to_string()), label);
             }
-            audio_labels = current_audio;
+            std::mem::swap(&mut audio_labels, &mut current_audio);
         }
         audio.set_sensitive(!audio_labels.is_empty() && (!remote || engine.is_seekable()));
         audio.set_active_id(Some(&engine.selected_audio().to_string()));
-        let current_subtitles = engine.subtitle_tracks();
+        engine.subtitle_tracks_into(&mut current_subtitles);
         if current_subtitles != subtitle_labels {
             subtitles.remove_all();
             subtitles.append(Some("off"), "Off");
             for (index, label) in current_subtitles.iter().enumerate() {
                 subtitles.append(Some(&index.to_string()), label);
             }
-            subtitle_labels = current_subtitles;
+            std::mem::swap(&mut subtitle_labels, &mut current_subtitles);
         }
         subtitles.set_sensitive(!remote || engine.is_seekable());
         subtitles.set_active_id(Some(

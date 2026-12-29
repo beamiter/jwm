@@ -1604,26 +1604,27 @@ impl Engine {
         Ok(())
     }
 
-    fn tracks(&self, kind: &str) -> Vec<String> {
-        let count = self.inner.pipeline.property::<i32>(&format!("n-{kind}"));
-        (0..count)
-            .map(|index| {
-                let tags = self
-                    .inner
-                    .pipeline
-                    .emit_by_name::<Option<gst::TagList>>(&format!("get-{kind}-tags"), &[&index]);
-                let title = tags
-                    .as_ref()
-                    .and_then(|tags| tags.get::<gst::tags::Title>())
-                    .map(|tag| tag.get().to_owned());
-                let language = tags
-                    .as_ref()
-                    .and_then(|tags| tags.get::<gst::tags::LanguageCode>())
-                    .map(|tag| tag.get().to_owned());
-                let name = title.unwrap_or_else(|| format!("Track {}", index + 1));
-                language.map_or_else(|| name.clone(), |language| format!("{name} · {language}"))
-            })
-            .collect()
+    fn tracks_into(&self, count_property: &str, tags_signal: &str, labels: &mut Vec<String>) {
+        let count = self.inner.pipeline.property::<i32>(count_property).max(0);
+        labels.resize_with(count as usize, String::new);
+        for (index, label) in labels.iter_mut().enumerate() {
+            let tags = self
+                .inner
+                .pipeline
+                .emit_by_name::<Option<gst::TagList>>(tags_signal, &[&(index as i32)]);
+            let title = tags
+                .as_ref()
+                .and_then(|tags| tags.get::<gst::tags::Title>());
+            let language = tags
+                .as_ref()
+                .and_then(|tags| tags.get::<gst::tags::LanguageCode>());
+            write_track_label(
+                label,
+                index,
+                title.as_ref().map(|tag| tag.get()),
+                language.as_ref().map(|tag| tag.get()),
+            );
+        }
     }
 
     pub fn set_software_decoding(&self, enabled: bool) -> Result<(), String> {
@@ -1782,10 +1783,20 @@ impl Engine {
     }
 
     pub fn audio_tracks(&self) -> Vec<String> {
-        self.tracks("audio")
+        let mut labels = Vec::new();
+        self.audio_tracks_into(&mut labels);
+        labels
     }
     pub fn subtitle_tracks(&self) -> Vec<String> {
-        self.tracks("text")
+        let mut labels = Vec::new();
+        self.subtitle_tracks_into(&mut labels);
+        labels
+    }
+    pub fn audio_tracks_into(&self, labels: &mut Vec<String>) {
+        self.tracks_into("n-audio", "get-audio-tags", labels);
+    }
+    pub fn subtitle_tracks_into(&self, labels: &mut Vec<String>) {
+        self.tracks_into("n-text", "get-text-tags", labels);
     }
     pub fn selected_audio(&self) -> i32 {
         self.inner.pipeline.property("current-audio")
@@ -2260,9 +2271,61 @@ impl Drop for EngineInner {
     }
 }
 
+// The live track snapshot is still read from playbin on every refresh. Reuse
+// only the storage, never cached tags or source identity.
+fn write_track_label(
+    label: &mut String,
+    index: usize,
+    title: Option<&str>,
+    language: Option<&str>,
+) {
+    use std::fmt::Write as _;
+    label.clear();
+    match title {
+        Some(title) => label.push_str(title),
+        None => write!(label, "Track {}", index + 1).expect("writing to String cannot fail"),
+    }
+    if let Some(language) = language {
+        label.push_str(" · ");
+        label.push_str(language);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{gst, native_memory_caps, short_srt};
+
+    #[test]
+    fn refreshed_track_labels_match_original_format_across_changes() {
+        let values = [
+            None,
+            Some(""),
+            Some("中文"),
+            Some(" · "),
+            Some("a\n\0b"),
+            Some("İΣ"),
+            Some("English"),
+            Some("❤️"),
+        ];
+        let mut label = String::new();
+        for index in [0, 1, 9, 99, 999, i32::MAX as usize] {
+            for title in values {
+                for language in values {
+                    let name = title
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Track {}", index + 1));
+                    let expected = language
+                        .map_or_else(|| name.clone(), |language| format!("{name} · {language}"));
+                    super::write_track_label(&mut label, index, title, language);
+                    assert_eq!(label, expected);
+                }
+            }
+        }
+        super::write_track_label(&mut label, 0, Some("a sufficiently long label"), Some("en"));
+        let allocation = label.as_ptr();
+        super::write_track_label(&mut label, 0, Some("a sufficiently long label"), Some("en"));
+        assert_eq!(label.as_ptr(), allocation);
+    }
 
     #[test]
     fn native_caps_exclude_cuda_without_changing_supported_memory_or_formats() {

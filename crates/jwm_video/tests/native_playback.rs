@@ -132,6 +132,37 @@ fn video_frames_pause_seek_eos_and_bad_file() {
     engine.select_audio(1).unwrap();
     assert_eq!(engine.selected_audio(), 1);
     assert!(engine.audio_tracks()[1].contains("fr"));
+    // The timer's reusable vectors must replace stale rows, preserve the
+    // same live tag text, and keep storage on unchanged refreshes.
+    let mut refreshed_audio = vec!["old audio".to_owned(); 5];
+    let mut refreshed_subtitles = vec!["old caption".to_owned(); 5];
+    engine.audio_tracks_into(&mut refreshed_audio);
+    engine.subtitle_tracks_into(&mut refreshed_subtitles);
+    assert_eq!(refreshed_audio, engine.audio_tracks());
+    assert_eq!(refreshed_subtitles, engine.subtitle_tracks());
+    assert_eq!(refreshed_audio.len(), 2);
+    assert_eq!(refreshed_subtitles.len(), 1);
+    let audio_storage: Vec<_> = refreshed_audio.iter().map(String::as_ptr).collect();
+    let subtitle_storage: Vec<_> = refreshed_subtitles.iter().map(String::as_ptr).collect();
+    for _ in 0..32 {
+        engine.audio_tracks_into(&mut refreshed_audio);
+        engine.subtitle_tracks_into(&mut refreshed_subtitles);
+        assert_eq!(refreshed_audio, engine.audio_tracks());
+        assert_eq!(refreshed_subtitles, engine.subtitle_tracks());
+        assert!(
+            refreshed_audio
+                .iter()
+                .map(String::as_ptr)
+                .eq(audio_storage.iter().copied())
+        );
+        assert!(
+            refreshed_subtitles
+                .iter()
+                .map(String::as_ptr)
+                .eq(subtitle_storage.iter().copied())
+        );
+    }
+    eprintln!("VIDEO_TRACK_REFRESH 32 live tagged snapshots retain labels and allocations");
     assert!(engine.select_audio(2).is_err());
     engine.select_subtitle(None).unwrap();
     assert_eq!(engine.selected_subtitle(), None);
@@ -157,6 +188,11 @@ fn video_frames_pause_seek_eos_and_bad_file() {
         1,
         "external subtitles preserve audio selection"
     );
+    engine.audio_tracks_into(&mut refreshed_audio);
+    engine.subtitle_tracks_into(&mut refreshed_subtitles);
+    assert_eq!(refreshed_audio, engine.audio_tracks());
+    assert_eq!(refreshed_subtitles, engine.subtitle_tracks());
+    assert!(!refreshed_subtitles.is_empty());
     let capture = |enabled: bool| {
         engine.select_subtitle(enabled.then_some(0)).unwrap();
         let _ = engine.texture();
@@ -225,6 +261,13 @@ fn video_frames_pause_seek_eos_and_bad_file() {
     first.set_software_decoding(true).unwrap();
     first.open(&path).unwrap();
     until(|| first.decoded_frames() >= 2);
+    // Reuse the same allocations for another source with fewer tracks.
+    until(|| first.audio_tracks().len() == 1 && first.subtitle_tracks().is_empty());
+    first.audio_tracks_into(&mut refreshed_audio);
+    first.subtitle_tracks_into(&mut refreshed_subtitles);
+    assert_eq!(refreshed_audio, first.audio_tracks());
+    assert_eq!(refreshed_audio.len(), 1);
+    assert!(refreshed_subtitles.is_empty());
     first.pause().unwrap();
     until(|| first.is_paused());
     first.seek(1.1).unwrap();
