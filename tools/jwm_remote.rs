@@ -1911,7 +1911,12 @@ fn prefer_session_viewer(command: &mut Command, compatible: impl FnOnce() -> boo
 
 fn select_session_viewer(command: &mut Command) {
     prefer_session_viewer(command, || {
-        capabilities::NATIVE_WAYLAND && wayland_session() && desktop_monitors(true, None).is_ok()
+        #[cfg(feature = "remote-wayland")]
+        {
+            wayland_session() && jwm::remote::wayland_desktop::viewer_available()
+        }
+        #[cfg(not(feature = "remote-wayland"))]
+        false
     });
 }
 
@@ -2471,11 +2476,12 @@ fn run_doctor(
                         println!(
                             "Native Wayland desktop viewer: keyboard, mouse, display switching and optional clipboard"
                         );
+                        println!("Viewing does not require local image copy capture.");
                         println!(
-                            "Host: jwm-remote host --wayland-desktop --once on JWM wayland-udev"
+                            "Hosting with jwm-remote host --wayland-desktop --once requires JWM wayland-udev with image copy capture enabled."
                         );
                         println!(
-                            "Control, clipboard and audio need confirmation on the local desktop."
+                            "Control, clipboard and audio require confirmation on the JWM Wayland host."
                         );
                     } else {
                         println!(

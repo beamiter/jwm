@@ -328,7 +328,7 @@ pub fn failure_hint(stage: ClientStage, kind: Option<io::ErrorKind>) -> &'static
             "Authentication completed; local clipboard setup or capture failed. Check the reported local clipboard/display error. No downgrade was attempted."
         }
         ClientStage::Display => {
-            "Authentication succeeded but local viewer setup or drawing failed. Check the selected display with jwm-remote doctor and review the rendering error above."
+            "Check the local viewer setup or drawing error above. Use jwm-remote doctor to verify the selected display."
         }
         ClientStage::FirstFrameAck => {
             "The first desktop frame was drawn, but its acknowledgement failed. Check the connection and host terminal before reconnecting."

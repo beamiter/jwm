@@ -9,18 +9,23 @@ use super::{
 use crate::{
     backend::{
         clipboard_offer::{
-            GNOME_COPIED_FILES_MIME, MAX_TEXT_BYTES, PASSWORD_MANAGER_HINT, URI_LIST_MIME,
-            image_offer_to_png_within, is_secret, preferred_image_mime, preferred_text_mime,
+            GNOME_COPIED_FILES_MIME, MAX_TEXT_BYTES, PASSWORD_MANAGER_HINT, TEXT_MIME_PREFERENCE,
+            URI_LIST_MIME, image_offer_to_png_within, is_secret, preferred_image_mime,
+            preferred_text_mime,
         },
         update_notifier::AsyncUpdateNotifier,
     },
-    remote::{RemoteResult, wayland_io::pump_wayland},
+    remote::{
+        RemoteResult,
+        wayland_io::{pump_wayland, pump_wayland_with_input},
+    },
 };
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     unistd::pipe2,
 };
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
     os::{
@@ -94,7 +99,32 @@ fn text_or_image(
     None
 }
 
-// Keep the same browser offer alive until the URI list identifies a web link.
+// Limit retries to one distinct spelling per recognized text target.
+// A mixed offer must retain its original file, URI or image selection rules.
+fn text_aliases(mimes: &[String], first: &str) -> Option<VecDeque<String>> {
+    if mimes.len() < 2 || first.eq_ignore_ascii_case("STRING") {
+        return None;
+    }
+    let mut aliases = [None; TEXT_MIME_PREFERENCE.len()];
+    for mime in mimes {
+        let rank = TEXT_MIME_PREFERENCE
+            .iter()
+            .position(|known| mime.eq_ignore_ascii_case(known))?;
+        if mime != first {
+            // Preserve the primary choice. For retries prefer X11's exact
+            // atom names over other case variants in the same slot.
+            let saved = aliases[rank].get_or_insert(mime);
+            let canonical = TEXT_MIME_PREFERENCE[rank];
+            if mime == canonical || (mime == "text/plain;charset=UTF-8" && *saved != canonical) {
+                *saved = mime;
+            }
+        }
+    }
+    let aliases: VecDeque<_> = aliases.into_iter().flatten().cloned().collect();
+    (!aliases.is_empty()).then_some(aliases)
+}
+
+// Keep the same offer alive only while another conversion is possible.
 struct CopyOffer(Offer);
 
 impl Drop for CopyOffer {
@@ -125,6 +155,7 @@ fn web_link(bytes: &[u8]) -> Option<&str> {
 
 struct ReadCopy {
     link: Option<BrowserLink>,
+    text_aliases: Option<(CopyOffer, VecDeque<String>)>,
     bit: u8,
     mime: String,
     pipe: File,
@@ -140,6 +171,7 @@ impl ReadCopy {
         offer.receive(mime.clone(), write.as_fd());
         Ok(Self {
             link: None,
+            text_aliases: None,
             bit,
             mime,
             pipe,
@@ -182,7 +214,7 @@ impl ReadCopy {
                 let text = if self.mime.eq_ignore_ascii_case("STRING") {
                     let len =
                         self.bytes.len() + self.bytes.iter().filter(|b| !b.is_ascii()).count();
-                    if len > MAX_TEXT_BYTES {
+                    if len > self.limit {
                         return None;
                     }
                     let mut text = String::with_capacity(len);
@@ -207,9 +239,11 @@ impl ReadCopy {
     fn progress(&mut self) -> io::Result<bool> {
         let mut chunk = [0u8; 32 * 1024];
         for _ in 0..8 {
-            match self.pipe.read(&mut chunk) {
+            let remaining = self.limit.saturating_sub(self.bytes.len());
+            let size = chunk.len().min(remaining.saturating_add(1));
+            match self.pipe.read(&mut chunk[..size]) {
                 Ok(0) => return Ok(true),
-                Ok(n) if n <= self.limit.saturating_sub(self.bytes.len()) => {
+                Ok(n) if n <= remaining => {
                     self.bytes.extend_from_slice(&chunk[..n]);
                 }
                 Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
@@ -311,6 +345,19 @@ impl Paste {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
         }
     }
+}
+
+// Give each pipe one turn. Only a partial, successful write merits an
+// immediate retry. Waiting for the transfer or a blocked reader can sleep.
+fn advance_pastes(data: &OfferedData, pastes: &mut Vec<Paste>) -> bool {
+    let mut retry = false;
+    pastes.retain_mut(|paste| {
+        let written = paste.written;
+        let pending = paste.pending(data, Instant::now());
+        retry |= pending && paste.written > written;
+        pending
+    });
+    retry
 }
 
 struct Selection {
@@ -497,9 +544,32 @@ impl State {
                 return None;
             }
             let permissions = copy.permissions();
-            let result = copy.finish()?;
+            let deadline = copy.deadline;
+            let remaining = copy.limit.checked_sub(copy.bytes.len())?;
+            let aliases = copy.text_aliases.take().filter(|_| !copy.bytes.is_empty());
+            let result = copy.finish();
             // Decoding a browser image can overlap a policy change.
-            return self.policy.allows(permissions).then_some(result);
+            if !self.policy.allows(permissions) || (permissions == 1 && Instant::now() >= deadline)
+            {
+                return None;
+            }
+            // A nonempty, in-budget UTF-8 text target can fail only on its
+            // encoding. All aliases share the original time and byte budgets.
+            if result.is_none()
+                && let Some((offer, mut aliases)) = aliases
+                && remaining != 0
+            {
+                let mime = aliases.pop_front()?;
+                let mut next =
+                    ReadCopy::request(&offer.0, 1, mime, self.profile.image_bytes).ok()?;
+                next.limit = remaining;
+                next.deadline = deadline;
+                if !aliases.is_empty() {
+                    next.text_aliases = Some((offer, aliases));
+                }
+                self.reading = Some(next);
+            }
+            return result;
         }
         self.reading = Some(copy);
         None
@@ -523,6 +593,10 @@ impl State {
                 && let Some((bit, mime)) = text_or_image(self.profile, &self.policy, mimes)
             {
                 copy.link = Some(BrowserLink::Offered(offer, bit, mime));
+            } else if bit == 1
+                && let Some(aliases) = text_aliases(mimes, &copy.mime)
+            {
+                copy.text_aliases = Some((offer, aliases));
             }
             self.reading = Some(copy);
         }
@@ -752,13 +826,14 @@ pub(super) fn run(
             break;
         }
         let mut transfer = state.reading.is_some();
+        let mut retry_paste = false;
         if let Some(s) = &mut state.selection {
-            s.pastes.retain_mut(|p| p.pending(&s.data, Instant::now()));
+            retry_paste = advance_pastes(&s.data, &mut s.pastes);
             transfer |= !s.pastes.is_empty();
         }
         // Pipe progress is budgeted. Stop and restriction notifications
         // interrupt even the idle wait. A refused paste closes its fd.
-        let millis = if commands.has_backlog() {
+        let millis = if retry_paste || commands.has_backlog() {
             0
         } else if transfer {
             2
@@ -766,7 +841,16 @@ pub(super) fn run(
             500
         };
         let deadline = Instant::now() + Duration::from_millis(millis);
-        if pump_wayland(&conn, &mut queue, &mut state, deadline, Some(wake.as_fd())).is_err() {
+        if pump_wayland_with_input(
+            &conn,
+            &mut queue,
+            &mut state,
+            deadline,
+            Some(wake.as_fd()),
+            |state| state.reading.as_ref().map(|read| read.pipe.as_fd()),
+        )
+        .is_err()
+        {
             break;
         }
     }
@@ -831,6 +915,43 @@ mod tests {
         assert_eq!(immediate.written, 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_partial_paste_writes_need_an_immediate_retry() {
+        let waiting = OfferedData::Pending {
+            token: 7,
+            kind: PendingKind::Png,
+        };
+        let (slow, mut stalled) = paste_pipe(&waiting, "image/png", Instant::now());
+        let (fast, mut reader) = paste_pipe(&waiting, "image/png", Instant::now());
+        let small_pipe = |pipe: &File| fcntl(pipe, FcntlArg::F_SETPIPE_SZ(4096)).unwrap() as usize;
+        // Linux rounds the requested capacity up to its page size.
+        let capacity = small_pipe(&stalled);
+        assert_eq!(small_pipe(&reader), capacity);
+        let ready = OfferedData::Png(vec![42; 3 * capacity].into());
+        let mut pastes = vec![slow, fast];
+        assert!(!advance_pastes(&waiting, &mut pastes));
+        assert!(advance_pastes(&ready, &mut pastes));
+        assert!(!advance_pastes(&ready, &mut pastes));
+        let mut chunk = vec![0; capacity];
+        reader.read_exact(&mut chunk).unwrap();
+        assert!(chunk.iter().all(|&b| b == 42));
+        assert!(advance_pastes(&ready, &mut pastes));
+        assert!(!advance_pastes(&ready, &mut pastes));
+        reader.read_exact(&mut chunk).unwrap();
+        // The last successful write closes the fast pipe without polling again.
+        assert!(!advance_pastes(&ready, &mut pastes));
+        reader.read_exact(&mut chunk).unwrap();
+        assert_eq!(reader.read(&mut chunk).unwrap(), 0);
+        assert_eq!(pastes.len(), 1);
+        assert_eq!(pastes[0].written, capacity);
+        pastes[0].deadline = Instant::now();
+        assert!(!advance_pastes(&ready, &mut pastes));
+        assert!(pastes.is_empty());
+        stalled.read_exact(&mut chunk).unwrap();
+        assert_eq!(stalled.read(&mut chunk).unwrap(), 0);
+    }
+
     #[test]
     fn native_desktop_clipboard_respects_secret_markers_and_tighter_policy() {
         let profile = CaptureProfile {
@@ -874,6 +995,7 @@ mod tests {
         }
         let read = |text: &str| ReadCopy {
             link: Some(BrowserLink::Verify(uri.to_vec())),
+            text_aliases: None,
             bit: 1,
             mime: "text/plain".into(),
             pipe: pipe2(OFlag::O_CLOEXEC).unwrap().0.into(),
@@ -929,6 +1051,7 @@ mod tests {
 
         let image = ReadCopy {
             link: Some(BrowserLink::Image),
+            text_aliases: None,
             bit: 2,
             mime: "image/png".into(),
             pipe: pipe2(OFlag::O_CLOEXEC).unwrap().0.into(),
@@ -947,6 +1070,7 @@ mod tests {
         let mut writer = File::from(write);
         let mut copy = ReadCopy {
             link: None,
+            text_aliases: None,
             bit: 1,
             mime: "text/plain".into(),
             pipe: nonblocking(read).unwrap(),
@@ -963,5 +1087,96 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert_eq!(copy.bytes, b"abcd");
+    }
+}
+
+#[cfg(test)]
+mod text_alias_tests {
+    use super::*;
+
+    #[test]
+    fn only_declared_text_aliases_can_follow_an_invalid_utf8_copy() {
+        let first = "text/plain;charset=utf-8";
+        let upper = "text/plain;charset=UTF-8";
+        let mut offered: Vec<_> = [
+            first,
+            "STRING",
+            "text/plain",
+            "UTF8_STRING",
+            first,
+            upper,
+            "TEXT/PLAIN",
+            "utf8_string",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            text_aliases(&offered, first).unwrap(),
+            [upper, "UTF8_STRING", "text/plain", "STRING"]
+        );
+        assert!(text_aliases(&[first.into(), first.into()], first).is_none());
+        for extra in [
+            PASSWORD_MANAGER_HINT,
+            GNOME_COPIED_FILES_MIME,
+            URI_LIST_MIME,
+            "image/png",
+            "text/html",
+        ] {
+            offered.push(extra.into());
+            assert!(text_aliases(&offered, first).is_none());
+            offered.pop();
+        }
+    }
+
+    #[test]
+    fn exact_text_targets_win_over_equivalent_spellings_only_in_retry_slots() {
+        let lower = "text/plain;charset=utf-8";
+        let upper = "text/plain;charset=UTF-8";
+        let other = "Text/Plain;Charset=UTF-8";
+        for (first, expected) in [(lower, upper), (upper, lower), (other, lower)] {
+            let mut mimes: Vec<_> = [
+                first,
+                other,
+                upper,
+                lower,
+                "utf8_string",
+                "UTF8_STRING",
+                "Text/Plain",
+                "text/plain",
+                "string",
+                "STRING",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            assert_eq!(preferred_text_mime(&mimes).as_deref(), Some(first));
+            assert_eq!(
+                text_aliases(&mimes, first).unwrap(),
+                [expected, "UTF8_STRING", "text/plain", "STRING"]
+            );
+            mimes.push("TEXT".into());
+            assert!(text_aliases(&mimes, first).is_none());
+        }
+        assert_eq!(
+            text_aliases(&[lower.into(), "Utf8_String".into()], lower).unwrap(),
+            ["Utf8_String"]
+        );
+    }
+
+    #[test]
+    fn latin1_alias_must_fit_the_remaining_budget_after_utf8_conversion() {
+        let read = |limit| ReadCopy {
+            link: None,
+            text_aliases: None,
+            bit: 1,
+            mime: "STRING".into(),
+            pipe: pipe2(OFlag::O_CLOEXEC).unwrap().0.into(),
+            limit,
+            bytes: vec![0xe9],
+            deadline: Instant::now() + PIPE_TIMEOUT,
+        };
+        assert_eq!(read(1).finish(), None);
+        assert_eq!(read(2).finish(), Some(CopiedClipboard::Text("é".into())));
     }
 }

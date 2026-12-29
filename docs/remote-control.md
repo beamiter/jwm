@@ -80,6 +80,10 @@ The X11 viewer can use this host, and
 the native viewer can connect to either X11 backend. On a compatible JWM
 Wayland desktop, `connect`, `session`, `ssh`, `profile run`, the picker and local
 `doctor` select the native desktop viewer. Elsewhere the default is X11.
+On JWM Wayland udev, you can turn off local image-copy capture and still
+use the native viewer. With local capture off, the viewer uses JWM's window
+handoff support to identify the desktop. Viewing a remote desktop does
+not enable sharing your own screen.
 An explicit backend takes precedence. X11 display and position overrides
 keep the X11 path. For a specific Wayland socket use both
 `--viewer-backend wayland-desktop` and `--viewer-wayland-display SOCKET`.
@@ -160,10 +164,17 @@ the same controls use a 1× buffer.
   shared-memory reads. Use `bytes` for transmitted data.
 - Follow the window title to take control. **Ctrl+Super+F12** releases an
   input grab. In **Input while focused** mode, focus a local application
-  to stop forwarding keys. **Ctrl+Super+Alt+F12** successively disables
+  to stop forwarding keys. In the native Wayland desktop viewer, moving
+  the pointer out of the window while typing keeps held keys down as long
+  as keyboard focus stays there. For instance, you can hold Ctrl, move the
+  pointer outside, then press C. After a focus change, release any held
+  modifiers and press the shortcut again.
+  **Ctrl+Super+Alt+F12** successively disables
   files, images and text. The viewer's `--escape-key` changes F12 for
   these local shortcuts.
   In `--toggle` mode **Super+R** closes and **Super+Shift+R** switches source.
+  Holding AltGr suppresses both R shortcuts in the native desktop viewer.
+  The **Ctrl+Super** release and permission shortcuts remain available.
 - The native viewer checks presentation feedback and its local keymap.
   Grab mode requires shortcut inhibition, plus pointer constraints for
   exclusive grabs. Clipboard sharing uses `ext-data-control-v1` and the
@@ -2752,6 +2763,11 @@ With the default all/both settings, whatever you copy on either desktop is what
 you paste on the other:
 
 - **Text** in any application, as UTF-8, up to 256 KiB.
+  If an application offers only text and the first format contains invalid
+  UTF-8, the native Wayland clipboard can try another format from the same
+  selection, including Latin-1 `STRING`. All attempts share the original
+  15-second deadline and the 256 KiB limit. An empty or oversized response
+  stops the copy.
   With file sharing enabled, a browser can offer both a URI list and plain
   text for a copied link. The native Wayland clipboard shares the text if
   both formats contain the same single HTTP or HTTPS link. It skips this

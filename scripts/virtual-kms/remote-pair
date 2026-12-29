@@ -65,6 +65,9 @@ else
     # the same native window. There is no Xwayland in either guest.
     jwm-remote doctor --key-file /root/test.key >/doctor.log
     grep -q 'selected viewer: wayland-desktop' /doctor.log
+    grep -qF 'Viewing does not require local image copy capture' /doctor.log
+    grep -qF 'requires JWM wayland-udev with image copy capture enabled' /doctor.log
+    grep -qF 'confirmation on the JWM Wayland host' /doctor.log
     JWM_REMOTE_READ_AHEAD=1 jwm-remote connect 192.0.2.1:45266 \
         --stats-json --toggle --grab-input --seamless-input=click --clipboard --key-file /root/test.key \
         $viewer_audio >/viewer.log 2>&1 &

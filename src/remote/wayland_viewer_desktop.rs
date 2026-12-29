@@ -400,6 +400,40 @@ impl Desktop {
         self.ungrab(user);
     }
 
+    fn pointer_leave(&mut self) {
+        // In focus mode, moving the pointer alone must not turn Ctrl+C
+        // into a bare C. An implicit drag can report a release outside the
+        // window before this leave, even when the drop was cancelled.
+        let keep_keys = self.focused
+            && self.admitted
+            && self.negotiated.is_some()
+            && !self.grab.requested
+            && !self.drop_chord_held
+            && self.local_buttons.is_empty()
+            && self.buttons.is_empty()
+            && !self.menu_pointer()
+            && self
+                .presented
+                .zip(self.position)
+                .is_some_and(|(map, pos)| !file_drop::outside_window(map, pos));
+        self.menu_input(MenuInput::Leave);
+        self.position = None;
+        self.pointer_serial = None;
+        self.cursor_hidden = false;
+        self.local_buttons.clear();
+        if self.grab.seamless.is_some() {
+            self.ungrab(false);
+        } else if keep_keys {
+            self.cancel_viewer_press();
+            self.axes = Scroll::default();
+        } else {
+            if self.leaving_after_drop() {
+                self.release_drop_keys();
+            }
+            self.release();
+        }
+    }
+
     fn keyboard_leave(&mut self) {
         self.focused = false;
         self.hide_menu();
@@ -641,11 +675,17 @@ impl Desktop {
             })
             .into_iter()
             .chain(self.grab.edge_deadline)
+            .chain(self.background.as_ref().and_then(|wait| wait.retry_after))
             .chain(self.file_drop.as_ref().and_then(|target| target.deadline()))
             .min()
     }
 
-    pub(super) fn expire_edge(&mut self, now: Instant) {
+    pub(super) fn expire_delays(&mut self, now: Instant) {
+        // A discarded desktop frame can retry before the next heartbeat.
+        // Consume the wake even when both buffers are still busy.
+        if let Some(wait) = &mut self.background {
+            wait.retry_after.take_if(|at| *at <= now);
+        }
         if self.grab.edge_deadline.is_some_and(|t| now >= t) {
             self.grab.edge_deadline = None;
             if self.point().is_none() && self.buttons.is_empty() {
@@ -1025,6 +1065,15 @@ impl Desktop {
         }
     }
 
+    // XKB can bind Mod5/Mod3 to a virtual key even though the
+    // physical AltGr or Level5 key changes the active level.
+    fn level_shift(map: &NativeKeymap, code: u8) -> bool {
+        use xkbcommon::xkb::keysyms::{KEY_ISO_Level3_Shift, KEY_ISO_Level5_Shift};
+        map.symbols
+            .get(usize::from(code - 8) * 4)
+            .is_some_and(|s| [KEY_ISO_Level3_Shift, KEY_ISO_Level5_Shift].contains(s))
+    }
+
     fn local_shortcut(&mut self, code: u8) -> bool {
         let Some(map) = &self.local_map else {
             return false;
@@ -1046,6 +1095,13 @@ impl Desktop {
         // As on X11, Mod3 and AltGr (Mod5) disqualify the Super+R
         // shortcuts but do not block the configured escape chords.
         if is_r && !held(2) && !held(3) && !held(5) && !held(7) {
+            if self
+                .local_keys
+                .iter()
+                .any(|&key| Self::level_shift(map, key))
+            {
+                return false;
+            }
             if held(0) {
                 if self.menu.is_some() {
                     return self.menu_input(MenuInput::Next);
@@ -1178,20 +1234,20 @@ impl Desktop {
         {
             return;
         }
-        if self.drop_chord_held && self.keys.is_empty() {
-            // A release during the drop must not turn Ctrl+C into a bare C.
-            // The new press is already in local_keys. Earlier ordinary keys
-            // may overlap it without changing its meaning.
+        // local_keys already includes this press. A modifier withheld on
+        // focus entry, frame loss, drop or by the negotiated keymap must
+        // not turn Ctrl+C into a bare C. Ordinary keys can overlap safely.
+        if self.local_keys.len() > self.keys.len() + 1 {
             let Some(map) = &self.local_map else {
                 return;
             };
-            if map
-                .modifiers
-                .iter()
-                .any(|key| *key != code && self.local_keys.contains(key))
-            {
+            if self.local_keys.difference(&self.keys).any(|&key| {
+                key != code && (map.modifiers.contains(&key) || Self::level_shift(map, key))
+            }) {
                 return;
             }
+        }
+        if self.keys.is_empty() {
             self.drop_chord_held = false;
         }
         if self.buttons.is_empty() {
@@ -1380,19 +1436,7 @@ impl Dispatch<ptr::WlPointer, Device> for State {
                 d.motion(surface_x, surface_y, qh);
             }
             ptr::Event::Leave { surface, .. } if d.surface.as_ref() == Some(&surface) => {
-                d.menu_input(MenuInput::Leave);
-                d.position = None;
-                d.pointer_serial = None;
-                d.cursor_hidden = false;
-                d.local_buttons.clear();
-                if d.grab.seamless.is_some() {
-                    d.ungrab(false);
-                } else {
-                    if d.leaving_after_drop() {
-                        d.release_drop_keys();
-                    }
-                    d.release();
-                }
+                d.pointer_leave();
             }
             ptr::Event::Motion {
                 surface_x,
@@ -2362,7 +2406,13 @@ mod tests {
             assert!(d.retry_discarded(commit, discarded, false));
             d.invalidate();
             assert!(d.retry_pending(discarded));
-            assert!(!d.retry_pending(discarded + Duration::from_millis(500)));
+            let retry = discarded + Duration::from_millis(500);
+            d.expire_delays(retry - Duration::from_millis(1));
+            assert_eq!(d.event_deadline(), Some(retry));
+            assert!(d.background_deadline().is_none());
+            d.expire_delays(retry);
+            assert!(!d.retry_pending(retry));
+            assert!(d.event_deadline().is_none());
             assert_eq!(d.background.as_ref().unwrap().since, start);
             assert!(d.presented.is_none());
         }
@@ -2846,9 +2896,9 @@ mod tests {
             d.outside_image(start);
             let due = start + Duration::from_millis(500);
             assert_eq!(d.event_deadline(), Some(due));
-            d.expire_edge(due - Duration::from_millis(1));
+            d.expire_delays(due - Duration::from_millis(1));
             assert!(d.grab.ready());
-            d.expire_edge(due);
+            d.expire_delays(due);
             assert!(!d.grab.ready());
             assert!(d.event_deadline().is_none());
             d.grab.active = true;
@@ -3189,8 +3239,13 @@ mod tests {
 
     #[test]
     fn native_desktop_escape_chords_ignore_mod3_and_altgr_but_toggles_do_not() {
-        use xkbcommon::xkb::keysyms::{KEY_F12, KEY_r};
-        for row in [5, 7] {
+        use xkbcommon::xkb::keysyms::{KEY_F12, KEY_ISO_Level3_Shift, KEY_ISO_Level5_Shift, KEY_r};
+        for (row, binding, symbol) in [
+            (5, 108, 0),
+            (7, 108, 0),
+            (5, 203, KEY_ISO_Level5_Shift),
+            (7, 92, KEY_ISO_Level3_Shift),
+        ] {
             let run = |keys: &[u8]| {
                 let mut d = entering_hover();
                 d.escape = KEY_F12;
@@ -3201,7 +3256,8 @@ mod tests {
                 symbols[(96 - 8) * 4] = KEY_F12;
                 symbols[(27 - 8) * 4] = KEY_r;
                 let mut modifiers = vec![50, 0, 37, 64, 0, 0, 133, 0];
-                modifiers[row] = 108;
+                modifiers[row] = binding;
+                symbols[(108 - 8) * 4] = symbol;
                 d.local_map = Some(NativeKeymap {
                     table: KeymapTable::empty(),
                     repeatable: [false; 256],
@@ -3310,6 +3366,62 @@ mod tests {
         d.key(37, false);
         d.key(38, false);
         assert!(!d.pending());
+
+        // Shift was down on entry. Ctrl arrived before Shift came up.
+        d.keys_on_enter.insert(50);
+        d.key(37, true);
+        d.key(50, false);
+        d.key(54, true);
+        d.key(54, false);
+        assert!(!d.pending());
+        d.key(37, false);
+
+        // The keypad Enter key can be a physical level chooser with no
+        // direct modifier binding. Its usual Enter must remain usable.
+        let slot = (104 - 8) * 4;
+        let enter = d.local_map.as_ref().unwrap().symbols[slot];
+        for shift in [
+            xkb::keysyms::KEY_ISO_Level3_Shift,
+            xkb::keysyms::KEY_ISO_Level5_Shift,
+        ] {
+            d.local_map.as_mut().unwrap().symbols[slot] = shift;
+            d.keys_on_enter.insert(50);
+            d.key(104, true);
+            d.key(50, false);
+            d.key(24, true);
+            d.key(24, false);
+            d.key(104, false);
+            assert!(!d.pending());
+        }
+        d.local_map.as_mut().unwrap().symbols[slot] = enter;
+
+        // A new picture cannot restore a previously released Ctrl.
+        d.key(37, true);
+        d.events(false);
+        d.invalidate();
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        d.presented(presented());
+        d.key(54, true);
+        d.key(37, false);
+        d.key(54, false);
+        assert!(!d.pending());
+
+        // A key excluded by the negotiated map can stay local while
+        // another key is forwarded. Preserve the latter's release.
+        d.key(38, true);
+        d.local_keys.insert(37);
+        d.key(54, true);
+        d.key(54, false);
+        d.key(37, false);
+        d.key(38, false);
+        assert_eq!(
+            d.events(false),
+            [true, false].map(|pressed| ViewerEvent::Key {
+                keycode: 38,
+                pressed
+            })
+        );
+
         for code in [38, 38, 37, 133] {
             d.key(code, true);
         }
@@ -3390,6 +3502,29 @@ mod tests {
         d.key(25, false);
         d.key(54, false);
         d.events(false);
+
+        // A mouse crossing does not move keyboard focus in ordinary mode.
+        d.position = Some((80., 60.));
+        d.key(37, true);
+        d.events(false);
+        d.pointer_leave();
+        d.key(54, true);
+        d.key(54, false);
+        d.key(37, false);
+        assert_eq!(
+            d.events(false),
+            [(54, true), (54, false), (37, false)]
+                .map(|(keycode, pressed)| ViewerEvent::Key { keycode, pressed })
+        );
+        // Keyboard-only focus also survives a leave across the black bar.
+        d.pointer_enabled = false;
+        d.position = Some((80., 8.));
+        d.key(37, true);
+        d.events(false);
+        d.pointer_leave();
+        assert!(!d.pending());
+        d.keyboard_leave();
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
         d.begin_cleanup();
         assert!(!d.retry_allowed(true, false));
 

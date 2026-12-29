@@ -113,7 +113,8 @@ impl Drop for Overlay {
 impl WaylandViewer {
     pub(super) fn watch_menu_scale(&self) -> Option<MenuScale> {
         let globals = &self.state.desktop_globals;
-        globals.jwm_desktop?;
+        // JWM still uses output pixels when local screen sharing is disabled.
+        globals.jwm_desktop.or(self.state.handoff.global)?;
         let qh = self.queue.handle();
         let manager: WpFractionalScaleManagerV1 =
             self.registry.bind(globals.fractional_scale?, 1, &qh, ());

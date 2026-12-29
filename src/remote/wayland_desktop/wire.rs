@@ -57,8 +57,51 @@ struct Output {
     formats: Formats,
 }
 
+// The launcher's read-only registry pass also works when local screen
+// sharing is off. Never use these hints to open a desktop or request input.
+#[derive(Default)]
+struct ViewerProbe {
+    handoff: bool,
+    compositor: bool,
+    shell: bool,
+    presentation: bool,
+    output: bool,
+    seats: usize,
+    frame_seat: bool,
+    xrgb: bool,
+}
+
+impl ViewerProbe {
+    fn observe(&mut self, interface: &str, version: u32) -> bool {
+        match interface {
+            "jwm_remote_viewer_handoff_manager_v1" if version >= 2 => self.handoff = true,
+            "wl_compositor" if version >= 4 => self.compositor = true,
+            "xdg_wm_base" => self.shell = true,
+            "wp_presentation" => self.presentation = true,
+            "wl_output" if version >= 2 => self.output = true,
+            "wl_seat" => {
+                self.seats += 1;
+                self.frame_seat = version >= 5;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn ready(&self) -> bool {
+        self.compositor
+            && self.shell
+            && self.presentation
+            && self.output
+            && self.seats == 1
+            && self.frame_seat
+            && self.xrgb
+    }
+}
+
 #[derive(Default)]
 struct State {
+    viewer: Option<ViewerProbe>,
     #[cfg(feature = "remote-h264")]
     gpu: Gpu,
     globals: Vec<u32>,
@@ -117,27 +160,60 @@ impl Wire {
 
     pub(super) fn open(stream: UnixStream) -> RemoteResult<Self> {
         stream.set_nonblocking(true)?;
-        let conn = Connection::from_socket(stream)?;
+        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+        let mut wire = Self::registry(Connection::from_socket(stream)?, None, deadline)?;
+        wire.require_catalog(deadline)?;
+        Ok(wire)
+    }
+
+    pub(super) fn viewer_available(conn: Connection) -> RemoteResult<bool> {
+        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+        let mut wire = Self::registry(conn, Some(ViewerProbe::default()), deadline)?;
+        if wire.state.shm.is_none() {
+            return Ok(false);
+        }
+        // Collect wl_shm.format and any catalog replies in the same budget.
+        wire.sync(deadline)?;
+        // Only JWM udev advertises handoff while both local sharing globals
+        // are disabled. Keep the catalog check if either one is present.
+        if wire.state.desktop.is_some() || wire.state.manager.is_some() {
+            wire.require_catalog(deadline)?;
+        }
+        let viewer = wire.state.viewer.as_ref().unwrap();
+        Ok(viewer.ready() && (viewer.handoff || wire.state.desktop.is_some()))
+    }
+
+    fn registry(
+        conn: Connection,
+        viewer: Option<ViewerProbe>,
+        deadline: Instant,
+    ) -> RemoteResult<Self> {
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
         let mut wire = Self {
             conn,
             queue,
-            state: State::default(),
+            state: State {
+                viewer,
+                ..State::default()
+            },
         };
-        let deadline = Instant::now() + PROTOCOL_TIMEOUT;
         wire.sync(deadline)?;
-        if wire.state.desktop.is_none() || wire.state.manager.is_none() || wire.state.shm.is_none()
+        Ok(wire)
+    }
+
+    fn require_catalog(&mut self, deadline: Instant) -> RemoteResult<()> {
+        if self.state.desktop.is_none() || self.state.manager.is_none() || self.state.shm.is_none()
         {
             return Err(
                 "desktop sharing requires JWM wayland-udev with image capture enabled".into(),
             );
         }
-        wire.wait(deadline, |s| s.catalog_done)?;
-        if wire.state.monitors.is_empty() {
+        self.wait(deadline, |s| s.catalog_done)?;
+        if self.state.monitors.is_empty() {
             return Err("JWM has no active Wayland displays".into());
         }
-        Ok(wire)
+        Ok(())
     }
 
     pub(super) fn connection(&self) -> &Connection {
@@ -422,7 +498,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             } if version >= 1 => {
                 match interface.as_str() {
                     #[cfg(feature = "remote-h264")]
-                    "zwp_linux_dmabuf_v1" => {
+                    "zwp_linux_dmabuf_v1" if s.viewer.is_none() => {
                         // This global is optional. Withdrawal switches the
                         // existing authorized session back to SHM.
                         s.gpu.bind(registry, name, version, qh);
@@ -435,6 +511,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         s.manager = Some(registry.bind(name, 1, qh, ()))
                     }
                     "wl_shm" if s.shm.is_none() => s.shm = Some(registry.bind(name, 1, qh, ())),
+                    _ if s
+                        .viewer
+                        .as_mut()
+                        .is_some_and(|v| v.observe(&interface, version)) => {}
                     _ => return,
                 }
                 s.globals.push(name);
@@ -654,7 +734,25 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
     }
 }
 
-wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
+impl Dispatch<wl_shm::WlShm, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(viewer) = &mut s.viewer
+            && let wl_shm::Event::Format {
+                format: WEnum::Value(wl_shm::Format::Xrgb8888),
+            } = event
+        {
+            viewer.xrgb = true;
+        }
+    }
+}
+
 wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
@@ -676,6 +774,49 @@ fn supported_flags(version: u32, flags: u32) -> RemoteResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn native_viewer_probe_does_not_need_local_sharing_or_request_handoff() {
+        use crate::backend::wayland::state::{JwmClientState, JwmWaylandState};
+        use crate::backend::wayland_udev::{
+            image_copy_capture::wire_test_client::{Server, test_output},
+            viewer_handoff,
+        };
+        use smithay::wayland::presentation::PresentationState;
+        use std::{sync::Arc, thread};
+
+        for (handoff, presentation) in [(true, true), (true, false), (false, true)] {
+            let mut server = Server::new();
+            let mut dh = server.display.handle();
+            let output = test_output("VIEWER");
+            output.create_global::<JwmWaylandState>(&dh);
+            server.state.outputs.push(output);
+            if handoff {
+                viewer_handoff::init(&dh);
+            }
+            if presentation {
+                server.state.presentation_state =
+                    PresentationState::new::<JwmWaylandState>(&dh, libc::CLOCK_MONOTONIC as u32);
+            }
+            let (peer, stream) = UnixStream::pair().unwrap();
+            dh.insert_client(peer, Arc::new(JwmClientState::default()))
+                .unwrap();
+            let probe = thread::spawn(move || {
+                Wire::viewer_available(Connection::from_socket(stream).unwrap()).unwrap()
+            });
+            let deadline = Instant::now() + PROTOCOL_TIMEOUT;
+            while !probe.is_finished() {
+                server.roundtrip();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(probe.join().unwrap(), handoff && presentation);
+            assert!(server.state.image_capture_pending.is_none());
+            assert!(server.state.toplevels.is_empty());
+            assert!(!viewer_handoff::registered_for_test(&server.state));
+        }
+    }
 
     #[test]
     fn only_completed_unchanged_outputs_are_reusable_within_the_selected_plan() {

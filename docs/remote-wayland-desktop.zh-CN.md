@@ -57,10 +57,13 @@ jwm-remote connect 127.0.0.1:48221 \
 ```
 
 可用 `--viewer-backend x11` 或 `--viewer-backend wayland-desktop` 显式选择。
+在支持窗口交接的 JWM Wayland udev 桌面上，即使关闭本机图像复制，
+也能自动使用原生查看器。观看远端桌面不会开启本机屏幕共享。
 检查桌面查看器时用 `jwm-remote doctor --viewer-backend wayland-desktop`。
 单窗口授权使用 `--viewer-backend wayland`。两种原生查看器都可用
 `--viewer-wayland-display 名称` 指定本机套接字。
-用 `profile save` 保存连接时也能加这两个参数中的一个，固定本机使用的窗口后端。
+用 `profile save` 保存连接时，可在连接命令中加上 `--viewer-backend x11`
+或 `--viewer-backend wayland-desktop`，固定本机使用的窗口后端。
 省略时，每次打开都按当前桌面选择。中继备份不携带本机后端偏好。
 单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
 在 JWM Wayland udev 桌面上，单窗口指针控制、弹窗点击和键鼠联合控制的
@@ -217,6 +220,11 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 按 **Ctrl+Super+F12** 释放后，需要再次点击才能恢复控制。在 X11 和原生 Wayland
 查看器中，横向或纵向滚动都不会触发点击接管。
 
+在普通的焦点输入模式下，原生 Wayland 桌面查看器仍有键盘焦点时，
+打字过程中把鼠标移出窗口不会松开远端按键。例如，按住 **Ctrl**，
+把鼠标移出窗口再按 **C**，远端仍会收到 **Ctrl+C**。切换键盘焦点后，
+请先松开按住的修饰键，再重新按组合键。
+
 原生 Wayland 桌面查看器分别累计横向和纵向的高精度滚动。反向滚动或停顿达到
 250 毫秒时，该方向之前不足一格的滚动量会清零。鼠标和触控板之间也不会累加。
 
@@ -231,13 +239,18 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 也可以。离开窗口或失去焦点会立即释放控制。详见[边缘操作](remote-seamless-input.md)。
 
 `--escape-key` 可以替换控制端组合键中的 F12。被控端的实体键盘停止键保持不变。
-当 AltGr 映射到 Mod5 时，按住它仍能使用释放、切屏和收紧剪贴板权限的 Ctrl+Super 组合键。
+按住 AltGr 时，**Super+R** 和 **Super+Shift+R** 不会误关窗口或切屏。
+仍可使用释放控制、切屏和收紧剪贴板权限的 **Ctrl+Super** 组合键。
 窗口标题显示实际允许传送的内容和方向。比如双方都请求了剪贴板，但被控端
 只允许传出文字时，控制端会显示 `Clipboard text, from host`。
 即使远端画面静止，原生查看器也会更新标题中的剪贴板提示和权限。
 多项变化同时到达时，标题显示最新状态。
 收到 `Clipboard off` 和 `check desktop clipboard permissions` 时，请检查
 被控端是否授权，以及双方允许的方向是否有交集。
+
+如果应用只提供文字，首选格式的内容又不是有效的 UTF-8，原生 Wayland
+剪贴板会尝试同一次复制中提供的其他文字格式，包括 Latin-1 编码的 `STRING`。
+各次读取共用 15 秒时限和 256 KiB 额度。读到空内容或超限时停止。
 
 启用文件共享后，浏览器可能把同一个链接同时放进网址列表和纯文本。原生
 Wayland 剪贴板会把两种格式中一致的单条 HTTP 或 HTTPS 链接作为文字传送。

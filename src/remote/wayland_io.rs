@@ -150,6 +150,20 @@ pub(crate) fn pump_wayland<D: 'static>(
     deadline: Instant,
     wake: Option<BorrowedFd<'_>>,
 ) -> RemoteResult<bool> {
+    pump_wayland_with_input(conn, queue, state, deadline, wake, |_| None)
+}
+
+/// The optional transfer pipe belongs to the current selection. Borrow it
+/// only across poll, after dispatching any pending replacement or revocation.
+/// Its EOF wakes the caller to finish the transfer.
+pub(crate) fn pump_wayland_with_input<D: 'static>(
+    conn: &Connection,
+    queue: &mut EventQueue<D>,
+    state: &mut D,
+    deadline: Instant,
+    wake: Option<BorrowedFd<'_>>,
+    input: impl FnOnce(&D) -> Option<BorrowedFd<'_>>,
+) -> RemoteResult<bool> {
     let dispatched = queue.dispatch_pending(state)?;
 
     if dispatched > 0 {
@@ -175,16 +189,21 @@ pub(crate) fn pump_wayland<D: 'static>(
     if needs_write {
         flags |= PollFlags::POLLOUT;
     }
-    // Keep ordinary protocol pumps allocation-free and single-fd. The
-    // second stack entry is outside the polled slice when no wake exists.
+    // Ordinary pumps still poll only the native fd and any explicit wake.
+    let input = input(state);
     let mut storage = [
         PollFd::new(backend.poll_fd(), flags),
         PollFd::new(
-            wake.unwrap_or_else(|| backend.poll_fd()),
+            wake.or(input).unwrap_or_else(|| backend.poll_fd()),
             PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP,
         ),
+        PollFd::new(
+            input.unwrap_or_else(|| backend.poll_fd()),
+            PollFlags::POLLIN,
+        ),
     ];
-    let fds = &mut storage[..if wake.is_some() { 2 } else { 1 }];
+    let count = 1 + usize::from(wake.is_some()) + usize::from(input.is_some());
+    let fds = &mut storage[..count];
     loop {
         // A zero wait still services already readable messages. In
         // particular a desktop with no video changes must keep processing
@@ -209,8 +228,7 @@ pub(crate) fn pump_wayland<D: 'static>(
     }
     let ready = activity_readiness(
         fds[0].revents().unwrap_or(PollFlags::empty()),
-        fds.get(1)
-            .and_then(PollFd::revents)
+        wake.and_then(|_| fds[1].revents())
             .unwrap_or(PollFlags::empty()),
     );
     if ready.native_failed {
@@ -269,5 +287,50 @@ mod activity_wake_tests {
             assert!(activity_readiness(PollFlags::empty(), error).wake_failed);
         }
         assert!(!activity_readiness(PollFlags::POLLOUT, PollFlags::POLLIN).read_native);
+    }
+    #[test]
+    fn transfer_data_and_eof_wake_without_consuming_or_masking_disconnects() {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::{fd::AsFd, unix::net::UnixStream},
+        };
+
+        let (client, peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut queue = conn.new_event_queue::<File>();
+        let (read, write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        let (command, signal) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        let mut input = File::from(read);
+        let mut writer = File::from(write);
+        let command = File::from(command);
+        let mut signal = File::from(signal);
+        let poll = |queue: &mut EventQueue<File>, input: &mut File, wake| {
+            pump_wayland_with_input(&conn, queue, input, Instant::now(), wake, |pipe| {
+                Some(pipe.as_fd())
+            })
+        };
+        assert!(!poll(&mut queue, &mut input, None).unwrap());
+        writer.write_all(b"x").unwrap();
+        assert!(!pump_wayland(&conn, &mut queue, &mut input, Instant::now(), None).unwrap());
+        assert!(poll(&mut queue, &mut input, None).unwrap());
+        signal.write_all(b"y").unwrap();
+        assert!(poll(&mut queue, &mut input, Some(command.as_fd())).unwrap());
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        assert!(poll(&mut queue, &mut input, Some(command.as_fd())).unwrap());
+        (&command).read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"y");
+        assert!(!poll(&mut queue, &mut input, Some(command.as_fd())).unwrap());
+        drop(writer);
+        assert!(poll(&mut queue, &mut input, Some(command.as_fd())).unwrap());
+        assert!(poll(&mut queue, &mut input, None).unwrap());
+        drop(signal);
+        assert!(poll(&mut queue, &mut input, Some(command.as_fd())).is_err());
+        drop(peer);
+        assert!(poll(&mut queue, &mut input, None).is_err());
     }
 }

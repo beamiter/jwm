@@ -44,6 +44,14 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// Whether this session can open a native JWM viewer, independently of
+/// permission to share its own desktop.
+pub fn viewer_available() -> bool {
+    super::wayland_io::local_connection()
+        .and_then(Wire::viewer_available)
+        .unwrap_or(false)
+}
+
 /// Enumerating the local share choices creates no capture or input grant.
 pub fn active_monitors(display: Option<&str>) -> RemoteResult<Vec<ActiveMonitor>> {
     Ok(Wire::connect(display)?.monitors().to_vec())

@@ -763,6 +763,13 @@ pub fn is_secret(mime_types: &[String]) -> bool {
     })
 }
 
+pub(crate) const TEXT_MIME_PREFERENCE: [&str; 4] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+];
+
 /// Pick the text-ish MIME type to ask for, preferring UTF-8.
 ///
 /// Returns `None` when the offer holds no text the history can store. Image
@@ -770,13 +777,7 @@ pub fn is_secret(mime_types: &[String]) -> bool {
 /// (text wins when both are present).
 #[must_use]
 pub fn preferred_text_mime(mime_types: &[String]) -> Option<String> {
-    const PREFERRED: [&str; 4] = [
-        "text/plain;charset=utf-8",
-        "UTF8_STRING",
-        "text/plain",
-        "STRING",
-    ];
-    for wanted in PREFERRED {
+    for wanted in TEXT_MIME_PREFERENCE {
         if let Some(found) = mime_types
             .iter()
             .find(|mime| mime.eq_ignore_ascii_case(wanted))

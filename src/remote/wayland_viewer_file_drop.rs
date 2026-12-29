@@ -297,7 +297,7 @@ impl Dispatch<DropObject, DropPipe> for State {
     }
 }
 
-fn outside_window(map: Mapping, (x, y): (f64, f64)) -> bool {
+pub(super) fn outside_window(map: Mapping, (x, y): (f64, f64)) -> bool {
     // Logical surface coordinates include the black bars around the image.
     x.is_finite()
         && y.is_finite()

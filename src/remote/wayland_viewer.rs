@@ -1525,7 +1525,7 @@ impl WaylandViewer {
         self.pump()?;
         if let Some(desktop) = &mut self.state.desktop {
             let now = Instant::now();
-            desktop.expire_edge(now);
+            desktop.expire_delays(now);
             desktop.repeat_menu_arrow(now, self.state.closed);
             desktop.poll_file_drop(now, self.state.closed);
             self.paint_display_menu();

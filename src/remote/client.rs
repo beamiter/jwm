@@ -373,6 +373,9 @@ fn describe_cause(cause: &RemoteError, stage: ClientStage) -> String {
         });
     let vanished = match protocol {
         Some(ProtocolError::Io(error)) => error.kind() == io::ErrorKind::UnexpectedEof,
+        // A bare EOF during local setup can come from the viewer display.
+        // A typed transport EOF above still identifies its remote peer.
+        _ if matches!(stage, ClientStage::Setup | ClientStage::Display) => false,
         _ => cause
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof),
@@ -876,7 +879,9 @@ fn reconnect_with_startup(
                 match wait_for_recovery_window(window, toggle, delay) {
                     Ok(true) => {}
                     Ok(false) => *backoff_outcome.borrow_mut() = Some(Ok(())),
-                    Err(error) => *backoff_outcome.borrow_mut() = Some(Err(error)),
+                    Err(error) => {
+                        *backoff_outcome.borrow_mut() = Some(Err(recovery_display_failure(error)))
+                    }
                 }
             } else if let Some(toggle) = toggle {
                 toggle.wait_to_retry(delay);
@@ -885,6 +890,15 @@ fn reconnect_with_startup(
             }
         },
     )
+}
+
+// A retained window is polled alongside relay, handshake and frame I/O.
+// Its failures must not be attributed to the concurrent network operation.
+fn recovery_display_failure(cause: RemoteError) -> RemoteError {
+    Box::new(ClientFailure {
+        stage: ClientStage::Display,
+        cause,
+    })
 }
 
 fn wait_for_recovery_window(
@@ -951,11 +965,7 @@ fn run_recovery_io<T: Send, S: Send>(
                     Instant::now() + Duration::from_millis(25),
                 )? == WaitOutcome::ViewerHangup
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "X11 viewer connection closed during recovery",
-                    )
-                    .into());
+                    return Err(viewer_hangup());
                 }
             }
         })();
@@ -965,7 +975,11 @@ fn run_recovery_io<T: Send, S: Send>(
         let result = worker
             .join()
             .map_err(|_| io::Error::other("viewer recovery I/O worker panicked"))?;
-        if ready? { result.map(Some) } else { Ok(None) }
+        if ready.map_err(recovery_display_failure)? {
+            result.map(Some)
+        } else {
+            Ok(None)
+        }
     })
 }
 
@@ -1337,7 +1351,9 @@ fn run_client_session(
     startup: Option<&mut Startup>,
 ) -> RemoteResult<()> {
     if let Some(viewer) = recovery_window.as_deref_mut().and_then(Option::as_mut)
-        && !viewer.poll_disconnected_window()?
+        && !viewer
+            .poll_disconnected_window()
+            .map_err(recovery_display_failure)?
     {
         return Ok(());
     }
@@ -4649,11 +4665,7 @@ fn viewer_loop(
         if wait_for_activity(viewer.connection_fd(), wake.as_fd(), deadline)?
             == WaitOutcome::ViewerHangup
         {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "local viewer display connection closed",
-            )
-            .into());
+            return Err(viewer_hangup());
         }
     }
 }
@@ -6287,6 +6299,14 @@ fn wake_pair() -> io::Result<(WakeReceiver, WakeSender)> {
         WakeReceiver { stream: receiver },
         WakeSender { stream: sender },
     ))
+}
+
+fn viewer_hangup() -> RemoteError {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "local viewer display connection closed",
+    )
+    .into()
 }
 
 fn wait_for_activity(
@@ -10231,6 +10251,11 @@ pub(super) mod tests {
             relay.contains("relay connection closed before pairing"),
             "{relay}"
         );
+        let local: RemoteError = io::Error::new(io::ErrorKind::UnexpectedEof, "local EOF").into();
+        for stage in [ClientStage::Setup, ClientStage::Display] {
+            assert_eq!(describe_cause(&local, stage), "local EOF");
+            assert_eq!(describe_cause(&eof, stage), shown);
+        }
         let other: RemoteError = Box::new(ProtocolError::AuthenticationFailed);
         assert_eq!(
             describe_cause(&other, ClientStage::Session),
@@ -12070,6 +12095,14 @@ pub(super) mod tests {
             .unwrap(),
             WaitOutcome::ViewerHangup
         );
+        let error = recovery_display_failure(viewer_hangup());
+        let diagnostic = classify_failure(error.as_ref());
+        assert_eq!(diagnostic.stage, Some("display"));
+        assert_eq!(diagnostic.io_kind, Some("connection_aborted"));
+        assert!(!diagnostic.reconnect_certified);
+        let message = error.to_string();
+        assert!(message.contains("local viewer display connection closed"));
+        assert!(!message.contains("X11") && !message.contains("host"));
     }
 
     #[test]
@@ -13536,6 +13569,7 @@ mod native_viewer_permission_tests {
             error.downcast_ref::<ClientFailure>().unwrap().stage,
             ClientStage::Display
         );
+        assert!(!error.to_string().contains("Authentication succeeded"));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
