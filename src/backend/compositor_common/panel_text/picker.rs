@@ -122,15 +122,50 @@ pub(super) fn commands(overlay: &SystemUiOverlay, fits: impl Fn(&str) -> bool) -
         }
         plain
     };
-    for command in commands.filter(|&command| command != primary) {
-        let end = line.len();
-        line.push_str("   ");
-        line.push_str(command);
-        if !fits(&line) {
-            line.truncate(end);
+    // The narrow clipboard picker has no detail buttons. Try fitting
+    // all advertised actions before spending space on optional commands.
+    // Never reintroduce a shortcut removed by a user binding.
+    let is_json = |s: &str| {
+        kind == SystemUiPicker::Clipboard && matches!(s, "F4 Format JSON" | "F5 Compact JSON")
+    };
+    let actions = commands.clone().take_while(|s| s.starts_with('F'));
+    if actions.clone().any(is_json) {
+        let start = line.len();
+        for compact in [false, true] {
+            for action in actions.clone() {
+                line.push_str("   ");
+                line.push_str(if compact && is_json(action) {
+                    action.trim_end_matches(" JSON")
+                } else {
+                    action
+                });
+            }
+            if fits(&line) {
+                for extra in commands.skip(actions.count()).filter(|&s| s != primary) {
+                    append_if_fits(&mut line, extra, &fits);
+                }
+                return Some(line);
+            }
+            line.truncate(start);
+        }
+        // If even the short names overflow, prioritize the JSON keys.
+        for action in actions.filter(|s| is_json(s)) {
+            append_if_fits(&mut line, action.trim_end_matches(" JSON"), &fits);
         }
     }
+    for command in commands.filter(|&s| s != primary && !is_json(s)) {
+        append_if_fits(&mut line, command, &fits);
+    }
     Some(line)
+}
+
+fn append_if_fits(line: &mut String, command: &str, fits: &impl Fn(&str) -> bool) {
+    let end = line.len();
+    line.push_str("   ");
+    line.push_str(command);
+    if !fits(line) {
+        line.truncate(end);
+    }
 }
 
 pub(super) fn reserved_width(keys: f32) -> f32 {
@@ -330,6 +365,46 @@ mod tests {
         );
         overlay.query_prompt = None;
         assert_eq!(commands(&overlay, |_| true), None);
+    }
+
+    #[test]
+    fn narrow_json_hints_preserve_copy_and_only_the_available_actions() {
+        let mut overlay = fixture(SystemUiPicker::Clipboard);
+        overlay.query_prompt = Some("Search");
+        overlay.hint = "F1 Join   F2 Dedent   F3 Unique   F4 Format JSON   F5 Compact JSON   Enter original   Ctrl+P pin".into();
+        let all =
+            "Enter original   F1 Join   F2 Dedent   F3 Unique   F4 Format JSON   F5 Compact JSON";
+        let short = "Enter original   F1 Join   F2 Dedent   F3 Unique   F4 Format   F5 Compact";
+        let pair = "Enter original   F4 Format   F5 Compact";
+        for expected in [all, short, pair, "Enter original"] {
+            assert_eq!(
+                commands(&overlay, |s| s.len() <= expected.len()).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(commands(&overlay, |_| true).as_ref(), Some(&overlay.hint));
+        let original = overlay.hint.clone();
+        for (removed, expected) in [
+            ("F4 Format JSON   ", "Enter original   F5 Compact"),
+            ("F5 Compact JSON   ", "Enter original   F4 Format"),
+            (
+                "F4 Format JSON   F5 Compact JSON   ",
+                "Enter original   F1 Join",
+            ),
+        ] {
+            overlay.hint = original.replace(removed, "");
+            assert_eq!(
+                commands(&overlay, |s| s.len() <= expected.len()).as_deref(),
+                Some(expected)
+            );
+        }
+        overlay.hint =
+            "Enter copy 2   JSON   F1–3   F4 Tab   F5 CSV   F6 JSON   Ctrl+R reverse".into();
+        let marked = "Enter copy 2   JSON   F1–3   F4 Tab   F5 CSV   F6 JSON";
+        assert_eq!(
+            commands(&overlay, |s| s.len() <= marked.len()).as_deref(),
+            Some(marked)
+        );
     }
 
     #[test]
