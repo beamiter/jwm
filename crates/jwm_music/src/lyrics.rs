@@ -50,7 +50,9 @@ pub fn parse(bytes: &[u8]) -> Result<Document> {
             return Err("Local lyrics line budget exceeded".into());
         }
         let mut rest = line.trim();
-        let mut times = Vec::new();
+        // A line admits at most 64 tags; avoid a heap allocation for each cue list.
+        let mut times = [0i64; 64];
+        let mut time_count = 0;
         let mut metadata_only = false;
         for _ in 0..64 {
             if !rest.starts_with('[') {
@@ -76,7 +78,8 @@ pub fn parse(bytes: &[u8]) -> Result<Document> {
                 continue;
             }
             if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                times.push(timestamp(tag).ok_or("Invalid LRC timestamp")?);
+                times[time_count] = timestamp(tag).ok_or("Invalid LRC timestamp")?;
+                time_count += 1;
                 rest = rest[end + 1..].trim_start();
                 continue;
             }
@@ -99,25 +102,27 @@ pub fn parse(bytes: &[u8]) -> Result<Document> {
         {
             return Err("LRC line exceeds 64 time/metadata tags".into());
         }
-        let clean: String = rest
-            .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\t')
-            .collect();
-        if times.is_empty() {
+        let discard = |ch: char| ch.is_control() && ch != '\t';
+        let clean = if rest.chars().any(discard) {
+            std::borrow::Cow::Owned(rest.chars().filter(|&ch| !discard(ch)).collect::<String>())
+        } else {
+            std::borrow::Cow::Borrowed(rest)
+        };
+        if time_count == 0 {
             if !metadata_only || !clean.is_empty() {
-                plain.push(clean);
+                plain.push(clean.into_owned());
             }
             continue;
         }
-        expanded_bytes = expanded_bytes.saturating_add(times.len().saturating_mul(clean.len()));
+        expanded_bytes = expanded_bytes.saturating_add(time_count.saturating_mul(clean.len()));
         if expanded_bytes > 1024 * 1024 {
             return Err("Expanded LRC text exceeds 1 MiB".into());
         }
-        if cues.len() + times.len() > MAX_CUES {
+        if cues.len() + time_count > MAX_CUES {
             return Err("Local lyrics exceed 8192 cues".into());
         }
-        let lyric: Arc<str> = Arc::from(clean);
-        for time in times {
+        let lyric: Arc<str> = Arc::from(clean.as_ref());
+        for &time in &times[..time_count] {
             cues.push(Cue {
                 start_us: time,
                 text: Arc::clone(&lyric),
@@ -210,17 +215,46 @@ fn parse_plain(bytes: &[u8]) -> Result<Document> {
     ))
 }
 fn timestamp(tag: &str) -> Option<i64> {
-    let parts: Vec<_> = tag.split(':').collect();
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [minutes, seconds] => (0i64, minutes.parse::<i64>().ok()?, *seconds),
-        [hours, minutes, seconds] => (
-            hours.parse::<i64>().ok()?,
-            minutes.parse::<i64>().ok()?,
-            *seconds,
-        ),
-        _ => return None,
+    // Most LRC timestamps use two digits for minutes and seconds. Decode
+    // that fixed ASCII shape directly; retain the general signed/variable
+    // length and hour parser below for all other forms.
+    if let [m0, m1, b':', s0, s1, rest @ ..] = tag.as_bytes()
+        && [m0, m1, s0, s1].iter().all(|digit| digit.is_ascii_digit())
+    {
+        let minutes = i64::from((m0 - b'0') * 10 + (m1 - b'0'));
+        let seconds = i64::from((s0 - b'0') * 10 + (s1 - b'0'));
+        let fraction = match rest {
+            [] => Some(0),
+            [b'.', digits @ ..] if digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit) => {
+                let value = digits
+                    .iter()
+                    .fold(0i64, |value, &digit| value * 10 + i64::from(digit - b'0'));
+                Some(value * 10i64.pow(3 - digits.len() as u32))
+            }
+            _ => None,
+        };
+        if let Some(millis) = fraction {
+            return (seconds < 60).then_some((minutes * 60 + seconds) * 1_000_000 + millis * 1000);
+        }
+    }
+    let mut parts = tag.split(':');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let (hours, minutes, seconds, has_hours) = match parts.next() {
+        None => (0i64, first.parse::<i64>().ok()?, second, false),
+        Some(third) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            (
+                first.parse::<i64>().ok()?,
+                second.parse::<i64>().ok()?,
+                third,
+                true,
+            )
+        }
     };
-    if hours < 0 || minutes < 0 || (parts.len() == 3 && minutes >= 60) {
+    if hours < 0 || minutes < 0 || (has_hours && minutes >= 60) {
         return None;
     }
     let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
@@ -532,6 +566,162 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn fast_timestamp_matches_general_parser_and_bounds() {
+        fn reference(tag: &str) -> Option<i64> {
+            let parts: Vec<_> = tag.split(':').collect();
+            let (hours, minutes, seconds) = match parts.as_slice() {
+                [minutes, seconds] => (0i64, minutes.parse::<i64>().ok()?, *seconds),
+                [hours, minutes, seconds] => (
+                    hours.parse::<i64>().ok()?,
+                    minutes.parse::<i64>().ok()?,
+                    *seconds,
+                ),
+                _ => return None,
+            };
+            if hours < 0 || minutes < 0 || (parts.len() == 3 && minutes >= 60) {
+                return None;
+            }
+            let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+            let seconds = seconds.parse::<i64>().ok()?;
+            if !(0..60).contains(&seconds)
+                || fraction.len() > 3
+                || !fraction.bytes().all(|ch| ch.is_ascii_digit())
+            {
+                return None;
+            }
+            let millis = if fraction.is_empty() {
+                0
+            } else {
+                fraction.parse::<i64>().ok()? * 10i64.pow(3 - fraction.len() as u32)
+            };
+            hours
+                .checked_mul(3600)?
+                .checked_add(minutes.checked_mul(60)?)?
+                .checked_add(seconds)?
+                .checked_mul(1_000_000)?
+                .checked_add(millis * 1000)
+        }
+        for minutes in 0..100 {
+            for seconds in 0..100 {
+                for suffix in ["", ".", ".1", ".09", ".999", ".1234", ".x", ":1", "x", ".."] {
+                    let tag = format!("{minutes:02}:{seconds:02}{suffix}");
+                    assert_eq!(timestamp(&tag), reference(&tag), "{tag}");
+                }
+            }
+        }
+        for tag in [
+            "1:2",
+            "123:05.001",
+            "1:02:03.456",
+            "00:01:+0",
+            "00:01:-0",
+            "00:+1",
+            "00:-0",
+            "00:60",
+            "1:60:00",
+            "999999999999999999:0",
+            "0:0:0:0",
+            "00:01.１２",
+            "00:01.0x",
+            "00:01.0000",
+            "",
+            ":",
+            "00:00:00.",
+        ] {
+            assert_eq!(timestamp(tag), reference(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn timed_text_and_fixed_tag_buffer_keep_exact_parser_contract() {
+        let mut input = String::from("[ar:synthetic]\n[offset:1]\n");
+        for line in 0..128 {
+            for i in 0..64 {
+                let ms = line * 64 + i;
+                input.push_str(&format!("[00:{:02}.{:03}]", ms / 1000, ms % 1000));
+            }
+            input.push_str("A\u{0001}合成\u{0085}B\tC\n");
+        }
+        let Document::Timed(cues) = parse(input.as_bytes()).unwrap() else {
+            panic!("timed")
+        };
+        assert_eq!(cues.len(), MAX_CUES);
+        for (index, cue) in cues.iter().enumerate() {
+            assert_eq!(cue.start_us, (index as i64 - 1) * 1000);
+            assert_eq!(cue.text.as_ref(), "A合成B\tC");
+        }
+        assert_eq!(
+            parse(format!("{input}[00:09]extra").as_bytes()).unwrap_err(),
+            "Local lyrics exceed 8192 cues"
+        );
+        assert_eq!(
+            parse(format!("{}text", "[00:01]".repeat(65)).as_bytes()).unwrap_err(),
+            "LRC line exceeds 64 time/metadata tags"
+        );
+        let Document::Plain(plain) =
+            parse("[ar:test]\nA\u{0001}合成\u{0085}B\tC\nnext".as_bytes()).unwrap()
+        else {
+            panic!("plain")
+        };
+        assert_eq!(plain, "A合成B\tC\nnext");
+    }
+
+    #[test]
+    fn dense_sidecar_worker_rejects_over_budget_refresh_and_recovers() {
+        let root = root("dense-refresh");
+        let media = root.join("song.wav");
+        let lyric = root.join("song.lrc");
+        let temporary = root.join("replacement.lrc");
+        std::fs::write(&media, b"owned media fixture").unwrap();
+        let mut dense = String::new();
+        for line in 0..128 {
+            for i in 0..64 {
+                let ms = line * 64 + i;
+                dense.push_str(&format!("[00:{:02}.{:03}]", ms / 1000, ms % 1000));
+            }
+            dense.push_str(&format!("marker {line}\n"));
+        }
+        std::fs::write(&lyric, &dense).unwrap();
+        let (requests, replies) = spawn().unwrap();
+        requests
+            .send(Request::Load {
+                id: 17,
+                path: media.clone(),
+                media: File::open(&media).unwrap(),
+            })
+            .unwrap();
+        let verify = |reply| {
+            let Reply::Ready(17, document) = reply else {
+                panic!("dense ready")
+            };
+            let Document::Timed(cues) = document.as_ref() else {
+                panic!("timed")
+            };
+            assert_eq!(cues.len(), MAX_CUES);
+            for (index, cue) in cues.iter().enumerate() {
+                assert_eq!(cue.start_us, index as i64 * 1000);
+                assert_eq!(cue.text.as_ref(), format!("marker {}", index / 64));
+            }
+            assert_eq!(document.active(7_000_000), Some(7000));
+        };
+        verify(replies.recv_timeout(Duration::from_secs(3)).unwrap());
+        std::fs::write(&temporary, format!("{dense}[00:09]overflow")).unwrap();
+        std::fs::rename(&temporary, &lyric).unwrap();
+        requests.send(Request::Refresh(17)).unwrap();
+        assert!(
+            matches!(replies.recv_timeout(Duration::from_secs(3)).unwrap(), Reply::Unavailable(17, error) if error == "Local lyrics exceed 8192 cues")
+        );
+        std::fs::write(&temporary, &dense).unwrap();
+        std::fs::rename(&temporary, &lyric).unwrap();
+        requests.send(Request::Refresh(17)).unwrap();
+        verify(replies.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(std::fs::read(&media).unwrap(), b"owned media fixture");
+        drop(requests);
+        drop(replies);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn pinned_media_and_sidecar_refuse_replacements_and_symlinks() {
         let root = root("authority");

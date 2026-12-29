@@ -162,6 +162,37 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-lyrics-") as temporary:
         replacement.write_text("[00:00]UPDATED_ALPHA\n[00:02]UPDATED_BETA\n[00:04]UPDATED_GAMMA\n")
         replacement.replace(first.with_suffix(".lrc"))
         wait(lambda: active_line() == "UPDATED_GAMMA")
+        # Admit the full 8192-cue budget through the real sidecar worker,
+        # preserving paused transport and exact current/next lyric ownership.
+        dense_lines = ["[00:00.000]DENSE_ALPHA", "[00:02.000]DENSE_BETA", "[00:04.000]DENSE_GAMMA"]
+        for offset in range(0, 8189, 64):
+            stamps = []
+            for i in range(offset, min(offset + 64, 8189)):
+                ms = 10_000 + i
+                stamps.append(f"[00:{ms // 1000:02}.{ms % 1000:03}]")
+            dense_lines.append("".join(stamps) + "合成标记")
+        dense = "\n".join(dense_lines) + "\n"
+        assert len(dense.encode()) < 256 * 1024
+        track = prop("Metadata")["mpris:trackid"]
+        replacement.write_text(dense)
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "DENSE_GAMMA")
+        seek(2_500_000)
+        wait(lambda: active_line() == "DENSE_BETA")
+        wait(lambda: any(node.getRoleName() == "label" and node.description == "Next timed lyric"
+                         and node.name == "DENSE_GAMMA" for node in nodes()))
+        replacement.write_text(dense + "[00:30.000]OVER_LIMIT\n")
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "Local lyrics exceed 8192 cues")
+        assert prop("PlaybackStatus") == "Paused" and prop("Metadata")["mpris:trackid"] == track
+        assert abs(prop("Position") - 2_500_000) < 200_000
+        replacement.write_text(dense)
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "DENSE_BETA")
+        seek(7_000_000)
+        wait(lambda: active_line() == "DENSE_GAMMA")
+        assert prop("PlaybackStatus") == "Paused" and prop("Metadata")["mpris:trackid"] == track
+        print("PASS 8192 timed cues, 8193 refusal and atomic refresh recovery preserve exact paused source and lyric")
         first.with_suffix(".lrc").unlink()
         secret = root / "unrelated-secret"
         secret.write_text("PRIVATE_SHOULD_NEVER_RENDER")

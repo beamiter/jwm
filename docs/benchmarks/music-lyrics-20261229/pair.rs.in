@@ -1,0 +1,144 @@
+// BASELINE
+// CANDIDATE
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    hint::black_box,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
+struct Counts;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+unsafe impl GlobalAlloc for Counts {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(l.size() as u64, Ordering::Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(n as u64, Ordering::Relaxed);
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+#[cfg(count_alloc)]
+#[global_allocator]
+static A: Counts = Counts;
+fn baseline(b: &[u8]) -> Result<String, String> {
+    old::parse(b).map(|d| format!("{d:?}"))
+}
+fn candidate(b: &[u8]) -> Result<String, String> {
+    new::parse(b).map(|d| format!("{d:?}"))
+}
+fn tag(i: usize) -> String {
+    format!(
+        "[{:02}:{:02}.{:03}]",
+        i / 1000 / 60,
+        i / 1000 % 60,
+        i % 1000
+    )
+}
+fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
+    let mut fs = Vec::new();
+    for (name, lines, tags, text) in [
+        ("single-ascii", 4096, 1, "synthetic test line"),
+        ("single-unicode", 4096, 1, "合成测试片段 αβ 片段"),
+        ("many-tags", 128, 64, "synthetic repeated marker"),
+        ("long-unicode", 768, 1, "合成标记 synthetic text αβ"),
+        ("control", 2048, 2, "a\u{0001}b\t合成\u{0085}标记"),
+        ("plain", 3000, 0, "synthetic plain text"),
+        ("simultaneous", 1024, 1, "合成标记"),
+    ] {
+        let mut s = String::new();
+        for i in 0..lines {
+            for j in 0..tags {
+                s.push_str(&tag(if name == "simultaneous" {
+                    i / 8
+                } else {
+                    i * tags + j
+                }));
+            }
+            if name == "long-unicode" {
+                s.push_str(&text.repeat(8));
+            } else {
+                s.push_str(text);
+            }
+            s.push('\n');
+        }
+        fs.push((name, s.into_bytes()));
+    }
+    fs
+}
+fn main() {
+    for m in 0..100 {
+        for s in 0..100 {
+            for suffix in ["", ".", ".1", ".09", ".999", ".1234", ".x", ":1", "x", ".."] {
+                let t = format!("{m:02}:{s:02}{suffix}");
+                assert_eq!(old::timestamp(&t), new::timestamp(&t), "{t}");
+            }
+        }
+    }
+    let fs = fixtures();
+    for (name, b) in &fs {
+        assert_eq!(baseline(b), candidate(b), "{name}");
+        assert!(baseline(b).is_ok(), "{name}: {:?}", baseline(b));
+    }
+    for b in [
+        b"[00:60]bad".as_slice(),
+        b"[0:1:2:3]bad",
+        b"[offset:999999999999999]x",
+        b"[00:01]a\n[00:01]\n[00:01]b",
+        b"\xef\xbb\xbf[OFFSET:+500]\r\n[00:01.50][00:03.000]A\n[00:01.50]B",
+        b"[00:01]a\x00b",
+        b"[00:01]x\n[00:02]y",
+        b"[0:1.1234]bad",
+        b"\xff\xfe\x01",
+    ] {
+        assert_eq!(baseline(b), candidate(b));
+    }
+    println!("fixture,kind,trial,order,a_ns,b_ns,a_alloc,b_alloc,a_bytes,b_bytes");
+    for (name, b) in &fs {
+        let oracle = baseline(b);
+        for k in ["AB", "AA"] {
+            for i in 0..24 {
+                let run = |new: bool| {
+                    ALLOCS.store(0, Ordering::Relaxed);
+                    BYTES.store(0, Ordering::Relaxed);
+                    let start = Instant::now();
+                    let repeats = 12;
+                    for _ in 0..repeats {
+                        if new {
+                            black_box(new::parse(black_box(b)).unwrap());
+                        } else {
+                            black_box(old::parse(black_box(b)).unwrap());
+                        }
+                    }
+                    let n = (start.elapsed().as_nanos() / repeats) as u64;
+                    let a = ALLOCS.load(Ordering::Relaxed) / repeats as u64;
+                    let bytes = BYTES.load(Ordering::Relaxed) / repeats as u64;
+                    assert_eq!(if new { candidate(b) } else { baseline(b) }, oracle);
+                    (n, a, bytes)
+                };
+                let (a, b) = if i % 2 == 0 {
+                    (run(false), run(k == "AB"))
+                } else {
+                    let b = run(k == "AB");
+                    (run(false), b)
+                };
+                println!(
+                    "{name},{k},{i},{},{},{},{},{},{},{}",
+                    if i % 2 == 0 { "AB" } else { "BA" },
+                    a.0,
+                    b.0,
+                    a.1,
+                    b.1,
+                    a.2,
+                    b.2
+                );
+            }
+        }
+    }
+}
