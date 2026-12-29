@@ -76,7 +76,22 @@ pub(crate) fn backdrop_blur_strength(
 // Exclusion and rule matching
 // ---------------------------------------------------------------------------
 
+/// These native viewers need an unscaled first frame within the host's
+/// one-second freshness window. The app ID only selects an opening effect.
+pub(crate) fn scoped_viewer_opens_immediately(app_id: &str) -> bool {
+    matches!(app_id, "jwm-remote-pointer" | "jwm-remote-control")
+}
+
 impl WaylandCompositor {
+    pub(crate) fn finish_window_open(&mut self, window_id: u64) {
+        if let Some(window) = self.windows.get_mut(&window_id)
+            && !window.fading_out
+            && (window.fade_opacity < 1.0 || window.anim_scale != 1.0 || window.ripple_active)
+        {
+            window.finish_window_effects();
+        }
+    }
+
     /// Check if `class_name` matches any pattern in `list` (case-insensitive substring).
     /// Always returns true for "flameshot" regardless of the list contents.
     pub(crate) fn class_matches_exclude(class_name: &str, list: &[String]) -> bool {
@@ -637,6 +652,24 @@ impl WaylandCompositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_scoped_pointer_and_control_viewers_open_immediately() {
+        for id in ["jwm-remote-pointer", "jwm-remote-control"] {
+            assert!(scoped_viewer_opens_immediately(id));
+            assert!(!common_rules::skips_open_close_effects(id, &[]));
+            assert!(!scoped_viewer_opens_immediately(&id.to_ascii_uppercase()));
+            assert!(!scoped_viewer_opens_immediately(&format!("{id}-extra")));
+        }
+        for id in [
+            "jwm-remote-readonly",
+            "jwm-remote-keyboard",
+            "jwm-remote-desktop",
+            "JwmRemote",
+        ] {
+            assert!(!scoped_viewer_opens_immediately(id));
+        }
+    }
 
     #[test]
     fn test_class_matches_exclude_basic() {

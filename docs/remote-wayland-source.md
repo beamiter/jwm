@@ -135,6 +135,12 @@ a fresh pointer interaction also require that the host has marked that frame
 Ready. Keys and ongoing drags retain their original scope. The native serial,
 revocation and expiry checks still apply during dispatch.
 
+On a local JWM Wayland udev desktop, native pointer and combined-control
+viewers skip the opening fade, scale animation and ripple. This leaves
+more of the one-second capture budget for rendering and presentation.
+User opacity and scale rules still apply. A frame still needs real display
+feedback before the viewer can acknowledge it.
+
 ## Optional keyboard-only lease (experimental)
 
 This separate capability requires both local `host --wayland-select --once

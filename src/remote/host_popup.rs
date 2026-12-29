@@ -1,4 +1,5 @@
 //! Dedicated authenticated popup-pointer session. No legacy input/credit state.
+use super::input_wake::InputWake;
 use super::*;
 use crate::remote::source_wire::{FramePurpose, MAX_FRAME_INNER_PAYLOAD_LEN, encode_frame_payload};
 use crate::remote::tile::{TileEncodeRequest, TileEncoder};
@@ -154,6 +155,11 @@ pub(super) fn serve(
     reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(31)))?;
+    let wake = input_wake::enabled()
+        .then(InputWake::new)
+        .transpose()?
+        .map(Arc::new);
+    let reader_wake = wake.clone();
     let failed = broken.clone();
     let reader_socket = socket.try_clone()?;
     #[cfg(all(test, feature = "backend-wayland-udev"))]
@@ -161,7 +167,7 @@ pub(super) fn serve(
     let receiver = thread::spawn(move || {
         #[cfg(all(test, feature = "backend-wayland-udev"))]
         SCHEDULE_OBSERVER.with(|slot| *slot.borrow_mut() = schedule_observer);
-        if !receive_popup_requests(&mut reader, &tx) {
+        if !receive_popup_requests(&mut reader, &tx, reader_wake.as_deref()) {
             failed.store(true, Ordering::Release);
             let _ = reader_socket.shutdown(Shutdown::Both);
         }
@@ -328,6 +334,11 @@ pub(super) fn serve(
                     action_sequence,
                     deadline,
                 )?;
+            }
+            // Drain before scanning. A racing publication is either in this
+            // batch or keeps the activity wait readable for the next pass.
+            if let Some(wake) = &wake {
+                wake.drain()?;
             }
             for _ in 0..32 {
                 let (kind, bytes) = match rx.try_recv() {
@@ -545,9 +556,15 @@ pub(super) fn serve(
                     ready_at = None;
                 }
             }
+            // No request scan during capture delays. Keep the original wait
+            // for proof zero too, while the app binds its private seat.
             capture.wait_for_activity_with_wake(
                 Duration::from_millis(10).min(remaining(deadline)?),
-                None,
+                current
+                    .as_ref()
+                    .filter(|(meta, _)| meta.key.wire_sequence != 0)
+                    .and(wake.as_deref())
+                    .map(InputWake::as_fd),
             )?;
         }
     })();
@@ -607,6 +624,7 @@ fn check_popup_transport(broken: &AtomicBool) -> RemoteResult<()> {
 fn receive_popup_requests<R: io::Read>(
     reader: &mut SessionReader<R>,
     tx: &mpsc::SyncSender<(MessageKind, Vec<u8>)>,
+    wake: Option<&InputWake>,
 ) -> bool {
     loop {
         let message = match reader.read_message() {
@@ -618,6 +636,11 @@ fn receive_popup_requests<R: io::Read>(
         let queued_click = (message.0 == MessageKind::WaylandPopupClick)
             .then(|| Click::decode(&message.1).ok())
             .flatten();
+        let actionable = terminal
+            || matches!(
+                message.0,
+                MessageKind::FrameAck | MessageKind::WaylandPopupClick
+            );
         if tx.try_send(message).is_err() {
             return false;
         }
@@ -627,6 +650,9 @@ fn receive_popup_requests<R: io::Read>(
                 key: click.key,
                 sequence: click.sequence,
             });
+        }
+        if actionable && wake.is_some_and(|wake| wake.notify().is_err()) {
+            return false;
         }
         if terminal {
             return true;
@@ -733,21 +759,50 @@ mod record_budget_tests {
         writer.into_inner()
     }
 
+    fn wake_pending(wake: &InputWake) -> bool {
+        use nix::poll::{PollFd, PollFlags, poll};
+        let mut fds = [PollFd::new(wake.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, 0u8).unwrap() != 0
+    }
+
     #[test]
     fn popup_observed_transport_failure_blocks_queued_dispatch() {
-        let broken = AtomicBool::new(false);
-        check_popup_transport(&broken).unwrap(); // outer loop was healthy
-        broken.store(true, Ordering::Release); // reader fails after that check
-        let mut dispatched = false;
-        let result = (|| -> RemoteResult<()> {
-            check_popup_transport(&broken)?; // production post-dequeue gate
-            dispatched = true;
-            Ok(())
-        })();
-        assert_eq!(result.unwrap_err().to_string(), "popup transport closed");
-        assert!(!dispatched);
-        // Once observed, consuming a different queued record cannot clear it.
-        assert!(check_popup_transport(&broken).is_err());
+        use crate::remote::messages::encode_source_frame_ack;
+        let ack = encode_source_frame_ack(1, 0).unwrap();
+        for (kind, payload) in [
+            (MessageKind::Heartbeat, vec![]),
+            (MessageKind::FrameAck, ack.to_vec()),
+            (
+                MessageKind::WaylandPopupClick,
+                click().encode().unwrap().to_vec(),
+            ),
+        ] {
+            let wake = InputWake::new().unwrap();
+            let (tx, rx) = mpsc::sync_channel(32);
+            let mut writer = SessionWriter::new(Vec::new(), [0x42; 32]);
+            writer.write_message(kind, &payload).unwrap();
+            let mut reader = SessionReader::new(Cursor::new(writer.into_inner()), [0x42; 32]);
+            reader.set_max_payload_len(POPUP_REQUEST_RECORD_LIMIT);
+            let broken = AtomicBool::new(false);
+            check_popup_transport(&broken).unwrap(); // outer loop was healthy
+            // The authenticated request was queued, then the reader hit EOF.
+            assert!(!receive_popup_requests(&mut reader, &tx, Some(&wake)));
+            broken.store(true, Ordering::Release);
+            assert_eq!(wake_pending(&wake), kind != MessageKind::Heartbeat);
+            wake.drain().unwrap();
+            assert!(!wake_pending(&wake));
+            assert_eq!(rx.try_recv().unwrap(), (kind, payload));
+            let mut dispatched = false;
+            let result = (|| -> RemoteResult<()> {
+                check_popup_transport(&broken)?; // production post-dequeue gate
+                dispatched = true;
+                Ok(())
+            })();
+            assert_eq!(result.unwrap_err().to_string(), "popup transport closed");
+            assert!(!dispatched);
+            // Once observed, consuming a different queued record cannot clear it.
+            assert!(check_popup_transport(&broken).is_err());
+        }
     }
 
     #[test]
@@ -767,7 +822,9 @@ mod record_budget_tests {
             let mut reader = SessionReader::new(Cursor::new(bytes), [0x42; 32]);
             reader.set_max_payload_len(POPUP_REQUEST_RECORD_LIMIT);
             let (tx, rx) = mpsc::sync_channel(32);
-            assert!(receive_popup_requests(&mut reader, &tx));
+            let wake = InputWake::new().unwrap();
+            assert!(receive_popup_requests(&mut reader, &tx, Some(&wake)));
+            assert!(wake_pending(&wake));
             assert_eq!(reader.into_inner().position(), length as u64);
             let (kind, payload) = rx.try_recv().unwrap();
             assert_eq!(kind, MessageKind::WaylandPopupRevoke);
@@ -778,6 +835,7 @@ mod record_budget_tests {
 
     #[test]
     fn popup_unverified_revoke_and_full_queue_remain_fail_closed() {
+        let wake = InputWake::new().unwrap();
         let mut writer = SessionWriter::new(Vec::new(), [0x42; 32]);
         writer
             .write_message(
@@ -791,14 +849,18 @@ mod record_budget_tests {
         let (tx, rx) = mpsc::sync_channel(32);
         assert!(!receive_popup_requests(
             &mut SessionReader::new(Cursor::new(truncated), [0x42; 32]),
-            &tx
+            &tx,
+            Some(&wake),
         ));
+        assert!(!wake_pending(&wake));
         assert!(rx.try_recv().is_err());
         let (tx, _rx) = mpsc::sync_channel(0);
         assert!(!receive_popup_requests(
             &mut SessionReader::new(Cursor::new(bytes), [0x42; 32]),
-            &tx
+            &tx,
+            Some(&wake),
         ));
+        assert!(!wake_pending(&wake));
         assert!(validate_popup_revoke(&[0; 19], click().key.binding).is_err());
     }
 

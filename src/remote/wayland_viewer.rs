@@ -22,6 +22,9 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[cfg(test)]
+#[path = "wayland_viewer_clipboard_title.rs"]
+mod clipboard_title;
 #[path = "wayland_viewer_cursor.rs"]
 mod cursor;
 #[path = "wayland_viewer_damage.rs"]
@@ -1944,7 +1947,17 @@ impl WaylandViewer {
         )?;
         Ok(sequences)
     }
-    pub(super) fn prepare_wait(&self) -> RemoteResult<()> {
+    pub(super) fn prepare_wait(&mut self) -> RemoteResult<()> {
+        // Clipboard state can change after poll_events, even on a still picture.
+        // Publish the final title without re-entering the grab or cursor path.
+        if self
+            .state
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.clipboard_title_dirty)
+        {
+            self.publish_desktop_title();
+        }
         self.write_pending.set(flush_pending(&self.conn)?);
         Ok(())
     }

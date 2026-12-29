@@ -6812,6 +6812,11 @@ impl Backend for UdevBackend {
                             &[app_id],
                         );
                         compositor.set_window_class(win_id, app_id, shell_layer);
+                        if super::compositor::scoped_viewer_opens_immediately(app_id)
+                            && self.state.toplevels.contains_key(&wid)
+                        {
+                            compositor.finish_window_open(win_id);
+                        }
                     } else if super::compositor::is_ime_popup_window_id(win_id) {
                         compositor.set_window_class(win_id, &self.state.im_popup_class, false);
                     } else if remote_display_menus.contains(&win_id) {

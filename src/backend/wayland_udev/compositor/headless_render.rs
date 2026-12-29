@@ -12671,6 +12671,29 @@ fn wayland_class_exclusions_cover_late_identity_and_live_or_minimized_rule_reloa
         assert_eq!(c.windows[&4].scale, 1.0);
         assert_eq!(c.windows[&4].opacity_override, None);
         assert_eq!(c.windows[&4].corner_radius_override, None);
+
+        // The native viewer can reach the scene first as read-only. Once
+        // scoped, settle just the opening transition, including late identity.
+        let viewer = 5;
+        c.scale_rules =
+            super::WaylandCompositor::parse_scale_rules(&["75:jwm-remote-pointer".into()]);
+        c.opacity_rules =
+            super::WaylandCompositor::parse_opacity_rules(&["50:jwm-remote-pointer".into()]);
+        c.add_window(viewer);
+        c.set_window_class(viewer, "jwm-remote-readonly", false);
+        c.set_window_class(viewer, "jwm-remote-pointer", false);
+        assert!(c.windows[&viewer].ripple_active);
+        c.finish_window_open(viewer);
+        let window = &c.windows[&viewer];
+        assert_eq!((window.fade_opacity, window.anim_scale), (1.0, 1.0));
+        assert!(!window.ripple_active);
+        assert_eq!(window.scale, 0.75);
+        assert_eq!(window.opacity_override, Some(0.5));
+        c.remove_window(viewer);
+        c.finish_window_open(viewer);
+        assert!(c.windows[&viewer].fading_out);
+        assert_eq!(c.windows[&viewer].anim_scale_target, 0.75);
+
         assert!(
             c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
         );

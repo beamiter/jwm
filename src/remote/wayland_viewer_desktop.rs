@@ -288,6 +288,7 @@ pub(super) struct Desktop {
     title: Option<String>,
     clipboard_status: String,
     clipboard_activity: Option<String>,
+    pub(super) clipboard_title_dirty: bool,
 }
 
 impl Desktop {
@@ -1742,18 +1743,21 @@ impl WaylandViewer {
     ) {
         if let Some(d) = &mut self.state.desktop {
             d.set_clipboard_scope(enabled, policy, notice);
+            d.clipboard_title_dirty = true;
         }
     }
 
     pub(in crate::remote) fn desktop_clipboard_policy(&mut self, policy: String) {
         if let Some(d) = &mut self.state.desktop {
             d.clipboard_status = policy;
+            d.clipboard_title_dirty = true;
         }
     }
 
     pub(in crate::remote) fn desktop_clipboard_activity(&mut self, activity: Option<String>) {
         if let Some(d) = &mut self.state.desktop {
             d.clipboard_activity = activity.filter(|_| d.clipboard);
+            d.clipboard_title_dirty = true;
         }
     }
 
@@ -1776,6 +1780,7 @@ impl WaylandViewer {
 impl State {
     pub(super) fn changed_desktop_title(&mut self, label: &str) -> Option<String> {
         let d = self.desktop.as_mut()?;
+        d.clipboard_title_dirty = false;
         let switching = self.source_change.is_some();
         let control = match (d.pointer_enabled, d.negotiated.is_some()) {
             (true, true) => "Control",

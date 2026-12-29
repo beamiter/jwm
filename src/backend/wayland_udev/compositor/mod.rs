@@ -50,6 +50,7 @@ mod render;
 #[allow(dead_code, unreachable_pub)]
 mod render_batcher;
 mod rules;
+pub(super) use rules::scoped_viewer_opens_immediately;
 mod screenshot_freeze;
 mod screenshot_readback;
 mod screenshot_toolbar;
@@ -778,12 +779,16 @@ impl WindowState {
     /// here as well as on re-adoption to avoid animating IME candidates.
     fn settle_excluded_effects(&mut self, fade_exclude: &[String]) {
         if self.skips_open_close_effects(fade_exclude) {
-            self.fade_opacity = if self.fading_out { 0.0 } else { 1.0 };
-            self.anim_scale = 1.0;
-            self.anim_scale_target = 1.0;
-            self.ripple_active = false;
-            self.ripple_progress = 0.0;
+            self.finish_window_effects();
         }
+    }
+
+    fn finish_window_effects(&mut self) {
+        self.fade_opacity = if self.fading_out { 0.0 } else { 1.0 };
+        self.anim_scale = 1.0;
+        self.anim_scale_target = 1.0;
+        self.ripple_active = false;
+        self.ripple_progress = 0.0;
     }
 
     fn skips_frame_effects(&self) -> bool {

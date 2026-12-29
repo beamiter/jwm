@@ -1418,6 +1418,9 @@ contract, not a guarantee that a physical display has completed scanout.
 The title shows the negotiated permissions, including view-only and
 pointer-only when keyboard maps differ. On both desktop viewers it shows
 the effective clipboard content and direction alongside any host restriction.
+The native Wayland desktop viewer publishes clipboard notices and permission
+changes even while the picture is still. If several changes arrive together,
+the title shows the latest state.
 For example, `Clipboard text, from host` on Wayland means only text can be
 received. Look for transfer progress and `3 files ready to paste` after
 local clipboard ownership is confirmed. With `--grab-input`, it also shows whether

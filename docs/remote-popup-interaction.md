@@ -71,13 +71,19 @@ the one-shot host has received no connection from this attempt. You can
 correct the local display and try again while the host is still waiting.
 The prepared window has no image or input binding. Reusing it after
 negotiation keeps local window setup outside the first proof's freshness
-budget. A click still requires mutual permission and real presentation.
+budget. On JWM Wayland udev the native pointer viewer skips its opening
+animation. A click still requires mutual permission and real presentation.
 
 One native lease is created after explicit negotiation and retains its original
 30-second deadline. Successful captures, ACKs, arm completion, clicks and idle
 refreshes do not renew it. Each proof has a separate one-second freshness bound
 measured from the actual capture request. Missing presentation ACKs expire the
 proof and end the session; a successful socket write alone cannot arm input.
+
+After arming, the host can wake for a queued frame acknowledgement, click
+or revocation while it waits for activity on the current proof. The wake
+only prompts a queue check. The same freshness, presentation and input
+checks apply to each request.
 
 The host sends a bounded family-metadata frame, commits it only after the full
 record flush, and requires the exact sequence ACK produced after actual viewer

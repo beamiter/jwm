@@ -63,6 +63,9 @@ jwm-remote connect 127.0.0.1:48221 \
 用 `profile save` 保存连接时也能加这两个参数中的一个，固定本机使用的窗口后端。
 省略时，每次打开都按当前桌面选择。中继备份不携带本机后端偏好。
 单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
+在 JWM Wayland udev 桌面上，单窗口指针控制、弹窗点击和键鼠联合控制的
+原生查看器会跳过窗口打开时的淡入、缩放和涟漪效果。仍需等画面实际显示、
+被控端确认就绪后才能点击。
 原生控制端也能连接 JWM 的 x11rb 和 xcb 桌面。重复打开目标、屏幕和设置
 相同的 SSH 连接时，已有窗口会请求桌面提醒或切入前台。
 
@@ -231,6 +234,8 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 当 AltGr 映射到 Mod5 时，按住它仍能使用释放、切屏和收紧剪贴板权限的 Ctrl+Super 组合键。
 窗口标题显示实际允许传送的内容和方向。比如双方都请求了剪贴板，但被控端
 只允许传出文字时，控制端会显示 `Clipboard text, from host`。
+即使远端画面静止，原生查看器也会更新标题中的剪贴板提示和权限。
+多项变化同时到达时，标题显示最新状态。
 收到 `Clipboard off` 和 `check desktop clipboard permissions` 时，请检查
 被控端是否授权，以及双方允许的方向是否有交集。
 
