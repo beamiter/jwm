@@ -707,10 +707,10 @@ fn big_endian_tile_fixture(mut bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
         }
     }
     bytes[bits - 4..bits].reverse();
-    for chunk in bytes[bits..bits + 6].chunks_exact_mut(2) {
+    for chunk in bytes[bits..bits + 6].as_chunks_mut::<2>().0 {
         chunk.reverse();
     }
-    for chunk in bytes[bits + 6..bits + 6 + count * 8].chunks_exact_mut(4) {
+    for chunk in bytes[bits + 6..bits + 6 + count * 8].as_chunks_mut::<4>().0 {
         chunk.reverse();
     }
     bytes
