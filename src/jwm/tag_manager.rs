@@ -369,6 +369,20 @@ impl Jwm {
                 target_mon_key,
                 preserve_drop_geometry,
             );
+            if !preserve_drop_geometry
+                && self.state.sel_mon == Some(origin)
+                && self.is_client_visible_on_monitor(client_key, target_mon_key)
+            {
+                // A transfer can put the window under a stationary pointer
+                // on the other output. Its queued enter must not take the
+                // keyboard away from the source's next window.
+                self.guard_explicit_focus();
+                if self.state.motion_mon == Some(target_mon_key) {
+                    // Reconsider that output on the next real motion, even
+                    // if the pointer never crosses another window boundary.
+                    self.state.motion_mon = None;
+                }
+            }
         }
         if is_hidden && let Err(error) = self.persist_minimized_restore_state(backend, client_key) {
             warn!("could not refresh minimized restore state after sendmon: {error}");
@@ -1112,6 +1126,61 @@ mod tests {
             assert_eq!(jwm.state.sel_mon, Some(source));
         }
         assert_eq!(jwm.state.clients[key].mon, Some(source));
+    }
+
+    #[test]
+    fn sending_a_window_preserves_source_focus_until_the_pointer_moves_again() {
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1920, 1080),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let source = jwm.state.monitor_order[0];
+        let target = jwm.state.monitor_order[1];
+        let keep = visible_client(&mut jwm, source, 0x492, Rect::new(60, 80, 400, 300));
+        let moved = visible_client(&mut jwm, source, 0x493, Rect::new(80, 90, 400, 300));
+        let window = jwm.state.clients[moved].win;
+        jwm.state.sel_mon = Some(source);
+        jwm.state.monitors[source].set_selected_client_for_current_tag(Some(moved));
+        jwm.state.motion_mon = Some(target);
+        jwm.suppress_mouse_focus_until = None;
+
+        jwm.tagmon(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_eq!(jwm.state.clients[moved].mon, Some(target));
+        jwm.handle_regular_enter_generic(&mut backend, window)
+            .unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(source));
+        assert_eq!(jwm.get_selected_client_key(), Some(keep));
+
+        jwm.suppress_mouse_focus_until = Some(std::time::Instant::now());
+        jwm.on_motion_notify_internal(&mut backend, Some(window), 2400, 400, 0)
+            .unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(target));
+        assert_eq!(jwm.get_selected_client_key(), Some(moved));
+    }
+
+    #[test]
+    fn pointer_drops_and_background_transfers_leave_mouse_focus_alone() {
+        let mut backend = DockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let source = jwm.state.monitor_order[0];
+        let target = add_right_monitor(&mut jwm, source);
+        let moved = visible_client(&mut jwm, source, 0x494, Rect::new(80, 90, 400, 300));
+        jwm.state.sel_mon = Some(source);
+        jwm.state.motion_mon = Some(target);
+        jwm.suppress_mouse_focus_until = None;
+        jwm.sendmon_after_drop(&mut backend, moved, target);
+        assert_eq!(jwm.state.clients[moved].mon, Some(target));
+        assert_eq!(jwm.state.motion_mon, Some(target));
+        assert!(jwm.suppress_mouse_focus_until.is_none());
+
+        let other = visible_client(&mut jwm, source, 0x495, Rect::new(80, 90, 400, 300));
+        jwm.move_client_to_monitor_tag(&mut backend, other, target, 2)
+            .unwrap();
+        assert_eq!(jwm.state.clients[other].mon, Some(target));
+        assert_eq!(jwm.state.motion_mon, Some(target));
+        assert!(jwm.suppress_mouse_focus_until.is_none());
     }
 
     #[test]
