@@ -387,6 +387,9 @@ JWM_REMOTE_KEEP_WINDOW=1 jwm-remote connect HOST --view-only --reconnect-attempt
   若显示 `Release left button`，请先松开左键。显示 `Waiting for click result` 时，点击仍在
   等待主机确认。显示 `Last click not delivered` 时，上次点击未送达，等再次就绪后看准目标
   再点一次。刷新打断的点击不会自动重放。
+- 在弹窗点击模式下，应用收到主窗口点击后，主机会留出至少 100 毫秒让菜单绘制，
+  再采集下一帧。请等菜单出现且再次显示就绪后再点击。选中菜单项时，主机最多等待
+  125 毫秒接收关闭通知，收到后立即处理。画面有效期和 30 秒授权期限保持不变。
 - 若菜单关闭时提示 `popup click delivered to native recipient`，
   点击已送达应用，授权已结束。即使查看端退出码为 1，也应先检查应用中的实际结果，
   以免重复操作。首帧显示过慢也可能导致会话结束，需要重新发起并授权。

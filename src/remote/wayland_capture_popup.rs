@@ -60,14 +60,16 @@ struct HostDelivery {
 impl HostDelivery {
     /// A toolkit can unmap a menu on its own connection just after our
     /// display sync. Only an accepted click inside the popup can wait here.
-    /// Leave at least the same budget for completing the pending operation.
+    /// Allow for the toolkit processing a slow selection. Keep time for
+    /// completion even when the original proof is about to expire.
     fn menu_close_cutoff(&self) -> Option<Instant> {
-        const WAIT: Duration = Duration::from_millis(32);
+        const WAIT: Duration = Duration::from_millis(125);
+        const COMPLETION_RESERVE: Duration = Duration::from_millis(32);
         self.metadata.popup?;
         let accepted = self.accepted_at?;
         let until = accepted
             .checked_add(WAIT)?
-            .min(self.deadline.checked_sub(WAIT)?);
+            .min(self.deadline.checked_sub(COMPLETION_RESERVE)?);
         (until > accepted).then_some(until)
     }
 }
@@ -1203,7 +1205,17 @@ mod tests {
         d.accepted_at = None;
         assert_eq!(d.menu_close_cutoff(), None);
         d.accepted_at = Some(now);
-        assert_eq!(d.menu_close_cutoff(), Some(now + Duration::from_millis(32)));
+        assert_eq!(
+            d.menu_close_cutoff(),
+            Some(now + Duration::from_millis(125))
+        );
+        // The toolkit may still be handling the click when display sync
+        // finishes. Even then, the wait starts at native acceptance.
+        d.deadline = now + Duration::from_millis(140);
+        assert_eq!(
+            d.menu_close_cutoff(),
+            Some(now + Duration::from_millis(108))
+        );
         d.deadline = now + Duration::from_millis(40);
         assert_eq!(d.menu_close_cutoff(), Some(now + Duration::from_millis(8)));
         d.deadline = now + Duration::from_millis(25);

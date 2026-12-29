@@ -85,6 +85,14 @@ presentation. Arming consumes that first proof. A new capture and actual
 presentation are required before a user click, and every accepted click consumes
 its proof again. Old, future, duplicate or mismatched ACKs cannot grant input.
 
+After accepting a root click, the host immediately reports acceptance. It
+schedules the next capture at least 100 ms after completion, respecting
+slower frame rates. This gives the application time to map its menu before
+a capture would straddle the first popup commit. The host keeps processing
+native events. Input must wait for a new, presented proof. The original
+lease still expires on schedule. A change during capture can still end
+the session.
+
 On a fast link the host schedules idle refresh at 500 ms of capture age.
 When capture and presentation take longer, the host aims to leave 400 ms
 after flushing Ready, scheduling refresh by 750 ms of capture age even on
@@ -148,10 +156,12 @@ inferred from a socket close, application callback or generic native failure.
 
 The toolkit runs on a separate Wayland connection. Its menu can close just
 after the host's display sync completes. For an accepted click inside the
-menu, the host processes native events for up to 32 ms from acceptance,
-shortening or skipping this wait near the original deadline. A root click
-or an arm request incurs no such wait. An open menu still gets ordinary
-Accepted. A later revocation cannot retroactively create a terminal receipt.
+menu, the host processes native events for up to 125 ms from acceptance.
+It stops as soon as the revocation arrives. It shortens or skips this
+wait to reserve the last 32 ms before the original deadline for completion.
+Only an accepted click in a mapped popup incurs this wait. An open menu
+still gets ordinary Accepted. A later revocation cannot retroactively
+create a terminal receipt.
 
 This means native input delivery was confirmed, not that the application saved
 or completed an operation. The viewer clears pending input and ends the session;

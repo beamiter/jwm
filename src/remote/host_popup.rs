@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, TryRecvError};
 // which occupies the protocol's 256-byte bucket. Per-kind decoders below
 // still enforce their exact unpadded lengths.
 const POPUP_REQUEST_RECORD_LIMIT: usize = 256;
+const MENU_OPEN_DELAY: Duration = Duration::from_millis(100);
 
 #[cfg(all(test, feature = "backend-wayland-udev"))]
 #[derive(Clone, Copy, Debug)]
@@ -436,11 +437,20 @@ pub(super) fn serve(
                                         return Ok(());
                                     }
                                 }
+                                let completed_at = Instant::now();
                                 authority.complete_click(
                                     binding,
                                     request.sequence,
-                                    Instant::now(),
+                                    completed_at,
                                 )?;
+                                if meta.popup.is_none() {
+                                    // A root click can open a menu on another Wayland
+                                    // connection. Capturing across its first commit
+                                    // invalidates the frame before export. Acknowledge
+                                    // now and defer only the next capture. The consumed
+                                    // proof stays unusable throughout the transition.
+                                    next_capture = next_capture.max(completed_at + MENU_OPEN_DELAY);
+                                }
                                 status(
                                     &mut writer,
                                     StatusKind::Accepted,

@@ -960,6 +960,29 @@ fn authenticated_popup_click_requires_arm_new_proof_and_actual_family_presentati
                 })
         },
     );
+    {
+        use host::popup::PopupHostTestEvent as E;
+        let events = barrier.events.lock().unwrap();
+        let mut iter = events.iter();
+        let click = iter
+            .find_map(|event| match event {
+                E::ClickDequeued {
+                    sequence: 1, at, ..
+                } => Some(*at),
+                _ => None,
+            })
+            .expect("dequeued root click");
+        let captured = iter
+            .find_map(|event| match event {
+                E::FrameCaptured { at, .. } => Some(*at),
+                _ => None,
+            })
+            .expect("new family capture after the root click");
+        assert!(
+            captured.duration_since(click) >= Duration::from_millis(100),
+            "the first menu frame must leave time for the toolkit to map its popup"
+        );
+    }
     let before_popup = h.private_events.len();
     h.click(7.0, 8.0);
     h.wait(
