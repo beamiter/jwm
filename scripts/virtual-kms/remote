@@ -714,6 +714,21 @@ report cursor_counts cursor_counts
 echo "Independent cursor on one-FPS desktop completed"
 # A 16:9 region leaves visible black bars in this 4:3 guest. Exercise
 # real local pointer crossings and check exact input at the X11 recipient.
+wait_edge_point() {
+    # The move at (180,276) maps near (225,225), allowing for borders.
+    # A vertical drag into the top bar must reach precisely row zero.
+    i=0
+    while :; do
+        geometry=$(xctl getmouselocation --shell)
+        px=$(field X)
+        py=$(field Y)
+        if [ "$px" -ge 217 ] && [ "$px" -le 233 ] &&
+            [ "$py" -ge "$1" ] && [ "$py" -le "$2" ]; then return; fi
+        i=$((i+1))
+        [ "$i" -lt 20 ] || { echo "Unexpected $mode pointer at $px,$py"; exit 1; }
+        sleep .1
+    done
+}
 xctl windowfocus "$root"
 DISPLAY=:92 xev -root -event keyboard -event mouse >/edge-events 2>&1 &
 xprobe=$!
@@ -742,6 +757,7 @@ for mode in click hover; do
         step edge_press
         step edge_deep
         wait_title Control Grabbed
+        wait_edge_point 0 0
         step key_d
         step edge_up
         wait_title Control 'Click to control'
@@ -765,6 +781,16 @@ for mode in click hover; do
         step edge_deep
         wait_title Control 'Enter image'
         step key_b
+        # Enter the image with just one motion. A stationary pointer
+        # must synchronize when shortcut inhibition becomes active.
+        xctl mousemove 900 540
+        geometry=$(xctl getmouselocation --shell)
+        [ "$(field X),$(field Y)" = 900,540 ]
+        step move
+        wait_title Control Grabbed
+        wait_edge_point 217 233
+        step remote_release
+        wait_title Control 'Leave and re-enter'
     fi
     jwm-tool msg killclient
     wait_exit "$viewer"

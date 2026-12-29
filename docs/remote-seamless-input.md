@@ -34,11 +34,16 @@ current output scale. Distances are in logical pixels. Black bars count as
 outside the image and never generate clicks or scrolls on the remote desktop.
 The 500 ms grace applies inside the window while it retains pointer focus.
 Losing pointer or keyboard focus releases the grab immediately.
+In click mode, dragging from the image into a black bar moves the remote
+pointer to the image edge before the button is released. Starting a drag
+on the bar does not send a remote press.
 
 Hover acquisition requires keyboard focus and a clean local keyboard and
-button state. After Ctrl+Super+F12, a resize or a focus change, move out of
-the image and back in. Crossing a black bar counts. The local compositor
-controls focus and decides when shortcut inhibition becomes active.
+button state. The local compositor controls focus and decides when shortcut
+inhibition becomes active. If you stop just inside the image, the remote
+pointer catches up when input becomes active. After Ctrl+Super+F12, a resize,
+a focus change or dismissing the Displays menu, move out of the image and
+back in. Crossing a black bar counts.
 For single-window grants, see the separate scoped Wayland mode below.
 
 ### X11 focus and grab handling

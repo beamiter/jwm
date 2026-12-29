@@ -2,8 +2,9 @@
 //! file staging, bounded mailboxes and receipt handling are shared with X11.
 //! No PRIMARY selection, keystroke injection or external clipboard helper.
 use super::{
-    CaptureProfile, ClipboardReceiptGuard, CopiedClipboard, OfferedData, PendingKind, RemoteServe,
-    RuntimeClipboardPolicy, ServeSource, WatcherEndpoints, remote_mailbox,
+    CaptureProfile, ClipboardReceiptGuard, CopiedClipboard, DEFERRED_REQUEST_TIMEOUT, OfferedData,
+    PendingKind, RemoteServe, RuntimeClipboardPolicy, ServeSource, WatcherEndpoints,
+    remote_mailbox,
 };
 use crate::{
     backend::{
@@ -213,17 +214,40 @@ struct Paste {
     mime: String,
     pipe: File,
     written: usize,
+    deferred: bool,
     deadline: Instant,
 }
 
 impl Paste {
-    fn pending(&mut self, data: &OfferedData) -> bool {
-        if Instant::now() >= self.deadline {
+    fn new(mime: String, pipe: File, data: &OfferedData, now: Instant) -> Self {
+        let deferred = data.pending_token().is_some();
+        let timeout = if deferred {
+            DEFERRED_REQUEST_TIMEOUT
+        } else {
+            PIPE_TIMEOUT
+        };
+        Self {
+            mime,
+            pipe,
+            written: 0,
+            deferred,
+            deadline: now + timeout,
+        }
+    }
+
+    fn pending(&mut self, data: &OfferedData, now: Instant) -> bool {
+        if now >= self.deadline {
             return false;
         }
         let Some(bytes) = payload(data, &self.mime) else {
-            return matches!(data, OfferedData::Pending { .. });
+            return self.deferred && data.pending_token().is_some();
         };
+        if self.deferred {
+            // Wait for the same remote offer as X11, then start the local
+            // pipe timeout once, even if the reader isn't ready yet.
+            self.deferred = false;
+            self.deadline = now + PIPE_TIMEOUT;
+        }
         let end = bytes.len().min(self.written + 256 * 1024);
         match self.pipe.write(&bytes[self.written..end]) {
             Ok(0) => false,
@@ -556,12 +580,8 @@ impl Dispatch<Source, ()> for State {
                     && targets(&s.data).contains(&mime_type.as_str()) =>
             {
                 if let Ok(pipe) = nonblocking(fd) {
-                    s.pastes.push(Paste {
-                        mime: mime_type,
-                        pipe,
-                        written: 0,
-                        deadline: Instant::now() + PIPE_TIMEOUT,
-                    });
+                    s.pastes
+                        .push(Paste::new(mime_type, pipe, &s.data, Instant::now()));
                 }
             }
             _ => {}
@@ -656,7 +676,7 @@ pub(super) fn run(
         }
         let mut transfer = state.reading.is_some();
         if let Some(s) = &mut state.selection {
-            s.pastes.retain_mut(|p| p.pending(&s.data));
+            s.pastes.retain_mut(|p| p.pending(&s.data, Instant::now()));
             transfer |= !s.pastes.is_empty();
         }
         // Pipe progress is budgeted. Stop and restriction notifications
@@ -678,6 +698,61 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paste_pipe(data: &OfferedData, mime: &str, now: Instant) -> (Paste, File) {
+        let (read, write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        (
+            Paste::new(mime.into(), write.into(), data, now),
+            read.into(),
+        )
+    }
+
+    #[test]
+    fn early_file_paste_waits_for_the_remote_copy_but_never_revives_after_expiry() {
+        let pending = OfferedData::Pending {
+            token: 7,
+            kind: PendingKind::Files,
+        };
+        let ready = OfferedData::files(&["/copy/a b".into()]);
+        let start = Instant::now();
+        for &mime in targets(&pending) {
+            let (mut paste, mut reader) = paste_pipe(&pending, mime, start);
+            assert!(paste.pending(&pending, start + Duration::from_secs(20)));
+            assert_eq!(
+                reader.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(!paste.pending(&ready, start + Duration::from_secs(24)));
+            drop(paste);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, payload(&ready, mime).unwrap());
+
+            let (mut late, mut reader) = paste_pipe(&pending, mime, start);
+            assert!(!late.pending(&ready, start + Duration::from_secs(25)));
+            drop(late);
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn early_png_paste_starts_one_bounded_write_when_data_arrives() {
+        let pending = OfferedData::Pending {
+            token: 8,
+            kind: PendingKind::Png,
+        };
+        let ready = OfferedData::Png(vec![0; 768 * 1024].into());
+        let start = Instant::now();
+        let arrival = start + Duration::from_secs(24);
+        let (mut early, _reader) = paste_pipe(&pending, "image/png", start);
+        assert!(early.pending(&ready, arrival));
+        assert!(early.pending(&ready, arrival + PIPE_TIMEOUT - Duration::from_millis(1)));
+        assert!(!early.pending(&ready, arrival + PIPE_TIMEOUT));
+
+        let (mut immediate, _reader) = paste_pipe(&ready, "image/png", start);
+        assert!(!immediate.pending(&ready, start + PIPE_TIMEOUT));
+        assert_eq!(immediate.written, 0);
+    }
 
     #[test]
     fn native_desktop_clipboard_respects_secret_markers_and_tighter_policy() {

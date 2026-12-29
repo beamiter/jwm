@@ -162,12 +162,12 @@ impl Target {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
+        let read = self.reading.as_ref().map(|r| r.until);
         if let Some(redraw) = &self.redraw {
-            return Some(redraw.until);
+            // The URI read still expires while a discarded frame is retried.
+            return Some(read.map_or(redraw.until, |until| until.min(redraw.until)));
         }
-        self.reading
-            .as_ref()
-            .map(|r| r.until.min(Instant::now() + POLL_INTERVAL))
+        read.map(|until| until.min(Instant::now() + POLL_INTERVAL))
     }
 
     fn update_hover(&mut self, picture: Option<Mapping>) {
@@ -230,6 +230,10 @@ impl Target {
                 return;
             }
             if picture.is_none() {
+                // Release this source without cancelling a newer hover.
+                if self.reading.as_ref().is_some_and(|r| now >= r.until) {
+                    self.reading = None;
+                }
                 return;
             }
             self.redraw = None;
@@ -666,6 +670,69 @@ mod tests {
         ] {
             assert!(!wait.matches(changed));
         }
+    }
+
+    #[test]
+    fn discarded_frame_preserves_both_drop_deadlines() -> io::Result<()> {
+        use std::io::Read;
+        let (client, _server) = UnixStream::pair()?;
+        let conn = Connection::from_socket(client).unwrap();
+        let backend = conn.backend().downgrade();
+        let now = Instant::now();
+        let redraw_due = now + REDRAW_TIMEOUT;
+        for read_due in [
+            now + Duration::from_millis(100),
+            redraw_due,
+            now + READ_TIMEOUT,
+        ] {
+            let (socket, mut source) = UnixStream::pair()?;
+            socket.set_nonblocking(true)?;
+            source.set_nonblocking(true)?;
+            let control = ClipboardControl::for_test(7);
+            control.enable_drag(Session::native_viewer(false));
+            let mut target = Target {
+                device: Device::inert(backend.clone()),
+                control,
+                announced: None,
+                hover: None,
+                dropped: None,
+                reading: Some(Reading {
+                    offer: Offer {
+                        handle: Handle::inert(backend.clone()),
+                        types: Types {
+                            uris: true,
+                            copy: true,
+                            chosen: true,
+                            private: false,
+                        },
+                    },
+                    socket,
+                    bytes: Vec::new(),
+                    destination: destination(picture(), (80., 60.)).unwrap(),
+                    until: read_due,
+                }),
+                redraw: None,
+            };
+            target.pause(Some(picture()), now);
+            let due = read_due.min(redraw_due);
+            assert_eq!(target.deadline(), Some(due));
+            if read_due > redraw_due {
+                // A matching frame in time resumes the original read.
+                target.poll(due - Duration::from_millis(1), Some(picture()));
+                assert!(target.redraw.is_none() && target.reading.is_some());
+                target.pause(Some(picture()), due);
+                target.poll(due + REDRAW_TIMEOUT, Some(picture()));
+            } else {
+                target.poll(due, None);
+            }
+            assert_eq!(source.read(&mut [0])?, 0);
+            assert!(target.reading.is_none());
+            assert_eq!(
+                target.deadline(),
+                (read_due < redraw_due).then_some(redraw_due)
+            );
+        }
+        Ok(())
     }
 
     #[test]

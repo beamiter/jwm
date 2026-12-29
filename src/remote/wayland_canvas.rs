@@ -242,6 +242,7 @@ fn repeatable(sym: xkb::Keysym) -> bool {
 }
 
 pub(super) struct Surface {
+    role: Role,
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
@@ -270,6 +271,7 @@ impl Surface {
         let conn = local_connection()?;
         let queue = conn.new_event_queue();
         let mut window = Self {
+            role,
             conn,
             queue,
             state: State::default(),
@@ -303,7 +305,7 @@ impl Surface {
         Ok(window)
     }
 
-    fn create_panel(&mut self, strip: bool) -> RemoteResult<(u16, u16)> {
+    fn request_panel(&mut self, strip: bool) {
         let qh = self.queue.handle();
         let s = &mut self.state;
         let surface = s.compositor.as_ref().unwrap().create_surface(&qh, ());
@@ -353,6 +355,10 @@ impl Surface {
             configured: None,
             buffers: CanvasBuffers::default(),
         });
+    }
+
+    fn create_panel(&mut self, strip: bool) -> RemoteResult<(u16, u16)> {
+        self.request_panel(strip);
         self.wait(|s| s.panel.as_ref().unwrap().configured.is_some())?;
         let (w, h) = self.state.panel.as_ref().unwrap().configured.unwrap();
         Ok((u16::try_from(w)?, u16::try_from(h)?))
@@ -447,10 +453,18 @@ impl Window for Surface {
             if let Some((key, at)) = self.state.repeat
                 && at <= now
             {
+                // A slow redraw can leave a release, focus change or new
+                // key waiting on the socket when repeat is already due.
+                // Pump once without waiting. Queue the repeat behind any
+                // unrelated motion so a busy pointer cannot starve it.
+                pump_wayland(&self.conn, &mut self.queue, &mut self.state, now, None)?;
+                if self.state.closed || self.state.repeat != Some((key, at)) {
+                    continue;
+                }
                 self.state.repeat = self
                     .state
                     .repeat_settings
-                    .map(|(_, interval)| (key, now + interval));
+                    .map(|(_, interval)| (key, Instant::now() + interval));
                 self.state.key(key, false);
                 continue;
             }
@@ -472,7 +486,17 @@ impl Window for Surface {
         if self.state.panel.is_none() {
             return Err("Wayland dialog is no longer visible".into());
         }
-        self.wait(|s| s.panel.as_ref().unwrap().buffers.available())?;
+        self.wait(|s| s.closed || s.panel.as_ref().unwrap().buffers.available())?;
+        if self.state.closed {
+            // Output removal can close the layer while both slots are busy,
+            // even in the same batch as a release. Leave cancellation to
+            // next_event, but never report a missing status strip or
+            // network wait as successfully drawn.
+            return match self.role {
+                Role::Dialog | Role::Secret => Ok(()),
+                Role::Sharing | Role::Waiting => Err("Wayland dialog was closed".into()),
+            };
+        }
         let panel = self.state.panel.as_mut().unwrap();
         if let Some((_, viewport)) = &panel.sizing {
             viewport.set_destination(self.size.0.into(), self.size.1.into());
@@ -822,6 +846,10 @@ impl Dispatch<ptr::WlPointer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "backend-wayland-udev")]
+    use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+    #[cfg(feature = "backend-wayland-udev")]
+    use smithay::reexports::wayland_server::Client;
 
     #[test]
     fn stop_strip_faces_away_from_the_prompt_and_fits_compact_outputs() {
@@ -876,6 +904,182 @@ mod tests {
             time,
         };
         assert_eq!(s.events, [click(4, 51), click(5, 54)]);
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    fn wire_dialog(role: Role) -> (Server, Client, Surface) {
+        use crate::backend::wayland::state::JwmClientState;
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output;
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        let mut server = Server::new();
+        server.state.outputs.push(test_output("PANEL"));
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let client = server
+            .display
+            .handle()
+            .insert_client(peer, Arc::new(JwmClientState::default()))
+            .unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        let mut dialog = Surface {
+            role,
+            conn,
+            queue,
+            state: State::default(),
+            size: (64, 48),
+            available: (64, 48),
+        };
+        dialog.conn.display().get_registry(&qh, ());
+        // Discover globals, bind the seat, then receive its keymap.
+        for _ in 0..3 {
+            dialog.state.synced = false;
+            dialog.conn.display().sync(&qh, ());
+            dialog.conn.flush().unwrap();
+            server.roundtrip();
+            dialog.wait(|s| s.synced).unwrap();
+        }
+        dialog.request_panel(false);
+        dialog.conn.flush().unwrap();
+        server.roundtrip();
+        dialog
+            .wait(|s| s.panel.as_ref().unwrap().configured.is_some())
+            .unwrap();
+        (server, client, dialog)
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn close_during_redraw_never_reuses_a_released_buffer() {
+        use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+        use wayland_client::Proxy;
+
+        for (role, release) in [
+            (Role::Dialog, false),
+            (Role::Dialog, true),
+            (Role::Secret, true),
+            (Role::Sharing, true),
+            (Role::Waiting, true),
+        ] {
+            let (mut server, client, mut dialog) = wire_dialog(role);
+            let canvas = dialog.canvas(64, 48, [0.; 4], "");
+            dialog.draw(&canvas).unwrap();
+            server.roundtrip();
+            dialog.draw(&canvas).unwrap();
+            let slots = &dialog.state.panel.as_ref().unwrap().buffers;
+            assert!(!slots.available());
+
+            // Remove the output before processing the second commit. The
+            // server can also release the first frame in the same batch.
+            let previous = std::mem::take(&mut server.state.outputs);
+            server.state.reconcile_layer_outputs(&previous);
+            if release {
+                let first: WlBuffer = client
+                    .object_from_protocol_id(
+                        &server.display.handle(),
+                        slots.0[0].object.id().protocol_id(),
+                    )
+                    .unwrap();
+                first.release();
+            }
+            server.display.flush_clients().unwrap();
+            assert_eq!(
+                dialog.draw(&canvas).is_ok(),
+                matches!(role, Role::Dialog | Role::Secret)
+            );
+            assert_eq!(
+                dialog.state.panel.as_ref().unwrap().buffers.available(),
+                release
+            );
+            assert_eq!(dialog.next_event(Some(1)).unwrap(), Some(Event::Close));
+        }
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn dialog_dispatches_pending_input_before_an_overdue_repeat() {
+        use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState;
+
+        let (mut server, client, mut dialog) = wire_dialog(Role::Dialog);
+        let seat = &server.state.seat;
+        let keyboard = seat
+            .get_keyboard()
+            .unwrap()
+            .client_keyboards(&client)
+            .next()
+            .unwrap();
+        let pointer = seat
+            .get_pointer()
+            .unwrap()
+            .client_pointers(&client)
+            .next()
+            .unwrap();
+        let layer = server
+            .state
+            .layer_shell_state
+            .layer_surfaces()
+            .next()
+            .unwrap();
+        keyboard.enter(0, layer.wl_surface(), Vec::new());
+        dialog.state.position = Some((0, 0));
+        keyboard.repeat_info(25, 600);
+        keyboard.key(1, 1, 108, KeyState::Pressed); // Down
+        server.roundtrip();
+        let down = dialog.next_event(Some(500)).unwrap();
+        assert!(matches!(
+            down,
+            Some(Event::Key {
+                symbol: xkb::keysyms::KEY_Down,
+                ..
+            })
+        ));
+
+        // Reproduce a redraw ending after the deadline without sleeping.
+        dialog.state.repeat.as_mut().unwrap().1 = Instant::now();
+        keyboard.key(2, 2, 108, KeyState::Released);
+        keyboard.key(3, 3, 103, KeyState::Pressed); // Up
+        keyboard.key(4, 4, 103, KeyState::Released);
+        server.roundtrip();
+        assert!(matches!(
+            dialog.next_event(Some(500)).unwrap(),
+            Some(Event::Key {
+                symbol: xkb::keysyms::KEY_Up,
+                ..
+            })
+        ));
+        assert_eq!(dialog.next_event(Some(1)).unwrap(), None);
+
+        keyboard.key(5, 5, 108, KeyState::Pressed);
+        server.roundtrip();
+        assert_eq!(dialog.next_event(Some(500)).unwrap(), down);
+        for x in 1..=3 {
+            dialog.state.repeat.as_mut().unwrap().1 = Instant::now();
+            pointer.motion(6, f64::from(x), 2.);
+            server.roundtrip();
+            assert_eq!(
+                dialog.next_event(Some(500)).unwrap(),
+                Some(Event::Motion(x, 2))
+            );
+            assert_eq!(dialog.next_event(Some(500)).unwrap(), down);
+        }
+        dialog.state.repeat.as_mut().unwrap().1 = Instant::now();
+        keyboard.key(7, 7, 108, KeyState::Released);
+        server.roundtrip();
+        assert_eq!(dialog.next_event(Some(1)).unwrap(), None);
+        assert!(dialog.state.repeat.is_none());
+
+        keyboard.key(8, 8, 108, KeyState::Pressed);
+        server.roundtrip();
+        assert_eq!(dialog.next_event(Some(500)).unwrap(), down);
+        dialog.state.repeat.as_mut().unwrap().1 = Instant::now();
+        keyboard.leave(9, layer.wl_surface());
+        server.roundtrip();
+        assert_eq!(
+            dialog.next_event(Some(500)).unwrap(),
+            Some(Event::FocusOut { lost: true })
+        );
+        assert!(dialog.state.repeat.is_none());
     }
 
     #[test]

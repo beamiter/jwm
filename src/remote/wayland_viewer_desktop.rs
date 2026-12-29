@@ -73,6 +73,7 @@ struct Grab {
     inhibitor: Option<Inhibitor>,
     confinement: Option<Confined>,
     active: bool,
+    sync_hover: bool,
     confined: bool,
     paused: bool,
     edge_deadline: Option<Instant>,
@@ -88,6 +89,7 @@ impl Grab {
             object.destroy();
         }
         self.active = false;
+        self.sync_hover = false;
         self.confined = false;
         self.edge_deadline = None;
     }
@@ -314,6 +316,9 @@ impl Desktop {
     }
 
     fn push(&mut self, event: ViewerEvent) {
+        // Real input supersedes a pending hover position. A button or scroll
+        // already carries its own position, and keys must keep their order.
+        self.grab.sync_hover = false;
         if matches!(event, ViewerEvent::Pointer { .. })
             && matches!(self.events.last(), Some(ViewerEvent::Pointer { .. }))
         {
@@ -651,6 +656,18 @@ impl Desktop {
             && self.local_buttons.is_empty()
     }
 
+    fn shortcuts_active(&mut self) {
+        if !self.grab.active {
+            self.grab.active = true;
+            // The entry motion requested inhibition before the grab was
+            // ready. A stationary pointer won't produce another motion.
+            self.grab.sync_hover = self.grab.seamless == Some(SeamlessInput::Hover)
+                && self.admitted
+                && self.pointer_enabled
+                && self.clean_hover_entry();
+        }
+    }
+
     fn hide_menu(&mut self) {
         if let Some(menu) = self.menu.as_mut() {
             if menu.owns_pointer() {
@@ -661,7 +678,13 @@ impl Desktop {
     }
 
     fn menu_pointer(&self) -> bool {
-        self.menu.as_ref().is_some_and(DisplayMenu::owns_pointer)
+        self.menu.as_ref().is_some_and(|menu| {
+            menu.owns_pointer()
+                || (self.buttons.is_empty()
+                    && self
+                        .position
+                        .is_some_and(|(x, y)| menu.covers(x.floor() as i16, y.floor() as i16)))
+        })
     }
 
     // Keep UI presses on this side of the connection. A display choice
@@ -684,6 +707,9 @@ impl Desktop {
             MenuAction::Consume => {}
             MenuAction::Release => {
                 self.ungrab(false);
+                // Dismissing the chooser is not a new hover entry. Otherwise
+                // the next title update can immediately reacquire the grab.
+                self.grab.paused = true;
             }
             MenuAction::Cycle | MenuAction::Select(_) if self.cycle => {
                 self.ungrab(false);
@@ -759,6 +785,40 @@ impl Desktop {
         }
     }
 
+    // Only a drag already held by the remote desktop can reach an image
+    // edge through a black bar. Keep clicks, scrolls and drop targets strict.
+    fn drag_edge_point(&self) -> Option<(u16, u16)> {
+        if self.buttons.is_empty()
+            || !self.admitted
+            || !self.focused
+            || !self.pointer_enabled
+            || !self.grab.ready()
+        {
+            return None;
+        }
+        let (x, y) = self.position?;
+        let map = self.presented?;
+        let layout = map.layout()?;
+        let scale = f64::from(map.buffer_scale);
+        let clip = |p: f64, viewport: u16, offset: u16, size: u16| {
+            if !(0.0..f64::from(viewport)).contains(&p) {
+                return None;
+            }
+            let pixel = (p * scale).floor();
+            let last = f64::from(offset + size - 1);
+            let at = pixel.clamp(f64::from(offset), last);
+            Some(((at + 0.5) / scale, pixel > last))
+        };
+        let (cx, right) = clip(x, map.viewport.0, layout.offset.0, layout.content.0)?;
+        let (cy, bottom) = clip(y, map.viewport.1, layout.offset.1, layout.content.1)?;
+        // A downscaled last pixel need not cover the final source pixel.
+        let (sx, sy, _, _) = map_point(map, cx, cy)?;
+        Some((
+            if right { map.source.0 - 1 } else { sx },
+            if bottom { map.source.1 - 1 } else { sy },
+        ))
+    }
+
     fn motion(&mut self, x: f64, y: f64, qh: &QueueHandle<State>) {
         self.position = Some((x, y));
         if self.menu_input(MenuInput::Motion(x.floor() as i16, y.floor() as i16)) {
@@ -766,6 +826,9 @@ impl Desktop {
         }
         let Some((x, y)) = self.point() else {
             self.outside_image(Instant::now());
+            if let Some((x, y)) = self.drag_edge_point() {
+                self.push(ViewerEvent::Pointer { x, y });
+            }
             return;
         };
         self.grab.edge_deadline = None;
@@ -860,7 +923,7 @@ impl Desktop {
 
     fn scroll(&mut self) {
         let (detents, _) = self.axes.finish();
-        if self.menu_pointer() {
+        if self.menu.as_ref().is_some_and(DisplayMenu::owns_pointer) {
             if let Some((x, y)) = self.position {
                 let button = if detents[0] > 0 { 5 } else { 4 };
                 for _ in 0..detents[0].abs() {
@@ -871,7 +934,7 @@ impl Desktop {
         }
         let Some((x, y)) = self
             .point()
-            .filter(|_| self.pointer_enabled && self.grab.ready())
+            .filter(|_| self.pointer_enabled && self.grab.ready() && !self.menu_pointer())
         else {
             self.axes = Scroll::default();
             return;
@@ -910,10 +973,12 @@ impl Desktop {
                 .iter()
                 .any(|k| self.local_keys.contains(k))
         };
-        if !held(6) || held(5) || held(7) {
+        if !held(6) {
             return false;
         }
-        if is_r && !held(2) && !held(3) {
+        // As on X11, Mod3 and AltGr (Mod5) disqualify the Super+R
+        // shortcuts but do not block the configured escape chords.
+        if is_r && !held(2) && !held(3) && !held(5) && !held(7) {
             if held(0) {
                 if self.menu.is_some() {
                     return self.menu_input(MenuInput::Next);
@@ -1006,7 +1071,8 @@ impl Desktop {
     }
 
     pub(super) fn pending(&self) -> bool {
-        !self.events.is_empty()
+        // The menu's own deadline wakes us if it covers a stationary pointer.
+        !self.events.is_empty() || (self.grab.sync_hover && !self.menu_pointer())
     }
 
     pub(super) fn events(&mut self, closed: bool) -> Vec<ViewerEvent> {
@@ -1017,6 +1083,17 @@ impl Desktop {
                 self.push(ViewerEvent::ReleaseAll);
             }
             self.push(ViewerEvent::Close);
+        } else if !self.menu_pointer()
+            && std::mem::take(&mut self.grab.sync_hover)
+            && self.admitted
+            && self.pointer_enabled
+            && self.grab.ready()
+            && self.clean_hover_entry()
+            && let Some((x, y)) = self.point()
+        {
+            // Map the current position only after dispatching any leave,
+            // focus change or presentation invalidation in the same batch.
+            self.push(ViewerEvent::Pointer { x, y });
         }
         std::mem::take(&mut self.events)
     }
@@ -1255,7 +1332,7 @@ impl Dispatch<Inhibitor, Device> for State {
             return;
         };
         match event {
-            inhibitor::Event::Active => d.grab.active = true,
+            inhibitor::Event::Active => d.shortcuts_active(),
             inhibitor::Event::Inactive => d.ungrab(false),
             _ => {}
         }
@@ -2249,6 +2326,33 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_held_drag_tracks_the_edge_without_mapping_black_bar_clicks() {
+        for scale in [1, 2, 3] {
+            let mut d = entering_hover();
+            d.grab.seamless = Some(SeamlessInput::Click);
+            d.grab.active = true;
+            d.presented(Mapping {
+                buffer_scale: scale,
+                ..presented()
+            });
+            d.position = Some((96., 8.));
+            assert_eq!(d.drag_edge_point(), None);
+            d.buttons.insert(1);
+            for (y, edge) in [(8., 0), (119., 359)] {
+                d.position = Some((96., y));
+                d.outside_image(Instant::now());
+                assert_eq!(d.point(), None);
+                assert_eq!(d.drag_edge_point(), Some((384, edge)));
+            }
+            d.position = Some((96., 120.));
+            assert_eq!(d.drag_edge_point(), None);
+            d.position = Some((96., 8.));
+            d.ungrab(true);
+            assert_eq!(d.drag_edge_point(), None);
+        }
+    }
+
+    #[test]
     fn native_desktop_click_edge_respects_scale_and_never_maps_black_bars() {
         let start = Instant::now();
         for scale in [1, 2, 3] {
@@ -2291,6 +2395,167 @@ mod tests {
         }
     }
 
+    fn entering_hover() -> Desktop {
+        let mut d = Desktop {
+            admitted: true,
+            focused: true,
+            pointer_enabled: true,
+            position: Some((80., 60.)),
+            grab: Grab {
+                requested: true,
+                seamless: Some(SeamlessInput::Hover),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.presented(presented());
+        d
+    }
+
+    #[test]
+    fn native_desktop_hover_syncs_a_stationary_pointer_on_activation_once() {
+        let mut d = entering_hover();
+        assert!(!d.grab.ready() && !d.pending());
+        d.shortcuts_active();
+        assert!(d.pending());
+        assert_eq!(d.events(false), [ViewerEvent::Pointer { x: 320, y: 180 }]);
+        d.shortcuts_active();
+        assert!(!d.pending());
+
+        for event in [
+            ViewerEvent::Pointer { x: 120, y: 40 },
+            ViewerEvent::Key {
+                keycode: 38,
+                pressed: true,
+            },
+        ] {
+            let mut d = entering_hover();
+            d.shortcuts_active();
+            d.push(event);
+            assert_eq!(d.events(false), [event]);
+            assert!(!d.pending());
+        }
+
+        for mode in [None, Some(SeamlessInput::Click)] {
+            let mut d = entering_hover();
+            d.grab.seamless = mode;
+            d.shortcuts_active();
+            assert!(!d.pending());
+        }
+    }
+
+    #[test]
+    fn native_desktop_dismissing_display_menu_requires_a_new_hover_entry() {
+        use xkbcommon::xkb::keysyms::{KEY_Escape, KEY_Return};
+
+        for key in [Some(KEY_Escape), Some(KEY_Return), None] {
+            let mut d = entering_hover();
+            let size = (680, 360);
+            d.presented = Some(Mapping {
+                viewport: size,
+                ..presented()
+            });
+            d.position = Some((320., 12.));
+            d.shortcuts_active();
+            d.keys.insert(38);
+            let mut catalog = crate::remote::display_menu::tests::catalog();
+            if key.is_none() {
+                catalog.entries.truncate(1);
+            }
+            let mut menu = DisplayMenu::new(&catalog, size);
+            menu.update(&catalog, size);
+            d.menu = Some(menu);
+            if let Some(key) = key {
+                assert!(d.menu_input(MenuInput::Press(1, 320, 12)));
+                assert!(d.menu_input(MenuInput::Release(1, 320, 12)));
+                assert!(d.menu_input(MenuInput::Key(key, true)));
+            } else {
+                // Super+Shift+R shows a notice for a single shared display.
+                assert!(d.menu_input(MenuInput::Next));
+            }
+            assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+            assert!(!d.menu_pointer() && d.point().is_some());
+            assert!(!d.clean_hover_entry() && !d.grab.user_released);
+            d.position = Some((1., 12.)); // Left letterbox bar
+            assert!(d.point().is_none());
+            d.outside_image(Instant::now());
+            assert!(d.clean_hover_entry());
+        }
+    }
+
+    #[test]
+    fn native_desktop_hover_waits_for_a_stationary_display_header_to_hide() {
+        let mut d = entering_hover();
+        let size = (1280, 720);
+        d.presented = None;
+        d.position = Some((640., 8.));
+        d.presented(Mapping {
+            viewport: size,
+            encoded: size,
+            source: size,
+            ..presented()
+        });
+        let catalog = crate::remote::display_menu::tests::catalog();
+        let mut menu = DisplayMenu::new(&catalog, size);
+        menu.update(&catalog, size);
+        let deadline = menu.hide_at.unwrap();
+        assert!(!menu.owns_pointer());
+        d.menu = Some(menu);
+        d.shortcuts_active();
+        assert!(d.menu_pointer());
+        assert!(!d.pending() && d.events(false).is_empty());
+
+        let wheel = |d: &mut Desktop, value120| {
+            d.axes.observe(ptr::Event::AxisValue120 {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value120,
+            });
+            d.scroll();
+        };
+        wheel(&mut d, 180);
+        assert!(d.events(false).is_empty());
+        assert_eq!(d.event_deadline(), Some(deadline));
+        d.hide_menu();
+        assert!(d.pending());
+        assert_eq!(d.events(false), [ViewerEvent::Pointer { x: 640, y: 8 }]);
+        wheel(&mut d, 60);
+        assert!(!d.pending(), "a partial notch must stay with the menu");
+    }
+
+    #[test]
+    fn native_desktop_hover_does_not_send_a_stale_entry() {
+        let mut d = entering_hover();
+        d.shortcuts_active();
+        d.ungrab(true);
+        assert!(!d.pending() && !d.clean_hover_entry());
+
+        let mut d = entering_hover();
+        d.shortcuts_active();
+        d.presented(Mapping {
+            source_epoch: 2,
+            ..presented()
+        });
+        assert!(!d.pending());
+
+        let mut d = entering_hover();
+        d.shortcuts_active();
+        d.position = Some((80., 4.));
+        d.outside_image(Instant::now());
+        assert!(!d.pending());
+
+        let mut d = entering_hover();
+        d.shortcuts_active();
+        d.focused = false;
+        assert!(d.events(false).is_empty());
+        assert!(!d.pending());
+
+        let mut d = entering_hover();
+        d.local_buttons.insert(1);
+        d.shortcuts_active();
+        d.local_buttons.clear();
+        assert!(!d.pending());
+    }
+
     #[test]
     fn native_desktop_hover_requires_a_clean_reentry_after_escape_or_layout_change() {
         let mut d = Desktop {
@@ -2326,6 +2591,51 @@ mod tests {
         assert!(d.clean_hover_entry());
         d.focused = false;
         assert!(!d.clean_hover_entry());
+    }
+
+    #[test]
+    fn native_desktop_escape_chords_ignore_mod3_and_altgr_but_toggles_do_not() {
+        use xkbcommon::xkb::keysyms::{KEY_F12, KEY_r};
+        for row in [5, 7] {
+            let run = |keys: &[u8]| {
+                let mut d = entering_hover();
+                d.escape = KEY_F12;
+                d.cycle = true;
+                d.clipboard = true;
+                d.toggle = true;
+                let mut symbols = vec![0; 248 * 4];
+                symbols[(96 - 8) * 4] = KEY_F12;
+                symbols[(27 - 8) * 4] = KEY_r;
+                let mut modifiers = vec![50, 0, 37, 64, 0, 0, 133, 0];
+                modifiers[row] = 108;
+                d.local_map = Some(NativeKeymap {
+                    table: KeymapTable::empty(),
+                    symbols,
+                    modifiers,
+                });
+                d.shortcuts_active();
+                d.buttons.insert(1);
+                d.key(108, true);
+                d.key(133, true);
+                for &code in keys {
+                    d.key(code, true);
+                }
+                d
+            };
+            let mut release = run(&[37, 96]);
+            assert!(release.grab.user_released && release.grab.paused);
+            assert_eq!(release.events(false), [ViewerEvent::ReleaseAll]);
+            assert_eq!(
+                run(&[37, 50, 96]).events(false),
+                [ViewerEvent::ReleaseAll, ViewerEvent::CycleSource]
+            );
+            assert_eq!(
+                run(&[37, 64, 96]).events(false),
+                [ViewerEvent::ReleaseAll, ViewerEvent::NarrowClipboard]
+            );
+            assert!(!run(&[27]).closing);
+            assert!(run(&[50, 27]).events(false).is_empty());
+        }
     }
 
     #[test]

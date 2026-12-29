@@ -165,6 +165,16 @@ impl DisplayMenu {
     pub(super) fn owns_pointer(&self) -> bool {
         self.open || self.hover.is_some() || self.pressed.is_some()
     }
+    // A catalog update can show the chooser over a stationary pointer.
+    // Query the visible hit boxes without restarting its hide timer.
+    #[cfg(feature = "remote-wayland")]
+    pub(super) fn covers(&self, x: i16, y: i16) -> bool {
+        self.visible
+            && self.entries.len() > 1
+            && self
+                .layout
+                .is_some_and(|layout| layout.hit(x, y, self.open, self.offset).is_some())
+    }
     pub(super) fn repaint(&mut self) {
         self.dirty = true;
     }
@@ -440,7 +450,7 @@ impl DisplayMenu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -470,7 +480,7 @@ mod tests {
         assert!(Layout::new((180, 100), 2, PaintScale::ONE).is_none());
     }
 
-    fn catalog() -> SourceCatalog {
+    pub(in crate::remote) fn catalog() -> SourceCatalog {
         SourceCatalog {
             current: crate::remote::source_session::SourceVersion {
                 epoch: 1,
