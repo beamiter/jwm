@@ -1086,8 +1086,12 @@ impl SystemUiState {
         *matches = launcher::rank_rows_with_controls(
             &mode,
             entries.as_ref(),
-            windows,
-            controls,
+            launcher::LauncherSources {
+                windows,
+                sessions,
+                scenes,
+                controls,
+            },
             |entry| launcher::AppFields {
                 search: &entry.search,
                 aliases: &entry.aliases,
@@ -1101,19 +1105,11 @@ impl SystemUiState {
             },
             |entry| usage.score(&entry.name, *now.get_or_init(launcher::now_seconds)),
         );
-        if restore_targets.is_none() {
-            let mut session_rows = launcher::split_layout_rows(&mode);
-            session_rows.extend(launcher::session_rows(&mode, sessions));
-            session_rows.extend(launcher::scene_rows(&mode, scenes));
-            if !session_rows.is_empty() {
-                session_rows.extend(
-                    matches
-                        .iter()
-                        .take(launcher::MAX_RESULTS.saturating_sub(session_rows.len())),
-                );
-                session_rows.truncate(launcher::MAX_RESULTS);
-                *matches = session_rows;
-            }
+        // Only explicit split phrases can put actions before ranked results.
+        let actions = launcher::split_layout_rows(&mode);
+        if !actions.is_empty() {
+            matches.truncate(launcher::MAX_RESULTS - actions.len());
+            matches.splice(..0, actions);
         }
 
         // A removed selection stays inactive through further refreshes,

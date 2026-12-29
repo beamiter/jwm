@@ -139,9 +139,11 @@ and the separate restore picker keep their own controls.
 
 English prefixes ignore case. Both `:` and `：` work after any named
 prefix. A search scope on its own lists that provider. Searches return up to
-128 rows. For text with several words, the full phrase ranks highest within
-a provider, followed by matching all words in any order, then fuzzy letter
-matches. Each word can come from a different field on the same result.
+128 rows. In **All**, sessions, scenes, windows and applications compete for
+the same 128 places. A whole name or field ranks above a prefix, followed by
+a match elsewhere in the field. For text with several words, the full phrase
+beats matching all words in any order, followed by fuzzy letter matches.
+Each word can come from a different field on the same result.
 For example, a translated keyword and the original application name can
 both contribute. A single word cannot span two window fields or join
 unrelated keyword aliases.
@@ -301,9 +303,10 @@ cannot turn an already highlighted window into a command.
 Launches are remembered, and the ranking is *frecency*: how often, weighted by
 how recently.
 
-- **What you typed decides first.** Pins and history break ties between
-  equally good application matches. A close match still outranks a weaker
-  match even when the latter is pinned.
+- **What you typed decides first.** For equal matches, sessions come first,
+  then scenes, open windows in recent-focus order and applications. Pins
+  and history break ties between equally good application matches. A close
+  match still outranks a weaker match even when the latter is pinned.
 - **With an empty query**, the most frequently and recently used pinned
   application sits one `Enter` away. Without pins, history leads.
 - Recency is bucketed — this hour, today, this week, this month, older — rather

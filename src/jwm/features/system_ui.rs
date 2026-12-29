@@ -14229,6 +14229,51 @@ Keywords=action-only;
     }
 
     #[test]
+    fn mixed_search_keeps_literal_matches_visible_across_a_full_session_catalog() {
+        use super::super::launcher::MAX_RESULTS;
+        use super::super::workscenes::Workscene;
+        use LauncherRow::{App, Scene, Session, Window};
+
+        let mut state = launcher_with_windows(&[("jwm", false)], &[test_window("JWM", "")], "");
+        let SystemUiState::Launcher { scenes, .. } = &mut state else {
+            panic!("launcher state");
+        };
+        scenes.push(Workscene {
+            name: "JWM".into(),
+            outputs: Vec::new(),
+            sessions: Vec::new(),
+            applications: Vec::new(),
+        });
+        // Fill several batches before any literal matches are scored.
+        let mut catalog = (0..3 * MAX_RESULTS)
+            .map(|n| {
+                serde_json::json!({
+                    "session_id": format!("s-{n:04}"), "revision": 1, "title": "journal work memo"
+                })
+            })
+            .collect::<Vec<_>>();
+        state.set_agent_sessions(&serde_json::json!({"sessions": catalog}));
+        for ch in "jwm".chars() {
+            state.push_char(ch);
+        }
+        let SystemUiState::Launcher { matches, .. } = &state else {
+            panic!("launcher state");
+        };
+        assert_eq!(matches.len(), MAX_RESULTS);
+        assert_eq!(&matches[..4], &[Scene(0), Window(0), App(0), Session(0)]);
+        assert_eq!(matches.last(), Some(&Session(MAX_RESULTS - 4)));
+
+        state.move_selection(2);
+        catalog[0]["title"] = "JWM".into();
+        state.set_agent_sessions(&serde_json::json!({"sessions": catalog}));
+        assert_eq!(state.selected_launch().unwrap().id, "jwm");
+        let SystemUiState::Launcher { matches, .. } = &state else {
+            panic!("launcher state");
+        };
+        assert_eq!(&matches[..4], &[Session(0), Scene(0), Window(0), App(0)]);
+    }
+
+    #[test]
     fn agent_refresh_preserves_application_identity_and_never_retargets_deleted_apps() {
         let mut state = launcher_with(&[("cplus", false)], "");
         for ch in "cplus".chars() {
