@@ -277,6 +277,45 @@ impl Jwm {
         self.hide_client_with_animation(backend, client_key, animation);
     }
 
+    /// A native Hide moves the real input window on every tick. Keep the
+    /// visual path off neighbouring outputs. The last tick still parks the
+    /// window at its logical position to the left of the entire desktop.
+    fn hide_slide_x(&self, key: ClientKey, visual: Rect, parked: Rect) -> Option<i32> {
+        let client = &self.state.clients[key];
+        let Some(owner) = client.mon.and_then(|m| self.state.monitors.get(m)) else {
+            return Some(parked.x);
+        };
+        // A repeated arrange must never animate a parked window back across
+        // the desktop. The active slide, if any, uses its sampled visual.
+        if visual == parked || self.state.monitors.len() < 2 {
+            return Some(parked.x);
+        }
+        let left = owner.geometry.m_x;
+        let right = left.saturating_add(owner.geometry.m_w);
+        let top = visual.y.min(parked.y);
+        let bottom = (i64::from(visual.y) + i64::from(visual.h))
+            .max(i64::from(parked.y) + i64::from(parked.h))
+            + 2 * i64::from(client.geometry.border_w.max(0));
+        let mut blocked_left = false;
+        let mut blocked_right = false;
+        for monitor in self.state.monitors.values() {
+            let g = &monitor.geometry;
+            if i64::from(g.m_y) >= bottom || g.m_y.saturating_add(g.m_h) <= top {
+                continue;
+            }
+            blocked_left |= g.m_x < left;
+            blocked_right |= g.m_x.saturating_add(g.m_w) > right;
+        }
+        if !blocked_left {
+            Some(parked.x)
+        } else if !blocked_right && visual.x >= left && visual.x < right {
+            Some(right)
+        } else {
+            // An interior monitor has no safe horizontal exit.
+            None
+        }
+    }
+
     fn hide_client_with_animation(
         &mut self,
         backend: &mut dyn Backend,
@@ -320,22 +359,26 @@ impl Jwm {
             // y, w, h stay unchanged
         }
 
-        if let Some((duration, easing)) = animation {
-            // A scratchpad toggle already planned its upward slide. Parking
-            // still updates real input geometry, but must not replace that
-            // visual path with the generic horizontal workspace hide.
+        let slide = animation.and_then(|(duration, easing)| {
+            // A scratchpad toggle already planned its upward slide.
             let scratchpad_slide = self.scratchpads.values().any(|&key| key == client_key)
                 && self
                     .animations
                     .active
                     .get(&client_key)
                     .is_some_and(|anim| anim.kind == AnimationKind::Hide);
+            let visual = self
+                .animations
+                .current_visual_rect(client_key, Instant::now())
+                .unwrap_or(Rect::new(x, y, w, h));
+            let mut target = Rect::new(hidden_x, y, w, h);
             if !scratchpad_slide {
-                let visual = self
-                    .animations
-                    .current_visual_rect(client_key, Instant::now())
-                    .unwrap_or(Rect::new(x, y, w, h));
-                let target = Rect::new(hidden_x, y, w, h);
+                target.x = self.hide_slide_x(client_key, visual, target)?;
+            }
+            Some((duration, easing, scratchpad_slide, visual, target))
+        });
+        if let Some((duration, easing, scratchpad_slide, visual, target)) = slide {
+            if !scratchpad_slide {
                 self.animations.start(
                     client_key,
                     visual,
@@ -528,6 +571,74 @@ mod tests {
             jwm.animations.active[&key].kind,
             crate::core::animation::AnimationKind::Hide
         );
+    }
+
+    #[test]
+    fn hide_on_the_right_exits_right_but_parks_left_and_never_replays() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::animation::Easing;
+        use crate::core::models::WMClient;
+        use crate::jwm::Jwm;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        use std::time::Duration;
+
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, -1280, 0, 1280, 800),
+            output(2, 0, 120, 800, 600),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mut client = WMClient::new(WindowId::from_raw(44));
+        client.mon = Some(jwm.state.monitor_order[1]);
+        client.geometry.x = 20;
+        client.geometry.y = 160;
+        client.geometry.w = 300;
+        client.geometry.h = 250;
+        let key = jwm.state.clients.insert(client);
+        let timing = Some((Duration::from_secs(30), Easing::Linear));
+        jwm.hide_client_with_animation(&mut backend, key, timing);
+        let started = jwm.animations.active[&key].started_at;
+        assert_eq!(jwm.animations.active[&key].to.x, 800);
+        let g = &jwm.state.clients[key].geometry;
+        assert!(g.x + g.w < -1280);
+        assert_eq!(g.hidden_x, Some(g.x));
+        assert_eq!(g.hidden_restore_rect, Some(Rect::new(20, 160, 300, 250)));
+        jwm.hide_client_with_animation(&mut backend, key, timing);
+        assert_eq!(jwm.animations.active[&key].started_at, started);
+        jwm.animations.remove(key);
+        jwm.hide_client_with_animation(&mut backend, key, timing);
+        assert!(!jwm.animations.active.contains_key(&key));
+        jwm.show_client(&mut backend, key);
+        assert_eq!(jwm.state.clients[key].geometry.x, 20);
+        assert_eq!(jwm.state.clients[key].geometry.hidden_x, None);
+    }
+
+    #[test]
+    fn hide_respects_vertical_offsets_borders_and_interior_outputs() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::Jwm;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, -800, 400, 800, 600),
+            output(2, 0, 0, 800, 800),
+            output(3, 800, 0, 800, 800),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mut client = WMClient::new(WindowId::from_raw(45));
+        client.mon = Some(jwm.state.monitor_order[1]);
+        client.geometry.border_w = 2;
+        let key = jwm.state.clients.insert(client);
+        let plan = |y| {
+            jwm.hide_slide_x(
+                key,
+                Rect::new(10, y, 200, 300),
+                Rect::new(-1208, y, 200, 300),
+            )
+        };
+        // The bottom border is flush with the top of the left monitor.
+        assert_eq!(plan(96), Some(-1208));
+        assert_eq!(plan(97), None);
     }
 
     #[test]
