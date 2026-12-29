@@ -332,7 +332,7 @@ fn try_stream_png_fit(
     let square = source.0.is_multiple_of(width)
         && source.1.is_multiple_of(height)
         && source.0 / width == source.1 / height
-        && (2..=6).contains(&(source.0 / width));
+        && matches!(source.0 / width, 2..=6 | 8 | 12 | 16);
     let fractional = !source.0.is_multiple_of(width) || !source.1.is_multiple_of(height);
     if !square && !fractional {
         return Ok(StreamFit::Ineligible);
@@ -372,6 +372,13 @@ fn try_stream_png_fit(
                     4 => stream_bands::<$channels, 4>(reader, width, height, cancel, &mut timings),
                     5 => stream_bands::<$channels, 5>(reader, width, height, cancel, &mut timings),
                     6 => stream_bands::<$channels, 6>(reader, width, height, cancel, &mut timings),
+                    8 => stream_bands::<$channels, 8>(reader, width, height, cancel, &mut timings),
+                    12 => {
+                        stream_bands::<$channels, 12>(reader, width, height, cancel, &mut timings)
+                    }
+                    16 => {
+                        stream_bands::<$channels, 16>(reader, width, height, cancel, &mut timings)
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1686,7 +1693,7 @@ mod streaming_png_probe {
             png::ColorType::Rgb,
             png::ColorType::Rgba,
         ] {
-            for s in 2..=6 {
+            for s in [2, 3, 4, 5, 6, 8, 12, 16] {
                 for (w, h) in [(1, 1), (7, 5), (13, 9), (97, 53)] {
                     let bytes = fixture(w * s, h * s, color);
                     let size = PreviewSize::Fit {
@@ -2006,6 +2013,91 @@ mod streaming_png_probe {
             }
         }
     }
+    #[test]
+    #[ignore = "paired large exact-square PNG reductions"]
+    fn compare_large_square_streaming() {
+        for color in [
+            png::ColorType::Grayscale,
+            png::ColorType::GrayscaleAlpha,
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+        ] {
+            let bytes = fixture(3840, 2160, color);
+            for scale in [8, 12, 16] {
+                let size = PreviewSize::Fit {
+                    width: 3840 / scale,
+                    height: 2160 / scale,
+                };
+                for control in [false, true] {
+                    for trial in 0..10 {
+                        let measure = |old: bool| {
+                            let start = Instant::now();
+                            let out = if old || control {
+                                full(&bytes, size, &|| false).unwrap()
+                            } else {
+                                let decoded =
+                                    decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                                        false
+                                    })
+                                    .unwrap();
+                                assert!(decoded.timings.streamed);
+                                decoded
+                            };
+                            (out.image, start.elapsed().as_secs_f64() * 1000.)
+                        };
+                        let (a, b) = if trial % 2 == 0 {
+                            (measure(true), measure(false))
+                        } else {
+                            let b = measure(false);
+                            (measure(true), b)
+                        };
+                        assert_eq!(a.0, b.0);
+                        println!(
+                            "LARGE_SQUARE,{color:?},{scale},{control},{trial},{:.6},{:.6}",
+                            a.1, b.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated large-square peak RSS probe"]
+    fn isolated_large_square_memory() {
+        let bytes = std::fs::read(std::env::var_os("PNG_FIXTURE").unwrap()).unwrap();
+        let scale: u32 = std::env::var("PNG_SCALE").unwrap().parse().unwrap();
+        assert!([8, 12, 16].contains(&scale));
+        let size = PreviewSize::Fit {
+            width: 3840 / scale,
+            height: 2160 / scale,
+        };
+        let out = if std::env::var("PNG_ARM").unwrap() == "full" {
+            full(&bytes, size, &|| false).unwrap()
+        } else {
+            let decoded =
+                decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+            assert!(decoded.timings.streamed);
+            decoded
+        };
+        let image = out.image;
+        assert_eq!(
+            (image.width, image.height, image.rgba.len()),
+            (
+                3840 / scale,
+                2160 / scale,
+                (3840 / scale * 2160 / scale * 4) as usize
+            )
+        );
+        let digest = std::hint::black_box(
+            image
+                .rgba
+                .iter()
+                .fold(0u64, |h, b| h.wrapping_mul(1099511628211) ^ u64::from(*b)),
+        );
+        println!("MEMORY,{digest:016x}");
+    }
+
     #[test]
     #[ignore = "isolated peak RSS probe"]
     fn isolated_memory() {

@@ -108,6 +108,48 @@ class PngPaired(unittest.TestCase):
                 surface.paste(preview, (40, 60))
                 pilot.verify_large_marker(lambda x, y: surface.getpixel((x, y)), *surface.size, item["center_rgb"], 3)
 
+    def test_large_square_streaming_requires_exact_source_and_8x_fit(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for layout in paired.LARGE_SQUARE_LAYOUTS:
+                paired.fixture(root / layout, layout)
+                images, entries = pilot.verified_fixture(root / layout)
+                item = entries[2]
+                self.assertEqual(item["size"], [1792, 3584])
+                self.assertLessEqual(item["bytes"], paired.corpus.BYTE_LIMIT)
+                with Image.open(images / item["name"]) as image:
+                    self.assertEqual(image.mode, {"gray-square8":"L","gray-alpha-square8":"LA","rgb-square8":"RGB","rgba-square8":"RGBA"}[layout])
+                    for header in (64, 80, 120, 144):
+                        surface = Image.new("RGB", (800, 480), (25, 27, 30))
+                        height = surface.height - header
+                        width = image.width * height // image.height
+                        preview = image.convert("RGBA").resize((width, height), Image.Resampling.BOX)
+                        surface.paste(preview, ((800-width)//2, header), preview.getchannel("A"))
+                        pixel = lambda x,y: surface.getpixel((x,y))
+                        bounds = pilot.verify_large_marker(pixel, *surface.size, item["center_rgb"], 3)
+                        if layout in paired.ALL_ALPHA:
+                            pilot.alpha_pixels(pixel,bounds)
+            source_trace = trace().replace("3840x2160","1792x3584").replace("640x360","224x448")
+            got = paired.first_decode(source_trace, paired.LARGE_SQUARE_SIZE, streaming=False)
+            with self.assertRaises(ValueError):
+                paired.first_decode(source_trace, paired.LARGE_SQUARE_SIZE, streaming=True)
+            streamed = source_trace.replace("backend=png","backend=png streamed=true")
+            self.assertEqual(paired.first_decode(streamed,paired.LARGE_SQUARE_SIZE,streaming=True)["output"],[224,448])
+            for variant in paired.SEQUENCE:
+                (root / variant).write_bytes(variant.encode())
+            sample = dict(got, ms=50,
+                          **{f"observer_{name}_ns": 12_500_000 for name in paired.OBSERVER})
+            def receipt(report, manifest, digest, layout, streaming=None):
+                self.assertEqual(streaming, report.name.endswith(("-2","-3")))
+                return [sample] * 3
+            with patch.object(paired,"receipt",side_effect=receipt):
+                result=paired.summary(root,large_square_streaming=True)
+                self.assertEqual(set(result),set(paired.LARGE_SQUARE_LAYOUTS))
+                sample["output"]=[224,447]
+                with self.assertRaises(ValueError):
+                    paired.summary(root,large_square_streaming=True)
+
     def test_fractional_fixture_and_strict_geometry(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
