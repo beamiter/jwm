@@ -25,6 +25,7 @@ xbar_core = { path = "../..", default-features = false, features = [
     "config-toml",
     "glass-wallpaper",
     "transport-shared",
+    "x11-connection",
 ] }
 xbar_linux_actions = { path = "../xbar_linux_actions" }
 

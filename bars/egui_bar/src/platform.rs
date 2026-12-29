@@ -26,7 +26,7 @@ pub struct X11Session {
 
 impl X11Session {
     pub fn open() -> Result<Self> {
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = xbar_core::x11_connection::connect(None)?;
         Ok(Self { conn, screen })
     }
 

@@ -226,6 +226,7 @@ impl Render for KitBar {
                 &self.runtime,
                 &self.config,
                 alpha,
+                self.translucent,
                 Self::dispatch,
                 window,
                 cx,

@@ -23,6 +23,16 @@ A plain reinstall preserves the existing `status_bar.name`; explicit `--bar`
 updates both JWM configuration files. `JWM_BAR_NAME` selects the installer
 default and explicit `--bar` takes precedence.
 
+On X11 the rounded header needs a compositing manager and a window that
+preserves alpha. Without either, Cairo bars paint the theme background to
+the edges unless they have a wallpaper sample. Setting `background_opacity`
+to `1.0` keeps the corners transparent on an alpha-capable window.
+
+Run `scripts/test-bar-corners-x11.sh` after building the official bar, or
+pass paths to other built Cairo bars. The test uses `xvfb-run` and
+`python3-xlib` to check all four corners with and without a compositor
+selection on an X server that listens only on a Linux abstract socket.
+
 ### Optional Xilem bar
 
 `xilem_bar` follows JWM's live `behavior.blur_status_bar`: `false` gives a

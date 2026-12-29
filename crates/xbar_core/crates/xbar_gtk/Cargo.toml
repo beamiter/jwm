@@ -18,4 +18,5 @@ xbar_core = { path = "../..", default-features = false, features = [
     "transport-shared",
     "glass",
     "theme-ipc",
+    "x11-connection",
 ] }

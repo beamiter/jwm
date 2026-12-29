@@ -9,6 +9,14 @@ use crate::presentation::PresentationConfig;
 pub const STYLESHEET: &str = include_str!("web_layout.css");
 const INSTALLER: &str = include_str!("web_layout.js");
 
+/// A WebView can clear to black or white outside the row on opaque windows.
+/// Let the material cover the whole header, including a baked wallpaper strip.
+pub fn apply_header_corners(css: &mut String, native_alpha: bool) {
+    if !native_alpha {
+        css.push_str("\n:root { --xbar-header-radius: 0px; }\n");
+    }
+}
+
 /// An idempotent installer. Only a closed enum and a validated number enter
 /// JavaScript source; configuration strings and model text are never eval'd.
 #[must_use]

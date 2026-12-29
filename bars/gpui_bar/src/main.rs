@@ -852,6 +852,7 @@ impl Render for GpuiBar {
                 &self.runtime,
                 &self.presentation,
                 self.background.a,
+                self.translucent,
                 Self::dispatch,
                 window,
                 cx,

@@ -1712,6 +1712,7 @@ dependencies = [
  "shared_structures",
  "sysinfo",
  "toml",
+ "x11rb",
 ]
 
 [[package]]

@@ -159,7 +159,7 @@ impl Inner {
         let xid = u32::try_from(surface.xid())?;
         let mut connection = self.connection.borrow_mut();
         if connection.is_none() {
-            *connection = Some(x11rb::connect(Some(
+            *connection = Some(xbar_core::x11_connection::connect(Some(
                 gtk4::prelude::WidgetExt::display(&self.window)
                     .name()
                     .as_str(),

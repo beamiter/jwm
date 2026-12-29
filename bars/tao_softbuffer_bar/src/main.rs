@@ -481,7 +481,7 @@ fn main() -> Result<()> {
     bar.renderer_mut().set_capsule(desktop_header);
     // One side connection answers the compositor question and later verifies
     // the window's depth; losing the display entirely just means solid mode.
-    let (x11, compositor_active) = match x11rb::connect(None) {
+    let (x11, compositor_active) = match xbar_core::x11_connection::connect(None) {
         Ok((conn, screen_num)) => {
             let active = compositor_active(&conn, screen_num);
             (Some(conn), active)

@@ -18,6 +18,7 @@ xbar_core = { path = "../../crates/xbar_core", default-features = false, feature
     "render-cairo",
     "runtime-linux",
     "transport-shared",
+    "x11-connection",
 ] }
 xbar_linux_actions = { path = "../../crates/xbar_core/crates/xbar_linux_actions" }
 glow = "0.18.0"

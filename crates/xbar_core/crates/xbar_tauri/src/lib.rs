@@ -619,7 +619,7 @@ fn publish_frontend_property<R: Runtime>(
         // runtime. It must never be announced on an unrelated XWayland window.
         _ => return Ok(()),
     };
-    let (connection, _) = x11rb::connect(None)
+    let (connection, _) = xbar_core::x11_connection::connect(None)
         .map_err(|error| format!("frontend readiness X11 connection: {error}"))?;
     let property = connection
         .intern_atom(
@@ -875,7 +875,7 @@ fn refresh_glass<R: Runtime>(
     let previous_generation = glass.generation;
     let previous_material = glass.material;
     let window = main_window(app, window_label)?;
-    let (generation, css) = if native_transparent && !frosted {
+    let (generation, mut css) = if native_transparent && !frosted {
         if previous_generation == Some(0) && previous_material == Some(material) {
             return Ok(());
         }
@@ -925,6 +925,7 @@ fn refresh_glass<R: Runtime>(
         }
         (0, solid_background_css(tint, opacity))
     };
+    xbar_core::web_layout::apply_header_corners(&mut css, native_transparent);
     window
         .eval(install_style_script(&css))
         .map_err(|error| format!("failed to install the bar backdrop: {error}"))?;

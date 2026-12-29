@@ -998,8 +998,8 @@ mod tests {
 }
 
 pub fn run(config: xbar_core::config::BarConfig, shared_path: String) -> Result<()> {
-    let (connection, screen_number) =
-        x11rb::connect(None).context("four-edge shell requires an X11 display")?;
+    let (connection, screen_number) = xbar_core::x11_connection::connect(None)
+        .context("four-edge shell requires an X11 display")?;
     let connection = Rc::new(connection);
     let compositor_active = crate::compositor_active(&connection, screen_number);
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();

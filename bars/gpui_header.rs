@@ -1,5 +1,5 @@
 //! Native GPUI rendering of the same desktop-header scene used by Tao.
-//! The two GPUI frontends share layout and semantic hit regions, while GPUI
+//! The GPUI frontends share layout and semantic hit regions, while GPUI
 //! still shapes text, builds native elements and renders the window.
 use gpui::prelude::*;
 use gpui::{Context, MouseButton, SharedString, TextRun, Window, div, px};
@@ -51,6 +51,7 @@ pub fn render<T: super::gpui_sidebar::ScrollOwner + 'static>(
     runtime: &BarRuntime,
     config: &xbar_core::presentation::PresentationConfig,
     background_alpha: f32,
+    translucent: bool,
     dispatch: fn(&mut T, UserAction),
     window: &mut Window,
     cx: &mut Context<T>,
@@ -90,12 +91,19 @@ pub fn render<T: super::gpui_sidebar::ScrollOwner + 'static>(
         })
         .collect::<Vec<_>>();
     let paint_family = family.clone();
+    // An opaque GPUI surface can still have a transparent clear color.
+    // Cover it to the edges when the compositor cannot blend the corners.
+    let radius = px(if translucent {
+        viewport.height * 0.5
+    } else {
+        0.0
+    });
     let mut root = div()
         .flex()
         .relative()
         .w(px(viewport.width))
         .h(px(viewport.height))
-        .rounded(px(viewport.height * 0.5))
+        .rounded(radius)
         .overflow_hidden()
         .child(
             gpui::canvas(
@@ -118,7 +126,7 @@ pub fn render<T: super::gpui_sidebar::ScrollOwner + 'static>(
                                 fill.alpha *= background_alpha;
                                 window.paint_quad(gpui::quad(
                                     rect(bounds),
-                                    px(viewport.height * 0.5),
+                                    radius,
                                     color(fill),
                                     px(0.),
                                     gpui::transparent_black(),

@@ -648,7 +648,7 @@ fn main() -> Result<()> {
 
     // A session with no X display at all — native Wayland, say — reads as "no
     // compositor selection", which correctly lands the bar in solid mode.
-    let x11_side = x11rb::connect(None).ok();
+    let x11_side = xbar_core::x11_connection::connect(None).ok();
     let compositing = x11_side
         .as_ref()
         .map(|(conn, screen_num)| compositor_active(conn, *screen_num))

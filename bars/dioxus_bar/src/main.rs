@@ -265,7 +265,9 @@ static X11_SIDE: OnceLock<Option<(x11rb::rust_connection::RustConnection, usize)
     OnceLock::new();
 
 fn x11_side() -> Option<&'static (x11rb::rust_connection::RustConnection, usize)> {
-    X11_SIDE.get_or_init(|| x11rb::connect(None).ok()).as_ref()
+    X11_SIDE
+        .get_or_init(|| xbar_core::x11_connection::connect(None).ok())
+        .as_ref()
 }
 
 /// The launch decision, carried from `main` into the component tree; it is
@@ -396,6 +398,7 @@ body {{ color: {text}; }}
 .button-row .emoji-button.state-occupied {{ color: {text} !important; }}
 .button-row .emoji-button.state-occupied::after {{ color: {muted}; }}"
     );
+    xbar_core::web_layout::apply_header_corners(&mut css, translucent);
     let tags = xbar_core::tag_contrast::TagPalette::for_wallpaper(
         theme,
         wallpaper_luminance,
@@ -958,6 +961,20 @@ mod tests {
 
     #[test]
     fn desktop_material_uses_native_tint_and_preserves_opaque_fallback() {
+        let config = xbar_core::config::BarConfig {
+            background_opacity: Some(1.0),
+            ..Default::default()
+        };
+        for native_alpha in [true, false] {
+            let css = mode_style(
+                &config,
+                native_alpha,
+                None,
+                None,
+                xbar_core::ThemeMode::Light,
+            );
+            assert_eq!(css.contains("--xbar-header-radius: 0px"), !native_alpha);
+        }
         let alpha = xbar_core::background::bar_background_opacity(None, Some(0.58), true);
         assert_eq!(
             super::material_background(xbar_core::ThemeMode::Light, alpha, true),

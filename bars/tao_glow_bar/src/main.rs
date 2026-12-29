@@ -1148,7 +1148,7 @@ fn main() -> Result<()> {
     let mut bar = CairoBar::new(runtime, presentation, font);
     bar.renderer_mut().set_capsule(desktop_header);
 
-    let (x11, compositor_active, screen_num) = match x11rb::connect(None) {
+    let (x11, compositor_active, screen_num) = match xbar_core::x11_connection::connect(None) {
         Ok((conn, screen_num)) => {
             let active = compositor_active(&conn, screen_num);
             (Some(Rc::new(conn)), active, screen_num)

@@ -152,7 +152,9 @@ impl EguiBarApp {
                 hits: Vec::new(),
             },
             style: SceneStyle {
-                capsule,
+                // An opaque window would expose the startup clear color at
+                // the corners even after the bar switched themes.
+                capsule: capsule && translucent,
                 family: FontFamily::Proportional,
                 background_opacity: xbar_core::background::bar_background_opacity(
                     None,

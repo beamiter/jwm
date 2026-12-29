@@ -48,7 +48,7 @@ impl DockHints {
             _ => return Ok(()),
         };
         if self.connection.is_none() {
-            self.connection = Some(x11rb::connect(None)?);
+            self.connection = Some(xbar_core::x11_connection::connect(None)?);
         }
         let (connection, screen_number) = self.connection.as_ref().expect("X11 connection");
         let screen = &connection.setup().roots[*screen_number];

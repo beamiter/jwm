@@ -755,6 +755,7 @@ impl Render for GpuiComponentBar {
                 &self.runtime,
                 &self.presentation,
                 self.panel_background.a,
+                self.translucent,
                 Self::dispatch,
                 window,
                 cx,

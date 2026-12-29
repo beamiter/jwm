@@ -216,16 +216,11 @@ impl CairoRenderer {
     /// Render every node in display-list order, clipped to the intersection
     /// of the scene viewport and scene clip.
     pub fn render(&self, context: &Context, scene: &Scene) -> Result<()> {
-        self.render_scene(context, scene, None)
+        self.render_over(context, scene, None)
     }
 
     /// Render `scene` over `backdrop` — a frosted wallpaper strip, typically
     /// from [`glass::GlassBackdrop`](crate::glass).
-    ///
-    /// Since translucency became compositor-coupled the native bars call
-    /// [`render`](Self::render) directly; the baked-strip path survives for
-    /// the Tauri bridge, and `None` renders exactly like `render`, so
-    /// retained call sites keep compiling either way.
     ///
     /// With a backdrop it is painted first and the scene's background node
     /// then blends *over* it instead of replacing it, so the bar's background
@@ -239,7 +234,7 @@ impl CairoRenderer {
         scene: &Scene,
         backdrop: Option<&ImageSurface>,
     ) -> Result<()> {
-        self.render_scene(context, scene, backdrop)
+        self.render_scene(context, scene, backdrop, true)
     }
 
     fn render_scene(
@@ -247,6 +242,7 @@ impl CairoRenderer {
         context: &Context,
         scene: &Scene,
         backdrop: Option<&ImageSurface>,
+        output_alpha: bool,
     ) -> Result<()> {
         let Some(viewport) = valid_rect(Rect::new(
             0.0,
@@ -268,30 +264,31 @@ impl CairoRenderer {
             Operator::Source
         };
 
+        // An ARGB staging buffer can still be presented to an opaque window.
+        // In that case a cleared corner becomes black. Paint the full theme
+        // background unless the desktop can show through or was sampled.
+        let color_alpha = context.target().content() == cairo::Content::ColorAlpha;
+        let capsule = self.capsule && (backdrop.is_some() || (color_alpha && output_alpha));
         with_preserved_path(context, || {
             with_saved(context, || {
                 clip_to_rect(context, scene_clip)?;
-                if self.capsule {
+                if let Some(backdrop) = backdrop {
+                    paint_backdrop(context, backdrop, scene_clip)?;
+                } else if capsule {
                     context.set_operator(Operator::Clear);
                     context.paint()?;
                     context.set_operator(Operator::Over);
-                    if let Some(backdrop) = backdrop {
-                        // Opaque native windows must keep the sampled desktop
-                        // in their corners instead of turning transparency black.
-                        paint_backdrop(context, backdrop, scene_clip)?;
-                    }
+                }
+                if capsule {
                     rounded_rect_path(context, viewport, viewport.height.min(viewport.width) * 0.5);
                     context.clip();
-                }
-                if let Some(backdrop) = backdrop.filter(|_| !self.capsule) {
-                    paint_backdrop(context, backdrop, scene_clip)?;
                 }
                 // LCD subpixel coverage assumes an opaque destination. On
                 // alpha surfaces it can produce colored channels above alpha,
                 // which become fringes when the bar is composited. Keep text
                 // coverage grayscale while preserving other font options and
                 // the caller's saved Cairo state.
-                if context.target().content() == cairo::Content::ColorAlpha {
+                if color_alpha {
                     let mut options = context.font_options()?;
                     options.set_antialias(cairo::Antialias::Gray);
                     context.set_font_options(&options);
@@ -302,7 +299,7 @@ impl CairoRenderer {
                 for node in &scene.nodes {
                     self.draw_node(context, &layout, node, background_operator)?;
                 }
-                if self.capsule {
+                if capsule {
                     context.set_operator(Operator::Over);
                     rounded_rect_path(
                         context,
@@ -773,13 +770,16 @@ impl CairoBar {
         override_opacity: Option<f64>,
         transparent_backdrop: bool,
     ) {
-        self.background_material = Some((override_opacity, transparent_backdrop));
+        let material = Some((override_opacity, transparent_backdrop));
+        // Corner coverage can change even when the user pins opacity to 1.
+        self.renderer_dirty |= self.background_material != material;
+        self.background_material = material;
     }
 
     /// Complete a native alpha capability check without losing user overrides.
     pub fn set_background_transparency_supported(&mut self, supported: bool) {
-        if let Some((_, capable)) = self.background_material.as_mut() {
-            *capable = supported;
+        if let Some((opacity, _)) = self.background_material {
+            self.follow_wm_background(opacity, supported);
         }
     }
 
@@ -941,7 +941,11 @@ impl CairoBar {
             self.runtime.view().wallpaper_luminance,
             self.renderer.background_opacity().unwrap_or(1.0),
         );
-        self.renderer.render_over(context, &next_scene, backdrop)?;
+        let output_alpha = self
+            .background_material
+            .is_none_or(|(_, supported)| supported);
+        self.renderer
+            .render_scene(context, &next_scene, backdrop, output_alpha)?;
         self.last_damage = if self.renderer_dirty
             || material_changed
             || previous_opacity != self.renderer.background_opacity()
@@ -2831,6 +2835,50 @@ mod tests {
             bar.renderer().applied_icon_font,
             AppliedIconFont::Synchronized(None)
         );
+    }
+
+    #[test]
+    fn desktop_header_corners_follow_output_alpha_even_at_full_opacity() {
+        for (edge, theme, scale, opacity) in [
+            (BarEdge::Top, ThemeMode::Light, 1.0, 0.58),
+            (BarEdge::Bottom, ThemeMode::Dark, 1.5, 1.0),
+        ] {
+            let mut config = crate::presentation::PresentationConfig {
+                edge,
+                bar_height: 42.0,
+                ..Default::default()
+            };
+            assert!(config.apply_desktop_header_profile());
+            let runtime = BarRuntime::new(crate::ModelConfig {
+                initial_theme: theme,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut bar = CairoBar::new(runtime, config, FontDescription::from_string("Sans"));
+            bar.renderer_mut().set_capsule(true);
+            bar.follow_wm_background(Some(opacity), true);
+            let mut canvas = CpuCanvas::new();
+            for supported in [true, false, true] {
+                bar.set_background_transparency_supported(supported);
+                let frame = canvas.render(&mut bar, 960, 42, scale).unwrap();
+                let pixel = |x: usize, y: usize| {
+                    let offset = y * frame.stride as usize + x * 4;
+                    u32::from_ne_bytes(frame.data[offset..offset + 4].try_into().unwrap())
+                };
+                let fill = pixel(480, 3);
+                let alpha = if supported { opacity } else { 1.0 };
+                assert!(((fill >> 24) as f64 - alpha * 255.0).abs() <= 1.0);
+                for (x, y) in [(0, 0), (959, 0), (0, 41), (959, 41)] {
+                    assert_eq!(pixel(x, y), if supported { 0 } else { fill });
+                }
+                if let Some(damage) = frame.damage {
+                    assert_eq!(
+                        (damage.x, damage.y, damage.width, damage.height),
+                        (0, 0, 960, 42)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -376,7 +376,7 @@ html:is([data-bar-edge="top"], [data-bar-edge="bottom"]) .button-row[data-deskto
   padding: min(7px, max(0px, calc((100vh - 18px) / 2))) 12px !important;
   gap: 8px !important;
   border: 0 !important;
-  border-radius: 999px !important;
+  border-radius: var(--xbar-header-radius, 999px) !important;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .65) !important;
   color: var(--xbar-header-ink);
   font: 12px/1 "DejaVu Sans", sans-serif;
