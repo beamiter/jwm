@@ -179,6 +179,12 @@ def main():
             if click:
                 run("xdotool", "click", "1")
 
+        def reveal_left():
+            # Allow the configured dwell before waiting for the slide to finish.
+            delay = state()["config"]["reveal_delay_ms"] / 1000
+            pointer(0, height / 2)
+            time.sleep(delay + 0.3)
+
         def capture(name):
             source = Path(msg("take_screenshot_fullscreen")["path"])
             assert source.is_relative_to(work / "pictures"), source
@@ -435,8 +441,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 assert 1 not in app_keys(), "sidebar Escape leaked into the application"
                 record("explicit keyboard mode owns Tab and Escape restores native app delivery")
                 pointer(width / 2, height / 2)
-                pointer(0, height / 2)
-                time.sleep(0.3)
+                reveal_left()
                 click_keyboard_control()
                 # First control -> previous is Keyboard mode, previous is Hide.
                 key_and_wait_for_focus("Up", "leave")
@@ -452,8 +457,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             if args.theme_transitions:
                 from PIL import Image
                 pointer(width / 2, height / 2)
-                pointer(0, height / 2)
-                time.sleep(0.3)
+                reveal_left()
                 samples = {}
                 sidebar_samples = {}
                 for theme in ("glass-dark", "aurora", "material", "nord", "tokyo-night", "paper", "glass"):
@@ -589,8 +593,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             wait_for(lambda: msg("get_monitors")[0]["wx"] == 0 and msg("get_monitors")[0]["ww"] == width, "hover withdraws native exclusive zones")
             time.sleep(0.6)
             hidden = capture("native-hover-hidden")
-            pointer(0, height / 2)
-            time.sleep(0.3)
+            reveal_left()
             shown = capture("native-hover-left")
             changed = changed_pixels(hidden, shown, (0, 40, 90, height - 40))
             assert changed > 5000, ("native edge sensor did not reveal panel pixels", changed)

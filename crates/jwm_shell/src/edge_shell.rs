@@ -24,7 +24,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat,
-    PropMode, WindowClass,
+    KeyButMask, PropMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -319,7 +319,7 @@ impl Drop for EdgeShell {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Hit {
     pub(crate) rect: [f64; 4],
     pub(crate) action: Action,
@@ -330,6 +330,41 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
+    /// Several controls open the same page. Keep the physical target and
+    /// slider identity, but let provider readings change during a gesture.
+    pub(crate) fn same_control(&self, other: &Self) -> bool {
+        self.enabled
+            && other.enabled
+            && self.rect == other.rect
+            && self.action == other.action
+            && self.slider == other.slider
+    }
+
+    pub(crate) fn scroll_action(&self, snapshot: &BarSnapshot, step: i32) -> Option<UserAction> {
+        if !self.enabled || step == 0 {
+            return None;
+        }
+        if let Some((audio, ..)) = self.slider {
+            return Some(if audio {
+                UserAction::AdjustVolume(step)
+            } else {
+                UserAction::AdjustBrightness(step)
+            });
+        }
+        let Action::Model(UserAction::ViewTagOn { monitor, .. }) = self.action else {
+            return None;
+        };
+        if snapshot.monitor != monitor || snapshot.tags.len() < 2 {
+            return None;
+        }
+        let tags = snapshot.view().header_tags();
+        let nav = xbar_core::controls::WorkspaceNavigation::new(&tags, snapshot.active_tag)?;
+        Some(UserAction::ViewTagOn {
+            tag: if step > 0 { nav.previous } else { nav.next },
+            monitor,
+        })
+    }
+
     fn diagnostic(&self) -> serde_json::Value {
         let mut value =
             serde_json::json!({"rect":self.rect,"kind":"control","enabled":self.enabled});
@@ -436,6 +471,16 @@ impl Panel {
         // Keep the old immediate reveal until the user's motion preference
         // arrives. Standalone themes deliberately opt out of this feed.
         tokens.map_or(0, |t| t.motion_ms)
+    }
+
+    /// A repaint can move, replace or disable a target during a gesture.
+    /// A live level change alone must not interrupt a slider drag.
+    pub(crate) fn validate_press(&mut self) {
+        if let Some(pressed) = &self.pressed
+            && !self.hits.iter().any(|hit| hit.same_control(pressed))
+        {
+            self.pressed = None;
+        }
     }
 
     fn local(&self, x: i16, y: i16) -> (f64, f64) {
@@ -1031,22 +1076,30 @@ impl Host {
         Ok(())
     }
 
-    fn pointer_window(&self) -> Result<u32> {
+    fn query_pointer(&self) -> Result<xproto::QueryPointerReply> {
         let root = self.conn.setup().roots[self.screen].root;
-        let p = self.conn.query_pointer(root)?.reply()?;
         // Query the sprite window, not just its coordinates. Rootless
         // XWayland can retain the last X11 coordinates after a native client
         // receives the pointer, but clears the root's child in that case.
         // This also reports the actual window during an X11 pointer grab,
         // whose synthetic crossing events describe a different destination.
-        Ok(p.child)
+        Ok(self.conn.query_pointer(root)?.reply()?)
     }
 
-    fn pointer_in_panel(&self, index: usize) -> Result<bool> {
+    fn pointer_keeps_hover(&self, index: usize) -> Result<bool> {
         let panel = &self.panels[index];
-        let window = self.pointer_window()?;
-        Ok((panel.sensor_mapped && window == panel.sensor)
-            || (panel.mapped && window == panel.window))
+        let pointer = self.query_pointer()?;
+        // Check held buttons at the reveal deadline without intercepting
+        // desktop clicks or disturbing drags on an already open panel.
+        if !panel.reveal.presented()
+            && pointer
+                .mask
+                .intersects(KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3)
+        {
+            return Ok(false);
+        }
+        Ok((panel.sensor_mapped && pointer.child == panel.sensor)
+            || (panel.mapped && pointer.child == panel.window))
     }
 
     fn reload_config(&mut self) -> Result<bool> {
@@ -1076,7 +1129,7 @@ impl Host {
         if next == self.config {
             return Ok(false);
         }
-        let pointer = self.pointer_window()?;
+        let pointer = self.query_pointer()?.child;
         for panel in &mut self.panels {
             let old = self.config.mode(panel.edge);
             let mode = next.mode(panel.edge);
@@ -1225,7 +1278,7 @@ impl Host {
                 .any(|panel| panel.mapped && self.config.mode(panel.edge) == RevealMode::Hover)
         {
             self.last_pointer_check = Instant::now();
-            let pointer = self.pointer_window()?;
+            let pointer = self.query_pointer()?.child;
             for panel in &mut self.panels {
                 if !panel.mapped
                     || self.config.mode(panel.edge) != RevealMode::Hover
@@ -1248,7 +1301,7 @@ impl Host {
                     .reveal
                     .deadline()
                     .is_some_and(|deadline| deadline <= now)
-                && !self.pointer_in_panel(index)?
+                && !self.pointer_keeps_hover(index)?
             {
                 self.panels[index].reveal.leave(now, &self.config);
             }
@@ -1257,7 +1310,7 @@ impl Host {
                     .reveal
                     .deadline()
                     .is_some_and(|deadline| deadline <= now)
-                && self.pointer_in_panel(index)?
+                && self.pointer_keeps_hover(index)?
             {
                 self.panels[index].reveal.enter(now, &self.config);
             }
@@ -1425,8 +1478,15 @@ impl Host {
                 // while another client's grab suppressed our crossing events.
                 Event::EnterNotify(e) if e.mode != xproto::NotifyMode::GRAB => {
                     let panel = &mut self.panels[index];
-                    panel.reveal.enter(now, &self.config);
-                    if e.event == panel.window {
+                    if e.event == panel.sensor {
+                        panel.reveal.enter_sensor(
+                            now,
+                            &self.config,
+                            panel.edge,
+                            (f64::from(e.event_x), f64::from(e.event_y)),
+                        );
+                    } else {
+                        panel.reveal.enter(now, &self.config);
                         self.pointer = Some((window, e.event_x, e.event_y));
                         if self.update_hover(index, now) {
                             self.paint(index)?;
@@ -1437,7 +1497,14 @@ impl Host {
                     if self.pointer.is_some_and(|(w, ..)| w == window) {
                         self.pointer = None;
                     }
-                    if !self.pointer_in_panel(index)? {
+                    // A queued exit still breaks an unfinished dwell even if
+                    // the pointer has already returned by the time we read it.
+                    let panel = &mut self.panels[index];
+                    if e.event == panel.sensor && !panel.reveal.presented() {
+                        panel.reveal.leave(now, &self.config);
+                        continue;
+                    }
+                    if !self.pointer_keeps_hover(index)? {
                         self.panels[index].reveal.leave(now, &self.config);
                     }
                     self.panels[index].hovered = None;
@@ -1448,7 +1515,14 @@ impl Host {
                     self.paint(index)?;
                 }
                 Event::MotionNotify(e) => {
-                    if e.event == self.panels[index].sensor {
+                    let panel = &mut self.panels[index];
+                    if e.event == panel.sensor {
+                        panel.reveal.sensor_motion(
+                            now,
+                            &self.config,
+                            panel.edge,
+                            (f64::from(e.event_x), f64::from(e.event_y)),
+                        );
                         continue;
                     }
                     self.pointer = Some((window, e.event_x, e.event_y));
@@ -1476,6 +1550,8 @@ impl Host {
                         self.panels[index].pressed = hit.clone();
                         if self.panels[index].edge == BarEdge::Bottom {
                             self.panels[index].dock.pointer(None, now);
+                        }
+                        if hit.is_some() {
                             self.paint(index)?;
                         }
                         if let Some(hit) = hit
@@ -1485,28 +1561,28 @@ impl Host {
                         }
                     } else if let Some(hit) = hit
                         && matches!(e.detail, 4 | 5)
-                        && let Some((audio, _, _)) = hit.slider
+                        && let Some(snapshot) = self.snapshot.as_ref()
+                        && let Some(action) =
+                            hit.scroll_action(snapshot, if e.detail == 4 { 5 } else { -5 })
                     {
-                        self.send(Action::Model(if audio {
-                            UserAction::AdjustVolume(if e.detail == 4 { 5 } else { -5 })
-                        } else {
-                            UserAction::AdjustBrightness(if e.detail == 4 { 5 } else { -5 })
-                        }));
+                        self.send(Action::Model(action));
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
                     let pressed = self.panels[index].pressed.take();
                     let (x, y) = self.panels[index].local(e.event_x, e.event_y);
-                    if self.panels[index].edge == BarEdge::Bottom {
+                    if pressed.is_some() {
                         self.paint(index)?;
                     }
                     if let Some(pressed) = pressed
+                        && window == self.panels[index].window
+                        && self.panels[index].reveal.visible()
                         && pressed.slider.is_none()
                         && let Some(hit) = self.panels[index]
                             .hits
                             .iter()
                             .find(|hit| hit.contains(x, y))
-                        && hit.action == pressed.action
+                        && hit.same_control(&pressed)
                     {
                         if pressed.action == Action::HidePanel {
                             let panel = &mut self.panels[index];
@@ -1855,6 +1931,7 @@ impl Host {
         }
         drop(ctx);
         if previous_hits != panel.hits {
+            panel.validate_press();
             let controls: Vec<_> = panel.hits.iter().map(Hit::diagnostic).collect();
             let property = self
                 .conn

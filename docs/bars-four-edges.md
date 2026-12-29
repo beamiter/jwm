@@ -42,7 +42,7 @@ enabled = true
 left = "hover"
 right = "hover"
 bottom = "hover"
-reveal_delay_ms = 80
+reveal_delay_ms = 220
 hide_delay_ms = 400
 trigger_pixels = 2
 ```
@@ -73,13 +73,16 @@ companions are omitted when the main bar is placed on another edge.
 Invisible sensors occupy two physical pixels along their entire
 output edge, apart from the shared corner pixels. They are independent of the
 centered capsule's size: approaching the far end of a large display works too.
-Entering one sensor reveals only its panel. Moving between the edge strip and
-its floating capsule retains the same hover ownership; leaving both schedules
-a hide which re-entry cancels. Temporary pointer grabs do not count as physical
-exits. While a hover panel is open, its actual pointer window is checked every
-50 ms, so moving out during another client's grab still allows it to hide;
-rootless XWayland's stale root coordinates do not keep it open over a native
-Wayland client. Dragging a slider holds the panel open. Pinned panels
+Resting on one sensor for 220 ms reveals only its panel. Moving more than
+six physical pixels along the edge restarts the delay. Leaving the strip
+before the delay expires cancels it. See [edge panel motion](shared-desktop-shell.md#edge-panel-motion)
+for timing options. Moving between the strip and its floating capsule keeps
+the panel open. Leaving both schedules a hide which re-entry cancels.
+
+Temporary pointer grabs do not count as physical exits. While a hover panel
+is open, its actual pointer window is checked every 50 ms, so moving out
+during another client's grab still allows it to hide. Rootless XWayland's
+stale root coordinates do not keep it open over a native Wayland client. Dragging a slider holds the panel open. Pinned panels
 publish EWMH reservations at outer desktop edges; auto-hidden panels overlay
 the workspace without changing its layout. Panels follow their monitor and
 hide when JWM hides the bar, a fullscreen window owns the output, or the

@@ -995,9 +995,17 @@ def main():
             run("xdotool", "click", "1")
             wait_for(lambda: state()["outputs"][0]["snapshot"]["active_tag"] == 1, "native workspace click applied")
             result.setdefault("latency_ms", {})["workspace_click_roundtrip"] = round((time.monotonic() - interaction_start) * 1000, 3)
-            run("xdotool", "mousemove", width // 2, height // 2)
             assert state()["host"]["pid"] == host_pid
             record("native shared-panel workspace click changes JWM workspace")
+            # Keep the pointer on the same workspace control. The wheel
+            # follows the current selection, independent of the hovered tag.
+            for button, destination in (("4", 0), ("5", 1)):
+                time.sleep(0.15)
+                run("xdotool", "click", button)
+                wait_for(lambda: state()["outputs"][0]["snapshot"]["active_tag"] == destination,
+                         "workspace wheel selects " + str(destination + 1))
+            run("xdotool", "mousemove", width // 2, height // 2)
+            record("native workspace wheel follows the active workspace in both directions")
             bad = msg("desktop_shell_action", {"session": initial["session"] + 1, "output": 0,
                       "name": "focus_window", "args": {"window": 0}}, require_success=False)
             assert bad.get("success") is False, bad
@@ -1012,6 +1020,19 @@ def main():
                     wait_for(panels_ready, "pin before dismissal tests")
                 for edge, sensor in (("left", (0, height // 2)), ("right", (width - 1, height // 2)), ("bottom", (width // 2, height - 1))):
                     window = next(p["window"] for p in state()["host"]["panels"] if p["role"] == edge)
+                    if mode == "hover":
+                        # Stay in the strip longer than the reveal delay without
+                        # settling. A timer based only on entry would map here.
+                        glide = []
+                        for offset in range(-80, 81, 16):
+                            x, y = sensor
+                            if edge == "bottom":
+                                x += offset
+                            else:
+                                y += offset
+                            glide.extend(("mousemove", x, y, "sleep", "0.04"))
+                        run("xdotool", *glide)
+                        assert not visible(window), edge + " revealed during a glide"
                     run("xdotool", "mousemove", *sensor)
                     wait_for(lambda: visible(window), edge + " revealed")
                     target = wait_for(
@@ -1138,14 +1159,24 @@ def main():
                     msg("minimize")
                     wait_for(lambda: current_window(task["id"])["is_minimized"], "task minimize")
                 overflow_ids = []
-                for index in range(3):
+                bottom = next(p for p in state()["host"]["panels"] if p["role"] == "bottom")
+                # Compact icons fit more tasks than full title cells. Grow
+                # this fixture until the actual Dock reports overflow.
+                for index in range(20):
                     name = "SharedOverflow" + str(index)
                     spawn("xmessage", "-name", name, "-title", name, "shared task overflow")
                     overflow_ids.append(wait_for(lambda: next((item["id"] for item in msg("get_windows") if item["name"] == name), None), name))
+                    controls = edge_controls(bottom)
+                    if any(c["kind"] == "task_overflow" for c in controls) and (
+                            len(overflow_ids) > sum(c["kind"] == "task" for c in controls)):
+                        break
+                wait_for(lambda: panel_control("bottom", "task_overflow"), "Dock overflow")
                 time.sleep(1.1)
-                target = wait_for(lambda: seek_task_control(overflow_ids[-1]), "overflow control realizes the last real task")
+                hidden = next(task for task in reversed(overflow_ids)
+                              if not panel_control("bottom", "task", task))
+                target = wait_for(lambda: seek_task_control(hidden), "overflow control realizes a hidden task")
                 click(target[0], target[1])
-                wait_for(lambda: current_window(overflow_ids[-1])["is_focused"], "overflow task focus")
+                wait_for(lambda: current_window(hidden)["is_focused"], "overflow task focus")
                 assert result.get("overflow_activations", 0) > 0, "real overflow control was not exercised"
                 record("native task overflow reaches and focuses a real offscreen task")
                 stale_snapshot = state()

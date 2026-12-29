@@ -15,6 +15,33 @@ inventory is [shared-shell-coverage.json](shared-shell-coverage.json); `pending`
 means no current-build runtime acceptance exists. Historical binaries, compile
 checks and mock browser tests do not prove native frontend integration.
 
+## Using the four edges
+
+The default horizontal header keeps the numbered workspaces and compact
+clock visible as space tightens. CPU, memory, network, audio and battery
+readings can shrink to their symbols. When the center has room, hover a
+compact symbol to see its reading in place of the window title. Moving
+away restores the title. Changing readings leave the click targets in place.
+
+On the **left**, scroll over a workspace number or the numbered arrow to
+step from the active workspace, wrapping at either end. Click the arrow to
+switch to the first workspace on the next page. For example, with nine
+workspaces and three rows, the first page shows 1–3 and the arrow goes to
+4. A dot marks an occupied workspace and a diamond marks an urgent one.
+The music note opens or raises JWM Player.
+
+On the **right**, the sliders show percentages. Click the speaker icon to
+mute or unmute, drag a track for an absolute level, or scroll over it to
+adjust in five-point steps. A dash means the device is unavailable.
+When space permits, the pulse, half-circle, calendar and display buttons
+open Live Activities, Appearance, Calendar and Wallpaper. The gear opens
+Control Center.
+
+On native Wayland, select the keyboard button to enter keyboard mode.
+Tab and Down move forward, Up moves back, and disabled controls are skipped.
+Left and Right adjust the focused slider. Enter activates a button. Escape
+dismisses the panel and returns keyboard control to the desktop.
+
 ## Live activities
 
 The horizontal Relm and GTK headers show a compact live-activity capsule.
@@ -47,6 +74,11 @@ applies only to the backends, themes and input paths actually exercised.
 
 ## Dock tasks and previews
 
+The bottom Dock shortens task labels and then switches to icons as the
+window count grows. Click the overflow count to cycle through hidden
+windows. Narrow Docks keep play/pause first, then add the player shortcut,
+previous and next buttons, and track details as space permits.
+
 The bottom Dock follows the pointer continuously as it moves within a task
 button. Nearby icons scale and lift with a spring, then settle when the
 pointer leaves. Click targets stay fixed. Reduced motion disables the scaling
@@ -72,11 +104,18 @@ actually exercised. These changes do not mark pending entries in the
 
 ## Edge panel motion
 
-Move the pointer to the left or right screen edge or to the bottom Dock.
-In `hover` mode each panel slides in after its reveal delay. Move away and
-the panel slides back after its hide delay. Returning during that slide
-reverses it from the current position without waiting for a second reveal.
-The screen edge stays sensitive along its full length, apart from the corners.
+In `hover` mode, rest the pointer on the left, right or bottom edge for
+220 ms to reveal that panel. The default trigger is two physical pixels wide
+and runs along the full edge apart from the corners. Small movements are fine.
+Moving more than six physical pixels along the edge from the start of a
+dwell restarts the timer. Leaving the strip cancels the dwell. Holding a
+mouse button down prevents a hidden panel from opening during a drag.
+
+Once a panel opens, moving away starts the hide delay (400 ms by default).
+Returning during the slide out reverses it immediately. Existing explicit
+`reveal_delay_ms` values are preserved. To use the new timing, remove an old
+`reveal_delay_ms = 80` override or set it to `220`. Set it to `0` for immediate
+activation without a dwell.
 
 Press a moving control to hold it in place. Release on the same button to
 activate it, or drag away before releasing to cancel. Sliders continue to
@@ -196,7 +235,7 @@ enabled = true
 left = "hover"
 right = "hover"
 bottom = "hover"
-reveal_delay_ms = 80
+reveal_delay_ms = 220
 hide_delay_ms = 400
 ```
 

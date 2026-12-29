@@ -10,12 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ThemeMode;
 use crate::display::{MetricTone, VolumeLevel};
-#[cfg(test)]
-use crate::model::TagId;
 use crate::model::{
     BarView, DockItemGeometry, MediaPlayback, MediaState, NetworkState, Percent, ShellRoute,
     UserAction,
 };
+use crate::model::{TagId, WorkspaceTag};
 use crate::presentation::{NodeId, PresentationConfig};
 
 /// Text used when a visible metric has no value.
@@ -326,6 +325,33 @@ pub struct BarPresentation {
     pub status: Vec<ControlSpec>,
 }
 
+/// The selected workspace in a projected list, which can be sparse or
+/// multi-selected. A stale single active index cannot override the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceNavigation {
+    pub index: usize,
+    pub previous: TagId,
+    pub next: TagId,
+}
+
+impl WorkspaceNavigation {
+    pub fn new(tags: &[WorkspaceTag], active: Option<TagId>) -> Option<Self> {
+        if tags.is_empty() {
+            return None;
+        }
+        let index = tags
+            .iter()
+            .position(|tag| tag.state.selected && Some(tag.id) == active)
+            .or_else(|| tags.iter().position(|tag| tag.state.selected))
+            .unwrap_or(0);
+        Some(Self {
+            index,
+            previous: tags[(index + tags.len() - 1) % tags.len()].id,
+            next: tags[(index + 1) % tags.len()].id,
+        })
+    }
+}
+
 /// Stateless projection from model values to semantic controls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentationProjector;
@@ -338,18 +364,9 @@ impl PresentationProjector {
         } else {
             view.workspace_tags()
         };
-        let tag_count = workspace_tags.len();
-        let active_index = workspace_tags
-            .iter()
-            .position(|tag| tag.state.selected && Some(tag.id) == view.active_tag)
-            .or_else(|| workspace_tags.iter().position(|tag| tag.state.selected))
-            .unwrap_or(0);
-        let previous_tag = (tag_count > 0)
-            .then(|| workspace_tags[(active_index + tag_count - 1) % tag_count].id)
-            .map(UserAction::ViewTag);
-        let next_tag = (tag_count > 0)
-            .then(|| workspace_tags[(active_index + 1) % tag_count].id)
-            .map(UserAction::ViewTag);
+        let navigation = WorkspaceNavigation::new(&workspace_tags, view.active_tag);
+        let previous_tag = navigation.map(|nav| UserAction::ViewTag(nav.previous));
+        let next_tag = navigation.map(|nav| UserAction::ViewTag(nav.next));
         let tags = workspace_tags
             .into_iter()
             .map(|workspace| {

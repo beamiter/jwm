@@ -310,6 +310,63 @@ impl DockMotion {
 /// Logical rectangle `[x, y, width, height]`.
 pub type Rect = [f32; 4];
 
+/// Running-window slots in the space between the media card and Dock shortcuts.
+/// Keep the final button reachable when long titles collapse into icons. Its
+/// position depends on the inventory size, never on the active window or page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockTaskLayout {
+    pub visible: usize,
+    pub task_width: f64,
+    pub gap: f64,
+    pub more_width: f64,
+}
+
+impl DockTaskLayout {
+    pub const LABEL_MIN: f64 = 96.;
+    pub const MORE_WIDTH: f64 = 40.;
+
+    #[must_use]
+    pub fn fit(available: f64, count: usize) -> Self {
+        const MIN_TARGET: f64 = 24.;
+        const ICON_WIDTH: f64 = 60.;
+        let available = available.max(0.);
+        // Prefer a full 42px task button, a normal gap, and the launcher.
+        let cramped = available < 42. + 12. + Self::MORE_WIDTH;
+        let gap = if cramped { 4. } else { 12. };
+        // On the smallest panels fit two 24px controls before spending
+        // any additional space on the overflow count or the application menu.
+        let more_width = if count == 0 {
+            available.min(Self::MORE_WIDTH)
+        } else if !cramped || (count > 1 && available >= 2. * MIN_TARGET + gap) {
+            (available - gap - MIN_TARGET).min(Self::MORE_WIDTH)
+        } else {
+            0.
+        };
+        let space = available - more_width;
+        let gap = if more_width > 0. { gap } else { 0. };
+        let capacity =
+            ((space / (ICON_WIDTH + gap)) as usize).max(usize::from(space >= MIN_TARGET + gap));
+        let visible = count.min(capacity);
+        let width = (space / visible.max(1) as f64).floor() - gap;
+        let task_width = if width >= Self::LABEL_MIN {
+            width.min(142.)
+        } else {
+            width.clamp(0., ICON_WIDTH)
+        };
+        Self {
+            visible,
+            task_width,
+            gap,
+            more_width,
+        }
+    }
+
+    #[must_use]
+    pub fn span(self) -> f64 {
+        (self.task_width + self.gap) * self.visible as f64 + self.more_width
+    }
+}
+
 /// Horizontal span of one tile inside a 2-column Control Center bento grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BentoTileSpan {
@@ -549,6 +606,29 @@ mod tests {
         theme.radius = 5.0;
         assert_eq!(theme.list_row_height(18.0, 600.0, 12), 38.0);
         assert_eq!(theme.button_radius(), 5.0);
+    }
+
+    #[test]
+    fn dock_tasks_compress_before_overflow_and_keep_a_reachable_last_button() {
+        let few = DockTaskLayout::fit(540., 3);
+        let crowded = DockTaskLayout::fit(540., 9);
+        assert_eq!((few.visible, few.task_width), (3, 142.));
+        assert_eq!(crowded.visible, 6);
+        assert!(crowded.task_width < DockTaskLayout::LABEL_MIN);
+        for count in [0, 1, 2, 4, 32, usize::MAX] {
+            for width in 0..=1400 {
+                let width = f64::from(width) + 0.25;
+                let layout = DockTaskLayout::fit(width, count);
+                assert!(layout.span() <= width);
+                assert!(layout.visible <= count);
+                if count > 0 && width >= 24. {
+                    assert!(layout.visible > 0 && layout.task_width >= 24.);
+                }
+                if count > layout.visible && width >= 52. {
+                    assert!(layout.more_width >= 24.);
+                }
+            }
+        }
     }
 
     #[test]

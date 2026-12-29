@@ -37,7 +37,6 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
         });
         let padding = finite_non_negative(self.config.horizontal_padding)
             .min((bar.width - 32.0).max(0.0) * 0.5);
-        let gap = finite_non_negative(self.config.item_gap).min(12.0);
         let cross_pad = finite_non_negative(self.config.vertical_padding)
             .min((bar.height - 18.0).max(0.0) * 0.5);
         let y = bar.y + cross_pad;
@@ -49,19 +48,37 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             return scene;
         }
 
-        // Reserve the strip before measuring changing status values. On small
-        // outputs give up title / lower priority readings before hiding tags.
+        // Let decorative gaps yield before displacing a numbered workspace
+        // or the compact time. Keep a visible seam between adjacent targets.
         let tag_count = projected.tags.len() as f32;
-        let strip = tag_count * self.minimum_target_extent() + (tag_count - 1.0).max(0.0) * gap;
-        let launcher_space = if available >= 480.0 {
-            height.clamp(32.0, 40.0) + gap
-        } else {
-            0.0
-        };
-        let status_budget =
-            (available * 0.49).min((available - launcher_space - strip - gap).max(0.0));
-        let mut status_used = 0.0;
-        let mut status_cells = Vec::new();
+        let clock_width = projected
+            .status
+            .iter()
+            .find(|control| control.id == NodeId::Clock)
+            .map_or(0.0, |control| self.control_extent(control, true));
+        let targets = tag_count * self.minimum_target_extent().ceil();
+        let gap_limit = ((available - targets - clock_width) / tag_count.max(1.0)).floor();
+        let gap = finite_non_negative(self.config.item_gap).min(gap_limit.clamp(2.0, 12.0));
+        let strip = targets + (tag_count - 1.0).max(0.0) * gap;
+        let launcher_width = height.clamp(32.0, 40.0);
+        let launcher = projected
+            .status
+            .iter()
+            .find(|control| matches!(control.id, NodeId::ShellHub(_)))
+            .filter(|_| {
+                available >= 480.0 && available >= strip + launcher_width + clock_width + 2.0 * gap
+            });
+        let launcher_space = launcher.map_or(0.0, |_| launcher_width + gap);
+        let room = (available - launcher_space - strip - gap).max(0.0);
+        // The usual half-width budget can grow into unused centre space
+        // when a complete pair of rate columns fits alongside a readable title.
+        let status_budget = (available * 0.49).max(room - 160.0).min(room);
+
+        // First fit the compact controls, keeping their bindings and level
+        // indicators. Spend leftover space on readings, with fixed slots for
+        // mute, charging and rate changes, independent of live digit widths.
+        let mut remaining = status_budget + gap;
+        let mut status_cells = Vec::with_capacity(6);
         for id in [
             NodeId::Clock,
             NodeId::Battery,
@@ -70,27 +87,39 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             NodeId::Memory,
             NodeId::Network,
         ] {
-            let Some(control) = projected
-                .status
-                .iter()
-                .find(|control| control.id == id)
-                .cloned()
-            else {
+            let Some(control) = projected.status.iter().find(|control| control.id == id) else {
                 continue;
             };
-            let compact = id == NodeId::Clock && available < 1400.0;
-            let width = if id == NodeId::Network {
-                190.0
+            let width = if id == NodeId::Clock {
+                clock_width
             } else {
-                self.control_extent(&control, compact)
+                self.control_extent(control, true)
             };
-            let width = width.max(42.0);
-            let consumed = width + if status_cells.is_empty() { 0.0 } else { gap };
-            if status_used + consumed > status_budget {
+            if width + gap <= remaining {
+                remaining -= width + gap;
+                status_cells.push((control, width, true));
+            }
+        }
+        // Keep a usable slot for the title or a hovered reading before
+        // expanding any one cell. Details also work with client names off.
+        const MIN_TITLE: f32 = 80.0;
+        let spare = room - status_budget + remaining;
+        let title_reserve = if spare >= MIN_TITLE + gap {
+            MIN_TITLE + gap
+        } else {
+            0.0
+        };
+        remaining = remaining.min(spare - title_reserve);
+        for (control, width, compact) in &mut status_cells {
+            if control.id == NodeId::Clock && available < 1400.0 {
                 continue;
             }
-            status_used += consumed;
-            status_cells.push((control, width, compact));
+            let full = self.control_extent(control, false);
+            if full - *width <= remaining {
+                remaining -= full - *width;
+                *width = full;
+                *compact = false;
+            }
         }
         let mut trailing = end;
         let mut flat_palette = palette;
@@ -103,48 +132,49 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             NodeId::Memory => 4,
             _ => 5,
         });
+        let mut detail = None;
         for (control, width, compact) in status_cells {
             trailing -= width;
-            let mut spec = self.pill_spec(control, compact);
-            // The generic network layout reserves enormous worst-case units.
-            // This fixed slot uses the full semantic rate text and ellipsis.
-            if spec.id == NodeId::Network {
-                spec.network = None;
+            // A compact reading can borrow the non-interactive title slot.
+            // No control moves under the pointer, even during a held click.
+            if compact && interaction.hovered() == Some(control.id) && !control.value.is_empty() {
+                let text = control.text();
+                if text != control.compact_value() {
+                    detail = Some(text);
+                }
             }
             self.push_pill(
                 &mut scene,
                 Rect::new(trailing, y, width, height),
-                spec,
+                self.pill_spec(control.clone(), compact),
                 interaction,
-                flat_palette,
+                if control.id == NodeId::Clock {
+                    palette
+                } else {
+                    flat_palette
+                },
                 Some(bar),
             );
             trailing -= gap;
         }
 
         let mut leading = start;
-        if let Some(launcher) = projected
-            .status
-            .iter()
-            .find(|control| matches!(control.id, NodeId::ShellHub(_)))
-            .cloned()
-            .filter(|_| available >= 480.0)
-        {
-            let width = height.clamp(32.0, 40.0);
-            if width + gap <= available - status_used {
-                let mut spec = self.pill_spec(launcher, true);
+        if let Some(launcher) = launcher {
+            let mut spec = self.pill_spec(launcher.clone(), true);
+            if spec.id == NodeId::ShellHub(ShellRoute::Hub)
+                && spec.text == PresentationLabels::DEFAULT_SHELL_ROUTE_ICONS[0]
+            {
                 spec.text = "▦".to_owned();
-                spec.lines.clear();
-                self.push_pill(
-                    &mut scene,
-                    Rect::new(leading, y, width, height),
-                    spec,
-                    interaction,
-                    palette,
-                    Some(bar),
-                );
-                leading += width + gap;
             }
+            self.push_pill(
+                &mut scene,
+                Rect::new(leading, y, launcher_width, height),
+                spec,
+                interaction,
+                palette,
+                Some(bar),
+            );
+            leading += launcher_space;
         }
         let tag_palette = TagPalette::for_wallpaper(
             projected.theme,
@@ -154,7 +184,7 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
         .for_header();
         let tag_budget = (available * 0.40)
             .max(strip)
-            .min((trailing - leading).max(0.0));
+            .min((trailing - leading - title_reserve).max(0.0));
         leading = self.push_workspace_group(
             &mut scene,
             projected.tags,
@@ -171,26 +201,26 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             },
             tag_palette,
         );
-        if trailing - leading >= 80.0 {
-            let title_bounds = Rect::new(
-                leading + gap,
-                y,
-                (trailing - leading - gap * 2.0).max(0.0),
-                height,
-            );
+        if trailing - leading >= MIN_TITLE
+            && (self.config.visibility.client_name || detail.is_some())
+        {
             let mut title_palette = palette;
             title_palette.muted_text = palette.text;
+            let (title, icon) = match detail.as_deref() {
+                Some(text) => (text, None),
+                None => (
+                    projected
+                        .client_name
+                        .as_ref()
+                        .map_or("JWM Desktop", |title| title.value.as_str()),
+                    projected.client_icon.as_ref(),
+                ),
+            };
             self.push_client_title(
                 &mut scene,
-                title_bounds,
-                projected
-                    .client_name
-                    .as_ref()
-                    .map_or("JWM Desktop", |title| title.value.as_ref()),
-                projected
-                    .client_name
-                    .as_ref()
-                    .and(projected.client_icon.as_ref()),
+                Rect::new(leading, y, trailing - leading, height),
+                title,
+                icon,
                 title_palette,
             );
         }
@@ -215,6 +245,148 @@ mod tests {
             )
         }
     }
+    fn header_fixture() -> (PresentationConfig, crate::BarSnapshot) {
+        let mut config = PresentationConfig::default();
+        config.apply_desktop_header_profile();
+        let mut snapshot = crate::BarModel::default().snapshot();
+        snapshot.wm_available = true;
+        snapshot.tags = vec![crate::TagState::default(); 9];
+        snapshot.tags[4].selected = true;
+        snapshot.active_tag = TagId::new(4);
+        snapshot.client_name = "Editor".into();
+        snapshot.time = "2026-12-24 12:34".into();
+        snapshot.system.memory_percent = Some(Percent::from_whole(83).unwrap());
+        snapshot.audio.volume_percent = Some(Percent::from_whole(42).unwrap());
+        (config, snapshot)
+    }
+
+    fn has_label(scene: &Scene, id: NodeId, expected: &str) -> bool {
+        scene
+            .nodes_for(id)
+            .any(|node| matches!(node, SceneNode::Text { text, .. } if text == expected))
+    }
+
+    #[test]
+    fn tight_header_keeps_the_clock_and_all_nine_workspace_destinations() {
+        let (config, snapshot) = header_fixture();
+        for width in [380.0, 420.0, 480.0, 600.0, 800.0, 1024.0] {
+            let scene = build_scene(
+                &config,
+                &Metrics,
+                snapshot.view(),
+                Size::new(width, 38.0),
+                &InteractionState::default(),
+            );
+            assert!(has_label(&scene, NodeId::Clock, "12:34"), "{width}");
+            assert_eq!(
+                scene
+                    .hits
+                    .iter()
+                    .filter(|hit| matches!(hit.id, NodeId::Tag(_)))
+                    .count(),
+                9
+            );
+            for (i, hit) in scene.hits.iter().enumerate() {
+                assert!(
+                    hit.bounds.width >= 32.0 && hit.bounds.x >= 0.0 && hit.bounds.right() <= width
+                );
+                assert!(
+                    scene.hits[i + 1..]
+                        .iter()
+                        .all(|other| hit.bounds.intersection(other.bounds).is_none())
+                );
+            }
+            if width >= 600.0 {
+                let audio = scene
+                    .hits
+                    .iter()
+                    .find(|hit| hit.id == NodeId::Audio)
+                    .unwrap();
+                assert_eq!(audio.scroll_up, Some(UserAction::VolumeUp));
+                assert_eq!(audio.secondary, Some(UserAction::OpenAudioControl));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_hover_reveals_the_reading_without_moving_the_pressed_control() {
+        let (mut config, mut snapshot) = header_fixture();
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            snapshot.theme = theme;
+            config.visibility.client_name = theme == ThemeMode::Dark;
+            let draw = |interaction: &InteractionState| {
+                build_scene(
+                    &config,
+                    &Metrics,
+                    snapshot.view(),
+                    Size::new(800.0, 38.0),
+                    interaction,
+                )
+            };
+            let mut interaction = InteractionState::default();
+            let rest = draw(&interaction);
+            assert_eq!(
+                has_label(&rest, NodeId::Client, "Editor"),
+                config.visibility.client_name
+            );
+            let memory = rest
+                .hits
+                .iter()
+                .find(|hit| hit.id == NodeId::Memory)
+                .unwrap();
+            let point = Point::new(memory.bounds.x + 2.0, 1.0);
+            interaction.update_hover(&rest, point);
+            interaction.press(&rest, point);
+            let pressed = draw(&interaction);
+            assert_eq!(rest.hits, pressed.hits);
+            assert!(has_label(&pressed, NodeId::Client, "MEM  83%"));
+            assert_eq!(
+                interaction.release(&pressed, point, PointerAction::Primary),
+                Some(UserAction::OpenShellHub(ShellRoute::Hub))
+            );
+            interaction.clear_hover();
+            assert_eq!(draw(&interaction), rest);
+        }
+    }
+
+    #[test]
+    fn laptop_header_uses_stable_rate_columns_and_respects_custom_visibility_and_labels() {
+        let (mut config, mut snapshot) = header_fixture();
+        config.visibility.client_name = false;
+        config.labels.shell_routes[0] = "SET".into();
+        let draw = |snapshot: &crate::BarSnapshot| {
+            build_scene(
+                &config,
+                &Metrics,
+                snapshot.view(),
+                Size::new(1280.0, 42.0),
+                &InteractionState::default(),
+            )
+        };
+        let initial = draw(&snapshot);
+        assert!(has_label(
+            &initial,
+            NodeId::ShellHub(ShellRoute::Hub),
+            "SET"
+        ));
+        assert!(initial.nodes_for(NodeId::Client).next().is_none());
+        snapshot.audio.muted = true;
+        snapshot.audio.volume_percent = Some(Percent::from_whole(100).unwrap());
+        snapshot.network = crate::NetworkState::connected("eth0", Some(1024), Some(u64::MAX));
+        let updated = draw(&snapshot);
+        assert_eq!(initial.hits, updated.hits);
+        assert!(has_label(&updated, NodeId::Audio, "100%"));
+        let projected = PresentationProjector::project(snapshot.view(), &config);
+        let network = projected
+            .status
+            .iter()
+            .find(|control| control.id == NodeId::Network)
+            .unwrap();
+        for rate in network.network_rates().unwrap() {
+            assert!(has_label(&updated, NodeId::Network, rate), "{rate}");
+        }
+    }
+
     #[test]
     fn small_header_keeps_the_launcher_glyph_inside_its_pill() {
         let model = crate::model::BarModel::default();

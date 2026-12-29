@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::{BarEdge, BarPlacement, MonitorGeometry};
 
+pub(crate) const DEFAULT_REVEAL_DELAY_MS: u64 = 220;
+const DWELL_TOLERANCE_PX: f64 = 6.0;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevealMode {
@@ -34,7 +37,7 @@ impl Default for EdgeShellConfig {
             left: RevealMode::Hover,
             right: RevealMode::Hover,
             bottom: RevealMode::Hover,
-            reveal_delay_ms: 80,
+            reveal_delay_ms: DEFAULT_REVEAL_DELAY_MS,
             hide_delay_ms: 400,
             trigger_pixels: 2,
         }
@@ -65,11 +68,17 @@ impl EdgeShellConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PendingChange {
+    Reveal { at: Instant, anchor: Option<f64> },
+    Hide { at: Instant },
+}
+
 #[derive(Debug)]
 pub struct EdgeReveal {
     mode: RevealMode,
     visible: bool,
-    pending: Option<(Instant, bool)>,
+    pending: Option<PendingChange>,
     dismissed_until_leave: bool,
     progress: f64,
     transition: Option<RevealTransition>,
@@ -101,7 +110,9 @@ impl EdgeReveal {
         self.visible
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.pending.map(|pending| pending.0)
+        self.pending.map(|pending| match pending {
+            PendingChange::Reveal { at, .. } | PendingChange::Hide { at } => at,
+        })
     }
 
     /// Change a live edge independently, cancelling deadlines from its old mode.
@@ -131,20 +142,67 @@ impl EdgeReveal {
                 .as_ref()
                 .is_some_and(|motion| motion.to == 0.0);
             if reversing {
-                self.pending = Some((now, true));
+                self.pending = Some(PendingChange::Reveal {
+                    at: now,
+                    anchor: None,
+                });
                 self.frame = Some(now);
-            } else if !self.pending.is_some_and(|(_, visible)| visible) {
-                self.pending = Some((now + Duration::from_millis(config.reveal_delay_ms), true));
+            } else if !matches!(self.pending, Some(PendingChange::Reveal { .. })) {
+                self.pending = Some(PendingChange::Reveal {
+                    at: now + Duration::from_millis(config.reveal_delay_ms),
+                    anchor: None,
+                });
             }
         } else {
             self.pending = None;
         }
     }
 
+    /// Start a dwell at the pointer's physical position on the edge strip.
+    pub fn enter_sensor(
+        &mut self,
+        now: Instant,
+        config: &EdgeShellConfig,
+        edge: BarEdge,
+        position: (f64, f64),
+    ) {
+        self.enter(now, config);
+        self.sensor_motion(now, config, edge, position);
+    }
+
+    /// Measure from the start of this dwell, not the previous event. This
+    /// catches slow glides without penalizing small tremors or movement into
+    /// the edge. Motion alone cannot rearm an exited or dismissed sensor.
+    pub fn sensor_motion(
+        &mut self,
+        now: Instant,
+        config: &EdgeShellConfig,
+        edge: BarEdge,
+        position: (f64, f64),
+    ) {
+        if self.presented() || config.reveal_delay_ms == 0 {
+            return;
+        }
+        if let Some(PendingChange::Reveal { at, anchor }) = &mut self.pending {
+            let along = if edge.is_vertical() {
+                position.1
+            } else {
+                position.0
+            };
+            let origin = anchor.get_or_insert(along);
+            if (along - *origin).abs() > DWELL_TOLERANCE_PX {
+                *origin = along;
+                *at = now + Duration::from_millis(config.reveal_delay_ms);
+            }
+        }
+    }
+
     pub fn leave(&mut self, now: Instant, config: &EdgeShellConfig) {
         self.dismissed_until_leave = false;
         self.pending = if self.mode == RevealMode::Hover && self.visible {
-            Some((now + Duration::from_millis(config.hide_delay_ms), false))
+            Some(PendingChange::Hide {
+                at: now + Duration::from_millis(config.hide_delay_ms),
+            })
         } else {
             None
         };
@@ -160,10 +218,8 @@ impl EdgeReveal {
     }
 
     fn tick_visibility(&mut self, now: Instant) -> bool {
-        if let Some((deadline, visible)) = self.pending
-            && now >= deadline
-        {
-            self.pending = None;
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
+            let visible = matches!(self.pending.take(), Some(PendingChange::Reveal { .. }));
             let changed = self.visible != visible;
             self.visible = visible;
             return changed;
@@ -303,6 +359,71 @@ pub fn contains_pointer(rect: BarPlacement, x: i32, y: i32) -> bool {
         && i64::from(y) < i64::from(rect.y) + i64::from(rect.height)
 }
 
+/// Logical sizing for the left rail. Keep the launcher and page control
+/// reachable before spending the remaining rows on shortcuts. Expanding
+/// Agents borrows one workspace row without moving the disclosure button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LauncherLayout {
+    pub size: f64,
+    pub shortcuts: usize,
+    pub agents: bool,
+    pub workspaces: std::ops::Range<usize>,
+    pub page_size: usize,
+    pub next: Option<usize>,
+}
+
+impl LauncherLayout {
+    pub const GAP: f64 = 6.0;
+    pub const INSET: f64 = 10.0;
+    pub const SECTION: f64 = 12.0;
+
+    pub fn fit(
+        width: f64,
+        height: f64,
+        shortcuts: usize,
+        agents: Option<bool>,
+        count: usize,
+        active: usize,
+    ) -> Self {
+        let available = (height - 2.0 * (Self::INSET + Self::SECTION) + Self::GAP).max(0.0);
+        // Balance the pages (e.g. 3+3+3 rather than 4+4+1).
+        let balanced = |limit: usize| {
+            let pages = count.div_ceil(limit.max(1)).max(1);
+            count.div_ceil(pages)
+        };
+        let rows = balanced(4);
+        let ideal = shortcuts + usize::from(agents.is_some()) + rows + 1;
+        let size = (available / ideal as f64 - Self::GAP)
+            .floor()
+            .clamp(32.0, 44.0)
+            .min((width - 12.0).max(1.0));
+        let slots = (available / (size + Self::GAP)) as usize;
+        let body = slots.saturating_sub(1);
+        // When space is tight, retain the application picker and up to
+        // two workspace rows. With only the footer it advances one at a time.
+        let show_agents = agents.is_some() && body >= 6;
+        let reserved = usize::from(show_agents) + rows.min(2);
+        let shortcuts = shortcuts.min(body.saturating_sub(reserved).max(body.min(1)));
+        let agent_rows = if show_agents {
+            1 + usize::from(agents == Some(true))
+        } else {
+            0
+        };
+        let capacity = body.saturating_sub(shortcuts + agent_rows).min(rows);
+        let page_size = balanced(capacity).max(1);
+        let start = active.min(count.saturating_sub(1)) / page_size * page_size;
+        let end = (start + page_size).min(count);
+        Self {
+            size,
+            shortcuts,
+            agents: show_agents,
+            workspaces: start..end.min(start + capacity),
+            page_size,
+            next: (count > capacity).then_some(if end == count { 0 } else { end }),
+        }
+    }
+}
+
 /// Combined clearance for the header and Dock on a full-height desktop.
 /// Shared by the vertical panels and the compositor's list sizing.
 pub const VERTICAL_CLEARANCE: u32 = 144;
@@ -360,6 +481,35 @@ pub fn panel_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_keeps_active_and_wraps_even_when_only_the_footer_fits() {
+        for height in [61., 96., 155., 215., 310., 440., 548., 640., 800.] {
+            for count in 1..=crate::MAX_MODEL_TAGS {
+                for agents in [None, Some(false), Some(true)] {
+                    let mut active = 0;
+                    let mut seen = vec![false; count];
+                    for _ in 0..count {
+                        let layout = LauncherLayout::fit(66., height, 6, agents, count, active);
+                        if !layout.workspaces.is_empty() {
+                            assert!(layout.workspaces.contains(&active));
+                        }
+                        for index in layout.workspaces {
+                            seen[index] = true;
+                        }
+                        let Some(next) = layout.next else { break };
+                        seen[next] = true;
+                        active = next;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(active, 0);
+                    assert!(seen.iter().all(|&s| s), "{height} {count} {agents:?}");
+                }
+            }
+        }
+    }
+
     fn immediate_config() -> EdgeShellConfig {
         EdgeShellConfig {
             reveal_delay_ms: 0,
@@ -419,15 +569,108 @@ mod tests {
     }
 
     #[test]
+    fn gliding_along_each_edge_requires_a_new_dwell_even_with_small_steps() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let delay = Duration::from_millis(cfg.reveal_delay_ms);
+        for edge in [BarEdge::Left, BarEdge::Right, BarEdge::Bottom] {
+            let mut reveal = EdgeReveal::new(RevealMode::Hover);
+            let position = |step: u32| {
+                let along = 300.0 - f64::from(step);
+                if edge.is_vertical() {
+                    (0.0, along)
+                } else {
+                    (along, 1.0)
+                }
+            };
+            reveal.enter_sensor(now, &cfg, edge, position(0));
+            // Each sample is only one pixel from the preceding one. The
+            // entire pass lasts longer than two reveal delays.
+            for step in 1..=28 {
+                let at = now + Duration::from_millis(20 * u64::from(step));
+                reveal.sensor_motion(at, &cfg, edge, position(step));
+                assert!(!reveal.tick_animated(at, 160));
+                assert!(!reveal.presented());
+                assert!(reveal.frame_deadline().is_none());
+            }
+            let stopped = now + Duration::from_millis(560);
+            assert_eq!(reveal.deadline(), Some(stopped + delay));
+            assert!(reveal.tick_animated(stopped + delay, 160));
+        }
+    }
+
+    #[test]
+    fn jitter_and_pushing_into_the_edge_keep_the_original_deadline() {
+        let cfg = EdgeShellConfig {
+            trigger_pixels: 8,
+            ..EdgeShellConfig::default()
+        };
+        let now = Instant::now();
+        let mut reveal = EdgeReveal::new(RevealMode::Hover);
+        reveal.enter_sensor(now, &cfg, BarEdge::Right, (0.0, 100.0));
+        for (ms, y) in [(40, 106.0), (90, 94.0), (200, 101.5)] {
+            reveal.sensor_motion(
+                now + Duration::from_millis(ms),
+                &cfg,
+                BarEdge::Right,
+                (7.0, y),
+            );
+        }
+        assert!(!reveal.tick(now + Duration::from_millis(219)));
+        assert!(reveal.tick(now + Duration::from_millis(220)));
+    }
+
+    #[test]
+    fn leaving_discards_partial_dwell_and_motion_alone_cannot_rearm_it() {
+        let cfg = EdgeShellConfig {
+            reveal_delay_ms: 120,
+            ..EdgeShellConfig::default()
+        };
+        let now = Instant::now();
+        let mut reveal = EdgeReveal::new(RevealMode::Hover);
+        let edge = BarEdge::Bottom;
+        reveal.enter_sensor(now, &cfg, edge, (30.0, 0.0));
+        reveal.leave(now + Duration::from_millis(100), &cfg);
+        reveal.sensor_motion(now + Duration::from_millis(105), &cfg, edge, (80.0, 0.0));
+        assert!(reveal.deadline().is_none());
+        let reentry = now + Duration::from_millis(110);
+        reveal.enter_sensor(reentry, &cfg, edge, (80.0, 0.0));
+        assert!(!reveal.tick(now + Duration::from_millis(120)));
+        let moved = reentry + Duration::from_millis(60);
+        reveal.sensor_motion(moved, &cfg, edge, (97.5, 0.0));
+        assert_eq!(reveal.deadline(), Some(moved + Duration::from_millis(120)));
+        reveal.dismiss();
+        reveal.sensor_motion(moved, &cfg, edge, (130.0, 0.0));
+        reveal.enter_sensor(moved, &cfg, edge, (160.0, 0.0));
+        assert!(reveal.deadline().is_none());
+    }
+
+    #[test]
+    fn an_explicit_zero_delay_never_waits_for_stillness() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut reveal = EdgeReveal::new(RevealMode::Hover);
+        reveal.enter_sensor(now, &cfg, BarEdge::Left, (1.0, 30.0));
+        reveal.sensor_motion(
+            now + Duration::from_millis(1),
+            &cfg,
+            BarEdge::Left,
+            (0.0, 70.0),
+        );
+        assert_eq!(reveal.deadline(), Some(now));
+        assert!(reveal.tick(now + Duration::from_millis(1)));
+    }
+
+    #[test]
     fn animated_reveal_retains_delays_and_finishes_without_extra_frames() {
         let cfg = EdgeShellConfig::default();
         let now = Instant::now();
         let mut edge = EdgeReveal::new(RevealMode::Hover);
         edge.enter(now, &cfg);
-        let reveal_at = now + Duration::from_millis(80);
+        let reveal_at = now + Duration::from_millis(cfg.reveal_delay_ms);
         edge.enter(now + Duration::from_millis(50), &cfg);
         assert_eq!(edge.deadline(), Some(reveal_at));
-        assert!(!edge.tick_animated(now + Duration::from_millis(79), 160));
+        assert!(!edge.tick_animated(reveal_at - Duration::from_millis(1), 160));
         assert!(!edge.presented());
         assert!(edge.frame_deadline().is_none());
         assert!(edge.tick_animated(reveal_at, 160));
@@ -507,7 +750,8 @@ mod tests {
         edge.tick_animated(midway, 160);
         let offset = edge.offset(BarEdge::Right, placement());
         assert!(offset.0 > 0 && offset.0 < 90);
-        edge.enter(midway, &cfg);
+        edge.enter_sensor(midway, &cfg, BarEdge::Right, (0.0, 10.0));
+        edge.sensor_motion(midway, &cfg, BarEdge::Right, (0.0, 200.0));
         assert_eq!(edge.deadline(), Some(midway));
         assert!(edge.tick_animated(midway, 160));
         assert!(edge.visible());
@@ -661,8 +905,9 @@ mod tests {
             assert!(!edge.visible());
             edge.leave(now, &cfg);
             edge.enter(now, &cfg);
-            assert!(!edge.tick(now + Duration::from_millis(79)));
-            assert!(edge.tick(now + Duration::from_millis(80)));
+            let reveal_at = now + Duration::from_millis(cfg.reveal_delay_ms);
+            assert!(!edge.tick(reveal_at - Duration::from_millis(1)));
+            assert!(edge.tick(reveal_at));
             assert!(other.visible());
         }
         let mut disabled = EdgeReveal::new(RevealMode::Disabled);
@@ -700,7 +945,7 @@ mod tests {
         left.leave(now + Duration::from_millis(20), &cfg);
         assert!(!left.tick(now + Duration::from_secs(1)));
         left.enter(now, &cfg);
-        assert!(left.tick(now + Duration::from_millis(80)));
+        assert!(left.tick(now + Duration::from_millis(cfg.reveal_delay_ms)));
         assert!(left.visible());
         assert!(!right.visible());
         left.leave(now, &cfg);
