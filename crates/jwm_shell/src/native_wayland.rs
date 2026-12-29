@@ -1283,15 +1283,11 @@ impl Host {
             return;
         }
         let hits = &scene.hits;
-        let Some(step) = self.keyboard_focus.as_ref().and_then(|focus| {
-            keyboard_step(
-                hits,
-                focus,
-                key,
-                scene.edge,
-                self.keyboard_modifiers & SHIFT_MASK != 0,
-            )
-        }) else {
+        let Some(step) = self
+            .keyboard_focus
+            .as_ref()
+            .and_then(|focus| keyboard_step(hits, focus, key, scene.edge, self.keyboard_modifiers))
+        else {
             // A disappearing/replaced control must never activate its successor.
             self.leave_keyboard(false);
             return;
@@ -1555,6 +1551,8 @@ enum KeyboardStep {
 }
 
 const SHIFT_MASK: u32 = 1;
+// XKB core Caps Lock and Num Lock never change the panel shortcuts.
+const LOCK_MASKS: u32 = (1 << 1) | (1 << 4);
 
 // Smithay sends Linux input-event-codes.h values (XKB keycode minus 8).
 mod evdev {
@@ -1580,9 +1578,7 @@ fn workspace_key(
     key: u32,
     modifiers: u32,
 ) -> Option<UserAction> {
-    // Ignore Caps Lock and Num Lock. Modified number chords should never
-    // trigger a plain workspace selection, even if the compositor forwards them.
-    const LOCK_MASKS: u32 = (1 << 1) | (1 << 4);
+    // Even Shift + number must not select a workspace.
     if modifiers & !LOCK_MASKS != 0 || !(evdev::KEY_1..=evdev::KEY_9).contains(&key) {
         return None;
     }
@@ -1652,10 +1648,16 @@ fn keyboard_step(
     focus: &Hit,
     key: u32,
     edge: BarEdge,
-    shift: bool,
+    modifiers: u32,
 ) -> Option<KeyboardStep> {
     use evdev::*;
     let current = hits.iter().position(|hit| hit.same_control(focus))?;
+    // An exclusive layer may receive desktop shortcuts. Keep focus in place
+    // and never treat Alt+Tab or Ctrl+Enter as an unmodified panel key.
+    if modifiers & !(LOCK_MASKS | SHIFT_MASK) != 0 {
+        return Some(KeyboardStep::Ignore);
+    }
+    let shift = modifiers & SHIFT_MASK != 0;
     Some(match (key, focus.slider) {
         (HOME, _) => KeyboardStep::Focus(hits.iter().position(|hit| hit.enabled)?),
         (END, _) => KeyboardStep::Focus(hits.iter().rposition(|hit| hit.enabled)?),
@@ -2106,14 +2108,14 @@ mod tests {
         hits[3].slider = Some((false, 120., 32.));
         hits[4].enabled = false;
         let step =
-            |hits: &[Hit], focus: &Hit, key| keyboard_step(hits, focus, key, BarEdge::Right, false);
+            |hits: &[Hit], focus: &Hit, key| keyboard_step(hits, focus, key, BarEdge::Right, 0);
         for (from, to) in [(0, 1), (1, 2), (2, 3), (3, 5), (5, 6), (6, 7), (7, 0)] {
             for key in [15, 108] {
                 assert_eq!(step(&hits, &hits[from], key), Some(KeyboardStep::Focus(to)));
             }
             assert_eq!(step(&hits, &hits[to], 103), Some(KeyboardStep::Focus(from)));
             assert_eq!(
-                keyboard_step(&hits, &hits[to], 15, BarEdge::Right, true),
+                keyboard_step(&hits, &hits[to], 15, BarEdge::Right, SHIFT_MASK),
                 Some(KeyboardStep::Focus(from))
             );
         }
@@ -2166,12 +2168,12 @@ mod tests {
                 (2, TAB, 3),
             ] {
                 assert_eq!(
-                    keyboard_step(&hits, &hits[from], key, edge, false),
+                    keyboard_step(&hits, &hits[from], key, edge, 0),
                     Some(KeyboardStep::Focus(to))
                 );
             }
             assert_eq!(
-                keyboard_step(&hits, &hits[2], RIGHT, edge, false),
+                keyboard_step(&hits, &hits[2], RIGHT, edge, 0),
                 Some(KeyboardStep::Ignore)
             );
         }
@@ -2210,6 +2212,32 @@ mod tests {
     }
 
     #[test]
+    fn desktop_shortcuts_cannot_move_focus_activate_buttons_or_adjust_levels() {
+        use evdev::*;
+        let mut hits = [button(0., Action::Files), button(40., Action::Files)];
+        hits[1].slider = Some((true, 40., 32.));
+        let step = |i: usize, key, modifiers| {
+            keyboard_step(&hits, &hits[i], key, BarEdge::Right, modifiers).unwrap()
+        };
+        for modifier in [4, 8, 64, 128, 4 | SHIFT_MASK | LOCK_MASKS] {
+            for key in [TAB, ENTER, KP_ENTER, SPACE, DOWN, END] {
+                assert_eq!(step(0, key, modifier), KeyboardStep::Ignore);
+            }
+            assert_eq!(step(1, LEFT, modifier), KeyboardStep::Ignore);
+        }
+        assert_eq!(
+            step(0, ENTER, LOCK_MASKS),
+            KeyboardStep::Activate(Action::Files)
+        );
+        let shift = SHIFT_MASK | LOCK_MASKS;
+        assert_eq!(step(1, TAB, shift), KeyboardStep::Focus(0));
+        assert_eq!(
+            step(1, RIGHT, shift),
+            KeyboardStep::Adjust(UserAction::AdjustVolume(1))
+        );
+    }
+
+    #[test]
     fn keyboard_shortcuts_follow_the_visible_dock_and_skip_disabled_endpoints() {
         let mut hits = [
             button(0., Action::MediaPrevious),
@@ -2222,20 +2250,17 @@ mod tests {
         for index in [0, 2, 5] {
             hits[index].enabled = false;
         }
-        let step = |index: usize, key, shift| {
-            keyboard_step(&hits, &hits[index], key, BarEdge::Bottom, shift).unwrap()
+        let step = |index: usize, key| {
+            keyboard_step(&hits, &hits[index], key, BarEdge::Bottom, 0).unwrap()
         };
-        assert_eq!(step(3, 102, false), KeyboardStep::Focus(1)); // Home
-        assert_eq!(step(1, 107, false), KeyboardStep::Focus(4)); // End
-        assert_eq!(step(3, 105, false), KeyboardStep::Focus(1)); // Left
-        assert_eq!(step(1, 106, false), KeyboardStep::Focus(3)); // Right
-        assert_eq!(step(1, 105, false), KeyboardStep::Focus(4));
-        assert_eq!(step(4, 106, false), KeyboardStep::Focus(1));
+        assert_eq!(step(3, 102), KeyboardStep::Focus(1)); // Home
+        assert_eq!(step(1, 107), KeyboardStep::Focus(4)); // End
+        assert_eq!(step(3, 105), KeyboardStep::Focus(1)); // Left
+        assert_eq!(step(1, 106), KeyboardStep::Focus(3)); // Right
+        assert_eq!(step(1, 105), KeyboardStep::Focus(4));
+        assert_eq!(step(4, 106), KeyboardStep::Focus(1));
         for key in [57, 96] {
-            assert_eq!(
-                step(3, key, false),
-                KeyboardStep::Activate(Action::HidePanel)
-            );
+            assert_eq!(step(3, key), KeyboardStep::Activate(Action::HidePanel));
         }
     }
 
@@ -2251,13 +2276,13 @@ mod tests {
         assert!(!old.same_control(renewed));
         for (key, delta) in [(105, -1), (106, 1)] {
             assert_eq!(
-                keyboard_step(&hits, renewed, key, BarEdge::Right, true),
+                keyboard_step(&hits, renewed, key, BarEdge::Right, SHIFT_MASK),
                 Some(KeyboardStep::Adjust(UserAction::AdjustVolume(delta)))
             );
         }
         for key in [57, 96] {
             assert_eq!(
-                keyboard_step(&hits, renewed, key, BarEdge::Right, false),
+                keyboard_step(&hits, renewed, key, BarEdge::Right, 0),
                 Some(KeyboardStep::Ignore)
             );
         }
