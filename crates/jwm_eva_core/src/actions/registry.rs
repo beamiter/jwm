@@ -1138,6 +1138,13 @@ pub fn ipc_catalog() -> Vec<CatalogEntry> {
         ("guarded_execute", "command"),
         // The application switcher is a native navigation control, not an EVA adapter.
         ("application_switcher", "command"),
+        // These commands resolve the active window, neighbor or saved snap
+        // at dispatch time. Eva has no adapter to bind and verify those targets.
+        ("focus_direction", "command"),
+        ("swap_direction", "command"),
+        ("focus_monitor_direction", "command"),
+        ("send_monitor_direction", "command"),
+        ("restore_snap", "command"),
         // Split controls act on a live pair or its saved identities. No voice
         // adapter freezes those targets or verifies their final layout.
         ("snap_pair_detach", "command"),
@@ -1441,6 +1448,11 @@ mod tests {
         let tool = tool_schema().to_string();
         for (name, kind) in [
             ("application_switcher", "command"),
+            ("focus_direction", "command"),
+            ("swap_direction", "command"),
+            ("focus_monitor_direction", "command"),
+            ("send_monitor_direction", "command"),
+            ("restore_snap", "command"),
             ("snap_pair_detach", "command"),
             ("snap_pair_forget", "command"),
             ("snap_pair_load", "command"),
