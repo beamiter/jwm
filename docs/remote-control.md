@@ -71,8 +71,12 @@ jwm-remote connect 127.0.0.1 --viewer-backend wayland-desktop --grab-input --sea
 ```
 
 For a trusted LAN, specify the host's local address with `--listen` and
-`--allow-lan`, and connect to that address. The same flags also work with an
-existing [relay](#internet-relay). The X11 viewer can use this host, and
+`--allow-lan`, and connect to that address. For an existing
+[relay](#internet-relay), keep `host --wayland-desktop --once` and use
+`--relay ID@HOST --relay-key-file PATH` on both sides. Omit the host's
+`--listen` and `--allow-lan` and the viewer's positional address.
+
+The X11 viewer can use this host, and
 the native viewer can connect to either X11 backend. On a compatible JWM
 Wayland desktop, `connect`, `session`, `ssh`, `profile run`, the picker and local
 `doctor` select the native desktop viewer. Elsewhere the default is X11.
@@ -1286,8 +1290,10 @@ jwm-remote doctor
 
 The default preflight prints local protocol versions, build features,
 display configuration and key-file metadata. A missing display or unsafe key
-metadata returns a nonzero exit. For native Wayland, use
-`doctor --viewer-backend wayland` to check the selected socket path. To test the
+metadata returns a nonzero exit. To check a native Wayland socket, use
+`doctor --viewer-backend wayland-desktop` for a desktop viewer or
+`doctor --viewer-backend wayland` for a scoped session. Both accept
+`--viewer-wayland-display SOCKET` to override the local socket. To test the
 local hardware video backends, add `--probe-video`. The probes encode and decode
 synthetic frames and report their actual backends. Session negotiation reports
 the peer's capabilities and the active capture, codec and input paths.
@@ -2747,6 +2753,10 @@ you paste on the other:
   in the URL authority.
 - **Images** — a screenshot, an image copied in a browser or an image
   editor — as PNG, up to 32 MiB. JPEG and BMP offers are converted to PNG.
+  With files and images enabled, the native Wayland clipboard can also read
+  an image offered alongside a single HTTP or HTTPS link when no plain text
+  is offered. It reads the image from the same selection without fetching the
+  URL. An empty or mismatched text offer still prevents this fallback.
 - **Files and folders** copied in a file manager (Nautilus, Thunar, PCManFM,
   Nemo, Caja, Dolphin: anything offering `x-special/gnome-copied-files` or a
   `text/uri-list` of local files). Paste them in the other machine's file

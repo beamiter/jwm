@@ -884,6 +884,11 @@ pub fn image_offer_to_png_within(bytes: &[u8], mime: &str, max_bytes: usize) -> 
     if png.is_empty() || png.len() > max_bytes {
         return None;
     }
+    // Appending the PNG trailer can grow the allocation past the limit.
+    // The remote clipboard mailbox charges retained capacity.
+    if png.capacity() > max_bytes {
+        png.shrink_to_fit();
+    }
     Some(png)
 }
 
@@ -1330,6 +1335,12 @@ mod tests {
         };
         let png = image_offer_to_history_png(&bmp, "image/bmp").expect("bmp→png");
         assert!(png.starts_with(b"\x89PNG"));
+
+        let limit = bmp.len().max(png.len());
+        let bounded = image_offer_to_png_within(&bmp, "image/bmp", limit).unwrap();
+        assert_eq!(bounded, png);
+        assert!(bounded.capacity() <= limit);
+        assert!(image_offer_to_png_within(&bmp, "image/bmp", limit - 1).is_none());
     }
 
     #[test]

@@ -57,6 +57,9 @@ jwm-remote connect 127.0.0.1:48221 \
 ```
 
 可用 `--viewer-backend x11` 或 `--viewer-backend wayland-desktop` 显式选择。
+检查桌面查看器时用 `jwm-remote doctor --viewer-backend wayland-desktop`。
+单窗口授权使用 `--viewer-backend wayland`。两种原生查看器都可用
+`--viewer-wayland-display 名称` 指定本机套接字。
 用 `profile save` 保存连接时也能加这两个参数中的一个，固定本机使用的窗口后端。
 省略时，每次打开都按当前桌面选择。中继备份不携带本机后端偏好。
 单窗口授权、Wayland 套接字和自动重连请求不能存入配置。
@@ -107,9 +110,11 @@ jwm-remote connect 127.0.0.1:48221 \
 修复压缩造成的细节损失。修复针对传输分辨率，不能补回缩小前的空间细节。
 这种桌面模式不能同时启用键鼠、剪贴板或远端窗口尺寸调整。
 
-直连受信任的局域网时，在被控端明确使用本机的局域网地址并加 `--allow-lan`，
-控制端连接该地址。公网使用[私有中继](remote-control.md#internet-relay)。
-桌面密钥和中继访问密钥必须分开。
+直连受信任的局域网时，假设被控端地址为 `192.168.1.50`，把上例中的监听参数
+改为 `--listen 192.168.1.50:48221 --allow-lan`，控制端改连 `192.168.1.50:48221`。
+请替换为实际地址。使用[私有中继](remote-control.md#internet-relay)时，
+两端均加 `--relay ID@HOST --relay-key-file 路径`，去掉被控端的 `--listen`、
+`--allow-lan` 和控制端的直连地址。桌面密钥和中继访问密钥必须分开。
 
 ## 听到被控电脑的声音
 
@@ -199,7 +204,7 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 | 逐屏切换及查看整个桌面 | 被控端加 `--share-all-monitors`。控制端按 **Ctrl+Super+Shift+F12** |
 | 移入接管、移出释放 | 控制端用 `--grab-input --seamless-input=hover`，需要双方键盘映射兼容 |
 | 点击后限制指针在窗口内 | 控制端只用 `--grab-input`，用释放快捷键退出 |
-| 开关同一连接 | 控制端加 `--toggle`。再次执行关闭，加 `--next-source` 切屏。抓取中也可按 **Super+R** 关闭、**Super+Shift+R** 切屏 |
+| 开关同一连接 | 控制端使用 `connect --toggle`。再次执行关闭，加 `--next-source` 切屏。抓取中也可按 **Super+R** 关闭、**Super+Shift+R** 切屏 |
 | 单向接收文本 | 被控端允许剪贴板，控制端用 `--receive-clipboard=text` |
 | 逐步缩小剪贴板权限 | 控制端按 **Ctrl+Super+Alt+F12**，依次停用文件、图片、文本。重新扩大权限需要新会话 |
 
@@ -230,6 +235,9 @@ jwm-remote profile save desk -- ssh user@desktop --wayland-desktop --grab-input
 启用文件共享后，浏览器可能把同一个链接同时放进网址列表和纯文本。原生
 Wayland 剪贴板会把两种格式中一致的单条 HTTP 或 HTTPS 链接作为文字传送。
 只有网址列表、两种内容不一致或列表中混有文件时，不会按链接传送。
+若浏览器同时提供单条网页链接和图片，且没有提供纯文本，在文件和图片共享
+均开启时，JWM 会读取同一选区中的图片，不会联网下载。已有纯文本即使为空
+或与链接不一致，也不会改传图片。
 
 剪贴板文件通过文件管理器复制、粘贴，传输受文件额度和接收端暂存策略约束。
 文件或图片还在传输时发起粘贴，JWM 最多等待 25 秒。若粘贴超时，请等传输完成后再手动粘贴。

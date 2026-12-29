@@ -113,6 +113,16 @@ impl SeamlessInput {
 }
 
 impl ViewerBackend {
+    /// Check the local socket option before either doctor or connect opens a display.
+    pub fn validate_wayland_display(self, display: Option<&str>) -> Result<(), &'static str> {
+        if self == Self::X11 && display.is_some() {
+            return Err(
+                "--viewer-wayland-display requires --viewer-backend wayland-desktop for a desktop or --viewer-backend wayland for a scoped session",
+            );
+        }
+        Ok(())
+    }
+
     /// Keep the native one-shot lease fail-closed at both public-client and
     /// concrete-viewer boundaries. A native viewer must never silently ignore
     /// an X11-only input policy, even when a caller skips client preflight.

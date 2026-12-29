@@ -815,7 +815,7 @@ fn reconnect_with_startup(
         || options.viewer_backend == ViewerBackend::Wayland)
         && attempts != 0
     {
-        return Err(invalid_data("automatic reconnect is unavailable for source resize, scoped input leases or the Wayland viewer").into());
+        return Err(invalid_data("automatic reconnect is unavailable for source resize, scoped input leases or the scoped viewer (--viewer-backend wayland)").into());
     }
     if attempts > 5 {
         return Err(io::Error::new(
@@ -1192,11 +1192,10 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
     {
         return Err(invalid_data("follow-source-size requires a view-only desktop viewer without input, clipboard, source resize or grabs").into());
     }
-    if options.viewer_backend == ViewerBackend::X11 && options.viewer_wayland_display.is_some() {
-        return Err(
-            invalid_data("--viewer-wayland-display requires Wayland viewer backend").into(),
-        );
-    }
+    options
+        .viewer_backend
+        .validate_wayland_display(options.viewer_wayland_display.as_deref())
+        .map_err(invalid_data)?;
     if options.viewer_backend == ViewerBackend::WaylandDesktop
         && (!super::capabilities::NATIVE_WAYLAND
             || options.wayland_keyboard
@@ -13532,6 +13531,18 @@ mod native_viewer_permission_tests {
     #[test]
     fn native_wayland_viewer_permissions_are_checked_before_any_io() {
         let mut options = scoped_options();
+        let mut explicit_socket = options.clone();
+        explicit_socket.viewer_wayland_display = Some("wayland-test".into());
+        assert_eq!(
+            validate_viewer_backend(&explicit_socket).is_ok(),
+            cfg!(feature = "remote-wayland")
+        );
+        explicit_socket.viewer_backend = ViewerBackend::X11;
+        let error = validate_viewer_backend(&explicit_socket)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--viewer-backend wayland-desktop for a desktop"));
+        assert!(error.contains("--viewer-backend wayland for a scoped session"));
         assert_eq!(
             validate_viewer_backend(&options).is_ok(),
             cfg!(feature = "remote-wayland")
@@ -13626,7 +13637,7 @@ mod native_viewer_permission_tests {
             run_client_reconnecting(native_seamless, 1)
                 .unwrap_err()
                 .to_string(),
-            "automatic reconnect is unavailable for source resize, scoped input leases or the Wayland viewer"
+            "automatic reconnect is unavailable for source resize, scoped input leases or the scoped viewer (--viewer-backend wayland)"
         );
         let mut popup = options.clone();
         popup.view_only = false;
@@ -13847,7 +13858,7 @@ mod native_viewer_permission_tests {
             let error = run_client_reconnecting(restricted, 1).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "automatic reconnect is unavailable for source resize, scoped input leases or the Wayland viewer"
+                "automatic reconnect is unavailable for source resize, scoped input leases or the scoped viewer (--viewer-backend wayland)"
             );
         }
         options.viewer_backend = ViewerBackend::X11;

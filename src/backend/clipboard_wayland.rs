@@ -76,6 +76,14 @@ fn capture_type(
             }
         }
     }
+    text_or_image(profile, policy, mimes)
+}
+
+fn text_or_image(
+    profile: CaptureProfile,
+    policy: &RuntimeClipboardPolicy,
+    mimes: &[String],
+) -> Option<(u8, String)> {
     if policy.allows(1)
         && let Some(mime) = preferred_text_mime(mimes)
     {
@@ -87,8 +95,7 @@ fn capture_type(
     None
 }
 
-// A browser can advertise both a URI list and its plain-text URL. Keep the
-// original offer alive only while deciding whether to request that alias.
+// Keep the same browser offer alive until the URI list identifies a web link.
 struct CopyOffer(Offer);
 
 impl Drop for CopyOffer {
@@ -98,8 +105,9 @@ impl Drop for CopyOffer {
 }
 
 enum BrowserLink {
-    Offered(CopyOffer, String),
+    Offered(CopyOffer, u8, String),
     Verify(Vec<u8>),
+    Image,
 }
 
 fn web_link(bytes: &[u8]) -> Option<&str> {
@@ -146,9 +154,17 @@ impl ReadCopy {
         })
     }
 
+    fn permissions(&self) -> u8 {
+        // Both stages require the original file grant and the payload grant.
+        match self.link {
+            Some(BrowserLink::Offered(_, bit, _)) => 4 | bit,
+            Some(_) => 4 | self.bit,
+            None => self.bit,
+        }
+    }
+
     fn allowed(&self, policy: &RuntimeClipboardPolicy) -> bool {
-        // Narrowing files also cancels an alias read that started as a URI list.
-        policy.allows(if self.link.is_some() { 4 | 1 } else { self.bit })
+        policy.allows(self.permissions())
     }
 
     fn finish(mut self) -> Option<CopiedClipboard> {
@@ -467,17 +483,27 @@ impl State {
             if Instant::now() >= copy.deadline || !copy.allowed(&self.policy) {
                 return None;
             }
-            if let Some(BrowserLink::Offered(offer, mime)) = &copy.link
+            if let Some(BrowserLink::Offered(offer, bit, mime)) = &copy.link
                 && web_link(&copy.bytes).is_some()
             {
-                // One same-offer text read, without renewing the deadline.
-                let mut text = ReadCopy::request(&offer.0, 1, mime.clone(), 0).ok()?;
-                text.deadline = copy.deadline;
-                text.link = Some(BrowserLink::Verify(copy.bytes));
-                self.reading = Some(text);
+                // One same-offer read. An advertised text target always wins,
+                // even if its contents fail verification.
+                let mut next =
+                    ReadCopy::request(&offer.0, *bit, mime.clone(), self.profile.image_bytes)
+                        .ok()?;
+                next.deadline = copy.deadline;
+                next.link = Some(if *bit == 2 {
+                    BrowserLink::Image
+                } else {
+                    BrowserLink::Verify(copy.bytes)
+                });
+                self.reading = Some(next);
                 return None;
             }
-            return copy.finish();
+            let permissions = copy.permissions();
+            let result = copy.finish()?;
+            // Decoding a browser image can overlap a policy change.
+            return self.policy.allows(permissions).then_some(result);
         }
         self.reading = Some(copy);
         None
@@ -498,9 +524,9 @@ impl State {
         {
             if bit == 4
                 && copy.mime == URI_LIST_MIME
-                && let Some(text) = preferred_text_mime(mimes)
+                && let Some((bit, mime)) = text_or_image(self.profile, &self.policy, mimes)
             {
-                copy.link = Some(BrowserLink::Offered(offer, text));
+                copy.link = Some(BrowserLink::Offered(offer, bit, mime));
             }
             self.reading = Some(copy);
         }
@@ -870,6 +896,53 @@ mod tests {
         assert_eq!(read("https://example.invalid/other").finish(), None);
         policy.narrow(3).unwrap();
         assert!(!read(link).allowed(&policy));
+    }
+
+    #[test]
+    fn browser_image_is_second_to_text_and_keeps_the_uri_grant() {
+        let profile = CaptureProfile {
+            files: true,
+            ..CaptureProfile::HISTORY
+        };
+        let policy = RuntimeClipboardPolicy::new(7);
+        let mut types = vec![URI_LIST_MIME.into(), "text/html".into(), "image/png".into()];
+        assert_eq!(
+            capture_type(profile, &policy, &types),
+            Some((4, URI_LIST_MIME.into()))
+        );
+        assert_eq!(
+            text_or_image(profile, &policy, &types),
+            Some((2, "image/png".into()))
+        );
+        assert_eq!(
+            text_or_image(
+                CaptureProfile {
+                    images: false,
+                    ..profile
+                },
+                &policy,
+                &types
+            ),
+            None
+        );
+        types.push("text/plain".into());
+        assert_eq!(
+            text_or_image(profile, &policy, &types),
+            Some((1, "text/plain".into()))
+        );
+
+        let image = ReadCopy {
+            link: Some(BrowserLink::Image),
+            bit: 2,
+            mime: "image/png".into(),
+            pipe: pipe2(OFlag::O_CLOEXEC).unwrap().0.into(),
+            limit: profile.image_bytes,
+            bytes: Vec::new(),
+            deadline: Instant::now() + PIPE_TIMEOUT,
+        };
+        assert!(image.allowed(&policy));
+        policy.narrow(3).unwrap();
+        assert!(!image.allowed(&policy));
     }
 
     #[test]

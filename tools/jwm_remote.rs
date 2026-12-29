@@ -2422,14 +2422,11 @@ fn run_doctor(
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
     println!("Session type: {session:?}; selected viewer: {backend}");
 
+    backend
+        .validate_wayland_display(wayland_display.as_deref())
+        .map_err(profile_error)?;
     let display_ok = match backend {
         ViewerBackend::X11 => {
-            if wayland_display.is_some() {
-                return Err(profile_error(
-                    "--viewer-wayland-display requires --viewer-backend wayland",
-                )
-                .into());
-            }
             let display = display
                 .clone()
                 .or_else(|| std::env::var("DISPLAY").ok())
