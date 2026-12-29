@@ -74,6 +74,7 @@ impl EdgeShellConfig {
 struct SensorDwell {
     origin: f64,
     last: f64,
+    remainder: f64,
     steps: i8,
 }
 
@@ -81,13 +82,17 @@ impl SensorDwell {
     fn moving(&mut self, along: f64) -> bool {
         let delta = along - self.last;
         let outside = (along - self.origin).abs() > DWELL_TOLERANCE_PX;
-        // Count physical pixels, ignoring duplicate samples and subpixel noise.
-        if !outside && delta.abs() < 1.0 {
+        let direction = if delta > 0.0 { 1 } else { -1 };
+        let continuing = self.steps.signum() == direction;
+        // Wayland can report fractional pixels. Keep the unused fraction
+        // within a run, but measure reversals from the actual last sample.
+        let travel = delta.abs() + if continuing { self.remainder } else { 0.0 };
+        if !outside && travel < 1.0 {
             return false;
         }
         self.last = along;
-        let direction = if delta > 0.0 { 1 } else { -1 };
-        self.steps = if self.steps.signum() == direction {
+        self.remainder = travel.fract();
+        self.steps = if continuing {
             self.steps.saturating_add(direction)
         } else {
             direction
@@ -235,6 +240,7 @@ impl EdgeReveal {
             let dwell = dwell.get_or_insert(SensorDwell {
                 origin: along,
                 last: along,
+                remainder: 0.0,
                 steps: 0,
             });
             if dwell.moving(along) {
@@ -806,6 +812,61 @@ mod tests {
             );
             assert!(reveal.tick(reveal.deadline().unwrap()));
         }
+    }
+
+    #[test]
+    fn fractional_edge_glides_accumulate_whole_steps_in_both_directions() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let delay = Duration::from_millis(cfg.reveal_delay_ms);
+        for edge in [BarEdge::Left, BarEdge::Right, BarEdge::Bottom] {
+            for dx in [-0.875, 0.875] {
+                let mut reveal = EdgeReveal::new(RevealMode::Hover);
+                let point = |step: u64| {
+                    let along = 300.0 + dx * step as f64;
+                    if edge.is_vertical() {
+                        (1.0, along)
+                    } else {
+                        (along, 1.0)
+                    }
+                };
+                reveal.enter_sensor(now, &cfg, edge, point(0));
+                // Four fractional samples cover 3.5 physical pixels before
+                // the original deadline. Discarding the remainder counts two.
+                for step in 1..=10 {
+                    let at = now + Duration::from_millis(45 * step);
+                    reveal.sensor_motion(at, &cfg, edge, point(step));
+                    assert!(!reveal.tick(at), "{edge:?} {dx} step {step}");
+                }
+                let deadline = now + Duration::from_millis(450) + delay;
+                assert_eq!(reveal.deadline(), Some(deadline));
+                assert!(reveal.tick(deadline));
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_travel_cannot_be_borrowed_across_reversals() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut reveal = EdgeReveal::new(RevealMode::Hover);
+        reveal.enter_sensor(now, &cfg, BarEdge::Left, (0.0, 100.0));
+        // Each >= 1 px reversal breaks the run, despite the overall drift.
+        for (ms, y) in [
+            (40, 101.875),
+            (80, 100.5),
+            (120, 102.75),
+            (160, 101.5),
+            (200, 103.875),
+        ] {
+            reveal.sensor_motion(
+                now + Duration::from_millis(ms),
+                &cfg,
+                BarEdge::Left,
+                (0.0, y),
+            );
+        }
+        assert!(reveal.tick(now + Duration::from_millis(cfg.reveal_delay_ms)));
     }
 
     #[test]
