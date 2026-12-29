@@ -1663,14 +1663,22 @@ impl Jwm {
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
             {
+                use crate::backend::api::ClipboardAction;
+                // Leave room for both JSON keys when the compact picker
+                // also offers several line actions and has no detail pane.
+                let crowded = preview.json.contains(&true)
+                    && preview.actions[1..].iter().any(Option::is_some);
                 parts.hint.clear();
                 for i in 0..5 {
                     let Some(action) = preview.action(i) else { continue };
                     preview.shortcuts[i] = !bound(keys::KEY_F1 + i as u32, Mods::empty());
                     if preview.shortcuts[i] {
-                        parts
-                            .hint
-                            .push_str(&format!("F{} {}   ", i + 1, action.name()));
+                        let label = match action {
+                            ClipboardAction::JoinLines if crowded => "Join",
+                            ClipboardAction::UniqueLines if crowded => "Unique",
+                            _ => action.name(),
+                        };
+                        parts.hint.push_str(&format!("F{} {label}   ", i + 1));
                     }
                 }
                 parts.hint.push_str(&format!(
