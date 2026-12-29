@@ -4,6 +4,7 @@ use crate::editor::Editor;
 use jwm_content_core::{ByteCache, FileVersion};
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -181,13 +182,35 @@ struct SearchResult {
     rows: Vec<PhotoHit>,
 }
 
-fn ui_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+fn ui_name(path: &Path) -> Cow<'_, str> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let has_control = if name.is_ascii() {
+        name.bytes().any(|byte| byte.is_ascii_control())
+    } else {
+        name.chars().any(char::is_control)
+    };
+    if has_control {
+        Cow::Owned(
+            name.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        name
+    }
+}
+
+fn folded_name(title: &str) -> Cow<'_, str> {
+    if title.is_ascii() {
+        if title.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(title.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(title)
+        }
+    } else {
+        // Preserve whole-string Unicode lowercase, including contextual sigma.
+        Cow::Owned(title.to_lowercase())
+    }
 }
 
 fn scan(
@@ -207,7 +230,7 @@ fn scan(
         }
         result.scanned += 1;
         let title = ui_name(path);
-        let name = title.to_lowercase();
+        let name = folded_name(&title);
         let by_name = |term: &Term| {
             matches!(term.field, Field::Any | Field::Name)
                 && !term.value.is_empty()
@@ -230,7 +253,7 @@ fn scan(
                     if result.rows.len() < MAX_ROWS {
                         result.rows.push(PhotoHit {
                             index,
-                            title,
+                            title: title.into_owned(),
                             summary,
                             version,
                         });
@@ -452,6 +475,35 @@ mod tests {
         let mut answer = SearchResult::default();
         scan(paths, cache, &request, |result| answer = result.clone());
         answer
+    }
+
+    #[test]
+    fn filename_projection_preserves_control_replacement_and_unicode_folding() {
+        use std::os::unix::ffi::OsStrExt;
+        for raw in [
+            b"plain-lowercase.png".as_slice(),
+            b"IMG_2026.JPG",
+            b"control\t\n\x7f.png",
+            b"invalid-\xff.png",
+            "花-İ-ΟΣ-K-ß.png".as_bytes(),
+            "a\u{0085}b\u{009f}.png".as_bytes(),
+            b"",
+            b"/",
+        ] {
+            let p = Path::new(std::ffi::OsStr::from_bytes(raw));
+            let expected: String = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let actual = ui_name(p);
+            assert_eq!(actual, expected);
+            assert_eq!(folded_name(&actual), expected.to_lowercase());
+        }
+        assert!(matches!(ui_name(Path::new("plain.png")), Cow::Borrowed(_)));
+        assert!(matches!(folded_name("plain.png"), Cow::Borrowed(_)));
     }
 
     #[test]
