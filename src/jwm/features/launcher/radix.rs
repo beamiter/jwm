@@ -19,7 +19,7 @@ impl Base {
             Self::Binary => "Binary",
             Self::Octal => "Octal",
             Self::Decimal => "Decimal",
-            Self::Hex => "Hexadecimal",
+            Self::Hex => "Hex",
         }
     }
 
@@ -177,7 +177,7 @@ mod tests {
         }
         let (_, details) = parse_for_panel("base: 0xFF to dec");
         let details = details.unwrap();
-        assert_eq!(details.caption, "Hexadecimal → Decimal");
+        assert_eq!(details.caption, "Hex → Decimal");
         assert_eq!(details.lines, ["0xFF", "0o377", "0b11111111"]);
     }
 

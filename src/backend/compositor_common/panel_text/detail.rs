@@ -70,16 +70,40 @@ fn link_excerpt(text: &str, desc: &str, size: f32, width: u32, limit: usize) -> 
 
 // A 64-bit binary literal can exceed a whole row at the user's font
 // size. Keep the copy target intact and split only the drawn digits.
-fn binary_rows(value: &str) -> Option<[&str; 2]> {
+fn binary_rows<'a>(value: &'a str, desc: &str, size: f32, width: u32) -> Option<[&'a str; 2]> {
     let digits = value
         .strip_prefix('-')
         .unwrap_or(value)
         .strip_prefix("0b")?;
-    if digits.len() <= 32 || !digits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+    if digits.len() <= 8
+        || !digits.bytes().all(|b| matches!(b, b'0' | b'1'))
+        || (digits.len() <= 32 && font::measure_ui_text_width(value, desc, size) <= width)
+    {
         return None;
     }
     let (hi, lo) = value.split_at(value.len() - digits.len().div_ceil(8) * 4);
     Some([hi, lo])
+}
+
+// At large font settings the split panel can still be too narrow for
+// 32 digits. Scale the glyph advances, keeping the outer padding fixed.
+fn binary_size<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    desc: &str,
+    size: f32,
+    width: f32,
+) -> f32 {
+    let measured = lines
+        .into_iter()
+        .map(|line| font::measure_ui_text_width(line, desc, size))
+        .max()
+        .unwrap_or_default() as f32;
+    let padding = 2. * panel::TEXT_PAD;
+    if measured <= width || measured <= padding {
+        return size;
+    }
+    let fitted = size * (width - padding).max(0.) / (measured - padding);
+    fitted.floor().max(size.min(12.))
 }
 
 // Both halves share one row texture and therefore a single hit target.
@@ -91,12 +115,20 @@ pub(super) fn compact_binary(
     width: u32,
     pitch: f32,
 ) -> Option<Bitmap> {
-    let rows = binary_rows(value)?;
+    // The compact one-line fallback also draws the calculator's "=  ".
+    let unprefixed = value.strip_prefix('-').unwrap_or(value);
+    let available = if unprefixed.starts_with("0b") && unprefixed.len() <= 34 {
+        width.saturating_sub(font::measure_ui_text_width("=  ", desc, size))
+    } else {
+        width
+    };
+    let rows = binary_rows(value, desc, size, available)?;
     // Rows share one pair of outer text pads. Round down before rasterizing
     // so an odd logical pitch cannot expand the single hit target.
     let half = (pitch * 0.5).floor();
     let natural = font::ui_line_height(desc, size);
-    let px = (size * (half / natural.max(1.)).min(1.)).floor();
+    let max_px = (size * (half / natural.max(1.)).min(1.)).floor();
+    let px = binary_size(rows, desc, max_px, width as f32);
     let text = font::render_ui_rows(
         &rows.join("\n"),
         desc,
@@ -106,7 +138,7 @@ pub(super) fn compact_binary(
         half,
     );
     let height = ((pitch + 2. * panel::TEXT_PAD) * scale).ceil();
-    (text.1 != 0 && text.1 as f32 <= width as f32 * scale && text.2 as f32 <= height)
+    (text.1 != 0 && text.1 as f32 <= (width as f32 * scale).ceil() && text.2 as f32 <= height)
         .then_some(text)
 }
 
@@ -126,25 +158,22 @@ pub(super) fn answer(
     let mut surface = super::surface::Surface::new(w, h, desc, scale)?;
     let width = w - 2. * PAD;
     let large = (size * 2.35).round();
-    let rows = binary_rows(value);
-    let measure = |line| font::measure_ui_text_width(line, desc, large) as f32;
-    let measured = match rows {
-        Some([hi, lo]) => measure(hi).max(measure(lo)),
-        None => measure(value),
-    };
-    let px = if measured > width - 1. {
-        (large * (width - 2.) / measured).floor().max(size)
-    } else {
-        large
-    };
     let label = surface.label("Result", size, width, ui.hint_ink);
-    if let Some(rows) = rows {
+    let available = (width - 1.).max(0.) as u32;
+    if let Some(rows) = binary_rows(value, desc, size, available) {
+        let px = binary_size(rows, desc, large, available as f32);
         surface.centered(label, w * 0.5, h * 0.27);
         for (line, center) in rows.into_iter().zip([0.49, 0.69]) {
             let number = surface.label(line, px, width, ui.panel_title_ink);
             surface.centered(number, w * 0.5, h * center);
         }
     } else {
+        let measured = font::measure_ui_text_width(value, desc, large) as f32;
+        let px = if measured > width - 1. {
+            (large * (width - 2.) / measured).floor().max(size)
+        } else {
+            large
+        };
         let number = surface.label(value, px, width, ui.panel_title_ink);
         surface.centered(label, w * 0.5, h * 0.34);
         surface.centered(number, w * 0.5, h * 0.58);
@@ -467,9 +496,18 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             ];
         }
         // Keep one operation per line, including when numbers are long.
-        let body = font::fit_ui_text_lines(&detail.body, desc, size, inner);
+        let px = if detail
+            .body
+            .lines()
+            .any(|line| line.strip_prefix('-').unwrap_or(line).starts_with("0b"))
+        {
+            binary_size(detail.body.lines(), desc, size, inner as f32)
+        } else {
+            size
+        };
+        let body = font::fit_ui_text_lines(&detail.body, desc, px, inner);
         let pitch = (size * 1.8).round().max(font::ui_line_height(desc, size));
-        let body = font::render_ui_rows(&body, desc, size, scale, ui.item_ink, pitch);
+        let body = font::render_ui_rows(&body, desc, px, scale, ui.item_ink, pitch);
         return [
             category,
             caption,
@@ -778,13 +816,42 @@ mod tests {
     fn long_binary_rows_show_every_digit_and_keep_the_sign_with_the_prefix() {
         for bits in 33..=64 {
             let literal = format!("-0b{}", "1".repeat(bits));
-            let [hi, lo] = binary_rows(&literal).unwrap();
+            let [hi, lo] = binary_rows(&literal, "Sans 12", 16., 420).unwrap();
             assert!(hi.starts_with("-0b") && hi.len() <= 35);
             assert!(lo.len() <= 32 && lo.len().is_multiple_of(4));
             assert_eq!(format!("{hi}{lo}"), literal);
         }
-        assert!(binary_rows("0b1010").is_none());
-        assert!(binary_rows("0b111111111111111111111111111111111111x").is_none());
+        assert!(binary_rows("0b1010", "Sans 12", 16., 420).is_none());
+        assert!(
+            binary_rows(
+                "0b111111111111111111111111111111111111x",
+                "Sans 12",
+                16.,
+                420
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn binary_result_fits_the_actual_width_on_either_side_of_the_pane_breakpoint() {
+        let desc = "DejaVu Sans 18";
+        if !font::ui_glyphs_available_for_test(desc, "0b-1") {
+            return;
+        }
+        for bits in [32, 33, 64] {
+            let value = format!("-0b{}", "1".repeat(bits));
+            let width = 296;
+            let rows = binary_rows(&value, desc, 28., width).unwrap();
+            let px = binary_size(rows, desc, 66., width as f32);
+            for row in rows {
+                assert_eq!(font::fit_ui_text(row, desc, px, width), row);
+            }
+            for scale in [1., 1.25, 1.5, 2.] {
+                let (_, w, _) = compact_binary(&value, desc, 28., scale, width, 48.).unwrap();
+                assert!(w as f32 <= (width as f32 * scale).ceil());
+            }
+        }
     }
 
     #[test]
