@@ -892,12 +892,15 @@ impl ClipboardControl {
     }
 
     pub(super) fn send_drop(&self, paths: Vec<PathBuf>, destination: Destination) -> bool {
-        self.drag_active()
-            && !paths.is_empty()
-            && self
-                .commands
-                .send(Command::Drag(CopiedClipboard::Files(paths), destination))
-                .is_ok()
+        if !self.drag_active() || paths.is_empty() {
+            return false;
+        }
+        let copy = CopiedClipboard::Files(paths);
+        if copy.retained_bytes().is_none() {
+            // A refused drop did not change the clipboard or supersede a copy.
+            return false;
+        }
+        self.commands.send(Command::Drag(copy, destination)).is_ok()
     }
 
     #[cfg(feature = "remote-wayland")]
@@ -1781,7 +1784,7 @@ impl<T: ClipboardTarget> Worker<T> {
             || match &copied {
                 CopiedClipboard::Text(_) => self.policy.content() & 1 == 0,
                 CopiedClipboard::Png(_) => !self.options.images || self.policy.content() & 2 == 0,
-                CopiedClipboard::Files(_) => {
+                CopiedClipboard::Files(_) | CopiedClipboard::FilesTooLarge => {
                     !self.options.files
                         || self.options.file_limit == 0
                         || self.policy.content() & 4 == 0
@@ -1836,6 +1839,9 @@ impl<T: ClipboardTarget> Worker<T> {
                 self.start_sending(TransferKind::Image, Source::Image(png), length, 0, 1);
             }
             CopiedClipboard::Files(paths) => self.share_files(&paths, destination),
+            CopiedClipboard::FilesTooLarge => {
+                self.show_outcome("copy not shared: too large".into())
+            }
         }
     }
 
@@ -2805,6 +2811,67 @@ mod tests {
     fn policy_worker(options: SyncOptions) -> (Worker<Recorder>, mpsc::Receiver<RemoteServe>) {
         let (served, received) = mpsc::channel();
         (worker_for_target(Recorder(served), options), received)
+    }
+
+    #[test]
+    fn rejected_file_drop_preserves_queued_clipboard_copies() {
+        let control = ClipboardControl::for_test(7);
+        control.enable_drag(DragSession::viewer(None));
+        assert!(control.drag_active());
+        let queue = &control.commands;
+        queue
+            .send(Command::Local(CopiedClipboard::Text("local".into())))
+            .unwrap();
+        queue.send(Command::PeerText("peer".into())).unwrap();
+        let paths = (0..1750)
+            .map(|i| {
+                format!("/work/print/annual-report-2026/page-{i:05}-photographs-and-comments.jpg")
+                    .into()
+            })
+            .collect();
+        let site = Destination::Host {
+            x: 1,
+            y: 2,
+            geometry: 3,
+        };
+        assert!(!control.send_drop(paths, site));
+        assert!(
+            matches!(queue.try_recv(), Ok(Command::Local(CopiedClipboard::Text(s))) if s == "local")
+        );
+        assert!(matches!(queue.try_recv(), Ok(Command::PeerText(s)) if s == "peer"));
+        assert!(matches!(queue.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(control.send_drop(vec!["/work/next".into()], site));
+    }
+
+    #[test]
+    fn rejected_file_selection_refuses_the_previous_transfer_and_keeps_text_working() {
+        let (mut worker, served) = policy_worker(options(1024));
+        worker.on_peer(TransferOp::Begin {
+            id: 1,
+            kind: TransferKind::Image,
+            length: 32,
+            entries: 0,
+            items: 1,
+        });
+        let RemoteServe::Announce { token, .. } = served.try_recv().unwrap() else {
+            panic!("the image should be pending");
+        };
+        worker.share_local(CopiedClipboard::FilesTooLarge);
+        assert!(matches!(
+            served.try_recv().unwrap(),
+            RemoteServe::Abandon { token: old } if old == token
+        ));
+        assert!(worker.pending_token.is_none() && worker.receiving.is_none());
+        assert_eq!(
+            worker.status.line.lock().unwrap().as_deref(),
+            Some("copy not shared: too large")
+        );
+        assert!(!worker.out.closed());
+        worker.share_local(CopiedClipboard::Text("next".into()));
+        assert_eq!(
+            worker.status.line.lock().unwrap().as_deref(),
+            Some("text queued to send")
+        );
     }
 
     #[test]

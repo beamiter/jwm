@@ -7,7 +7,7 @@ use super::{
 };
 use crate::remote::{
     client::ClientOptions,
-    display_menu::{Action as MenuAction, DisplayMenu, Input as MenuInput},
+    display_menu::{Action as MenuAction, DisplayMenu, HeldArrow, Input as MenuInput},
     source_session::SourceId,
     viewer_backend::{
         CLICK_EDGE_MARGIN, SeamlessInput, local_retry_intent_allows, retain_click_at_edge,
@@ -246,12 +246,14 @@ pub(super) struct Desktop {
     activation: Option<Activation>,
     pending_activation: Option<ActivationToken>,
     local_map: Option<NativeKeymap>,
+    repeat_timing: Option<(Duration, Duration)>,
     negotiated: Option<KeymapTable>,
     // Activation is driven by focus on our own surface. Entry never
     // replays any keys the user already held over another application.
     focused: bool,
     keys_on_enter: HashSet<u8>,
     local_keys: HashSet<u8>,
+    drop_chord_held: bool,
     local_buttons: HashSet<u8>,
     keys: HashSet<u8>,
     buttons: HashSet<u8>,
@@ -403,6 +405,7 @@ impl Desktop {
         self.release_control(false);
         self.grab.paused = true;
         self.local_keys.clear();
+        self.drop_chord_held = false;
         self.keys_on_enter.clear();
     }
 
@@ -536,6 +539,7 @@ impl Desktop {
         self.ungrab(false);
         self.focused = false;
         self.local_keys.clear();
+        self.drop_chord_held = false;
         self.local_buttons.clear();
         self.keys_on_enter.clear();
         self.position = None;
@@ -630,7 +634,10 @@ impl Desktop {
     pub(super) fn event_deadline(&self) -> Option<Instant> {
         self.menu
             .as_ref()
-            .and_then(|menu| menu.hide_at)
+            .and_then(|menu| {
+                menu.hide_at
+                    .or_else(|| menu.held_arrow.as_ref().map(|key| key.next))
+            })
             .into_iter()
             .chain(self.grab.edge_deadline)
             .chain(self.file_drop.as_ref().and_then(|target| target.deadline()))
@@ -697,13 +704,20 @@ impl Desktop {
         }
     }
 
-    fn hide_menu(&mut self) {
-        if let Some(menu) = self.menu.as_mut() {
-            if menu.owns_pointer() {
-                self.axes = Scroll::default();
-            }
-            menu.hide();
+    // A relayout or popup dismissal can return the pointer to the remote
+    // image without an input edge. Keep partial steps with their owner.
+    pub(super) fn with_menu<T>(&mut self, change: impl FnOnce(&mut DisplayMenu) -> T) -> Option<T> {
+        let menu = self.menu.as_mut()?;
+        let owned = menu.owns_pointer();
+        let result = change(menu);
+        if owned != menu.owns_pointer() {
+            self.axes = Scroll::default();
         }
+        Some(result)
+    }
+
+    pub(super) fn hide_menu(&mut self) {
+        self.with_menu(DisplayMenu::hide);
     }
 
     fn menu_pointer(&self) -> bool {
@@ -725,18 +739,13 @@ impl Desktop {
     // Keep UI presses on this side of the connection. A display choice
     // enters the existing selection path only after releasing held input.
     fn menu_input(&mut self, input: MenuInput) -> bool {
-        let Some(menu) = self.menu.as_mut() else {
-            return false;
-        };
         if self.presented.is_none() {
             return false;
         }
-        let owned_pointer = menu.owns_pointer();
-        let action = menu.event(input, !self.buttons.is_empty());
-        if owned_pointer != menu.owns_pointer() {
-            // Keep fractional steps local to the control that observed them.
-            self.axes = Scroll::default();
-        }
+        let dragging = !self.buttons.is_empty();
+        let Some(action) = self.with_menu(|menu| menu.event(input, dragging)) else {
+            return false;
+        };
         match action {
             MenuAction::Pass => return false,
             MenuAction::Consume => {}
@@ -944,6 +953,7 @@ impl Desktop {
     }
 
     fn finish_outside_drop(&mut self, token: u32) {
+        self.drop_chord_held |= !self.keys.is_empty();
         self.push(ViewerEvent::DropOutside { token });
         if self.grab.seamless.is_some() {
             self.grab.release();
@@ -1059,6 +1069,9 @@ impl Desktop {
             (true, false) if self.cycle => self.cycle_source(),
             (false, true) if self.clipboard => {
                 self.user_restricted_clipboard = true;
+                // The first restriction removes files in both directions.
+                // Stop local reads before the client takes this batch.
+                self.disable_forward_drop();
                 self.hide_menu();
                 self.invalidate_events();
                 self.release();
@@ -1073,13 +1086,48 @@ impl Desktop {
         true
     }
 
+    fn cancel_menu_repeat(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            menu.cancel_repeat();
+        }
+    }
+
+    fn repeat_info(&mut self, rate: i32, delay: i32) {
+        self.cancel_menu_repeat();
+        self.repeat_timing = crate::remote::wayland_canvas::repeat_timing(rate, delay);
+    }
+
+    /// Poll real key and focus edges first. Even after a delayed redraw,
+    /// advance at most one local row and never synthesize a remote key.
+    pub(super) fn repeat_menu_arrow(&mut self, now: Instant, closed: bool) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        let Some(key) = menu.held_arrow.as_mut() else {
+            return;
+        };
+        if closed || self.closing || !self.focused || !self.admitted || self.presented.is_none() {
+            menu.cancel_repeat();
+        } else if now >= key.next {
+            key.next = now + key.interval;
+            let symbol = key.symbol;
+            self.menu_input(MenuInput::Key(symbol, true));
+        }
+    }
+
     fn key(&mut self, code: u8, pressed: bool) {
+        if let Some(menu) = &mut self.menu
+            && (pressed || menu.held_arrow.as_ref().is_some_and(|key| key.code == code))
+        {
+            menu.cancel_repeat();
+        }
         if !self.focused || code < 9 {
             return;
         }
         if !pressed {
             self.keys_on_enter.remove(&code);
             self.local_keys.remove(&code);
+            self.drop_chord_held &= !self.local_keys.is_empty();
             if self.keys.remove(&code) {
                 self.push(ViewerEvent::Key {
                     keycode: code,
@@ -1094,13 +1142,28 @@ impl Desktop {
         {
             return;
         }
-        if self.menu.as_ref().is_some_and(DisplayMenu::is_open) {
+        if let Some(menu) = self.menu.as_mut().filter(|m| m.is_open()) {
+            use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Up};
             let symbol = self
                 .local_map
                 .as_ref()
                 .and_then(|map| map.symbols.get(usize::from(code - 8) * 4))
                 .copied()
                 .unwrap_or_default();
+            if [KEY_Up, KEY_Down].contains(&symbol)
+                && let Some((delay, interval)) = self.repeat_timing
+                && self
+                    .local_map
+                    .as_ref()
+                    .is_some_and(|m| m.repeatable[usize::from(code)])
+            {
+                menu.held_arrow = Some(HeldArrow {
+                    code,
+                    symbol,
+                    next: Instant::now() + delay,
+                    interval,
+                });
+            }
             self.menu_input(MenuInput::Key(symbol, true));
             return;
         }
@@ -1113,6 +1176,22 @@ impl Desktop {
                 .is_some_and(|map| map.forwards_key(code))
         {
             return;
+        }
+        if self.drop_chord_held && self.keys.is_empty() {
+            // A release during the drop must not turn Ctrl+C into a bare C.
+            // The new press is already in local_keys. Earlier ordinary keys
+            // may overlap it without changing its meaning.
+            let Some(map) = &self.local_map else {
+                return;
+            };
+            if map
+                .modifiers
+                .iter()
+                .any(|key| *key != code && self.local_keys.contains(key))
+            {
+                return;
+            }
+            self.drop_chord_held = false;
         }
         if self.buttons.is_empty() {
             // A fresh chord cannot inherit a previous outside release.
@@ -1147,10 +1226,12 @@ impl Desktop {
             // focus change or presentation invalidation in the same batch.
             self.push(ViewerEvent::Pointer { x, y });
         }
+        self.poll_reverse_drop(closed);
         std::mem::take(&mut self.events)
     }
 
     pub(super) fn disconnected(&mut self) {
+        self.cancel_menu_repeat();
         self.ungrab(false);
         self.failure = Some("Wayland desktop seat changed. Reconnect to use the current seat.");
     }
@@ -1212,6 +1293,7 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
                 fd,
                 size,
             } => {
+                d.cancel_menu_repeat();
                 let Ok(map) = read_keymap(fd, size).and_then(|b| KeymapTable::native(&b)) else {
                     d.disconnected();
                     return;
@@ -1230,7 +1312,9 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
                 d.local_map = Some(map);
             }
             kb::Event::Keymap { .. } => d.disconnected(),
+            kb::Event::RepeatInfo { rate, delay } => d.repeat_info(rate, delay),
             kb::Event::Enter { surface, keys, .. } if d.surface.as_ref() == Some(&surface) => {
+                d.cancel_menu_repeat();
                 d.focused = true;
                 d.background = None;
                 d.keys_on_enter = keys
@@ -1258,6 +1342,8 @@ impl Dispatch<kb::WlKeyboard, Device> for State {
                 {
                     d.key(code, edge == kb::KeyState::Pressed);
                     s.closed |= d.closing;
+                } else if edge == kb::KeyState::Pressed {
+                    d.cancel_menu_repeat();
                 }
             }
             _ => {}
@@ -2543,6 +2629,66 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_menu_relayout_keeps_fractional_scroll_with_its_owner() {
+        use crate::remote::canvas::PaintScale;
+
+        let half = |d: &mut Desktop, time| {
+            d.axes.observe(ptr::Event::Axis {
+                axis: WEnum::Value(ptr::Axis::VerticalScroll),
+                value: 7.5,
+                time,
+            });
+            d.scroll();
+        };
+        for local in [false, true] {
+            for change in 0..4 {
+                let mut d = open_arrow_menu();
+                d.pointer_enabled = true;
+                d.position = Some((320., 120.));
+                if !local {
+                    d.hide_menu();
+                }
+                half(&mut d, 10);
+                assert!(d.events(false).is_empty());
+                match change {
+                    0 => {
+                        d.with_menu(|m| m.set_scale((640, 360), PaintScale::from_120ths(150)));
+                    }
+                    1 => {
+                        d.with_menu(|m| m.resize((480, 320)));
+                    }
+                    2 => {
+                        let mut catalog = crate::remote::display_menu::tests::catalog();
+                        catalog.entries.reverse();
+                        d.with_menu(|m| m.update(&catalog, (640, 360)));
+                    }
+                    _ => d.hide_menu(),
+                }
+                assert!(!d.menu_pointer());
+                half(&mut d, 30);
+                if local {
+                    assert!(d.events(false).is_empty());
+                    half(&mut d, 50);
+                }
+                assert_eq!(
+                    d.events(false),
+                    [
+                        ViewerEvent::Pointer { x: 320, y: 120 },
+                        ViewerEvent::Button {
+                            button: 5,
+                            pressed: true
+                        },
+                        ViewerEvent::Button {
+                            button: 5,
+                            pressed: false
+                        },
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_desktop_scroll_reversal_delivers_the_first_opposite_notch() {
         let mut d = Desktop {
             pointer_enabled: true,
@@ -2763,6 +2909,130 @@ mod tests {
         }
     }
 
+    fn open_arrow_menu() -> Desktop {
+        use xkbcommon::xkb::keysyms::{
+            KEY_Alt_L, KEY_Down, KEY_End, KEY_Escape, KEY_Return, KEY_Shift_L, KEY_Up,
+        };
+        let size = (640, 360);
+        let catalog = crate::remote::display_menu::tests::catalog();
+        let mut menu = DisplayMenu::new(&catalog, size);
+        menu.update(&catalog, size);
+        let mut symbols = vec![0; 248 * 4];
+        for (code, key) in [
+            (9, KEY_Escape),
+            (36, KEY_Return),
+            (50, KEY_Shift_L),
+            (64, KEY_Alt_L),
+            (88, KEY_Down),
+            (111, KEY_Up),
+            (115, KEY_End),
+            (116, KEY_Down),
+        ] {
+            symbols[(code - 8) * 4] = key;
+        }
+        let mut d = Desktop {
+            focused: true,
+            admitted: true,
+            cycle: true,
+            presented: Some(Mapping {
+                viewport: size,
+                ..presented()
+            }),
+            local_map: Some(NativeKeymap {
+                table: KeymapTable::empty(),
+                symbols,
+                modifiers: vec![50, 0, 0, 64, 0, 0, 0, 0],
+                repeatable: [true; 256],
+            }),
+            menu: Some(menu),
+            ..Default::default()
+        };
+        d.repeat_info(25, 200);
+        assert!(d.menu_input(MenuInput::Press(1, 320, 12)));
+        assert!(d.menu_input(MenuInput::Release(1, 320, 12)));
+        d
+    }
+
+    #[test]
+    fn native_desktop_menu_arrows_repeat_locally_without_catching_up() {
+        for (code, expected) in [(116, SourceId(57)), (111, SourceId(29))] {
+            let mut d = open_arrow_menu();
+            d.key(code, true);
+            let due = d.event_deadline().unwrap();
+            d.repeat_menu_arrow(due - Duration::from_millis(1), false);
+            assert_eq!(d.event_deadline(), Some(due));
+            let late = due + Duration::from_secs(3);
+            d.repeat_menu_arrow(late, false);
+            d.repeat_menu_arrow(late, false);
+            assert_eq!(d.event_deadline(), Some(late + Duration::from_millis(40)));
+            d.key(code, false);
+            assert!(d.event_deadline().is_none());
+            assert!(d.events(false).is_empty());
+            d.key(36, true);
+            assert_eq!(d.choice, Some(expected));
+            assert_eq!(d.events(false), [ViewerEvent::CycleSource]);
+        }
+    }
+
+    #[test]
+    fn native_desktop_menu_repeat_follows_the_latest_arrow() {
+        // Up, Shift, Alt or another physical key mapped to Down.
+        for (old, choice) in [
+            (111, Some(SourceId(29))),
+            (50, Some(SourceId(57))),
+            (64, Some(SourceId(57))),
+            (88, None),
+        ] {
+            let mut d = open_arrow_menu();
+            d.key(old, true);
+            d.key(116, true);
+            let due = d.event_deadline().unwrap();
+            d.key(old, false);
+            assert_eq!(d.event_deadline(), Some(due));
+            d.repeat_menu_arrow(due, false);
+            d.key(116, false);
+            assert!(d.event_deadline().is_none());
+            assert!(d.events(false).is_empty());
+            d.key(36, true);
+            assert_eq!(d.choice, choice);
+        }
+    }
+
+    #[test]
+    fn native_desktop_menu_repeat_stops_at_local_boundaries() {
+        for (rate, delay) in [(0, 200), (-1, 200), (25, -1)] {
+            let mut d = open_arrow_menu();
+            d.repeat_info(rate, delay);
+            d.key(116, true);
+            assert!(d.event_deadline().is_none());
+        }
+        let mut d = open_arrow_menu();
+        d.local_map.as_mut().unwrap().repeatable[116] = false;
+        d.key(116, true);
+        assert!(d.event_deadline().is_none());
+        for edge in 0..10 {
+            let mut d = open_arrow_menu();
+            d.key(116, true);
+            let due = d.event_deadline().unwrap();
+            match edge {
+                0 => d.key(116, false),
+                1 => d.key(115, true),
+                2 => d.key(9, true),
+                3 => d.keyboard_leave(),
+                4 => d.invalidate(),
+                5 => d.repeat_info(15, 400),
+                6 => d.freeze(),
+                7 => d.menu.as_mut().unwrap().resize((320, 120)),
+                8 => d.disconnected(),
+                _ => d.repeat_menu_arrow(due, true),
+            }
+            assert!(d.event_deadline().is_none(), "case {edge}");
+            d.repeat_menu_arrow(due, false);
+            assert!(d.events(false).is_empty());
+            assert!(d.choice.is_none());
+        }
+    }
+
     #[test]
     fn native_desktop_dismissing_display_menu_requires_a_new_hover_entry() {
         use xkbcommon::xkb::keysyms::{KEY_Escape, KEY_Return};
@@ -2929,6 +3199,7 @@ mod tests {
                 modifiers[row] = 108;
                 d.local_map = Some(NativeKeymap {
                     table: KeymapTable::empty(),
+                    repeatable: [false; 256],
                     symbols,
                     modifiers,
                 });
@@ -3063,6 +3334,57 @@ mod tests {
         d.key(54, true);
         assert!(!d.pending());
         d.key(54, false);
+
+        // A pending outside release lost its watch before the next poll.
+        // The physical Ctrl still selects local actions until it comes up.
+        d.grab = Grab::default();
+        d.pointer_enabled = true;
+        d.clipboard = true;
+        d.key(37, true);
+        d.events(false);
+        d.finish_outside_drop(1);
+        d.disable_reverse_drop();
+        assert_eq!(d.events(false), [ViewerEvent::ReleaseAll]);
+        d.key(54, true);
+        d.key(54, false);
+        assert!(!d.pending());
+        for code in [133, 64, 96] {
+            d.key(code, true);
+        }
+        assert_eq!(d.events(false), [ViewerEvent::NarrowClipboard]);
+        for code in [96, 64, 133] {
+            d.key(code, false);
+        }
+        // Shift and C went down while the physical Ctrl was still held.
+        // Suppress bare A until Shift is up, then allow S across C and A.
+        d.key(50, true);
+        d.key(54, true);
+        d.key(37, false);
+        d.key(38, true);
+        assert!(!d.pending());
+        d.key(50, false);
+        d.key(39, true);
+        for code in [54, 38, 39] {
+            d.key(code, false);
+        }
+        assert_eq!(
+            d.events(false),
+            [true, false].map(|pressed| ViewerEvent::Key {
+                keycode: 39,
+                pressed,
+            })
+        );
+
+        // An ordinary key held across a drop cannot change the next press.
+        d.key(25, true);
+        d.finish_outside_drop(2);
+        d.release_drop_keys();
+        d.events(false);
+        d.key(54, true);
+        assert!(d.keys.contains(&54));
+        d.key(25, false);
+        d.key(54, false);
+        d.events(false);
         d.begin_cleanup();
         assert!(!d.retry_allowed(true, false));
 

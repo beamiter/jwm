@@ -378,8 +378,59 @@ impl Desktop {
         self.file_drop = None;
     }
 
+    pub(super) fn poll_reverse_drop(&mut self, closed: bool) {
+        // A frame ACK can defer input. Check the watch as we take the
+        // batch, including a local restriction the worker has yet to apply.
+        if self
+            .reverse_drop
+            .as_ref()
+            .is_some_and(|r| closed || self.user_restricted_clipboard || !r.control.drag_active())
+        {
+            self.disable_reverse_drop();
+        }
+    }
+
     pub(in crate::remote::wayland_viewer) fn disable_reverse_drop(&mut self) {
+        use super::ViewerEvent::{Button, DropOutside, Key, Pointer};
         self.reverse_drop = None;
+        // A frame ACK may have kept both edges local. Omit each matching
+        // pair without turning a cancelled drop into a remote click.
+        let mut kept = Vec::with_capacity(self.events.len());
+        let mut held = Some(self.keys.len() + self.buttons.len());
+        let mut clean = 0;
+        let mut unmatched = None;
+        for event in self.events.drain(..).rev() {
+            match event {
+                DropOutside { .. } => {
+                    unmatched = Some(clean);
+                    continue;
+                }
+                Button {
+                    button: 1,
+                    pressed: true,
+                } if unmatched.take().is_some() => continue,
+                Key { pressed, .. } | Button { pressed, .. } => {
+                    held = held.and_then(|n| n.checked_add_signed(if pressed { -1 } else { 1 }));
+                }
+                Pointer { .. } => {}
+                _ => held = None,
+            }
+            kept.push(event);
+            if held == Some(0) {
+                clean = kept.len();
+            }
+        }
+        if let Some(fresh) = unmatched {
+            // A previous poll took this press. Fence it, keeping only
+            // gestures that started after all earlier holds had ended.
+            self.events.extend(kept.drain(fresh..).rev());
+            self.invalidate_events();
+            self.queue_release_all();
+            if fresh == 0 {
+                self.release();
+            }
+        }
+        self.events.extend(kept.into_iter().rev());
     }
 
     pub(super) fn disable_file_drop(&mut self) {
@@ -388,13 +439,6 @@ impl Desktop {
     }
 
     pub(in crate::remote::wayland_viewer) fn poll_file_drop(&mut self, now: Instant, closed: bool) {
-        if self
-            .reverse_drop
-            .as_ref()
-            .is_some_and(|r| closed || !r.control.drag_active())
-        {
-            self.disable_reverse_drop();
-        }
         let allowed = self.allows_drop();
         if let Some(target) = &mut self.file_drop {
             if closed || !target.control.drag_active() {
@@ -654,6 +698,9 @@ mod tests {
             Joined,
             Polled,
             Restricted,
+            NotSent,
+            NarrowFirst,
+            NextPress,
             Blur,
         }
         use Step::*;
@@ -664,7 +711,15 @@ mod tests {
         let qh = conn.new_event_queue::<State>().handle();
         let registry = conn.display().get_registry(&qh, ());
         let pointer = ptr::WlPointer::inert(conn.backend().downgrade());
-        for step in [Joined, Polled, Restricted, Blur] {
+        for step in [
+            Joined,
+            Polled,
+            Restricted,
+            NotSent,
+            NarrowFirst,
+            NextPress,
+            Blur,
+        ] {
             let control = ClipboardControl::for_test(7);
             control.enable_drag(Session::native_viewer(true));
             let surface = WlSurface::inert(conn.backend().downgrade());
@@ -679,6 +734,7 @@ mod tests {
                 position: Some((80., 60.)),
                 negotiated: Some(KeymapTable::empty()),
                 keys: [37].into(),
+                local_keys: [37].into(),
                 reverse_drop: Some(Box::new(Reverse {
                     desktop: registry.bind(1, 3, &qh, ()),
                     control: control.clone(),
@@ -687,8 +743,14 @@ mod tests {
                 })),
                 ..Default::default()
             }));
+            if matches!(step, NarrowFirst) {
+                d.user_restricted_clipboard = true;
+                d.push(NarrowClipboard);
+            }
             d.button(1, true, &qh, &conn, 1);
-            d.events(false);
+            if !matches!(step, NotSent | NarrowFirst) {
+                d.events(false);
+            }
             d.motion(160., 60., &qh);
             d.button(1, false, &qh, &conn, 2);
             assert!(d.keys.contains(&37) && d.leaving_after_drop());
@@ -702,6 +764,39 @@ mod tests {
                     continue;
                 }
                 Restricted => control.policy().narrow(3).unwrap(),
+                NotSent => {
+                    d.disable_reverse_drop();
+                    assert!(matches!(d.events(false).as_slice(), [Pointer { .. }]));
+                    assert!(d.keys.contains(&37));
+                    continue;
+                }
+                NarrowFirst => {
+                    assert!(control.drag_active());
+                    assert!(matches!(
+                        d.events(false).as_slice(),
+                        [NarrowClipboard, Pointer { .. }]
+                    ));
+                    continue;
+                }
+                NextPress => {
+                    d.disable_reverse_drop();
+                    d.key(37, false);
+                    d.motion(80., 60., &qh);
+                    d.button(1, true, &qh, &conn, 4);
+                    assert!(matches!(
+                        d.events(false).as_slice(),
+                        [
+                            ReleaseAll,
+                            Pointer { .. },
+                            Button {
+                                button: 1,
+                                pressed: true
+                            }
+                        ]
+                    ));
+                    assert!(d.buttons.contains(&1));
+                    continue;
+                }
             }
             let leave = ptr::Event::Leave { serial: 3, surface };
             <State as Dispatch<_, _>>::event(&mut state, &pointer, leave, &Input, &conn, &qh);
@@ -709,10 +804,10 @@ mod tests {
             assert!(d.keys.is_empty() && !d.leaving_after_drop());
             d.key(37, false);
             events.extend(d.events(false));
-            assert!(matches!(events.first(), Some(DropOutside { token }) if *token != 0));
             if matches!(step, Restricted) {
-                assert_eq!(events[1..], [ReleaseAll]);
+                assert_eq!(events, [ReleaseAll]);
             } else {
+                assert!(matches!(events.first(), Some(DropOutside { token }) if *token != 0));
                 assert!(matches!(
                     events[1..],
                     [Key {

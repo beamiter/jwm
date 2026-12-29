@@ -939,6 +939,21 @@ pub(crate) const MAX_FILE_LIST_ITEMS: usize = 4096;
 /// owner usually offers, so a copied web link still arrives as text.
 #[cfg(feature = "remote-x11")]
 pub(crate) fn parse_file_list(mime: &str, bytes: &[u8]) -> Option<Vec<std::path::PathBuf>> {
+    match parse_file_selection(mime, bytes)? {
+        FileSelection::Paths(paths) => Some(paths),
+        FileSelection::TooMany => None,
+    }
+}
+
+#[cfg(feature = "remote-x11")]
+pub(crate) enum FileSelection {
+    Paths(Vec<std::path::PathBuf>),
+    TooMany,
+}
+
+/// A list over quota must not fall through to another target such as plain text.
+#[cfg(feature = "remote-x11")]
+pub(crate) fn parse_file_selection(mime: &str, bytes: &[u8]) -> Option<FileSelection> {
     use std::os::unix::ffi::OsStringExt as _;
     let text = std::str::from_utf8(bytes).ok()?.trim_end_matches('\0');
     let mut lines = text.split('\n').map(|line| line.trim_end_matches('\r'));
@@ -959,12 +974,12 @@ pub(crate) fn parse_file_list(mime: &str, bytes: &[u8]) -> Option<Vec<std::path:
             continue;
         }
         if paths.len() == MAX_FILE_LIST_ITEMS {
-            return None;
+            return Some(FileSelection::TooMany);
         }
         let path = local_path_from_file_uri(line)?;
         paths.push(std::path::PathBuf::from(std::ffi::OsString::from_vec(path)));
     }
-    (!paths.is_empty()).then_some(paths)
+    (!paths.is_empty()).then_some(FileSelection::Paths(paths))
 }
 
 /// Decode `file:///abs/path` or `file://localhost/abs/path` into path bytes.
@@ -1022,6 +1037,11 @@ fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
+#[cfg(feature = "remote-x11")]
+pub(crate) fn file_uri_literal(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~')
+}
+
 /// `file://` URI for an absolute local path.
 ///
 /// Every byte outside RFC 3986's unreserved set (and `/`) is escaped, so a
@@ -1032,7 +1052,7 @@ pub(crate) fn file_uri(path: &std::path::Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
     let mut uri = String::from("file://");
     for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+        if file_uri_literal(byte) {
             uri.push(char::from(byte));
         } else {
             let _ = write!(uri, "%{byte:02X}");

@@ -3214,7 +3214,11 @@ fn viewer_loop(
             control.gestures = managed_gestures;
             rearm = Some((Instant::now() + Duration::from_secs(30), false));
         }
-        let mut release_input = local_controller.is_some_and(ConnectToggle::take_release_input);
+        // Scoped control must release before its checks. A desktop grab can
+        // also be released while we poll, before forwarding the new input.
+        let desktop_grab = local_controller.is_some() && viewer.managed_input_grab().is_some();
+        let mut release_input =
+            !desktop_grab && local_controller.is_some_and(ConnectToggle::take_release_input);
         if let Some(controller) = local_controller {
             let input = state
                 .wayland_control
@@ -3501,6 +3505,9 @@ fn viewer_loop(
             }
         }
         if let Some(toggle) = local_controller {
+            if desktop_grab {
+                release_input = toggle.take_release_input();
+            }
             if release_input && prepare_managed_input_release(&mut events) {
                 viewer.release_managed_input(&mut events)?;
             }
@@ -10904,6 +10911,32 @@ pub(super) mod tests {
         let mut closing = vec![NarrowClipboard, ReleaseAll, Close];
         assert!(!prepare_managed_input_release(&mut closing));
         assert_eq!(closing, [NarrowClipboard, ReleaseAll, Close]);
+    }
+
+    #[test]
+    fn managed_release_fences_a_polled_drop_before_batching() {
+        use ViewerEvent::{Button, DropOutside, NarrowClipboard, ReleaseAll};
+
+        let (toggle, control) = ConnectToggle::local();
+        let (_wake, send) = wake_pair().unwrap();
+        assert!(toggle.begin_viewing(&send).unwrap());
+        toggle.publish_input(Some(true));
+        let mut events = vec![
+            pointer(7),
+            Button {
+                button: 1,
+                pressed: true,
+            },
+            DropOutside { token: 12 },
+            NarrowClipboard,
+        ];
+        control.release_input().unwrap();
+        assert!(toggle.take_release_input() && prepare_managed_input_release(&mut events));
+        assert!(!toggle.take_release_input());
+        assert_eq!(events, [NarrowClipboard]);
+        events.push(ReleaseAll);
+        let (batches, _) = collect_input_batches(events, true, false);
+        assert_eq!(batches, [vec![InputEvent::ReleaseAll]]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Remote-only bounded transport between the X watcher and session workers.
 use super::{CopiedClipboard, RemoteServe, RuntimeClipboardPolicy};
-use crate::backend::clipboard_offer::{MAX_FILE_LIST_ITEMS, MAX_TEXT_BYTES};
+use crate::backend::clipboard_offer::{MAX_FILE_LIST_ITEMS, MAX_TEXT_BYTES, file_uri_literal};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -26,21 +26,41 @@ pub(super) fn paths_bytes(paths: &Vec<std::path::PathBuf>) -> Option<usize> {
     let mut retained = paths
         .capacity()
         .checked_mul(std::mem::size_of::<std::path::PathBuf>())?;
-    // Upper bound all three output encodings before file_list_payloads builds
-    // any URI/string. Each input byte may percent-encode to three URI bytes
-    // and lossy UTF-8 may take three bytes; include URI prefixes/separators.
-    let mut encoded = 4usize;
+    // GNOME's "copy" plus separators between the plain-text paths.
+    let mut encoded = 4 + paths.len().saturating_sub(1);
     for path in paths {
         retained = retained.checked_add(path.capacity())?;
-        encoded = encoded.checked_add(path.as_os_str().len().checked_mul(9)?.checked_add(18)?)?;
+        if retained > MAX_FILE_BYTES {
+            return None;
+        }
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let escaped = bytes.iter().filter(|&&b| !file_uri_literal(b)).count();
+        // Keep the per-path worst-case guard. The retained bound above
+        // also bounds the arithmetic here, including lossy replacement.
+        let uri = bytes.len() + 2 * escaped;
+        if 4 + 3 * uri + 18 > MAX_FILE_BYTES {
+            return None;
+        }
+        // Two file:// prefixes, GNOME's LF and the URI list's CRLF.
+        // Only the URI representations escape ordinary UTF-8. Count the
+        // same replacement characters as to_string_lossy without allocating.
+        let text: usize = bytes
+            .utf8_chunks()
+            .map(|chunk| chunk.valid().len() + 3 * usize::from(!chunk.invalid().is_empty()))
+            .sum();
+        encoded += 17 + 2 * uri + text;
+        if encoded > MAX_FILE_BYTES {
+            return None;
+        }
     }
-    (retained <= MAX_FILE_BYTES && encoded <= MAX_FILE_BYTES).then_some(retained)
+    (retained <= MAX_FILE_BYTES).then_some(retained)
 }
 pub(super) fn copied_bytes(value: &CopiedClipboard) -> Option<usize> {
     match value {
         CopiedClipboard::Text(v) => (v.capacity() <= MAX_TEXT_BYTES).then_some(v.capacity()),
         CopiedClipboard::Png(v) => (v.capacity() <= MAX_IMAGE_BYTES).then_some(v.capacity()),
         CopiedClipboard::Files(v) => paths_bytes(v),
+        CopiedClipboard::FilesTooLarge => Some(0),
     }
 }
 pub(super) fn request_bytes(value: &RemoteServe) -> Option<usize> {
@@ -425,6 +445,70 @@ mod tests {
         );
         assert!(!queue.has_backlog());
     }
+    #[test]
+    fn large_file_selections_replace_old_copies_without_closing_capture() {
+        use crate::backend::clipboard_offer::{URI_LIST_MIME, file_list_payloads};
+        let (sender, receiver) = capture_channel();
+        for count in [500, 1750, MAX_FILE_LIST_ITEMS + 1] {
+            let paths: Vec<std::path::PathBuf> = (0..count)
+                .map(|i| {
+                    if count > MAX_FILE_LIST_ITEMS {
+                        format!("/dir/{i}").into()
+                    } else {
+                        format!("/work/print/annual-report-2026/page-{i:05}-photographs-and-comments.jpg").into()
+                    }
+                })
+                .collect();
+            let data = file_list_payloads(&paths);
+            assert!(data.uri_list.len() <= MAX_FILE_BYTES);
+            let copy = CopiedClipboard::file_selection(URI_LIST_MIME, &data.uri_list).unwrap();
+            assert!(sender.send(CopiedClipboard::Text("older".into())));
+            assert!(sender.send(copy));
+            let expected = if count == 500 {
+                assert!(paths_bytes(&paths).is_some());
+                CopiedClipboard::Files(paths)
+            } else {
+                CopiedClipboard::FilesTooLarge
+            };
+            assert_eq!(
+                receiver.recv_timeout(Duration::ZERO).unwrap(),
+                Some(expected)
+            );
+        }
+        let text = CopiedClipboard::Text("next".into());
+        assert!(sender.send(text.clone()));
+        assert_eq!(receiver.recv_timeout(Duration::ZERO).unwrap(), Some(text));
+    }
+
+    #[test]
+    fn file_list_budget_matches_both_uris_and_lossy_text_at_the_boundary() {
+        use crate::backend::clipboard_offer::file_list_payloads;
+        use std::os::unix::ffi::OsStringExt as _;
+        use std::path::PathBuf;
+
+        assert_eq!(paths_bytes(&Vec::new()), Some(0));
+        // Shorten one path by one byte (-3), then escape one more space
+        // in both URIs (+4) to cross the limit by exactly one byte.
+        for (long, spaces, extra) in [(367, 1, 0), (366, 2, 1)] {
+            let paths: Vec<PathBuf> = (0..500)
+                .map(|i| {
+                    let mut raw = format!("/tmp/{i:03}/").into_bytes();
+                    raw.resize(168 + usize::from(i < long), b'x');
+                    if i == 0 {
+                        raw[10..10 + spaces].fill(b' ');
+                        raw.extend_from_slice("照".as_bytes());
+                        raw.extend_from_slice(&[0xe2, 0x82]); // one replacement character
+                    }
+                    std::ffi::OsString::from_vec(raw).into()
+                })
+                .collect();
+            let data = file_list_payloads(&paths);
+            let bytes = data.uri_list.len() + data.gnome.len() + data.text.len();
+            assert_eq!(bytes, MAX_FILE_BYTES + extra);
+            assert_eq!(paths_bytes(&paths).is_some(), extra == 0);
+        }
+    }
+
     #[test]
     fn allocation_capacity_and_encoded_paths_are_bounded() {
         let queue = ServeQueue::default();

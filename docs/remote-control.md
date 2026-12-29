@@ -2501,8 +2501,11 @@ to restrict access. No change to a relay server is needed.
 
 In the standalone X11 or native Wayland desktop viewer, move to the **top
 center** edge and click **Displays**. Choose a row or use ↑ and ↓ followed
-by Enter. Home and End jump to the first and last rows. Esc dismisses
-the menu. **Super+Shift+R** cycles views in the focused window. Holding
+by Enter. The native Wayland viewer follows the local keyboard repeat
+settings when you hold ↑ or ↓. Releasing the key, leaving the window's
+keyboard focus or closing the menu stops the repeat. Home and End jump
+to the first and last rows. Esc dismisses the menu.
+**Super+Shift+R** cycles views in the focused window. Holding
 this shortcut or **Ctrl+Super+Shift+F12** switches only once. Switching
 releases held input and waits for the selected image. Click the image to
 resume control. On a relay sharing only one view, the shortcut shows a hint.
@@ -2762,6 +2765,13 @@ you paste on the other:
   `text/uri-list` of local files). Paste them in the other machine's file
   manager. A terminal or editor pastes their paths there instead.
 
+A file selection can contain up to 4,096 top-level items. The list has a
+separate 256 KiB limit for the stored paths and another 256 KiB for the
+three clipboard formats together (URI list, GNOME file list and plain text).
+A longer destination path can make a selection too large at the receiving
+end. If a list exceeds a limit, copy fewer items at a time. The session
+stays open for the next copy.
+
 Each side watches its local clipboard on a separate connection and thread.
 X11 uses CLIPBOARD and native Wayland uses the compositor's data control
 protocol. A separate worker moves the files so clipboard reads can proceed
@@ -2781,7 +2791,9 @@ then hold the primary button and drag it into a folder in the remote image.
 In the native Wayland desktop viewer, look for **Drag files to host** in the
 title. The viewer requires `wl_data_device_manager` version 3 and a source
 offering COPY. Hovering, dropping on a black bar or offering a private item
-does not request the file list.
+does not request the file list. If you turn off file sharing with
+**Ctrl+Super+Alt+F12**, the native viewer stops pending reads and cancels
+any drop it has yet to send. Files already delivered remain in place.
 
 To drag a file from the host, select it inside the viewer and release
 outside the entire window over the local folder. X11 targets receive an

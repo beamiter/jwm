@@ -285,6 +285,15 @@ impl State {
     }
 }
 
+pub(super) fn repeat_timing(rate: i32, delay: i32) -> Option<(Duration, Duration)> {
+    (rate > 0 && delay >= 0).then(|| {
+        (
+            Duration::from_millis(delay as u64),
+            Duration::from_millis(1000 / (rate.min(100) as u64)),
+        )
+    })
+}
+
 fn repeatable(sym: xkb::Keysym) -> bool {
     use xkb::keysyms::*;
     [KEY_BackSpace, KEY_Up, KEY_Down, KEY_Page_Up, KEY_Page_Down].contains(&sym.raw())
@@ -801,12 +810,7 @@ impl Dispatch<kb::WlKeyboard, ()> for State {
             }
             kb::Event::Keymap { .. } => s.closed = true,
             kb::Event::RepeatInfo { rate, delay } => {
-                s.repeat_settings = (rate > 0 && delay >= 0).then(|| {
-                    (
-                        Duration::from_millis(delay as u64),
-                        Duration::from_millis(1000 / (rate.min(100) as u64)),
-                    )
-                });
+                s.repeat_settings = repeat_timing(rate, delay);
                 s.repeat = None;
             }
             kb::Event::Enter { surface, .. }

@@ -49,10 +49,9 @@ impl Dispatch<WpFractionalScaleV1, ()> for State {
             && let Some(d) = state.desktop.as_mut()
             && let Some(current) = d.menu_scale.as_mut().filter(|m| m.object == *object)
         {
-            current.preferred = PaintScale::from_120ths(scale);
-            if let Some(menu) = &mut d.menu {
-                menu.set_scale((state.width, state.height), current.preferred);
-            }
+            let preferred = PaintScale::from_120ths(scale);
+            current.preferred = preferred;
+            d.with_menu(|menu| menu.set_scale((state.width, state.height), preferred));
         }
     }
 }
@@ -131,13 +130,16 @@ impl WaylandViewer {
         let Some(desktop) = self.state.desktop.as_mut() else {
             return;
         };
-        let menu = desktop
+        desktop
             .menu
             .get_or_insert_with(|| DisplayMenu::new(catalog, size));
-        if let Some(scale) = &desktop.menu_scale {
-            menu.set_scale(size, scale.preferred);
-        }
-        menu.update(catalog, size);
+        let preferred = desktop.menu_scale.as_ref().map(|scale| scale.preferred);
+        desktop.with_menu(|menu| {
+            if let Some(scale) = preferred {
+                menu.set_scale(size, scale);
+            }
+            menu.update(catalog, size);
+        });
         self.paint_display_menu();
     }
 
@@ -150,6 +152,7 @@ impl WaylandViewer {
             // The keyboard-only source cycle remains available.
             eprintln!("jwm-remote: display menu unavailable: {e}");
             if let Some(d) = self.state.desktop.as_mut() {
+                d.hide_menu();
                 d.menu = None;
                 d.clear_overlays();
             }
@@ -162,10 +165,10 @@ impl WaylandViewer {
         let Some(d) = self.state.desktop.as_mut() else {
             return Ok(());
         };
+        d.with_menu(|menu| menu.resize(size));
         let Some(menu) = &mut d.menu else {
             return Ok(());
         };
-        menu.resize(size);
         if !menu.needs_paint() {
             return Ok(());
         }
@@ -276,9 +279,7 @@ impl Dispatch<XdgPopup, ()> for State {
         };
         if dismiss {
             d.clear_overlays();
-            if let Some(menu) = d.menu.as_mut() {
-                menu.hide();
-            }
+            d.hide_menu();
         }
     }
 }

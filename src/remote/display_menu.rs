@@ -93,6 +93,15 @@ pub(super) enum Input {
     Next,
 }
 
+/// Only a release of this physical key stops its current navigation action.
+#[cfg(feature = "remote-wayland")]
+pub(super) struct HeldArrow {
+    pub(super) code: u8,
+    pub(super) symbol: u32,
+    pub(super) next: Instant,
+    pub(super) interval: Duration,
+}
+
 pub(super) struct DisplayMenu {
     entries: Vec<SourceEntry>,
     current: usize,
@@ -106,6 +115,10 @@ pub(super) struct DisplayMenu {
     pressed: Option<Hit>,
     dirty: bool,
     pub(super) hide_at: Option<Instant>,
+    // Client-side repeats belong to one opening of the chooser. A hide,
+    // resize or catalog replacement must not carry one into the next.
+    #[cfg(feature = "remote-wayland")]
+    pub(super) held_arrow: Option<HeldArrow>,
     palette: ShellPalette,
     font: String,
 }
@@ -126,6 +139,8 @@ impl DisplayMenu {
             pressed: None,
             dirty: true,
             hide_at: None,
+            #[cfg(feature = "remote-wayland")]
+            held_arrow: None,
             palette: ShellPalette::for_dark(!matches!(config.ui_theme(), "glass" | "paper")),
             font: config.system_ui_font().to_owned(),
         }
@@ -189,9 +204,17 @@ impl DisplayMenu {
         self.hide_at = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    pub(super) fn cancel_repeat(&mut self) {
+        #[cfg(feature = "remote-wayland")]
+        {
+            self.held_arrow = None;
+        }
+    }
+
     pub(super) fn hide(&mut self) {
         self.visible = false;
         self.open = false;
+        self.cancel_repeat();
         self.pressed = None;
         self.hover = None;
         self.hide_at = None;
@@ -272,6 +295,7 @@ impl DisplayMenu {
                 self.hide();
             }
             Input::Press(detail, x, y) if self.visible && !dragging => {
+                self.cancel_repeat();
                 let hit = layout.hit(x, y, self.open, self.offset);
                 if hit.is_none() {
                     let was_open = self.open;

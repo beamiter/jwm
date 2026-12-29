@@ -251,6 +251,9 @@ pub(crate) enum CopiedClipboard {
     /// Absolute local paths from a file manager's copy.
     #[cfg(feature = "remote-x11")]
     Files(Vec<std::path::PathBuf>),
+    /// Replaces any older copy without retaining or sharing the rejected paths.
+    #[cfg(feature = "remote-x11")]
+    FilesTooLarge,
 }
 
 #[cfg(feature = "remote-x11")]
@@ -259,8 +262,17 @@ impl CopiedClipboard {
         match self {
             Self::Text(_) => 1,
             Self::Png(_) => 2,
-            Self::Files(_) => 4,
+            Self::Files(_) | Self::FilesTooLarge => 4,
         }
+    }
+    pub(crate) fn file_selection(mime: &str, bytes: &[u8]) -> Option<Self> {
+        use crate::backend::clipboard_offer::{FileSelection, parse_file_selection};
+        Some(match parse_file_selection(mime, bytes)? {
+            FileSelection::Paths(paths) if remote_mailbox::paths_bytes(&paths).is_some() => {
+                Self::Files(paths)
+            }
+            _ => Self::FilesTooLarge,
+        })
     }
     pub(crate) fn retained_bytes(&self) -> Option<usize> {
         remote_mailbox::copied_bytes(self)
@@ -286,7 +298,7 @@ impl CaptureSink {
                     CopiedClipboard::Text(text) => CapturedClipboard::Text(text),
                     CopiedClipboard::Png(png) => CapturedClipboard::Png(png),
                     #[cfg(feature = "remote-x11")]
-                    CopiedClipboard::Files(_) => return true,
+                    CopiedClipboard::Files(_) | CopiedClipboard::FilesTooLarge => return true,
                 };
                 sender.send(captured).is_ok()
             }
@@ -1363,7 +1375,7 @@ pub(crate) fn read_xwayland_copy(
                         CopiedClipboard::Text(text) => Some(CapturedClipboard::Text(text)),
                         CopiedClipboard::Png(bytes) => Some(CapturedClipboard::Png(bytes)),
                         #[cfg(feature = "remote-x11")]
-                        CopiedClipboard::Files(_) => None,
+                        CopiedClipboard::Files(_) | CopiedClipboard::FilesTooLarge => None,
                     };
                 }
             }
@@ -2564,10 +2576,10 @@ impl Watcher {
         } else {
             crate::backend::clipboard_offer::URI_LIST_MIME
         };
-        match crate::backend::clipboard_offer::parse_file_list(mime, bytes) {
-            Some(paths) => {
+        match CopiedClipboard::file_selection(mime, bytes) {
+            Some(copy) => {
                 self.cancel_capture();
-                Some(CopiedClipboard::Files(paths))
+                Some(copy)
             }
             None => self.try_next_candidate(),
         }

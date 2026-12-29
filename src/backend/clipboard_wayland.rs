@@ -10,8 +10,7 @@ use crate::{
     backend::{
         clipboard_offer::{
             GNOME_COPIED_FILES_MIME, MAX_TEXT_BYTES, PASSWORD_MANAGER_HINT, URI_LIST_MIME,
-            image_offer_to_png_within, is_secret, parse_file_list, preferred_image_mime,
-            preferred_text_mime,
+            image_offer_to_png_within, is_secret, preferred_image_mime, preferred_text_mime,
         },
         update_notifier::AsyncUpdateNotifier,
     },
@@ -172,10 +171,7 @@ impl ReadCopy {
             return None;
         }
         match self.bit {
-            4 => Some(CopiedClipboard::Files(parse_file_list(
-                &self.mime,
-                &self.bytes,
-            )?)),
+            4 => CopiedClipboard::file_selection(&self.mime, &self.bytes),
             2 => Some(CopiedClipboard::Png(image_offer_to_png_within(
                 &self.bytes,
                 &self.mime,

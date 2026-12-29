@@ -150,6 +150,8 @@ impl fmt::Display for KeymapMatch {
 pub(super) struct NativeKeymap {
     pub table: KeymapTable,
     pub symbols: Vec<u32>,
+    /// Local XKB policy only. Repeat never changes the negotiated table.
+    pub repeatable: [bool; 256],
     pub modifiers: Vec<u8>,
 }
 
@@ -246,8 +248,10 @@ impl KeymapTable {
             modifiers.extend_from_slice(row);
         }
         let mut symbols = Vec::with_capacity(248 * 4);
+        let mut repeatable = [false; 256];
         for code in MIN_X11_KEYCODE..=u8::MAX {
             let key = xkb::Keycode::new(code.into());
+            repeatable[usize::from(code)] = map.key_repeats(key);
             let mut row = [0; 4];
             let mut supported = true;
             for group in 0..map.num_layouts_for_key(key).min(2) {
@@ -265,6 +269,7 @@ impl KeymapTable {
         Ok(NativeKeymap {
             table,
             symbols,
+            repeatable,
             modifiers,
         })
     }

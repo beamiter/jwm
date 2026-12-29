@@ -2,7 +2,7 @@
 //! thread remains available to process input, frames and cancellations.
 use super::{DropSender, IO_SLICE, JwmRemoteDesktopV1, State, read_available};
 use crate::{
-    backend::clipboard_offer::{URI_LIST_MIME, parse_file_list},
+    backend::{clipboard_offer::URI_LIST_MIME, clipboard_x11::CopiedClipboard},
     remote::clipboard_sync::{ClipboardControl, Destination},
     remote_desktop_protocol::{
         FILE_SEND,
@@ -120,7 +120,16 @@ impl Reading {
         let mut bytes = Vec::new();
         while self.active() && matches!(self.rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             if read_available(&mut stream, &mut bytes).ok()? {
-                let paths = parse_file_list(URI_LIST_MIME, &bytes)?;
+                // Finish tells the source its copy succeeded. Validate the
+                // same file-list limits as the sender before requesting it.
+                let CopiedClipboard::Files(paths) =
+                    CopiedClipboard::file_selection(URI_LIST_MIME, &bytes)?
+                else {
+                    return None;
+                };
+                if !self.active() {
+                    return None;
+                }
                 // The compositor checks the original grant again after EOF.
                 self.object.finish();
                 self.conn.flush().ok()?;
