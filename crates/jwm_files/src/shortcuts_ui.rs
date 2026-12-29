@@ -126,6 +126,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "对照栏 Ctrl+A / Ctrl+I / Ctrl+Shift+A",
                 "全选 / 反选 / 清除选区",
             ),
+            ("对照栏 Ctrl+Alt+Z", "恢复 / 切换上次批量选区（独立于主栏）"),
             (
                 "对照栏 Ctrl+Shift+M / Ctrl+Shift+C",
                 "选择同类型 / 复制完整路径",

@@ -888,6 +888,11 @@ appears in the command palette. Switching between list and icons keeps this
 one-step checkpoint. A different selection, listing refresh, filter or tab
 change discards it. It stays in memory for the current listing only and is
 independent of file-operation Undo and Redo. Text editors keep their keys.
+The focused comparison list supports the same **Ctrl+Alt+Z** and a
+**恢复上次批量选区** context-menu action. It keeps its own checkpoint for
+Select All, Invert, Clear and Select Same Kind. Restoring there leaves the
+main selection untouched. Comparison navigation, filtering, refresh and manual
+selection changes discard that checkpoint. Holding the key restores once.
 These commands are also under **操作 → 选择**. **Ctrl+C** and
 **Ctrl+X** capture up to 128 selected local items, including files, folders
 and symbolic links. Open the destination and press **Ctrl+V**. Each item is

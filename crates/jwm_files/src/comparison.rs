@@ -933,19 +933,104 @@ fn browse_widgets(
                 );
             }
         });
+        // The comparison pane owns its selection checkpoint independently of
+        // the main view. GTK signals retire it on manual edits or rebinds.
+        let previous = Rc::new(RefCell::new(None::<(gtk::Bitset, gtk::Bitset)>));
+        selection.connect_selection_changed({
+            let previous = previous.clone();
+            move |_, _, _| {
+                previous.take();
+            }
+        });
+        selection.connect_model_notify({
+            let previous = previous.clone();
+            move |_| {
+                previous.take();
+            }
+        });
+        model.connect_items_changed({
+            let previous = previous.clone();
+            move |_, _, _, _| {
+                previous.take();
+            }
+        });
+        let remember_selection = Rc::new({
+            let (previous, selection, model) = (previous.clone(), selection.clone(), model.clone());
+            move |before: gtk::Bitset, snapshot: &Arc<Vec<FileEntry>>| {
+                let after = selection.selection().copy();
+                if model.represents(snapshot) && !before.equals(&after) {
+                    previous.replace(Some((before, after)));
+                }
+            }
+        });
+        let bulk_change = Rc::new({
+            let (selection, model, state, remember) = (
+                selection.clone(),
+                model.clone(),
+                state.clone(),
+                remember_selection.clone(),
+            );
+            move |change: Change| {
+                let snapshot = {
+                    let st = state.borrow();
+                    if st.pending.is_some()
+                        || !model.represents(&st.visible)
+                        || selection.model().as_ref() != Some(model.upcast_ref())
+                    {
+                        return;
+                    }
+                    st.visible.clone()
+                };
+                let before = selection.selection().copy();
+                change.apply(&selection, selection.n_items());
+                remember(before, &snapshot);
+            }
+        });
+        let restore_selection = Rc::new({
+            let (previous, selection, model, state) = (
+                previous.clone(),
+                selection.clone(),
+                model.clone(),
+                state.clone(),
+            );
+            move || {
+                let snapshot = {
+                    let st = state.borrow();
+                    if st.pending.is_some()
+                        || !model.represents(&st.visible)
+                        || selection.model().as_ref() != Some(model.upcast_ref())
+                    {
+                        return;
+                    }
+                    st.visible.clone()
+                };
+                let Some((before, after)) = previous.take() else {
+                    return;
+                };
+                if crate::selection_actions::restore_bulk_selection(&selection, &before, &after)
+                    && model.represents(&snapshot)
+                {
+                    previous.replace(Some((after, before)));
+                }
+            }
+        });
         let select_same_kind = Rc::new({
             let (state, selection) = (state.clone(), selection.clone());
+            let remember = remember_selection.clone();
             move || {
                 let anchor = selection.selected();
                 if anchor == gtk::INVALID_LIST_POSITION {
                     return;
                 }
-                let matched = {
+                let (matched, snapshot) = {
                     let st = state.borrow();
                     if st.pending.is_some() {
                         return;
                     }
-                    crate::selection_actions::same_kind_positions(&st.visible, anchor as usize)
+                    (
+                        crate::selection_actions::same_kind_positions(&st.visible, anchor as usize),
+                        st.visible.clone(),
+                    )
                 };
                 if matched.is_empty() {
                     return;
@@ -955,7 +1040,9 @@ fn browse_widgets(
                     next.add(pos);
                 }
                 let mask = gtk::Bitset::new_range(0, selection.n_items());
+                let before = selection.selection().copy();
                 selection.set_selection(&next, &mask);
+                remember(before, &snapshot);
             }
         });
         let open_selected_folders_in_tabs = Rc::new({
@@ -993,9 +1080,10 @@ fn browse_widgets(
         // Keyboard shortcuts when comparison listing has focus.
         let list_keys = gtk::EventControllerKey::new();
         list_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let held = crate::selection_actions::restore_key_latch(&listing, &list_keys);
         list_keys.connect_key_pressed({
-            let (selection, back, forward, up, reload) = (
-                selection.clone(),
+            let (bulk_change, restore_selection) = (bulk_change.clone(), restore_selection.clone());
+            let (back, forward, up, reload) = (
                 back.downgrade(),
                 forward.downgrade(),
                 up.downgrade(),
@@ -1008,14 +1096,24 @@ fn browse_widgets(
                 open_selected_folders_in_tabs.clone(),
             );
             let filter_toggle = filter_toggle.downgrade();
-            move |_, key, _, modifiers| {
+            move |_, key, code, modifiers| {
                 use gtk::gdk::{Key, ModifierType};
+                if held.get() == Some(code) {
+                    return glib::Propagation::Stop;
+                }
                 let mods = modifiers & gtk::accelerator_get_default_mod_mask();
                 if let Some(change) = Change::shortcut(key, mods) {
-                    change.apply(&selection, selection.n_items());
+                    bulk_change(change);
                     return glib::Propagation::Stop;
                 }
                 match (key, mods) {
+                    (Key::z | Key::Z, m)
+                        if m == (ModifierType::CONTROL_MASK | ModifierType::ALT_MASK) =>
+                    {
+                        held.set(Some(code));
+                        restore_selection();
+                        glib::Propagation::Stop
+                    }
                     (Key::Escape, m) if m.is_empty() => {
                         if let Some(toggle) = filter_toggle.upgrade().filter(|t| t.is_active()) {
                             toggle.set_active(false);
@@ -1107,6 +1205,11 @@ fn browse_widgets(
         right_click.set_button(gtk::gdk::BUTTON_SECONDARY);
         right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
         right_click.connect_pressed({
+            let (bulk_change, restore_selection, previous) = (
+                bulk_change.clone(),
+                restore_selection.clone(),
+                previous.clone(),
+            );
             let (state, selection, row_targets, listing_weak, copy_status, active_menu) = (
                 state.clone(),
                 selection.clone(),
@@ -1327,14 +1430,23 @@ fn browse_widgets(
                         continue;
                     }
                     let action = gio::SimpleAction::new(change.action(), None);
-                    let target = selection.clone();
-                    action.connect_activate(move |_, _| change.apply(&target, target.n_items()));
+                    let bulk_change = bulk_change.clone();
+                    action.connect_activate(move |_, _| bulk_change(change));
                     group.add_action(&action);
                     sel_sec.append(
                         Some(change.label()),
                         Some(&format!("comp.{}", change.action())),
                     );
                 }
+                let restore = gio::SimpleAction::new("restore-selection", None);
+                restore.set_enabled(previous.borrow().is_some());
+                let restore_selection = restore_selection.clone();
+                restore.connect_activate(move |_, _| restore_selection());
+                group.add_action(&restore);
+                sel_sec.append(
+                    Some("恢复上次批量选区（Ctrl+Alt+Z）"),
+                    Some("comp.restore-selection"),
+                );
                 menu.append_section(None, &sel_sec);
 
                 let popover = crate::row_context::context_popup(

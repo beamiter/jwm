@@ -19,6 +19,44 @@ struct Checkpoint {
 
 type PreviousSelection = Rc<RefCell<Option<Checkpoint>>>;
 
+/// Restore only the changed positions, using owned masks. Callers bind the
+/// two sets to their committed directory snapshot before entering this layer.
+pub(super) fn restore_bulk_selection(
+    selection: &gtk::MultiSelection,
+    before: &gtk::Bitset,
+    after: &gtk::Bitset,
+) -> bool {
+    if !after.equals(&selection.selection()) {
+        return false;
+    }
+    let changed = before.copy();
+    changed.difference(after);
+    selection.set_selection(before, &changed);
+    before.equals(&selection.selection())
+}
+
+pub(super) fn restore_key_latch(
+    owner: &impl IsA<gtk::Widget>,
+    keys: &gtk::EventControllerKey,
+) -> Rc<Cell<Option<u32>>> {
+    let held = Rc::new(Cell::new(None::<u32>));
+    keys.connect_key_released({
+        let held = held.clone();
+        move |_, _, code, _| {
+            if held.get() == Some(code) {
+                held.set(None);
+            }
+        }
+    });
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave({
+        let held = held.clone();
+        move |_| held.set(None)
+    });
+    owner.add_controller(focus);
+    held
+}
+
 fn remember(
     previous: &PreviousSelection,
     action: &gio::SimpleAction,
@@ -224,12 +262,10 @@ pub(super) fn install(
             if let Some(finder) = finder.upgrade() {
                 finder.cancel_pending_selection();
             }
-            let changed = saved.before.copy();
-            changed.difference(&saved.after);
-            selection.set_selection(&saved.before, &changed);
+            let restored = restore_bulk_selection(&selection, &saved.before, &saved.after);
             if Scope::observe(&state.borrow(), &model)
                 .is_some_and(|scope| saved.scope.matches(&scope))
-                && saved.before.equals(&selection.selection())
+                && restored
             {
                 std::mem::swap(&mut saved.before, &mut saved.after);
                 previous.replace(Some(saved));
@@ -359,21 +395,7 @@ pub(super) fn install(
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     // Restoring twice returns to the original selection. Consume repeats
     // until release, including when the modifier keys are released first.
-    let held = Rc::new(Cell::new(None::<u32>));
-    keys.connect_key_released({
-        let held = held.clone();
-        move |_, _, code, _| {
-            if held.get() == Some(code) {
-                held.set(None);
-            }
-        }
-    });
-    let focus = gtk::EventControllerFocus::new();
-    focus.connect_leave({
-        let held = held.clone();
-        move |_| held.set(None)
-    });
-    views.add_controller(focus);
+    let held = restore_key_latch(views, &keys);
     let stack = views.downgrade();
     keys.connect_key_pressed(move |_, key, code, modifiers| {
         if held.get() == Some(code) {

@@ -1672,6 +1672,18 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
         || comp_selection.selection().is_empty(),
         "Ctrl+Shift+A cleared comparison selection",
     );
+    let main_selection = selection.selection().copy();
+    xd(&["key", "ctrl+alt+z"]);
+    until(
+        || comp_selection.selection().size() == 4,
+        "comparison restores the cleared bulk selection",
+    );
+    xd(&["key", "ctrl+alt+z"]);
+    until(
+        || comp_selection.selection().is_empty(),
+        "comparison restore toggles back",
+    );
+    assert!(selection.selection().equals(&main_selection));
     comp_selection.select_item(pos_of(&comp_model, "one.rs"), true);
     pump_for(60);
     xd(&["key", "ctrl+shift+m"]);
@@ -1682,6 +1694,19 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
                 && comp_selection.is_selected(pos_of(&comp_model, "two.RS"))
         },
         "Ctrl+Shift+M selected both .rs/.RS files in comparison pane",
+    );
+    xd(&["key", "ctrl+alt+z"]);
+    until(
+        || {
+            comp_selection.selection().size() == 1
+                && comp_selection.is_selected(pos_of(&comp_model, "one.rs"))
+        },
+        "comparison same-kind expansion restores its original row",
+    );
+    xd(&["key", "ctrl+alt+z"]);
+    until(
+        || comp_selection.selection().size() == 2,
+        "comparison same-kind expansion reapplies",
     );
     xd(&["key", "ctrl+shift+c"]);
     until(
@@ -1712,6 +1737,14 @@ fn native_files_round4_comparison_drag_out_context_menu_shortcuts_and_copy_names
                     .is_some_and(|t| t.ends_with("workspace"))
         },
         "Alt+Up navigated comparison pane to parent while keeping main pane at workspace",
+    );
+    let after_navigation = comp_selection.selection().copy();
+    assert!(comp_list.grab_focus());
+    xd(&["key", "ctrl+alt+z"]);
+    pump_for(80);
+    assert!(
+        comp_selection.selection().equals(&after_navigation),
+        "old comparison indices expire after navigation"
     );
     assert!(comp_list.grab_focus());
     pump_for(60);
