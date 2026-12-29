@@ -86,6 +86,7 @@ struct DeliverySample {
     first_ack: Option<Duration>,
     refilling: bool,
     fast_completion: Option<Instant>,
+    video_at: Option<Instant>,
     follow_up: bool,
 }
 
@@ -115,6 +116,7 @@ impl TransferBudget {
                 first_ack: None,
                 refilling: false,
                 fast_completion: None,
+                video_at: None,
                 follow_up: false,
             }),
         }
@@ -199,6 +201,17 @@ impl TransferBudget {
             } else {
                 TRANSFER_WINDOW_BYTES / 2
             }
+        } else if sample.refilling
+            && self.window >= INITIAL_WINDOW * 2
+            && baseline >= Duration::from_millis(200)
+            && elapsed >= baseline
+            && extra < (baseline / 4).min(Duration::from_millis(90))
+        {
+            // Coalesced startup ACKs hide chunk spacing. After the first
+            // conservative doubling, a whole refill delivered within
+            // 1.25 round trips supports four times that window. Require a
+            // full round trip so a post-stall ACK burst cannot qualify.
+            (self.window * 4).min(TRANSFER_WINDOW_BYTES)
         } else if extra < Duration::from_millis(90) {
             (self.window * 2).min(TRANSFER_WINDOW_BYTES)
         } else if !sample.refilling && extra > (baseline * 2).max(Duration::from_millis(180)) {
@@ -208,8 +221,42 @@ impl TransferBudget {
         } else {
             self.window
         };
+        // A whole window ahead of a screen update can stall presentation
+        // for seconds. During motion, aim for a round trip of file data plus
+        // a small scheduling allowance, then leave room for video records.
+        let moving = sample
+            .video_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
+        if moving && baseline >= Duration::from_millis(80) {
+            let span = baseline + Duration::from_millis(60);
+            let (bytes, duration) = if first_window && separate_acks {
+                (INITIAL_WINDOW / 2, extra)
+            } else if sample.refilling {
+                // A refill includes a credit wait. Never assume more than
+                // double the observed rate based on a compressed ACK burst.
+                (delivered, extra.max(elapsed / 2))
+            } else {
+                (delivered, elapsed)
+            };
+            if duration >= Duration::from_millis(1) {
+                let estimate = u128::from(bytes) * span.as_micros() / duration.as_micros();
+                let limit = estimate
+                    .clamp(u128::from(previous / 2), u128::from(TRANSFER_WINDOW_BYTES))
+                    as u64;
+                // Keep whole probe units. Dividing an arbitrary byte count
+                // into four records could otherwise leave a 1-3 byte tail
+                // requiring another record and ACK on every refill.
+                let aligned = limit.div_ceil(MIN_WINDOW) * MIN_WINDOW;
+                self.window = self.window.min(aligned.max(MIN_WINDOW));
+            }
+        }
         sample.refilling = self.window > previous;
-        self.chunk = (self.window as usize / 2).min(TRANSFER_CHUNK_BYTES);
+        // On a long path, waiting for half a window to serialize before
+        // getting any credit back can keep a reduced window underfilled
+        // after loss. Start returning credit a quarter-window at a time.
+        let long_path = baseline >= Duration::from_millis(200) && self.window >= 2 * INITIAL_WINDOW;
+        let parts = if moving || long_path { 4 } else { 2 };
+        self.chunk = (self.window as usize / parts).clamp(8 * 1024, TRANSFER_CHUNK_BYTES);
     }
 
     fn for_link(kbit_per_second: u32) -> Self {
@@ -906,6 +953,7 @@ pub struct ClipboardOutbox {
 
 #[derive(Clone)]
 pub struct ClipboardControl {
+    video_ack: Arc<AtomicBool>,
     drag: Arc<OnceLock<Arc<DragSession>>>,
     commands: Arc<BoundedQueue<Command>>,
     policy: RuntimeClipboardPolicy,
@@ -923,6 +971,7 @@ impl ClipboardControl {
         content: u8,
     ) -> Self {
         Self {
+            video_ack: Arc::default(),
             commands,
             policy,
             drag: Arc::new(OnceLock::new()),
@@ -1100,6 +1149,7 @@ fn spawn_worker<T: ClipboardTarget + Send + 'static>(
         .unwrap_or_else(|| RuntimeClipboardPolicy::new(options.content()));
     let control = ClipboardControl::new(commands.clone(), policy.clone(), options.content());
     let mut worker = Worker {
+        video_ack: control.video_ack.clone(),
         drag: control.drag.clone(),
         policy,
         target,
@@ -1299,6 +1349,11 @@ fn reserve_in_flight(in_flight: &AtomicU64, bytes: u64) -> bool {
 }
 
 impl ClipboardInbox {
+    /// Hints only affect outbound automatic pacing, never wire credit.
+    pub(super) fn note_video(&self) {
+        self.control.video_ack.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn drag_out_negotiated(&self, area: super::x11_input::InputArea) -> bool {
         self.options.send
             && self.options.files
@@ -1475,6 +1530,7 @@ struct Publication {
 }
 
 struct Worker<T> {
+    video_ack: Arc<AtomicBool>,
     drag: Arc<OnceLock<Arc<DragSession>>>,
     target: T,
     policy: RuntimeClipboardPolicy,
@@ -1957,6 +2013,7 @@ impl<T: ClipboardTarget> Worker<T> {
             items,
         });
         let started = Instant::now();
+        self.video_ack.store(false, Ordering::Relaxed);
         self.transfer_budget.restart(length, started);
         self.sending = Some(Sending {
             id,
@@ -2231,6 +2288,11 @@ impl<T: ClipboardTarget> Worker<T> {
                 // A cancelled predecessor still consumes session credit, but
                 // its delayed ACKs are not a delivery sample for this copy.
                 let now = Instant::now();
+                if self.video_ack.swap(false, Ordering::Relaxed)
+                    && let Some(sample) = self.transfer_budget.sample.as_mut()
+                {
+                    sample.video_at = Some(now);
+                }
                 self.transfer_budget
                     .acknowledge(acked_total.saturating_sub(sending.start), now);
                 if sending.ended && acked_total >= sending.start.saturating_add(sending.length) {
@@ -2724,6 +2786,7 @@ mod tests {
 
     fn worker_for_target<T: ClipboardTarget>(target: T, options: SyncOptions) -> Worker<T> {
         Worker {
+            video_ack: Arc::default(),
             drag: Arc::new(OnceLock::new()),
             policy: RuntimeClipboardPolicy::new(options.content()),
             target,
@@ -4080,6 +4143,93 @@ mod tests {
         let mut merged = TransferBudget::automatic(start);
         merged.acknowledge(INITIAL_WINDOW, start + Duration::from_millis(460));
         assert_eq!(merged.window, INITIAL_WINDOW * 2);
+    }
+
+    #[test]
+    fn high_delay_startup_uses_a_whole_refill_but_not_an_ack_burst() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(240);
+        let first = start + rtt;
+        let mut merged = TransferBudget::automatic(start);
+        merged.acknowledge(INITIAL_WINDOW, first);
+        assert_eq!(merged.window, 2 * INITIAL_WINDOW);
+        for (delay, expected) in [(1, 4), (275, 8), (305, 4), (420, 2)] {
+            let mut copy = merged;
+            copy.acknowledge(3 * INITIAL_WINDOW, first + Duration::from_millis(delay));
+            assert_eq!(copy.window, expected * INITIAL_WINDOW);
+        }
+        let mut slow = TransferBudget::automatic(start);
+        slow.acknowledge(INITIAL_WINDOW / 2, first);
+        slow.acknowledge(INITIAL_WINDOW, first + Duration::from_millis(110));
+        assert_eq!(slow.window, INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn high_delay_reduced_window_returns_credit_in_quarters() {
+        let start = Instant::now();
+        let mut budget = TransferBudget::automatic(start);
+        let mut now = start + Duration::from_millis(260);
+        budget.acknowledge(INITIAL_WINDOW / 2, now);
+        let mut consumed = INITIAL_WINDOW;
+        now += Duration::from_millis(16);
+        budget.acknowledge(consumed, now);
+        let full = TRANSFER_WINDOW_BYTES / 2;
+        assert_eq!(budget.window, full);
+        // First fill the window, then lose a packet and back off.
+        for delay in [800, 1000] {
+            consumed += full;
+            now += Duration::from_millis(delay);
+            budget.acknowledge(consumed, now);
+        }
+        assert_eq!(budget.window, full / 2);
+        assert_eq!(budget.chunk as u64, full / 8);
+        // Four 64 KiB records overlap serialization with credit return.
+        budget.acknowledge(consumed + full / 2, now + Duration::from_millis(325));
+        assert_eq!(budget.window, full);
+    }
+
+    #[test]
+    fn concurrent_video_limits_the_queue_and_uses_whole_records() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(240);
+        let now = first + Duration::from_millis(16);
+        let mut budget = TransferBudget::automatic(start);
+        budget.acknowledge(INITIAL_WINDOW / 2, first);
+        let mut idle = budget;
+        idle.acknowledge(INITIAL_WINDOW, now);
+        assert_eq!(idle.window, TRANSFER_WINDOW_BYTES / 2);
+
+        budget.sample.as_mut().unwrap().video_at = Some(first);
+        budget.acknowledge(INITIAL_WINDOW, now);
+        // At 16 KiB per 16 ms the 300 ms target is 18.75 probe units.
+        assert_eq!(budget.window, 19 * MIN_WINDOW);
+        assert_eq!(budget.chunk as u64 * 4, budget.window);
+        let consumed = INITIAL_WINDOW + budget.window;
+        budget.acknowledge(consumed, now + Duration::from_millis(550));
+        assert!(budget.window < idle.window);
+        assert_eq!(budget.chunk as u64 * 4, budget.window);
+
+        // A previous transfer cannot keep the next one in interactive mode.
+        budget.restart(TRANSFER_WINDOW_BYTES, now + Duration::from_secs(1));
+        assert!(budget.sample.unwrap().video_at.is_none());
+        assert_eq!(budget.window, INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn video_activity_expires_without_changing_explicit_link_budgets() {
+        let start = Instant::now();
+        let mut budget = TransferBudget::automatic(start);
+        budget.sample.as_mut().unwrap().video_at = Some(start);
+        let first = start + Duration::from_secs(1);
+        budget.acknowledge(INITIAL_WINDOW / 2, first);
+        budget.acknowledge(INITIAL_WINDOW, first + Duration::from_millis(25));
+        assert_eq!(budget.window, TRANSFER_WINDOW_BYTES);
+        assert_eq!(budget.chunk, TRANSFER_CHUNK_BYTES);
+
+        let mut fixed = TransferBudget::for_link(2000);
+        let configured = (fixed.chunk, fixed.window);
+        fixed.acknowledge(INITIAL_WINDOW, first);
+        assert_eq!((fixed.chunk, fixed.window), configured);
     }
 
     #[test]

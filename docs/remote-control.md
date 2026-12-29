@@ -2910,6 +2910,18 @@ for cancelled transfers release session credit without training the new
 transfer. The session limit remains 1 MiB of unacknowledged data. A peer
 that overruns this limit ends the session.
 
+When startup ACKs arrive together on a high-latency link, the sender
+first doubles the window. A full refill taking between one and roughly
+1.25 round trips can then allow fourfold growth if the baseline is at
+least 200 ms. A burst shorter than a round trip cannot trigger that step.
+For these long round trips, a window of 64 KiB or more is split into
+at least four records so credit can return sooner after a slowdown.
+While the host also receives video ACKs, it uses smaller records and, for
+baselines of at least 80 ms, limits queued file data using the observed
+delivery rate over one round trip plus 60 ms. This can lengthen a copy
+while reducing stalls in the video sharing its connection. Explicit
+`JWM_REMOTE_CLIPBOARD_BULK_KBIT` settings bypass automatic tuning.
+
 On high-latency links, the sender can finish sending a small file or image
 before the first acknowledgment arrives. This applies to the next file or
 image in the same direction within five seconds after a fully acknowledged
@@ -3195,7 +3207,8 @@ once, by a line that had long since scrolled away.
 
 For repeatable terminal/browser/Isaac Sim workloads and physical latency
 measurement, see [the workload baseline protocol](remote-workload-benchmark.md).
-For a local Xvfb comparison with controlled bandwidth and delay, see
+For a local Xvfb comparison with controlled bandwidth, delay, TCP packet
+loss and optional concurrent file integrity checks, see
 [weak-link measurements](remote-weak-link.zh-CN.md). Offline telemetry
 analysis does not certify physical input-to-display latency.
 
@@ -3819,7 +3832,12 @@ pixels through encoding, transport, and drawing.
   optional clipboard sharing of text, images and files.
 - Video uses cumulative display acknowledgements. At most two frames await
   confirmation and the queue keeps only the latest pending frame. A slow
-  viewer reduces capture, encoding and network work.
+  viewer reduces capture, encoding and network work. When two individual
+  video ACKs arrive close together after round trips of at least 200 ms,
+  the sender can space out the second frame by waiting up to 120 ms.
+  Newer captures can replace it during that wait. This can reduce visible
+  pauses at the cost of some peak frame rate. Source and geometry changes,
+  native proofs and input repair frames bypass the wait.
 - Direct and relayed sessions use encrypted PSK-authenticated transport
   with ephemeral forward secrecy in v3. There is no independent per-device
   identity or automatic key rotation.

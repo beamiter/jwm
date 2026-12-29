@@ -1500,7 +1500,14 @@ impl<T> LatestMailbox<T> {
         Ok(CaptureDecision::Skip)
     }
 
+    #[cfg(test)]
     fn receive(&self) -> io::Result<Option<T>> {
+        self.receive_when(|_| Duration::ZERO)
+    }
+
+    // Keep the pending capture replaceable until its send slot. Recheck
+    // on each publication so proofs and changed geometry bypass pacing.
+    fn receive_when(&self, delay: impl Fn(&T) -> Duration) -> io::Result<Option<T>> {
         let mut state = self
             .state
             .lock()
@@ -1509,9 +1516,18 @@ impl<T> LatestMailbox<T> {
             if state.closed {
                 return Ok(None);
             }
-            if let Some(item) = state.latest.take() {
-                state.queued_at = None;
-                return Ok(Some(item));
+            if let Some(item) = state.latest.as_ref() {
+                let wait = delay(item);
+                if wait.is_zero() {
+                    state.queued_at = None;
+                    return Ok(state.latest.take());
+                }
+                state = self
+                    .ready
+                    .wait_timeout(state, wait)
+                    .map_err(|_| io::Error::other("remote frame mailbox lock was poisoned"))?
+                    .0;
+                continue;
             }
             state = self
                 .ready
@@ -1607,6 +1623,7 @@ struct AckObservation {
     bytes: u64,
     same_epoch_retired: u64,
     same_epoch_outstanding_before: u64,
+    paced: bool,
     jpeg_quality: u8,
     quality_epoch: u64,
     capture_to_ack: Duration,
@@ -1673,6 +1690,7 @@ impl JpegBacklog {
         // Tiny updates offer little bandwidth to recover by reducing
         // quality. Long waits here can reflect scheduling or link stalls.
         if ack.purpose != FramePurpose::Video
+            || ack.paced
             || ack.bytes < 4 * 1024
             || ack.same_epoch_outstanding_before != MAX_OUTSTANDING_FRAMES
             || ack.retired != 1
@@ -1940,7 +1958,72 @@ fn jpeg_quality_decrease(current: u8, floor: u8) -> u8 {
     current.saturating_sub(step).max(floor)
 }
 
+/// With two credits, tightly paired ACKs can reproduce a short gap and
+/// a long freeze on every round trip. Spread only the second video frame.
+/// Never delay the first credit, a control proof or a changed source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoPacing {
+    source_epoch: u64,
+    geometry_epoch: u64,
+    until: Instant,
+}
+
+impl VideoPacing {
+    const MIN_RTT: Duration = Duration::from_millis(200);
+
+    fn after_ack(
+        previous: Option<TimedAckObservation>,
+        current: TimedAckObservation,
+        remaining: Option<InFlightFrame>,
+    ) -> Option<Self> {
+        let previous = previous?;
+        let frame = remaining?;
+        let ack = current.ack;
+        if frame.purpose != FramePurpose::Video
+            || [previous.ack, ack].iter().any(|sample| {
+                sample.purpose != FramePurpose::Video
+                    || sample.retired != 1
+                    || sample.source_epoch != frame.source_epoch
+                    || sample.geometry_epoch != frame.geometry_epoch
+            })
+        {
+            return None;
+        }
+        let rtt = previous.ack.send_to_ack.min(ack.send_to_ack);
+        let gap = current
+            .observed_at
+            .checked_duration_since(previous.observed_at)?;
+        if rtt < Self::MIN_RTT || gap >= rtt / 5 * 2 {
+            return None;
+        }
+        // Count time already spent sending the first frame. Limit both
+        // the target spacing and the extra wait during a loss spike.
+        let until = (frame.sent_at + (rtt / 2).min(Duration::from_millis(250)))
+            .min(current.observed_at + Duration::from_millis(120));
+        (until > current.observed_at).then_some(Self {
+            source_epoch: frame.source_epoch,
+            geometry_epoch: frame.geometry_epoch,
+            until,
+        })
+    }
+
+    fn delay(self, frame: &PendingFrame, now: Instant) -> Duration {
+        if frame.source_version.epoch != self.source_epoch
+            || frame.frame.geometry_epoch() != self.geometry_epoch
+            || frame.native_proof_serial.is_some()
+            || frame.control_repair.is_some()
+            || frame.pointer_repair.is_some()
+        {
+            return Duration::ZERO;
+        }
+        self.until.saturating_duration_since(now)
+    }
+}
+
 struct FrameCreditState {
+    previous_ack: Option<TimedAckObservation>,
+    paced_at: Option<TimedAckObservation>,
+    pacing: Option<VideoPacing>,
     last_sent: Option<u64>,
     last_acked: Option<u64>,
     last_acked_epoch: Option<u64>,
@@ -1974,6 +2057,9 @@ impl FrameCredits {
     fn new() -> Self {
         Self {
             state: Mutex::new(FrameCreditState {
+                previous_ack: None,
+                paced_at: None,
+                pacing: None,
                 last_sent: None,
                 last_acked: None,
                 last_acked_epoch: None,
@@ -2014,7 +2100,7 @@ impl FrameCredits {
         &self,
         running: &AtomicBool,
         timeout: Duration,
-    ) -> io::Result<Option<Duration>> {
+    ) -> io::Result<Option<(Duration, Option<VideoPacing>)>> {
         let started = Instant::now();
         let mut state = self
             .state
@@ -2025,7 +2111,7 @@ impl FrameCredits {
                 return Ok(None);
             }
             if outstanding_frames(&state) < MAX_OUTSTANDING_FRAMES {
-                return Ok(Some(started.elapsed()));
+                return Ok(Some((started.elapsed(), state.pacing.take())));
             }
             // A wait is valid only while the referenced picture is still
             // outstanding. Recheck after each wake, including a timeout.
@@ -2239,11 +2325,36 @@ impl FrameCredits {
             bytes: target.bytes,
             same_epoch_retired,
             same_epoch_outstanding_before,
+            // Deliberately spreading frames can produce regular long ACK
+            // gaps without any extra queueing. Keep normal pressure, but
+            // don't amplify it while the measured delay stays stable.
+            paced: state.paced_at.is_some_and(|sample| {
+                let baseline = sample.ack.send_to_ack;
+                sample.ack.source_epoch == target.source_epoch
+                    && sample.ack.geometry_epoch == target.geometry_epoch
+                    && acknowledged_at.saturating_duration_since(sample.observed_at)
+                        < Duration::from_secs(3)
+                    && acknowledged_at.saturating_duration_since(target.sent_at)
+                        <= baseline + baseline / 4
+            }),
             jpeg_quality: target.jpeg_quality,
             quality_epoch: target.quality_epoch,
             capture_to_ack: acknowledged_at.saturating_duration_since(target.captured_at),
             send_to_ack: acknowledged_at.saturating_duration_since(target.sent_at),
         };
+        let current = TimedAckObservation {
+            ack: observation,
+            observed_at: acknowledged_at,
+        };
+        state.pacing = VideoPacing::after_ack(
+            state.previous_ack,
+            current,
+            state.in_flight.front().copied(),
+        );
+        if state.pacing.is_some() {
+            state.paced_at = Some(current);
+        }
+        state.previous_ack = Some(current);
         // The video sender can proceed as soon as this credit becomes visible.
         // Queue its quality feedback first, while the credit mutex excludes the
         // waiter; the observer only takes the independent scalar controller
@@ -2265,6 +2376,9 @@ impl FrameCredits {
             .or(state.last_acked_epoch);
         state.last_acked = state.last_sent;
         state.in_flight.clear();
+        state.previous_ack = None;
+        state.paced_at = None;
+        state.pacing = None;
         self.available.notify_all();
     }
 
@@ -2287,6 +2401,38 @@ impl FrameCredits {
                 .front()
                 .map(|frame| (*frame, now.saturating_duration_since(frame.sent_at))),
         }
+    }
+
+    // One last scheduled tick before the oldest frame is likely to
+    // release credit. Never wake capture early or keep polling a stall.
+    fn refresh_before_credit(&self, now: Instant, interval: Duration, cost: Duration) -> bool {
+        if cost > interval / 4 {
+            return false;
+        }
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let Some(sample) = state.previous_ack else {
+            return false;
+        };
+        let ack = sample.ack;
+        let rtt = ack.send_to_ack;
+        if ack.purpose != FramePurpose::Video
+            || ack.retired != 1
+            || !(VideoPacing::MIN_RTT..=MAX_BACKPRESSURE_REFRESH).contains(&rtt)
+            || now.saturating_duration_since(sample.observed_at) > rtt
+            || outstanding_frames(&state) != MAX_OUTSTANDING_FRAMES
+        {
+            return false;
+        }
+        state.in_flight.front().is_some_and(|frame| {
+            frame.purpose == FramePurpose::Video
+                && frame.source_epoch == ack.source_epoch
+                && frame.geometry_epoch == ack.geometry_epoch
+                && (frame.sent_at + rtt)
+                    .checked_duration_since(now + cost)
+                    .is_some_and(|remaining| remaining < interval)
+        })
     }
 
     #[cfg(feature = "remote-h264")]
@@ -6259,6 +6405,8 @@ fn stream_frames(
 
             match mailbox.capture_decision(refresh.delay(interval))? {
                 CaptureDecision::Capture => {}
+                CaptureDecision::Skip
+                    if credits.refresh_before_credit(tick, interval, refresh.capture_cost) => {}
                 CaptureDecision::Skip => {
                     telemetry.record_skipped();
                     continue;
@@ -6949,8 +7097,13 @@ fn send_frames_with_encoder_scoped<W: std::io::Write + SetWriteTimeout>(
             codec.encoder = None;
             codec.native = None;
         }
-        let Some(ack_wait) = credits.wait_for_credit(running, FRAME_ACK_TIMEOUT)? else {
+        let Some((ack_wait, pacing)) = credits.wait_for_credit(running, FRAME_ACK_TIMEOUT)? else {
             break;
+        };
+        let receive = || {
+            mailbox.receive_when(|pending| {
+                pacing.map_or(Duration::ZERO, |slot| slot.delay(pending, Instant::now()))
+            })
         };
         #[cfg(test)]
         let (next, is_region_followup) = match region_followup.take() {
@@ -6968,10 +7121,10 @@ fn send_frames_with_encoder_scoped<W: std::io::Write + SetWriteTimeout>(
                 let result = mailbox.receive_followup(pending, prefer_latest)?;
                 result
             }
-            None => (mailbox.receive()?, false),
+            None => (receive()?, false),
         };
         #[cfg(not(test))]
-        let next = mailbox.receive()?;
+        let next = receive()?;
         let Some(pending) = next else {
             break;
         };
@@ -8683,6 +8836,11 @@ fn receive_input_scoped(
                         acknowledged_at,
                         |ack| jpeg_quality.observe_ack_at(ack, acknowledged_at),
                     )? {
+                        if ack.purpose == FramePurpose::Video
+                            && let Some(clipboard) = clipboard
+                        {
+                            clipboard.note_video();
+                        }
                         if let Some(sources) = sources {
                             let mut state = sources.state.lock().unwrap();
                             let version = state.policy.current();
@@ -15125,6 +15283,153 @@ mod tests {
     }
 
     #[test]
+    fn paired_video_acks_spread_only_the_second_send_slot() {
+        let base = Instant::now();
+        let running = AtomicBool::new(true);
+        for (rtt, gap, wait) in [
+            (120, 20, 0),
+            (250, 42, 83),
+            (460, 95, 120),
+            (460, 220, 0),
+            (1_500, 200, 50),
+        ] {
+            let at = |ms| base + Duration::from_millis(ms);
+            let credits = FrameCredits::new();
+            for (seq, ms) in [(0, 0), (1, gap)] {
+                credits.mark_sent(seq, at(ms), at(ms), 4096, 70, 0).unwrap();
+            }
+            credits.acknowledge_at(0, at(rtt)).unwrap();
+            let grant = || {
+                credits
+                    .wait_for_credit(&running, Duration::ZERO)
+                    .unwrap()
+                    .unwrap()
+                    .1
+            };
+            assert!(
+                grant().is_none(),
+                "always release the first credit immediately"
+            );
+            credits.mark_sent(2, at(rtt), at(rtt), 4096, 70, 0).unwrap();
+            credits.acknowledge_at(1, at(rtt + gap)).unwrap();
+            let slot = grant();
+            assert_eq!(credits.outstanding(), 1);
+            assert!(grant().is_none(), "only one slot can be staggered");
+            if wait == 0 {
+                assert!(slot.is_none());
+                continue;
+            }
+            let slot = slot.unwrap();
+            let now = at(rtt + gap);
+            let mut next = test_pending_frame(0);
+            assert_eq!(slot.delay(&next, now), Duration::from_millis(wait));
+            assert_eq!(slot.delay(&next, slot.until), Duration::ZERO);
+            next.native_proof_serial = Some(1);
+            assert_eq!(slot.delay(&next, now), Duration::ZERO);
+            next.native_proof_serial = None;
+            next.source_version.epoch += 1;
+            assert_eq!(slot.delay(&next, now), Duration::ZERO);
+            next.source_version.epoch -= 1;
+            next.frame.test_rgb_mut().geometry_epoch += 1;
+            assert_eq!(slot.delay(&next, now), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn pacing_ignores_isolated_spikes_superseded_frames_and_nonvideo_acks() {
+        let base = Instant::now();
+        let previous = TimedAckObservation {
+            ack: quality_ack(Duration::from_millis(500), 4096, 1, 2, 70, 0),
+            observed_at: base,
+        };
+        let current = TimedAckObservation {
+            observed_at: base + Duration::from_millis(50),
+            ..previous
+        };
+        let credits = FrameCredits::new();
+        credits.mark_sent(0, base, base, 4096, 70, 0).unwrap();
+        let remaining = credits.state.lock().unwrap().in_flight.front().copied();
+        assert!(VideoPacing::after_ack(None, current, remaining).is_none());
+        assert!(VideoPacing::after_ack(Some(previous), current, None).is_none());
+        assert!(VideoPacing::after_ack(Some(previous), current, remaining).is_some());
+        for ack in [
+            AckObservation {
+                send_to_ack: Duration::from_millis(60),
+                ..previous.ack
+            },
+            AckObservation {
+                retired: 2,
+                ..previous.ack
+            },
+            AckObservation {
+                source_epoch: 3,
+                ..previous.ack
+            },
+            AckObservation {
+                geometry_epoch: 4,
+                ..previous.ack
+            },
+            AckObservation {
+                purpose: FramePurpose::VisualRepair,
+                ..previous.ack
+            },
+            AckObservation {
+                purpose: FramePurpose::NativeProof,
+                ..previous.ack
+            },
+        ] {
+            let previous = TimedAckObservation { ack, ..previous };
+            assert!(VideoPacing::after_ack(Some(previous), current, remaining).is_none());
+        }
+    }
+
+    #[test]
+    fn cheap_capture_can_refresh_only_on_the_last_tick_before_credit() {
+        let base = Instant::now();
+        let at = |millis| base + Duration::from_millis(millis);
+        let interval = Duration::from_millis(40);
+        let cost = Duration::from_millis(5);
+        let credits = FrameCredits::new();
+        credits.mark_sent(0, base, base, 4096, 70, 0).unwrap();
+        credits.mark_sent(1, at(200), at(200), 4096, 70, 0).unwrap();
+        credits.acknowledge_at(0, at(400)).unwrap();
+        assert!(!credits.refresh_before_credit(at(560), interval, cost));
+        credits.mark_sent(2, at(400), at(400), 4096, 70, 0).unwrap();
+        // The second ACK is expected at t=600. Reserve time for readback.
+        assert!(!credits.refresh_before_credit(at(555), interval, cost));
+        assert!(credits.refresh_before_credit(at(556), interval, cost));
+        assert!(!credits.refresh_before_credit(at(560), interval, interval / 2));
+        assert!(credits.refresh_before_credit(at(595), interval, cost));
+        assert!(!credits.refresh_before_credit(at(596), interval, cost));
+        assert!(!credits.refresh_before_credit(at(1200), interval, cost));
+        credits.abandon_source();
+        assert!(!credits.refresh_before_credit(at(560), interval, cost));
+    }
+
+    #[test]
+    fn paced_ack_spacing_does_not_amplify_pressure_until_latency_actually_grows() {
+        let base = Instant::now();
+        let at = |millis| base + Duration::from_millis(millis);
+        for (latency, paced) in [(480, true), (700, false)] {
+            let credits = FrameCredits::new();
+            for (seq, ms) in [(0, 0), (1, 120)] {
+                credits.mark_sent(seq, at(ms), at(ms), 4096, 70, 0).unwrap();
+            }
+            credits.acknowledge_at(0, at(480)).unwrap();
+            credits.mark_sent(2, at(480), at(480), 4096, 70, 0).unwrap();
+            credits.acknowledge_at(1, at(600)).unwrap();
+            let sent = credits.state.lock().unwrap().pacing.unwrap().until;
+            credits.mark_sent(3, sent, sent, 4096, 70, 0).unwrap();
+            let ack = credits
+                .acknowledge_at(2, at(480 + latency))
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack.paced, paced);
+            assert_eq!(JpegQualitySignals::pressure_for_ack(ack), 2);
+        }
+    }
+
+    #[test]
     fn frame_credits_are_cumulative_bounded_and_validate_future_acks() {
         let credits = FrameCredits::new();
         let running = AtomicBool::new(true);
@@ -15260,6 +15565,7 @@ mod tests {
             bytes,
             same_epoch_retired: retired,
             same_epoch_outstanding_before,
+            paced: false,
             jpeg_quality,
             quality_epoch,
             capture_to_ack: send_to_ack,
@@ -15320,6 +15626,13 @@ mod tests {
         let video = quality_ack(Duration::from_millis(800), 70_000, 1, 2, 85, 0);
         let mut backlog = JpegBacklog::default();
         for (gap_ms, ack) in [
+            (
+                300,
+                AckObservation {
+                    paced: true,
+                    ..video
+                },
+            ),
             (2, video),
             (900, video),
             (
