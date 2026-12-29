@@ -17,7 +17,7 @@ jobs:
   pair:
     if: github.repository == 'beamiter/jwm'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 47
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -38,7 +38,10 @@ jobs:
           /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_query_pair_receipt.py -v
       - name: Install native desktop dependencies
         id: native-deps
-        timeout-minutes: 8
+        # The 312-package closure was still downloading at the 8-minute
+        # deadline (run 52516582095). Reserve seven extra minutes for setup
+        # only; preserve all native test, comparison and per-request limits.
+        timeout-minutes: 15
         run: |
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x \
