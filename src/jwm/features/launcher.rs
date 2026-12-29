@@ -678,10 +678,34 @@ pub struct AgentEntry {
     pub monitor: Option<i32>,
     pub tag_mask: u64,
     pub can_reveal: bool,
-    // Keep both original and lowercased text so edits to public fields cannot
-    // accidentally reuse stale search metadata. The snapshot still caps 1000.
-    search_sources: [String; 4],
-    search_lowercase: [String; 4],
+    search: [SessionSearchKey; 4],
+}
+
+// Most session IDs, providers and project paths are already in search form.
+// Only retain a separate source for fields changed by case folding or NFC.
+// AgentEntry has public fields, so an edited value must bypass a stale key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionSearchKey {
+    original: Option<Box<str>>,
+    key: Box<str>,
+}
+
+impl SessionSearchKey {
+    fn new(source: &str) -> Self {
+        let key = lowercase_key(source).into_boxed_str();
+        Self {
+            original: (source != key.as_ref()).then(|| source.into()),
+            key,
+        }
+    }
+
+    fn get(&self, current: &str) -> std::borrow::Cow<'_, str> {
+        if self.original.as_deref().unwrap_or(&self.key) == current {
+            std::borrow::Cow::Borrowed(&self.key)
+        } else {
+            std::borrow::Cow::Owned(lowercase_key(current))
+        }
+    }
 }
 
 impl AgentEntry {
@@ -694,23 +718,33 @@ impl AgentEntry {
             .take(1000)
             .filter_map(|entry| {
                 let text = |key| {
-                    entry
+                    let value = entry
                         .get(key)
                         .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(256)
-                        .collect::<String>()
+                        .unwrap_or("");
+                    // Copy each bounded field once. The limit counts Unicode
+                    // scalars, while short fields also fit by byte length.
+                    if value.len() > 256
+                        && let Some((end, _)) = value.char_indices().nth(256)
+                    {
+                        return value[..end].to_owned();
+                    }
+                    value.to_owned()
                 };
-                let session_id = entry.get("session_id")?.as_str()?.to_owned();
+                let session_id = entry.get("session_id")?.as_str()?;
                 if session_id.is_empty() || session_id.len() > 256 {
                     return None;
                 }
-                let mut entry = Self {
-                    session_id,
-                    title: text("title"),
-                    project_id: text("project_id"),
-                    provider: text("provider"),
+                let title = text("title");
+                let project_id = text("project_id");
+                let provider = text("provider");
+                let search =
+                    [title.as_str(), &project_id, &provider, session_id].map(SessionSearchKey::new);
+                Some(Self {
+                    session_id: session_id.to_owned(),
+                    title,
+                    project_id,
+                    provider,
                     host_id: text("host_id"),
                     pane_id: text("pane_id"),
                     status: text("status"),
@@ -735,18 +769,8 @@ impl AgentEntry {
                         .get("can_reveal")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
-                    search_sources: Default::default(),
-                    search_lowercase: Default::default(),
-                };
-                entry.search_sources = [
-                    entry.title.clone(),
-                    entry.project_id.clone(),
-                    entry.provider.clone(),
-                    entry.session_id.clone(),
-                ];
-                entry.search_lowercase =
-                    std::array::from_fn(|i| lowercase_key(&entry.search_sources[i]));
-                Some(entry)
+                    search,
+                })
             })
             .collect()
     }
@@ -758,13 +782,7 @@ impl AgentEntry {
             &self.provider,
             &self.session_id,
         ];
-        std::array::from_fn(|i| {
-            if current[i].as_str() == self.search_sources[i] {
-                std::borrow::Cow::Borrowed(self.search_lowercase[i].as_str())
-            } else {
-                std::borrow::Cow::Owned(lowercase_key(current[i]))
-            }
-        })
+        std::array::from_fn(|i| self.search[i].get(current[i]))
     }
 
     pub fn row(&self) -> String {
@@ -781,7 +799,7 @@ impl AgentEntry {
         let location = match (self.monitor, self.tag_mask) {
             (Some(monitor), mask) if mask != 0 => format!(
                 "Display {} / Tag {}",
-                monitor + 1,
+                i64::from(monitor) + 1,
                 mask.trailing_zeros() + 1
             ),
             _ => "location unavailable".into(),
@@ -2627,6 +2645,29 @@ mod tests {
             scene_rows(&parse_query("Scenes: 开发 JWM"), &scenes),
             [LauncherRow::Scene(0)]
         );
+    }
+
+    #[test]
+    fn session_snapshot_bounds_unicode_and_shares_unchanged_search_keys() {
+        let id = "é".repeat(128);
+        let title = "🙂".repeat(256);
+        let mut sessions = AgentEntry::from_snapshot(&serde_json::json!({"sessions":[
+            {"session_id":format!("{id}x"),"revision":1},
+            {"session_id":id,"title":format!("{title}x"),"project_id":"Cafe\u{301}",
+             "provider":"forge","revision":1,"monitor":i32::MAX,"tag_mask":1},
+        ]}));
+        assert_eq!(sessions.len(), 1);
+        let session = &mut sessions[0];
+        assert_eq!(session.title, title);
+        assert_eq!(session.session_id, id);
+        assert_eq!(session.search[0].original, None);
+        assert_eq!(session.search[1].original.as_deref(), Some("Cafe\u{301}"));
+        assert_eq!(session.search[2].original, None);
+        assert_eq!(session.search[3].original, None);
+        assert_eq!(session.search_fields()[1], "café");
+        assert!(session.row().contains("Display 2147483648"));
+        session.provider = "FROST".into();
+        assert_eq!(session.search_fields()[2], "frost");
     }
 
     #[test]
