@@ -1,0 +1,2 @@
+{"variant": "baseline-worker", "target_opened": false, "decoder_error": true, "exit_code": 1, "stdout_bytes": 0}
+{"variant": "narrow-worker", "target_opened": false, "decoder_error": true, "exit_code": 1, "stdout_bytes": 0}

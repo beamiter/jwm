@@ -568,6 +568,16 @@ pub fn run_validation(expected: &str, path: &Path) -> Result<(), String> {
         .write_all(VALID)
         .map_err(|e| e.to_string())
 }
+// Only verified MPEG-4 AAC caps: do not expose unknown audio, mixed
+// alternatives, raw media, container or adaptive-source caps.
+fn preview_aac_caps(caps: &gst::CapsRef) -> bool {
+    !caps.is_empty()
+        && !caps.is_any()
+        && caps.iter().all(|structure| {
+            structure.name() == "audio/mpeg" && structure.get::<i32>("mpegversion").ok() == Some(4)
+        })
+}
+
 pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), String> {
     let seconds = seconds.parse::<f64>().map_err(|e| e.to_string())?;
     if !seconds.is_finite() || seconds < 0. {
@@ -589,6 +599,20 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
     );
     if let Ok(bin) = pipeline.clone().dynamic_cast::<gst::Bin>() {
         bin.connect_deep_element_added(|_, _, element| {
+            // Thumbnail output is video-only. Preserve the earlier source
+            // admission handler and expose known compressed audio without
+            // constructing its decoder. Never affect regular playback.
+            if element
+                .factory()
+                .is_some_and(|f| f.name() == "uridecodebin")
+            {
+                element.connect("autoplug-continue", false, |values| {
+                    let audio = values[2]
+                        .get::<gst::Caps>()
+                        .is_ok_and(|caps| preview_aac_caps(&caps));
+                    Some((!audio).to_value())
+                });
+            }
             if element
                 .factory()
                 .is_some_and(|factory| factory.name().starts_with("avdec_"))
@@ -702,6 +726,40 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
 #[cfg(test)]
 mod result_wake_tests {
     use super::*;
+
+    #[test]
+    fn preview_aac_admission_is_narrow_and_rejects_mixed_caps() {
+        gst::init().unwrap();
+        for (caps, expected) in [
+            ("audio/mpeg,mpegversion=(int)4", true),
+            (
+                "audio/mpeg,mpegversion=(int)4,stream-format=(string)raw",
+                true,
+            ),
+            (
+                "audio/mpeg,mpegversion=(int)4;audio/mpeg,mpegversion=(int)4",
+                true,
+            ),
+            ("audio/mpeg,mpegversion=(int)1", false),
+            ("audio/mpeg,mpegversion=(int)2", false),
+            ("audio/mpeg,mpegversion=(int){2,4}", false),
+            ("audio/mpeg", false),
+            ("audio/x-opus", false),
+            ("audio/x-raw", false),
+            ("audio/mpeg,mpegversion=(int)4;video/x-h264", false),
+            ("application/x-hls", false),
+            ("application/vnd.apple.mpegurl", false),
+            ("application/dash+xml", false),
+            ("ANY", false),
+            ("EMPTY", false),
+        ] {
+            assert_eq!(
+                preview_aac_caps(&caps.parse::<gst::Caps>().unwrap()),
+                expected,
+                "{caps}"
+            );
+        }
+    }
 
     #[test]
     fn frame_cache_is_bounded_exact_and_invalidates_source_and_executable() {

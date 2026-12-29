@@ -447,3 +447,111 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
     println!("THUMBNAIL_CACHE pairs=14 exact_pixels=14 validation_hits=14 raw_ms={pairs:?}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires ffmpeg and real GStreamer decoding"]
+fn video_only_thumbnail_is_byte_identical_with_two_aac_tracks() {
+    use std::process::Stdio;
+
+    let root = std::env::temp_dir().join(format!("jwm-thumbnail-aac-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    struct OwnedFixture(std::path::PathBuf);
+    impl Drop for OwnedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let fixture = OwnedFixture(root);
+    let video = fixture.0.join("video.mp4");
+    let av = fixture.0.join("two-audio.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+                "-t",
+                "4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads",
+                "2",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&video)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=300:sample_rate=48000",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-t",
+                "4",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&av)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let decode = |file: &Path, seconds: &str| {
+        let stamp = jwm_video::resume::stamp(&std::fs::metadata(file).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let output = Command::new(env!("CARGO_BIN_EXE_jwm-video"))
+            .args(["--thumbnail-worker", seconds, &stamp])
+            .arg(file)
+            .stdin(Stdio::from(std::fs::File::open(file).unwrap()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "worker failure: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.len(), 24 + 160 * 90 * 4);
+        assert_eq!(&output.stdout[..8], b"JWMTILE1");
+        assert_eq!(&output.stdout[8..12], &160u32.to_le_bytes());
+        assert_eq!(&output.stdout[12..16], &90u32.to_le_bytes());
+        output.stdout
+    };
+    for seconds in ["0", "0.75", "1.5", "2.5"] {
+        let without = decode(&video, seconds);
+        let with = decode(&av, seconds);
+        assert_eq!(without, with, "video packet differed at {seconds}");
+        println!("THUMBNAIL_AAC_EXACT two audio tracks at {seconds}s");
+    }
+}
