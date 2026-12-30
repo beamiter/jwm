@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Isolated X11/AT-SPI queue input during unchanged or actual metadata scan."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,15 @@ from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_meta
 from sparse_removal_receipt import retained_digest, verify_removal
 
 
-def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False):
+def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False,
+        pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False):
+    if pair_fixture is not None:
+        assert not (metadata_scan or cancel_scan or sparse_removal or permuted_prior)
+        assert pair_variant in ("baseline", "candidate") and pair_receipt is not None
+    if permuted_prior:
+        assert sparse_removal and count == 100000
+    if pair_fixture is not None or permuted_prior:
+        from music_prior_pair import admission, parse_trace, permute_catalog, validate_trace, BASELINE, CANDIDATE
     assert not cancel_scan or metadata_scan
     assert not sparse_removal or (not metadata_scan and not cancel_scan and count >= 4096)
     with tempfile.TemporaryDirectory(prefix="jwm-music-unchanged-gtk-") as temp:
@@ -35,11 +44,22 @@ def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=
         # The product caps a complete scan at 100,000 entries. In the
         # metadata case one entry is new: do not exceed that unchanged gate.
         existing_count = count - 1 if metadata_scan else count
-        root, fixture_db, target = seed(binaries / "jwm-music-library", work, existing_count)
+        if pair_fixture is None:
+            root, fixture_db, target = seed(binaries / "jwm-music-library", work, existing_count)
+            if permuted_prior:
+                permute_catalog(fixture_db, count)
+        else:
+            root, fixture_db, target = (Path(pair_fixture[key]) for key in ("root", "database", "target"))
+            assert root.is_dir() and not root.is_symlink() and target.parent == root
         database = directory / "library.sqlite3"
         with sqlite3.connect(fixture_db) as source, sqlite3.connect(database) as destination:
             source.backup(destination)
         before = catalog_digest(database)
+        if pair_fixture is not None:
+            assert before == pair_fixture["catalog_sha256"]
+            assert admission(database, root) == pair_fixture["sample"]
+        if permuted_prior:
+            assert admission(database, root)["bulk"]
         removed = []
         if sparse_removal:
             removed = [root / f"track-{i:06}.wav" for i in range(16)]
@@ -375,7 +395,8 @@ os.execv(real, [real, *sys.argv[1:]])
                                  and n.getState().contains(pyatspi.STATE_SHOWING) for n in nodes()))
                 assert_parked()
                 phase = "actual pinned-file metadata extraction" if metadata_scan else "preflight"
-                print(f"PASS {count} queue input during {phase} {(time.monotonic_ns()-start)/1e6:.1f}ms",
+                queue_input_ms = (time.monotonic_ns()-start)/1e6
+                print(f"PASS {count} queue input during {phase} {queue_input_ms:.1f}ms",
                       flush=True)
                 if metadata_scan:
                     # The original input has committed while the new file is
@@ -478,6 +499,13 @@ os.execv(real, [real, *sys.argv[1:]])
                     assert abs(checkpoint[2] - prior[2]) < 100_000
                     call("org.mpris.MediaPlayer2", "Quit")
                     assert process.wait(timeout=8) == 0
+                    if permuted_prior:
+                        records = parse_trace((work/"music.log").read_text().splitlines())
+                        assert [r["tracks"] for r in records] == [count, count, count-len(removed)]
+                        assert all(r["bulk"] and r["count"] == 64 and
+                                   r["ascending"] >= 16 and r["descending"] >= 16 for r in records)
+                        print("PASS permuted prior bulk branch on cancel, retry and no-op: "
+                              + json.dumps(records), flush=True)
                     print(f"PASS {count} native sparse removal exact 16; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved", flush=True)
                     return
                 # Hold the real writer across the complete no-op traversal
@@ -489,6 +517,14 @@ os.execv(real, [real, *sys.argv[1:]])
                         release.touch()
                         expected = f"Indexed 0, unchanged {count}, removed 0, rejected 0"
                         wait(lambda: any(n.name == expected for n in nodes()), seconds=30)
+                        if pair_fixture is not None:
+                            scan_ms = (time.monotonic_ns()-start)/1e6
+                            # Measure the exact actionable selection and
+                            # visible current queue row before the fixture's
+                            # expensive independent digest verification.
+                            wait(lambda: library_target() and any(n.name == "▶ Pressure Target"
+                                 and n.getState().contains(pyatspi.STATE_SHOWING) for n in nodes()))
+                            actionable_ms = (time.monotonic_ns()-start)/1e6
                         assert catalog_digest(database) == before
                         assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
                         writer.rollback()
@@ -503,6 +539,23 @@ os.execv(real, [real, *sys.argv[1:]])
                 assert catalog_digest(database, exclude=new_track if metadata_scan else None) == before
                 call("org.mpris.MediaPlayer2", "Quit")
                 assert process.wait(timeout=8) == 0
+                if pair_fixture is not None:
+                    trace_lines = (work/"music.log").read_text().splitlines()
+                    records = parse_trace(trace_lines)
+                    assert len(records) == 1
+                    trace = records[0]
+                    validate_trace(trace, pair_fixture, pair_variant)
+                    assert 0 < trace["stage_ms"] <= scan_ms <= actionable_ms
+                    receipt = {k: pair_fixture[k] for k in ("layout", "catalog_sha256", "payload_sha256", "sample", "tracks")}
+                    receipt.update(variant=pair_variant, revision=BASELINE if pair_variant=="baseline" else CANDIDATE,
+                        outcome="native-noop-queue-checkpoint-exact", trace=trace,
+                        stage_ms=trace["stage_ms"], scan_ms=scan_ms, actionable_ms=actionable_ms,
+                        queue_input_ms=queue_input_ms)
+                    with pair_receipt.with_suffix(".trace").open("x") as output:
+                        output.write("\n".join(line for line in trace_lines
+                                               if line.startswith("JWM_MUSIC_PRIOR_TEST "))+"\n")
+                    with pair_receipt.open("x") as output:
+                        json.dump(receipt,output,indent=2)
                 status = "post-scan playback and paused checkpoint exact" if metadata_scan else "paused checkpoint preserved"
                 print(f"PASS {count} queue identity, visible row, {status}", flush=True)
             finally:
@@ -517,11 +570,14 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
     parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
+    parser.add_argument("--permuted-prior", action="store_true", help="private instrumented 100K sparse fixture with permuted catalog IDs")
     parser.add_argument("--sparse-removal", action="store_true", help="cancel sparse removal under held writer, retry with active queue")
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
     if args.sparse_removal and (args.metadata_scan or args.cancel_metadata_scan):
         parser.error("sparse removal is independent of metadata modes")
+    if args.permuted_prior and (not args.sparse_removal or args.tracks != [100000]):
+        parser.error("permuted prior requires a single 100K sparse removal fixture")
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior)
