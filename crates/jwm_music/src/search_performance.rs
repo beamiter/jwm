@@ -1329,3 +1329,232 @@ fn scan_cancellation_rolls_back_new_tracks_and_reuses_connection() {
     assert!(cancelled.load(Ordering::Relaxed));
     assert!(fs::read(root.join("0000.wav")).unwrap() == b"stub audio");
 }
+
+#[test]
+fn sparse_removal_resolves_live_ids_and_preserves_other_root_queue_and_fts() {
+    let fixture = Fixture::new();
+    let mut library = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    seed(&mut library.connection, 4096);
+    let db = &library.connection;
+    db.execute_batch(
+        "INSERT INTO roots VALUES(2,'/other');
+         INSERT INTO tracks VALUES(9000,2,'/other/keep.wav','other','other','artist','album',1);
+         CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+         CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+         INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;
+         INSERT INTO scan_seen(path,identity) SELECT path,identity FROM scan_prior WHERE path NOT LIKE '%0000003.wav';
+         UPDATE tracks SET id=9001 WHERE path='/library/track-0000003.wav';
+         INSERT INTO queue_items(track_id,identity) VALUES(9000,'other'),(9001,'fixture');
+         UPDATE queue_state SET cursor=1;",
+    ).unwrap();
+    assert!(!scan_catalog_changed_by_id(db, 1).unwrap());
+    assert!(!stage_sparse_removals(db, 4095, 4094).unwrap());
+    assert!(!stage_sparse_removals(db, 4096, 4096).unwrap());
+    assert!(!stage_sparse_removals(db, 4096, 4094).unwrap());
+    assert!(stage_sparse_removals(db, 4096, 4095).unwrap());
+    assert_eq!(db.execute(
+        "DELETE FROM tracks WHERE id IN (SELECT t.id FROM scan_removed r CROSS JOIN tracks t ON t.path=r.path WHERE t.root_id=?1)",
+        [1],
+    ).unwrap(),1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tracks WHERE root_id=1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        4095
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tracks WHERE id=9001", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM queue_items WHERE id=2", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT cursor FROM queue_state", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM queue_items WHERE track_id=9000",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(library.search("special", 50).unwrap().is_empty());
+    assert_eq!(
+        library.search("other", 50).unwrap()[0].path,
+        "/other/keep.wav"
+    );
+}
+
+#[test]
+fn scan_sparse_removal_keeps_existing_queue_and_resolves_exact_catalog() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("music");
+    fs::create_dir(&root).unwrap();
+    for i in 0..4096 {
+        fs::write(root.join(format!("{i:04}.wav")), b"fixture").unwrap();
+    }
+    let mut lib = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    lib.add_root(&root).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+        Ok(Track {
+            path: path.to_str().unwrap().into(),
+            title: path.file_stem().unwrap().to_str().unwrap().into(),
+            artist: "fixture".into(),
+            album: "album".into(),
+            duration_seconds: Some(1.),
+        })
+    };
+    assert_eq!(
+        lib.scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap()
+            .indexed,
+        4096
+    );
+    let kept = lib.enqueue(&root.join("0000.wav")).unwrap();
+    let removed = lib.enqueue(&root.join("0001.wav")).unwrap();
+    fs::remove_file(root.join("0001.wav")).unwrap();
+    let summary = lib
+        .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+        .unwrap();
+    assert_eq!(
+        (summary.unchanged, summary.indexed, summary.removed),
+        (4095, 0, 1)
+    );
+    assert_eq!(
+        lib.connection
+            .query_row("SELECT count(*) FROM scan_removed", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let queue = lib.queue().unwrap();
+    assert_eq!(queue.iter().map(|q| q.id).collect::<Vec<_>>(), vec![kept]);
+    assert_ne!(kept, removed);
+    assert!(lib.search("0001", 50).unwrap().is_empty());
+    assert_eq!(lib.search("0000", 50).unwrap().len(), 1);
+    assert_eq!(
+        lib.scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap()
+            .removed,
+        0
+    );
+    lib.connection
+        .execute(
+            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+#[ignore = "paired sparse deletion writer segment on 100K disposable SQLite catalog"]
+fn compare_sparse_removal_writer_latency() {
+    let fixture = Fixture::new();
+    let mut library = Library::open(&fixture.0.join("catalog.sqlite")).unwrap();
+    seed(&mut library.connection, 100_000);
+    let db = &library.connection;
+    db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+        CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+        INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;
+        INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id%195=0 LIMIT 512;
+        UPDATE queue_state SET cursor=1;").unwrap();
+    ensure_queue_track_index(db).unwrap();
+    let snapshot = |sql: &str| {
+        let mut s = db.prepare(sql).unwrap();
+        s.query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let queue = snapshot("SELECT track_id FROM queue_items ORDER BY id");
+    for n in [1usize, 16, 256] {
+        db.execute_batch("DELETE FROM scan_seen;").unwrap();
+        db.execute(
+            "INSERT INTO scan_seen(path,identity) SELECT path,identity FROM tracks WHERE id>?1",
+            [n as i64],
+        )
+        .unwrap();
+        let expected: Vec<_> = queue.iter().copied().filter(|id| *id > n as i64).collect();
+        let run = |candidate: bool| {
+            let mut staging = 0.;
+            if candidate {
+                db.execute_batch("BEGIN;").unwrap();
+                let started = Instant::now();
+                assert!(stage_sparse_removals(db, 100_000, 100_000 - n).unwrap());
+                db.execute_batch("COMMIT;").unwrap();
+                staging = started.elapsed().as_secs_f64() * 1000.;
+            }
+            db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let start = Instant::now();
+            let removed = if candidate {
+                delete_sparse_removals(db, 1).unwrap()
+            } else {
+                db.execute("DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",[1]).unwrap()
+            };
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(removed, n);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                100_000 - n as i64
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM tracks WHERE id<=?1",
+                    [n as i64],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                snapshot("SELECT track_id FROM queue_items ORDER BY id"),
+                expected
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM search WHERE search MATCH 'catalog'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                100_000 - n as i64
+            );
+            db.execute_batch("ROLLBACK;").unwrap();
+            assert_eq!(
+                snapshot("SELECT track_id FROM queue_items ORDER BY id"),
+                queue
+            );
+            assert_eq!(
+                db.query_row("SELECT cursor FROM queue_state", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            (ms, staging)
+        };
+        for pair in 0..16 {
+            let control = pair % 4 >= 2;
+            let (old, new) = if pair % 2 == 0 {
+                (run(false), run(!control))
+            } else {
+                let b = run(!control);
+                (run(false), b)
+            };
+            println!(
+                "SPARSE_REMOVE,{n},{pair},{control},{:.6},{:.6},{:.6}",
+                old.0, new.0, new.1
+            );
+        }
+    }
+}

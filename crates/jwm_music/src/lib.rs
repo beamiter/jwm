@@ -865,6 +865,14 @@ impl Library {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
+        // Compute a small missing-path set on the private TEMP transaction,
+        // before taking the catalog writer. Do not retain original rowids:
+        // an equivalent path/identity can acquire a different rowid.
+        let sparse_removals =
+            stage_sparse_removals(&staging, original_tracks, summary.unchanged + replaced)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
         staging.commit()?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
@@ -915,10 +923,16 @@ impl Library {
         // not count. Avoid a full anti-join under the writer for tag edits.
         if summary.unchanged + replaced != original_tracks {
             ensure_queue_track_index(&transaction)?;
-            summary.removed = transaction.execute(
-                "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
-                [root_id],
-            )?;
+            summary.removed = if sparse_removals {
+                // Resolve current IDs by unique path inside the same writer
+                // transaction, after today's exact catalog equality proof.
+                delete_sparse_removals(&transaction, root_id)?
+            } else {
+                transaction.execute(
+                    "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
+                    [root_id],
+                )?
+            };
         }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
@@ -927,6 +941,40 @@ impl Library {
         Ok(summary)
     }
 }
+// Only a small deletion set on a large root can amortize this additional
+// private work by shortening the catalog writer critical section.
+fn stage_sparse_removals(
+    connection: &Connection,
+    original_tracks: usize,
+    covered_tracks: usize,
+) -> rusqlite::Result<bool> {
+    let missing = original_tracks.saturating_sub(covered_tracks);
+    if original_tracks < 4096 || !(1..=256).contains(&missing) {
+        return Ok(false);
+    }
+    connection.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scan_removed(path TEXT PRIMARY KEY) WITHOUT ROWID;
+         DELETE FROM scan_removed;",
+    )?;
+    let staged = connection.execute(
+        "INSERT INTO scan_removed SELECT path FROM scan_prior
+         WHERE path NOT IN (SELECT path FROM scan_seen)",
+        [],
+    )?;
+    // The count is only an admission proof. Unexpected sets use the existing
+    // deletion path; they do not change the scan's validity or success gate.
+    Ok(staged == missing)
+}
+
+fn delete_sparse_removals(connection: &Connection, root_id: i64) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM tracks WHERE id IN (
+            SELECT t.id FROM scan_removed r CROSS JOIN tracks t
+            ON t.path=r.path WHERE t.root_id=?1)",
+        [root_id],
+    )
+}
+
 fn busy_budget(db: &Connection) -> rusqlite::Result<Duration> {
     // SQLite's busy timeout is a nonnegative signed 32-bit millisecond
     // value. rusqlite implements checked FromSql for u32, not u64.
