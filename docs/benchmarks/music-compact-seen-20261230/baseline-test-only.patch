@@ -1,0 +1,56 @@
+--- a/crates/jwm_music/src/lib.rs
++++ b/crates/jwm_music/src/lib.rs
+@@ -3349,6 +3349,10 @@
+             std::fs::read(base.join(".jwm-scan-benchmark")).unwrap(),
+             b"owned synthetic scan fixture\n"
+         );
++        let count = std::env::var("JWM_SCAN_PAIR_COUNT")
++            .map(|value| value.parse::<usize>().unwrap())
++            .unwrap_or(30_000);
++        assert!([30_000, 100_000].contains(&count));
+         let root = base.join("music");
+         let mut lib = Library::open(&base.join("catalog.db")).unwrap();
+         lib.add_root(&root).unwrap();
+@@ -3365,7 +3369,7 @@
+         let initial = lib
+             .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+             .unwrap();
+-        assert_eq!(initial.indexed + initial.unchanged, 30_000);
++        assert_eq!(initial.indexed + initial.unchanged, count);
+         type Row = (
+             i64,
+             i64,
+@@ -3395,7 +3399,7 @@
+             .unwrap()
+         };
+         let before = rows(&lib.connection);
+-        assert_eq!(before.len(), 30_000);
++        assert_eq!(before.len(), count);
+         if lib.queue().unwrap().is_empty() {
+             let id = lib.enqueue(Path::new(&before[0].2)).unwrap();
+             let source = lib.open_queued_session(Some(id)).unwrap();
+@@ -3432,7 +3436,7 @@
+                 summary.removed,
+                 summary.rejected
+             ),
+-            (30_000, 30_000, 0, 0, 0)
++            (count, count, 0, 0, 0)
+         );
+         assert_eq!(rows(&lib.connection), before);
+         assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
+@@ -3443,6 +3447,15 @@
+                 [],
+             )
+             .unwrap();
++        let page = |name: &str| {
++            lib.connection
++                .query_row(&format!("PRAGMA temp.{name}"), [], |row| {
++                    row.get::<_, i64>(0)
++                })
++                .unwrap()
++        };
++        let occupied = (page("page_count") - page("freelist_count")) * page("page_size");
++        println!("SCAN_TEMP_OCCUPIED,{count},{occupied}");
+         println!("SCAN_IDENTITY_PAIR,{ms:.6}");
+     }
+ }

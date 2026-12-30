@@ -1343,6 +1343,8 @@ fn sparse_removal_resolves_live_ids_and_preserves_other_root_queue_and_fts() {
          CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
          INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;
          INSERT INTO scan_seen(path,identity) SELECT path,identity FROM scan_prior WHERE path NOT LIKE '%0000003.wav';
+         CREATE TEMP TABLE scan_confirmed(track_id INTEGER PRIMARY KEY);
+         INSERT INTO scan_confirmed SELECT track_id FROM scan_prior WHERE path NOT LIKE '%0000003.wav';
          UPDATE tracks SET id=9001 WHERE path='/library/track-0000003.wav';
          INSERT INTO queue_items(track_id,identity) VALUES(9000,'other'),(9001,'fixture');
          UPDATE queue_state SET cursor=1;",
@@ -1466,6 +1468,7 @@ fn compare_sparse_removal_writer_latency() {
     let db = &library.connection;
     db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
         CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+        CREATE TEMP TABLE scan_confirmed(track_id INTEGER PRIMARY KEY);
         INSERT INTO scan_prior SELECT id,path,identity FROM tracks WHERE root_id=1;
         INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id%195=0 LIMIT 512;
         UPDATE queue_state SET cursor=1;").unwrap();
@@ -1479,9 +1482,15 @@ fn compare_sparse_removal_writer_latency() {
     };
     let queue = snapshot("SELECT track_id FROM queue_items ORDER BY id");
     for n in [1usize, 16, 256] {
-        db.execute_batch("DELETE FROM scan_seen;").unwrap();
+        db.execute_batch("DELETE FROM scan_seen; DELETE FROM scan_confirmed;")
+            .unwrap();
         db.execute(
             "INSERT INTO scan_seen(path,identity) SELECT path,identity FROM tracks WHERE id>?1",
+            [n as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO scan_confirmed SELECT track_id FROM scan_prior WHERE track_id>?1",
             [n as i64],
         )
         .unwrap();
@@ -1613,6 +1622,7 @@ fn compare_sparse_removal_queue_admission() {
     let db = &lib.connection;
     db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
         CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+        CREATE TEMP TABLE scan_confirmed(track_id INTEGER PRIMARY KEY);
         CREATE TEMP TABLE original_removed AS SELECT * FROM tracks WHERE id<=256;
         INSERT INTO scan_prior SELECT id,path,identity FROM tracks;").unwrap();
     let original_queue = lib
@@ -1623,9 +1633,15 @@ fn compare_sparse_removal_queue_admission() {
         .collect::<Vec<_>>();
     ensure_queue_track_index(db).unwrap();
     for n in [1usize, 16, 256] {
-        db.execute_batch("DELETE FROM scan_seen;").unwrap();
+        db.execute_batch("DELETE FROM scan_seen; DELETE FROM scan_confirmed;")
+            .unwrap();
         db.execute(
             "INSERT INTO scan_seen(path,identity) SELECT path,identity FROM tracks WHERE id>?1",
+            [n as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO scan_confirmed SELECT track_id FROM scan_prior WHERE track_id>?1",
             [n as i64],
         )
         .unwrap();

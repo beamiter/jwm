@@ -1,0 +1,12 @@
+{"cpu": 2, "pair": 0, "modes": ["baseline", "candidate"], "ms": [1092.237216, 812.821801], "temp_occupied_bytes": [43245568, 22278144], "exact": true}
+{"cpu": 2, "pair": 1, "modes": ["candidate", "baseline"], "ms": [838.777036, 1177.91922], "temp_occupied_bytes": [22278144, 43245568], "exact": true}
+{"cpu": 2, "pair": 2, "modes": ["baseline", "baseline"], "ms": [1181.156222, 933.235059], "temp_occupied_bytes": [43245568, 43245568], "exact": true}
+{"cpu": 2, "pair": 3, "modes": ["baseline", "baseline"], "ms": [841.301628, 1088.598649], "temp_occupied_bytes": [43245568, 43245568], "exact": true}
+{"cpu": 2, "pair": 4, "modes": ["baseline", "candidate"], "ms": [989.371462, 930.868946], "temp_occupied_bytes": [43245568, 22278144], "exact": true}
+{"cpu": 2, "pair": 5, "modes": ["candidate", "baseline"], "ms": [849.703425, 1079.087669], "temp_occupied_bytes": [22278144, 43245568], "exact": true}
+{"cpu": 2, "pair": 6, "modes": ["baseline", "baseline"], "ms": [940.878186, 945.908081], "temp_occupied_bytes": [43245568, 43245568], "exact": true}
+{"cpu": 2, "pair": 7, "modes": ["baseline", "baseline"], "ms": [1058.100462, 1038.081251], "temp_occupied_bytes": [43245568, 43245568], "exact": true}
+{"cpu": 2, "pair": 8, "modes": ["baseline", "candidate"], "ms": [764.191625, 1514.609885], "temp_occupied_bytes": [43245568, 22278144], "exact": true}
+{"cpu": 2, "pair": 9, "modes": ["candidate", "baseline"], "ms": [1156.785546, 1310.200647], "temp_occupied_bytes": [22278144, 43245568], "exact": true}
+{"cpu": 2, "pair": 10, "modes": ["baseline", "baseline"], "ms": [884.536571, 859.799683], "temp_occupied_bytes": [43245568, 43245568], "exact": true}
+{"cpu": 2, "pair": 11, "modes": ["baseline", "baseline"], "ms": [1222.237238, 1118.662788], "temp_occupied_bytes": [43245568, 43245568], "exact": true}

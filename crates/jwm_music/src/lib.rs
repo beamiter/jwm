@@ -817,7 +817,10 @@ impl Library {
         // connection. Preserve the unique path lookup used during traversal
         // and record the original track ID as an integer lookup hint for the
         // publication comparison. The ID is not part of catalog equality.
-        // Keep scan_seen layout unchanged for new track publication.
+        // Keep changed/new scan_seen rows in their original visit order.
+        // Confirm prior paths by their private snapshot ID, never by a
+        // current catalog rowid. Materialize the original seen paths only
+        // when the existing full-removal fallback needs them.
         // Walk and probe without keeping the main writer locked.
         let original_tracks = stage_prior_snapshot(&self.connection, root_id)?;
         let directory = std::fs::OpenOptions::new()
@@ -836,9 +839,10 @@ impl Library {
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let (mut summary, replaced) = {
             let mut scan = Scan {
-                prior_identity: staging.prepare("SELECT identity FROM scan_prior WHERE path=?1")?,
-                stage_unchanged: staging
-                    .prepare("INSERT INTO scan_seen(path,identity) VALUES(?1,?2)")?,
+                prior_identity: staging
+                    .prepare("SELECT track_id,identity FROM scan_prior WHERE path=?1")?,
+                confirm_prior: staging
+                    .prepare("INSERT INTO scan_confirmed(track_id) VALUES(?1)")?,
                 stage_changed: staging.prepare(
                     "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
                          VALUES(?1,?2,?3,?4,?5,?6)",
@@ -858,8 +862,17 @@ impl Library {
         // Compute a small missing-path set on the private TEMP transaction,
         // before taking the catalog writer. Do not retain original rowids:
         // an equivalent path/identity can acquire a different rowid.
-        let sparse_removals =
-            stage_sparse_removals(&staging, original_tracks, summary.unchanged + replaced)?;
+        let covered = summary.unchanged + replaced;
+        let sparse_removals = stage_sparse_removals(&staging, original_tracks, covered)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        if covered != original_tracks && !sparse_removals {
+            // Preserve the existing broad-removal SQL and writer critical
+            // section: recover its exact seen path set in the private TEMP
+            // transaction, while the prior snapshot IDs are still local.
+            materialize_confirmed_paths(&staging)?;
+        }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -994,8 +1007,10 @@ fn stage_prior_snapshot(db: &Connection, root_id: i64) -> rusqlite::Result<usize
         "CREATE TEMP TABLE IF NOT EXISTS scan_prior(track_id INTEGER PRIMARY KEY, path TEXT NOT NULL, identity TEXT NOT NULL);
          CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
              title TEXT, artist TEXT, album TEXT, duration REAL);
+         CREATE TEMP TABLE IF NOT EXISTS scan_confirmed(track_id INTEGER PRIMARY KEY);
          DELETE FROM scan_prior;
-         DELETE FROM scan_seen;",
+         DELETE FROM scan_seen;
+         DELETE FROM scan_confirmed;",
     )?;
     if bulk {
         db.execute_batch("DROP INDEX IF EXISTS temp.scan_prior_path;")?;
@@ -1035,12 +1050,26 @@ fn stage_sparse_removals(
     )?;
     let staged = connection.execute(
         "INSERT INTO scan_removed SELECT path FROM scan_prior
-         WHERE path NOT IN (SELECT path FROM scan_seen)",
+         WHERE track_id NOT IN (SELECT track_id FROM scan_confirmed)",
         [],
     )?;
     // The count is only an admission proof. Unexpected sets use the existing
     // deletion path; they do not change the scan's validity or success gate.
     Ok(staged == missing)
+}
+
+// Changed/new rows already occupy scan_seen in the original relative
+// visit order. Recover unchanged prior paths only for broad removal.
+// The snapshot ID is not used in the main-catalog deletion.
+fn materialize_confirmed_paths(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO scan_seen(path,identity)
+         SELECT p.path,p.identity FROM scan_prior p
+         JOIN scan_confirmed c ON c.track_id=p.track_id
+         WHERE NOT EXISTS(SELECT 1 FROM scan_seen s WHERE s.path=p.path)",
+        [],
+    )?;
+    Ok(())
 }
 
 fn delete_sparse_removals(connection: &Connection, root_id: i64) -> rusqlite::Result<usize> {
@@ -1195,7 +1224,7 @@ type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<
 
 struct Scan<'a> {
     prior_identity: rusqlite::Statement<'a>,
-    stage_unchanged: rusqlite::Statement<'a>,
+    confirm_prior: rusqlite::Statement<'a>,
     stage_changed: rusqlite::Statement<'a>,
     extract: &'a mut ExtractTrack<'a>,
     device: u64,
@@ -1261,12 +1290,14 @@ impl Scan<'_> {
             if !same_identity(&std::fs::symlink_metadata(&path)?, &metadata) {
                 return Err("Audio pathname changed during scan; retry".into());
             }
-            let prior: Option<String> = self
+            let prior: Option<(i64, String)> = self
                 .prior_identity
-                .query_row([path_text], |row| row.get(0))
+                .query_row([path_text], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
-            if prior.as_deref() == Some(&observed) {
-                self.stage_unchanged.execute(params![path_text, observed])?;
+            if let Some((id, identity)) = &prior
+                && identity == &observed
+            {
+                self.confirm_prior.execute([id])?;
                 self.summary.unchanged += 1;
                 continue;
             }
@@ -1280,6 +1311,12 @@ impl Scan<'_> {
             }
             match track {
                 Ok(track) => {
+                    // Both unchanged and successfully re-probed original
+                    // paths use the same unique marker, so even duplicate
+                    // traversal across those two branches still fails.
+                    if let Some((id, _)) = &prior {
+                        self.confirm_prior.execute([id])?;
+                    }
                     self.stage_changed.execute(params![
                         path_text,
                         observed,
@@ -3349,6 +3386,10 @@ mod scan_identity_pair {
             std::fs::read(base.join(".jwm-scan-benchmark")).unwrap(),
             b"owned synthetic scan fixture\n"
         );
+        let count = std::env::var("JWM_SCAN_PAIR_COUNT")
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(30_000);
+        assert!([30_000, 100_000].contains(&count));
         let root = base.join("music");
         let mut lib = Library::open(&base.join("catalog.db")).unwrap();
         lib.add_root(&root).unwrap();
@@ -3365,7 +3406,7 @@ mod scan_identity_pair {
         let initial = lib
             .scan_with_probe(&root, &cancelled, || Ok(()), extract)
             .unwrap();
-        assert_eq!(initial.indexed + initial.unchanged, 30_000);
+        assert_eq!(initial.indexed + initial.unchanged, count);
         type Row = (
             i64,
             i64,
@@ -3395,7 +3436,7 @@ mod scan_identity_pair {
             .unwrap()
         };
         let before = rows(&lib.connection);
-        assert_eq!(before.len(), 30_000);
+        assert_eq!(before.len(), count);
         if lib.queue().unwrap().is_empty() {
             let id = lib.enqueue(Path::new(&before[0].2)).unwrap();
             let source = lib.open_queued_session(Some(id)).unwrap();
@@ -3432,7 +3473,7 @@ mod scan_identity_pair {
                 summary.removed,
                 summary.rejected
             ),
-            (30_000, 30_000, 0, 0, 0)
+            (count, count, 0, 0, 0)
         );
         assert_eq!(rows(&lib.connection), before);
         assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
@@ -3443,6 +3484,15 @@ mod scan_identity_pair {
                 [],
             )
             .unwrap();
+        let page = |name: &str| {
+            lib.connection
+                .query_row(&format!("PRAGMA temp.{name}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let occupied = (page("page_count") - page("freelist_count")) * page("page_size");
+        println!("SCAN_TEMP_OCCUPIED,{count},{occupied}");
         println!("SCAN_IDENTITY_PAIR,{ms:.6}");
     }
 }
@@ -4074,5 +4124,289 @@ mod prior_index_build {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_seen_tests {
+    use super::*;
+    #[test]
+    fn compact_seen_markers_remain_private_and_recover_broad_path_set() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE tracks(id INTEGER PRIMARY KEY,root_id INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+             CREATE INDEX tracks_by_root ON tracks(root_id);").unwrap();
+        for i in 1i64..=4200 {
+            c.execute(
+                "INSERT INTO tracks VALUES(?1,1,?2,?3)",
+                params![i, format!("/owned/{i:05}.wav"), format!("identity-{i}")],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO tracks VALUES(5000,2,'/other.wav','other')", [])
+            .unwrap();
+        assert_eq!(stage_prior_snapshot(&c, 1).unwrap(), 4200);
+        // Confirm both unchanged and successfully re-probed prior paths
+        // using the same unique identity, irrespective of new metadata.
+        for i in 17i64..=4200 {
+            c.execute("INSERT INTO scan_confirmed VALUES(?1)", [i])
+                .unwrap();
+        }
+        assert!(
+            c.execute("INSERT INTO scan_confirmed VALUES(17)", [])
+                .is_err()
+        );
+        c.execute("INSERT INTO scan_seen(path,identity,title,artist,album,duration) VALUES('/owned/00017.wav','new17','changed','artist','album',1.0),('/owned/new.wav','new','new','artist','album',2.0)",[]).unwrap();
+        assert!(stage_sparse_removals(&c, 4200, 4184).unwrap());
+        let removed: Vec<String> = c
+            .prepare("SELECT path FROM scan_removed ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            removed,
+            (1..=16)
+                .map(|i| format!("/owned/{i:05}.wav"))
+                .collect::<Vec<_>>()
+        );
+        // Independent writer can change row IDs without changing the
+        // original path/identity set. Delete must resolve current IDs.
+        c.execute("UPDATE tracks SET id=id+10000 WHERE root_id=1", [])
+            .unwrap();
+        assert!(!scan_catalog_changed_by_id(&c, 1).unwrap());
+        assert_eq!(delete_sparse_removals(&c, 1).unwrap(), 16);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM tracks WHERE root_id=2", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(stage_prior_snapshot(&c, 1).unwrap(), 4184);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM scan_confirmed", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // Five hundred missing rows force the old broad writer path.
+        c.execute(
+            "INSERT INTO scan_confirmed SELECT track_id FROM scan_prior WHERE track_id>10516",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO scan_seen(path,identity,title,artist,album,duration) VALUES('/owned/00517.wav','new517','changed','artist','album',1.0),('/new2.wav','new2','new','artist','album',2.0)",[]).unwrap();
+        assert!(!stage_sparse_removals(&c, 4184, 3684).unwrap());
+        materialize_confirmed_paths(&c).unwrap();
+        let changed: Vec<(String, String)> = c
+            .prepare("SELECT path,identity FROM scan_seen WHERE title IS NOT NULL ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            changed,
+            [
+                ("/owned/00517.wav".into(), "new517".into()),
+                ("/new2.wav".into(), "new2".into())
+            ]
+        );
+        let observed: Vec<(String, String)> = c
+            .prepare("SELECT path,identity FROM scan_seen WHERE title IS NULL ORDER BY path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            observed,
+            (518..=4200)
+                .map(|i| (format!("/owned/{i:05}.wav"), format!("identity-{i}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            c.execute(
+                "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
+                [1]
+            )
+            .unwrap(),
+            500
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM tracks WHERE root_id=2", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod compact_seen_scan_tests {
+    use super::*;
+    #[test]
+    fn compact_seen_broad_removal_retries_and_keeps_changed_new_order() {
+        let base = std::env::temp_dir().join(format!(
+            "jwm-compact-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let mut lib = Library::open(&base.join("catalog.db")).unwrap();
+        lib.add_root(&root).unwrap();
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                artist: "artist".into(),
+                album: "album".into(),
+                duration_seconds: Some(1.0),
+            })
+        };
+        let paths = (0..4200)
+            .map(|i| root.join(format!("track-{i:05}.wav")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            lib.scan_with_probe(&root, &stop, || Ok(()), extract)
+                .unwrap()
+                .indexed,
+            4200
+        );
+        let keep = lib.enqueue(&paths[0]).unwrap();
+        let source = lib.open_queued_session(Some(keep)).unwrap();
+        let checkpoint = QueuePlayback {
+            queue_id: keep,
+            session_epoch: source.session_epoch,
+            position_us: 1400000,
+            state: "Paused".into(),
+        };
+        assert!(lib.save_queue_playback(&checkpoint).unwrap());
+        let track_id = |lib: &Library, path: &Path| {
+            lib.connection
+                .query_row(
+                    "SELECT id FROM tracks WHERE path=?1",
+                    [path.to_str().unwrap()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let changed_id = track_id(&lib, &paths[1]);
+        for path in &paths[3900..] {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::write(&paths[1], b"changed fixture with new length").unwrap();
+        std::fs::write(&paths[2], b"rejected fixture").unwrap();
+        let new_a = root.join("new-a.wav");
+        let new_b = root.join("new-b.wav");
+        std::fs::write(&new_a, b"new").unwrap();
+        std::fs::write(&new_b, b"new").unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = lib
+            .scan_with_probe(
+                &root,
+                &cancel,
+                || Ok(()),
+                |path, file, flag| {
+                    flag.store(true, Ordering::Relaxed);
+                    extract(path, file, flag)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Music scan cancelled");
+        assert_eq!(
+            lib.connection
+                .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4200
+        );
+        let mut new_order = Vec::new();
+        let report = lib
+            .scan_with_probe(
+                &root,
+                &stop,
+                || Ok(()),
+                |path, file, flag| {
+                    if path == paths[2] {
+                        return Err("fixture re-probe rejected".into());
+                    }
+                    if path == new_a || path == new_b {
+                        new_order.push(path.to_owned());
+                    }
+                    extract(path, file, flag)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                report.unchanged,
+                report.indexed,
+                report.rejected,
+                report.removed
+            ),
+            (3898, 3, 1, 301)
+        );
+        assert_eq!(track_id(&lib, &paths[1]), changed_id);
+        assert_eq!(new_order.len(), 2);
+        assert!(track_id(&lib, &new_order[0]) < track_id(&lib, &new_order[1]));
+        assert_eq!(
+            lib.connection
+                .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3901
+        );
+        let found = |path: &Path| {
+            lib.connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tracks WHERE path=?1)",
+                    [path.to_str().unwrap()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        assert!(!found(&paths[2]));
+        assert!(paths[3900..].iter().all(|p| !found(p)));
+        let queue = lib.queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, keep);
+        assert!(queue[0].current && queue[0].unchanged);
+        let (saved, path, _) = lib.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(path, paths[0]);
+        assert_eq!(
+            (
+                saved.queue_id,
+                saved.session_epoch,
+                saved.position_us,
+                saved.state
+            ),
+            (
+                checkpoint.queue_id,
+                checkpoint.session_epoch,
+                checkpoint.position_us,
+                checkpoint.state
+            )
+        );
+        lib.connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
     }
 }
