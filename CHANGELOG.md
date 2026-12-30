@@ -7,6 +7,14 @@ monorepo use independent Semantic Versions.
 
 ### Desktop search
 
+- In **Alt+R**, use `/tagcount:2` or `窗口：工作区数：２` to find windows
+  assigned to any two workspaces. Filter-only window searches stop once
+  they have the first 128 matches in focus order.
+- Use an ISO ordinal date in calendar queries, ranges or meeting times.
+  `date: 2024-060` returns `2024-02-29`.
+- In **Ctrl+Alt+V**, use `words:2-4` or `词数：２－４` to find text with
+  two to four words separated by whitespace.
+
 - Find windows assigned to exactly the workspaces you list. Try
   `/tag:=1,3` or `窗口：工作区：＝１、３` in **Alt+R**.
 - Look up a date or meeting time by year and month. In **Alt+R**,

@@ -124,6 +124,7 @@ and the separate restore picker keep their own controls.
 | `/"build report" -draft` or `窗口：“构建 报告” -草稿` | Windows containing the phrase and no occurrence of the excluded word |
 | `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
 | `/tag:1,3 is:urgent,minimized` or `窗口：工作区：１、３ 状态：紧急，最小化` | Urgent or minimized windows on workspace 1 or 3 |
+| `/tagcount:2` or `窗口：工作区数：２` | Windows assigned to exactly two workspaces, regardless of their numbers |
 | `settings: dnd` or `设置：勿扰` | Do Not Disturb in Control Center |
 | `settings: brightness` or `设置：亮度` | Display brightness, when available |
 | `settings: bar size` or `设置：状态栏大小` | Status bar size on all screens |
@@ -618,6 +619,10 @@ date or count the days between two dates. Use `today`, `tomorrow` or
 
 | Query | Text copied with Enter |
 | --- | --- |
+| `date: 2024-060` | `2024-02-29` |
+| `日期：２０２４－０６０加１天` | `2024-03-01` |
+| `date: 2024-366 to 2025-001` | `1` |
+| `time: 2024-060 5pm London to Tokyo` | `2024-03-01 02:00 +09:00` |
 | `date: 2020-W53-5` | `2021-01-01` |
 | `日期：本周一到下周五` | `11` |
 | `date: this Mon to next Fri -1wd` | `10` |
@@ -638,6 +643,13 @@ abbreviation, as in `last Saturday` or `this Wed`. Weeks start on Monday.
 On Tuesday, `this Fri` is three days away and `next Fri` is ten days away.
 In Chinese, try `上周六`, `本周三`, `下星期五` or `周日`. Without a prefix,
 `周日` means Sunday of this week.
+
+For the day of the year, use an ISO ordinal date (`YYYY-DDD`). Enter
+exactly three digits after the hyphen. January 1 is `001`, and December 31
+is `365` in a common year or `366` in a leap year. You can use this
+format on either side of a range or as the starting date for a
+[meeting](#meeting-planner). For example, `2023-060` means March 1
+and `2024-060` means February 29.
 
 For an ISO week date, use `YYYY-Www-D` with a two-digit week number and
 a weekday from 1 (Monday) through 7 (Sunday). The week year can differ
@@ -1065,6 +1077,13 @@ windows have no exact assignment. The same filter accepts ranges
 (`/tag:=1-3,5`), exclusions (`/-tag:=1,3`) and Chinese input
 (`窗口：工作区：＝１、３`). Keep relative choices like `tag:current`
 in a separate field.
+
+To search by the **number of workspaces**, use `/tagcount:2` for any
+two or `/tagcount:2-4` for two through four. Add `tag:1` to require that
+one of them is workspace 1. `/tagcount:>=2` and `窗口：工作区数：≥２`
+select windows on two or more workspaces. Sticky windows have no count,
+so `/-tagcount:2` keeps them. A partial range such as `/-tagcount:2-`
+leaves no result to activate.
 
 Changing a window's workspace assignments updates open search results.
 If the highlighted window leaves the results, use the arrow keys to choose

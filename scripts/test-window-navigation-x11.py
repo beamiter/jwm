@@ -235,6 +235,8 @@ def run_case(binary, backend, work, children):
         ("/tag:focused instance:personal", "personal"),
         ('/tag:=2,1 -is:focused title:"Sales Report"', "workbox"),
         ("/tag:=1-2 instance:personal", "personal"),
+        ('/tagcount:2 -is:focused title:"Sales Report"', "workbox"),
+        ("/tagcount:2-4 tag:1 instance:personal", "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -244,10 +246,14 @@ def run_case(binary, backend, work, children):
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target} with {text!r}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
 
-    # Neither a subset nor an unfinished exclusion can switch to the other report.
+    # A partial membership match, a wrong count or an unfinished exclusion
+    # must not switch to the other report.
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "exact workspace assignment")
-    for text in ("/instance:workbox tag:=1", "/instance:workbox -tag:=1,"):
+    for text in (
+        "/instance:workbox tag:=1", "/instance:workbox -tag:=1,",
+        "/instance:workbox tagcount:1", "/instance:workbox -tagcount:2-",
+    ):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, text)
         xdo("key", "Return")
@@ -675,6 +681,7 @@ def run_case(binary, backend, work, children):
     for invalid in ("2023-02-29", "2021-W53-5", "2024-01-31+1mo-", "end of mon",
                     "5th Fri of month 2024-02-14", "23rd workday of month 2024-02-14",
                     "end of 2024-2", "last Fri of 2024-13",
+                    "2023-366", "2024-000", "2024-06",
                     "start of nex month 2024-01-31", "weekdays today", "weekdays today to"):
         xdo("key", "ctrl+u")
         xdo("type", "--clearmodifiers", "--delay", 30, f"date: {invalid}")
@@ -690,6 +697,8 @@ def run_case(binary, backend, work, children):
         ("2024-01-31 + 1 month", "2024-02-29"),
         ("2024-03-01 + 1 weekday", "2024-03-04"),
         ("2020-W53-5", "2021-01-01"),
+        ("2024-060", "2024-02-29"),
+        ("2024-366 to 2025-001", "1"),
         ("2024-01-31+1mo+1wd", "2024-03-01"),
         ("2024-01-31+1q", "2024-04-30"),
         ("this mon to next fri", "11"),
@@ -750,6 +759,12 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 30, "time: last Friday of 2024-02 5pm London to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2024-02-24 02:00 +09:00", "last Friday in London")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "ordinal date across cities")
+    xdo("type", "--clearmodifiers", "--delay", 30, "time: 2024-060 5pm London to Tokyo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2024-03-01 02:00 +09:00", "ordinal leap day in London")
 
     for hour, expected in [
         ("5:30 PM", "2026-01-04 02:30 +09:00"),

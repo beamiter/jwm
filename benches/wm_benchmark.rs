@@ -886,6 +886,8 @@ fn benchmark_launcher(c: &mut Criterion) {
         ("contrast_target", "contrast: #777 on #fff to AA"),
         ("clock", "time: 2026-07-14 5:30pm Beijing to Tokyo"),
         ("iso_week", "date: 2020-w53-5"),
+        ("ordinal_date", "date: 2024-060"),
+        ("ordinal_range", "日期：２０２４－３６６至２０２５－００１"),
         ("date_steps", "date: 2024-01-31 +1mo +1wd"),
         ("date_range", "日期：本周一到下周五减１个工作日"),
         ("month_end", "date: end of month 2024-02-14 +1wd"),
@@ -986,6 +988,7 @@ fn benchmark_clipboard(c: &mut Criterion) {
         ("long links", "type:link "),
         ("single lines rejected", "is:multiline "),
         ("cached line count", "lines:>=3 "),
+        ("cached word count", "words:1 "),
         ("Chinese query over ASCII links", "项目"),
     ] {
         let mut history = ClipboardHistory::new();

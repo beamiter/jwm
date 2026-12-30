@@ -403,7 +403,8 @@ names, ASCII and full-width arithmetic, a speed conversion, a mixed
 length, nested functions and aggregates, a Chinese conversion with a square
 root and a scheduled world clock query. Data cases cover bit and byte
 rates, transfer time at an average speed and a full-width Chinese query
-for the amount transferred. Date cases cover an ISO week date, two
+for the amount transferred. Date cases cover an ISO week date, an
+ordinal date, a full-width ordinal range across New Year, two
 consecutive shifts, a month boundary and a Chinese range with a weekday
 adjustment. Another case counts weekdays between month boundaries.
 Monthly queries find the last Friday and the third workday of a given
@@ -423,13 +424,21 @@ color that meets the requested WCAG target.
 before timing and measures matching and ordering in a catalog of 4,096
 applications. Both groups exclude drawing and icon loading.
 
+Window queries with only strict conditions keep the existing focus order.
+Once 128 matches are available, later windows cannot change the result.
+A query with ranked words still considers every candidate, since an exact
+match can outrank earlier partial matches. Already lowercase ASCII fields
+can be scored directly without building a second copy.
+
 ## Clipboard filtering
 
 `cargo bench --locked --bench wm_benchmark -- 'Clipboard filtering'`
 measures typing and removing a character with the picker open. The JSON
 case loads 50 arrays with a 64 KiB string in each. It applies `is:array`
 before timing so subsequent edits reuse each entry's cached classification.
-History creation and the first syntax check are outside the timed loop.
+The cached word-count case applies `words:1` to long links before timing.
+History creation, initial word counting and the first syntax check are
+outside the timed loop.
 
 ## Picker filtering microbenchmark
 
