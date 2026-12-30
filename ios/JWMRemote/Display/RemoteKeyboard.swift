@@ -76,7 +76,7 @@ final class KeyboardField: UITextField, UITextFieldDelegate {
 
     func detach() {
         handle = nil
-        resignFirstResponder()
+        _ = resignFirstResponder()
         text = nil
     }
 

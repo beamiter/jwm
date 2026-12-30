@@ -49,9 +49,25 @@ final class KeyboardFieldTests: XCTestCase {
             XCTAssertTrue(field.isFirstResponder)
             field.setMarkedText("ping", selectedRange: NSRange(location: 4, length: 0))
             field.deleteBackward()
-            field.detach()
         }
-        XCTAssertEqual(events, [.live("A"), .live(" "), .key("Backspace"), .key("Enter"), .composing(true)])
+        // UIKit may end the marked range on deletion. Either way the
+        // deletion edits only the IME buffer, never the remote document.
+        XCTAssertEqual(Array(events.prefix(5)), [.live("A"), .live(" "), .key("Backspace"),
+                                                .key("Enter"), .composing(true)])
+        let remaining = Array(events.dropFirst(5))
+        XCTAssertTrue(remaining.isEmpty || remaining == [.composing(false)])
+    }
+
+    @MainActor
+    func testDismissingDirectInputDiscardsMarkedPinyin() async throws {
+        let events = try withField { field in
+            field.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+            XCTAssertNotNil(field.markedTextRange)
+            field.detach()
+            XCTAssertFalse(field.isFirstResponder)
+            XCTAssertTrue(field.text?.isEmpty ?? true)
+        }
+        XCTAssertEqual(events, [.composing(true)])
     }
 
     @MainActor
