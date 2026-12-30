@@ -331,6 +331,7 @@ struct Mpv {
     refresh_position: bool,
     load_refresh: LoadRefresh,
     seek_pending: bool,
+    knowledge_seek_trace: Option<knowledge::SeekTrace>,
     _ui: Option<super::ui::Script>,
     eva_receipts: EvaReceipts,
     last_open_command_id: Option<u64>,
@@ -507,6 +508,7 @@ impl Mpv {
             refresh_position: false,
             load_refresh: LoadRefresh::default(),
             seek_pending: false,
+            knowledge_seek_trace: None,
             _ui: ui,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
@@ -537,6 +539,9 @@ impl Mpv {
             }
         }
         self.load_refresh.event(message["event"].as_str());
+        if let Some(trace) = &mut self.knowledge_seek_trace {
+            trace.event(message, self.load_refresh.generation, self.request_id);
+        }
         match message["event"].as_str() {
             Some("seek") => self.seek_pending = true,
             Some("playback-restart") if self.seek_pending => {
@@ -612,11 +617,23 @@ impl Mpv {
     }
 
     fn command(&mut self, command: Value) -> Result<Value, String> {
+        let trace_command = self
+            .knowledge_seek_trace
+            .as_ref()
+            .and_then(|_| knowledge::SeekTrace::command_kind(&command));
         let id = self.send(command)?;
         let deadline = Instant::now() + COMMAND_TIMEOUT;
+        if let (Some(trace), Some(kind)) = (&mut self.knowledge_seek_trace, trace_command) {
+            trace.record(kind, self.load_refresh.generation, id);
+        }
         while Instant::now() < deadline {
             if let Some(message) = self.next_message().map_err(|e| e.to_string())? {
                 if message["request_id"].as_u64() == Some(id) {
+                    if let (Some(trace), Some(kind)) =
+                        (&mut self.knowledge_seek_trace, trace_command)
+                    {
+                        trace.reply(kind, self.load_refresh.generation, id, &message);
+                    }
                     if message["error"] == "success" {
                         return Ok(message["data"].clone());
                     }
@@ -1484,6 +1501,7 @@ ipc.sendall(b'{"error":"success"}\n')
             refresh_position: false,
             load_refresh: LoadRefresh::default(),
             seek_pending: false,
+            knowledge_seek_trace: None,
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
@@ -1518,6 +1536,83 @@ ipc.sendall(b'{"error":"success"}\n')
     }
 
     #[test]
+    fn knowledge_trace_observes_existing_ipc_order_without_sending_commands() {
+        use std::io::{BufRead, BufReader};
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        socket.set_write_timeout(Some(COMMAND_TIMEOUT)).unwrap();
+        let mut mpv = Mpv {
+            socket,
+            child: Command::new("true").spawn().unwrap(),
+            buffer: Vec::new(),
+            request_id: 0,
+            state: Arc::new(Mutex::new(State::default())),
+            resume_index: 0,
+            refresh_position: false,
+            load_refresh: LoadRefresh::default(),
+            seek_pending: false,
+            knowledge_seek_trace: Some(knowledge::SeekTrace::new(1_120_000_000)),
+            _ui: None,
+            eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
+            last_open_command_id: None,
+            mode: Mode::Auto,
+            resume: None,
+            allow_resume: false,
+        };
+        let server = std::thread::spawn(move || {
+            let mut reader = BufReader::new(peer);
+            for (expected, event, data) in [
+                (json!(["seek", 1.12, "absolute+exact"]), "seek", Value::Null),
+                (
+                    json!(["get_property", "seeking"]),
+                    "playback-restart",
+                    json!(false),
+                ),
+                (
+                    json!(["get_property", "time-pos"]),
+                    "property-change",
+                    json!(1.08),
+                ),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["command"], expected);
+                writeln!(
+                    reader.get_mut(),
+                    "{}",
+                    json!({"event":event,"data":"private path"})
+                )
+                .unwrap();
+                writeln!(
+                    reader.get_mut(),
+                    "{}",
+                    json!({"request_id":request["request_id"],
+                    "error":"success","data":data})
+                )
+                .unwrap();
+            }
+            // No further IPC is expected. The exact count is checked on the
+            // client side before leaving its three original requests.
+        });
+        mpv.command(json!(["seek", 1.12, "absolute+exact"]))
+            .unwrap();
+        assert_eq!(mpv.get("seeking").unwrap(), false);
+        assert_eq!(mpv.get("time-pos").unwrap(), 1.08);
+        assert_eq!(mpv.request_id, 3);
+        let result = mpv.knowledge_seek_trace.take().unwrap().summary(false);
+        let rows = result["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[1]["kind"], "event-seek");
+        assert_eq!(rows[4]["kind"], "event-playback-restart");
+        assert_eq!(rows[7]["reply"]["value"], 1.08);
+        assert!(!result.to_string().contains("private path"));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn oversized_unterminated_ipc_frame_is_rejected() {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let mut mpv = Mpv {
@@ -1530,6 +1625,7 @@ ipc.sendall(b'{"error":"success"}\n')
             refresh_position: false,
             load_refresh: LoadRefresh::default(),
             seek_pending: false,
+            knowledge_seek_trace: None,
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
@@ -1560,6 +1656,7 @@ ipc.sendall(b'{"error":"success"}\n')
             refresh_position: false,
             load_refresh: LoadRefresh::default(),
             seek_pending: false,
+            knowledge_seek_trace: None,
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,

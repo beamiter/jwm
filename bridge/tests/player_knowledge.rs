@@ -203,6 +203,7 @@ fn native_verified_range_plays_on_x11() {
     });
     let mut player = Player(
         player("--knowledge-media", &input, &version)
+            .env("JWM_TEST_KNOWLEDGE_SEEK_TRACE", "1")
             .arg(anchor.to_string())
             .arg("--")
             .arg(&media)
