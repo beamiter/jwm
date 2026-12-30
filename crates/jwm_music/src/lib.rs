@@ -819,17 +819,7 @@ impl Library {
         // publication comparison. The ID is not part of catalog equality.
         // Keep scan_seen layout unchanged for new track publication.
         // Walk and probe without keeping the main writer locked.
-        self.connection.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(track_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, identity TEXT NOT NULL);
-             CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
-                 title TEXT, artist TEXT, album TEXT, duration REAL);
-             DELETE FROM scan_prior;
-             DELETE FROM scan_seen;",
-        )?;
-        let original_tracks = self.connection.execute(
-            "INSERT INTO scan_prior(track_id,path,identity) SELECT id,path,identity FROM tracks WHERE root_id=?1",
-            [root_id],
-        )?;
+        let original_tracks = stage_prior_snapshot(&self.connection, root_id)?;
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -954,6 +944,80 @@ impl Library {
         Ok(summary)
     }
 }
+// Bulk-building the private unique path index can avoid random B-tree
+// inserts when track row IDs bear little relationship to path order.
+// Admit it only on the shipped root index and a bounded sample from a
+// nontrivial root. The sample is a performance hint, never a catalog
+// equality proof. Sorted, reverse-sorted and small roots keep incremental
+// indexing; legacy databases do not acquire a new main-catalog index.
+fn bulk_prior_index(db: &Connection, root_id: i64) -> rusqlite::Result<bool> {
+    let shipped: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+          AND name='tracks_by_root' AND tbl_name='tracks'
+          AND sql='CREATE INDEX tracks_by_root ON tracks(root_id)')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !shipped {
+        return Ok(false);
+    }
+    let mut query = db.prepare(
+        "SELECT path FROM tracks INDEXED BY tracks_by_root
+         WHERE root_id=?1 ORDER BY id LIMIT 64 OFFSET 4032",
+    )?;
+    let mut rows = query.query([root_id])?;
+    let mut previous = String::new();
+    let (mut count, mut ascending, mut descending) = (0, 0, 0);
+    while let Some(row) = rows.next()? {
+        // A non-text or malformed path is not a performance hint. Retain
+        // the original scan path and its existing validation/error behavior.
+        let Ok(path) = row.get_ref(0)?.as_str() else {
+            return Ok(false);
+        };
+        if path.len() > 16_384 {
+            return Ok(false);
+        }
+        if count != 0 {
+            ascending += usize::from(previous.as_str() < path);
+            descending += usize::from(previous.as_str() > path);
+        }
+        previous.clear();
+        previous.push_str(path);
+        count += 1;
+    }
+    Ok(count == 64 && ascending >= 16 && descending >= 16)
+}
+
+fn stage_prior_snapshot(db: &Connection, root_id: i64) -> rusqlite::Result<usize> {
+    let bulk = bulk_prior_index(db, root_id)?;
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scan_prior(track_id INTEGER PRIMARY KEY, path TEXT NOT NULL, identity TEXT NOT NULL);
+         CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
+             title TEXT, artist TEXT, album TEXT, duration REAL);
+         DELETE FROM scan_prior;
+         DELETE FROM scan_seen;",
+    )?;
+    if bulk {
+        db.execute_batch("DROP INDEX IF EXISTS temp.scan_prior_path;")?;
+    } else {
+        // Also repairs the private index after an interrupted bulk build.
+        db.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS temp.scan_prior_path ON scan_prior(path);",
+        )?;
+    }
+    let count = db.execute(
+        "INSERT INTO scan_prior(track_id,path,identity) SELECT id,path,identity FROM tracks WHERE root_id=?1",
+        [root_id],
+    )?;
+    if bulk {
+        // Complete and validate uniqueness before any walker lookup. The
+        // main read snapshot was the same single INSERT SELECT as before;
+        // index construction only reads and writes private TEMP pages.
+        db.execute_batch("CREATE UNIQUE INDEX temp.scan_prior_path ON scan_prior(path);")?;
+    }
+    Ok(count)
+}
+
 // Only a small deletion set on a large root can amortize this additional
 // private work by shortening the catalog writer critical section.
 fn stage_sparse_removals(
@@ -3727,6 +3791,288 @@ mod rowid_lock_pair {
                     [],
                 )
                 .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prior_index_build {
+    use super::*;
+
+    fn before(db: &Connection, root_id: i64) -> rusqlite::Result<usize> {
+        db.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(track_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, identity TEXT NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
+                 title TEXT, artist TEXT, album TEXT, duration REAL);
+             DELETE FROM scan_prior;
+             DELETE FROM scan_seen;",
+        )?;
+        db.execute(
+            "INSERT INTO scan_prior(track_id,path,identity) SELECT id,path,identity FROM tracks WHERE root_id=?1",
+            [root_id],
+        )
+    }
+
+    fn populate(db: &Connection, count: usize, order: &str) {
+        db.execute_batch("INSERT INTO roots VALUES(1,'/music'),(2,'/other')")
+            .unwrap();
+        let path = match order {
+            "random" => "n*491567%1000003",
+            "reverse" => "2000000-n",
+            _ => "n",
+        };
+        db.execute(&format!(
+            "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<?1)
+             INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration)
+             SELECT n,1,printf('/music/%010d 歌曲.wav',{path}),printf('1:%d:4096:1700000000:0:1700000000:0',n),
+             'title','artist','album',60.0 FROM i"), [count as i64]).unwrap();
+        db.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(2,'/other/one.wav','independent','title','artist','album',60.0)",[]).unwrap();
+    }
+
+    fn exact(db: &Connection, count: usize) {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM scan_prior", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            count as i64
+        );
+        assert!(!scan_catalog_changed(db, 1).unwrap());
+        assert!(!scan_catalog_changed_by_id(db, 1).unwrap());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM tracks t LEFT JOIN scan_prior p ON p.track_id=t.id WHERE t.root_id=1 AND (p.path IS NULL OR p.path!=t.path OR p.identity!=t.identity)",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM scan_seen", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn bulk_prior_index_preserves_lookup_and_repairs_interrupted_private_index() {
+        for (count, order, expected) in [
+            (128, "random", false),
+            (4096, "ordered", false),
+            (4096, "reverse", false),
+            (4096, "random", true),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.execute_batch("CREATE INDEX IF NOT EXISTS tracks_by_root ON tracks(root_id)")
+                .unwrap();
+            populate(&db, count, order);
+            assert_eq!(bulk_prior_index(&db, 1).unwrap(), expected);
+            for _ in 0..2 {
+                assert_eq!(stage_prior_snapshot(&db, 1).unwrap(), count);
+                exact(&db, count);
+                let (path, identity): (String, String) = db
+                    .query_row("SELECT path,identity FROM tracks WHERE id=1", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT identity FROM scan_prior WHERE path=?1",
+                        [&path],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    identity
+                );
+                assert!(
+                    db.execute(
+                        "INSERT INTO scan_prior VALUES(99999999,?1,?2)",
+                        params![path, identity]
+                    )
+                    .is_err()
+                );
+                db.execute(
+                    "INSERT INTO scan_seen(path,identity) VALUES('extra','extra')",
+                    [],
+                )
+                .unwrap();
+            }
+            // Simulate a cancelled bulk index creation before the next scan.
+            db.execute_batch("DROP INDEX temp.scan_prior_path; DROP INDEX tracks_by_root;")
+                .unwrap();
+            assert!(!bulk_prior_index(&db, 1).unwrap());
+            assert_eq!(stage_prior_snapshot(&db, 1).unwrap(), count);
+            exact(&db, count);
+            assert!(
+                db.execute(
+                    "INSERT INTO scan_prior SELECT 99999999,path,identity FROM tracks WHERE id=1",
+                    []
+                )
+                .is_err()
+            );
+            db.execute("UPDATE tracks SET identity='different' WHERE id=1", [])
+                .unwrap();
+            assert!(scan_catalog_changed_by_id(&db, 1).unwrap());
+        }
+    }
+
+    #[test]
+    fn unordered_prior_real_rescan_keeps_queue_and_exact_removal() {
+        let base = std::env::temp_dir().join(format!(
+            "jwm-prior-rescan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let mut library = Library::open(&base.join("catalog.db")).unwrap();
+        library.add_root(&root).unwrap();
+        let root_id: i64 = library
+            .connection
+            .query_row("SELECT id FROM roots", [], |r| r.get(0))
+            .unwrap();
+        let mut paths = Vec::new();
+        for i in 0..4200 {
+            let path = root.join(format!("{:05}.wav", i * 2053 % 4201));
+            std::fs::write(&path, b"synthetic").unwrap();
+            let stamp = identity(&std::fs::metadata(&path).unwrap());
+            library.connection.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(?1,?2,?3,'title','artist','album',60.0)",
+                params![root_id,path.to_str().unwrap(),stamp]).unwrap();
+            paths.push(path);
+        }
+        assert!(bulk_prior_index(&library.connection, root_id).unwrap());
+        let queued = library.enqueue(&paths[0]).unwrap();
+        let selected = library.open_queued_session(Some(queued)).unwrap();
+        let checkpoint = QueuePlayback {
+            queue_id: queued,
+            session_epoch: selected.session_epoch,
+            position_us: 1400000,
+            state: "Paused".into(),
+        };
+        assert!(library.save_queue_playback(&checkpoint).unwrap());
+        let cancelled = AtomicBool::new(false);
+        let scan = library
+            .scan_with_probe(
+                &root,
+                &cancelled,
+                || Ok(()),
+                |_, _, _| panic!("unchanged note probed"),
+            )
+            .unwrap();
+        assert_eq!((scan.unchanged, scan.indexed, scan.removed), (4200, 0, 0));
+        // An unrelated WAL writer owns the main lock throughout the TEMP
+        // snapshot and its index build. The reader must see only committed
+        // catalog fields; no wait or writer-lock upgrade is permitted.
+        let mut writer = Library::open(&base.join("catalog.db")).unwrap();
+        let tx = writer
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute("UPDATE tracks SET identity='uncommitted' WHERE id=1", [])
+            .unwrap();
+        library.connection.busy_timeout(Duration::ZERO).unwrap();
+        assert_eq!(
+            stage_prior_snapshot(&library.connection, root_id).unwrap(),
+            4200
+        );
+        assert!(!scan_catalog_changed_by_id(&library.connection, root_id).unwrap());
+        tx.rollback().unwrap();
+        library
+            .connection
+            .busy_timeout(Duration::from_secs(5))
+            .unwrap();
+        std::fs::remove_file(&paths[1]).unwrap();
+        let scan = library
+            .scan_with_probe(
+                &root,
+                &cancelled,
+                || Ok(()),
+                |_, _, _| panic!("unchanged note probed"),
+            )
+            .unwrap();
+        assert_eq!((scan.unchanged, scan.indexed, scan.removed), (4199, 0, 1));
+        let entries = library.queue().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, queued);
+        assert!(entries[0].current && entries[0].unchanged);
+        let (restored, path, _) = library.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(path, paths[0]);
+        assert_eq!(restored.queue_id, checkpoint.queue_id);
+        assert_eq!(restored.session_epoch, checkpoint.session_epoch);
+        assert_eq!(restored.position_us, checkpoint.position_us);
+        assert_eq!(restored.state, checkpoint.state);
+        library
+            .connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "paired production prior snapshot build with actual SQLite WAL; use owned empty directory"]
+    fn benchmark_prior_index_build() {
+        let base = PathBuf::from(std::env::var_os("JWM_PRIOR_INDEX_FIXTURE").unwrap());
+        assert!(std::fs::read_dir(&base).unwrap().next().is_none());
+        for (count, order) in [
+            (1000, "random"),
+            (100000, "ordered"),
+            (100000, "reverse"),
+            (100000, "random"),
+        ] {
+            let path = base.join(format!("{count}-{order}.db"));
+            let old = Library::open(&path).unwrap();
+            populate(&old.connection, count, order);
+            let new = Library::open(&path).unwrap();
+            assert_eq!(
+                bulk_prior_index(&new.connection, 1).unwrap(),
+                count >= 4096 && order == "random"
+            );
+            let run = |candidate: bool| {
+                let db = if candidate {
+                    &new.connection
+                } else {
+                    &old.connection
+                };
+                let started = Instant::now();
+                let n = if candidate {
+                    stage_prior_snapshot(db, 1)
+                } else {
+                    before(db, 1)
+                }
+                .unwrap();
+                let ms = started.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(n, count);
+                exact(db, count);
+                let pages: i64 = db
+                    .query_row("PRAGMA temp.page_count", [], |r| r.get(0))
+                    .unwrap();
+                let free: i64 = db
+                    .query_row("PRAGMA temp.freelist_count", [], |r| r.get(0))
+                    .unwrap();
+                let size: i64 = db
+                    .query_row("PRAGMA temp.page_size", [], |r| r.get(0))
+                    .unwrap();
+                (ms, (pages - free) * size)
+            };
+            for pair in 0..24 {
+                let control = pair % 4 >= 2;
+                let (a, b) = if pair % 2 == 0 {
+                    (run(false), run(!control))
+                } else {
+                    let b = run(!control);
+                    (run(false), b)
+                };
+                println!(
+                    "PRIOR_INDEX,{count},{order},{pair},{control},{:.6},{:.6},{},{}",
+                    a.0, b.0, a.1, b.1
+                );
+            }
         }
     }
 }
