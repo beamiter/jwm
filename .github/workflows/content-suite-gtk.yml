@@ -184,6 +184,7 @@ jobs:
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
           set -o pipefail
+          /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_advancement_receipt.py -v
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py --parked-scan \
             2>&1 | tee artifacts/content-suite/music-gtk-parked-scan.log
       - name: Exercise Music GTK queue input and no-op scan with 10K and 100K files

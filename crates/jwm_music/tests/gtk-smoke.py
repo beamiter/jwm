@@ -12,6 +12,7 @@ import time
 import pyatspi
 from gi.repository import Gio, GLib
 from restart_receipt import snapshot
+from advancement_receipt import AdvancementReceipt, after_timeout
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
@@ -187,11 +188,15 @@ os.execv(real, [real, *sys.argv[1:]])
         identifier = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()[0]
         subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+p"],check=True)
         wait(lambda all_nodes: any(node.name == "Pause" for node in all_nodes))
-        def advancing(all_nodes):
+        def advancing(all_nodes, receipt=None):
             for node in all_nodes:
                 if node.getRoleName() == "slider":
                     value = node.queryValue()
-                    if value.maximumValue >= 9 and value.currentValue > 0.1:
+                    maximum = value.maximumValue
+                    current = value.currentValue if maximum >= 9 else None
+                    if receipt is not None:
+                        receipt.observe(maximum, current)
+                    if maximum >= 9 and current > 0.1:
                         return True
             return False
         wait(advancing)
@@ -237,7 +242,18 @@ os.execv(real, [real, *sys.argv[1:]])
         explicit.write_bytes(wave.read_bytes())
         subprocess.run([str(binary_dir / "jwm-music"), str(explicit)],env=environment,check=True,timeout=10)
         wait(lambda all_nodes: any(node.name == "Pause" for node in all_nodes))
-        wait(advancing)
+        receipt = AdvancementReceipt()
+        try:
+            wait(lambda all_nodes: advancing(all_nodes, receipt))
+        except AssertionError:
+            try:
+                print("MUSIC_EXPLICIT_ADVANCEMENT_TIMEOUT", json.dumps({
+                    "slider_samples": receipt.report(),
+                    "mpris_after_timeout": after_timeout(property_value, explicit.as_uri()),
+                }, allow_nan=False), flush=True)
+            except Exception as error:
+                print("MUSIC_EXPLICIT_ADVANCEMENT_EVIDENCE_ERROR", type(error).__name__, flush=True)
+            raise
         windows = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()
         assert len(windows) == 1, "Explicit file launch should reuse the existing window"
         output = subprocess.check_output([str(binary_dir / "jwm-music-library"),"search","outside"],env=environment,text=True)

@@ -1558,3 +1558,202 @@ fn compare_sparse_removal_writer_latency() {
         }
     }
 }
+
+#[test]
+#[ignore = "paired actual WAL queue admission during sparse publication, owned synthetic catalog"]
+fn compare_sparse_removal_queue_admission() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let root = fixture.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let retained = root.join("retained.wav");
+    fs::write(&retained, b"owned retained queue fixture").unwrap();
+    let db_path = fixture.0.join("catalog.sqlite");
+    let mut lib = Library::open(&db_path).unwrap();
+    lib.add_root(&root).unwrap();
+    let root_id: i64 = lib
+        .connection
+        .query_row("SELECT id FROM roots", [], |r| r.get(0))
+        .unwrap();
+    let retained_identity = identity(&fs::metadata(&retained).unwrap());
+    {
+        let tx = lib.connection.transaction().unwrap();
+        let mut insert=tx.prepare("INSERT INTO tracks(id,root_id,path,identity,title,artist,album,duration) VALUES(?1,?2,?3,?4,'catalog','artist','album',10.)").unwrap();
+        for id in 1..=100_000i64 {
+            let path = if id == 100_000 {
+                retained.clone()
+            } else {
+                root.join(format!("{id:07}.wav"))
+            };
+            let witness = if id == 100_000 {
+                retained_identity.as_str()
+            } else {
+                "fixture"
+            };
+            insert
+                .execute(params![id, root_id, path.to_str().unwrap(), witness])
+                .unwrap();
+        }
+        drop(insert);
+        tx.commit().unwrap();
+    }
+    let first = lib.enqueue(&retained).unwrap();
+    let session = lib.open_queued_session(Some(first)).unwrap();
+    let paused = QueuePlayback {
+        queue_id: first,
+        session_epoch: session.session_epoch,
+        position_us: 123_456,
+        state: "Paused".into(),
+    };
+    assert!(lib.save_queue_playback(&paused).unwrap());
+    for _ in 1..511 {
+        lib.enqueue(&retained).unwrap();
+    }
+    let db = &lib.connection;
+    db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+        CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL);
+        CREATE TEMP TABLE original_removed AS SELECT * FROM tracks WHERE id<=256;
+        INSERT INTO scan_prior SELECT id,path,identity FROM tracks;").unwrap();
+    let original_queue = lib
+        .queue()
+        .unwrap()
+        .iter()
+        .map(|q| q.id)
+        .collect::<Vec<_>>();
+    ensure_queue_track_index(db).unwrap();
+    for n in [1usize, 16, 256] {
+        db.execute_batch("DELETE FROM scan_seen;").unwrap();
+        db.execute(
+            "INSERT INTO scan_seen(path,identity) SELECT path,identity FROM tracks WHERE id>?1",
+            [n as i64],
+        )
+        .unwrap();
+        let run = |candidate: bool| {
+            let mut stage_ms = 0.;
+            if candidate {
+                db.execute_batch("BEGIN;").unwrap();
+                let start = Instant::now();
+                assert!(stage_sparse_removals(db, 100_000, 100_000 - n).unwrap());
+                db.execute_batch("COMMIT;").unwrap();
+                stage_ms = start.elapsed().as_secs_f64() * 1000.;
+            }
+            let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+            let (go_tx, go_rx) = mpsc::sync_channel(0);
+            let (busy_tx, busy_rx) = mpsc::sync_channel(0);
+            // Open the real queue connection before taking the scan writer.
+            // The zero-wait control proves it actually encounters the lock,
+            // rather than assuming a concurrent thread was scheduled.
+            let (wait_ms, hold_ms, new_id) = std::thread::scope(|scope| {
+                let db_path = &db_path;
+                let retained = &retained;
+                let worker = scope.spawn(move || {
+                    let mut queue = Library::open(db_path).unwrap();
+                    queue.connection.busy_timeout(Duration::ZERO).unwrap();
+                    ready_tx.send(()).unwrap();
+                    go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let started = Instant::now();
+                    let error = queue.enqueue(retained).unwrap_err();
+                    assert_eq!(
+                        error
+                            .downcast_ref::<rusqlite::Error>()
+                            .and_then(rusqlite::Error::sqlite_error_code),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
+                    queue
+                        .connection
+                        .busy_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    busy_tx.send(()).unwrap();
+                    let id = queue.enqueue(retained).unwrap();
+                    (started.elapsed().as_secs_f64() * 1000., id)
+                });
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                go_tx.send(()).unwrap();
+                busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let started = Instant::now();
+                assert!(!scan_catalog_changed_by_id(db, root_id).unwrap());
+                let removed = if candidate {
+                    delete_sparse_removals(db, root_id).unwrap()
+                } else {
+                    db.execute("DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",[root_id]).unwrap()
+                };
+                assert_eq!(removed, n);
+                db.execute_batch("COMMIT;").unwrap();
+                let hold_ms = started.elapsed().as_secs_f64() * 1000.;
+                let (wait_ms, id) = worker.join().unwrap();
+                (wait_ms, hold_ms, id)
+            });
+            let queue = lib.queue().unwrap();
+            assert_eq!(queue.len(), 512);
+            assert_eq!(
+                queue[..511].iter().map(|q| q.id).collect::<Vec<_>>(),
+                original_queue
+            );
+            assert_eq!(queue[511].id, new_id);
+            assert_eq!(queue[511].path, retained.to_str().unwrap());
+            assert!(queue.iter().all(|q| q.unchanged));
+            let saved=db.query_row("SELECT p.queue_id,p.session_epoch,p.position_us,p.state FROM queue_playback p JOIN queue_state s ON s.cursor=p.queue_id JOIN queue_session e ON e.epoch=p.session_epoch WHERE p.singleton=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?))).unwrap();
+            assert_eq!(
+                saved,
+                (
+                    paused.queue_id,
+                    paused.session_epoch,
+                    paused.position_us,
+                    paused.state.clone()
+                )
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                100_000 - n as i64
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM tracks WHERE id<=?1",
+                    [n as i64],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM search WHERE search MATCH 'catalog'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                100_000 - n as i64
+            );
+            // Restore the exact fixture outside the measured section.
+            db.execute("DELETE FROM queue_items WHERE id=?1", [new_id])
+                .unwrap();
+            db.execute(
+                "INSERT INTO tracks SELECT * FROM original_removed WHERE id<=?1",
+                [n as i64],
+            )
+            .unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                100_000
+            );
+            (wait_ms, hold_ms, stage_ms)
+        };
+        for pair in 0..12 {
+            let control = pair % 4 >= 2;
+            let (a, b) = if pair % 2 == 0 {
+                (run(false), run(!control))
+            } else {
+                let b = run(!control);
+                (run(false), b)
+            };
+            println!(
+                "SPARSE_WAL,{n},{pair},{control},{:.6},{:.6},{:.6},{:.6},{:.6}",
+                a.0, b.0, a.1, b.1, b.2
+            );
+        }
+    }
+}
