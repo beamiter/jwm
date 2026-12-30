@@ -14,6 +14,7 @@ on:
       - 'crates/jwm_knowledge/src/media_anchors.rs'
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
+      - 'scripts/test_player_window_identity.py'
       - 'scripts/test_player_ui.py'
       - 'scripts/test_player_queue_identity.py'
       - 'scripts/fixtures/player_queue_identity.lua'
@@ -30,6 +31,7 @@ on:
       - 'crates/jwm_knowledge/src/media_anchors.rs'
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
+      - 'scripts/test_player_window_identity.py'
       - 'scripts/test_player_ui.py'
       - 'scripts/test_player_queue_identity.py'
       - 'scripts/fixtures/player_queue_identity.lua'
@@ -72,6 +74,7 @@ jobs:
           JWM_QUEUE_EVIDENCE_DIR: ${{ runner.temp }}/jwm-player-queue
         run: /usr/bin/python3 scripts/test_player_queue_identity.py -v QueueX11
       - name: Build the shipping player
+        id: player-build
         run: cargo build --manifest-path bridge/Cargo.toml --locked --bin jwm-player --target-dir target/player-desktop
       - name: Verify the shipped player can reopen a pinned Knowledge source
         timeout-minutes: 2
@@ -89,6 +92,12 @@ jobs:
             PlayerUI.test_choose_audio_tracks_without_replacing_playback \
             PlayerUI.test_queue_keyboard_focus_and_endpoints_do_not_start_playback \
             PlayerUI.test_queue_subtitles_mouse_keyboard_and_decoder_fallback
+      - name: Compare stock mpv X11 window identity on an independent private display
+        if: ${{ !cancelled() && steps.player-build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          /usr/bin/python3 scripts/test_player_window_identity.py -v
+          xvfb-run -a /usr/bin/python3 scripts/test_player_window_identity.py --stock
       - name: Preserve queue identity evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

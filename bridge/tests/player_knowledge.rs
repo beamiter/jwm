@@ -236,26 +236,61 @@ fn probe_owned_pids(root: u32) -> Vec<u32> {
     pids
 }
 
+fn probe_window_names(properties: &str) -> Option<(&str, &str)> {
+    let value = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("WM_CLASS = "))?;
+    let (instance, class) = value
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .split_once("\", \"")?;
+    if instance.contains(['"', '\\']) || class.contains(['"', '\\']) {
+        return None;
+    }
+    Some((instance, class))
+}
+
 fn probe_window_properties(properties: &str) -> (Option<u32>, Option<[bool; 2]>) {
     let pid = properties
         .lines()
         .find_map(|line| line.strip_prefix("_NET_WM_PID = "))
         .and_then(|value| value.trim().parse().ok());
-    let class = properties
-        .lines()
-        .find_map(|line| line.strip_prefix("WM_CLASS = "))
-        .and_then(|value| {
-            let (instance, class) = value
-                .strip_prefix('"')?
-                .strip_suffix('"')?
-                .split_once("\", \"")?;
-            // Only report exact expected names; never log arbitrary strings.
-            if instance.contains(['"', '\\']) || class.contains(['"', '\\']) {
-                return None;
-            }
-            Some([instance == "jwm-player", class == "jwm-player"])
-        });
+    let class = probe_window_names(properties)
+        .map(|(instance, class)| [instance == "jwm-player", class == "jwm-player"]);
     (pid, class)
+}
+
+fn probe_class_categories(properties: &str) -> Option<[&'static str; 2]> {
+    fn category(value: &str) -> &'static str {
+        match value {
+            "jwm-player" => "jwm-player",
+            "mpv" => "mpv",
+            "MPV" => "MPV",
+            _ => "other",
+        }
+    }
+    probe_window_names(properties).map(|(instance, class)| [category(instance), category(class)])
+}
+
+fn probe_proc_identity(stat: &str) -> Option<(u32, u64)> {
+    // The command name can contain both spaces and parentheses. The kernel
+    // fields after the final closing parenthesis begin at state (field 3).
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let mut fields = fields.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let start = fields.nth(17)?.parse().ok()?;
+    Some((parent, start))
+}
+
+fn probe_decoder_start(pid: u32, parent: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (actual_parent, start) = probe_proc_identity(&stat)?;
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // Read only the local fixture process witness, never record the path.
+    if actual_parent != parent || exe.file_name()? != "mpv" {
+        return None;
+    }
+    Some(start)
 }
 
 fn probe_map_state(stats: &str) -> Option<&'static str> {
@@ -273,6 +308,11 @@ fn probe_map_state(stats: &str) -> Option<&'static str> {
 fn report_window_timeout(player_pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let pids = probe_owned_pids(player_pid);
+    let decoder_candidates: Vec<_> = pids
+        .iter()
+        .skip(1)
+        .filter_map(|&pid| probe_decoder_start(pid, player_pid).map(|start| (pid, start)))
+        .collect();
     let Some(tree) = probe_window_command(deadline, "xwininfo", &["-root", "-tree"]) else {
         eprintln!(
             "JWM_KNOWLEDGE_WINDOW_TRACE {}",
@@ -309,8 +349,16 @@ fn report_window_timeout(player_pid: u32) {
             continue;
         }
         let stats = probe_window_command(deadline, "xwininfo", &["-id", &hex, "-stats"]);
+        let exact_decoder = match decoder_candidates.as_slice() {
+            [(decoder, start)] => {
+                pid == Some(*decoder) && probe_decoder_start(*decoder, player_pid) == Some(*start)
+            }
+            _ => false,
+        };
         windows.push(json!({
             "id": id,
+            "pid_matches_exact_decoder_start": exact_decoder,
+            "class_categories": props.as_deref().and_then(probe_class_categories),
             "pid_matches_player_tree": matched_pid.is_some(),
             "expected_instance_and_class": class,
             "map_state": stats.as_deref().and_then(probe_map_state),
@@ -320,6 +368,7 @@ fn report_window_timeout(player_pid: u32) {
         "JWM_KNOWLEDGE_WINDOW_TRACE {}",
         json!({"tree_available": true, "examined": examined, "omitted_tree_rows": omitted, "unexamined_retained": retained - examined,
                "unknown": unknown, "windows": windows, "pid_candidates": pids.len(),
+               "direct_mpv_candidates": decoder_candidates.len(),
                "deadline_exhausted": Instant::now() >= deadline})
     );
 }
@@ -358,6 +407,27 @@ fn window_timeout_probe_never_returns_arbitrary_property_text() {
         Some("unviewable")
     );
     assert_eq!(probe_map_state("Map State: unknown private text\n"), None);
+}
+
+#[test]
+fn window_timeout_probe_distinguishes_decoder_identity_and_known_classes() {
+    assert_eq!(
+        probe_class_categories("WM_CLASS = \"jwm-player\", \"mpv\""),
+        Some(["jwm-player", "mpv"])
+    );
+    assert_eq!(
+        probe_class_categories("WM_CLASS = \"private text\", \"MPV\""),
+        Some(["other", "MPV"])
+    );
+    let stat = format!(
+        "42 (a name ) nested) S 19 {} 12345 0",
+        (0..17).map(|_| "0").collect::<Vec<_>>().join(" ")
+    );
+    assert_eq!(probe_proc_identity(&stat), Some((19, 12345)));
+    assert_eq!(probe_proc_identity("42 (short) S 19"), None);
+    let current = fs::read_to_string("/proc/self/stat").unwrap();
+    assert!(probe_proc_identity(&current).is_some_and(|(_, start)| start > 0));
+    assert_eq!(probe_decoder_start(std::process::id(), 0), None);
 }
 
 #[test]
