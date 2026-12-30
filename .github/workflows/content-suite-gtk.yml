@@ -202,6 +202,18 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-gtk-sparse-removal.log
           grep -F 'PASS native sparse removal cancelled behind held writer; original catalog and paused queue intact' artifacts/content-suite/music-gtk-sparse-removal.log
           grep -F 'PASS 100000 native sparse removal exact 16; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved' artifacts/content-suite/music-gtk-sparse-removal.log
+      - name: Verify Music removal boundary with native cancellation and exact retry
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          for count in 256 257; do
+            branch=sparse
+            if [ "$count" -eq 257 ]; then branch=broad; fi
+            dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --sparse-removal --removal-count "$count" --tracks 100000 --bin-dir "$CARGO_TARGET_DIR/debug" \
+              2>&1 | tee "artifacts/content-suite/music-gtk-removal-$count.log"
+            grep -F "PASS native $branch removal cancelled behind held writer; original catalog and paused queue intact" "artifacts/content-suite/music-gtk-removal-$count.log"
+            grep -F "PASS 100000 native $branch removal exact $count; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved" "artifacts/content-suite/music-gtk-removal-$count.log"
+          done
       - name: Verify exact Music metadata gate and queue input during a changed 100K scan
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |

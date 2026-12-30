@@ -16,16 +16,17 @@ from gi.repository import Gio, GLib
 from gtk_controls import activate_button
 from unchanged_scan_pressure import catalog_digest, identity, seed
 from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_metadata_gate
-from sparse_removal_receipt import retained_digest, verify_removal
+from sparse_removal_receipt import retained_digest, verify_removal, removal_trace_lines, verify_removal_trace
 
 
 def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False,
-        pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False):
+        pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False, removal_count=16):
+    assert removal_count in (16, 256, 257) and (sparse_removal or removal_count == 16)
     if pair_fixture is not None:
         assert not (metadata_scan or cancel_scan or sparse_removal or permuted_prior)
         assert pair_variant in ("baseline", "candidate") and pair_receipt is not None
     if permuted_prior:
-        assert sparse_removal and count == 100000
+        assert sparse_removal and count == 100000 and removal_count == 16
     if pair_fixture is not None or permuted_prior:
         from music_prior_pair import admission, parse_trace, permute_catalog, validate_trace, BASELINE, CANDIDATE
     assert not cancel_scan or metadata_scan
@@ -62,7 +63,7 @@ def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=
             assert admission(database, root)["bulk"]
         removed = []
         if sparse_removal:
-            removed = [root / f"track-{i:06}.wav" for i in range(16)]
+            removed = [root / f"track-{i:06}.wav" for i in range(removal_count)]
             after_removal = retained_digest(database, removed)
             for path in removed:
                 assert path.is_file() and path != target
@@ -123,6 +124,7 @@ os.execv(real, [real, *sys.argv[1:]])
         }
         if sparse_removal:
             environment["JWM_MUSIC_TRACE_SPARSE_REMOVAL"] = "1"
+            environment["JWM_MUSIC_TRACE_BROAD_REMOVAL"] = "1"
         for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
             environment.pop(name, None)
         with (work / "music.log").open("w+") as log:
@@ -436,27 +438,31 @@ os.execv(real, [real, *sys.argv[1:]])
                         # shared stdout file description while it is running.
                         return (work / "music.log").read_text().splitlines().count(line)
 
-                    staged = f"JWM_MUSIC_SPARSE staged={len(removed)}"
-                    committed = f"JWM_MUSIC_SPARSE committed={len(removed)}"
+                    branch, staged, committed = removal_trace_lines(len(removed))
+                    def trace_check(staged_count, committed_count):
+                        verify_removal_trace((work / "music.log").read_text().splitlines(),
+                                             len(removed), staged_count, committed_count)
                     # Hold a real independent writer during staging. The
-                    # trace proves the exact sparse branch is ready, not
+                    # trace proves the expected removal branch is ready, not
                     # merely that the preflight child exited.
                     with sqlite3.connect(database, timeout=5) as writer:
                         writer.execute("BEGIN IMMEDIATE")
                         release.touch()
                         wait(lambda: trace_count(staged) == 1, seconds=30)
                         assert trace_count(committed) == 0
+                        trace_check(1, 0)
                         assert catalog_digest(database) == before
                         pointer_button("Cancel scan")
                         wait(lambda: named_status("Music scan cancelled"))
                         assert trace_count(committed) == 0
+                        trace_check(1, 0)
                         assert catalog_digest(database) == before
                         assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
                         writer.rollback()
                     unchanged = wait(paused_checkpoint)
                     assert unchanged[:2] == prior[:2] and abs(unchanged[2] - prior[2]) < 100_000
                     assert prop("PlaybackStatus") == "Paused"
-                    print("PASS native sparse removal cancelled behind held writer; original catalog and paused queue intact", flush=True)
+                    print(f"PASS native {branch} removal cancelled behind held writer; original catalog and paused queue intact", flush=True)
 
                     # Re-arm the existing owned preflight gate and perform a
                     # fresh real native scan. No failed attempt counts as success.
@@ -481,6 +487,7 @@ os.execv(real, [real, *sys.argv[1:]])
                     expected = f"Indexed 0, unchanged {count-len(removed)}, removed {len(removed)}, rejected 0"
                     wait(lambda: named_status(expected), seconds=30)
                     assert trace_count(staged) == 2 and trace_count(committed) == 1
+                    trace_check(2, 1)
                     verify_removal(database, removed, count, after_removal)
                     assert state()[0] == expected_rows
                     assert state()[1] == queue_id
@@ -492,6 +499,7 @@ os.execv(real, [real, *sys.argv[1:]])
                     pointer_button("Scan folder")
                     wait(lambda: named_status(f"Indexed 0, unchanged {count-len(removed)}, removed 0, rejected 0"), seconds=30)
                     assert trace_count(committed) == 1
+                    trace_check(2, 1)
                     verify_removal(database, removed, count, after_removal)
                     assert state()[0] == expected_rows and state()[1] == queue_id
                     checkpoint = state()[2]
@@ -506,7 +514,7 @@ os.execv(real, [real, *sys.argv[1:]])
                                    r["ascending"] >= 16 and r["descending"] >= 16 for r in records)
                         print("PASS permuted prior bulk branch on cancel, retry and no-op: "
                               + json.dumps(records), flush=True)
-                    print(f"PASS {count} native sparse removal exact 16; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved", flush=True)
+                    print(f"PASS {count} native {branch} removal exact {len(removed)}; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved", flush=True)
                     return
                 # Hold the real writer across the complete no-op traversal
                 # and publication validation, then permit future checkpoints.
@@ -572,12 +580,16 @@ if __name__ == "__main__":
     parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
     parser.add_argument("--permuted-prior", action="store_true", help="private instrumented 100K sparse fixture with permuted catalog IDs")
     parser.add_argument("--sparse-removal", action="store_true", help="cancel sparse removal under held writer, retry with active queue")
+    parser.add_argument("--removal-count", type=int, choices=(16, 256, 257), default=16,
+                        help="owned fixture missing paths; 256/257 exercise the precise branch boundary")
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
     if args.sparse_removal and (args.metadata_scan or args.cancel_metadata_scan):
         parser.error("sparse removal is independent of metadata modes")
-    if args.permuted_prior and (not args.sparse_removal or args.tracks != [100000]):
+    if args.removal_count != 16 and (not args.sparse_removal or args.tracks != [100000]):
+        parser.error("removal boundary requires a single 100K removal fixture")
+    if args.permuted_prior and (not args.sparse_removal or args.tracks != [100000] or args.removal_count != 16):
         parser.error("permuted prior requires a single 100K sparse removal fixture")
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior, removal_count=args.removal_count)

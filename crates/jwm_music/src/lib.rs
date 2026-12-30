@@ -886,6 +886,16 @@ impl Library {
                 original_tracks.saturating_sub(summary.unchanged + replaced)
             );
         }
+        #[cfg(debug_assertions)]
+        if !sparse_removals
+            && covered != original_tracks
+            && std::env::var_os("JWM_MUSIC_TRACE_BROAD_REMOVAL").is_some()
+        {
+            eprintln!(
+                "JWM_MUSIC_BROAD staged={}",
+                original_tracks.saturating_sub(covered)
+            );
+        }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -953,6 +963,13 @@ impl Library {
         #[cfg(debug_assertions)]
         if sparse_removals && std::env::var_os("JWM_MUSIC_TRACE_SPARSE_REMOVAL").is_some() {
             eprintln!("JWM_MUSIC_SPARSE committed={}", summary.removed);
+        }
+        #[cfg(debug_assertions)]
+        if !sparse_removals
+            && covered != original_tracks
+            && std::env::var_os("JWM_MUSIC_TRACE_BROAD_REMOVAL").is_some()
+        {
+            eprintln!("JWM_MUSIC_BROAD committed={}", summary.removed);
         }
         Ok(summary)
     }
@@ -4140,6 +4157,67 @@ mod prior_index_build {
 #[cfg(test)]
 mod compact_seen_tests {
     use super::*;
+    #[test]
+    fn removal_admission_boundary_uses_exact_private_path_witnesses() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE tracks(id INTEGER PRIMARY KEY,root_id INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL);
+             CREATE INDEX tracks_by_root ON tracks(root_id);").unwrap();
+        for i in 1i64..=4096 {
+            c.execute(
+                "INSERT INTO tracks VALUES(?1,1,?2,?3)",
+                params![i, format!("/owned/{i:05}.wav"), format!("identity-{i}")],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO tracks VALUES(5000,2,'/other.wav','other')", [])
+            .unwrap();
+        for missing in [256usize, 257] {
+            assert_eq!(stage_prior_snapshot(&c, 1).unwrap(), 4096);
+            c.execute(
+                "INSERT INTO scan_confirmed SELECT track_id FROM scan_prior WHERE track_id>?1",
+                [i64::try_from(missing).unwrap()],
+            )
+            .unwrap();
+            let sparse = stage_sparse_removals(&c, 4096, 4096 - missing).unwrap();
+            assert_eq!(sparse, missing == 256);
+            let paths = if sparse {
+                let mut q = c
+                    .prepare("SELECT path FROM scan_removed ORDER BY path")
+                    .unwrap();
+                q.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            } else {
+                materialize_confirmed_paths(&c).unwrap();
+                let mut q = c
+                    .prepare("SELECT path FROM scan_keep_paths ORDER BY path")
+                    .unwrap();
+                q.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let expected = if sparse {
+                1..=missing
+            } else {
+                missing + 1..=4096
+            };
+            assert_eq!(
+                paths,
+                expected
+                    .map(|i| format!("/owned/{i:05}.wav"))
+                    .collect::<Vec<_>>()
+            );
+            // The admission and materialization must never mutate the main catalog.
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                4097
+            );
+        }
+    }
+
     #[test]
     fn compact_seen_markers_remain_private_and_recover_broad_path_set() {
         let c = Connection::open_in_memory().unwrap();

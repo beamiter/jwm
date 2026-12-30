@@ -36,3 +36,18 @@ def verify_removal(database, removed, original_count, digest):
         assert connection.execute("SELECT count(*) FROM search WHERE search MATCH 'Fixture'").fetchone() == (
             original_count - len(removed) - 1,
         )
+
+
+def removal_trace_lines(missing):
+    assert missing in (16, 256, 257)
+    branch = "SPARSE" if missing <= 256 else "BROAD"
+    prefix = f"JWM_MUSIC_{branch}"
+    return branch.lower(), f"{prefix} staged={missing}", f"{prefix} committed={missing}"
+
+
+def verify_removal_trace(lines, missing, staged_count, committed_count):
+    _, staged, committed = removal_trace_lines(missing)
+    records = [line for line in lines if line.startswith(("JWM_MUSIC_SPARSE ", "JWM_MUSIC_BROAD "))]
+    # Exact whole sequence: every staged attempt precedes the sole publication.
+    expected = [staged] * staged_count + [committed] * committed_count
+    assert records == expected, (records, expected)
