@@ -203,9 +203,7 @@ extension JWMGrant {
         guard allowInput else { throw JWMError.http(403) }
         switch action {
         case .text(let text):
-            guard !text.isEmpty, text.unicodeScalars.count <= textLimit,
-                  unicodeInput || text.utf8.allSatisfy({ (32...126).contains($0) })
-            else { throw JWMError.http(422) }
+            guard textProblem(text) == nil else { throw JWMError.http(422) }
         case .jwm(let id):
             guard shortcuts.contains(where: { $0.items.contains { $0.id == id } })
             else { throw JWMError.http(422) }

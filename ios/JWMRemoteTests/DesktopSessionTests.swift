@@ -69,6 +69,7 @@ final class ScriptedDesktop: DesktopChannel {
         let codec = media ? "avc1.42C02A" : ""
         let grant = try JWMGrant.decode(Data("""
             {"token":"test-grant","allow_input":\(control),"video":"\(codec)",
+             "unicode_input":\(control),"text_limit":128,
              "services":{"clipboard":true,"audio":\(media),"files":\(media)},
              "zoom_detail":true,"layout":\(layout)}
             """.utf8))
@@ -99,6 +100,7 @@ final class DesktopSessionTests: XCTestCase {
             case 2:
                 XCTAssertEqual(session?.ready, false)
                 session?.send(.key("Tab"))
+                session?.sendLiveText("a")
                 return frame
             case 3: acknowledged.fulfill()
             default: break
@@ -147,6 +149,7 @@ final class DesktopSessionTests: XCTestCase {
                 XCTAssertEqual(session?.ready, true)
                 XCTAssertEqual(session?.canSend, false)
                 session?.send(.tap(x: 0.5, y: 0.5))
+                session?.sendLiveText("a")
                 session?.clipboard(fromDesktop: true)
                 return nil
             }
@@ -183,6 +186,7 @@ final class DesktopSessionTests: XCTestCase {
         await fulfillment(of: [ready], timeout: 3)
         session.send(down)
         session.send(.move(x: 0.2, y: 0.3))
+        session.sendLiveText("你好")
         session.send(.key("Tab"))
         await fulfillment(of: [released], timeout: 3)
         XCTAssertEqual(channel.inputs, [down, .release])
@@ -269,6 +273,82 @@ final class DesktopSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveTextBatchesWithinEachInputPathAndKeepsDraftAcknowledgementSeparate() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session()
+        defer { session.stop() }
+        let frame = channel.jpeg()
+        let sent = expectation(description: "ordered input drained")
+        let prefix = String(repeating: "𠀀", count: 127)
+        channel.onFrame = { [weak session] request in
+            if request == 1 { return frame }
+            guard request == 2, let session else { return nil }
+            session.draft = "你好"
+            session.sendLiveText("bad\npaste")
+            session.sendLiveText(prefix + "太长")
+            session.sendLiveText("a")
+            session.sendLiveText("B ")
+            session.sendLiveText(prefix)
+            session.sendLiveText("字")
+            session.sendLiveText("你")
+            session.sendLiveText("好")
+            XCTAssertFalse(session.textPending)
+            session.send(.text(session.draft))
+            session.sendLiveText("中")
+            session.send(.key("Backspace"))
+            session.sendLiveText("文")
+            session.send(.key("Enter"))
+            return nil
+        }
+        channel.onInput = { [weak session] action in
+            // The identical live commit must not acknowledge the queued draft.
+            if action == .text("你好") {
+                XCTAssertEqual(session?.draft, "你好")
+                XCTAssertEqual(session?.textPending, true)
+            }
+            if action == .key("Enter") { sent.fulfill() }
+        }
+        session.resume()
+        await fulfillment(of: [sent], timeout: 3)
+        XCTAssertEqual(channel.inputs, [.text("aB "), .text(prefix + "字"), .text("你好"), .text("你好"),
+                                        .text("中"), .key("Backspace"), .text("文"), .key("Enter")])
+        XCTAssertFalse(session.textPending)
+        XCTAssertEqual(session.draft, "")
+    }
+
+    @MainActor
+    func testFailedLiveInputDropsBacklogAndDoesNotReplayOrTouchDraft() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session()
+        defer { session.stop() }
+        let frame = channel.jpeg()
+        let recovered = expectation(description: "new input after refresh")
+        channel.onFrame = { [weak session, weak channel] request in
+            guard let session, let channel else { return nil }
+            if !session.ready { return frame }
+            if request == 2 {
+                session.draft = "中文"
+                session.sendLiveText("中文")
+                session.send(.key("Enter"))
+                session.sendLiveText("stale")
+            } else if channel.inputs.count == 1 {
+                session.send(.key("Tab"))
+            }
+            return nil
+        }
+        channel.onInput = { action in
+            if action == .text("中文") { throw URLError(.networkConnectionLost) }
+            if action == .key("Tab") { recovered.fulfill() }
+        }
+        session.resume()
+        await fulfillment(of: [recovered], timeout: 4)
+        XCTAssertEqual(channel.inputs, [.text("中文"), .key("Tab")])
+        XCTAssertEqual(session.draft, "中文")
+        XCTAssertFalse(session.textPending)
+        XCTAssertFalse(session.unconfirmedText)
+    }
+
+    @MainActor
     func testInterruptedTextRemainsDraftAndDoesNotReplayOnRecovery() async throws {
         let channel = ScriptedDesktop()
         let session = try channel.session()
@@ -304,7 +384,7 @@ final class DesktopSessionTests: XCTestCase {
         let session = try channel.session()
         defer { session.stop() }
         let frame = channel.jpeg()
-        let confirmed = expectation(description: "second text acknowledged")
+        let confirmed = expectation(description: "third text acknowledged")
         channel.onFrame = { [weak session, weak channel] request in
             if request == 1 { return frame }
             guard let session, let channel, !session.textPending else { return nil }
@@ -317,7 +397,12 @@ final class DesktopSessionTests: XCTestCase {
                 session.draft = "second"
                 session.send(.text(session.draft))
                 session.draft = "next"
+            case 2:
+                XCTAssertEqual(session.draft, "next")
+                session.send(.text(session.draft))
+                session.composingDraft = true
             default:
+                XCTAssertTrue(session.composingDraft)
                 confirmed.fulfill()
                 session.pause()
             }
@@ -325,7 +410,7 @@ final class DesktopSessionTests: XCTestCase {
         }
         session.resume()
         await fulfillment(of: [confirmed], timeout: 4)
-        XCTAssertEqual(channel.inputs, [.text("first"), .text("second")])
+        XCTAssertEqual(channel.inputs, [.text("first"), .text("second"), .text("next")])
         XCTAssertEqual(session.draft, "next")
         XCTAssertFalse(session.unconfirmedText)
     }

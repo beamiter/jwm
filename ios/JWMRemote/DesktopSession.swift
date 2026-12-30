@@ -61,6 +61,9 @@ final class DesktopSession: ObservableObject {
         didSet { updateQuality() }
     }
     @Published var draft = ""
+    // Marked text lives only in UIKit. Treat it as an edit for the purpose
+    // of acknowledging a previously submitted line.
+    var composingDraft = false
     @Published var zoom: CGFloat = 1 {
         didSet {
             if (zoom > 1) != (oldValue > 1) { updateQuality() }
@@ -79,7 +82,9 @@ final class DesktopSession: ObservableObject {
     private var idleWait: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
-    private var queue: [RemoteInput] = []
+    // A live commit and an explicit draft can have identical wire payloads.
+    // Only the latter owns textPending and can clear the user's draft.
+    private var queue: [(action: RemoteInput, isDraft: Bool)] = []
     private var active = false
     private var stopped = false
     private var held = false
@@ -175,11 +180,12 @@ final class DesktopSession: ObservableObject {
         videoHardware = nil
         if audioEnabled { stopAudio("已停止播放，可重新开启") }
         image = nil
+        composingDraft = false
         revision = 0
         idleWait?.cancel()
         dropPendingInput()
         if held {
-            queue.append(.release)
+            queue.append((.release, false))
             drain()
         }
     }
@@ -358,24 +364,48 @@ final class DesktopSession: ObservableObject {
     }
 
     func send(_ action: RemoteInput) {
+        enqueue(action, live: false)
+    }
+
+    func sendLiveText(_ text: String) {
+        enqueue(.text(text), live: true)
+    }
+
+    private func enqueue(_ action: RemoteInput, live: Bool) {
         guard canSend else { return }
-        if case .move = action, case .move? = queue.last { queue.removeLast() }
+        var isDraft = false
+        if case .text(let text) = action {
+            if let problem = grant.textProblem(text) { return notify(problem) }
+            isDraft = !live
+            guard !isDraft || (!textPending && !composingDraft) else { return }
+        }
+        if case .move = action, case .move? = queue.last?.action { queue.removeLast() }
         if action == .release {
             dropPendingInput()
             guard held else { return }
         }
-        guard queue.count < 48 else {
+        // Bound buffered typing even on a stalled network. Never coalesce
+        // across a key, a pointer action, a draft, or the two Wayland paths
+        // (ASCII key events vs. an input-method text commit).
+        let cost = queue.reduce(action.inputCost) { $0 + $1.action.inputCost }
+        if cost <= grant.textLimit + 48, live, case .text(let text) = action,
+           let last = queue.last, !last.isDraft, case .text(let previous) = last.action,
+           previous.unicodeScalars.count + text.unicodeScalars.count <= grant.textLimit,
+           previous.utf8.allSatisfy({ $0 < 128 }) == text.utf8.allSatisfy({ $0 < 128 }) {
+            queue[queue.count - 1].action = .text(previous + text)
+            return
+        }
+        guard queue.count < 48, cost <= grant.textLimit + 48 else {
             status = "正在刷新画面…"
             clearFrame()
             notify("输入过快，已取消待发送的操作。")
             return
         }
-        if case .text = action {
-            guard !textPending else { return }
+        if isDraft {
             textPending = true
             unconfirmedText = false
         }
-        queue.append(action)
+        queue.append((action, isDraft))
         drain()
     }
 
@@ -384,7 +414,7 @@ final class DesktopSession: ObservableObject {
         inputTask = Task {
             defer { inputTask = nil }
             while !queue.isEmpty && !stopped {
-                let action = queue.removeFirst()
+                let (action, isDraft) = queue.removeFirst()
                 guard canSend || action == .release else { continue }
                 let epoch = generation
                 if case .down = action { held = true }
@@ -393,9 +423,9 @@ final class DesktopSession: ObservableObject {
                     try await client.input(action, monitor: action == .release ? nil : monitor)
                     if case .up = action { held = false }
                     guard epoch == generation, !stopped else { continue }
-                    if case .text(let sent) = action {
+                    if isDraft, case .text(let sent) = action {
                         textPending = false
-                        if draft == sent { draft = "" }
+                        if !composingDraft && draft == sent { draft = "" }
                     }
                     lastInput = Date()
                     if !dataSaver { idleWait?.cancel() }
@@ -410,6 +440,10 @@ final class DesktopSession: ObservableObject {
                     if case JWMError.http(403) = error { control = false }
                     status = "正在刷新画面…"
                     clearFrame()
+                    if case .text = action, case JWMError.http(422) = error {
+                        notify("电脑无法输入这段文字，请核对画面、焦点和电脑输入法。")
+                        continue
+                    }
                     notify(error is JWMError ? error.localizedDescription : "未确认上次操作，请核对画面。")
                 }
             }

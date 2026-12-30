@@ -1085,6 +1085,8 @@
   // request. Never delay the first key or combine text across a shortcut.
   function send(action) {
     if (!canControl()) return;
+    // Keep a confirmed IME candidate ahead of the next key or pointer action.
+    finishComposition();
     const queue = session.queue;
     const clickTarget = ["tap", "double", "right"].includes(action.type) ? action : null;
     if (session.monitor && action.x != null) {
@@ -1216,6 +1218,8 @@
   function interrupt() {
     stopRepeat();
     resetGesture();
+    // A live candidate waiting for the blur check is still unsent input.
+    if (finishing?.text) cancelComposition();
     if (!session) return;
     if (pendingLine && session.queue.includes(pendingLine)) finishLine(pendingLine, 0);
     if (session.draft?.pending && session.queue.includes(session.draft.pending)) {
@@ -2042,7 +2046,26 @@
   let composing = false;
   let beforeComposition = null;
   let committed = null;
+  let finishing = null;
+  // Browsers can synchronously commit raw Pinyin while blurring, before
+  // focus actually changes. Wait one task to distinguish that from a real
+  // selection. Keep the pre-edit snapshot until then in line mode.
+  function deferComposition(text) {
+    finishing = { text, timer: setTimeout(finishComposition, 0) };
+  }
+  function cancelComposition() {
+    clearTimeout(finishing?.timer);
+    finishing = null;
+  }
+  function finishComposition() {
+    if (!finishing) return;
+    const { text } = finishing;
+    cancelComposition();
+    beforeComposition = null;
+    if (text) sendText(text);
+  }
   function resetTyping() {
+    cancelComposition();
     composing = false;
     beforeComposition = null;
     committed = null;
@@ -2157,6 +2180,7 @@
   }
   function openEditor() {
     if (!canControl() || composing) return;
+    finishComposition();
     typing.focus({ preventScroll: true });
     lineMode(true);
   }
@@ -2236,6 +2260,7 @@
   });
   typing.addEventListener("compositionstart", () => {
     if (!canControl() || document.activeElement !== typing) return;
+    finishComposition();
     stopRepeat();
     if (controls.hasAttribute("data-line")) beforeComposition = lineSnapshot();
     composing = true;
@@ -2252,7 +2277,7 @@
     if (!composing) return;
     if (controls.hasAttribute("data-line")) {
       composing = false;
-      beforeComposition = null;
+      deferComposition();
       updateLine();
       return;
     }
@@ -2264,7 +2289,7 @@
     const commit = committed = { text, immediate: true };
     setTimeout(() => { commit.immediate = false; }, 0);
     setTimeout(() => { if (committed === commit) committed = null; }, 150);
-    sendText(text);
+    deferComposition(text);
   });
   function editKey(type) {
     if (type === "insertLineBreak" || type === "insertParagraph") return "Enter";
@@ -2295,8 +2320,15 @@
     // an intentional repeat from the next keystroke or composition.
     const echo = committed && (committed.immediate || !event.inputType || event.inputType === "insertFromComposition"
       || event.inputType === "insertCompositionText") && (committed.text === event.data || committed.text === text);
+    if (echo && document.activeElement === typing) {
+      // Consume only the echo. The original commit still needs its blur check.
+      typing.value = sentinel;
+      committed = null;
+      return;
+    }
+    if (document.activeElement === typing) finishComposition();
     resetTyping();
-    if (echo || document.activeElement !== typing) return;
+    if (document.activeElement !== typing) return;
     const name = editKey(event.inputType);
     if (name) return key(name);
     if (!event.inputType?.startsWith("delete")) sendText(text);
