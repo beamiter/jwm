@@ -241,7 +241,62 @@ impl ResumeStore {
             .map_err(|e| e.to_string())
     }
     pub fn history(&self) -> Result<Vec<SavedPlayback>, String> {
+        // Read the order and every associated playback field from the same
+        // SQLite snapshot, including the legacy-writer rate witness.
         let mut statement = self
+            .connection
+            .prepare(
+                "SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1)
+             FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated
+             ORDER BY p.updated DESC,p.path LIMIT 128",
+            )
+            .map_err(|error| error.to_string())?;
+        statement
+            .query_map([], Self::decode_state)
+            .map_err(|error| error.to_string())?
+            .map(|state| Self::validate_state(state.map_err(|error| error.to_string())?))
+            .collect()
+    }
+
+    fn decode_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedPlayback> {
+        Ok(SavedPlayback {
+            path: PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?)),
+            stamp: row.get(1)?,
+            position: row.get(2)?,
+            paused: row.get(3)?,
+            speed: row.get(4)?,
+        })
+    }
+
+    fn validate_state(state: SavedPlayback) -> Result<SavedPlayback, String> {
+        if !state.position.is_finite()
+            || state.position < 0.
+            || !state.speed.is_finite()
+            || !(0.25..=4.).contains(&state.speed)
+        {
+            return Err("Stored playback state is invalid".into());
+        }
+        Ok(state)
+    }
+
+    pub fn load(&self, path: Option<&Path>) -> Result<Option<SavedPlayback>, String> {
+        let state=match path {
+            Some(path) => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated WHERE p.path=?1",
+                params![path.as_os_str().as_bytes()], Self::decode_state).optional(),
+            None => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated ORDER BY p.updated DESC,p.path LIMIT 1", [], Self::decode_state).optional(),
+        }.map_err(|error| error.to_string())?;
+        state.map(Self::validate_state).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Previous implementation kept for matched, read-only comparison.
+    fn history_before(store: &ResumeStore) -> Result<Vec<SavedPlayback>, String> {
+        let mut statement = store
             .connection
             .prepare("SELECT path FROM playback ORDER BY updated DESC,path LIMIT 128")
             .map_err(|e| e.to_string())?;
@@ -253,43 +308,164 @@ impl ResumeStore {
         paths
             .into_iter()
             .map(|p| {
-                self.load(Some(&PathBuf::from(std::ffi::OsString::from_vec(p))))?
+                store
+                    .load(Some(&PathBuf::from(std::ffi::OsString::from_vec(p))))?
                     .ok_or_else(|| "History entry disappeared".into())
             })
             .collect()
     }
 
-    pub fn load(&self, path: Option<&Path>) -> Result<Option<SavedPlayback>, String> {
-        let row = |row: &rusqlite::Row<'_>| {
-            Ok(SavedPlayback {
-                path: PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?)),
-                stamp: row.get(1)?,
-                position: row.get(2)?,
-                paused: row.get(3)?,
-                speed: row.get(4)?,
-            })
-        };
-        let state=match path {
-            Some(path) => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated WHERE p.path=?1",
-                params![path.as_os_str().as_bytes()], row).optional(),
-            None => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated ORDER BY p.updated DESC,p.path LIMIT 1", [], row).optional(),
-        }.map_err(|error| error.to_string())?;
-        if state.as_ref().is_some_and(|state| {
-            !state.position.is_finite()
-                || state.position < 0.
-                || !state.speed.is_finite()
-                || !(0.25..=4.).contains(&state.speed)
-        }) {
-            return Err("Stored playback state is invalid".into());
+    fn history_fixture(root: &Path, count: usize) -> ResumeStore {
+        let mut store = ResumeStore::open(root).unwrap();
+        for i in 0..count {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(
+                format!("/media/series/{i:03}/video")
+                    .bytes()
+                    .chain([0xff, b'.', b'm', b'k', b'v'])
+                    .collect(),
+            ));
+            store
+                .save(&SavedPlayback {
+                    path,
+                    stamp: vec![i as u8; 56],
+                    position: i as f64 + 0.25,
+                    paused: i & 1 == 0,
+                    speed: 1.5,
+                })
+                .unwrap();
         }
-        Ok(state)
+        // Equal update sequences exercise bytewise path tie-breaking. A
+        // legacy writer invalidates the matching speed on exactly one row.
+        if count > 1 {
+            store
+                .connection
+                .execute("UPDATE playback SET updated=1 WHERE updated=2", [])
+                .unwrap();
+        }
+        store
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn history_snapshot_exact_order_fields_and_invalid_state() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-history-snapshot-{}", std::process::id()));
+        let store = history_fixture(&root, 128);
+        let expected = history_before(&store).unwrap();
+        assert_eq!(expected.len(), 128);
+        assert_eq!(store.history().unwrap(), expected);
+        assert_eq!(store.load(None).unwrap(), expected.first().cloned());
+        assert_eq!(expected[126].speed, 1.5);
+        assert_eq!(expected[127].speed, 1.);
+        assert!(expected[126].path < expected[127].path);
+        store
+            .connection
+            .execute(
+                "UPDATE playback SET position=?1 WHERE updated=128",
+                [f64::INFINITY],
+            )
+            .unwrap();
+        assert_eq!(
+            store.history().unwrap_err(),
+            "Stored playback state is invalid"
+        );
+        assert_eq!(
+            history_before(&store).unwrap_err(),
+            "Stored playback state is invalid"
+        );
+        assert_eq!(
+            store.load(None).unwrap_err(),
+            "Stored playback state is invalid"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_uses_one_snapshot_during_concurrent_writer() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-history-writer-{}", std::process::id()));
+        let store = history_fixture(&root, 128);
+        // Explicit WAL for this fixture alone permits commits while a read
+        // snapshot is alive. Product journal and durability stay unchanged.
+        store.connection.execute_batch("PRAGMA journal_mode=WAL; UPDATE playback SET position=0,paused=0; UPDATE playback_rates SET speed=1,updated=(SELECT updated FROM playback WHERE playback.path=playback_rates.path)").unwrap();
+        let path = root.join("resume.sqlite3");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            let mut conn = Connection::open(path).unwrap();
+            writer_barrier.wait();
+            for i in 1..=64 {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE playback SET position=?1, paused=?2",
+                    params![i, i & 1 != 0],
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE playback_rates SET speed=?1",
+                    [if i & 1 == 0 { 1. } else { 2. }],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                std::thread::yield_now();
+            }
+        });
+        barrier.wait();
+        for _ in 0..128 {
+            let history = store.history().unwrap();
+            assert_eq!(history.len(), 128);
+            let first = &history[0];
+            assert!(history.iter().all(|entry| entry.position == first.position
+                && entry.paused == first.paused
+                && entry.speed == first.speed));
+            assert_eq!(first.paused, first.position as u64 & 1 != 0);
+            assert_eq!(first.speed, if first.paused { 2. } else { 1. });
+        }
+        writer.join().unwrap();
+        assert_eq!(store.history().unwrap()[0].position, 64.);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "opt-in matched history benchmark; use --nocapture"]
+    fn matched_history_read_benchmark() {
+        use std::time::Instant;
+        for count in [1, 32, 128] {
+            let root = std::env::temp_dir().join(format!(
+                "jwm-video-history-bench-{}-{count}",
+                std::process::id()
+            ));
+            let store = history_fixture(&root, count);
+            let expected = history_before(&store).unwrap();
+            for pair in 0..40 {
+                let aa = pair % 4 >= 2;
+                let mut elapsed = [0; 2];
+                for slot in [pair % 2, 1 - pair % 2] {
+                    let start = Instant::now();
+                    for _ in 0..64 {
+                        let actual = if slot == 0 || aa {
+                            history_before(&store)
+                        } else {
+                            store.history()
+                        }
+                        .unwrap();
+                        assert_eq!(actual, expected);
+                        std::hint::black_box(actual);
+                    }
+                    elapsed[slot] = start.elapsed().as_nanos();
+                }
+                println!(
+                    "history_pair,{count},{pair},{},{},{}",
+                    if aa { "AA" } else { "AB" },
+                    elapsed[0],
+                    elapsed[1]
+                );
+            }
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn provisional_six_column_state_is_normalized_without_losing_rate() {
