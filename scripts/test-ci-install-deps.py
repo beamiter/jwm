@@ -45,7 +45,7 @@ class DependencyInstallTests(unittest.TestCase):
                     sys.exit(int(os.environ['FAKE_CLEANUP_STATUS']))
                 if command == '/usr/bin/timeout':
                     assert '--download-only' in args
-                    index = ['120s', '360s'].index(args[3])
+                    index = ['120s', '720s'].index(args[3])
                     sys.exit(json.loads(os.environ['FAKE_DOWNLOAD_STATUS'])[index])
                 assert command == 'apt-get', args
                 phase = 'UPDATE' if args[-1] == 'update' else 'INSTALL'
@@ -121,7 +121,7 @@ class DependencyInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 7)
         self.assertEqual(calls[3][3], "120s")
-        self.assertEqual(calls[4][3], "360s")
+        self.assertEqual(calls[4][3], "720s")
         self.assertEqual(calls[3][4:], calls[4][4:])
         self.assertIn("--no-download", calls[5])
         self.assertIn("retrying once from the same sources", result.stderr)
@@ -134,7 +134,7 @@ class DependencyInstallTests(unittest.TestCase):
                 result, calls = self.invoke(bridge=True, download=download)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual([c[3] for c in calls if "--download-only" in c],
-                                 ["120s", "360s"][:attempts])
+                                 ["120s", "720s"][:attempts])
                 self.assertFalse(any("--no-download" in c for c in calls))
                 self.assertEqual(calls[-1], ["-n", "/usr/bin/rm", "-rf", "--", self.ARCHIVES])
 
@@ -175,18 +175,31 @@ class DependencyInstallTests(unittest.TestCase):
                 native = name == "ci.yml" and step.startswith(
                     "name: Install Cairo/Pango and isolated UI test dependencies\n"
                 )
-                deadline = 15 if native else 10
+                bridge = "JWM_CI_BRIDGE_DOWNLOAD_RETRY" in step
+                deadline = 20 if bridge else (15 if native else 10)
                 self.assertRegex(step, rf"(?m)^[ \t]+timeout-minutes:[ \t]+{deadline}[ \t]*$")
                 native_count += int(native)
                 self.assertNotIn("continue-on-error", step)
                 self.assertNotIn("|| true", step)
                 self.assertNotIn("cargo test", step)  # install timeout must not truncate tests
-                if "JWM_CI_BRIDGE_DOWNLOAD_RETRY" in step:
+                if bridge:
                     self.assertIn("Install D-Bus and playback test tools", step)
                     self.assertIn("ci-install-deps.sh dbus mpv ffmpeg", step)
                     bridge_count += 1
         self.assertEqual(bridge_count, 1)
         self.assertEqual(native_count, 1)
+
+    def test_bridge_budget_keeps_download_install_and_test_gates_separate(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        bridge = workflow.split("  bridge:\n", 1)[1].split("  msrv:\n", 1)[0]
+        self.assertRegex(bridge, r"(?m)^    timeout-minutes: 40$")
+        self.assertIn("timeout-minutes: 20", bridge)
+        self.assertIn("JWM_REQUIRE_DBUS_DAEMON: \"1\"", bridge)
+        self.assertIn("RUN_JWM_MPV_TESTS: \"1\"", bridge)
+        self.assertIn("timeout 20s mpv --no-config", bridge)
+        self.assertIn("cargo test --locked --all-targets", bridge)
+        self.assertNotIn("continue-on-error", bridge)
+        self.assertLess(120 + 720 + 2 * 5, 20 * 60)
 
 
 class AptSourceSelectionTests(unittest.TestCase):

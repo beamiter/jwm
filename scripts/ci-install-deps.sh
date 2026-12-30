@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Only the runner's existing Ubuntu sources participate in these commands.
 # Unrelated preinstalled vendor feeds must not gate JWM builds. Per-request
-# limits reduce mirror stalls; the workflow's 10-minute step timeout also bounds
+# limits reduce mirror stalls; the workflow's bounded step timeout also bounds
 # DNS resolution and package-manager work that these HTTP limits cannot bound.
 set -euo pipefail
 
@@ -89,9 +89,11 @@ if [[ $bridge_retry == 1 ]]; then
         fi
         printf 'ci-install-deps: Bridge download reached 120s; retrying once from the same sources\n' >&2
         # A slow mirror can still be delivering valid packages. Leave the
-        # retry six minutes while keeping both transfers below the 10-minute
-        # workflow step budget, with room for update and offline install.
-        sudo -n /usr/bin/timeout --kill-after=5s 360s apt-get "${apt_options[@]}" \
+        # retry twelve minutes: the observed 71.3 MB Bridge closure was
+        # still receiving authenticated packages at the six-minute cutoff.
+        # Both transfers remain bounded within the 20-minute setup step,
+        # with room for strict update and offline installation.
+        sudo -n /usr/bin/timeout --kill-after=5s 720s apt-get "${apt_options[@]}" \
             --download-only "${install_args[@]}"
     fi
     sudo -n apt-get "${apt_options[@]}" --no-download "${install_args[@]}"

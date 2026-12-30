@@ -633,7 +633,7 @@ jobs:
   bridge:
     name: Bridge and player (notifications, MPRIS and decoding)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -649,7 +649,7 @@ jobs:
       # what `JWM_REQUIRE_DBUS_DAEMON` on the test step below refuses to do.
       # Bound mirror stalls without changing repositories or skipping native tests.
       - name: Install D-Bus and playback test tools
-        timeout-minutes: 10
+        timeout-minutes: 20
         env:
           JWM_CI_BRIDGE_DOWNLOAD_RETRY: "1"
         run: |
