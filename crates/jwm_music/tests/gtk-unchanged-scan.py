@@ -15,10 +15,12 @@ from gi.repository import Gio, GLib
 from gtk_controls import activate_button
 from unchanged_scan_pressure import catalog_digest, identity, seed
 from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_metadata_gate
+from sparse_removal_receipt import retained_digest, verify_removal
 
 
-def run(binaries, count, metadata_scan=False, cancel_scan=False):
+def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False):
     assert not cancel_scan or metadata_scan
+    assert not sparse_removal or (not metadata_scan and not cancel_scan and count >= 4096)
     with tempfile.TemporaryDirectory(prefix="jwm-music-unchanged-gtk-") as temp:
         work = Path(temp)
         runtime = work / "runtime"
@@ -38,6 +40,16 @@ def run(binaries, count, metadata_scan=False, cancel_scan=False):
         with sqlite3.connect(fixture_db) as source, sqlite3.connect(database) as destination:
             source.backup(destination)
         before = catalog_digest(database)
+        removed = []
+        if sparse_removal:
+            removed = [root / f"track-{i:06}.wav" for i in range(16)]
+            after_removal = retained_digest(database, removed)
+            for path in removed:
+                assert path.is_file() and path != target
+                path.unlink()
+            # Physical deletions are confined to owned fixture files; the
+            # committed catalog is deliberately still the old snapshot.
+            assert catalog_digest(database) == before
         new_track = root / "new-metadata-pressure.wav"
         if metadata_scan:
             # This file is absent from the committed catalog and has a real
@@ -89,6 +101,8 @@ os.execv(real, [real, *sys.argv[1:]])
             "JWM_TEST_METADATA_TARGET": str(new_track),
             "JWM_TEST_PREFLIGHT_LOG": str(work / "preflights"),
         }
+        if sparse_removal:
+            environment["JWM_MUSIC_TRACE_SPARSE_REMOVAL"] = "1"
         for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
             environment.pop(name, None)
         with (work / "music.log").open("w+") as log:
@@ -395,6 +409,77 @@ os.execv(real, [real, *sys.argv[1:]])
                 prior = wait(paused_checkpoint)
                 if not metadata_scan:
                     assert_parked()
+                if sparse_removal:
+                    def trace_count(line):
+                        # Independent descriptor: never seek the live child's
+                        # shared stdout file description while it is running.
+                        return (work / "music.log").read_text().splitlines().count(line)
+
+                    staged = f"JWM_MUSIC_SPARSE staged={len(removed)}"
+                    committed = f"JWM_MUSIC_SPARSE committed={len(removed)}"
+                    # Hold a real independent writer during staging. The
+                    # trace proves the exact sparse branch is ready, not
+                    # merely that the preflight child exited.
+                    with sqlite3.connect(database, timeout=5) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        release.touch()
+                        wait(lambda: trace_count(staged) == 1, seconds=30)
+                        assert trace_count(committed) == 0
+                        assert catalog_digest(database) == before
+                        pointer_button("Cancel scan")
+                        wait(lambda: named_status("Music scan cancelled"))
+                        assert trace_count(committed) == 0
+                        assert catalog_digest(database) == before
+                        assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
+                        writer.rollback()
+                    unchanged = wait(paused_checkpoint)
+                    assert unchanged[:2] == prior[:2] and abs(unchanged[2] - prior[2]) < 100_000
+                    assert prop("PlaybackStatus") == "Paused"
+                    print("PASS native sparse removal cancelled behind held writer; original catalog and paused queue intact", flush=True)
+
+                    # Re-arm the existing owned preflight gate and perform a
+                    # fresh real native scan. No failed attempt counts as success.
+                    ready.unlink()
+                    release.unlink()
+                    pointer_button("Scan folder")
+                    wait(ready.is_file)
+                    probe_pid = int(ready.read_text())
+                    assert_parked()
+                    queue_input()
+                    def second_queue():
+                        rows, cursor, checkpoint = state()
+                        if (len(rows) == 2 and rows[0] == (queue_id, str(target), 1)
+                                and rows[1][0] > queue_id and rows[1][1:] == (str(target), 1)
+                                and cursor == queue_id and checkpoint and checkpoint[:2] == prior[:2]
+                                and checkpoint[3] == "Paused" and abs(checkpoint[2]-prior[2]) < 100_000):
+                            return rows
+                        return False
+                    expected_rows = wait(second_queue)
+                    assert_parked()
+                    release.touch()
+                    expected = f"Indexed 0, unchanged {count-len(removed)}, removed {len(removed)}, rejected 0"
+                    wait(lambda: named_status(expected), seconds=30)
+                    assert trace_count(staged) == 2 and trace_count(committed) == 1
+                    verify_removal(database, removed, count, after_removal)
+                    assert state()[0] == expected_rows
+                    assert state()[1] == queue_id
+                    checkpoint = state()[2]
+                    assert checkpoint[:2] == prior[:2] and checkpoint[3] == "Paused"
+                    assert abs(checkpoint[2] - prior[2]) < 100_000
+                    assert prop("PlaybackStatus") == "Paused" and prop("Metadata").get("xesam:url") == target.as_uri()
+                    wait(library_target)
+                    pointer_button("Scan folder")
+                    wait(lambda: named_status(f"Indexed 0, unchanged {count-len(removed)}, removed 0, rejected 0"), seconds=30)
+                    assert trace_count(committed) == 1
+                    verify_removal(database, removed, count, after_removal)
+                    assert state()[0] == expected_rows and state()[1] == queue_id
+                    checkpoint = state()[2]
+                    assert checkpoint[:2] == prior[:2] and checkpoint[3] == "Paused"
+                    assert abs(checkpoint[2] - prior[2]) < 100_000
+                    call("org.mpris.MediaPlayer2", "Quit")
+                    assert process.wait(timeout=8) == 0
+                    print(f"PASS {count} native sparse removal exact 16; cancellation, fresh retry, FTS, two queue IDs, paused checkpoint and no-op barrier preserved", flush=True)
+                    return
                 # Hold the real writer across the complete no-op traversal
                 # and publication validation, then permit future checkpoints.
                 if not metadata_scan:
@@ -432,8 +517,11 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
     parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
+    parser.add_argument("--sparse-removal", action="store_true", help="cancel sparse removal under held writer, retry with active queue")
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
+    if args.sparse_removal and (args.metadata_scan or args.cancel_metadata_scan):
+        parser.error("sparse removal is independent of metadata modes")
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal)

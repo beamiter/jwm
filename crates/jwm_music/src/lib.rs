@@ -874,6 +874,15 @@ impl Library {
             return Err("Music scan cancelled".into());
         }
         staging.commit()?;
+        // Debug-only, opt-in witness for the owned native scan fixture.
+        // Emitted outside the main writer; never changes admission.
+        #[cfg(debug_assertions)]
+        if sparse_removals && std::env::var_os("JWM_MUSIC_TRACE_SPARSE_REMOVAL").is_some() {
+            eprintln!(
+                "JWM_MUSIC_SPARSE staged={}",
+                original_tracks.saturating_sub(summary.unchanged + replaced)
+            );
+        }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -938,6 +947,10 @@ impl Library {
             return Err("Music scan cancelled".into());
         }
         transaction.commit()?;
+        #[cfg(debug_assertions)]
+        if sparse_removals && std::env::var_os("JWM_MUSIC_TRACE_SPARSE_REMOVAL").is_some() {
+            eprintln!("JWM_MUSIC_SPARSE committed={}", summary.removed);
+        }
         Ok(summary)
     }
 }
