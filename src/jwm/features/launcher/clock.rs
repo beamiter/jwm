@@ -924,9 +924,38 @@ mod tests {
     }
 
     #[test]
+    fn ordinal_meetings_resolve_before_applying_time_zone_rules() {
+        assert_eq!(
+            value("time: 2024-060 5pm London to Tokyo"),
+            value("time: 2024-02-29 17:00 London to Tokyo")
+        );
+        assert_eq!(
+            parse_for_panel("时间：２０２４－３６６加１天 下午５点 北京到东京、伦敦"),
+            parse_for_panel("time: 2025-01-01 17:00 Beijing to Tokyo, London")
+        );
+        for text in [
+            "2024-06 5pm London",
+            "2024-0600 5pm London",
+            "2024-060 London",
+            "2024-070 02:30 New York",
+            "2024-308 01:30 New York",
+            "2099-365 5pm London",
+        ] {
+            assert!(
+                matches!(
+                    parse_for_panel(&format!("time: {text} to Tokyo")),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_dates_keep_the_same_hint_when_scheduling_a_meeting() {
         for (text, hint) in [
             ("2024-11-31", "Check the month and day"),
+            ("2023-366", "Use 001–365, or 366 in a leap year"),
             ("2021-W53-1", "Check the ISO week and weekday (1–7)"),
         ] {
             let expected = (QueryMode::CalculatorHint(hint), None);

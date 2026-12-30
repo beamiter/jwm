@@ -4,7 +4,7 @@
 use super::{CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, math_char};
 use chrono::{Datelike, Days, Local, Months, NaiveDate, Weekday};
 
-pub(super) const DATE_HINT: &str = "Try today, next Friday, YYYY-MM-DD or YYYY-Www-D";
+pub(super) const DATE_HINT: &str = "Try today, next Fri, YYYY-MM-DD, YYYY-DDD or YYYY-Www-D";
 const OFFSET_HINT: &str = "Try +3d, -2w, +1mo, -1y, +5 weekdays or to tomorrow";
 const RANGE_HINT: &str = "Use a year from 0001 to 9999";
 
@@ -185,10 +185,15 @@ fn read_anchor(text: &str) -> Result<(Anchor, &str), &'static str> {
         return read_weekday(text).ok_or(DATE_HINT);
     }
     // Chrono accepts unpadded fields. Require a complete date even while editing.
-    let (raw, tail) = text.split_at_checked(10).ok_or(DATE_HINT)?;
-    let iso_week = raw.as_bytes()[5] == b'w';
+    // YYYY-DDD has a third digit where YYYY-MM-DD has a second hyphen.
+    let iso_week = text.as_bytes().get(5) == Some(&b'w');
+    let ordinal = !iso_week && text.as_bytes().get(7).is_some_and(u8::is_ascii_digit);
+    let (raw, tail) = text
+        .split_at_checked(if ordinal { 8 } else { 10 })
+        .ok_or(DATE_HINT)?;
     if !raw.bytes().enumerate().all(|(i, b)| match (iso_week, i) {
-        (_, 4) | (false, 7) | (true, 8) => b == b'-',
+        (_, 4) | (true, 8) => b == b'-',
+        (false, 7) if !ordinal => b == b'-',
         (true, 5) => b == b'w',
         _ => b.is_ascii_digit(),
     }) {
@@ -202,6 +207,8 @@ fn read_anchor(text: &str) -> Result<(Anchor, &str), &'static str> {
         let date = NaiveDate::parse_from_str(raw, "%G-w%V-%u")
             .map_err(|_| "Check the ISO week and weekday (1–7)")?;
         checked_date(Some(date))?
+    } else if ordinal {
+        NaiveDate::parse_from_str(raw, "%Y-%j").map_err(|_| "Use 001–365, or 366 in a leap year")?
     } else {
         raw.parse().map_err(|_| "Check the month and day")?
     };
@@ -1013,6 +1020,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ordinal_dates_use_the_calendar_year_and_require_three_digits() {
+        for (query, expected) in [
+            ("date: 0001-001", date("0001-01-01")),
+            ("date: 9999-365", date("9999-12-31")),
+            ("date: 1900-060", date("1900-03-01")),
+            ("date: 2000-060", date("2000-02-29")),
+            ("日期：２０２４－０６０加１天", date("2024-03-01")),
+            ("date: 2024-366-1wd", date("2024-12-30")),
+            ("date: end of month 2024-032", date("2024-02-29")),
+            ("date: 2024-366 to 2025-001", QueryMode::DateSpan(1)),
+            ("date: 2021-001 to 2020-W53-5", QueryMode::DateSpan(0)),
+            (
+                "日期：工作日２０２４－０６４至２０２４－０６０",
+                QueryMode::WeekdaySpan(-2),
+            ),
+        ] {
+            assert_eq!(parse_query(query), expected, "{query}");
+            assert_eq!(parse_for_panel(query).0, expected, "{query}");
+        }
+        assert_eq!(
+            parse_for_panel("date: 2024-060"),
+            parse_for_panel("date: 2024-02-29")
+        );
+        assert_eq!(parse_query("2024-060"), QueryMode::Answer(1964.0));
+        for text in [
+            "0000-001",
+            "0001-001-1d",
+            "9999-365+1d",
+            "1900-366",
+            "2024-367",
+            "2024-000",
+            "2024-06",
+            "2024-0 1",
+            "2024-06日",
+            "2024-0600",
+            "2024-060-01",
+            "2024-060+",
+            "2024-060 to 2024-06",
+            "end of 2024-060",
+        ] {
+            assert!(
+                matches!(
+                    parse_for_panel(&format!("date: {text}")),
+                    (QueryMode::CalculatorHint(_), None)
+                ),
+                "{text}"
+            );
         }
     }
 
