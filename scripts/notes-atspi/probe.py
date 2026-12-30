@@ -555,13 +555,17 @@ TAG_LITERAL_MISS = "tag:" + BROAD_FILTER_TERM + " !8"
 TAG_ONLY_QUERY = "tag:" + BROAD_FILTER_TERM
 TAG_LITERAL_DECOY = "JWM Empty list 0002"
 TAG_LITERAL_SUCCESS = "notes-tag-literal-actionable-order-and-replacement-observed"
+TAG_LETTER_QUERY = "tag:" + BROAD_FILTER_TERM + " v"
+TAG_LETTER_MISS = "tag:" + BROAD_FILTER_TERM + " x"
+TAG_LETTER_SUCCESS = "notes-tag-letter-actionable-order-and-replacement-observed"
 
 
-def write_tag_literal_fixture(notebook):
+def write_tag_literal_fixture(notebook, letter=False):
     write_long_notes_fixture(notebook, broad=True, tagged=True, code_dense=True)
     for path in sorted(notebook.glob("*.txt")):
         times = path.stat()
-        suffix = CASE_FREE_TERM if path.name in CASE_FREE_POSITIVES | {"decoy.txt"} else "!７ ! 7"
+        hit, miss = ("V", "Ｖ") if letter else (CASE_FREE_TERM, "!７ ! 7")
+        suffix = hit if path.name in CASE_FREE_POSITIVES | {"decoy.txt"} else miss
         with path.open("a", encoding="utf8") as stream:
             stream.write(suffix+"\n")
         # The tagged literal-negative row must be visible alongside the
@@ -572,7 +576,7 @@ def write_tag_literal_fixture(notebook):
             os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def verify_tag_literal_fixture(original):
+def verify_tag_literal_fixture(original, letter=False):
     verify_code_dense_fixture(original)
     term = BROAD_FILTER_TERM
     exact = CASE_FREE_POSITIVES | {"decoy.txt"}
@@ -580,11 +584,16 @@ def verify_tag_literal_fixture(original):
         raise ProbeError("tag-literal-fixture-count")
     for name, raw in original.items():
         body = raw.decode("utf8")
-        suffix = (CASE_FREE_TERM if name in exact else "!７ ! 7")+"\n"
+        hit, negative = ("V", "Ｖ") if letter else (CASE_FREE_TERM, "!７ ! 7")
+        suffix = (hit if name in exact else negative)+"\n"
+        # In the new letter fixture, x is present only in the deliberately
+        # visible code-only tag decoy's title. All true-tag rows miss x.
+        miss_valid = (body.lower().count("x") == (1 if name == "decoy.txt" else 0)
+                      if letter else "!8" not in body)
         if (len(raw) < 1024 or raw[:256].isascii()
                 or not body.endswith(suffix)
-                or body.lower().count(CASE_FREE_TERM) != (1 if name in exact else 0)
-                or "!8" in body or body.count(EMPTY_FILTER_TERM) != (1 if name == "a.txt" else 0)):
+                or body.lower().count(hit.lower()) != (1 if name in exact else 0)
+                or not miss_valid or body.count(EMPTY_FILTER_TERM) != (1 if name == "a.txt" else 0)):
             raise ProbeError("tag-literal-fixture-late-witness")
         if name == "decoy.txt":
             witness = (f"<!-- jwm-tags: {term[:-1]}y -->\n"
@@ -684,7 +693,7 @@ def single_letter_worker_ms(trace, offset, count, observed_ms):
     return worker
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False, tag_letter=False):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -783,6 +792,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         return ("final", hits[TARGET])
 
     if tag_literal:
+        hit_query, miss_query = ((TAG_LETTER_QUERY, TAG_LETTER_MISS) if tag_letter
+                                 else (TAG_LITERAL_QUERY, TAG_LITERAL_MISS))
         # Distinct full-query paste; intermediate untagged/partial text must
         # not be counted as a completed combined query. Each positive
         # generation has four exact visible rows in source order.
@@ -855,14 +866,14 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         require(lambda: tree(filtered), "tag-literal-warmup-not-settled", 25)
         for index in range(4):
             replace_query(TAG_ONLY_QUERY, "tag", 2047)
-            row, elapsed, worker = replace_query(TAG_LITERAL_QUERY, "hit", 4)
+            row, elapsed, worker = replace_query(hit_query, "hit", 4)
             started = time.monotonic_ns()
             if not activate(row):
                 raise ProbeError("tag-literal-target-action-rejected")
             require(lambda: editor_matches(TARGET), "tag-literal-target-not-open")
             opened = (time.monotonic_ns()-started)/1e6
             verify_editor_bytes(notebook/"z.txt")
-            _, miss, miss_worker = replace_query(TAG_LITERAL_MISS, "miss", 0)
+            _, miss, miss_worker = replace_query(miss_query, "miss", 0)
             if index:
                 samples.append(dict(hit_to_exact_actionable_ms=elapsed, hit_worker_ms=worker,
                                     miss_to_empty_ms=miss, miss_worker_ms=miss_worker,
@@ -870,7 +881,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                                     hit_verified_matches=4, miss_verified_matches=0))
         # Restore a fresh exact hit before exercising the existing stale
         # inode replacement negative. No stale-result action during no-hit.
-        replace_query(TAG_LITERAL_QUERY, "hit", 4)
+        replace_query(hit_query, "hit", 4)
     elif single_letter:
         # Keep this branch separate from legacy replacement timing. Each
         # measured sample begins with a verified empty filter and then waits
@@ -1060,7 +1071,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
     if not window(TARGET) or source.read_bytes() != original or old.read_bytes() != original:
         raise ProbeError("empty-list-stale-activation-changed-editor-or-source")
     if tag_literal:
-        return TAG_LITERAL_SUCCESS
+        return TAG_LETTER_SUCCESS if tag_letter else TAG_LITERAL_SUCCESS
     if single_letter:
         return "notes-single-letter-actionable-order-and-replacement-observed"
     return ("notes-broad-filter-actionable-order-and-replacement-observed" if broad
@@ -1153,7 +1164,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -1181,14 +1192,14 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
         if tag_literal:
-            write_tag_literal_fixture(n)
+            write_tag_literal_fixture(n, letter=tag_letter)
         elif single_letter:
             write_single_letter_fixture(n)
         elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         if tag_literal:
-            verify_tag_literal_fixture(original)
+            verify_tag_literal_fixture(original, letter=tag_letter)
         if single_letter:
             verify_single_letter_fixture(original)
         if code_dense:
@@ -1313,7 +1324,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     subprocess.run(["xclip", "-selection", "clipboard", "-i"],
                                    input=value.encode("utf8"), stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, timeout=3, env=env, check=True)
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal)
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -1371,6 +1382,7 @@ def main():
     special.add_argument("--metadata-broad", action="store_true")
     special.add_argument("--case-free-broad", action="store_true")
     special.add_argument("--tag-literal-broad", action="store_true")
+    special.add_argument("--tag-letter-broad", action="store_true")
     args.add_argument("--ascii-prefix", action="store_true")
     args.add_argument("--code-dense", action="store_true")
     opt = args.parse_args()
@@ -1388,7 +1400,7 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad) and opt.expect != "broad-filter":
+    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad or opt.tag_letter_broad) and opt.expect != "broad-filter":
         args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
@@ -1418,7 +1430,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1428,10 +1440,14 @@ def main():
               "speech": "not-tested"}
     if opt.expect in ("empty-filter", "broad-filter"):
         result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
-    if opt.tag_literal_broad:
-        result.update(tag_literal_fixture=True, hit_query=TAG_LITERAL_QUERY, miss_query=TAG_LITERAL_MISS,
+    if opt.tag_literal_broad or opt.tag_letter_broad:
+        result.update(tag_literal_fixture=True, hit_query=TAG_LETTER_QUERY if opt.tag_letter_broad else TAG_LITERAL_QUERY,
+                      miss_query=TAG_LETTER_MISS if opt.tag_letter_broad else TAG_LITERAL_MISS,
                       tag_only_query=TAG_ONLY_QUERY, tag_only_verified_matches=2047,
                       code_decoy_excluded=True, literal_decoy_excluded=True, late_literal_witness=True)
+        if opt.tag_letter_broad:
+            result.update(tag_letter_fixture=True, ascii_uppercase_hit_witness=True,
+                          fullwidth_letter_negative=True, miss_only_on_code_decoy=True)
     elif opt.single_letter_broad:
         result.update(single_letter_fixture=True, x_query="x", xy_query="xy",
                       x_verified_matches=2047, xy_verified_matches=2046, rapid_xy_verified=True)
@@ -1463,7 +1479,9 @@ def main():
         "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
         "broad-filter": "notes-broad-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
-    if opt.tag_literal_broad:
+    if opt.tag_letter_broad:
+        expected = TAG_LETTER_SUCCESS
+    elif opt.tag_literal_broad:
         expected = TAG_LITERAL_SUCCESS
     elif opt.single_letter_broad:
         expected = "notes-single-letter-actionable-order-and-replacement-observed"

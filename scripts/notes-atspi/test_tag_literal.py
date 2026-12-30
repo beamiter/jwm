@@ -64,7 +64,47 @@ class TaggedLiteralTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize(self.receipts(), "a"*40, "b"*40, **mode)
 
+    def test_tag_letter_fixture_and_receipt_witnesses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_tag_literal_fixture(root, letter=True)
+            original = {p.name:p.read_bytes() for p in root.glob("*.txt")}
+            probe.verify_tag_literal_fixture(original, letter=True)
+            self.assertEqual({name for name,raw in original.items() if "v" in raw.decode("utf8").lower()},
+                             probe.CASE_FREE_POSITIVES | {"decoy.txt"})
+            self.assertEqual({name for name,raw in original.items() if "x" in raw.decode("utf8").lower()},
+                             {"decoy.txt"})
+            for name,suffix in (("bulk-0002.txt",b"v"),("z.txt",b"x"),("decoy.txt",b" #jwmbroadliteralz")):
+                corrupted=dict(original);corrupted[name]+=suffix
+                with self.assertRaises(probe.ProbeError):
+                    probe.verify_tag_literal_fixture(corrupted,letter=True)
+        receipts=self.receipts()
+        for r in receipts:
+            r.update(outcome=probe.TAG_LETTER_SUCCESS,tag_letter_fixture=True,
+                     hit_query=probe.TAG_LETTER_QUERY,miss_query=probe.TAG_LETTER_MISS,
+                     ascii_uppercase_hit_witness=True,fullwidth_letter_negative=True,
+                     miss_only_on_code_decoy=True)
+        result=summarize(receipts,"a"*40,"b"*40,broad=True,tag_literal=True,tag_letter=True)
+        self.assertTrue(result["tag_letter_fixture"])
+        self.assertEqual(result["hit_query"],probe.TAG_LETTER_QUERY)
+        with self.assertRaises(ValueError):
+            summarize(receipts,"a"*40,"b"*40,broad=True,tag_literal=True)
+        for field in ("ascii_uppercase_hit_witness","fullwidth_letter_negative","miss_only_on_code_decoy"):
+            copy=[dict(r) for r in receipts];copy[0][field]=False
+            with self.assertRaises(ValueError):
+                summarize(copy,"a"*40,"b"*40,broad=True,tag_literal=True,tag_letter=True)
+        with self.assertRaises(ValueError):
+            summarize(receipts,"a"*40,"b"*40,broad=True,tag_letter=True)
+
     def test_combined_keyboard_control_and_stale_rejection(self):
+        self.combined_keyboard_control_and_stale_rejection(False)
+
+    def test_tag_letter_keyboard_control_and_stale_rejection(self):
+        self.combined_keyboard_control_and_stale_rejection(True)
+
+    def combined_keyboard_control_and_stale_rejection(self,letter):
+        hit_query=probe.TAG_LETTER_QUERY if letter else probe.TAG_LITERAL_QUERY
+        miss_query=probe.TAG_LETTER_MISS if letter else probe.TAG_LITERAL_MISS
         roles = Enum("Role", "ENTRY TEXT DOCUMENT_TEXT PUSH_BUTTON LIST_ITEM LABEL STATIC DIALOG PANEL")
         states = Enum("State", "FOCUSED SHOWING")
         atspi = SimpleNamespace(Role=roles, StateType=states,
@@ -111,7 +151,7 @@ class TaggedLiteralTests(unittest.TestCase):
                     names.append(probe.TAG_LITERAL_DECOY)
                 if query == "":
                     names.append(probe.BROAD_DECOY)
-                if query == probe.TAG_LITERAL_MISS:
+                if query == miss_query:
                     names = []
                 elif query != probe.EMPTY_FILTER_TERM:
                     names += [probe.TARGET,probe.EMPTY_BULK_FIRST,probe.EMPTY_BULK_SECOND]
@@ -128,8 +168,8 @@ class TaggedLiteralTests(unittest.TestCase):
                 elif args == ("key","ctrl+a","ctrl+v"):
                     state["query"] = state["clip"].decode()
                     pasted.append(state["query"])
-                    count = {probe.TAG_ONLY_QUERY:2047,probe.TAG_LITERAL_QUERY:4,
-                             probe.TAG_LITERAL_MISS:0}[state["query"]]
+                    count = {probe.TAG_ONLY_QUERY:2047,hit_query:4,
+                             miss_query:0}[state["query"]]
                     with trace.open("a") as stream:
                         stream.write("JWM_NOTES_SEARCH "+json.dumps(dict(matches=count, observed=2048,
                                      reused=2048,read_files=0,fts_used=False,fallback=None,
@@ -144,10 +184,10 @@ class TaggedLiteralTests(unittest.TestCase):
             samples=[]
             outcome=probe.empty_filter_benchmark(atspi,current,lambda title:state["title"]==title,
                 send,RuntimeError,root,samples,lambda:state["clip"],broad=True,trace=trace,
-                set_clipboard=lambda text:state.update(clip=text.encode()),tag_literal=True)
-            self.assertEqual(outcome,TAG_LITERAL_SUCCESS)
-            self.assertEqual(pasted,[probe.TAG_ONLY_QUERY,probe.TAG_LITERAL_QUERY,
-                                     probe.TAG_LITERAL_MISS]*4+[probe.TAG_LITERAL_QUERY])
+                set_clipboard=lambda text:state.update(clip=text.encode()),tag_literal=True,tag_letter=letter)
+            self.assertEqual(outcome,probe.TAG_LETTER_SUCCESS if letter else TAG_LITERAL_SUCCESS)
+            self.assertEqual(pasted,[probe.TAG_ONLY_QUERY,hit_query,
+                                     miss_query]*4+[hit_query])
             self.assertEqual(len(samples),3)
             self.assertTrue(all(s["hit_verified_matches"]==4 and s["miss_verified_matches"]==0 for s in samples))
             self.assertNotEqual(source.stat().st_ino,inode)

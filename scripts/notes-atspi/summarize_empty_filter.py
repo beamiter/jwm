@@ -16,12 +16,16 @@ SINGLE_SUCCESS = "notes-single-letter-actionable-order-and-replacement-observed"
 TAG_LITERAL_KEYS = ("hit_to_exact_actionable_ms", "hit_worker_ms",
                     "miss_to_empty_ms", "miss_worker_ms", KEYS[2])
 TAG_LITERAL_SUCCESS = "notes-tag-literal-actionable-order-and-replacement-observed"
+TAG_LETTER_SUCCESS = "notes-tag-letter-actionable-order-and-replacement-observed"
 TAG = "tag:jwmbroadliteralz"
 ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False):
+    if tag_letter and not tag_literal:
+        raise ValueError("tag letter requires combined query fixture")
+    hit_query, miss_query = (TAG + " v", TAG + " x") if tag_letter else (TAG + " !7", TAG + " !8")
     if code_dense and not tagged:
         raise ValueError("code dense requires tagged fixture")
     if ascii_prefix and not special_fold:
@@ -33,7 +37,7 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     if sum((casefold, tagged, short, metadata, case_free, single_letter, tag_literal)) > 1:
         raise ValueError("special fixtures are distinct")
     keys = TAG_LITERAL_KEYS if tag_literal else SINGLE_KEYS if single_letter else BROAD_KEYS if broad else KEYS
-    success = TAG_LITERAL_SUCCESS if tag_literal else SINGLE_SUCCESS if single_letter else BROAD_SUCCESS if broad else SUCCESS
+    success = TAG_LETTER_SUCCESS if tag_letter else TAG_LITERAL_SUCCESS if tag_literal else SINGLE_SUCCESS if single_letter else BROAD_SUCCESS if broad else SUCCESS
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline_sha,candidate_sha)):
         raise ValueError("require exact source commits")
     if baseline_sha == candidate_sha or len(receipts) != len(ORDER):
@@ -45,9 +49,14 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 2048
                 or receipt.get("warm_index") is not True or len(receipt.get("samples",[])) != 3):
             raise ValueError("incomplete or mislabelled fixture session")
+        if receipt.get("tag_letter_fixture", False) is not tag_letter or (
+                tag_letter and (receipt.get("ascii_uppercase_hit_witness") is not True
+                                or receipt.get("fullwidth_letter_negative") is not True
+                                or receipt.get("miss_only_on_code_decoy") is not True)):
+            raise ValueError("mislabelled tagged letter fixture or missing fold witnesses")
         if receipt.get("tag_literal_fixture", False) is not tag_literal or (
-                tag_literal and (receipt.get("hit_query") != TAG + " !7"
-                                 or receipt.get("miss_query") != TAG + " !8"
+                tag_literal and (receipt.get("hit_query") != hit_query
+                                 or receipt.get("miss_query") != miss_query
                                  or receipt.get("tag_only_query") != TAG
                                  or receipt.get("tag_only_verified_matches") != 2047
                                  or receipt.get("code_decoy_excluded") is not True
@@ -123,9 +132,12 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
             "scope":scope,"casefold_fixture":casefold}
     if tag_literal:
-        result.update(tag_literal_fixture=True, hit_query=TAG+" !7", miss_query=TAG+" !8",
+        result.update(tag_literal_fixture=True, hit_query=hit_query, miss_query=miss_query,
                       tag_only_query=TAG, tag_only_verified_matches=2047,
                       code_decoy_excluded=True, literal_decoy_excluded=True, late_literal_witness=True)
+        if tag_letter:
+            result.update(tag_letter_fixture=True, ascii_uppercase_hit_witness=True,
+                          fullwidth_letter_negative=True, miss_only_on_code_decoy=True)
         result["scope"] = "warm private X11 pasted tag-plus-literal to exact actionable ordered results, or verified empty result group; exact editor and replacement refusal; not physical scanout"
         result["worker_scope"] = "unique completed warm indexed scan elapsed_ms; outside-worker includes delivery, startup, wake, publication and AT-SPI observation"
         for mode, endpoint in (("hit", "hit_to_exact_actionable_ms"), ("miss", "miss_to_empty_ms")):
@@ -182,6 +194,7 @@ def main():
     special.add_argument("--metadata",action="store_true")
     special.add_argument("--case-free",action="store_true")
     special.add_argument("--tag-literal",action="store_true")
+    special.add_argument("--tag-letter",action="store_true")
     p.add_argument("--ascii-prefix",action="store_true")
     p.add_argument("--code-dense",action="store_true")
     args = p.parse_args()
@@ -191,7 +204,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free,code_dense=args.code_dense,single_letter=args.single_letter,tag_literal=args.tag_literal)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free,code_dense=args.code_dense,single_letter=args.single_letter,tag_literal=args.tag_literal or args.tag_letter,tag_letter=args.tag_letter)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")
