@@ -1018,18 +1018,39 @@ fn orient_image(
         (source_w, source_h)
     };
     let rgba = if orientation < 5 {
-        let mut rgba = Vec::with_capacity(image.rgba.len());
-        for y in 0..height {
-            ensure_active(cancel)?;
-            for x in 0..width {
-                let (sx, sy) = match orientation {
-                    2 => (source_w - 1 - x, y),
-                    3 => (source_w - 1 - x, source_h - 1 - y),
-                    4 => (x, source_h - 1 - y),
-                    _ => unreachable!(),
-                };
-                let offset = ((sy * source_w + sx) * 4) as usize;
-                rgba.extend_from_slice(&image.rgba[offset..offset + 4]);
+        // These orientations retain the dimensions. Reorder the owned RGBA
+        // allocation instead of constructing a second image-sized buffer.
+        // Poll once per logical row (including a one-row vertical flip);
+        // cancelled, partially transformed pixels are never returned.
+        let mut rgba = image.rgba;
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        let w = source_w as usize;
+        let h = source_h as usize;
+        if orientation == 2 {
+            for row in pixels.chunks_exact_mut(w) {
+                ensure_active(cancel)?;
+                row.reverse();
+            }
+        } else {
+            for y in 0..h / 2 {
+                ensure_active(cancel)?;
+                let (before, after) = pixels.split_at_mut((h - 1 - y) * w);
+                let top = &mut before[y * w..(y + 1) * w];
+                let bottom = &mut after[..w];
+                if orientation == 3 {
+                    for (first, last) in top.iter_mut().zip(bottom.iter_mut().rev()) {
+                        std::mem::swap(first, last);
+                    }
+                } else {
+                    top.swap_with_slice(bottom);
+                }
+                ensure_active(cancel)?;
+            }
+            if !h.is_multiple_of(2) {
+                ensure_active(cancel)?;
+                if orientation == 3 {
+                    pixels[h / 2 * w..(h / 2 + 1) * w].reverse();
+                }
             }
         }
         rgba
@@ -1667,6 +1688,160 @@ mod orientation_performance {
                         }),
                         Err(ImageDecodeError::Cancelled)
                     ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dimension_preserving_orientation_reuses_pixels_and_polls_every_row() {
+        for (width, height) in [
+            (1, 1),
+            (17, 1),
+            (1, 17),
+            (19, 18),
+            (19, 21),
+            (32, 64),
+            (257, 129),
+        ] {
+            for orientation in 2..=4 {
+                let input = fixture(width, height);
+                let allocation = input.rgba.as_ptr();
+                let polls = Cell::new(0);
+                let actual = orient_image(input, orientation, &|| {
+                    polls.set(polls.get() + 1);
+                    false
+                })
+                .unwrap();
+                assert_eq!(actual.rgba.as_ptr(), allocation);
+                assert_eq!(actual, reference(fixture(width, height), orientation));
+                assert_eq!(polls.get(), height);
+                for stop in 1..=height {
+                    let polls = Cell::new(0);
+                    assert!(matches!(
+                        orient_image(fixture(width, height), orientation, &|| {
+                            polls.set(polls.get() + 1);
+                            polls.get() >= stop
+                        }),
+                        Err(ImageDecodeError::Cancelled)
+                    ));
+                    assert_eq!(polls.get(), stop);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_exif_same_size_originals_match_both_consumers() {
+        let original = include_bytes!("../tests/fixtures/preview-oriented-quadrants.jpg");
+        let pattern = b"\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00";
+        let matches: Vec<_> = original
+            .windows(pattern.len())
+            .enumerate()
+            .filter_map(|(i, field)| (field == pattern).then_some(i))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        let mut bytes = original.to_vec();
+        let index = matches[0] + 9;
+        bytes[index] = 1;
+        let input =
+            decode_preview_image(&bytes, PreviewFormat::Jpeg, PreviewSize::Original, &|| {
+                false
+            })
+            .unwrap()
+            .image;
+        for orientation in 2..=4u16 {
+            bytes[index] = orientation as u8;
+            let expected = reference(
+                ImagePreview {
+                    width: input.width,
+                    height: input.height,
+                    rgba: input.rgba.clone(),
+                },
+                orientation,
+            );
+            let preview =
+                decode_preview_image(&bytes, PreviewFormat::Jpeg, PreviewSize::Original, &|| {
+                    false
+                })
+                .unwrap();
+            assert_eq!(
+                (preview.source_width, preview.source_height),
+                (input.width, input.height)
+            );
+            assert_eq!(preview.image, expected);
+            let viewer = decode_viewer_samples(&bytes, PreviewFormat::Jpeg, &|| false).unwrap();
+            assert_eq!(
+                (viewer.width, viewer.height, viewer.layout),
+                (input.width, input.height, SampleLayout::Rgba)
+            );
+            assert_eq!(viewer.bytes, expected.rgba);
+        }
+    }
+
+    fn previous_same_size_orientation(
+        image: ImagePreview,
+        orientation: u16,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<ImagePreview, ImageDecodeError> {
+        let (source_w, source_h) = (image.width, image.height);
+        let (width, height) = (source_w, source_h);
+        let rgba = {
+            let mut rgba = Vec::with_capacity(image.rgba.len());
+            for y in 0..height {
+                ensure_active(cancel)?;
+                for x in 0..width {
+                    let (sx, sy) = match orientation {
+                        2 => (source_w - 1 - x, y),
+                        3 => (source_w - 1 - x, source_h - 1 - y),
+                        4 => (x, source_h - 1 - y),
+                        _ => unreachable!(),
+                    };
+                    let offset = ((sy * source_w + sx) * 4) as usize;
+                    rgba.extend_from_slice(&image.rgba[offset..offset + 4]);
+                }
+            }
+            rgba
+        };
+        Ok(ImagePreview {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    #[test]
+    #[ignore = "matched full raster dimension-preserving orientation benchmark"]
+    fn compare_dimension_preserving_orientation() {
+        for orientation in 2..=4 {
+            for (width, height) in [(1920, 1080), (3840, 2160)] {
+                let input = fixture(width, height);
+                let expected = reference(fixture(width, height), orientation);
+                for pair in 0..24 {
+                    let aa = pair % 4 >= 2;
+                    let mut elapsed = [0; 2];
+                    for slot in [pair % 2, 1 - pair % 2] {
+                        let image = ImagePreview {
+                            width,
+                            height,
+                            rgba: input.rgba.clone(),
+                        };
+                        let start = Instant::now();
+                        let actual = if slot == 0 || aa {
+                            previous_same_size_orientation(image, orientation, &|| false).unwrap()
+                        } else {
+                            orient_image(image, orientation, &|| false).unwrap()
+                        };
+                        elapsed[slot] = start.elapsed().as_nanos();
+                        assert_eq!(actual, expected);
+                        std::hint::black_box(actual);
+                    }
+                    println!(
+                        "flip_pair,{orientation},{width},{height},{pair},{},{},{}",
+                        if aa { "AA" } else { "AB" },
+                        elapsed[0],
+                        elapsed[1]
+                    );
                 }
             }
         }
