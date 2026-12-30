@@ -45,3 +45,28 @@ Keep Both through AT-SPI, verifies that the underlying editor was not exposed
 while the modal was active, and checks the recovered sibling's exact bytes and
 editor focus without altering the external file. No synthesized speech or
 real personal documents are involved.
+
+### Tagged case-free literal (separate paired workload)
+
+`notes-tag-literal-x11.yml` builds exactly 4fd60a1 and bd1f4cb with
+the same Rust 1.92 compiler and accessibility features. Four fresh
+private X11 sessions in ABBA order use 2,048 long code-dense notes.
+The fixture proves the late `!7` marker occurs in four real tagged
+notes and one code-only tag decoy, while fullwidth/separated digits
+are not matches. A distinct tagged literal-negative row and the
+code-only decoy must both be visible before filtering; the tag-only
+control excludes only the latter. The combined query requires all four
+correct actionable rows in order and an exact opened editor byte check.
+The no-hit query requires a unique warm zero-match worker receipt and an
+empty accessibility results group with no prior actionable row.
+AccessKit does not expose a numeric UI generation or a final empty
+paint signal: this is a worker-plus-semantic-absence observation, not a
+physical scanout or separate empty-paint latency measurement. An actual
+same-name/same-byte inode replacement must still reject the stale action.
+All fixture contents are compared with the originals.
+
+Separate worker and observed-actionable intervals are reported; their
+difference includes input delivery, worker startup, publication and
+AT-SPI, not isolated render. Existing untagged case-free and tag-only
+workloads are unchanged. Local fixture/receipt and simulated control
+tests do not replace the actual private X11 run.
