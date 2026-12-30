@@ -390,7 +390,7 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
     let (mut cached, cached_rx) = create();
     let (one, _) = fetch(&cached, &cached_rx, 1., "--thumbnail-worker");
     let (three, _) = fetch(&cached, &cached_rx, 3., "--thumbnail-worker");
-    assert_ne!(one.rgba, three.rgba);
+    assert_ne!(one.rgba.as_ref(), three.rgba.as_ref());
     let mut pairs = Vec::new();
     for trial in 0..14 {
         let seconds = if trial % 2 == 0 { 1. } else { 3. };
@@ -405,15 +405,14 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
             (fetch(&fresh, &fresh_rx, seconds, "--thumbnail-worker"), b)
         };
         assert_eq!(a.0.actual_seconds.to_bits(), b.0.actual_seconds.to_bits());
-        assert_eq!(a.0.rgba, b.0.rgba);
+        assert_eq!(a.0.rgba.as_ref(), b.0.rgba.as_ref());
         assert_eq!(
-            a.0.rgba,
+            a.0.rgba.as_ref(),
             if seconds == 1. {
-                &one.rgba
+                one.rgba.as_ref()
             } else {
-                &three.rgba
+                three.rgba.as_ref()
             }
-            .as_slice()
         );
         assert!(engine.is_paused());
         assert!((engine.position() - position).abs() < 0.05);
