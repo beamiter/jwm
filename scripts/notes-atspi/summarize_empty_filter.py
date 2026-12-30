@@ -10,23 +10,25 @@ KEYS = ("clear_to_first_actionable_ms", "clear_to_final_visible_ms",
         "activate_to_focused_editor_ms")
 BROAD_KEYS = ("broad_to_first_actionable_ms", "broad_to_final_visible_ms", KEYS[2])
 BROAD_SUCCESS = "notes-broad-filter-actionable-order-and-replacement-observed"
+SINGLE_KEYS = ("x_to_exact_actionable_ms", "y_to_exact_actionable_ms", KEYS[2])
+SINGLE_SUCCESS = "notes-single-letter-actionable-order-and-replacement-observed"
 ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
 
 
-def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False):
+def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False):
     if code_dense and not tagged:
         raise ValueError("code dense requires tagged fixture")
     if ascii_prefix and not special_fold:
         raise ValueError("ASCII prefix requires special fold fixture")
     if special_fold and not short:
         raise ValueError("special fold requires short fixture")
-    if (casefold or tagged or short or metadata or case_free) and not broad:
+    if (casefold or tagged or short or metadata or case_free or single_letter) and not broad:
         raise ValueError("special fixture requires broad filter")
-    if sum((casefold, tagged, short, metadata, case_free)) > 1:
+    if sum((casefold, tagged, short, metadata, case_free, single_letter)) > 1:
         raise ValueError("special fixtures are distinct")
-    keys = BROAD_KEYS if broad else KEYS
-    success = BROAD_SUCCESS if broad else SUCCESS
+    keys = SINGLE_KEYS if single_letter else BROAD_KEYS if broad else KEYS
+    success = SINGLE_SUCCESS if single_letter else BROAD_SUCCESS if broad else SUCCESS
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline_sha,candidate_sha)):
         raise ValueError("require exact source commits")
     if baseline_sha == candidate_sha or len(receipts) != len(ORDER):
@@ -38,6 +40,12 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 2048
                 or receipt.get("warm_index") is not True or len(receipt.get("samples",[])) != 3):
             raise ValueError("incomplete or mislabelled fixture session")
+        if receipt.get("single_letter_fixture", False) is not single_letter or (
+                single_letter and (receipt.get("x_query") != "x" or receipt.get("xy_query") != "xy"
+                                   or receipt.get("x_verified_matches") != 2047
+                                   or receipt.get("xy_verified_matches") != 2046
+                                   or receipt.get("rapid_xy_verified") is not True)):
+            raise ValueError("mislabelled single-letter fixture or missing query witnesses")
         if broad and receipt.get("casefold_fixture", False) is not casefold:
             raise ValueError("mislabelled casefold fixture")
         if receipt.get("short_fixture", False) is not short or (
@@ -62,16 +70,20 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
                 case_free and (receipt.get("case_free_misses") != 2044
                                or receipt.get("late_literal_witness") is not True)):
             raise ValueError("mislabelled case-free fixture or missing literal witness")
-        if broad and (receipt.get("expected_matches") != expected_matches or receipt.get("prefix_decoy_excluded") is not True):
+        if broad and not single_letter and (receipt.get("expected_matches") != expected_matches or receipt.get("prefix_decoy_excluded") is not True):
             raise ValueError("broad fixture lacks exact prefix-decoy witness")
         for sample in receipt["samples"]:
-            fields = set(keys) | ({"verified_matches"} if broad else set()) | ({"metadata_touched"} if metadata else set())
-            if (set(sample) != fields or (broad and sample["verified_matches"] != expected_matches)
+            fields = set(keys) | ({"verified_matches"} if broad and not single_letter else set()) | ({"metadata_touched"} if metadata else set())
+            if single_letter:
+                fields |= {"x_verified_matches", "xy_verified_matches"}
+                if sample.get("x_verified_matches") != 2047 or sample.get("xy_verified_matches") != 2046:
+                    raise ValueError("invalid single-letter result count")
+            if (set(sample) != fields or (broad and not single_letter and sample["verified_matches"] != expected_matches)
                     or (metadata and sample["metadata_touched"] != 128)
                     or any(type(sample[k]) not in (int,float)
                     or not math.isfinite(sample[k]) or sample[k] <= 0 for k in keys)):
                 raise ValueError("invalid sample")
-            if sample[keys[0]] > sample[keys[1]]:
+            if not single_letter and sample[keys[0]] > sample[keys[1]]:
                 raise ValueError("final viewport was observed before first actionable row")
             groups[expected].append(sample)
     summary = {}
@@ -85,6 +97,10 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
     result = {"baseline_sha":baseline_sha,"candidate_sha":candidate_sha,
             "order":ORDER,"samples_per_variant":6,"sessions":receipts,"metrics_ms":summary,
             "scope":scope,"casefold_fixture":casefold}
+    if single_letter:
+        result.update(single_letter_fixture=True, x_query="x", xy_query="xy",
+                      x_verified_matches=2047, xy_verified_matches=2046, rapid_xy_verified=True)
+        result["scope"] = "private X11 empty filter to exact x result, then y to exact xy result; separate untimed rapid xy control; exact editor and replacement refusal; not physical scanout"
     if case_free:
         result.update(case_free_fixture=True, case_free_misses=2044, late_literal_witness=True)
     if metadata:
@@ -114,6 +130,7 @@ def main():
     special.add_argument("--casefold",action="store_true")
     special.add_argument("--tagged",action="store_true")
     special.add_argument("--short",action="store_true")
+    special.add_argument("--single-letter",action="store_true")
     special.add_argument("--special-fold",action="store_true")
     special.add_argument("--metadata",action="store_true")
     special.add_argument("--case-free",action="store_true")
@@ -126,7 +143,7 @@ def main():
         if len(records)!=1:
             raise ValueError("expected exactly one result from each session")
         receipts.extend(records)
-    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free,code_dense=args.code_dense)
+    result=summarize(receipts,args.baseline_sha,args.candidate_sha,broad=args.broad,casefold=args.casefold,tagged=args.tagged,short=args.short or args.special_fold,metadata=args.metadata,special_fold=args.special_fold,ascii_prefix=args.ascii_prefix,case_free=args.case_free,code_dense=args.code_dense,single_letter=args.single_letter)
     with args.output.open("x") as output:
         json.dump(result,output,indent=2)
         output.write("\n")

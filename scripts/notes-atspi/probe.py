@@ -427,6 +427,37 @@ CASE_FREE_TERM = "!7"
 CASE_FREE_POSITIVES = {"a.txt", "z.txt", "bulk-0000.txt", "bulk-0001.txt"}
 BROAD_DECOY = "JWM Broad prefix decoy"
 METADATA_TOUCH_COUNT = 128
+SINGLE_DECOY = "JWM Broad decoy"
+SINGLE_ONLY = "JWM One letter only"
+
+
+def write_single_letter_fixture(notebook):
+    # Same mixed body/ranking for both keystrokes, distinct late witnesses.
+    body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
+    entries = [("a.txt", INITIAL, "XY", 1700010000),
+               ("decoy.txt", SINGLE_DECOY, "!", 1700009800),
+               ("only.txt", SINGLE_ONLY, "X!", 1700009600),
+               ("z.txt", TARGET, "XY", 1700009000)]
+    entries.extend((f"bulk-{i:04}.txt", f"JWM Empty list {i:04}", "XY", 1699000000-i)
+                   for i in range(2044))
+    for filename, title, marker, timestamp in entries:
+        path = notebook / filename
+        path.write_text(title + "\n" + (EMPTY_FILTER_TERM + "\n" if filename == "a.txt" else "")
+                        + body + marker + "\n", encoding="utf8")
+        os.utime(path, (timestamp, timestamp))
+
+
+def verify_single_letter_fixture(original):
+    if len(original) != 2048 or not {"a.txt", "z.txt", "only.txt", "decoy.txt"} <= original.keys():
+        raise ProbeError("single-letter-fixture-count")
+    for name, raw in original.items():
+        suffix = b"!\n" if name == "decoy.txt" else b"X!\n" if name == "only.txt" else b"XY\n"
+        if (len(raw) < 1024 or raw[:256].isascii() or not raw.endswith(suffix)
+                or "x" in raw[:-len(suffix)].decode("utf8").lower()
+                or ("x" in raw.decode("utf8").lower()) != (name != "decoy.txt")
+                or ("xy" in raw.decode("utf8").lower()) != (name not in {"decoy.txt", "only.txt"})):
+            raise ProbeError("single-letter-fixture-late-witness")
+
 
 
 CODE_DENSE_LINE = "Long notebook paragraph `#hidden` and ``#also-hidden``, 中文 repeated words.\n"
@@ -567,7 +598,7 @@ def touch_bulk_metadata(notebook):
             raise ProbeError("metadata-fixture-touch-not-witnessed")
 
 
-def broad_search_witness(trace, offset, tagged=False, short=False, metadata=False, case_free=False):
+def broad_search_witness(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None):
     """Only completed warm full-index snapshots with the expected count qualify."""
     with trace.open("rb") as stream:
         stream.seek(offset)
@@ -576,7 +607,7 @@ def broad_search_witness(trace, offset, tagged=False, short=False, metadata=Fals
         if not line.startswith(b"JWM_NOTES_SEARCH "):
             continue
         record = json.loads(line.removeprefix(b"JWM_NOTES_SEARCH "))
-        if (record.get("matches") == (len(CASE_FREE_POSITIVES) if case_free else 2047) and record.get("observed") == 2048
+        if (record.get("matches") == (expected_matches if expected_matches is not None else len(CASE_FREE_POSITIVES) if case_free else 2047) and record.get("observed") == 2048
                 and record.get("reused") == 2048 - (METADATA_TOUCH_COUNT if metadata else 0)
                 and record.get("read_files") == (METADATA_TOUCH_COUNT if metadata else 0)
                 and record.get("fts_used") is (not tagged and not short and not case_free) and "fallback" in record
@@ -585,7 +616,7 @@ def broad_search_witness(trace, offset, tagged=False, short=False, metadata=Fals
     return False
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -605,7 +636,9 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
     if broad:
         if trace is None:
             raise ProbeError("broad-list-missing-search-trace")
-        requested[BROAD_DECOY] = buttons
+        requested[SINGLE_DECOY if single_letter else BROAD_DECOY] = buttons
+        if single_letter:
+            requested[SINGLE_ONLY] = buttons
 
     def tree(check):
         return conflict_tree_snapshot(current, check, transport_error)
@@ -677,7 +710,94 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             raise ProbeError("empty-list-visible-order-mismatch")
         return ("final", hits[TARGET])
 
-    if broad:
+    if single_letter:
+        # Keep this branch separate from legacy replacement timing. Each
+        # measured sample begins with a verified empty filter and then waits
+        # for the exact x generation before injecting y.
+        def single_rows(root, query):
+            hits = named_many(root, requested, fresh=True)
+            labels = [INITIAL]
+            if query == "":
+                labels.append(SINGLE_DECOY)
+            if query != "xy":
+                labels.append(SINGLE_ONLY)
+            labels += [TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND]
+            excluded = {SINGLE_DECOY, SINGLE_ONLY} - set(labels)
+            if phase in hits or any(label in hits for label in excluded):
+                return None
+            if not all(actionable(hits.get(label)) for label in labels):
+                return None
+            positions = []
+            for label in labels:
+                component = hits[label].get_component_iface()
+                if component is None:
+                    return None
+                rect = component.get_extents(atspi.CoordType.WINDOW)
+                if rect.width <= 0 or rect.height <= 0:
+                    return None
+                positions.append(rect.y)
+            if not all(left < right for left, right in zip(positions, positions[1:])):
+                raise ProbeError("single-letter-visible-order-mismatch")
+            return hits[TARGET]
+
+        def clear():
+            send("key", "ctrl+f")
+            require(lambda: tree(focused_search), "single-letter-filter-not-focused")
+            send("key", "ctrl+a", "BackSpace")
+            require(lambda: tree(lambda root: single_rows(root, "")),
+                    "single-letter-empty-filter-not-settled", 25)
+
+        def query_and_wait(query, key):
+            offset = trace.stat().st_size
+            started = time.monotonic_ns()
+            send("type", "--delay", "0", "--", key)
+            deadline = time.monotonic() + 15
+            row = None
+            while time.monotonic() < deadline:
+                row = tree(lambda root: single_rows(root, query))
+                if row is not None:
+                    break
+                time.sleep(.005)
+            if row is None:
+                raise ProbeError("single-letter-query-not-settled")
+            elapsed = (time.monotonic_ns() - started) / 1e6
+            count = 2047 if query == "x" else 2046
+            if not broad_search_witness(trace, offset, short=True, expected_matches=count):
+                raise ProbeError("single-letter-warm-index-count-not-witnessed")
+            return row, elapsed
+
+        # Warm the actual search index before the first measured x. Empty
+        # filter enumeration alone need not populate the full-text index.
+        clear()
+        send("type", "--delay", "0", "--", EMPTY_FILTER_TERM)
+
+        def warm_control(root):
+            hits = named_many(root, requested, fresh=True)
+            return (phase not in hits and actionable(hits.get(INITIAL))
+                    and all(label not in hits for label in (TARGET, SINGLE_DECOY, SINGLE_ONLY,
+                                                            EMPTY_BULK_FIRST, EMPTY_BULK_SECOND)))
+
+        require(lambda: tree(warm_control), "single-letter-index-warmup-not-settled", 25)
+        for index in range(4):
+            clear()
+            _, first = query_and_wait("x", "x")
+            row, second = query_and_wait("xy", "y")
+            started = time.monotonic_ns()
+            if not activate(row):
+                raise ProbeError("single-letter-target-action-rejected")
+            require(lambda: editor_matches(TARGET), "single-letter-target-not-open")
+            opened = (time.monotonic_ns() - started) / 1e6
+            verify_editor_bytes(notebook/"z.txt")
+            if index:
+                samples.append({"x_to_exact_actionable_ms": first,
+                                "y_to_exact_actionable_ms": second,
+                                "activate_to_focused_editor_ms": opened,
+                                "x_verified_matches": 2047, "xy_verified_matches": 2046})
+        # Untimed rapid x→xy. The x-only control must disappear and the final
+        # snapshot must be warm and exact before the stale-row negative.
+        clear()
+        query_and_wait("xy", "xy")
+    elif broad:
         # Prove the decoy really is visible/actionable in the same viewport
         # before relying on its absence as the result-generation witness.
         def decoy_control(root):
@@ -687,7 +807,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         require(lambda: tree(decoy_control), "broad-list-prefix-decoy-not-visible", 25)
 
     # One untimed warm-up plus three measured cycles in this fresh binary/session.
-    for index in range(4):
+    for index in range(0 if single_letter else 4):
         send("key", "ctrl+f")
         require(lambda: tree(focused_search), "empty-list-filter-not-focused")
         send("key", "ctrl+a", "BackSpace")
@@ -777,6 +897,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                 "empty-list-stale-action-not-explicitly-rejected",5)
     if not window(TARGET) or source.read_bytes() != original or old.read_bytes() != original:
         raise ProbeError("empty-list-stale-activation-changed-editor-or-source")
+    if single_letter:
+        return "notes-single-letter-actionable-order-and-replacement-observed"
     return ("notes-broad-filter-actionable-order-and-replacement-observed" if broad
             else "notes-empty-filter-actionable-order-and-replacement-observed")
 
@@ -867,7 +989,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -894,9 +1016,13 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path = n / f"bulk-{index:05}.txt"
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
-        if empty_error is not None:
+        if single_letter:
+            write_single_letter_fixture(n)
+        elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
+        if single_letter:
+            verify_single_letter_fixture(original)
         if code_dense:
             verify_code_dense_fixture(original)
         if case_free:
@@ -1019,7 +1145,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     subprocess.run(["xclip", "-selection", "clipboard", "-i"],
                                    input=value.encode("utf8"), stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, timeout=3, env=env, check=True)
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free)
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -1072,6 +1198,7 @@ def main():
     special.add_argument("--casefold-broad", action="store_true")
     special.add_argument("--tagged-broad", action="store_true")
     special.add_argument("--short-broad", action="store_true")
+    special.add_argument("--single-letter-broad", action="store_true")
     special.add_argument("--special-fold-broad", action="store_true")
     special.add_argument("--metadata-broad", action="store_true")
     special.add_argument("--case-free-broad", action="store_true")
@@ -1092,7 +1219,7 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad) and opt.expect != "broad-filter":
+    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad) and opt.expect != "broad-filter":
         args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
@@ -1122,7 +1249,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1132,7 +1259,10 @@ def main():
               "speech": "not-tested"}
     if opt.expect in ("empty-filter", "broad-filter"):
         result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
-    if opt.expect == "broad-filter":
+    if opt.single_letter_broad:
+        result.update(single_letter_fixture=True, x_query="x", xy_query="xy",
+                      x_verified_matches=2047, xy_verified_matches=2046, rapid_xy_verified=True)
+    elif opt.expect == "broad-filter":
         result.update(expected_matches=len(CASE_FREE_POSITIVES) if opt.case_free_broad else 2047, prefix_decoy_excluded=True,
                       casefold_fixture=opt.casefold_broad)
         if opt.case_free_broad:
@@ -1160,6 +1290,8 @@ def main():
         "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
         "broad-filter": "notes-broad-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
+    if opt.single_letter_broad:
+        expected = "notes-single-letter-actionable-order-and-replacement-observed"
     return 0 if outcome == expected else 1
 
 
