@@ -1,4 +1,4 @@
-name: Notes adjacent single-letter paired X11 latency
+name: Notes adjacent single-letter worker and X11 latency
 on:
   workflow_dispatch:
   push:

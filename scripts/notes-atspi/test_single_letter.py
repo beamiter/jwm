@@ -32,7 +32,7 @@ class SingleLetterTests(unittest.TestCase):
         return [dict(variant=v, outcome=SINGLE_SUCCESS, backend="x11", notes=2048,
                      warm_index=True, single_letter_fixture=True, x_query="x", xy_query="xy",
                      x_verified_matches=2047, xy_verified_matches=2046, rapid_xy_verified=True,
-                     samples=[dict(zip(SINGLE_KEYS, (4., 2., 3.)),
+                     samples=[dict(zip(SINGLE_KEYS, (4., 2., 3., 1., .5)),
                                    x_verified_matches=2047, xy_verified_matches=2046)
                               for _ in range(3)]) for v in ORDER]
 
@@ -42,6 +42,12 @@ class SingleLetterTests(unittest.TestCase):
         self.assertEqual(result["metrics_ms"][SINGLE_KEYS[0]]["candidate"]["p50"], 4.)
         self.assertEqual(result["metrics_ms"][SINGLE_KEYS[1]]["candidate"]["p50"], 2.)
         self.assertEqual(result["samples_per_variant"], 6)
+        self.assertEqual(result["metrics_ms"]["x_outside_worker_ms"]["candidate"]["p50"], 3.)
+        for invalid in (None, True, -1., float("nan"), 5.):
+            receipts = self.fixture_receipts()
+            receipts[0]["samples"][0]["x_worker_ms"] = invalid
+            with self.assertRaises(ValueError):
+                summarize(receipts, "a"*40, "b"*40, broad=True, single_letter=True)
         for field, bad in (("x_query", "xy"), ("rapid_xy_verified", False),
                            ("xy_verified_matches", 2047), ("single_letter_fixture", False)):
             receipts = self.fixture_receipts()
@@ -54,6 +60,24 @@ class SingleLetterTests(unittest.TestCase):
             summarize(receipts, "a"*40, "b"*40, broad=True, single_letter=True)
         with self.assertRaises(ValueError):
             summarize(self.fixture_receipts(), "a"*40, "b"*40, broad=True, short=True)
+
+    def test_worker_receipt_rejects_duplicate_wrong_count_and_bad_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d)/"trace"
+            good = dict(matches=2047, observed=2048, reused=2048, read_files=0,
+                        fts_used=False, fallback=None, elapsed_ms=3.)
+            def write(*records):
+                trace.write_text("".join("JWM_NOTES_SEARCH "+json.dumps(r)+"\n" for r in records))
+            write(good)
+            self.assertEqual(probe.single_letter_worker_ms(trace, 0, 2047, 5.), 3.)
+            offset = trace.stat().st_size
+            write(good, dict(good, elapsed_ms=4.))
+            self.assertEqual(probe.single_letter_worker_ms(trace, offset, 2047, 5.), 4.)
+            for records in ((good, good), (dict(good, matches=2046),),
+                            (dict(good, elapsed_ms=6.),), (dict(good, elapsed_ms=True),)):
+                write(*records)
+                with self.assertRaises(probe.ProbeError):
+                    probe.single_letter_worker_ms(trace, 0, 2047, 5.)
 
     def test_keyboard_sequence_and_replacement_negative(self):
         roles = Enum("Role", "ENTRY TEXT DOCUMENT_TEXT PUSH_BUTTON LIST_ITEM LABEL STATIC DIALOG")
@@ -114,7 +138,8 @@ class SingleLetterTests(unittest.TestCase):
                     count=1 if state["query"]==probe.EMPTY_FILTER_TERM else 2047 if state["query"]=="x" else 2046
                     with trace.open("a") as stream:
                         stream.write("JWM_NOTES_SEARCH "+json.dumps(dict(matches=count, observed=2048,
-                                     reused=2048, read_files=0, fts_used=False, fallback=None))+"\n")
+                                     reused=2048, read_files=0, fts_used=False, fallback=None,
+                                     elapsed_ms=.000001))+"\n")
                 elif args==("key","ctrl+a","ctrl+c"): state["clip"]=target.read_bytes()
                 elif args==("key","Right"): pass
                 else: self.fail(str(args))

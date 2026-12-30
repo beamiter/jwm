@@ -10,7 +10,8 @@ KEYS = ("clear_to_first_actionable_ms", "clear_to_final_visible_ms",
         "activate_to_focused_editor_ms")
 BROAD_KEYS = ("broad_to_first_actionable_ms", "broad_to_final_visible_ms", KEYS[2])
 BROAD_SUCCESS = "notes-broad-filter-actionable-order-and-replacement-observed"
-SINGLE_KEYS = ("x_to_exact_actionable_ms", "y_to_exact_actionable_ms", KEYS[2])
+SINGLE_KEYS = ("x_to_exact_actionable_ms", "y_to_exact_actionable_ms", KEYS[2],
+               "x_worker_ms", "y_worker_ms")
 SINGLE_SUCCESS = "notes-single-letter-actionable-order-and-replacement-observed"
 ORDER = ("baseline","candidate","candidate","baseline")
 SUCCESS = "notes-empty-filter-actionable-order-and-replacement-observed"
@@ -83,6 +84,9 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
                     or any(type(sample[k]) not in (int,float)
                     or not math.isfinite(sample[k]) or sample[k] <= 0 for k in keys)):
                 raise ValueError("invalid sample")
+            if single_letter and (sample["x_worker_ms"] > sample["x_to_exact_actionable_ms"]
+                                  or sample["y_worker_ms"] > sample["y_to_exact_actionable_ms"]):
+                raise ValueError("worker interval exceeds total observed interval")
             if not single_letter and sample[keys[0]] > sample[keys[1]]:
                 raise ValueError("final viewport was observed before first actionable row")
             groups[expected].append(sample)
@@ -101,6 +105,15 @@ def summarize(receipts, baseline_sha, candidate_sha, broad=False, casefold=False
         result.update(single_letter_fixture=True, x_query="x", xy_query="xy",
                       x_verified_matches=2047, xy_verified_matches=2046, rapid_xy_verified=True)
         result["scope"] = "private X11 empty filter to exact x result, then y to exact xy result; separate untimed rapid xy control; exact editor and replacement refusal; not physical scanout"
+        result["worker_scope"] = "completed scan elapsed_ms from the unique new warm snapshot; remainder includes delivery/startup/wake/publication/AT-SPI, not isolated render"
+        for letter in ("x", "y"):
+            summary[f"{letter}_outside_worker_ms"] = {}
+            for variant, samples in groups.items():
+                values = sorted(s[f"{letter}_to_exact_actionable_ms"] - s[f"{letter}_worker_ms"]
+                                for s in samples)
+                summary[f"{letter}_outside_worker_ms"][variant] = {
+                    "count": len(values), "p50": statistics.median(values),
+                    "p95_nearest_rank": values[math.ceil(.95*len(values))-1] }
     if case_free:
         result.update(case_free_fixture=True, case_free_misses=2044, late_literal_witness=True)
     if metadata:

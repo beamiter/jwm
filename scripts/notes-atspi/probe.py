@@ -1,6 +1,7 @@
 """Isolated AT-SPI probe for Notes, with generated test notes only."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -598,7 +599,7 @@ def touch_bulk_metadata(notebook):
             raise ProbeError("metadata-fixture-touch-not-witnessed")
 
 
-def broad_search_witness(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None):
+def broad_search_records(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None):
     """Only completed warm full-index snapshots with the expected count qualify."""
     with trace.open("rb") as stream:
         stream.seek(offset)
@@ -612,8 +613,25 @@ def broad_search_witness(trace, offset, tagged=False, short=False, metadata=Fals
                 and record.get("read_files") == (METADATA_TOUCH_COUNT if metadata else 0)
                 and record.get("fts_used") is (not tagged and not short and not case_free) and "fallback" in record
                 and record["fallback"] is None):
-            return True
-    return False
+            yield record
+
+
+def broad_search_witness(trace, offset, **kwargs):
+    return next(broad_search_records(trace, offset, **kwargs), None) is not None
+
+
+def single_letter_worker_ms(trace, offset, count, observed_ms):
+    # The offset belongs to this keystroke. Require exactly one completed
+    # warm snapshot, and do not label the remaining interval as rendering:
+    # it also includes input delivery, worker startup, wake and AT-SPI polling.
+    records = list(broad_search_records(trace, offset, short=True, expected_matches=count))
+    if len(records) != 1:
+        raise ProbeError("single-letter-warm-index-count-not-witnessed")
+    worker = records[0].get("elapsed_ms")
+    if (type(worker) not in (int, float) or not math.isfinite(worker)
+            or not 0 < worker <= observed_ms):
+        raise ProbeError("single-letter-worker-time-not-witnessed")
+    return worker
 
 
 def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False):
@@ -762,9 +780,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                 raise ProbeError("single-letter-query-not-settled")
             elapsed = (time.monotonic_ns() - started) / 1e6
             count = 2047 if query == "x" else 2046
-            if not broad_search_witness(trace, offset, short=True, expected_matches=count):
-                raise ProbeError("single-letter-warm-index-count-not-witnessed")
-            return row, elapsed
+            worker = single_letter_worker_ms(trace, offset, count, elapsed)
+            return row, elapsed, worker
 
         # Warm the actual search index before the first measured x. Empty
         # filter enumeration alone need not populate the full-text index.
@@ -780,8 +797,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
         require(lambda: tree(warm_control), "single-letter-index-warmup-not-settled", 25)
         for index in range(4):
             clear()
-            _, first = query_and_wait("x", "x")
-            row, second = query_and_wait("xy", "y")
+            _, first, first_worker = query_and_wait("x", "x")
+            row, second, second_worker = query_and_wait("xy", "y")
             started = time.monotonic_ns()
             if not activate(row):
                 raise ProbeError("single-letter-target-action-rejected")
@@ -791,6 +808,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             if index:
                 samples.append({"x_to_exact_actionable_ms": first,
                                 "y_to_exact_actionable_ms": second,
+                                "x_worker_ms": first_worker,
+                                "y_worker_ms": second_worker,
                                 "activate_to_focused_editor_ms": opened,
                                 "x_verified_matches": 2047, "xy_verified_matches": 2046})
         # Untimed rapid x→xy. The x-only control must disappear and the final
