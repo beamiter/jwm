@@ -214,13 +214,17 @@ impl ResumeStore {
         transaction
             .execute("DELETE FROM video_queue", [])
             .map_err(|e| e.to_string())?;
-        for (slot, (path, stamp)) in entries.iter().enumerate() {
-            transaction
-                .execute(
-                    "INSERT INTO video_queue VALUES(?1,?2,?3)",
-                    params![slot as i64, path.as_os_str().as_bytes(), stamp],
-                )
+        if !entries.is_empty() {
+            // The complete ordered replacement remains one transaction.
+            // Compile the identical insert only once, not once per slot.
+            let mut insert = transaction
+                .prepare("INSERT INTO video_queue VALUES(?1,?2,?3)")
                 .map_err(|e| e.to_string())?;
+            for (slot, (path, stamp)) in entries.iter().enumerate() {
+                insert
+                    .execute(params![slot as i64, path.as_os_str().as_bytes(), stamp])
+                    .map_err(|e| e.to_string())?;
+            }
         }
         transaction.commit().map_err(|e| e.to_string())
     }
@@ -293,6 +297,136 @@ impl ResumeStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn save_queue_before(
+        store: &mut ResumeStore,
+        entries: &[(PathBuf, Vec<u8>)],
+    ) -> Result<(), String> {
+        if entries.len() > 128 {
+            return Err("Queue exceeds 128 entries".into());
+        }
+        let transaction = store.connection.transaction().map_err(|e| e.to_string())?;
+        transaction
+            .execute("DELETE FROM video_queue", [])
+            .map_err(|e| e.to_string())?;
+        for (slot, (path, stamp)) in entries.iter().enumerate() {
+            transaction
+                .execute(
+                    "INSERT INTO video_queue VALUES(?1,?2,?3)",
+                    params![slot as i64, path.as_os_str().as_bytes(), stamp],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        transaction.commit().map_err(|e| e.to_string())
+    }
+
+    fn queue_fixture(count: usize) -> Vec<(PathBuf, Vec<u8>)> {
+        (0..count)
+            .map(|i| {
+                (
+                    PathBuf::from(std::ffi::OsString::from_vec(
+                        format!("/media/series/{i:03}/video")
+                            .bytes()
+                            .chain([0xff, b'.', b'm', b'k', b'v'])
+                            .collect(),
+                    )),
+                    vec![i as u8; 56],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_prepared_insert_preserves_order_duplicates_and_rollback() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-queue-prepared-{}", std::process::id()));
+        let mut old = ResumeStore::open(&root.join("old")).unwrap();
+        let mut new = ResumeStore::open(&root.join("new")).unwrap();
+        let original = queue_fixture(128);
+        let mut changed = original[1..].to_vec();
+        changed.insert(3, changed[8].clone());
+        for entries in [&original[..], &changed[..], &changed[..127], &[]] {
+            save_queue_before(&mut old, entries).unwrap();
+            new.save_queue(entries).unwrap();
+            assert_eq!(new.load_queue().unwrap(), entries);
+            assert_eq!(old.load_queue().unwrap(), new.load_queue().unwrap());
+        }
+        save_queue_before(&mut old, &original).unwrap();
+        new.save_queue(&original).unwrap();
+        let mut invalid = changed.clone();
+        invalid[127].1.pop();
+        assert!(save_queue_before(&mut old, &invalid).is_err());
+        assert!(new.save_queue(&invalid).is_err());
+        assert_eq!(old.load_queue().unwrap(), original);
+        assert_eq!(new.load_queue().unwrap(), original);
+        assert!(new.save_queue(&queue_fixture(129)).is_err());
+        assert_eq!(new.load_queue().unwrap(), original);
+        // Exercise rollback even when the last insert fails via SQLite.
+        new.connection.execute_batch("CREATE TRIGGER reject_last BEFORE INSERT ON video_queue WHEN new.slot=127 BEGIN SELECT RAISE(ABORT,'queue fault'); END;").unwrap();
+        assert!(new.save_queue(&changed).is_err());
+        assert_eq!(new.load_queue().unwrap(), original);
+        drop(new);
+        assert_eq!(
+            ResumeStore::open(&root.join("new"))
+                .unwrap()
+                .load_queue()
+                .unwrap(),
+            original
+        );
+        drop(old);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "opt-in matched queue persistence benchmark; use --nocapture"]
+    fn matched_queue_write_benchmark() {
+        use std::time::Instant;
+        for count in [1, 32, 128] {
+            let root = std::env::temp_dir().join(format!(
+                "jwm-video-queue-write-bench-{}-{count}",
+                std::process::id()
+            ));
+            let mut stores = [
+                ResumeStore::open(&root.join("a")).unwrap(),
+                ResumeStore::open(&root.join("b")).unwrap(),
+            ];
+            let first = queue_fixture(count);
+            let mut other = first.clone();
+            other.rotate_left(1);
+            other[0].1[0] ^= 0x80;
+            for pair in 0..40 {
+                let aa = pair % 4 >= 2;
+                let mut elapsed = [0; 2];
+                for slot in [pair % 2, 1 - pair % 2] {
+                    let store = &mut stores[slot];
+                    // Reset both sides before timing, then alternate full
+                    // ordered snapshots, not a cheaper no-change transaction.
+                    save_queue_before(store, &first).unwrap();
+                    for i in 0..16 {
+                        let entries = if i % 2 == 0 { &other } else { &first };
+                        let start = Instant::now();
+                        if slot == 0 || aa {
+                            save_queue_before(store, entries).unwrap();
+                        } else {
+                            store.save_queue(entries).unwrap();
+                        }
+                        elapsed[slot] += start.elapsed().as_nanos();
+                        let actual = store.load_queue().unwrap();
+                        assert_eq!(&actual, entries);
+                        std::hint::black_box(actual);
+                    }
+                }
+                println!(
+                    "queue_pair,{count},{pair},{},{},{}",
+                    if aa { "AA" } else { "AB" },
+                    elapsed[0],
+                    elapsed[1]
+                );
+            }
+            drop(stores);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     // Previous implementation kept for matched, read-only comparison.
     fn history_before(store: &ResumeStore) -> Result<Vec<SavedPlayback>, String> {
