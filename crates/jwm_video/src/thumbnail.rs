@@ -466,12 +466,30 @@ fn run_child(
     }
     let max = if validation { 8 } else { HEADER + BYTES };
     // A frame may exceed a kernel pipe reduced by the per-user soft limit.
-    // Preserve the original wait cadence for validation and larger pipes.
+    // Preserve the original frame wait cadence for larger pipes.
     let pipe_capacity = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETPIPE_SZ) };
     let drain_ready = pipe_capacity > 0 && (pipe_capacity as usize) < max;
     let mut bytes = Vec::with_capacity(max);
     let mut chunk = [0; 8192];
     let began = Instant::now();
+    // A validation child returns only an eight-byte status packet. A
+    // Linux pidfd can wake the existing bounded check loop promptly on
+    // exit, without accepting a packet before a successful child status.
+    // Kernels/sandboxes without pidfd keep the original polling cadence.
+    let validation_exit = if validation {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: the child is owned and has not been reaped; the
+        // syscall takes only its PID and zero flags, no borrowed pointers.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
+        if fd >= 0 {
+            // SAFETY: a successful pidfd_open returns a new owned fd.
+            Some(unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut aborted = None;
     let status = loop {
         if shared.closed.load(Ordering::Acquire) {
@@ -517,7 +535,28 @@ fn run_child(
             }
         }
         if !drain_ready || !made_progress || aborted.is_some() {
-            thread::sleep(Duration::from_millis(5));
+            if let Some(exit) = &validation_exit
+                && aborted.is_none()
+            {
+                // Wait for exit, not pipe readability: receiving the packet
+                // before the worker exits otherwise incurs another sleep.
+                // The original 5 ms cancellation/timeout check bound stays.
+                let mut ready = libc::pollfd {
+                    fd: exit.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: ready is a live, single pollfd for the duration of the call.
+                let polled = unsafe { libc::poll(&mut ready, 1, 5) };
+                if (polled < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+                    || (polled > 0 && ready.revents & (libc::POLLIN | libc::POLLHUP) == 0)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     };
     if let Some(error) = aborted {
@@ -1039,6 +1078,82 @@ mod result_wake_tests {
         assert!(cache.frames.is_empty());
         cache.remember(&one);
         assert!(cache.frames.is_empty());
+    }
+
+    #[test]
+    fn validation_wait_retains_exact_packet_and_successful_exit_gates() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "jwm-video-validation-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("source");
+        std::fs::write(&source, b"owned fixture").unwrap();
+        let file = File::open(&source).unwrap();
+        let metadata = file.metadata().unwrap();
+        let request = Request {
+            epoch: 1,
+            selection: Selection {
+                id: 1,
+                path: source,
+                version: FileVersion::from(&metadata),
+                stamp: resume::stamp(&metadata),
+                file,
+            },
+            seconds: 0.,
+            validation: true,
+        };
+        let shared = Shared {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake: Condvar::new(),
+            epoch: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            result_wake: None,
+        };
+        let script = root.join("worker.sh");
+        let set = |command: &str| {
+            std::fs::write(&script, format!("#!/bin/sh\n{command}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        set("printf JWMVALID");
+        assert_eq!(run_child(&script, &request, &shared, true).unwrap(), VALID);
+        // A complete packet is not proof of successful exit. The worker
+        // can emit it long before exiting with a failure.
+        for bad in [
+            "printf JWMVALID; sleep 0.06; exit 1",
+            "printf JWMVALI",
+            "printf JWMVALIDX",
+            "printf INVALID!",
+            "exit 0",
+        ] {
+            set(bad);
+            assert!(
+                run_child(&script, &request, &shared, true).is_err(),
+                "{bad}"
+            );
+        }
+        set("printf JWMVFAIL; exit 1");
+        assert_eq!(
+            run_child(&script, &request, &shared, true).unwrap_err(),
+            "Video changed; reopen it to preview"
+        );
+        set("printf JWMVALID");
+        assert_eq!(run_child(&script, &request, &shared, true).unwrap(), VALID);
     }
 
     #[test]
