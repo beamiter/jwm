@@ -227,6 +227,14 @@ fn scan(
         revision: request.revision,
         ..SearchResult::default()
     };
+    // An empty explicit field cannot match any name or metadata. The
+    // ordinary loop rejects every row before opening a file; publish the
+    // same complete empty result directly (e.g. while typing "camera:").
+    if request.query.iter().any(|term| term.value.is_empty()) {
+        result.scanned = paths.len();
+        publish_complete(request, &result, publish);
+        return;
+    }
     let mut last = Instant::now();
     for (index, path) in paths.iter().enumerate() {
         if request.cancelled.load(Ordering::Relaxed) {
@@ -272,6 +280,14 @@ fn scan(
             last = Instant::now();
         }
     }
+    publish_complete(request, &result, publish);
+}
+
+fn publish_complete(
+    request: &Request,
+    result: &SearchResult,
+    mut publish: impl FnMut(&SearchResult),
+) {
     if !request.cancelled.load(Ordering::Relaxed) {
         if std::env::var_os("JWM_PHOTO_SEARCH_TRACE").is_some_and(|value| value == "1") {
             eprintln!(
@@ -283,7 +299,7 @@ fn scan(
                 result.unavailable
             );
         }
-        publish(&result);
+        publish(result);
     }
 }
 
@@ -479,6 +495,52 @@ mod tests {
         let mut answer = SearchResult::default();
         scan(paths, cache, &request, |result| answer = result.clone());
         answer
+    }
+
+    #[test]
+    fn empty_explicit_field_rejects_entire_scope_without_opening_or_publishing_cancelled() {
+        let cache = Cache::new();
+        // Deliberately nonexistent names, including Unicode, beyond the
+        // display cap. No row may be marked unavailable or opened.
+        let paths: Vec<_> = (0..(MAX_ROWS + 31))
+            .map(|index| PathBuf::from(format!("unopened-花-{index}.png")))
+            .collect();
+        for query in [
+            "name:",
+            "camera:",
+            "lens:",
+            "date:",
+            "gps:",
+            "icc:",
+            "name:花 camera:",
+            "orchid icc:",
+            "gps:yes name:",
+        ] {
+            let answer = run(&paths, &cache, query);
+            assert_eq!(answer.scanned, paths.len());
+            assert_eq!(
+                (answer.matches, answer.unavailable, answer.cache_hits),
+                (0, 0, 0)
+            );
+            assert!(answer.rows.is_empty());
+            let cancelled = Request {
+                revision: 42,
+                query: terms(query),
+                cancelled: Arc::new(AtomicBool::new(true)),
+            };
+            scan(&paths, &cache, &cancelled, |_| {
+                panic!("cancelled result published")
+            });
+        }
+        // An empty search (no explicit fields) must still take the old path.
+        let empty = run(&[], &cache, "");
+        assert_eq!(empty.scanned, 0);
+        assert!(terms("name:花").iter().all(|term| !term.value.is_empty()));
+        assert!(
+            terms("unrecognized:")
+                .iter()
+                .all(|term| !term.value.is_empty())
+        );
     }
 
     #[test]
