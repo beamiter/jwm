@@ -1,6 +1,6 @@
 //! Shared predicates for both ranked results and the live window pickers.
 //! Evaluate these first so a window on the wrong screen needs no text work.
-use super::super::search_terms::number;
+use super::super::search_terms::{Comparison, number};
 use super::super::switcher::application::same_application;
 use super::{WindowField, WindowTerm};
 use crate::core::models::{ClientKey, ClientState, WMClient};
@@ -158,6 +158,24 @@ fn tag_mask(value: &str) -> Option<u32> {
     Some((1u32 << last) - (1u32 << (first - 1)))
 }
 
+/// Encode allowed counts (one through 31) as bits, separate from tag IDs.
+/// A comparison or a list then needs only one population count per window.
+fn tag_count_mask(value: &str) -> Option<u32> {
+    use Comparison::{AtLeast, AtMost, Equal, Greater, Inclusive, Less};
+    let limit = u64::from(LAST_TAG);
+    let (first, last) = match Comparison::parse(value, |unit| unit.is_empty().then_some(1))? {
+        Equal(n) => (n, n),
+        Inclusive(first, last) => (first, last),
+        AtMost(n) => (1, n),
+        AtLeast(n) => (n, limit),
+        Less(n) if n <= limit => (1, n.checked_sub(1)?),
+        Greater(n) if n > 0 => (n.checked_add(1)?, limit),
+        _ => return None,
+    };
+    // Reject empty intervals even under negation, rather than excluding nothing.
+    (1 <= first && first <= last && last <= limit).then(|| (1u32 << last) - (1u32 << (first - 1)))
+}
+
 #[derive(Debug)]
 pub(super) struct Condition {
     choices: smallvec::SmallVec<[Choice; 2]>,
@@ -168,6 +186,7 @@ pub(super) struct Condition {
 enum Choice {
     Tags(u32),
     ExactTags(u32),
+    TagCounts(u32),
     OnActiveTag(bool),
     OnFocusedTag,
     Screen(i32),
@@ -224,7 +243,7 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
     let field = term.field?;
     if !matches!(
         field,
-        WindowField::State | WindowField::Screen | WindowField::Tag
+        WindowField::State | WindowField::Screen | WindowField::Tag | WindowField::TagCount
     ) {
         return None;
     }
@@ -256,9 +275,29 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
     let mut suggest = |suffix: &str| {
         suggestions.push(format!("{complete}{suffix}"));
     };
-    if field == WindowField::Tag {
-        if let Some(first) = partial.strip_suffix(RANGE_DASHES).and_then(tag_number) {
+    let count = field == WindowField::TagCount;
+    if field == WindowField::Tag || count {
+        let range_start = partial.strip_suffix(RANGE_DASHES).or_else(|| {
+            if count {
+                partial
+                    .strip_suffix("..")
+                    .or_else(|| partial.strip_suffix("．．"))
+            } else {
+                None
+            }
+        });
+        if let Some(first) = range_start.and_then(tag_number) {
             suggest(&format!("{partial}{}", (first + 2).min(LAST_TAG)));
+        } else if count
+            && matches!(
+                partial,
+                "=" | "＝" | "<" | "＜" | "<=" | "＜＝" | "≤" | ">" | "＞" | ">=" | "＞＝" | "≥"
+            )
+        {
+            suggest(&format!("{partial}2"));
+        } else if count && used.is_empty() {
+            suggest("2");
+            suggest("2-4");
         } else if exact.is_some() && used.is_empty() {
             suggest("1");
             suggest(if chinese { "1、2" } else { "1,2" });
@@ -266,7 +305,9 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
             let mask = used
                 .iter()
                 .find_map(|choice| match choice {
-                    Choice::Tags(mask) | Choice::ExactTags(mask) => Some(*mask),
+                    Choice::Tags(mask) | Choice::ExactTags(mask) | Choice::TagCounts(mask) => {
+                        Some(*mask)
+                    }
                     _ => None,
                 })
                 .unwrap_or(0);
@@ -276,14 +317,15 @@ pub(super) fn completions(term: WindowTerm<'_>, chinese: bool) -> Option<Vec<Str
             let matches = |(en, zh, _): &(&str, &str, Choice)| {
                 en.starts_with(&normalized_partial) || zh.starts_with(&normalized_partial)
             };
-            if exact.is_none() && !partial.is_empty() && names.clone().any(matches) {
+            if !count && exact.is_none() && !partial.is_empty() && names.clone().any(matches) {
                 for &(en, zh, _) in names.filter(|&name| matches(name)) {
                     suggest(choose(en, zh));
                 }
             } else {
                 // Continue a numeric list with unused numbers. A bare field
                 // also introduces relative workspace choices.
-                let numeric = exact.is_some() || matches!(used.as_slice(), [Choice::Tags(_)]);
+                let numeric =
+                    count || exact.is_some() || matches!(used.as_slice(), [Choice::Tags(_)]);
                 for n in (1..=LAST_TAG)
                     .filter(|n| mask & (1 << (n - 1)) == 0)
                     .take(if numeric { 2 } else { 1 })
@@ -343,6 +385,7 @@ impl Choice {
                     Self::Tags(tag_mask(value)?)
                 }
             }
+            WindowField::TagCount => Self::TagCounts(tag_count_mask(value)?),
             WindowField::Screen => match value {
                 "current" | "当前" => Self::OnSelectedScreen(true),
                 "other" | "其他" => Self::OnSelectedScreen(false),
@@ -373,6 +416,10 @@ impl Choice {
             // Sticky windows are projected onto every workspace but do
             // not have an explicit assignment to compare against the set.
             Self::ExactTags(mask) => !location.sticky && location.tag_mask == mask,
+            Self::TagCounts(mask) => {
+                let count = location.tag_mask.count_ones();
+                !location.sticky && count != 0 && mask & (1 << (count - 1)) != 0
+            }
             Self::OnFocusedTag => location.flags.contains(WindowFlags::SHARES_FOCUSED_TAG),
             Self::OnActiveTag(current) => {
                 location.flags.contains(WindowFlags::ON_ACTIVE_TAG) == current
@@ -408,14 +455,16 @@ impl Condition {
         for value in exact.unwrap_or(term.value).split(SEPARATORS) {
             let choice = Choice::parse(field, value)?;
             match choice {
-                Choice::Tags(bits) => tags |= bits,
+                Choice::Tags(bits) | Choice::TagCounts(bits) => tags |= bits,
                 _ if exact.is_some() => return None,
                 Choice::OnActiveTag(_) | Choice::OnFocusedTag if choices.contains(&choice) => {}
                 _ => choices.push(choice),
             }
         }
         if tags != 0 {
-            choices.push(if exact.is_some() {
+            choices.push(if field == WindowField::TagCount {
+                Choice::TagCounts(tags)
+            } else if exact.is_some() {
                 Choice::ExactTags(tags)
             } else {
                 Choice::Tags(tags)

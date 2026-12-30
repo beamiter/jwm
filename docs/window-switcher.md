@@ -201,6 +201,24 @@ filters count all configured memberships, including inactive workspaces.
 Sticky windows match neither filter. Use `is:multitag,sticky` to include
 them or `-is:multitag,sticky` to exclude both groups.
 
+Use `tagcount:2` or `工作区数：２` for windows assigned to exactly two
+workspaces. A window on 1 and 3 matches even when only 1 is active.
+The workspace overview shows both copies. Add `tag:3` to show only
+the copy on 3. Try `/tagcount:2 is:minimized` in the launcher.
+
+| Search | Windows that match |
+| --- | --- |
+| `tagcount:2-4` or `标签数：２．．４` | Two to four configured workspaces, inclusive. |
+| `tagcount:1,3-4` | One, three or four workspaces. |
+| `tagcount:>=3` or `工作区数：≥３` | At least three workspaces. |
+| `-tagcount:2` | Any other count, including sticky windows. |
+
+Positive counts exclude sticky windows. Counts accept `=`, `<`, `<=`,
+`>` and `>=` with bounds from 1 to 31. An incomplete condition like
+`-tagcount:2-`, a reversed range or an impossible comparison like
+`tagcount:>31` leaves no result to activate. At `tagcount:`, press
+Tab for `2` or Shift+Tab for `2-4`.
+
 Use `is:fixed` or `状态：固定尺寸` to find fixed-size dialogs and tools.
 Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to find
 floating windows without a fixed-size hint. The current window mode or

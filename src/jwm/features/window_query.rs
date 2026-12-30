@@ -18,6 +18,7 @@ pub(super) enum WindowField {
     Instance,
     Application,
     Tag,
+    TagCount,
     Screen,
     State,
 }
@@ -58,6 +59,7 @@ fn window_field(key: &str) -> Option<WindowField> {
         "instance" | "实例" => Some(WindowField::Instance),
         "app" | "application" | "应用" => Some(WindowField::Application),
         "tag" | "标签" | "工作区" => Some(WindowField::Tag),
+        "tagcount" | "工作区数" | "标签数" => Some(WindowField::TagCount),
         "screen" | "屏幕" => Some(WindowField::Screen),
         "is" | "状态" => Some(WindowField::State),
         _ => None,
@@ -99,6 +101,8 @@ impl FilterSuggestions {
                 (WindowField::State, true) => "状态：",
                 (WindowField::Screen, false) => "screen:",
                 (WindowField::Screen, true) => "屏幕：",
+                (WindowField::TagCount, false) => "tagcount:",
+                (WindowField::TagCount, true) => "工作区数：",
                 (WindowField::Tag, false) => "tag:",
                 (WindowField::Tag, true) => "工作区：",
                 _ => return None,
@@ -186,7 +190,9 @@ impl<'a> WindowFilter<'a> {
     fn push(&mut self, term: WindowTerm<'a>) -> Option<()> {
         if matches!(
             term.field,
-            Some(WindowField::Tag | WindowField::Screen | WindowField::State)
+            Some(
+                WindowField::Tag | WindowField::TagCount | WindowField::Screen | WindowField::State
+            )
         ) {
             self.conditions.push(Condition::parse(term)?);
         } else {
@@ -359,6 +365,10 @@ mod tests {
                 "工作区：当前、",
                 "Try 工作区：当前、1   or 工作区：当前、聚焦   or 工作区：当前、其他",
             ),
+            ("tagcount:", "Try tagcount:2   or tagcount:2-4"),
+            ("－工作区数：＞＝", "Try -工作区数：＞＝2"),
+            ("tagcount:2-4,", "Try tagcount:2-4,1   or tagcount:2-4,5"),
+            ("tagcount:1..31,", "Try tagcount:1..31"),
             ("tag:=", "Try tag:=1   or tag:=1,2"),
             ("－工作区：＝", "Try -工作区：＝1   or -工作区：＝1、2"),
             ("-tag:=1,3,", "Try -tag:=1,3,2   or -tag:=1,3,4"),
@@ -393,6 +403,8 @@ mod tests {
             "is:focused -状态：聚焦",
             r#""is:urgent,""#,
             "tag:3",
+            "tagcount:>=2",
+            r#""tagcount:""#,
             "screen:0",
             "https:",
         ] {
@@ -418,6 +430,20 @@ mod tests {
             ("tag:", "tag:1", "tag:other"),
             ("-tag:1-3,fo", "-tag:1-3,focused", "-tag:1-3,focused"),
             ("工作区：聚", "工作区：聚焦", "工作区：聚焦"),
+            ("tagcount:", "tagcount:2", "tagcount:2-4"),
+            ("-tagcount:2-", "-tagcount:2-4", "-tagcount:2-4"),
+            ("TAGCOUNT:≥", "TAGCOUNT:≥2", "TAGCOUNT:≥2"),
+            (
+                "标签数：３０．．",
+                "标签数：３０．．31",
+                "标签数：３０．．31",
+            ),
+            ("tagcount:2,c", "tagcount:2,1", "tagcount:2,3"),
+            (
+                "标题：文档 －工作区数：１、",
+                "标题：文档 －工作区数：１、2",
+                "标题：文档 －工作区数：１、3",
+            ),
             ("tag:=", "tag:=1", "tag:=1,2"),
             ("-tag:=1-3,", "-tag:=1-3,4", "-tag:=1-3,5"),
             ("-tag:=1-", "-tag:=1-3", "-tag:=1-3"),
@@ -547,6 +573,14 @@ mod tests {
             ("screen:１２ tag:2 tag:３ -is:sticky is:visible", true),
             ("tag:1,2 screen:current,12 is:sticky,minimized,urgent", true),
             ("tag:2 tag:3", true),
+            ("tagcount:2 tag:3", true),
+            ("tagcount:2 tag:1", false),
+            ("tagcount:2 tag:current", true),
+            ("tagcount:1-3 tagcount:>2", false),
+            ("tagcount:1,2,5-7 is:visible", true),
+            ("工作区数：＞＝２ 标签数：＜３", true),
+            ("-tagcount:≤2", false),
+            ("-tagcount:=3", true),
             ("tag:=2", false),
             ("tag:=2,3", true),
             ("tag:=2,3,4", false),
@@ -642,6 +676,24 @@ mod tests {
                 ("工作区：＝４、１－３", !sticky && tag_mask == 0b1111),
                 ("tag:=1-3,2-4,2 is:minimized", !sticky && tag_mask == 0b1111),
                 ("-tag:=1-4", sticky || tag_mask != 0b1111),
+                ("tagcount:1", single),
+                ("标签数：＝１", single),
+                ("tagcount:2-31", multi),
+                ("tagcount:>1", multi),
+                ("工作区数：≥２", multi),
+                ("tagcount:1..31", single || multi),
+                (
+                    "tagcount:<3",
+                    single || (multi && tag_mask.count_ones() == 2),
+                ),
+                ("tagcount:>=2 is:minimized", multi),
+                (
+                    "工作区数：２、４－６",
+                    multi && matches!(tag_mask.count_ones(), 2 | 4..=6),
+                ),
+                ("tagcount:2", multi && tag_mask.count_ones() == 2),
+                ("-tagcount:2", !multi || tag_mask.count_ones() != 2),
+                ("－工作区数：１．．３１", !single && !multi),
                 ("is:single", single),
                 ("状态：单工作区", single),
                 ("is:singletag", single),
@@ -694,6 +746,31 @@ mod tests {
             "状态：紧急、聚",
             "is:hidden,,visible",
             "状态：紧急， 最小化",
+            "tagcount:",
+            "tagcount:0",
+            "tagcount:32",
+            "tagcount:2-",
+            "tagcount:4-2",
+            "tagcount:2..",
+            "tagcount:..2",
+            "tagcount:2..32",
+            "tagcount:0-2",
+            "tagcount:2ms",
+            "tagcount:2,",
+            "tagcount:2,other",
+            "tagcount:2,3,,4",
+            "tagcount:4294967296",
+            "tagcount:>4294967295",
+            "tagcount:>31",
+            "tagcount:>0",
+            "tagcount:<32",
+            "tagcount:<1",
+            "tagcount:>=",
+            "tagcount:<=2-4",
+            "tagcount:==2",
+            "工作区数：２－",
+            "标签数：＞＝３２",
+            "工作区数：１、当前",
             "tag:,2",
             "tag:=",
             "tag:=,2",
@@ -771,6 +848,9 @@ mod tests {
     #[test]
     fn workspace_grid_limits_copies_to_positive_tag_choices() {
         for (query, mask) in [
+            ("tagcount:2", u32::MAX),
+            ("-tagcount:2-3", u32::MAX),
+            ("tagcount:>=2 tag:3", 0b100),
             ("tag:=1,3", 0b101),
             ("工作区：＝３，１－２", 0b111),
             ("-tag:=2-4", u32::MAX),
@@ -1070,6 +1150,9 @@ mod tests {
         assert!(matches(r#""tag:=1,3""#, "tag:=1,3", "", ""));
         assert!(matches("title:=1,3", "Plan=1,3", "", ""));
         assert!(matches("name=value", "Name=Value", "", ""));
+        assert!(matches(r#""tagcount:2""#, "tagcount:2", "", ""));
+        assert!(matches("title:tagcount:2", "tagcount:2", "", ""));
+        assert!(matches("tagcounts:2", "TagCounts:2", "", ""));
         assert!(matches("title:one,two", "One,Two", "", ""));
         assert!(!matches("title:one,two", "Two", "", ""));
         assert!(matches("报告、草稿", "报告、草稿", "", ""));

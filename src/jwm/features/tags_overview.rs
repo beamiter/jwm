@@ -1709,6 +1709,11 @@ mod tests {
             ("/tag:1,3", &[41, 42, 43, 44][..]),
             ("/tag:1 tag:3", &[41, 42, 43]),
             ("/tag:=1,3", &[41]),
+            ("/tagcount:2", &[41]),
+            ("窗口：工作区数：２－３", &[41, 42]),
+            ("/tagcount:>=3", &[42]),
+            ("/-tagcount:2", &[42, 43, 44]),
+            ("/-tagcount:2-", &[]),
             ("窗口：工作区：＝３、１ 状态：最小化", &[41]),
             ("/tag:=1-3", &[42]),
             ("/-tag:=1,3", &[42, 43, 44]),
@@ -1736,6 +1741,18 @@ mod tests {
         jwm.state.clients[extra].state.tags &= !2;
         jwm.refresh_tags_overview();
         check_grid(&jwm, right);
+        // A count of two projects the matching window onto 1 and 3.
+        // It never restricts the grid to workspace number 2.
+        assert!(jwm.edit_workspace_search(&mut backend, u32::from(b'u'), Mods::CONTROL));
+        for ch in "tagcount:2".chars() {
+            assert!(jwm.edit_workspace_search(&mut backend, ch as u32, Mods::empty()));
+        }
+        check_grid(&jwm, right);
+        assert_eq!(launcher_window_ids(&original, "/tagcount:2"), [41]);
+        assert_eq!(
+            launcher_window_ids(&jwm.launcher_window_snapshot(), "/tagcount:2"),
+            [42]
+        );
         assert_eq!(launcher_window_ids(&original, "/tag:=1,3"), [41]);
         assert_eq!(
             launcher_window_ids(&jwm.launcher_window_snapshot(), "/tag:=1,3"),
