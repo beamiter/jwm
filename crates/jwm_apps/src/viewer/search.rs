@@ -2,7 +2,12 @@
 use super::{metadata::ReadSlot, open_image_file, verify_image_source, worker};
 use crate::editor::Editor;
 use jwm_content_core::FileVersion;
+#[cfg(test)]
+mod bench;
 mod cache;
+mod index;
+#[cfg(test)]
+mod regression;
 use cache::IndexedByteCache;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use std::{
@@ -32,6 +37,7 @@ enum Field {
 }
 
 struct Term {
+    required: u64,
     field: Field,
     value: String,
 }
@@ -51,6 +57,7 @@ fn terms(query: &str) -> Vec<Term> {
                 _ => (Field::Any, word),
             };
             Term {
+                required: index::required(field, value),
                 field,
                 value: value.to_owned(),
             }
@@ -183,6 +190,7 @@ struct SearchResult {
     matches: usize,
     unavailable: usize,
     cache_hits: usize,
+    metadata_skipped: usize,
     rows: Vec<PhotoHit>,
 }
 
@@ -217,54 +225,98 @@ fn folded_name(title: &str) -> Cow<'_, str> {
     }
 }
 
-fn scan(
-    paths: &[PathBuf],
-    cache: &Cache,
-    request: &Request,
-    mut publish: impl FnMut(&SearchResult),
-) {
-    let mut result = SearchResult {
-        revision: request.revision,
-        ..SearchResult::default()
-    };
-    // An empty explicit field cannot match any name or metadata. The
-    // ordinary loop rejects every row before opening a file; publish the
-    // same complete empty result directly (e.g. while typing "camera:").
-    if request.query.iter().any(|term| term.value.is_empty()) {
-        result.scanned = paths.len();
-        publish_complete(request, &result, publish);
-        return;
+// Names are scoped to one immutable path array. Never carry a position
+// or a negative from a previous dialog into a new directory snapshot.
+struct Scope<'a> {
+    paths: &'a [PathBuf],
+    cache: &'a Cache,
+    names: Option<index::Names>,
+    metadata: index::Metadata,
+}
+
+impl<'a> Scope<'a> {
+    fn new(paths: &'a [PathBuf], cache: &'a Cache) -> Self {
+        Self {
+            paths,
+            cache,
+            names: None,
+            metadata: index::Metadata::default(),
+        }
     }
-    let mut last = Instant::now();
-    for (index, path) in paths.iter().enumerate() {
+
+    fn scan(&mut self, request: &Request, mut publish: impl FnMut(&SearchResult)) {
+        let paths = self.paths;
+        let mut result = SearchResult {
+            revision: request.revision,
+            ..SearchResult::default()
+        };
         if request.cancelled.load(Ordering::Relaxed) {
             return;
         }
-        result.scanned += 1;
-        let title = ui_name(path);
-        let name = folded_name(&title);
-        let by_name = |term: &Term| {
-            matches!(term.field, Field::Any | Field::Name)
-                && !term.value.is_empty()
-                && name.contains(&term.value)
-        };
-        let needed = request.query.iter().filter(|term| !by_name(term));
-        if !needed
-            .clone()
-            .any(|term| term.field == Field::Name || term.value.is_empty())
-        {
+        if request.query.iter().any(|term| term.value.is_empty()) {
+            result.scanned = paths.len();
+            publish_complete(request, &result, publish);
+            return;
+        }
+
+        let previous = self.names.as_ref().filter(|old| old.covers(&request.query));
+        let mut next = index::Names::new(&request.query, paths.len());
+        let all = if previous.is_some() { 0 } else { paths.len() };
+        let indices = previous
+            .into_iter()
+            .flat_map(index::Names::indices)
+            .chain(0..all);
+        let probe = request
+            .query
+            .iter()
+            .find(|t| t.field == Field::Name)
+            .map(|t| t.value.as_bytes());
+        let mut last = Instant::now();
+        for i in indices {
+            if request.cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            if last.elapsed() >= UPDATE && result.scanned > 0 {
+                publish(&result);
+                last = Instant::now();
+            }
+            result.scanned = i + 1;
+            let path = &paths[i];
+            if probe.is_some_and(|needle| ascii_miss(path, needle)) {
+                continue;
+            }
+            let title = ui_name(path);
+            let name = folded_name(&title);
+            if request
+                .query
+                .iter()
+                .any(|t| t.field == Field::Name && !name.contains(&t.value))
+            {
+                continue;
+            }
+            // Include unreadable paths, failed metadata predicates and
+            // every match beyond MAX_ROWS. All can matter next time.
+            if let Some(set) = &mut next {
+                set.record(i);
+            }
+            let needed = request.query.iter().filter(|t| match t.field {
+                Field::Name => false,
+                Field::Any => !name.contains(&t.value),
+                _ => true,
+            });
             match examine(
-                path,
+                (i, path),
                 &request.cancelled,
-                cache,
+                self.cache,
+                &mut self.metadata,
                 needed,
-                &mut result.cache_hits,
+                &mut result,
             ) {
                 Ok(Some((version, summary))) => {
                     result.matches += 1;
                     if result.rows.len() < MAX_ROWS {
                         result.rows.push(PhotoHit {
-                            index,
+                            index: i,
                             title: title.into_owned(),
                             summary,
                             version,
@@ -275,12 +327,30 @@ fn scan(
                 Err(_) => result.unavailable += 1,
             }
         }
-        if last.elapsed() >= UPDATE && !request.cancelled.load(Ordering::Relaxed) {
-            publish(&result);
-            last = Instant::now();
+        if !request.cancelled.load(Ordering::Relaxed) {
+            if next.is_some() {
+                self.names = next;
+            }
+            result.scanned = paths.len();
+            publish_complete(request, &result, publish);
         }
     }
-    publish_complete(request, &result, publish);
+}
+
+// Only a rejection filter. Even a match in a parent component gets the
+// normal basename check. Control replacement only introduces spaces, which
+// cannot appear in the nonempty, whitespace-delimited needle.
+fn ascii_miss(path: &Path, needle: &[u8]) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.is_ascii()
+        && !raw
+            .windows(needle.len())
+            .any(|w| w[0].eq_ignore_ascii_case(&needle[0]) && w.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+fn scan(paths: &[PathBuf], cache: &Cache, request: &Request, publish: impl FnMut(&SearchResult)) {
+    Scope::new(paths, cache).scan(request, publish);
 }
 
 fn publish_complete(
@@ -291,12 +361,13 @@ fn publish_complete(
     if !request.cancelled.load(Ordering::Relaxed) {
         if std::env::var_os("JWM_PHOTO_SEARCH_TRACE").is_some_and(|value| value == "1") {
             eprintln!(
-                "JWM_PHOTO_SEARCH revision={} scanned={} matches={} cache_hits={} unavailable={}",
+                "JWM_PHOTO_SEARCH revision={} scanned={} matches={} cache_hits={} unavailable={} metadata_skipped={}",
                 result.revision,
                 result.scanned,
                 result.matches,
                 result.cache_hits,
-                result.unavailable
+                result.unavailable,
+                result.metadata_skipped
             );
         }
         publish(result);
@@ -304,20 +375,28 @@ fn publish_complete(
 }
 
 fn examine<'a>(
-    path: &Path,
+    (i, path): (usize, &Path),
     cancelled: &AtomicBool,
     cache: &Cache,
-    mut needed: impl Iterator<Item = &'a Term>,
-    cache_hits: &mut usize,
+    metadata: &mut index::Metadata,
+    mut needed: impl Iterator<Item = &'a Term> + Clone,
+    result: &mut SearchResult,
 ) -> Result<Option<(FileVersion, String)>, String> {
     let (source, version) = open_image_file(path)?;
     let Some(first) = needed.next() else {
         return Ok(Some((version, String::new())));
     };
+    if let Some(mask) = metadata.get(i, version)
+        && (first.required & !mask != 0 || needed.clone().any(|t| t.required & !mask != 0))
+    {
+        verify_image_source(&source, path, version)?;
+        result.metadata_skipped += 1;
+        return Ok(None);
+    }
     let fields = match cache.get(version) {
         Some(fields) => {
             verify_image_source(&source, path, version)?;
-            *cache_hits += 1;
+            result.cache_hits += 1;
             fields
         }
         None => {
@@ -325,10 +404,14 @@ fn examine<'a>(
                 &source, version, cancelled,
             )?));
             verify_image_source(&source, path, version)?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             cache.put(version, &fields);
             fields
         }
     };
+    metadata.record(i, version, &fields);
     Ok(
         (fields.matches(first) && needed.all(|term| fields.matches(term)))
             .then(|| (version, fields.summary.clone())),
@@ -365,6 +448,7 @@ impl PhotoSearch {
             .name("jwm-photo-search".into())
             .spawn(move || {
                 let _slot = slot;
+                let mut scope = Scope::new(&sources, &cache);
                 loop {
                     let mut controller = inbox
                         .wake
@@ -376,12 +460,23 @@ impl PhotoSearch {
                         return;
                     }
                     let request = controller.pending.take().unwrap();
-                    drop(controller);
                     if !request.query.is_empty() {
-                        std::thread::sleep(DEBOUNCE);
+                        let (state, _) = inbox
+                            .wake
+                            .wait_timeout_while(controller, DEBOUNCE, |state| {
+                                !state.closed
+                                    && state.pending.is_none()
+                                    && !request.cancelled.load(Ordering::Relaxed)
+                            })
+                            .unwrap();
+                        controller = state;
                     }
-                    scan(&sources, &cache, &request, |result| {
-                        *inbox.reply.lock().unwrap() = Some(result.clone());
+                    drop(controller);
+                    scope.scan(&request, |result| {
+                        let mut reply = inbox.reply.lock().unwrap();
+                        if !request.cancelled.load(Ordering::Relaxed) {
+                            *reply = Some(result.clone());
+                        }
                     });
                 }
             })
@@ -407,6 +502,7 @@ impl PhotoSearch {
 
     pub(crate) fn refresh(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.mailbox.reply.lock().unwrap().take();
         self.cancel = Arc::new(AtomicBool::new(false));
         self.offset = 0;
         self.selected = 0;
