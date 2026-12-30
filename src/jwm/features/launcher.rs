@@ -1224,11 +1224,22 @@ impl<'a> SearchQuery<'a> {
         if self.phrase.is_empty() {
             return Some(MatchScore::Subsequence(0));
         }
-        // Reuse fields already folded by a strict text condition.
+        // Reuse strict filters' keys. Lowercase ASCII titles, classes and
+        // instances already have their final spelling and can stay borrowed.
         for (slot, field) in folded.iter_mut().zip(fields) {
-            slot.get_or_insert_with(|| lowercase_key(field));
+            if slot.is_none()
+                && field
+                    .bytes()
+                    .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
+            {
+                *slot = Some(lowercase_key(field));
+            }
         }
-        self.score(folded.iter().filter_map(Option::as_deref), &[])
+        let keys = folded
+            .iter()
+            .zip(fields)
+            .map(|(key, raw)| key.as_deref().unwrap_or(raw));
+        self.score(keys, &[])
     }
 
     fn app_score(&self, app: AppFields<'_>) -> Option<MatchScore> {
@@ -1372,6 +1383,16 @@ pub(super) fn rank_rows_with_controls<'a, T>(
         let score = query.window_score(entry, &filters)?;
         Some(((Reverse(score), ProviderOrder::Window), index))
     });
+
+    // With only mandatory window conditions every match has the same
+    // score. MRU order already breaks all ties, so stop at the first full
+    // page. Ranked words can still bring a later exact match to the top.
+    if matches!(mode, QueryMode::Windows(_)) && text.is_empty() {
+        return window_matches
+            .take(MAX_RESULTS)
+            .map(|(_, index)| LauncherRow::Window(index))
+            .collect();
+    }
 
     let app_score = |entry: AppFields<'_>| {
         if !app_filter.matches(entry) {
@@ -3541,6 +3562,76 @@ mod tests {
                 .map(LauncherRow::App),
         );
         assert_eq!(rank_rows(&parse_query("editor"), &apps, windows), expected);
+    }
+
+    #[test]
+    fn mandatory_window_filters_apply_before_the_mru_cutoff() {
+        let mut windows: Vec<_> = (0..MAX_RESULTS * 4)
+            .map(|i| {
+                let mut entry = window(i as u64, "open report", "editor");
+                entry.tag_mask = if i % 3 == 0 { 3 } else { 1 };
+                entry
+            })
+            .collect();
+        let last = windows.len() - 1;
+        windows[last].title = "report".into();
+        windows[last].tag_mask = 3;
+        let mut expected: Vec<_> = (0..MAX_RESULTS)
+            .map(|i| LauncherRow::Window(i * 3))
+            .collect();
+        for query in [
+            "/tag:=1,2",
+            r#"/"report" -is:sticky tag:=2,1"#,
+            "/class:editor tag:2",
+        ] {
+            assert_eq!(
+                rank_rows(&parse_query(query), &[], &windows),
+                expected,
+                "{query}"
+            );
+        }
+        assert!(rank_rows(&parse_query("/-tag:=1,"), &[], &windows).is_empty());
+        expected.pop();
+        expected.insert(0, LauncherRow::Window(last));
+        assert_eq!(
+            rank_rows(&parse_query("/tag:2 report"), &[], &windows),
+            expected
+        );
+    }
+
+    #[test]
+    fn window_scores_match_fully_normalized_fields_even_with_strict_filters() {
+        for (title, class, instance) in [
+            ("report 007", "editor", "work"),
+            ("REPORT 007", "Editor", "Work"),
+            ("Re\u{301}sume\u{301}", "Key", "İ"),
+            ("项目 📌", "编辑器", ""),
+            ("ΟΣ", "", "Σ"),
+        ] {
+            let mut entry = window(1, title, class);
+            entry.instance = instance.into();
+            let keys = [title, class, instance].map(lowercase_key);
+            for phrase in [
+                "report",
+                "007",
+                "editor work",
+                "résumé",
+                "key",
+                "i\u{307}",
+                "项目",
+                "ος",
+                "σ",
+                "miss",
+            ] {
+                let query = SearchQuery::new(phrase);
+                let (_, filter) = WindowFilter::ranked("-title:unrelated").unwrap();
+                assert_eq!(
+                    query.window_score(&entry, &filter),
+                    query.score(keys.iter().map(String::as_str), &[]),
+                    "{entry:?} {phrase:?}"
+                );
+            }
+        }
     }
 
     #[test]
