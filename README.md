@@ -602,7 +602,10 @@ through sharing, invitations and revocation in Chinese.
 
 The [native iPhone and iPad app](ios/README.md) uses the same desktop
 sharing window and permissions as the phone browser. Build it in Xcode 16
-or later for iOS 17 or later.
+or later for iOS 17 or later. With control enabled, tap **键盘** for
+live typing. Switch languages with the iOS globe key and select Chinese
+candidates on the phone. Use **整行** to review a line before sending it
+without pressing Enter on the desktop.
 
 On the X11 desktop, open **Remote Control** and press **Ctrl+P**. Choose
 **Trusted Wi-Fi** on the same network or **Internet relay** for mobile data.

@@ -195,6 +195,10 @@ monorepo use independent Semantic Versions.
 
 ### Phone remote control
 
+- Type directly from the iPhone or iPad system keyboard. Pick Chinese
+  candidates on the phone, switch to English with the globe key, or use
+  **整行** to review a draft before sending it. Closing the browser
+  keyboard during composition also discards unfinished Pinyin.
 - Aim with a crosshair by turning on **精细触控板** in session details.
   Tap **更多** for navigation, select all, copy, paste, undo and find.
   These shortcuts act on the focused desktop application.

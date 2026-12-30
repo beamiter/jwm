@@ -86,6 +86,32 @@ final class PhoneProtocolTests: XCTestCase {
         XCTAssertThrowsError(try RemoteInput.tap(x: 0.1, y: 1.01).payload())
     }
 
+    func testTextRequestsHonorControlUnicodeAndScalarLimits() throws {
+        let origin = try PhoneAddress.parse("https://desktop.invalid").origin
+        let control = try JWMGrant.decode(Data("""
+            {"token":"test-grant","allow_input":true,"unicode_input":true,"text_limit":128}
+            """.utf8))
+        func request(_ grant: JWMGrant, _ text: String) throws -> URLRequest {
+            try grant.inputRequest(origin: origin, action: .text(text), monitor: nil)
+        }
+        let text = "Hi，你好 " + String(repeating: "𠀀", count: 122)
+        let input = try request(control, text)
+        XCTAssertEqual(input.url?.path, "/input")
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(input.httpBody)),
+                       ["type": "text", "text": text])
+        for invalid in ["", text + "x", String(repeating: "e\u{301}", count: 65),
+                        "a\nb", "\t", "\u{0}", "\u{7f}", "\u{9f}", "\u{61c}", "\u{200b}",
+                        "\u{2028}", "\u{202e}", "\u{2060}", "\u{206f}", "\u{feff}", "\u{fffd}"] {
+            XCTAssertThrowsError(try request(control, invalid))
+        }
+        let legacy = try grant(layout: NSNull())
+        XCTAssertNoThrow(try request(legacy, String(repeating: " ", count: 32)))
+        XCTAssertThrowsError(try request(legacy, String(repeating: "a", count: 33)))
+        XCTAssertThrowsError(try request(legacy, "中文"))
+        let view = try grant(layout: NSNull(), control: false)
+        XCTAssertThrowsError(try request(view, "a"))
+    }
+
     // Same offset and gap as scripts/test-remote-phone-browser.cjs.
     private var outputs: [[String: Any]] {
         [

@@ -1533,7 +1533,7 @@ async function checkTyping(page, host) {
     edit('insertCompositionText', 'a');
     compose('compositionend', 'abc');
     edit('insertFromComposition', 'abc');
-  }));
+  }).then(() => page.clock.runFor(1)));
   await sent(() => page.locator('#typing').evaluate(input => {
     input.dispatchEvent(new InputEvent('beforeinput', { cancelable: true, inputType: 'insertLineBreak' }));
   }));
@@ -1655,24 +1655,47 @@ async function checkTyping(page, host) {
 
 async function checkChinese(page, host) {
   const start = host.inputs.length;
-  const sent = fn => Promise.all([page.waitForResponse('**/input'), fn()]);
+  const sent = fn => Promise.all([page.waitForResponse('**/input'), fn().then(() => page.clock.runFor(1))]);
   const client = await page.context().newCDPSession(page);
   const composing = text => client.send('Input.imeSetComposition', {
     text, selectionStart: text.length, selectionEnd: text.length,
   });
   const commit = text => client.send('Input.insertText', { text });
   await page.tap('#keyboard');
+  // Blurring an active IME can synchronously emit compositionend with the
+  // unfinished Pinyin. Dismissing the keyboard is not a candidate selection.
+  await composing('nihao');
+  await page.tap('#keyboard');
+  await page.clock.runFor(20);
+  assert.equal(host.inputs.length, start);
+  await page.tap('#keyboard');
+  // Interrupting an unprocessed commit must not send it later.
+  await composing('zhongduan');
+  await commit('中断');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.clock.runFor(20);
+  assert.equal(host.inputs.length, start);
+  // A real ASCII choice may equal the pre-edit. A following key must
+  // flush it in order even if the timer has not run yet.
+  await composing('abc');
+  await commit('abc');
+  await Promise.all([
+    page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().key === 'Enter'),
+    page.keyboard.press('Enter'),
+  ]);
+  assert.deepEqual(host.inputs.slice(start), [{ type: 'text', text: 'abc' }, { type: 'key', key: 'Enter' }]);
+  const chineseStart = host.inputs.length;
   await composing('ni');
   await composing('nihao');
   assert.equal(await page.innerText('#preedit'), 'nihao');
   await page.tap('#basic-keys [data-key="Enter"]');
   assert.match(await page.innerText('#notice'), /选词/);
-  assert.equal(host.inputs.length, start);
+  assert.equal(host.inputs.length, chineseStart);
   await sent(() => commit('你好'));
   assert.equal(await page.isHidden('#preedit'), true);
   await composing('quxiao');
   await composing('');
-  assert.equal(host.inputs.length, start + 1);
+  assert.equal(host.inputs.length, chineseStart + 1);
   // A delayed echo must not double a commit. Two real identical choices
   // in succession still need to reach the remote application.
   for (let i = 0; i < 2; i++) {
@@ -1691,6 +1714,17 @@ async function checkChinese(page, host) {
   await commit('禁止\u202e隐藏');
   assert.match(await page.innerText('#notice'), /控制符/);
   await page.tap('#typing-tools #edit-line');
+  await commit('已选词');
+  await page.locator('#typing').evaluate(field => field.setSelectionRange(1, 3));
+  await composing('pinyin');
+  await page.tap('#details');
+  await page.clock.runFor(20);
+  await page.tap('#close-info');
+  await page.tap('#edit-line');
+  assert.equal(await page.inputValue('#typing'), '已选词');
+  assert.deepEqual(await page.locator('#typing').evaluate(field => [field.selectionStart, field.selectionEnd]), [1, 3]);
+  await page.tap('#cancel-line');
+  await page.tap('#typing-tools #edit-line');
   const shortHeight = (await page.locator('#typing').boundingBox()).height;
   await composing('ceshi');
   assert(await page.isDisabled('#send-line'));
@@ -1708,7 +1742,7 @@ async function checkChinese(page, host) {
   await page.locator('#line-meta').waitFor({ state: 'hidden' });
   await page.tap('#keyboard');
   await client.detach();
-  assert.deepEqual(host.inputs.slice(start), [
+  assert.deepEqual(host.inputs.slice(chineseStart), [
     ...['你好', '好', '好', '，JWM！'].map(text => ({ type: 'text', text })),
     { type: 'key', key: 'Backspace' }, { type: 'text', text: '测试' + '𠮷'.repeat(126) },
   ]);

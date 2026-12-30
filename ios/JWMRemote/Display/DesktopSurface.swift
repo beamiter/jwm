@@ -10,6 +10,11 @@ enum RemoteInput: Equatable, Sendable {
     case key(String)
     case text(String)
     case jwm(String)
+
+    var inputCost: Int {
+        if case .text(let text) = self { return text.unicodeScalars.count }
+        return 1
+    }
 }
 
 #if os(iOS)

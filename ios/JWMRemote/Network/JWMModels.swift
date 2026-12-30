@@ -132,6 +132,24 @@ struct JWMGrant {
     let sessionSeconds: Int
     let idleSeconds: Int
 
+    // Match the host's printable-text contract. Count Unicode scalars, not
+    // Swift graphemes or the UTF-16 offsets used by the phone keyboard.
+    func textProblem(_ text: String) -> String? {
+        guard !text.isEmpty else { return "请输入文字。" }
+        guard text.unicodeScalars.count <= textLimit else { return "一次最多发送 \(textLimit) 个字符。" }
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0...31, 127...159, 0x061c, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfffd:
+                return "请移除换行、制表符或不可见字符。"
+            default:
+                if !unicodeInput && !scalar.isASCII {
+                    return "电脑仅支持英文输入，请更新电脑端或切换电脑输入法。"
+                }
+            }
+        }
+        return nil
+    }
+
     private struct Response: Decodable {
         struct Services: Decodable { let clipboard, audio, files: Bool? }
         let video: String?

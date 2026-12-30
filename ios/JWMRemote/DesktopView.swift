@@ -5,7 +5,6 @@ struct DesktopView: View {
     @ObservedObject var session: DesktopSession
     let close: (String) -> Void
     @Environment(\.scenePhase) private var phase
-    @FocusState private var editing: Bool
     @State private var typing = false
     @StateObject private var pointer = TrackpadController()
     @State private var pad = false
@@ -48,7 +47,7 @@ struct DesktopView: View {
             }
             if !immersive {
                 if typing && session.canSend {
-                    composer
+                    DesktopKeyboardBar(session: session) { typing = false }
                 } else {
                     if pad && session.canSend { padBar }
                     toolbar
@@ -62,7 +61,7 @@ struct DesktopView: View {
             if let reason { close(reason) }
         }
         .onChange(of: session.canSend) { _, allowed in
-            if !allowed { editing = false; typing = false }
+            if !allowed { typing = false }
             if !session.control { pad = false }
         }
         .confirmationDialog("结束本次连接？", isPresented: $confirming, titleVisibility: .visible) {
@@ -178,8 +177,8 @@ struct DesktopView: View {
                         tool("hand.draw", pad ? "触控板" : "直触", selected: pad)
                     }.accessibilityLabel(pad ? "切换到直触" : "切换到触控板")
                     Button { typing = true } label: {
-                        tool("keyboard", session.draft.isEmpty ? "键盘" : "草稿", selected: !session.draft.isEmpty)
-                    }
+                        tool("keyboard", "键盘", selected: !session.draft.isEmpty)
+                    }.accessibilityHint(session.draft.isEmpty ? "打开实时输入" : "打开实时输入，可切换到草稿")
                     Menu {
                         Section("常用") {
                             key("退出", "Escape")
@@ -255,59 +254,6 @@ struct DesktopView: View {
     private func key(_ label: String, _ code: String) -> some View {
         Button("\(label)  ·  \(code)") { session.send(.key(code)) }
     }
-
-    private var composer: some View {
-        VStack(spacing: 6) {
-            if session.unconfirmedText && !session.draft.isEmpty {
-                Text("上次发送未确认，请先核对电脑画面。")
-                    .font(.caption).foregroundColor(Ink.warning)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(["Esc", "Tab", "←", "↑", "↓", "→", "⌫", "回车", "空格", "Shift"], id: \.self) { title in
-                        Button {
-                            let commands = ["Esc": "Escape", "←": "ArrowLeft", "↑": "ArrowUp",
-                                            "↓": "ArrowDown", "→": "ArrowRight", "⌫": "Backspace",
-                                            "回车": "Enter", "空格": "Space"]
-                            session.send(.key(commands[title] ?? title))
-                        } label: {
-                            Text(title).font(.callout).padding(.horizontal, 4)
-                                .frame(minWidth: 44, minHeight: 44).background(Ink.panel, in: RoundedRectangle(cornerRadius: 9))
-                        }
-                    }
-                }
-            }
-            HStack(spacing: 8) {
-                Button { typing = false } label: {
-                    Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
-                }.accessibilityLabel("收起键盘")
-                TextField("输入一行文字", text: $session.draft)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .focused($editing).onAppear { editing = true }
-                    .submitLabel(.send).onSubmit { sendDraft() }
-                    .padding(12).background(Ink.panel, in: RoundedRectangle(cornerRadius: 12))
-                Button(session.textPending ? "发送中" : "发送") { sendDraft() }
-                    .font(.body.bold()).foregroundColor(Ink.accent)
-                    .frame(minWidth: 44, minHeight: 44).disabled(session.draft.isEmpty || session.textPending)
-            }
-        }.padding(8)
-    }
-
-    private func sendDraft() {
-        let draft = session.draft
-        guard !draft.isEmpty, !session.textPending, session.canSend else { return }
-        let limit = session.grant.textLimit
-        guard draft.unicodeScalars.count <= limit else { return session.notify("一次最多发送 \(limit) 个字符。") }
-        guard draft.unicodeScalars.allSatisfy({ scalar in
-            switch scalar.value {
-            case 0...31, 127...159, 0x061c, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfffd:
-                return false
-            default: return session.grant.unicodeInput || scalar.isASCII
-            }
-        }) else { return session.notify("文字中包含电脑不支持的字符。") }
-        session.send(.text(draft))
-        editing = true
-    }
 }
 
 private struct PadButtonStyle: ButtonStyle {
@@ -365,7 +311,7 @@ private struct SessionDetails: View {
                 Section("操作提示") {
                     if session.control {
                         Text("轻点单击，长按右击，单指拖动。选择触控板后，滑动移动准星，轻点点击。点「拖动」后滑动，抬手松开。")
-                        Text("键盘文字发送到电脑当前聚焦的窗口。发送文字不会自动按回车。")
+                        Text("键盘输入发送到电脑当前聚焦的窗口。实时模式下英文直接输入，中文用手机键盘选词后发送，回车会在电脑上生效。整行模式只发送文字。")
                     }
                     Text("双指捏合缩放，放大后用双指平移。原始比例下，允许控制时双指滑动可滚动内容。")
                 }
