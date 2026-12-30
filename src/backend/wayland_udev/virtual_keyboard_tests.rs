@@ -703,10 +703,27 @@ mod virtual_keyboard_regressions {
         key(&mut ime.client, vk, 30, true);
         server.roundtrip();
         assert_eq!(app.keys(), [(30, 1)]);
+        // A concurrent fork may retain a CLOEXEC descriptor until exec.
+        // Model that deterministically: dropping only the original peer
+        // must not look like a disconnect while a duplicate is still live.
+        let retained_peer = ime.client.peer.try_clone().expect("retain IME endpoint");
         drop(ime);
+        server.roundtrip();
+        server.roundtrip();
+        assert!(app.keys().is_empty());
+        assert_eq!(server.state.virtual_keyboards.len(), 1);
+
+        // Shutdown is the endpoint-disconnect barrier, even if the
+        // descriptor itself is still held by a sibling process.
+        retained_peer
+            .shutdown(std::net::Shutdown::Both)
+            .expect("disconnect IME endpoint");
         server.roundtrip();
         server.roundtrip();
         assert_eq!(app.keys(), [(30, 0)]);
         assert!(server.state.virtual_keyboards.is_empty());
+        drop(retained_peer);
+        server.roundtrip();
+        assert!(app.keys().is_empty(), "no duplicate key release");
     }
 }
