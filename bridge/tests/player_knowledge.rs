@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
@@ -147,6 +147,235 @@ impl Drop for Player {
     }
 }
 
+// Failure-only evidence from the isolated native fixture. Never change the
+// window search or the playback gate based on this snapshot.
+const WINDOW_PROBE_LIMIT: usize = 24;
+const WINDOW_PROBE_BYTES: u64 = 64 * 1024;
+
+fn probe_window_command(deadline: Instant, program: &str, args: &[&str]) -> Option<String> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let seconds = remaining.min(Duration::from_millis(250)).as_secs_f64();
+    if seconds < 0.001 {
+        return None;
+    }
+    // GNU timeout is already part of the Linux native test environment.
+    // Bound time and retained output; never send a signal to the player.
+    let mut child = Command::new("timeout")
+        .args(["--kill-after=0.1s", &format!("{seconds:.3}s"), program])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|stdout| stdout.take(WINDOW_PROBE_BYTES + 1).read_to_end(&mut bytes));
+    let status = child.wait().ok()?;
+    if !read.is_some_and(|result| result.is_ok())
+        || !status.success()
+        || bytes.len() as u64 > WINDOW_PROBE_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn probe_window_ids(tree: &str) -> (Vec<u64>, usize) {
+    let mut ids = Vec::new();
+    let mut omitted = 0;
+    for line in tree.lines() {
+        let Some(token) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(id) = token
+            .strip_prefix("0x")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .filter(|&id| id != 0)
+        else {
+            continue;
+        };
+        if ids.contains(&id) {
+            continue;
+        }
+        if ids.len() == WINDOW_PROBE_LIMIT {
+            omitted += 1;
+        } else {
+            ids.push(id);
+        }
+    }
+    (ids, omitted)
+}
+
+fn probe_owned_pids(root: u32) -> Vec<u32> {
+    let mut pids = vec![root];
+    let mut index = 0;
+    while index < pids.len() && pids.len() < WINDOW_PROBE_LIMIT {
+        let pid = pids[index];
+        index += 1;
+        let Ok(file) = File::open(format!("/proc/{pid}/task/{pid}/children")) else {
+            continue;
+        };
+        let mut children = String::new();
+        if file.take(4097).read_to_string(&mut children).is_err() || children.len() > 4096 {
+            continue;
+        }
+        for child in children
+            .split_whitespace()
+            .filter_map(|v| v.parse::<u32>().ok())
+        {
+            if !pids.contains(&child) {
+                pids.push(child);
+                if pids.len() == WINDOW_PROBE_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn probe_window_properties(properties: &str) -> (Option<u32>, Option<[bool; 2]>) {
+    let pid = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("_NET_WM_PID = "))
+        .and_then(|value| value.trim().parse().ok());
+    let class = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("WM_CLASS = "))
+        .and_then(|value| {
+            let (instance, class) = value
+                .strip_prefix('"')?
+                .strip_suffix('"')?
+                .split_once("\", \"")?;
+            // Only report exact expected names; never log arbitrary strings.
+            if instance.contains(['"', '\\']) || class.contains(['"', '\\']) {
+                return None;
+            }
+            Some([instance == "jwm-player", class == "jwm-player"])
+        });
+    (pid, class)
+}
+
+fn probe_map_state(stats: &str) -> Option<&'static str> {
+    match stats
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Map State: "))
+    {
+        Some("IsViewable") => Some("viewable"),
+        Some("IsUnviewable") => Some("unviewable"),
+        Some("IsUnMapped") => Some("unmapped"),
+        _ => None,
+    }
+}
+
+fn report_window_timeout(player_pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pids = probe_owned_pids(player_pid);
+    let Some(tree) = probe_window_command(deadline, "xwininfo", &["-root", "-tree"]) else {
+        eprintln!(
+            "JWM_KNOWLEDGE_WINDOW_TRACE {}",
+            json!({"tree_available": false})
+        );
+        return;
+    };
+    let (ids, omitted) = probe_window_ids(&tree);
+    let retained = ids.len();
+    let mut windows = Vec::new();
+    let mut unknown = 0;
+    let mut examined = 0;
+    for id in ids {
+        if Instant::now() >= deadline {
+            break;
+        }
+        examined += 1;
+        let hex = format!("0x{id:x}");
+        let props = probe_window_command(
+            deadline,
+            "xprop",
+            &["-notype", "-id", &hex, "_NET_WM_PID", "WM_CLASS"],
+        );
+        let Some((pid, class)) = props.as_deref().map(probe_window_properties) else {
+            unknown += 1;
+            continue;
+        };
+        // A matching PID is only a witness, not proof of ownership. Unknown
+        // windows are counted, not disclosed. Include expected-class windows
+        // even if PID is absent, to distinguish the exact query from ownership.
+        let matched_pid = pid.filter(|pid| pids.contains(pid));
+        if matched_pid.is_none() && !class.is_some_and(|v| v[0] || v[1]) {
+            unknown += 1;
+            continue;
+        }
+        let stats = probe_window_command(deadline, "xwininfo", &["-id", &hex, "-stats"]);
+        windows.push(json!({
+            "id": id,
+            "pid_matches_player_tree": matched_pid.is_some(),
+            "expected_instance_and_class": class,
+            "map_state": stats.as_deref().and_then(probe_map_state),
+        }));
+    }
+    eprintln!(
+        "JWM_KNOWLEDGE_WINDOW_TRACE {}",
+        json!({"tree_available": true, "examined": examined, "omitted_tree_rows": omitted, "unexamined_retained": retained - examined,
+               "unknown": unknown, "windows": windows, "pid_candidates": pids.len(),
+               "deadline_exhausted": Instant::now() >= deadline})
+    );
+}
+
+#[test]
+fn window_timeout_probe_parses_only_bounded_numeric_ids() {
+    let tree = "xwininfo: Window id: 0xff (the root window)\n  0x0 (none)\n   0x20 title withheld\n   0x20 repeated\n";
+    let tree = format!(
+        "{tree}{}",
+        (0x30..0x60)
+            .map(|id| format!("   0x{id:x} private name\n"))
+            .collect::<String>()
+    );
+    let (ids, omitted) = probe_window_ids(&tree);
+    assert_eq!(ids.len(), WINDOW_PROBE_LIMIT);
+    assert_eq!(ids[0], 0x20);
+    assert_eq!(omitted, 25);
+}
+
+#[test]
+fn window_timeout_probe_never_returns_arbitrary_property_text() {
+    assert_eq!(
+        probe_window_properties("_NET_WM_PID = 42\nWM_CLASS = \"jwm-player\", \"other\"\n"),
+        (Some(42), Some([true, false]))
+    );
+    assert_eq!(
+        probe_window_properties("WM_CLASS = \"other\", \"jwm-player\"\n"),
+        (None, Some([false, true]))
+    );
+    assert_eq!(
+        probe_window_properties("_NET_WM_PID: not found.\nWM_CLASS = \"x\\\"y\", \"other\""),
+        (None, None)
+    );
+    assert_eq!(
+        probe_map_state("  Map State: IsUnviewable\n"),
+        Some("unviewable")
+    );
+    assert_eq!(probe_map_state("Map State: unknown private text\n"), None);
+}
+
+#[test]
+fn window_timeout_probe_bounds_subprocess_output_and_failure() {
+    let deadline = || Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        probe_window_command(deadline(), "printf", &["known"]),
+        Some("known".into())
+    );
+    assert_eq!(probe_window_command(deadline(), "false", &[]), None);
+    assert_eq!(
+        probe_window_command(deadline(), "head", &["-c", "65537", "/dev/zero"]),
+        None
+    );
+    assert_eq!(probe_window_command(deadline(), "sleep", &["2"]), None);
+    assert_eq!(probe_window_command(Instant::now(), "true", &[]), None);
+}
+
 #[test]
 fn native_verified_range_plays_on_x11() {
     if std::env::var_os("JWM_TEST_NATIVE_KNOWLEDGE_PLAYER").is_none() {
@@ -229,10 +458,10 @@ fn native_verified_range_plays_on_x11() {
                 .unwrap()
                 .to_owned();
         }
-        assert!(
-            Instant::now() < deadline,
-            "native player window did not appear"
-        );
+        if Instant::now() >= deadline {
+            report_window_timeout(player.0.id());
+            panic!("native player window did not appear");
+        }
         std::thread::sleep(Duration::from_millis(50));
     };
     // This exceeds the remaining entire file, so an alive player has looped the verified range.
