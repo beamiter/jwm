@@ -136,11 +136,31 @@ fn contains_folded_literal(text: &str, needle: &str) -> bool {
     text.to_lowercase().contains(needle)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TAG_LITERAL_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn matches_query(text: &str, query: &str) -> bool {
     let Some(remainder) = query_text(query) else {
         return false;
     };
     let mut filters = query;
+    // A case-free ASCII literal can be decided by one substring search.
+    // On long tagged notes, reject this cheap miss before parsing Markdown
+    // fences, comments, front matter and inline tags. For other literals
+    // retain the established tag-first order and Unicode case semantics.
+    let literal_first = filters != remainder
+        && text.len() >= 1024
+        && !remainder.is_empty()
+        && remainder.len() <= 64
+        && remainder.is_ascii()
+        && !remainder.bytes().any(|byte| byte.is_ascii_alphabetic());
+    #[cfg(test)]
+    let literal_first = literal_first && TAG_LITERAL_FIRST.get();
+    if literal_first && !text.contains(remainder) {
+        return false;
+    }
     if filters != remainder {
         let available = tags(text);
         while let Some(tag) = filters.strip_prefix("tag:") {
@@ -151,7 +171,7 @@ fn matches_query(text: &str, query: &str) -> bool {
             filters = tag[end..].trim_start();
         }
     }
-    contains_folded_literal(text, remainder)
+    literal_first || contains_folded_literal(text, remainder)
 }
 
 const APPLICATION_ID: i64 = 0x4a574e53;
@@ -1401,6 +1421,143 @@ mod tests {
             &format!("<!-- jwm-tags: {expanded} -->"),
             &format!("tag:{}", expanded.to_lowercase())
         ));
+    }
+
+    #[test]
+    fn cheap_tag_literal_gate_preserves_markdown_and_unicode_semantics() {
+        let padding = "Ordinary 中文 paragraph with punctuation.\n".repeat(80);
+        for metadata in [
+            "<!-- jwm-tags: work, 中文 -->\n",
+            "---\ntags: [work, 中文]\n---\n",
+            "#work #中文\n",
+            "```markdown\n#work #中文\n```\n",
+            "`#work #中文`\n",
+            "<!-- jwm-tags: malformed tag -->\n",
+        ] {
+            for tail in ["", "17", "99", "Kİ ΟΣ", "::::"] {
+                let text = format!("{metadata}{padding}{tail}");
+                for query in [
+                    "tag:work 17",
+                    "tag:中文 99",
+                    "tag:work tag:中文 17",
+                    "tag:work 99",
+                    "tag:work :",
+                    "tag:work",
+                    "tag:work k",
+                    "tag:work ος",
+                    "tag:work İ",
+                    "tag:work ::::",
+                    "tag:missing 17",
+                    "tag: 17",
+                    "17",
+                    "",
+                ] {
+                    TAG_LITERAL_FIRST.set(false);
+                    let expected = matches_query(&text, query);
+                    TAG_LITERAL_FIRST.set(true);
+                    assert_eq!(
+                        matches_query(&text, query),
+                        expected,
+                        "{query} {metadata} {tail}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_tag_literal_gate_preserves_sorted_rows_and_versions() {
+        let fixture = Fixture::new("tag-literal-indexed");
+        let body = "Ordinary 中文 paragraph. `#hidden` and repeated words.\n".repeat(80);
+        for (index, metadata, tail) in [
+            (0, "<!-- jwm-tags: work -->", "17"),
+            (1, "<!-- jwm-tags: work -->", ""),
+            (2, "#other", "17"),
+            (3, "```markdown\n#work\n```", "17"),
+            (4, "#work", "17"),
+        ] {
+            fs::write(
+                fixture.root().join(format!("{index}.md")),
+                format!("Title\n{metadata}\n{body}{tail}"),
+            )
+            .unwrap();
+        }
+        assert!(fixture.scan("").index_error.is_none());
+        let db = Connection::open(cache_path(&fixture.root(), &fixture.cache())).unwrap();
+        db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+        drop(db);
+        for (query, count) in [
+            ("tag:work 17", 2),
+            ("tag:work 99", 0),
+            ("tag:work .", 3),
+            ("tag:hidden 17", 0),
+            ("tag:work", 3),
+        ] {
+            TAG_LITERAL_FIRST.set(false);
+            let before = fixture.scan(query);
+            TAG_LITERAL_FIRST.set(true);
+            let after = fixture.scan(query);
+            assert!(before.index_error.is_none() && after.index_error.is_none());
+            assert_eq!(before.rows.len(), count);
+            assert_eq!(after.rows, before.rows);
+            assert_eq!(after.versions, before.versions);
+            assert_eq!(after.metrics.reused, 5);
+            assert_eq!(after.metrics.read_files, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "paired actual indexed scan benchmark; no GUI timing"]
+    fn benchmark_tag_literal_first() {
+        let fixture = Fixture::new("tag-literal-first");
+        let root = fixture.root();
+        let body = "Ordinary 中文 paragraph. `#hidden` and repeated words.\n".repeat(900);
+        for i in 0..512 {
+            let tail = if i % 32 == 0 { "17" } else { "" };
+            fs::write(
+                root.join(format!("{i:04}.md")),
+                format!("Title\n<!-- jwm-tags: work -->\n{body}{tail}"),
+            )
+            .unwrap();
+        }
+        let warm = fixture.scan("");
+        assert!(warm.index_error.is_none());
+        assert_eq!(warm.rows.len(), 512);
+        let db = Connection::open(cache_path(&root, &fixture.cache())).unwrap();
+        db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+        drop(db);
+        for (query, count) in [
+            ("tag:work 99", 0),
+            ("tag:work 17", 16),
+            ("tag:work .", 512),
+            ("tag:missing .", 0),
+            ("tag:work", 512),
+        ] {
+            TAG_LITERAL_FIRST.set(false);
+            let reference = fixture.scan(query);
+            assert_eq!(reference.rows.len(), count);
+            let run = |candidate| {
+                TAG_LITERAL_FIRST.set(candidate);
+                let result = fixture.scan(query);
+                assert!(result.index_error.is_none());
+                assert_eq!(result.rows, reference.rows);
+                assert_eq!(result.versions, reference.versions);
+                assert_eq!(result.metrics.reused, 512);
+                assert_eq!(result.metrics.read_files, 0);
+                result.metrics.elapsed_ms
+            };
+            for pair in 0..16 {
+                let control = pair % 4 >= 2;
+                let (old, new) = if pair % 2 == 0 {
+                    (run(false), run(!control))
+                } else {
+                    let new = run(!control);
+                    (run(false), new)
+                };
+                println!("TAG_LITERAL_PAIR,{query},{pair},{control},{old:.6},{new:.6}");
+            }
+        }
+        TAG_LITERAL_FIRST.set(true);
     }
 
     #[test]
