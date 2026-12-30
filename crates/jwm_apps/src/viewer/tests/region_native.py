@@ -15,6 +15,7 @@ import hashlib
 from pathlib import Path
 from PIL import Image
 from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame, refusal_oracle
+from region_zoom_failure import archive_zoom_failure
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
@@ -315,7 +316,27 @@ with tempfile.TemporaryDirectory(
             assert rectangle(candidate) == right, "candidate moved during 1:1 capture"
         else:
             keys("1")
-        wait(lambda: exact(candidate, 8000, 6000, phase=phase), "candidate exact distinct 1:1 patch")
+        last_tested = None
+        last_capture_ns = None
+
+        def candidate_exact():
+            nonlocal last_tested, last_capture_ns
+            last_tested = shot(candidate)
+            last_capture_ns = time.monotonic_ns()
+            return exact_in_frame(last_tested, 8000, 6000, phase=phase)
+
+        try:
+            wait(candidate_exact, "candidate exact distinct 1:1 patch")
+        except AssertionError:
+            try:
+                archive_zoom_failure(
+                    a.evidence, last_tested, last_capture_ns, reference, candidate,
+                    primary.pid, primary.poll(), (8000, 6000), phase, env,
+                )
+            except Exception as error:
+                # A failed diagnostic must never replace the original gate.
+                print(f"candidate zoom evidence failed: {type(error).__name__}", file=log)
+            raise
         assert exact(reference, 8000, 6000) and not exact(candidate, 8000, 6000)
         shot(reference, "reference-before")
         shot(candidate, "candidate-before")
