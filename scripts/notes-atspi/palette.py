@@ -38,6 +38,18 @@ def photo_fixture(path, container, model="Fixture Camera", color=(226, 20, 25)):
     return len(profile)
 
 
+
+def empty_photo_result(root, paths, roles):
+    """Require one fresh complete empty dialog with no known result controls."""
+    requested = {path.name: {roles.PUSH_BUTTON} for path in paths}
+    requested['搜索图片'] = {roles.DIALOG}
+    nodes = probe.named_many(root, requested, fresh=True)
+    dialog = nodes.pop('搜索图片', None)
+    if dialog is not None and not nodes and dialog.get_description() == '0 项匹配 · 已检查 4/4':
+        return dialog
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
@@ -329,6 +341,59 @@ def main():
                 assert probe.activate(row)
                 required(lambda: current_image(1), 'selected-photo-pixels-missing')
 
+                # Exercise a completed populated generation, then a settled
+                # incomplete field, then recovery in the same search input.
+                begin_search('name:first')
+                first = required(lambda: result_posted(initial.name),
+                                 'empty-field-start-image-missed')
+                assert probe.activate(first)
+                required(lambda: current_image(0), 'empty-field-start-pixels-missing')
+                editor = begin_search('name:other')
+                required(lambda: result_posted(other.name), 'empty-field-populated-result-missed')
+                assert editor.get_component_iface().grab_focus()
+                send(wid, 'key', 'ctrl+a')
+                send(wid, 'type', '--clearmodifiers', 'camera:')
+
+                def complete_empty():
+                    try:
+                        return empty_photo_result(application(child.pid), preserved, roles)
+                    except probe.TreeTransition:
+                        return None
+                    except GLib.Error as error:
+                        if probe.retired_atspi_node(error):
+                            return None
+                        raise
+
+                required(complete_empty, 'empty-field-did-not-publish-complete-empty-result')
+                # Read back the exact input with the real editor Copy action
+                # on this isolated X11 clipboard. A seeded sentinel prevents
+                # a previous clipboard value from satisfying the witness.
+                subprocess.run(['xclip', '-selection', 'clipboard', '-i'],
+                               input=b'picture-search-empty-field-sentinel',
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env=env, timeout=3, check=True)
+                send(wid, 'key', 'ctrl+a')
+                send(wid, 'key', 'ctrl+c')
+
+                def copied_empty_field():
+                    result = subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
+                                            capture_output=True, env=env, timeout=3)
+                    return result.returncode == 0 and result.stdout == b'camera:'
+
+                required(copied_empty_field, 'empty-field-exact-query-not-copied')
+                send(wid, 'key', 'End')
+                send(wid, 'key', 'Return')
+                required(complete_empty, 'empty-field-return-activated-a-stale-row')
+                capture(wid, 'viewer-search-empty-field.png')
+
+                send(wid, 'type', '--clearmodifiers', 'orchid')
+                recovered = required(lambda: result_posted(choice.name),
+                                     'empty-field-recovery-query-missed')
+                assert not any(find(child.pid, path.name, row_roles)
+                               for path in (initial, other, unknown))
+                assert probe.activate(recovered)
+                required(lambda: current_image(1), 'empty-field-recovery-pixels-missing')
+
                 begin_search('camera:orchid')
                 send(wid, 'key', 'ctrl+a')
                 send(wid, 'type', '--clearmodifiers', 'name:first')
@@ -354,6 +419,9 @@ def main():
                 capture(wid, 'viewer-search-replacement-refused.png')
                 search_witness = {'scope': 4, 'combined_metadata_query': True,
                                   'opened_expected_pixels': True, 'latest_query_only': True,
+                                  'empty_field_complete': True, 'empty_field_query_copied': True,
+                                  'empty_field_return_no_stale_action': True,
+                                  'empty_field_recovery_pixels': True,
                                   'cancel_preserved_pixels': True, 'replacement_refused': True,
                                   'pinned_worker_after_executable_replacement': True}
                 child.terminate()
