@@ -799,6 +799,7 @@ impl Session {
                 path: path.into(),
                 bearer: None,
                 frame_id: None,
+                catalog: None,
                 save_data: false,
                 detail: false,
                 check_layout: sub.check_layout,

@@ -12,6 +12,8 @@ pub(super) struct Request {
     pub(super) bearer: Option<String>,
     // Last JPEG actually decoded by this phone. Zero requests a full image.
     pub(super) frame_id: Option<u32>,
+    // Last terminal directory applied by this browser. Zero requests a snapshot.
+    pub(super) catalog: Option<u32>,
     pub(super) save_data: bool,
     pub(super) detail: bool,
     pub(super) check_layout: bool,
@@ -231,6 +233,23 @@ fn parse_request(
         }
         _ => return Err(400),
     };
+    let catalog = match header("X-JTerm-Catalog") {
+        None => None,
+        Some(bytes)
+            if terminal
+                && path == "/list"
+                && (1..=10).contains(&bytes.len())
+                && bytes.iter().all(u8::is_ascii_digit) =>
+        {
+            Some(
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or(400u16)?,
+            )
+        }
+        _ => return Err(400),
+    };
     let frame_id = match header("X-JWM-Frame") {
         None => None,
         Some(bytes)
@@ -296,6 +315,7 @@ fn parse_request(
         path: path.into(),
         bearer,
         frame_id,
+        catalog,
         save_data,
         detail,
         check_layout,

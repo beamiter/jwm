@@ -26,14 +26,16 @@
     $(id).textContent = message;
     $(id).hidden = !message;
   }
-  let toastTimer;
-  function toast(message) {
+  let toastTimer, draftToast = false;
+  function toast(message, forDraft = false) {
     clearTimeout(toastTimer);
+    draftToast = forDraft;
     showMessage("toast", message);
-    toastTimer = setTimeout(() => showMessage("toast", ""), 2800);
+    toastTimer = setTimeout(clearToast, 2800);
   }
   function clearToast() {
     clearTimeout(toastTimer);
+    draftToast = false;
     showMessage("toast", "");
   }
   const sheet = $("sheet");
@@ -68,6 +70,9 @@
   async function post(path, body, auth, signal) {
     const headers = { "Content-Type": "application/json" };
     if (auth) headers.Authorization = "Bearer " + auth.token;
+    if (path === "/list" && auth?.catalog) {
+      headers["X-JTerm-Catalog"] = Number.isSafeInteger(dirCache) ? String(dirCache) : "0";
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8500);
     const cancel = () => controller.abort();
@@ -367,7 +372,9 @@
       const data = await post("/list", undefined, owner);
       if (epoch !== dirEpoch || owner !== session) return;
       showMessage("list-error", "");
-      const version = JSON.stringify(data.machines);
+      if (data === null) return; // The gateway confirmed the same catalog.
+      const version = owner.catalog && Number.isSafeInteger(data.revision)
+        ? data.revision : JSON.stringify(data.machines);
       if (version !== dirCache) {
         dirCache = version;
         machines = data.machines;
@@ -435,16 +442,15 @@
     $("wrap").setAttribute("aria-pressed", String(wrap));
     $("wrap").textContent = wrap ? "自动换行" : "原始排版";
     if (wrap) screen.scrollLeft = 0;
-    if (follow) scrollEnd();
   }
   function scrollEnd() {
     follow = true;
     // Keep an editor's actual insertion point in view on a narrow phone.
     // Never resize the desktop PTY, and respect deliberate manual scrolling.
-    const cursor = screen.querySelector(".cursor");
-    const area = screen.getBoundingClientRect();
-    const cell = cursor?.getBoundingClientRect();
-    if (cell && target?.frame?.alternate) {
+    const alternate = target?.frame?.alternate;
+    const cell = alternate || !wrap ? screen.querySelector(".cursor")?.getBoundingClientRect() : null;
+    const area = cell && screen.getBoundingClientRect();
+    if (cell && alternate) {
       if (cell.top < area.top + 6) screen.scrollTop -= area.top + 12 - cell.top;
       else if (cell.bottom > area.bottom - 6) screen.scrollTop += cell.bottom + 12 - area.bottom;
     } else {
@@ -466,13 +472,53 @@
       screen.scrollHeight - screen.clientHeight - screen.scrollTop < 28);
     $("bottom").hidden = follow;
   }, {passive: true});
-  $("wrap").onclick = () => { wrap = !wrap; updateWrap(); };
+  $("wrap").onclick = () => { wrap = !wrap; updateWrap(); if (follow) scrollEnd(); };
   // Delta references reuse immutable row arrays, including after a scroll.
   // Weak keys let the previous view and its text go on reset.
   const signatures = new WeakMap();
   function signature(row) {
     if (!signatures.has(row)) signatures.set(row, JSON.stringify(row));
     return signatures.get(row);
+  }
+  function syncRows(box, rows) {
+    const next = rows.map(signature);
+    let start = 0, end = next.length, oldEnd = previousRows.length;
+    while (start < end && next[start] === previousRows[start]) start++;
+    while (start < end && start < oldEnd && next[end-1] === previousRows[oldEnd-1]) {
+      end--;
+      oldEnd--;
+    }
+    if (start === end && start === oldEnd) return;
+    // Typing usually only changes the prompt. Replace it in one mutation.
+    if (end === oldEnd && end === start + 1) {
+      box.children[start].replaceWith(lineNode(rows[start]));
+      previousRows = next;
+      return;
+    }
+    // A scrolling log changes the cursor row as well as the lines at each
+    // edge. Consume matching nodes in order, once per occurrence, even if
+    // the gateway used the same row reference for several identical lines.
+    const pool = new Map();
+    for (let i = oldEnd - 1; i >= start; i--) {
+      const key = previousRows[i];
+      if (!pool.has(key)) pool.set(key, []);
+      pool.get(key).push(box.children[i]);
+    }
+    const lines = [];
+    for (let i = start; i < end; i++) {
+      lines.push(pool.get(next[i])?.pop() || lineNode(rows[i]));
+    }
+    for (const group of pool.values()) for (const unused of group) unused.remove();
+    // Removing expired rows first leaves the usual scrolling run in place.
+    let at = box.children[start] || null;
+    if (!at) box.append(...lines);
+    else {
+      for (const line of lines) {
+        if (line === at) at = at.nextSibling;
+        else box.insertBefore(line, at);
+      }
+    }
+    previousRows = next;
   }
   function render(frame) {
     const box = $("rows");
@@ -481,28 +527,22 @@
       // Ignore unused rows below the prompt on a tall desktop terminal.
       while (rows.length && !rows[rows.length-1].length) rows.pop();
     }
-    const next = rows.map(signature);
-    // Reuse the DOM for a run of lines that moved up together.
-    if (next.length && next[0] !== previousRows[0]) {
-      const offset = previousRows.indexOf(next[0], 1);
-      if (offset > 0 && previousRows.length - offset >= 3 &&
-          previousRows.slice(offset).every((line, i) => line === next[i])) {
-        previousRows.splice(0, offset);
-        for (let i = 0; i < offset; i++) box.firstChild.remove();
-      }
+    // Preserve the passage being read when new output shifts it up. A
+    // full-screen editor tracks screen coordinates instead of log lines.
+    let anchor, top;
+    if (!follow && !frame.alternate) {
+      const area = screen.getBoundingClientRect();
+      anchor = document.elementFromPoint(area.left + area.width / 2, area.top + area.height / 2)
+        ?.closest("#rows > div");
+      top = anchor?.getBoundingClientRect().top;
     }
-    while (box.children.length > rows.length) box.lastChild.remove();
-    for (let i = 0; i < rows.length; i++) {
-      if (next[i] === previousRows[i]) continue;
-      const old = box.children[i], line = lineNode(rows[i]);
-      if (old) old.replaceWith(line);
-      else box.append(line);
-    }
-    previousRows = next;
-    $("dimensions").textContent = frame.cols + " × " + (frame.rows.length - frame.history) +
+    syncRows(box, rows);
+    const dimensions = frame.cols + " × " + (frame.rows.length - frame.history) +
       (frame.alternate ? " · TUI" : "");
+    if ($("dimensions").textContent !== dimensions) $("dimensions").textContent = dimensions;
     $("clip").hidden = !frame.clipped;
     if (follow) scrollEnd();
+    else if (anchor?.isConnected) screen.scrollTop += anchor.getBoundingClientRect().top - top;
   }
   // Freeze the bounded, already-redacted screen. Only decorate the active
   // hit, even if a single character matches every cell in the frame.
@@ -756,7 +796,7 @@
   }
   async function poll(t) {
     if (!t || target !== t || t.abort || !session || document.hidden || t.lost) return;
-    const owner = session, controller = new AbortController();
+    const owner = session, controller = new AbortController(), receipt = t.receipt;
     t.abort = controller;
     const current = () => t === target && t.abort === controller && owner === session;
     let delay = 260;
@@ -805,6 +845,18 @@
         t.unchanged++;
         delay = Math.min(t.armed ? 600 : 1400, 300 + 70 * t.unchanged);
       } else throw new Error();
+      // If input was acknowledged during this read, its echo may still be
+      // missing. Take the same short follow-up as an idle reader would.
+      if (t.armed && t.receipt && t.receipt !== receipt) {
+        t.unchanged = 0;
+        delay = 30;
+      } else if (t.receipt) {
+        // Admission can precede the PTY flush. Give an unchanged first
+        // read one more chance, then resume normal backoff even for keys
+        // which deliberately produce no output. Never resend the input.
+        if (t.armed && data.status === "unchanged") delay = 65;
+        t.receipt = 0;
+      }
       t.ready = true;
       t.failures = 0;
       t.seen = performance.now();
@@ -884,6 +936,7 @@
       const result = await post("/input", packet, owner);
       if (target !== t || owner !== session || view !== t.view) return;
       if (result.status === "accepted") {
+        t.receipt = packet.seq;
         t.unchanged = 0;
         scrollEnd();
         return;
@@ -964,6 +1017,7 @@
   const controlChars = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
   const encoder = new TextEncoder();
   function updateBytes() {
+    if (draftToast) clearToast();
     const count = $("byte-count");
     const bytes = encoder.encode(field.value).length;
     const max = session?.max_input || 0;
@@ -977,7 +1031,7 @@
   field.addEventListener("paste", (event) => {
     if (controlChars.test(event.clipboardData?.getData("text") || "")) {
       event.preventDefault();
-      toast("请分行输入，不支持粘贴换行或控制符");
+      toast("请分行输入，不支持粘贴换行或控制符", true);
     }
   });
   field.addEventListener("keydown", (event) => {
@@ -991,12 +1045,12 @@
     const text = field.value;
     if (!text) {
       if (appendEnter) send({kind:"key", key:"enter"});
-      else toast("请输入文本");
+      else toast("请输入文本", true);
       return;
     }
     const bytes = encoder.encode(text).length;
-    if (bytes > session.max_input) return toast("共 " + bytes + " 字节，单次上限 " + session.max_input + " 字节");
-    if (controlChars.test(text)) return toast("请移除换行或控制符");
+    if (bytes > session.max_input) return toast("共 " + bytes + " 字节，单次上限 " + session.max_input + " 字节", true);
+    if (controlChars.test(text)) return toast("请移除换行或控制符", true);
     send({kind:"text", text, submit:appendEnter});
   };
 
@@ -1071,13 +1125,19 @@
       history.replaceState(null, "", location.pathname);
     }
   });
+  function followResize() {
+    if (follow && target && $("find-bar").hidden) scrollEnd();
+  }
+  // The input bar can also change height without a window resize. Follow
+  // the actual screen after layout, not every visual-viewport scroll event.
+  if (window.ResizeObserver) new ResizeObserver(followResize).observe(screen);
   function viewport() {
     const area = window.visualViewport;
     if (area && Math.abs(area.scale - 1) < .02) {
       document.documentElement.style.setProperty("--vh", Math.round(area.height) + "px");
       document.documentElement.style.setProperty("--offset", Math.round(area.offsetTop) + "px");
     }
-    if (follow && target && $("find-bar").hidden) scrollEnd();
+    if (!window.ResizeObserver) followResize();
   }
   window.visualViewport?.addEventListener("resize", viewport);
   window.visualViewport?.addEventListener("scroll", viewport);

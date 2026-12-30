@@ -33,7 +33,9 @@ struct Call {
 #[derive(Default)]
 struct State {
     owners: BTreeMap<u64, Owner>,
-    next: u64,
+    // Changed on registration, retirement or any published pane difference.
+    // A heartbeat with an identical catalog must not wake the phone UI.
+    revision: u64,
 }
 
 struct Owner {
@@ -93,11 +95,22 @@ struct Lease<'a> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        self.directory.state.lock().unwrap().owners.remove(&self.id);
+        let mut state = self.directory.state.lock().unwrap();
+        state.owners.remove(&self.id);
+        state.revision += 1;
     }
 }
 
 impl Lease<'_> {
+    fn publish(&self, panes: Vec<Pane>) {
+        let mut state = self.directory.state.lock().unwrap();
+        let owner = state.owners.get_mut(&self.id).unwrap();
+        if owner.panes != panes {
+            owner.panes = panes;
+            state.revision += 1;
+        }
+    }
+
     fn dispatch(
         &self,
         call: Call,
@@ -136,12 +149,22 @@ impl Directory {
     }
 
     pub fn catalog(&self) -> (bool, Vec<Pane>) {
+        let (_, online, panes) = self.snapshot();
+        (online, panes)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.state.lock().unwrap().revision
+    }
+
+    pub fn snapshot(&self) -> (u64, bool, Vec<Pane>) {
         let state = self.state.lock().unwrap();
+        let revision = state.revision;
         let online = !self.remote || !state.owners.is_empty();
         let mut panes = state.panes();
         drop(state);
         panes.sort_by_key(|pane| (pane.app, pane.pid, pane.number));
-        (online, panes)
+        (revision, online, panes)
     }
 
     pub fn owner(&self, pane: &str) -> Option<u64> {
@@ -221,8 +244,8 @@ impl Directory {
 
     fn register(&self, channel: mpsc::SyncSender<Call>, panes: Vec<Pane>) -> Lease<'_> {
         let mut state = self.state.lock().unwrap();
-        state.next += 1;
-        let id = state.next;
+        state.revision += 1;
+        let id = state.revision;
         state.owners.insert(id, Owner { panes, channel });
         Lease {
             id,
@@ -268,13 +291,7 @@ impl Directory {
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next {
                 let panes = check(exchange(&Request::List, Instant::now() + timeout)?)?;
-                self.state
-                    .lock()
-                    .unwrap()
-                    .owners
-                    .get_mut(&lease.id)
-                    .unwrap()
-                    .panes = panes;
+                lease.publish(panes);
                 next = Instant::now() + REFRESH;
             }
             match receive.recv_timeout(Duration::from_millis(150)) {
@@ -575,6 +592,60 @@ mod tests {
     }
 
     #[test]
+    fn conditional_catalog_tracks_owner_changes_without_caching_permissions() {
+        let dir = Directory::new(true, true);
+        let (send, _rx) = mpsc::sync_channel(1);
+        let lease = dir.register(send.clone(), vec![pane(true)]);
+        let (mut g, token) = gateway(&dir, true);
+        let poll = |g: &mut Gateway, token: &str, revision: u32| {
+            let data = format!(
+                "POST /list HTTP/1.1\r\nHost: phone\r\nOrigin: https://phone\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-JTerm-Catalog: {revision}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let request = read_terminal_request(&mut data.as_bytes(), "phone").unwrap();
+            match g.handle(request) {
+                session::Reply::Status(code) => (code, Value::Null),
+                session::Reply::Json(data) => (200, serde_json::from_slice(&data).unwrap()),
+                _ => panic!("unexpected reply"),
+            }
+        };
+        let (code, snapshot) = poll(&mut g, &token, 0);
+        assert_eq!(code, 200);
+        assert_eq!(snapshot["revision"], 1);
+        assert_eq!(snapshot["machines"][0]["panes"][0]["writable"], true);
+        assert_eq!(poll(&mut g, "wrong", 1).0, 401);
+        lease.publish(vec![pane(true)]);
+        assert_eq!(poll(&mut g, &token, 1).0, 204);
+        // A mismatching revision, a cold client or an older phone needs all rows.
+        assert_eq!(poll(&mut g, &token, 2).1, snapshot);
+        assert_eq!(poll(&mut g, &token, 0).1, snapshot);
+        let (code, legacy) = post(&mut g, &token, "list", Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(legacy["machines"], snapshot["machines"]);
+        assert!(legacy.get("revision").is_none());
+
+        lease.publish(vec![pane(false)]);
+        let (_, locked) = poll(&mut g, &token, 1);
+        assert_eq!(locked["revision"], 2);
+        assert_eq!(locked["machines"][1]["panes"][0]["writable"], false);
+        let mut updated = pane(false);
+        updated.label = "重命名".into();
+        lease.publish(vec![updated.clone()]);
+        assert_eq!(poll(&mut g, &token, 2).1["revision"], 3);
+        let duplicate = dir.register(send.clone(), vec![updated.clone()]);
+        let (_, ambiguous) = poll(&mut g, &token, 3);
+        assert_eq!(ambiguous["machines"][0]["panes"], json!([]));
+        drop(duplicate);
+        assert_eq!(poll(&mut g, &token, 4).1["revision"], 5);
+        drop(lease);
+        assert_eq!(poll(&mut g, &token, 5).1["machines"][0]["online"], false);
+        let _replacement = dir.register(send, vec![updated]);
+        assert_eq!(poll(&mut g, &token, 6).1["revision"], 7);
+        assert_eq!(poll(&mut g, &token, 7).0, 204);
+        assert_eq!(post(&mut g, &token, "disconnect", Value::Null).0, 204);
+        assert_eq!(poll(&mut g, &token, 7).0, 401);
+    }
+
+    #[test]
     fn only_a_fresh_matching_frame_can_admit_each_sequence_once() {
         let dir = Directory::new(true, false);
         let count = Arc::new(AtomicUsize::new(0));
@@ -760,13 +831,7 @@ mod tests {
         let duplicate = dir.register(send, vec![pane(true)]);
         assert!(matches!(dispatch(future), Reply::Gone));
         drop(duplicate);
-        dir.state
-            .lock()
-            .unwrap()
-            .owners
-            .get_mut(&lease.id)
-            .unwrap()
-            .panes = vec![pane(false)];
+        lease.publish(vec![pane(false)]);
         assert!(matches!(dispatch(future), Reply::ReadOnly));
     }
 

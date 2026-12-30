@@ -39,6 +39,27 @@ struct Write {
     input: wire::Input,
 }
 
+#[derive(Serialize)]
+struct Machine<'a> {
+    id: &'a str,
+    online: bool,
+    panes: Vec<wire::Pane>,
+}
+
+#[derive(Serialize)]
+struct Catalog<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u32>,
+    machines: Vec<Machine<'a>>,
+}
+
+#[derive(Default)]
+struct CatalogCursor {
+    revision: u32,
+    // Gateway machines have a fixed order for the life of a grant.
+    stamps: Vec<u64>,
+}
+
 struct View {
     id: u32,
     machine: String,
@@ -136,6 +157,7 @@ pub(in crate::phone) struct Gateway {
     device: Option<device::Device>,
     checked: Instant,
     machines: BTreeMap<String, Arc<Directory>>,
+    catalog: CatalogCursor,
     allow_input: bool,
     view: Option<View>,
     last_seq: u32,
@@ -169,6 +191,7 @@ impl Gateway {
             device,
             checked,
             machines,
+            catalog: CatalogCursor::default(),
             allow_input,
             view: None,
             last_seq: 0,
@@ -181,6 +204,7 @@ impl Gateway {
 
     fn disconnect(&mut self) {
         self.view = None;
+        self.catalog = CatalogCursor::default();
         self.last_seq = 0;
         self.grant = if self.trusted() {
             Grant::Standby
@@ -260,12 +284,13 @@ impl Gateway {
                     }
                 };
                 self.view = None;
+                self.catalog = CatalogCursor::default();
                 self.last_seq = 0;
                 eprintln!("JTerm • phone connected");
                 return json(
                     json!({"token":token, "remembered":self.trusted(), "control":self.allow_input,
                         "lifetime": SESSION_LIMIT.as_secs(), "idle": IDLE.as_secs(),
-                        "delta":true, "max_input":wire::MAX_INPUT_TEXT}),
+                        "delta":true, "catalog":true, "max_input":wire::MAX_INPUT_TEXT}),
                 );
             }
             _ => (),
@@ -279,24 +304,51 @@ impl Gateway {
                 eprintln!("JTerm • phone disconnected");
                 Ok(Reply::Status(204))
             }
-            "/list" => {
-                let machines = self
-                    .machines
-                    .iter()
-                    .map(|(id, machine)| {
-                        let (online, mut panes) = machine.catalog();
-                        for pane in &mut panes {
-                            pane.writable &= self.allow_input;
-                        }
-                        json!({"id":id, "online":online, "panes":panes})
-                    })
-                    .collect::<Vec<_>>();
-                json(json!({"machines":machines}))
-            }
+            "/list" => self.list(request.catalog),
             "/frame" => self.frame(parse(&request.body)?),
             "/input" => self.input(parse(&request.body)?, now),
             _ => Err(404),
         }
+    }
+
+    fn list(&mut self, known: Option<u32>) -> Result<Reply, u16> {
+        // Never use these stamps to authorize an operation. Each read and
+        // write still checks the current lease, independent of this cache.
+        let cursor = &mut self.catalog;
+        if known == Some(cursor.revision)
+            && cursor.revision != 0
+            && cursor
+                .stamps
+                .iter()
+                .copied()
+                .eq(self.machines.values().map(|m| m.revision()))
+        {
+            return Ok(Reply::Status(204));
+        }
+
+        let mut machines = Vec::with_capacity(self.machines.len());
+        let mut stamps = Vec::with_capacity(self.machines.len());
+        for (id, machine) in &self.machines {
+            // The revision must describe exactly the snapshot being sent.
+            let (stamp, online, mut panes) = machine.snapshot();
+            stamps.push(stamp);
+            if !self.allow_input {
+                for pane in &mut panes {
+                    pane.writable = false;
+                }
+            }
+            machines.push(Machine { id, online, panes });
+        }
+        let revision = if known.is_some() {
+            if cursor.revision == 0 || cursor.stamps != stamps {
+                cursor.revision = cursor.revision.checked_add(1).ok_or(503u16)?;
+                cursor.stamps = stamps;
+            }
+            Some(cursor.revision)
+        } else {
+            None
+        };
+        json(Catalog { revision, machines })
     }
 
     fn frame(&mut self, read: Read) -> Result<Reply, u16> {

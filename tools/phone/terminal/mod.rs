@@ -512,6 +512,24 @@ mod tests {
     }
 
     #[test]
+    fn catalog_validator_is_bounded_and_only_for_terminal_lists() {
+        for (path, value) in [
+            ("list", "-1"),
+            ("list", "4294967296"),
+            ("list", "00000000000"),
+            ("list", "2\r\nX-JTerm-Catalog: 1"),
+            ("disconnect", "1"),
+            ("challenge", "1"),
+        ] {
+            let data = format!(
+                "POST /{path} HTTP/1.1\r\nHost: phone\r\nOrigin: https://phone\r\nContent-Type: application/json\r\nX-JTerm-Catalog: {value}\r\n\r\n"
+            );
+            assert!(read_terminal_request(&mut data.as_bytes(), "phone").is_err());
+            assert!(read_request(&mut data.as_bytes(), "phone").is_err());
+        }
+    }
+
+    #[test]
     fn desktop_and_terminal_have_disjoint_http_contracts() {
         let packet = |path: &str, len: usize, host: &str| {
             format!(

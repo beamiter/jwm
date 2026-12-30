@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -21,7 +22,8 @@ PANES = [dict(id=f'{i:032x}', app=app, number=1, pid=100 + i, label='test',
 
 
 class Gateway:
-    def __init__(self):
+    def __init__(self, catalog):
+        self.catalog = 1 if catalog else None
         self.frames = []
         self.writes = []
         self.pending = None
@@ -30,6 +32,9 @@ class Gateway:
         self.generation = 1
         self.bad_base = False
         self.deltas = []
+        self.rows = None
+        self.hold_read = False
+        self.held = None
 
     def frame(self, read):
         self.frames.append(read)
@@ -39,7 +44,7 @@ class Gateway:
         revision = f'{self.version:016x}'
         if read['known'] == revision:
             return dict(status='unchanged')
-        rows = [
+        rows = self.rows if self.rows is not None else [
             [['关键', 2, -1, 1], ['词 <tag>', 3, -1, 0], [' history line', 4, -1, 0]],
             [[f'{pane["app"]} 关键词 v{self.version}', -1, -1, 0]],
         ]
@@ -47,7 +52,8 @@ class Gateway:
                      generation=self.generation, revision=revision, writable=pane['writable'])
         if read['known'] and read.get('delta'):
             self.deltas.append(len(self.frames))
-            rows[0] = 0
+            if self.rows is None:
+                rows[0] = 0
             base = 'f' * 16 if self.bad_base else read['known']
             return dict(status='delta', base=base, frame=frame)
         return dict(status='frame', frame=frame)
@@ -65,16 +71,36 @@ class Gateway:
             return route.fulfill(json={'temporary': True})
         if path == '/pair':
             assert req.post_data_json == {'pin': '01234567'}
-            return route.fulfill(json=dict(token='fixture', idle=90, lifetime=1800,
-                                           remembered=False, control=True, delta=True, max_input=4000))
+            grant = dict(token='fixture', idle=90, lifetime=1800,
+                         remembered=False, control=True, delta=True, max_input=4000)
+            if self.catalog:
+                grant['catalog'] = True
+            return route.fulfill(json=grant)
         assert req.headers.get('authorization') == 'Bearer fixture'
+        known = req.headers.get('x-jterm-catalog')
+        if path != '/list' or not self.catalog:
+            assert known is None
         if path == '/list':
-            return route.fulfill(json=dict(machines=[
+            assert req.post_data is None
+            if self.catalog and known == str(self.catalog):
+                return route.fulfill(status=204)
+            data = dict(machines=[
                 dict(id='home', online=True, panes=PANES[:3]),
                 dict(id='work', online=True, panes=PANES[3:]),
-            ]))
+            ])
+            if self.catalog:
+                assert known == str(self.catalog - 1)
+                data['revision'] = self.catalog
+                if self.catalog > 1:
+                    data['machines'][0]['panes'][0] = dict(PANES[0], label='refreshed')
+            return route.fulfill(json=data)
         if path == '/frame':
-            return route.fulfill(json=self.frame(req.post_data_json))
+            response = self.frame(req.post_data_json)
+            if self.hold_read:
+                self.hold_read = False
+                self.held = (route, response)
+                return
+            return route.fulfill(json=response)
         if path == '/input':
             self.writes.append(req.post_data_json)
             assert self.pending is None
@@ -85,6 +111,16 @@ class Gateway:
     def reply(self, status):
         route, self.pending = self.pending, None
         route.fulfill(json=dict(status=status))
+
+    def take_read(self, page):
+        # The request event can precede the route handler. Pump Playwright
+        # until the handler has captured the exact response to be released.
+        deadline = time.monotonic() + 5
+        while self.held is None:
+            assert time.monotonic() < deadline, "missing held frame"
+            page.wait_for_timeout(10)
+        held, self.held = self.held, None
+        return held
 
 
 def open_pane(page, app):
@@ -99,6 +135,24 @@ def arm(page):
     expect(page.locator('#controls')).to_be_hidden()
     page.get_by_role('button', name='确认启用').click()
     expect(page.locator('#text')).to_be_focused()
+
+
+def check_catalog(page, gateway):
+    # A 204 and a legacy full response with identical content must both
+    # leave the directory DOM in place. A new revision must update it.
+    first = page.locator('.session').first
+    original = first.element_handle()
+    refresh = page.locator('#refresh')
+    with page.expect_response(ORIGIN + '/list') as response:
+        refresh.click()
+    assert response.value.status == (204 if gateway.catalog else 200)
+    expect(refresh).to_have_attribute('aria-busy', 'false')
+    expect(page.locator('#list-error')).to_be_hidden()
+    assert original.evaluate('node => node.isConnected')
+    if gateway.catalog:
+        gateway.catalog += 1
+        refresh.click()
+        expect(first).to_contain_text('refreshed')
 
 
 def check_input(page, gateway):
@@ -121,7 +175,9 @@ def check_input(page, gateway):
     expect(text).to_have_attribute('aria-invalid', 'true')
     text.press('Enter')
     expect(text).to_have_value('界' * 1334)
+    expect(page.locator('#toast')).to_contain_text('4002')
     text.fill('中🙂')
+    expect(page.locator('#toast')).to_be_hidden()
     expect(page.locator('#byte-count')).to_contain_text('7')
     expect(text).to_have_attribute('aria-invalid', 'false')
     page.locator('#submit-mode').click()
@@ -204,8 +260,9 @@ def check_screen(page, gateway):
     expect(count).to_have_text(re.compile(r'1\s*/\s*1'))
     expect(rows.locator('tag')).to_have_count(0)
     # The directory continues to poll while this screen is frozen.
-    with page.expect_response(ORIGIN + '/list'):
+    with page.expect_response(ORIGIN + '/list') as response:
         query.fill('.*')
+    assert response.value.status == (204 if gateway.catalog else 200)
     expect(count).to_have_text(re.compile(r'0\s*/\s*0'))
     expect(page.locator('#find-next')).to_be_disabled()
     assert len(gateway.frames) == reads
@@ -225,9 +282,19 @@ def check_screen(page, gateway):
     expect(rows).not_to_contain_text('aether')
     arm(page)
     page.locator('#text').fill('temporary')
-    gateway.busy = True
-    expect(page.locator('#send')).to_be_disabled()
-    expect(page.locator('#text')).to_have_value('temporary')
+    # Release busy responses individually. Under load Playwright can miss
+    # the short disabled-but-armed window before the third busy reply.
+    gateway.busy = gateway.hold_read = True
+    for _ in range(2):
+        request, response = gateway.take_read(page)
+        assert response == {'status': 'busy'}
+        gateway.hold_read = True
+        request.fulfill(json=response)
+        expect(page.locator('#send')).to_be_disabled()
+        expect(page.locator('#text')).to_have_value('temporary')
+    request, response = gateway.take_read(page)
+    assert response == {'status': 'busy'}
+    request.fulfill(json=response)
     expect(page.locator('#controls')).to_be_hidden()
     expect(page.locator('#text')).to_have_value('')
     gateway.busy = False
@@ -241,20 +308,91 @@ def check_screen(page, gateway):
     assert len(gateway.writes) == 3
 
 
+def check_scroll(page, gateway):
+    def line(label, flags=0):
+        return [[label, 2, -1, flags]]
+
+    rows = page.locator('#rows')
+    gateway.rows = [line(f'row-{i}') for i in range(159)] + [line('cursor-a', 16)]
+    gateway.rows[24] = gateway.rows[41] = line('separator')
+    gateway.version += 1
+    expect(rows.locator('.cursor')).to_have_text('cursor-a')
+    rows.evaluate("""box => {
+        window.before = [...box.children];
+        box.parentNode.scrollTop = box.children[60].offsetTop;
+    }""")
+    expect(page.locator('#bottom')).to_be_visible()
+    top = rows.evaluate("box => box.children[65].getBoundingClientRect().top")
+    # Keep a fixed header, scroll one line and overwrite the previous cursor.
+    # A single reference can represent multiple independent DOM nodes.
+    gateway.rows = [0, *range(2, 159), line('completed'), line('cursor-b', 16)]
+    gateway.rows[40] = 24
+    gateway.version += 1
+    expect(rows.locator('.cursor')).to_have_text('cursor-b')
+    expect(rows.locator('div')).to_have_count(160)
+    assert rows.evaluate("""box => box.children[0] === before[0] &&
+        before.slice(2, 159).every((node, i) => node === box.children[i + 1])""")
+    assert abs(rows.evaluate("box => box.children[64].getBoundingClientRect().top") - top) < 1
+    # Shift back down and verify that the cursor stays visible even if the
+    # keyboard toolbar resizes the screen without resizing the browser.
+    gateway.rows = [0, line('inserted'), *range(1, 158), line('cursor-c', 16)]
+    gateway.version += 1
+    expect(rows.locator('.cursor')).to_have_text('cursor-c')
+    assert rows.evaluate("box => before.slice(2, 159).every((node, i) => node === box.children[i + 2])")
+    page.locator('#bottom').click()
+    arm(page)
+    page.wait_for_function("""() => document.querySelector('.cursor').getBoundingClientRect().bottom
+        <= document.getElementById('screen').getBoundingClientRect().bottom""")
+
+
+def check_echo(page, gateway):
+    # Let a pre-input, unchanged read finish after a successful input receipt.
+    gateway.hold_read = True
+    request, response = gateway.take_read(page)
+    with page.expect_request(ORIGIN + '/input'):
+        page.locator('#keys [data-key=up]').click()
+    gateway.reply('accepted')
+    expect(page.locator('#send')).to_be_enabled()
+    assert response == {'status': 'unchanged'}
+    # Measure the requested timer delay rather than host scheduling latency.
+    page.evaluate("""() => {
+        const schedule = window.setTimeout;
+        window.delays = [];
+        window.setTimeout = (fn, ms, ...args) => {
+            window.delays.push(ms);
+            return schedule(fn, ms, ...args);
+        };
+    }""")
+    # Acknowledgement during the read, a delayed PTY flush, then ordinary
+    # idle backoff. All three reads see an unchanged frame.
+    for delay in (30, 65, 440):
+        gateway.hold_read = True
+        page.evaluate('window.delays.length = 0')
+        request.fulfill(json=response)
+        request, response = gateway.take_read(page)
+        assert delay in page.evaluate('window.delays')
+        assert response == {'status': 'unchanged'}
+    request.fulfill(json=response)
+    assert len(gateway.writes) == 4
+
+
 def run(browser, width, scheme):
     page = browser.new_page(viewport=dict(width=width, height=740), color_scheme=scheme,
                             is_mobile=width < 600, has_touch=width < 600, service_workers='block')
     page.set_default_timeout(5000)
     errors = []
     page.on('pageerror', lambda exc: errors.append(str(exc)))
-    gateway = Gateway()
+    gateway = Gateway(catalog=width < 600)
     page.route('**/*', gateway.handle)
     page.goto(ORIGIN + '/connect')
     page.locator('#pin').fill('01234567')
     page.locator('#connect').click()
     expect(page.locator('.session')).to_have_count(5)
+    check_catalog(page, gateway)
     check_input(page, gateway)
     check_screen(page, gateway)
+    check_scroll(page, gateway)
+    check_echo(page, gateway)
     assert not errors, errors
     page.close()
 
