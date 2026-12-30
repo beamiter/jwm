@@ -212,6 +212,35 @@ fn upgrade_document_update_trigger(connection: &Connection) -> Result<(), String
     Ok(())
 }
 
+// The phase experiment is intentionally test-only. Ordinary Notes binaries
+// contain neither the sampling state nor the additional clock reads.
+#[cfg(test)]
+thread_local! {
+    static PROFILE_INDEXED_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ScanPhases {
+    setup: Duration,
+    reconcile: Duration,
+    query: Duration,
+    commit: Duration,
+    validation_attempts: usize,
+    validation_samples: usize,
+    validation_sample_time: Duration,
+}
+
+#[cfg(test)]
+fn phase_start(enabled: bool) -> Option<Instant> {
+    enabled.then(Instant::now)
+}
+
+#[cfg(test)]
+fn phase_elapsed(start: Option<Instant>) -> Duration {
+    start.map_or(Duration::ZERO, |instant| instant.elapsed())
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub observed: usize,
@@ -221,6 +250,8 @@ pub(super) struct Metrics {
     pub reused: usize,
     pub fts_used: bool,
     pub elapsed_ms: f64,
+    #[cfg(test)]
+    phases: Option<ScanPhases>,
 }
 
 pub(super) struct Snapshot {
@@ -676,6 +707,10 @@ fn indexed_with_update_policy(
     let opened = explicit_scope.map_or_else(|| directory(root), NotebookScope::directory)?;
     let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
     let mut snapshot = Snapshot::empty(identity);
+    #[cfg(test)]
+    if PROFILE_INDEXED_SCAN.get() {
+        snapshot.metrics.phases = Some(ScanPhases::default());
+    }
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
     let schema_version: i64 = transaction
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -753,6 +788,14 @@ fn indexed_with_update_policy(
     let mut observed = transaction
         .prepare("INSERT INTO observed VALUES(?1)")
         .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    let reconcile_started = phase_start(snapshot.metrics.phases.is_some());
+    #[cfg(test)]
+    if let Some(phases) = &mut snapshot.metrics.phases {
+        phases.setup = reconcile_started
+            .expect("enabled phase")
+            .duration_since(started);
+    }
     walk(
         root,
         &opened,
@@ -811,7 +854,23 @@ fn indexed_with_update_policy(
             )
             .map_err(|e| e.to_string())?;
     }
+    #[cfg(test)]
+    let query_started = phase_start(snapshot.metrics.phases.is_some());
+    #[cfg(test)]
+    if let Some(phases) = &mut snapshot.metrics.phases {
+        phases.reconcile = query_started
+            .expect("enabled phase")
+            .duration_since(reconcile_started.expect("enabled phase"));
+    }
     query_snapshot(&transaction, root, query, &cancelled, None, &mut snapshot)?;
+    #[cfg(test)]
+    let commit_started = phase_start(snapshot.metrics.phases.is_some());
+    #[cfg(test)]
+    if let Some(phases) = &mut snapshot.metrics.phases {
+        phases.query = commit_started
+            .expect("enabled phase")
+            .duration_since(query_started.expect("enabled phase"));
+    }
     check_root(root, identity)?;
     if let Some(scope) = explicit_scope {
         scope.verify()?;
@@ -820,6 +879,10 @@ fn indexed_with_update_policy(
         return Err("搜索已取消。".into());
     }
     transaction.commit().map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if let Some(phases) = &mut snapshot.metrics.phases {
+        phases.commit = phase_elapsed(commit_started);
+    }
     snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
     Ok(snapshot)
 }
@@ -982,6 +1045,38 @@ fn accept_snapshot_row(
     if !matches_row_body(row, query)? {
         return Ok(());
     }
+    #[cfg(not(test))]
+    {
+        validate_snapshot_row(row, root, snapshot)
+    }
+    #[cfg(test)]
+    {
+        let sample_started = snapshot.metrics.phases.as_mut().and_then(|phases| {
+            // Take the first four (all hits in the sparse fixture), then
+            // one per 32. These are samples, not a total or a subtraction
+            // oracle for the query phase.
+            let sample =
+                phases.validation_attempts < 4 || phases.validation_attempts.is_multiple_of(32);
+            phases.validation_attempts += 1;
+            phase_start(sample)
+        });
+        let result = validate_snapshot_row(row, root, snapshot);
+        if let Some(start) = sample_started {
+            let elapsed = start.elapsed();
+            let phases = snapshot.metrics.phases.as_mut().expect("enabled phase");
+            phases.validation_samples += 1;
+            phases.validation_sample_time += elapsed;
+        }
+        result
+    }
+}
+
+#[inline]
+fn validate_snapshot_row(
+    row: &rusqlite::Row<'_>,
+    root: &Path,
+    snapshot: &mut Snapshot,
+) -> Result<(), String> {
     use std::os::unix::ffi::OsStringExt;
     let path = PathBuf::from(std::ffi::OsString::from_vec(
         row.get::<_, Vec<u8>>(0).map_err(|e| e.to_string())?,
@@ -1761,6 +1856,160 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct PhaseGuard;
+
+    impl PhaseGuard {
+        fn enable() -> Self {
+            assert!(!PROFILE_INDEXED_SCAN.replace(true));
+            Self
+        }
+    }
+
+    impl Drop for PhaseGuard {
+        fn drop(&mut self) {
+            PROFILE_INDEXED_SCAN.set(false);
+        }
+    }
+
+    #[test]
+    fn indexed_phase_receipts_preserve_results_and_versions() {
+        let fixture = Fixture::new("phase-correctness");
+        let root = fixture.root();
+        for index in 0..65 {
+            let text = if index < 64 { "x" } else { "z" };
+            fs::write(
+                root.join(format!("{index:04}.md")),
+                format!(
+                    "Note
+{text}
+"
+                ),
+            )
+            .unwrap();
+        }
+        assert!(fixture.scan("").index_error.is_none());
+        for (query, expected) in [("x", 64), ("z", 1), ("q", 0)] {
+            let reference = fixture.scan(query);
+            let profiled = {
+                let _guard = PhaseGuard::enable();
+                fixture.scan(query)
+            };
+            assert!(reference.metrics.phases.is_none());
+            assert!(profiled.index_error.is_none());
+            assert_eq!(reference.rows, profiled.rows);
+            assert_eq!(reference.versions, profiled.versions);
+            assert_eq!(profiled.rows.len(), expected);
+            let phases = profiled.metrics.phases.unwrap();
+            assert_eq!(phases.validation_attempts, expected);
+            assert_eq!(
+                phases.validation_samples,
+                expected.min(4) + expected.saturating_sub(1) / 32
+            );
+            assert!(phases.validation_sample_time <= phases.query);
+        }
+        {
+            let _guard = PhaseGuard::enable();
+            assert!(
+                scan(
+                    &root,
+                    &fixture.cache(),
+                    "x",
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .is_err()
+            );
+        }
+        let after_cancel = fixture.scan("x");
+        assert!(after_cancel.metrics.phases.is_none());
+        assert_eq!(after_cancel.rows.len(), 64);
+        assert_eq!(after_cancel.metrics.reused, 65);
+    }
+
+    #[test]
+    #[ignore = "paired warm-index phase diagnostic on disposable files"]
+    fn benchmark_indexed_scan_phases() {
+        let fixture = Fixture::new("phase-benchmark");
+        let root = fixture.root();
+        // Same exact corpus for broad, sparse and no-match one-letter queries.
+        // No difference in corpus length, schema, index or file identities.
+        let body = "Note paragraph 中文
+"
+        .repeat(512);
+        for index in 0..2048 {
+            let x = if index < 2047 { 'x' } else { '-' };
+            let z = if index % 512 == 0 { 'z' } else { '-' };
+            fs::write(
+                root.join(format!("{index:04}.md")),
+                format!(
+                    "{body}{x}{z}
+"
+                ),
+            )
+            .unwrap();
+        }
+        let warm = fixture.scan("");
+        assert!(warm.index_error.is_none());
+        assert_eq!(warm.rows.len(), 2048);
+        let db = Connection::open(cache_path(&root, &fixture.cache())).unwrap();
+        db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+        drop(db);
+        for (query, count) in [("x", 2047), ("z", 4), ("q", 0)] {
+            let reference = fixture.scan(query);
+            assert!(reference.index_error.is_none());
+            assert_eq!(reference.rows.len(), count);
+            let run = |profile: bool| {
+                let _guard = profile.then(PhaseGuard::enable);
+                let result = fixture.scan(query);
+                assert!(result.index_error.is_none());
+                assert_eq!(result.rows, reference.rows);
+                assert_eq!(result.versions, reference.versions);
+                assert_eq!(result.metrics.observed, 2048);
+                assert_eq!(result.metrics.reused, 2048);
+                assert_eq!(result.metrics.read_files, 0);
+                assert!(!result.metrics.fts_used);
+                result
+            };
+            for pair in 0..16 {
+                let control = pair % 4 >= 2;
+                let (baseline, candidate) = if pair % 2 == 0 {
+                    (run(false), run(!control))
+                } else {
+                    let candidate = run(!control);
+                    (run(false), candidate)
+                };
+                let phases = candidate.metrics.phases.as_ref();
+                if let Some(phases) = phases {
+                    assert_eq!(phases.validation_attempts, count);
+                    assert_eq!(
+                        phases.validation_samples,
+                        count.min(4) + count.saturating_sub(1) / 32
+                    );
+                    assert!(phases.validation_sample_time <= phases.query);
+                } else {
+                    assert!(control);
+                }
+                let ms = |d: Duration| d.as_secs_f64() * 1000.;
+                println!(
+                    "NOTES_PHASES,{},{}",
+                    pair,
+                    serde_json::json!({
+                        "query": query, "matches": count, "control": control,
+                        "warmup": pair < 4,
+                        "baseline_ms": baseline.metrics.elapsed_ms,
+                        "candidate_ms": candidate.metrics.elapsed_ms,
+                        "phases": phases.map(|p| serde_json::json!({
+                            "setup_ms": ms(p.setup), "reconcile_ms": ms(p.reconcile),
+                            "query_ms": ms(p.query), "commit_ms": ms(p.commit),
+                            "validation_attempts": p.validation_attempts,
+                            "validation_samples": p.validation_samples,
+                            "validation_sample_ms": ms(p.validation_sample_time),
+                        })),
+                    })
+                );
+            }
         }
     }
 

@@ -1,0 +1,153 @@
+{
+  "scope": "real indexed worker in Rust test harness; not GUI; sampled validation is not aggregate validation time",
+  "queries": {
+    "x": {
+      "matches": 2047,
+      "profile_overhead_pair_delta_ms": {
+        "n": 6,
+        "p50": 1.70599,
+        "p95": 11.03258000000001
+      },
+      "unprofiled_repeat_pair_delta_ms": {
+        "n": 6,
+        "p50": 0.8256759999999943,
+        "p95": 12.310662000000008
+      },
+      "profiled_total_ms": {
+        "n": 6,
+        "p50": 74.6847785,
+        "p95": 87.728768
+      },
+      "phase_ms": {
+        "setup_ms": {
+          "n": 6,
+          "p50": 0.636621,
+          "p95": 0.772255
+        },
+        "reconcile_ms": {
+          "n": 6,
+          "p50": 18.51822,
+          "p95": 21.296267
+        },
+        "query_ms": {
+          "n": 6,
+          "p50": 52.755881,
+          "p95": 67.86096599999999
+        },
+        "commit_ms": {
+          "n": 6,
+          "p50": 0.048428,
+          "p95": 0.049655
+        }
+      },
+      "validation_samples_per_run": 67,
+      "validation_sample_ms": {
+        "n": 6,
+        "p50": 1.660879,
+        "p95": 4.537757
+      },
+      "validation_sample_mean_us": {
+        "n": 6,
+        "p50": 24.78923880597015,
+        "p95": 67.72771641791044
+      }
+    },
+    "z": {
+      "matches": 4,
+      "profile_overhead_pair_delta_ms": {
+        "n": 6,
+        "p50": 2.3788395000000016,
+        "p95": 26.958360000000013
+      },
+      "unprofiled_repeat_pair_delta_ms": {
+        "n": 6,
+        "p50": 2.4890529999999984,
+        "p95": 81.086911
+      },
+      "profiled_total_ms": {
+        "n": 6,
+        "p50": 62.4606685,
+        "p95": 98.351207
+      },
+      "phase_ms": {
+        "setup_ms": {
+          "n": 6,
+          "p50": 0.8465274999999999,
+          "p95": 3.731752
+        },
+        "reconcile_ms": {
+          "n": 6,
+          "p50": 20.128419,
+          "p95": 24.704524
+        },
+        "query_ms": {
+          "n": 6,
+          "p50": 39.8136585,
+          "p95": 76.71338499999999
+        },
+        "commit_ms": {
+          "n": 6,
+          "p50": 0.0457445,
+          "p95": 0.047712
+        }
+      },
+      "validation_samples_per_run": 4,
+      "validation_sample_ms": {
+        "n": 6,
+        "p50": 0.196612,
+        "p95": 0.512463
+      },
+      "validation_sample_mean_us": {
+        "n": 6,
+        "p50": 49.153000000000006,
+        "p95": 128.11575
+      }
+    },
+    "q": {
+      "matches": 0,
+      "profile_overhead_pair_delta_ms": {
+        "n": 6,
+        "p50": 6.868199999999998,
+        "p95": 87.39241499999999
+      },
+      "unprofiled_repeat_pair_delta_ms": {
+        "n": 6,
+        "p50": -12.993580999999995,
+        "p95": 68.12678399999999
+      },
+      "profiled_total_ms": {
+        "n": 6,
+        "p50": 63.809579500000005,
+        "p95": 155.210132
+      },
+      "phase_ms": {
+        "setup_ms": {
+          "n": 6,
+          "p50": 0.684553,
+          "p95": 0.9677
+        },
+        "reconcile_ms": {
+          "n": 6,
+          "p50": 22.997518,
+          "p95": 24.57194
+        },
+        "query_ms": {
+          "n": 6,
+          "p50": 39.730903999999995,
+          "p95": 128.36996100000002
+        },
+        "commit_ms": {
+          "n": 6,
+          "p50": 0.0667005,
+          "p95": 0.669661
+        }
+      },
+      "validation_samples_per_run": 0,
+      "validation_sample_ms": {
+        "n": 6,
+        "p50": 0.0,
+        "p95": 0.0
+      }
+    }
+  }
+}
