@@ -13,6 +13,7 @@ pub(super) enum Metric {
     Height,
     Lines,
     Chars,
+    Words,
 }
 
 impl Metric {
@@ -24,6 +25,7 @@ impl Metric {
             "height" | "高度" => Some(Self::Height),
             "lines" | "行数" => Some(Self::Lines),
             "chars" | "字符数" => Some(Self::Chars),
+            "words" | "词数" => Some(Self::Words),
             _ => None,
         }
     }
@@ -37,6 +39,7 @@ impl Metric {
             (Self::Height, ClipboardEntry::Png { height, .. }) => height.map(|h| h as usize),
             (Self::Lines, ClipboardEntry::Text { text, .. }) => Some(copy.search.line_count(text)),
             (Self::Chars, ClipboardEntry::Text { text, .. }) => Some(copy.search.char_count(text)),
+            (Self::Words, ClipboardEntry::Text { text, .. }) => Some(copy.search.word_count(text)),
             _ => None,
         }
     }

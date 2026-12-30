@@ -354,6 +354,23 @@ mv "$HOME/args.tmp" "$HOME/args"
         wait(lambda: not panel() and selection_owned(expected), f"single JSON {chord}")
         previous = expected
 
+    # The newer entry has the same prefix but only one word. Check the
+    # Unicode whitespace in the actual selection, including the full-width space.
+    phrase = "WordProbe\t  上海桌面\u3000review"
+    for entry in (phrase, "WordProbe"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": entry})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "word count filter")
+    type_text("WordProbe -words:1-")
+    before = copies()
+    key("Delete")
+    key("Return")
+    assert panel() == "clipboard_picker" and selection_owned(previous) and copies() == before
+    type_text("2 words:3..4")
+    key("Return")
+    wait(lambda: not panel() and selection_owned(phrase), "copy by word count")
+    previous = phrase
+
     # Read the selection byte for byte, including CRLF and the absence
     # of a trailing newline when the last duplicate is removed.
     for raw, expected in [

@@ -1352,6 +1352,7 @@ struct SearchFacts {
     link: OnceLock<Option<link::Link>>,
     lines: OnceLock<usize>,
     chars: OnceLock<usize>,
+    words: OnceLock<usize>,
     ascii: OnceLock<bool>,
     already_lower: OnceLock<bool>,
     composed_prefix: OnceLock<usize>,
@@ -1364,6 +1365,12 @@ impl SearchFacts {
 
     fn char_count(&self, text: &str) -> usize {
         *self.chars.get_or_init(|| text.chars().count())
+    }
+
+    // Count runs separated by Unicode whitespace in the original payload.
+    // Only an explicit words: filter needs this scan.
+    fn word_count(&self, text: &str) -> usize {
+        *self.words.get_or_init(|| text.split_whitespace().count())
     }
 
     fn find(&self, text: &str, needle: &str, decomposed: Option<&str>) -> Option<usize> {
@@ -2611,6 +2618,54 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_words_split_only_on_unicode_whitespace_and_keep_pin_order() {
+        let mut history = ClipboardHistory::new();
+        for text in [
+            "\t 上海桌面\u{3000}one,two \r\n  e\u{301}\u{a0}last  ",
+            "words:2",
+            "上海，桌面\u{200b}体验",
+            "two\twords",
+        ] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.record_png(&sample_png(20, 10, 0), 2));
+        assert!(history.toggle_pin(4).unwrap());
+        let indices = |query: &str| history.picker_rows(query).map(|r| r.0).collect::<Vec<_>>();
+        for query in ["words:2-4", "词数：２．．４", "WORDS:>=2 词数：≤４"] {
+            assert_eq!(indices(query), [4, 1], "{query}");
+            assert_eq!(ClipboardQuery::scope(query), None);
+        }
+        assert_eq!(indices("words:1"), [2, 3]);
+        assert_eq!(indices("words:4 text:上海 is:multiline"), [4]);
+        assert_eq!(indices("－词数：２－４"), [0, 2, 3]);
+        assert_eq!(indices("type:text -words:1"), [4, 1]);
+        assert_eq!(indices("words:>=0"), [4, 1, 2, 3]);
+        assert_eq!(indices("literal:words:2"), [3]);
+        assert_eq!(ClipboardQuery::parse("words:2 词数：２").fields.len(), 1);
+        assert!(history.entries[0].search.words.get().is_none());
+    }
+
+    #[test]
+    fn clipboard_words_count_beyond_the_preview_only_on_demand_and_survive_recopy() {
+        let mut history = ClipboardHistory::new();
+        let source = "a ".repeat(MAX_TEXT_BYTES / 2);
+        assert!(history.record(&source, 1));
+        let copy = &history.entries[0];
+        assert_eq!(history.picker_rows("").count(), 1);
+        assert!(history.detail(copy.id, 0).is_some());
+        assert_eq!(history.picker_rows("text:a").count(), 1);
+        assert_eq!(history.picker_rows("words:>1 size:<8").count(), 0);
+        assert_eq!(history.picker_rows("words:>1 -words:2..").count(), 0);
+        assert!(copy.search.words.get().is_none());
+        assert_eq!(history.picker_rows("words:131072").count(), 1);
+        assert_eq!(copy.search.words.get(), Some(&131_072));
+        assert!(history.record("another", 2));
+        assert!(history.record(&source, 3));
+        assert_eq!(history.entries[0].search.words.get(), Some(&131_072));
+        assert!(history.entries[1].search.words.get().is_none());
+    }
+
+    #[test]
     fn clipboard_image_measurements_use_header_and_payload_length_before_thumbnail_work() {
         let mut history = ClipboardHistory::new();
         assert!(history.record_png(&sample_png(1920, 1080, 1024 - 33), 1));
@@ -2825,6 +2880,12 @@ mod tests {
             "-size:4096MiB",
             "size:4294967296",
             "chars:==4",
+            "words:",
+            "-words:>",
+            "-words:2K",
+            "－词数：２．．",
+            "-words:4..2",
+            "-words:4294967296",
             "-pos:2-",
             "－行数：２．．",
             "-chars:..4",

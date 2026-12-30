@@ -484,9 +484,18 @@ is `位置：≤５ 行数：１ 字符数：＜８０`.
 | `pos:<=5` | `位置：≤5` | The five most recent entries across the whole history, including images |
 | `lines:>=3` | `行数：≥3` | Text with at least three lines, ignoring one final line break |
 | `chars:<80` | `字符数：<80` | Fewer than 80 Unicode code points in the original text, including line breaks |
+| `words:2-4` | `词数：２－４` | Text with two to four whitespace-separated words |
 | `size:>1MiB` | `大小：>1MiB` | More than one MiB of UTF-8 text or encoded PNG data |
 | `width:1920` | `宽度：1920` | Images exactly 1920 pixels wide |
 | `height:>=1080` | `高度：≥1080` | Images at least 1080 pixels tall |
+
+Use `lines:1 words:2..4` to find short titles or names. JWM counts runs
+of text separated by Unicode whitespace across the entire original copy.
+Spaces, tabs, line breaks and nonbreaking or full-width spaces separate
+words. Repeated whitespace adds nothing. Punctuation stays with the text,
+so `上海，桌面` counts as one word and `上海 桌面` counts as two.
+Use `type:text -words:1` to skip single words and images. On its own,
+`-words:1` keeps images because they have no word count.
 
 Use a whole number for an exact match, or put `=`, `<`, `<=`, `>`, `>=`,
 `≤` or `≥` before it with no spaces. Size defaults to bytes. Append `B`
@@ -495,7 +504,7 @@ or `字节` for bytes, `K` or `KiB` for 1024 bytes, or `M` or `MiB` for
 it. For example, `width:>=1920 height:>=1080 size:<1M` finds large images
 that take up less than one MiB.
 
-All six fields accept inclusive ranges. Join two whole numbers with `-`
+All seven fields accept inclusive ranges. Join two whole numbers with `-`
 or `..` and omit spaces and comparison signs. For example,
 `pos:2-5 lines:2..4 chars:5-20` finds copies in positions 2 through 5
 with 2 to 4 lines and 5 to 20 characters. The same search in Chinese is
