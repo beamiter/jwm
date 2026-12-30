@@ -81,7 +81,9 @@ jobs:
       - name: Exercise native Cairo windows on a private display
         env:
           JWM_NOTES_SEARCH_TRACE: '1'
-        run: /usr/bin/python3 scripts/test-native-apps.py --evidence-dir artifacts/native-apps
+        run: |
+          /usr/bin/python3 scripts/test-picture-orientation-fixture.py -v
+          /usr/bin/python3 scripts/test-native-apps.py --evidence-dir artifacts/native-apps
       - name: Exercise stable Notes block links
         run: /usr/bin/python3 scripts/test-native-apps.py --blocks-only --evidence-dir artifacts/native-apps/blocks
       - name: Exercise offline Notes math and code highlighting

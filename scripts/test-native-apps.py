@@ -1685,6 +1685,32 @@ def main():
                         raise AssertionError(f"Stale Picture sent a packet: {packet!r}")
                 print("Viewer opaque JPEG color, EXIF orientation and isolated Picture citation: PASS", flush=True)
 
+                # A solid-color EXIF 6 image cannot witness same-size mirrors
+                # or a 180-degree rotation. Keep that original citation gate
+                # and add independent asymmetric JPEGs with the same scan data.
+                from picture_orientation_fixture import matches, write_fixtures
+
+                for orientation, path in write_fixtures(work / "exif-quadrants").items():
+                    picture = launch("jwm-image-viewer", path)
+                    wid = window(re.escape(path.name) + ".*JWM 图片查看器")
+                    focus(wid)
+                    wait(lambda: matches(screenshot(wid, timeout=2), orientation, actual_size=False),
+                         f"EXIF {orientation} did not paint the correct Fit quadrants")
+                    assert command("xdotool", "getwindowfocus") == wid
+                    key("1")
+
+                    def oriented_frame():
+                        frame = screenshot(wid, timeout=2)
+                        return frame if matches(frame, orientation, actual_size=True) else None
+
+                    frame = wait(oriented_frame, f"EXIF {orientation} actual-size quadrants and extent")
+                    if args.evidence_dir:
+                        frame.save(args.evidence_dir / f"viewer-exif-{orientation}.png")
+                    close_button(wid)
+                    wait(lambda: picture.poll() is not None, f"EXIF {orientation} Viewer did not close")
+                    assert picture.returncode == 0
+                    print(f"X11 Picture EXIF {orientation} actual-size quadrants and extent: PASS", flush=True)
+
                 log.flush()
                 contents = (work / "apps.log").read_text()
                 assert all(error not in contents for error in

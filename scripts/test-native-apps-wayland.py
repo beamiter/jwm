@@ -261,6 +261,32 @@ def main():
                 type_keys("-M", "ctrl", "-k", "w", "-m", "ctrl")
                 wait(lambda: viewer.poll() is not None, "Native viewer close")
                 print(f"Wayland {args.scale}x image pixels, rotation, actual size, Home/End and fullscreen: PASS", flush=True)
+
+                from picture_orientation_fixture import matches, write_fixtures
+
+                for orientation, path in write_fixtures(work / "exif-quadrants").items():
+                    picture = launch(args.bin_dir / "jwm-image-viewer", "--", path)
+                    app = "org.jwm.ImageViewer"
+                    wait(lambda: (window(app) or {}).get("name", "").startswith(path.name),
+                         f"EXIF {orientation} Viewer title")
+                    run("swaymsg", '[app_id="org.jwm.ImageViewer"] focus')
+
+                    def frame_matches(mode, actual_size):
+                        with Image.open(capture(f"exif-{orientation}-{mode}")) as frame:
+                            return frame.size == (1280 * args.scale, 900 * args.scale) and matches(
+                                frame, orientation, actual_size=actual_size)
+
+                    wait(lambda: frame_matches("fit", False),
+                         f"EXIF {orientation} did not paint the correct Fit quadrants")
+                    assert window(app)["focused"]
+                    type_keys("1")
+                    wait(lambda: frame_matches("actual", True),
+                         f"EXIF {orientation} actual-size quadrants and extent")
+                    type_keys("-M", "ctrl", "-k", "w", "-m", "ctrl")
+                    wait(lambda: picture.poll() is not None, f"EXIF {orientation} Viewer did not close")
+                    assert picture.returncode == 0
+                    print(f"Wayland {args.scale}x Picture EXIF {orientation} actual-size quadrants and extent: PASS",
+                          flush=True)
             finally:
                 for process in reversed(processes):
                     if process.poll() is None:
