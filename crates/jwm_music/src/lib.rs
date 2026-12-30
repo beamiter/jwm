@@ -941,7 +941,7 @@ impl Library {
                 delete_sparse_removals(&transaction, root_id)?
             } else {
                 transaction.execute(
-                    "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
+                    "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_keep_paths)",
                     [root_id],
                 )?
             };
@@ -1008,9 +1008,11 @@ fn stage_prior_snapshot(db: &Connection, root_id: i64) -> rusqlite::Result<usize
          CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
              title TEXT, artist TEXT, album TEXT, duration REAL);
          CREATE TEMP TABLE IF NOT EXISTS scan_confirmed(track_id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS scan_keep_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;
          DELETE FROM scan_prior;
          DELETE FROM scan_seen;
-         DELETE FROM scan_confirmed;",
+         DELETE FROM scan_confirmed;
+         DELETE FROM scan_keep_paths;",
     )?;
     if bulk {
         db.execute_batch("DROP INDEX IF EXISTS temp.scan_prior_path;")?;
@@ -1058,15 +1060,23 @@ fn stage_sparse_removals(
     Ok(staged == missing)
 }
 
-// Changed/new rows already occupy scan_seen in the original relative
-// visit order. Recover unchanged prior paths only for broad removal.
-// The snapshot ID is not used in the main-catalog deletion.
+// Changed/new rows already occupy scan_seen in their original relative
+// visit order. Broad removal needs only a unique, exact path set, not an
+// extra copy of the prior identity or changed metadata. Materialize that
+// set privately so the main writer uses the original path membership
+// predicate, never a prior rowid.
 fn materialize_confirmed_paths(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute(
-        "INSERT INTO scan_seen(path,identity)
-         SELECT p.path,p.identity FROM scan_prior p
+        "INSERT INTO scan_keep_paths
+         SELECT p.path FROM scan_prior p
          JOIN scan_confirmed c ON c.track_id=p.track_id
-         WHERE NOT EXISTS(SELECT 1 FROM scan_seen s WHERE s.path=p.path)",
+         ORDER BY p.path",
+        [],
+    )?;
+    connection.execute(
+        "INSERT INTO scan_keep_paths
+         SELECT s.path FROM scan_seen s
+         WHERE NOT EXISTS(SELECT 1 FROM scan_keep_paths k WHERE k.path=s.path)",
         [],
     )?;
     Ok(())
@@ -4212,27 +4222,25 @@ mod compact_seen_tests {
                 ("/new2.wav".into(), "new2".into())
             ]
         );
-        let observed: Vec<(String, String)> = c
-            .prepare("SELECT path,identity FROM scan_seen WHERE title IS NULL ORDER BY path")
+        let observed: Vec<String> = c
+            .prepare("SELECT path FROM scan_keep_paths ORDER BY path")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
+        let mut expected = (517..=4200)
+            .map(|i| format!("/owned/{i:05}.wav"))
+            .collect::<Vec<_>>();
+        expected.push("/new2.wav".into());
+        expected.sort();
+        assert_eq!(observed, expected);
         assert_eq!(
-            observed,
-            (518..=4200)
-                .map(|i| (format!("/owned/{i:05}.wav"), format!("identity-{i}")))
-                .collect::<Vec<_>>()
+            c.query_row("SELECT count(*) FROM scan_seen", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
         );
-        assert_eq!(
-            c.execute(
-                "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
-                [1]
-            )
-            .unwrap(),
-            500
-        );
+        assert_eq!(c.execute("DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_keep_paths)", [1]).unwrap(), 500);
         assert_eq!(
             c.query_row("SELECT count(*) FROM tracks WHERE root_id=2", [], |r| r
                 .get::<_, i64>(0))

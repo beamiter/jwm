@@ -1,0 +1,8 @@
+{"cpu": 2, "pair": 0, "modes": ["baseline", "candidate"], "values": [[2073.133166, 33554432], [1790.190474, 23703552]], "exact": true}
+{"cpu": 2, "pair": 1, "modes": ["candidate", "baseline"], "values": [[1572.404739, 23703552], [2181.876671, 33554432]], "exact": true}
+{"cpu": 2, "pair": 2, "modes": ["baseline", "candidate"], "values": [[2113.139778, 33554432], [1831.698049, 23703552]], "exact": true}
+{"cpu": 2, "pair": 3, "modes": ["candidate", "baseline"], "values": [[2011.945954, 23703552], [1630.20739, 33554432]], "exact": true}
+{"cpu": 6, "pair": 0, "modes": ["baseline", "candidate"], "values": [[2051.576792, 33554432], [1587.669684, 23703552]], "exact": true}
+{"cpu": 6, "pair": 1, "modes": ["candidate", "baseline"], "values": [[1971.087117, 23703552], [1954.358729, 33554432]], "exact": true}
+{"cpu": 6, "pair": 2, "modes": ["baseline", "candidate"], "values": [[1712.596924, 33554432], [1779.727498, 23703552]], "exact": true}
+{"cpu": 6, "pair": 3, "modes": ["candidate", "baseline"], "values": [[1964.123296, 23703552], [2300.216384, 33554432]], "exact": true}
