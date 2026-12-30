@@ -216,8 +216,8 @@ the copy on 3. Try `/tagcount:2 is:minimized` in the launcher.
 Positive counts exclude sticky windows. Counts accept `=`, `<`, `<=`,
 `>` and `>=` with bounds from 1 to 31. An incomplete condition like
 `-tagcount:2-`, a reversed range or an impossible comparison like
-`tagcount:>31` leaves no result to activate. At `tagcount:`, press
-Tab for `2` or Shift+Tab for `2-4`.
+`tagcount:>31` leaves no result to activate. To find the literal text
+`tagcount:2` in a window title, type `"tagcount:2"`.
 
 Use `is:fixed` or `状态：固定尺寸` to find fixed-size dialogs and tools.
 Use `is:floating is:resizable` or `状态：浮动 状态：可调整大小` to find

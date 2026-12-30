@@ -649,7 +649,8 @@ exactly three digits after the hyphen. January 1 is `001`, and December 31
 is `365` in a common year or `366` in a leap year. You can use this
 format on either side of a range or as the starting date for a
 [meeting](#meeting-planner). For example, `2023-060` means March 1
-and `2024-060` means February 29.
+and `2024-060` means February 29. Keep the `date:` or `日期：` prefix
+when looking up a date. On its own, `2024-060` computes `1964`.
 
 For an ISO week date, use `YYYY-Www-D` with a two-digit week number and
 a weekday from 1 (Monday) through 7 (Sunday). The week year can differ
@@ -1047,6 +1048,8 @@ the query unchanged until you accept one. With no matching results, press
 `Tab` to accept the first displayed suggestion or `Shift+Tab` to accept the
 last one. For example, `/is:m` becomes `/is:minimized` with `Tab`, or
 `/is:maximized` with `Shift+Tab`. The footer lists candidates in that order.
+For `/tagcount:`, press `Tab` for `/tagcount:2` or
+`Shift+Tab` for `/tagcount:2-4`.
 Press `Ctrl+Z` to undo the completion and try the other choice.
 
 Completion requires the caret at the end of the query with no text selected.
@@ -1065,7 +1068,7 @@ on the current display. Every condition must match. In **Alt+Tab**,
 leading slash. Each view keeps its usual set of eligible windows.
 Screen and workspace numbers accept ordinary and full-width digits.
 
-Separate alternatives within a single `tag:`, `screen:` or `is:` filter
+Separate alternatives within a single `tag:`, `tagcount:`, `screen:` or `is:` filter
 with `,`, `，` or `、` and no spaces. For example, `/tag:1,3 -is:urgent,sticky`
 includes windows from either workspace and excludes both urgent and sticky
 windows. Repeating `tag:1 tag:3` requires membership in both workspaces.

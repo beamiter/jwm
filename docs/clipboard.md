@@ -495,7 +495,8 @@ Spaces, tabs, line breaks and nonbreaking or full-width spaces separate
 words. Repeated whitespace adds nothing. Punctuation stays with the text,
 so `上海，桌面` counts as one word and `上海 桌面` counts as two.
 Use `type:text -words:1` to skip single words and images. On its own,
-`-words:1` keeps images because they have no word count.
+`-words:1` keeps images because they have no word count. To find the
+literal text `words:2`, search for `literal:words:2`.
 
 Use a whole number for an exact match, or put `=`, `<`, `<=`, `>`, `>=`,
 `≤` or `≥` before it with no spaces. Size defaults to bytes. Append `B`
