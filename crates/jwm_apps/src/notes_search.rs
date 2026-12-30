@@ -251,7 +251,7 @@ pub(super) struct Metrics {
     pub fts_used: bool,
     pub elapsed_ms: f64,
     #[cfg(test)]
-    phases: Option<ScanPhases>,
+    phases: Option<Box<ScanPhases>>,
 }
 
 pub(super) struct Snapshot {
@@ -709,7 +709,7 @@ fn indexed_with_update_policy(
     let mut snapshot = Snapshot::empty(identity);
     #[cfg(test)]
     if PROFILE_INDEXED_SCAN.get() {
-        snapshot.metrics.phases = Some(ScanPhases::default());
+        snapshot.metrics.phases = Some(Box::default());
     }
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
     let schema_version: i64 = transaction
