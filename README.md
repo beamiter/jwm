@@ -581,6 +581,9 @@ report to a public issue.
 A single mobile page can list live Anvil, Forge, Ember, Frost and Aether
 tabs on multiple Linux machines. The phone receives a bounded text grid.
 Input targets the selected PTY even when another desktop window has focus.
+Tap the magnifier in read-only mode to pause and search the visible grid
+and its recent history. Close search to fetch a fresh frame. The keyboard
+menu can pin arrows and paging controls while input is enabled.
 Use updated terminal binaries. Start with read-only access on trusted Wi-Fi.
 
 ```bash

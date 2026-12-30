@@ -24,6 +24,8 @@ struct Read {
     view: u32,
     #[serde(default)]
     known: String,
+    #[serde(default)]
+    delta: bool,
 }
 
 #[derive(Deserialize)]
@@ -42,15 +44,89 @@ struct View {
     machine: String,
     pane: String,
     retired: bool,
+    owner: Option<u64>,
     frame: Option<Seen>,
 }
 
 struct Seen {
-    owner: u64,
+    rows: RowIndex,
     generation: u32,
     revision: String,
     writable: bool,
     updated: Instant,
+}
+
+// Keep only fingerprints for one acknowledged view. A line that scrolls
+// upwards can still refer to its old position. No screen text is cached here.
+type RowIndex = BTreeMap<[u8; 32], usize>;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Row<'a> {
+    Previous(usize),
+    Fresh(&'a [wire::Run]),
+}
+
+#[derive(Serialize)]
+struct DeltaFrame<'a> {
+    rows: Vec<Row<'a>>,
+    cols: usize,
+    history: usize,
+    alternate: bool,
+    generation: u32,
+    writable: bool,
+    revision: &'a str,
+    clipped: bool,
+}
+
+#[derive(Serialize)]
+struct Delta<'a> {
+    status: &'static str,
+    base: &'a str,
+    frame: DeltaFrame<'a>,
+}
+
+fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Option<Reply>), u16> {
+    use sha2::{Digest, Sha256};
+    let mut index = RowIndex::new();
+    let mut rows = Vec::with_capacity(frame.rows.len());
+    let mut saved = 0;
+    let mut bytes = Vec::new();
+    for (i, row) in frame.rows.iter().enumerate() {
+        if !row.is_empty() {
+            // Hash the same unambiguous tuples sent on a full refresh,
+            // including colours, decorations and the cursor.
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, row).map_err(|_| 500u16)?;
+            let key: [u8; 32] = Sha256::digest(&bytes).into();
+            index.insert(key, i);
+            if let Some(old) = base.and_then(|seen| seen.rows.get(&key)) {
+                rows.push(Row::Previous(*old));
+                saved += bytes.len().saturating_sub(3); // at most 160 rows
+                continue;
+            }
+        }
+        rows.push(Row::Fresh(row));
+    }
+    let patch = if let Some(seen) = base.filter(|_| saved > 64) {
+        Some(json(Delta {
+            status: "delta",
+            base: &seen.revision,
+            frame: DeltaFrame {
+                rows,
+                cols: frame.cols,
+                history: frame.history,
+                alternate: frame.alternate,
+                generation: frame.generation,
+                writable: frame.writable,
+                revision: &frame.revision,
+                clipped: frame.clipped,
+            },
+        })?)
+    } else {
+        None
+    };
+    Ok((index, patch))
 }
 
 pub(in crate::phone) struct Gateway {
@@ -189,7 +265,7 @@ impl Gateway {
                 return json(
                     json!({"token":token, "remembered":self.trusted(), "control":self.allow_input,
                         "lifetime": SESSION_LIMIT.as_secs(), "idle": IDLE.as_secs(),
-                        "max_input":wire::MAX_INPUT_TEXT}),
+                        "delta":true, "max_input":wire::MAX_INPUT_TEXT}),
                 );
             }
             _ => (),
@@ -229,6 +305,7 @@ impl Gateway {
             pane,
             view,
             mut known,
+            delta,
         } = read;
         let dir = self.machines.get(&machine).ok_or(404u16)?;
         if view == 0 || known.len() > 32 {
@@ -246,6 +323,7 @@ impl Gateway {
                 machine,
                 pane: pane.clone(),
                 retired: false,
+                owner: None,
                 frame: None,
             });
         }
@@ -260,11 +338,8 @@ impl Gateway {
         };
         // A silent broker reconnect can occur between heartbeats. Require
         // a new phone view and local unlock even if the PTY survived it.
-        if current
-            .frame
-            .as_ref()
-            .is_some_and(|seen| seen.owner != owner)
-        {
+        // Busy and rejected writes invalidate the frame, not the owner binding.
+        if *current.owner.get_or_insert(owner) != owner {
             current.frame = None;
             current.retired = true;
             return json(wire::Reply::Gone);
@@ -281,13 +356,25 @@ impl Gateway {
         match &mut reply {
             wire::Reply::Frame { frame } => {
                 frame.writable &= self.allow_input;
+                let (rows, patch) = if delta {
+                    let base = current
+                        .frame
+                        .as_ref()
+                        .filter(|seen| !full && seen.generation == frame.generation);
+                    index_rows(frame, base)?
+                } else {
+                    (RowIndex::new(), None)
+                };
                 current.frame = Some(Seen {
-                    owner,
+                    rows,
                     generation: frame.generation,
                     revision: frame.revision.clone(),
                     writable: frame.writable && self.allow_input,
                     updated: Instant::now(),
                 });
+                if let Some(patch) = patch {
+                    return Ok(patch);
+                }
             }
             wire::Reply::Unchanged if !full => {
                 if let Some(seen) = &mut current.frame {
@@ -337,11 +424,72 @@ impl Gateway {
                 generation: write.generation,
                 input: write.input,
             },
-            Some(seen.owner),
+            Some(current.owner.ok_or(409u16)?),
         );
         if !matches!(reply, wire::Reply::Accepted) {
             current.frame = None;
         }
         json(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_reads_do_not_opt_in_to_delta() {
+        let read: Read = parse(br#"{"machine":"m","pane":"p","view":1}"#).unwrap();
+        assert!(!read.delta);
+        assert!(parse::<Read>(br#"{"machine":"m","pane":"p","view":1,"delta":1}"#).is_err());
+    }
+
+    #[test]
+    fn delta_round_trip_preserves_scrolling_styles_and_metadata() {
+        let mut frame = wire::Frame {
+            rows: (0..72)
+                .map(|n| vec![wire::Run(format!("{n} {}", "终端".repeat(20)), 1, -1, 0)])
+                .collect(),
+            cols: 100,
+            history: 48,
+            alternate: false,
+            generation: 10,
+            writable: true,
+            revision: "1234567890abcdef".into(),
+            clipped: false,
+        };
+        let (rows, patch) = index_rows(&frame, None).unwrap();
+        assert!(patch.is_none());
+        let original = json!(frame.rows);
+        let seen = Seen {
+            rows,
+            generation: frame.generation,
+            revision: frame.revision.clone(),
+            writable: true,
+            updated: Instant::now(),
+        };
+        frame.rows.remove(0);
+        frame.rows[1][0].3 = 16;
+        frame.rows.push(vec![]);
+        frame.revision = "abcdef1234567890".into();
+        frame.writable = false;
+        frame.clipped = true;
+        let (_, Some(Reply::Json(payload))) = index_rows(&frame, Some(&seen)).unwrap() else {
+            panic!("expected row references");
+        };
+        let mut packet: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(packet["status"], "delta");
+        assert_eq!(packet["base"], seen.revision);
+        let rows = packet["frame"]["rows"].as_array_mut().unwrap();
+        assert_eq!(rows[0], 1);
+        assert!(rows[1].is_array());
+        for row in rows {
+            if let Some(index) = row.as_u64() {
+                *row = original[index as usize].clone();
+            }
+        }
+        assert_eq!(packet["frame"], json!(frame));
+        let full = serde_json::to_vec(&wire::Reply::Frame { frame }).unwrap();
+        assert!(payload.len() * 10 < full.len());
     }
 }

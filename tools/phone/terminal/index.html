@@ -113,9 +113,17 @@
         <button id="back" class="icon" aria-label="切换终端"><svg><use href="#i-back"/></svg></button>
         <div id="badge" class="badge"></div>
         <div class="pane-name"><h2 id="pane-title" tabindex="-1"></h2><p id="pane-host"></p></div>
+        <button id="find" class="icon" aria-label="暂停并查找画面" aria-controls="find-bar" title="暂停并查找画面" disabled><svg><use href="#i-search"/></svg></button>
         <button id="lock" class="mode" hidden><svg><use href="#i-unlock"/></svg>锁定</button>
         <button id="settings" class="icon" aria-label="终端选项"><svg><use href="#i-more"/></svg></button>
       </header>
+      <div id="find-bar" role="search" aria-label="在暂停的画面中查找" hidden>
+        <input id="find-query" type="search" placeholder="查找画面" aria-label="查找画面" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" maxlength="128">
+        <span id="find-count" role="status"></span>
+        <button id="find-prev" class="icon" aria-label="上一个匹配"><svg><use href="#i-next"/></svg></button>
+        <button id="find-next" class="icon" aria-label="下一个匹配"><svg><use href="#i-next"/></svg></button>
+        <button id="find-close" class="icon" aria-label="关闭查找并恢复实时画面"><svg><use href="#i-close"/></svg></button>
+      </div>
       <div id="console-wrap">
         <div id="screen" role="region" aria-label="终端画面" tabindex="0" dir="ltr"><div id="rows"></div></div>
         <div class="overlay" id="waiting" hidden><span id="wait-text">正在读取画面…</span><button class="link" id="reload" hidden>重新读取</button></div>
@@ -124,6 +132,7 @@
       <div id="statusbar">
         <span id="live" role="status">正在连接</span>
         <span id="dimensions"></span>
+        <span id="byte-count" hidden></span>
         <span id="clip" hidden>已截取</span>
         <button id="wrap" aria-pressed="true">自动换行</button>
       </div>
@@ -137,7 +146,7 @@
           <button id="more" aria-label="更多按键"><svg><use href="#i-keyboard"/></svg></button>
         </nav>
         <form id="composer" autocomplete="off">
-          <input id="text" aria-label="终端输入" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入命令或文本">
+          <input id="text" aria-describedby="byte-count" aria-label="终端输入" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入命令或文本">
           <button id="submit-mode" type="button" aria-label="发送时附加回车" aria-pressed="true" title="发送时附加回车"><svg><use href="#i-enter"/></svg></button>
           <button class="primary" id="send" type="submit" aria-label="发送"><svg><use href="#i-send"/></svg></button>
         </form>

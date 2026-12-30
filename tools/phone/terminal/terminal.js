@@ -210,6 +210,12 @@
     refresh();
   }
   function checkDeadline() {
+    if (target?.ready && performance.now() - target.seen >= 7000) {
+      target.ready = false;
+      if (target.armed) disarm();
+      status("画面过期", "bad");
+      access();
+    }
     if (session && (Date.now() >= session.expires || Date.now() - session.last >= session.idle * 1000)) {
       leave(session.remembered ? "会话已过期，请重新连接。" : "临时会话已过期，请在电脑上重新开启共享。");
     }
@@ -461,6 +467,13 @@
     $("bottom").hidden = follow;
   }, {passive: true});
   $("wrap").onclick = () => { wrap = !wrap; updateWrap(); };
+  // Delta references reuse immutable row arrays, including after a scroll.
+  // Weak keys let the previous view and its text go on reset.
+  const signatures = new WeakMap();
+  function signature(row) {
+    if (!signatures.has(row)) signatures.set(row, JSON.stringify(row));
+    return signatures.get(row);
+  }
   function render(frame) {
     const box = $("rows");
     const rows = frame.rows.slice();
@@ -468,7 +481,16 @@
       // Ignore unused rows below the prompt on a tall desktop terminal.
       while (rows.length && !rows[rows.length-1].length) rows.pop();
     }
-    const next = rows.map(row => JSON.stringify(row));
+    const next = rows.map(signature);
+    // Reuse the DOM for a run of lines that moved up together.
+    if (next.length && next[0] !== previousRows[0]) {
+      const offset = previousRows.indexOf(next[0], 1);
+      if (offset > 0 && previousRows.length - offset >= 3 &&
+          previousRows.slice(offset).every((line, i) => line === next[i])) {
+        previousRows.splice(0, offset);
+        for (let i = 0; i < offset; i++) box.firstChild.remove();
+      }
+    }
     while (box.children.length > rows.length) box.lastChild.remove();
     for (let i = 0; i < rows.length; i++) {
       if (next[i] === previousRows[i]) continue;
@@ -482,7 +504,89 @@
     $("clip").hidden = !frame.clipped;
     if (follow) scrollEnd();
   }
+  // Freeze the bounded, already-redacted screen. Only decorate the active
+  // hit, even if a single character matches every cell in the frame.
+  const findQuery = $("find-query");
+  let matches = [], hit = -1;
+  function unmark() {
+    if (hit < 0) return;
+    const { row } = matches[hit];
+    $("rows").children[row].replaceWith(lineNode(target.frame.rows[row]));
+    hit = -1;
+  }
+  function clearFind() {
+    findQuery.value = "";
+    $("find-bar").hidden = true;
+    $("find-count").textContent = "";
+    matches = [];
+    hit = -1;
+  }
+  function moveHit(step) {
+    if (!matches.length) return;
+    const next = (hit + step + matches.length) % matches.length;
+    unmark();
+    hit = next;
+    const {row, start, end} = matches[hit];
+    const line = $("rows").children[row];
+    let offset = 0;
+    for (const node of Array.from(line.childNodes)) {
+      const text = node.textContent;
+      const from = Math.max(0, start - offset), to = Math.min(text.length, end - offset);
+      offset += text.length;
+      if (from >= to) continue;
+      const parts = [text.slice(0, from), el("mark", "", text.slice(from, to)), text.slice(to)];
+      if (node.nodeType === Node.TEXT_NODE) node.replaceWith(...parts);
+      else node.replaceChildren(...parts);
+    }
+    $("find-count").textContent = (hit + 1) + " / " + matches.length;
+    line.querySelector("mark")?.scrollIntoView({block: "center", inline: "nearest"});
+  }
+  function findText() {
+    unmark();
+    matches = [];
+    const text = findQuery.value;
+    if (text) {
+      const pattern = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+      Array.from($("rows").children).forEach((line, row) => {
+        for (const m of line.textContent.matchAll(pattern)) {
+          matches.push({row, start: m.index, end: m.index + m[0].length});
+        }
+      });
+    }
+    $("find-count").textContent = text ? "0 / 0" : "";
+    $("find-prev").disabled = $("find-next").disabled = !matches.length;
+    moveHit(1);
+  }
+  $("find").onclick = () => {
+    const t = target;
+    if (!t?.frame || t.armed || writing || !t.ready) return;
+    retire(t);
+    t.ready = false;
+    $("find-bar").hidden = false;
+    status("已暂停", "paused");
+    access();
+    findText();
+    findQuery.focus({preventScroll:true});
+  };
+  $("find-close").onclick = () => {
+    if (!target) return;
+    restart(target);
+    $("pane-title").focus({preventScroll:true});
+  };
+  $("find-next").onclick = () => moveHit(1);
+  $("find-prev").onclick = () => moveHit(-1);
+  findQuery.oninput = findText;
+  findQuery.onkeydown = event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape" || event.key === "Enter") {
+      event.preventDefault();
+      if (event.key === "Escape") $("find-close").click();
+      else moveHit(event.shiftKey ? -1 : 1);
+    }
+  };
+
   function resetScreen() {
+    clearFind();
     $("rows").replaceChildren();
     previousRows = [];
     $("dimensions").textContent = "";
@@ -511,19 +615,23 @@
     const t = target;
     if (!t) return;
     const may = session?.control && t.pane.writable && t.frame?.writable !== false;
-    $("review").hidden = t.armed;
+    $("find").hidden = t.armed || !$("find-bar").hidden;
+    $("find").disabled = !t.ready || writing;
+    $("review").hidden = t.armed || !$("find-bar").hidden;
     $("controls").hidden = !t.armed;
     $("lock").hidden = !t.armed;
     $("arm").hidden = !may;
     $("arm").disabled = !canWrite(t) || writing;
     $("access").textContent = may ? "当前只读" : "只读访问 · 未授权输入";
     $("send").disabled = writing || !t.armed || !canWrite(t);
-    $("keys").querySelectorAll("button").forEach(key => { key.disabled = writing; });
+    $("shortcuts").querySelectorAll("button").forEach(key => { key.disabled = $("send").disabled; });
   }
   function disarm(report = false) {
     if (target) target.armed = false;
+    if ($("keys").classList.contains("navigation")) showKeys(false);
     composing = false;
     field.value = "";
+    updateBytes();
     field.blur();
     closeSheet();
     access();
@@ -591,6 +699,7 @@
     t.frame = null;
     disarm();
     resetScreen();
+    access();
     const online = machines.find(m => m.id === t.machine)?.online;
     status(online ? "终端不可用" : "机器离线", "bad");
     waiting(online ? "终端已关闭或不再共享。请返回列表选择终端。" :
@@ -609,12 +718,14 @@
   function restart(t) {
     if (target !== t || !session) return;
     retire(t);
+    if (writing) showMessage("warning", "重新连接时有输入尚未确认，可能已执行。请先核对画面。");
     t.view = ++session.view;
     t.ready = t.lost = false;
     t.frame = null;
     t.failures = t.unchanged = 0;
     disarm();
     resetScreen();
+    access();
     status("重新连接");
     waiting("正在读取画面…");
     poll(t);
@@ -628,6 +739,21 @@
     if (target === t && !document.hidden && !t.lost)
       t.timer = setTimeout(() => poll(t), delay);
   }
+  // Resolve only references into the exact, immutable previous frame.
+  // A lost response or stale base forces a full refresh with input locked.
+  function applyDelta(data, previous) {
+    if (!previous || data.base !== previous.revision ||
+        data.frame?.generation !== previous.generation ||
+        !Array.isArray(data.frame.rows) || !data.frame.rows.length ||
+        data.frame.rows.length > 160) return null;
+    const rows = [];
+    for (const row of data.frame.rows) {
+      const value = Number.isInteger(row) ? previous.rows[row] : row;
+      if (!Array.isArray(value)) return null;
+      rows.push(value);
+    }
+    return {...data.frame, rows};
+  }
   async function poll(t) {
     if (!t || target !== t || t.abort || !session || document.hidden || t.lost) return;
     const owner = session, controller = new AbortController();
@@ -635,7 +761,9 @@
     const current = () => t === target && t.abort === controller && owner === session;
     let delay = 260;
     try {
-      const data = await post("/frame", { ...identity(t), known: t.frame?.revision || "" }, owner, controller.signal);
+      const read = { ...identity(t), known: t.frame?.revision || "" };
+      if (owner.delta) read.delta = true;
+      const data = await post("/frame", read, owner, controller.signal);
       if (!current()) return;
       if (data.status === "gone") {
         lost(t);
@@ -646,17 +774,22 @@
       }
       if (data.status === "busy") {
         delay = 220;
-        if (++t.failures > 2 || !t.frame) {
-          t.ready = false;
-          if (t.armed) disarm();
-          status("等待终端", "bad");
-          if (!t.frame) waiting("正在等待终端画面…", t.failures > 6);
-          access();
-        }
+        // A short publication hold should not erase a draft, but the
+        // gateway no longer has a valid frame for submitting it.
+        t.ready = false;
+        if (++t.failures > 2 && t.armed) disarm();
+        status("等待终端", "bad");
+        if (!t.frame) waiting("正在等待终端画面…", t.failures > 6);
+        access();
         return;
       }
-      if (data.status === "frame") {
-        const f = data.frame;
+      if (data.status === "frame" || data.status === "delta") {
+        const f = data.status === "delta" ? applyDelta(data, t.frame) : data.frame;
+        if (!f) {
+          if (!t.frame) throw new Error();
+          restart(t);
+          return;
+        }
         if (!t.frame || f.alternate !== t.frame.alternate) {
           wrap = !f.alternate;
           updateWrap();
@@ -742,7 +875,10 @@
     const packet = { ...identity(t), generation: t.frame.generation, seq: ++owner.seq, input };
     writing = true;
     showMessage("warning", "");
-    if (input.kind === "text") field.value = "";
+    if (input.kind === "text") {
+      field.value = "";
+      updateBytes();
+    }
     access();
     try {
       const result = await post("/input", packet, owner);
@@ -771,7 +907,7 @@
       writing = false;
       if (target === t && owner === session) {
         access();
-        if (!t.abort) schedule(t, 30);
+        if (view === t.view && !t.abort && $("find-bar").hidden) schedule(t, 30);
       }
     }
   }
@@ -791,13 +927,32 @@
       send({kind: "key", key});
     }, label.length < 2 ? "arrow" : "");
     node.dataset.key = key;
+    const name = { up:"上移", down:"下移", left:"左移", right:"右移", backspace:"退格" }[key];
+    if (name) node.setAttribute("aria-label", name);
     return node;
   }
-  for (const key of quick) $("keys").append(keyButton(key, false));
+  const navigation = [
+    ["Home", "home"], ["↑", "up"], ["End", "end"], ["PgUp", "page_up"],
+    ["←", "left"], ["↓", "down"], ["→", "right"], ["PgDn", "page_down"]
+  ];
+  function showKeys(expanded) {
+    const keys = $("keys");
+    keys.classList.toggle("navigation", expanded);
+    keys.replaceChildren(...(expanded ? navigation : quick).map(key => keyButton(key, false)));
+    keys.scrollLeft = 0;
+    if (follow && target) scrollEnd();
+  }
+  showKeys(false);
   $("more").onclick = () => {
     const keys = el("div", "keypad");
     for (const key of [...quick, ...other]) keys.append(keyButton(key, true));
-    modal("发送按键", keys);
+    const expanded = $("keys").classList.contains("navigation");
+    const toggle = button(expanded ? "恢复常用按键" : "固定方向与翻页键", () => {
+      closeSheet();
+      showKeys(!expanded);
+      $("more").focus({preventScroll:true});
+    });
+    modal("发送按键", toggle, keys);
   };
   $("shortcuts").onmousedown = $("composer").onmousedown = (e) => {
     // Keep an open soft keyboard while tapping individual keys.
@@ -807,6 +962,18 @@
   field.addEventListener("compositionstart", () => { composing = true; });
   field.addEventListener("compositionend", () => { composing = false; imeFinished = performance.now(); });
   const controlChars = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+  const encoder = new TextEncoder();
+  function updateBytes() {
+    const count = $("byte-count");
+    const bytes = encoder.encode(field.value).length;
+    const max = session?.max_input || 0;
+    count.textContent = bytes ? bytes + " / " + max + " B" : "";
+    count.hidden = !bytes;
+    $("dimensions").hidden = !!bytes;
+    count.dataset.over = String(bytes > max);
+    field.setAttribute("aria-invalid", String(bytes > max || controlChars.test(field.value)));
+  }
+  field.addEventListener("input", updateBytes);
   field.addEventListener("paste", (event) => {
     if (controlChars.test(event.clipboardData?.getData("text") || "")) {
       event.preventDefault();
@@ -827,7 +994,7 @@
       else toast("请输入文本");
       return;
     }
-    const bytes = new TextEncoder().encode(text).length;
+    const bytes = encoder.encode(text).length;
     if (bytes > session.max_input) return toast("共 " + bytes + " 字节，单次上限 " + session.max_input + " 字节");
     if (controlChars.test(text)) return toast("请移除换行或控制符");
     send({kind:"text", text, submit:appendEnter});
@@ -888,8 +1055,10 @@
   window.addEventListener("pageshow", (e) => { if (e.persisted) resume(); });
   window.addEventListener("offline", () => {
     if (!target) return;
+    retire(target);
     target.ready = false;
     disarm();
+    if (writing) showMessage("warning", "网络断开，输入可能已执行。请先核对画面，切勿重复发送。");
     status("网络断开", "bad");
   });
   window.addEventListener("online", resume);
@@ -908,7 +1077,7 @@
       document.documentElement.style.setProperty("--vh", Math.round(area.height) + "px");
       document.documentElement.style.setProperty("--offset", Math.round(area.offsetTop) + "px");
     }
-    if (follow && target) scrollEnd();
+    if (follow && target && $("find-bar").hidden) scrollEnd();
   }
   window.visualViewport?.addEventListener("resize", viewport);
   window.visualViewport?.addEventListener("scroll", viewport);

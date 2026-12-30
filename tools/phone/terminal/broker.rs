@@ -7,7 +7,7 @@ use jwm::remote::relay::terminal::Route;
 use jwm::remote::relay_setup::ensure_private_dir;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -41,6 +41,51 @@ struct Owner {
     channel: mpsc::SyncSender<Call>,
 }
 
+impl State {
+    fn lookup(&self, id: &str) -> Option<(u64, &Owner, &Pane)> {
+        let mut matches = self.owners.iter().filter_map(|(lease, owner)| {
+            let pane = owner.panes.iter().find(|pane| pane.id == id)?;
+            Some((*lease, owner, pane))
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
+    fn panes(&self) -> Vec<Pane> {
+        if self.owners.len() == 1 {
+            // Each individual catalog already passed the size and ID checks.
+            return self.owners.values().next().unwrap().panes.clone();
+        }
+        // Filter conflicts before capping the list. Even a duplicate beyond
+        // the cap would prevent dispatch, and forwarding both IDs would make
+        // a remote gateway reject the entire machine's catalog.
+        let mut seen = BTreeSet::new();
+        let mut conflicts = BTreeSet::new();
+        for pane in self.owners.values().flat_map(|owner| &owner.panes) {
+            if !seen.insert(&pane.id) {
+                conflicts.insert(&pane.id);
+            }
+        }
+        let mut panes: Vec<_> = self
+            .owners
+            .values()
+            .flat_map(|owner| {
+                owner
+                    .panes
+                    .iter()
+                    .filter(|pane| !conflicts.contains(&pane.id))
+                    .enumerate()
+            })
+            .collect();
+        if panes.len() > wire::MAX_PANES {
+            // Give every process its first pane before taking seconds.
+            panes.sort_by_key(|(index, _)| *index);
+            panes.truncate(wire::MAX_PANES);
+        }
+        panes.into_iter().map(|(_, pane)| pane.clone()).collect()
+    }
+}
+
 struct Lease<'a> {
     id: u64,
     directory: &'a Directory,
@@ -49,6 +94,29 @@ struct Lease<'a> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         self.directory.state.lock().unwrap().owners.remove(&self.id);
+    }
+}
+
+impl Lease<'_> {
+    fn dispatch(
+        &self,
+        call: Call,
+        stop: &AtomicBool,
+        exchange: impl FnOnce(&Request, Instant) -> RemoteResult<Reply>,
+    ) -> RemoteResult<()> {
+        // The worker can be waiting for a catalog when a call is queued.
+        // Check the refreshed identity and permission just before sending.
+        let reply = if stop.load(Ordering::Acquire) {
+            Reply::Gone
+        } else if let Err(reason) = self.directory.route(&call.command, Some(self.id)) {
+            reason
+        } else if Instant::now() >= call.expires {
+            Reply::Busy
+        } else {
+            exchange(&call.command, call.expires)?
+        };
+        let _ = call.reply.send(reply);
+        Ok(())
     }
 }
 
@@ -70,24 +138,43 @@ impl Directory {
     pub fn catalog(&self) -> (bool, Vec<Pane>) {
         let state = self.state.lock().unwrap();
         let online = !self.remote || !state.owners.is_empty();
-        let mut panes: Vec<_> = state
-            .owners
-            .values()
-            .flat_map(|owner| owner.panes.iter().cloned())
-            .take(wire::MAX_PANES)
-            .collect();
+        let mut panes = state.panes();
+        drop(state);
         panes.sort_by_key(|pane| (pane.app, pane.pid, pane.number));
         (online, panes)
     }
 
     pub fn owner(&self, pane: &str) -> Option<u64> {
+        self.state.lock().unwrap().lookup(pane).map(|(id, ..)| id)
+    }
+
+    fn timeout(&self) -> Duration {
+        if self.remote {
+            PEER_TIMEOUT
+        } else {
+            LOCAL_TIMEOUT
+        }
+    }
+
+    fn route(
+        &self,
+        command: &Request,
+        expected: Option<u64>,
+    ) -> Result<(mpsc::SyncSender<Call>, bool), Reply> {
+        let id = match command {
+            Request::Read { pane, .. } | Request::Write { pane, .. } => pane,
+            Request::List => return Err(Reply::Invalid),
+        };
         let state = self.state.lock().unwrap();
-        let mut owners = state
-            .owners
-            .iter()
-            .filter(|(_, owner)| owner.panes.iter().any(|p| p.id == pane));
-        let id = *owners.next()?.0;
-        owners.next().is_none().then_some(id)
+        let (lease, owner, pane) = state.lookup(id).ok_or(Reply::Gone)?;
+        if expected.is_some_and(|id| id != lease) {
+            return Err(Reply::Gone);
+        }
+        let writable = self.control && pane.writable;
+        if matches!(command, Request::Write { .. }) && !writable {
+            return Err(Reply::ReadOnly);
+        }
+        Ok((owner.channel.clone(), writable))
     }
 
     pub fn handle(&self, command: Request) -> Reply {
@@ -99,36 +186,16 @@ impl Directory {
             return Reply::Invalid;
         }
         let write = matches!(command, Request::Write { .. });
-        let id = match &command {
-            Request::List => {
-                return Reply::Catalog {
-                    panes: self.catalog().1,
-                };
-            }
-            Request::Read { pane, .. } | Request::Write { pane, .. } => pane,
-        };
-        let (channel, writable) = {
-            let state = self.state.lock().unwrap();
-            let mut matching = state.owners.iter().filter_map(|(lease, owner)| {
-                let pane = owner.panes.iter().find(|p| &p.id == id)?;
-                Some((*lease, owner.channel.clone(), self.control && pane.writable))
-            });
-            let Some(owner) = matching.next() else {
-                return Reply::Gone;
+        if matches!(command, Request::List) {
+            return Reply::Catalog {
+                panes: self.catalog().1,
             };
-            if matching.next().is_some() || expected.is_some_and(|id| id != owner.0) {
-                return Reply::Gone;
-            }
-            (owner.1, owner.2)
-        };
-        if write && !writable {
-            return Reply::ReadOnly;
         }
-        let timeout = if self.remote {
-            PEER_TIMEOUT
-        } else {
-            LOCAL_TIMEOUT
+        let (channel, writable) = match self.route(&command, expected) {
+            Ok(route) => route,
+            Err(reply) => return reply,
         };
+        let timeout = self.timeout();
         let (reply, result) = mpsc::sync_channel(1);
         let call = Call {
             command,
@@ -169,7 +236,7 @@ impl Directory {
         &self,
         source: Option<(App, u32)>,
         stop: &AtomicBool,
-        mut exchange: impl FnMut(&Request) -> RemoteResult<Reply>,
+        mut exchange: impl FnMut(&Request, Instant) -> RemoteResult<Reply>,
     ) -> RemoteResult<()> {
         let check = |reply| -> RemoteResult<Vec<Pane>> {
             let Reply::Catalog { mut panes } = reply else {
@@ -194,11 +261,13 @@ impl Directory {
             Ok(panes)
         };
         let (send, receive) = mpsc::sync_channel::<Call>(1);
-        let lease = self.register(send, check(exchange(&Request::List)?)?);
+        let timeout = self.timeout();
+        let initial = check(exchange(&Request::List, Instant::now() + timeout)?)?;
+        let lease = self.register(send, initial);
         let mut next = Instant::now() + REFRESH;
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next {
-                let panes = check(exchange(&Request::List)?)?;
+                let panes = check(exchange(&Request::List, Instant::now() + timeout)?)?;
                 self.state
                     .lock()
                     .unwrap()
@@ -209,12 +278,7 @@ impl Directory {
                 next = Instant::now() + REFRESH;
             }
             match receive.recv_timeout(Duration::from_millis(150)) {
-                Ok(call) if Instant::now() >= call.expires => {
-                    let _ = call.reply.send(Reply::Busy);
-                }
-                Ok(call) => {
-                    let _ = call.reply.send(exchange(&call.command)?);
-                }
+                Ok(call) => lease.dispatch(call, stop, &mut exchange)?,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
@@ -231,7 +295,7 @@ impl Directory {
                 while !stop.load(Ordering::Acquire) {
                     if let Ok(mut link) = route.connect() {
                         delay = 1;
-                        let _ = directory.run(None, &stop, |request| link.exchange(request));
+                        let _ = directory.run(None, &stop, |request, _| link.exchange(request));
                     }
                     for _ in 0..delay * 10 {
                         if stop.load(Ordering::Acquire) {
@@ -361,6 +425,41 @@ impl Local {
     }
 }
 
+// Bound the whole local exchange, including any time spent in the queue.
+// A fresh per-syscall timeout would keep a stalled registration alive as
+// long as small fragments of a large frame continued to arrive.
+struct LocalSocket<'a> {
+    stream: &'a mut UnixStream,
+    expires: Instant,
+}
+
+impl LocalSocket<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.expires
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or(io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for LocalSocket<'_> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(data)
+    }
+}
+
+impl Write for LocalSocket<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 fn run_app(
     dir: &Directory,
     app: App,
@@ -368,11 +467,10 @@ fn run_app(
     stop: &AtomicBool,
     stream: &mut UnixStream,
 ) -> RemoteResult<()> {
-    stream.set_read_timeout(Some(LOCAL_TIMEOUT))?;
-    stream.set_write_timeout(Some(LOCAL_TIMEOUT))?;
-    dir.run(Some((app, pid)), stop, |request| {
-        wire::send(stream, request, wire::MAX_REQUEST)?;
-        Ok(wire::receive(stream, wire::MAX_REPLY)?)
+    dir.run(Some((app, pid)), stop, |request, expires| {
+        let mut socket = LocalSocket { stream, expires };
+        wire::send(&mut socket, request, wire::MAX_REQUEST)?;
+        Ok(wire::receive(&mut socket, wire::MAX_REPLY)?)
     })
 }
 
@@ -502,6 +600,10 @@ mod tests {
         let _new_owner = listen(&dir, true, count.clone());
         assert_eq!(api("input", key("two", 2, 6)).1["status"], "gone");
         assert_eq!(api("input", key("two", 2, 7)).0, 409);
+        // Even after the failed write cleared the frame, the old view
+        // cannot bind to a different registration of the same pane.
+        assert_eq!(api("frame", view("two", 2)).1["status"], "gone");
+        assert_eq!(api("frame", view("two", 3)).1["status"], "frame");
         let mut unsafe_text = key("two", 2, 8);
         unsafe_text["input"] = json!({"kind":"text","text":"a\rb","submit":false});
         assert_eq!(api("input", unsafe_text).0, 400);
@@ -573,8 +675,10 @@ mod tests {
             },
         };
         assert!(dir.owner(&"c".repeat(32)).is_none());
+        assert!(dir.catalog().1.is_empty());
         assert!(matches!(dir.handle(command()), Reply::Gone));
         drop(duplicate);
+        assert_eq!(dir.catalog().1.len(), 1);
         assert!(matches!(dir.handle(command()), Reply::Accepted));
         assert_eq!(writes.load(Ordering::Relaxed), 1);
 
@@ -593,6 +697,108 @@ mod tests {
     }
 
     #[test]
+    fn a_full_process_cannot_hide_other_apps_or_a_conflict_beyond_the_cap() {
+        let dir = Directory::new(true, false);
+        let (send, _receive) = mpsc::sync_channel(1);
+        let full = |app, pid| {
+            (0..wire::MAX_PANES)
+                .map(|i| Pane {
+                    id: format!("{pid:016x}{i:016x}"),
+                    app,
+                    pid,
+                    number: i as u32,
+                    ..pane(app == App::Forge)
+                })
+                .collect::<Vec<_>>()
+        };
+        let forge = full(App::Forge, 123);
+        let mut ember = full(App::Ember, 456);
+        ember[0].id.clone_from(&forge[0].id);
+        let _first = dir.register(send.clone(), forge);
+        let _second = dir.register(send, ember);
+        let panes = dir.catalog().1;
+        assert_eq!(panes.len(), wire::MAX_PANES);
+        assert!(
+            panes
+                .iter()
+                .all(|p| p.number != 0 && dir.owner(&p.id).is_some())
+        );
+        let mut other = panes.iter().filter(|p| p.app == App::Ember);
+        assert_eq!(other.clone().count(), wire::MAX_PANES / 2);
+        assert!(other.all(|p| !p.writable));
+    }
+
+    #[test]
+    fn queued_writes_recheck_the_current_catalog_and_shutdown_flag() {
+        let dir = Directory::new(true, false);
+        let (send, _receive) = mpsc::sync_channel(1);
+        let lease = dir.register(send.clone(), vec![pane(true)]);
+        let stop = AtomicBool::new(false);
+        let dispatch = |expires| {
+            let (reply, result) = mpsc::sync_channel(1);
+            let call = Call {
+                command: Request::Write {
+                    pane: pane(true).id,
+                    generation: 7,
+                    input: wire::Input::Key {
+                        key: wire::Key::Enter,
+                    },
+                },
+                expires,
+                reply,
+            };
+            lease
+                .dispatch(call, &stop, |_, _| panic!("unexpected dispatch"))
+                .unwrap();
+            result.recv().unwrap()
+        };
+        assert!(matches!(dispatch(Instant::now()), Reply::Busy));
+        let future = Instant::now() + LOCAL_TIMEOUT;
+        stop.store(true, Ordering::Release);
+        assert!(matches!(dispatch(future), Reply::Gone));
+        stop.store(false, Ordering::Release);
+        let duplicate = dir.register(send, vec![pane(true)]);
+        assert!(matches!(dispatch(future), Reply::Gone));
+        drop(duplicate);
+        dir.state
+            .lock()
+            .unwrap()
+            .owners
+            .get_mut(&lease.id)
+            .unwrap()
+            .panes = vec![pane(false)];
+        assert!(matches!(dispatch(future), Reply::ReadOnly));
+    }
+
+    #[test]
+    fn partial_local_replies_do_not_extend_the_record_deadline() {
+        let (mut broker, mut app) = UnixStream::pair().unwrap();
+        let mut socket = LocalSocket {
+            stream: &mut broker,
+            expires: Instant::now() + LOCAL_TIMEOUT,
+        };
+        wire::send(&mut socket, &Request::List, wire::MAX_REQUEST).unwrap();
+        assert!(matches!(
+            wire::receive(&mut app, wire::MAX_REQUEST).unwrap(),
+            Request::List
+        ));
+        app.write_all(b"ab").unwrap();
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'a']);
+        socket.expires = Instant::now();
+        // Even with more bytes ready to read, no new operation can start.
+        assert_eq!(
+            socket.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            socket.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
     fn catalog_requires_real_app_and_pid_and_unique_pane_ids() {
         for (app, pid, count) in [
             (App::Anvil, 123, 1),
@@ -602,7 +808,7 @@ mod tests {
             let dir = Directory::new(true, false);
             let stop = AtomicBool::new(true);
             assert!(
-                dir.run(Some((app, pid)), &stop, |_| Ok(Reply::Catalog {
+                dir.run(Some((app, pid)), &stop, |_, _| Ok(Reply::Catalog {
                     panes: vec![pane(true); count]
                 }))
                 .is_err()
