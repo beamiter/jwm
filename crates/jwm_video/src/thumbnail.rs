@@ -12,11 +12,45 @@ const WIDTH: u32 = 160;
 const HEIGHT: u32 = 90;
 const BYTES: usize = 160 * 90 * 4;
 const HEADER: usize = 24;
-// Exactly eight decoded 160×90 RGBA frames (460,800 pixel bytes).
+// Exactly eight decoded 160×90 RGBA frames (460,800 pixel bytes, plus
+// their fixed packet headers). Consumers share the immutable packet.
 const CACHE_FRAMES: usize = 8;
 const MAGIC: &[u8; 8] = b"JWMTILE1";
 const VALID: &[u8; 8] = b"JWMVALID";
 const CHANGED: &[u8; 8] = b"JWMVFAIL";
+/// Immutable, shared decoded RGBA pixels. Retain the validated packet rather
+/// than allocating and copying its payload for both the cache and GTK.
+#[derive(Clone, Debug)]
+pub struct ThumbnailPixels(Arc<PixelPacket>);
+
+#[derive(Debug)]
+struct PixelPacket {
+    bytes: Box<[u8]>,
+}
+
+impl ThumbnailPixels {
+    fn from_packet(bytes: Vec<u8>) -> Self {
+        debug_assert_eq!(bytes.len(), HEADER + BYTES);
+        Self(Arc::new(PixelPacket {
+            bytes: bytes.into_boxed_slice(),
+        }))
+    }
+}
+
+impl AsRef<[u8]> for ThumbnailPixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes[HEADER..]
+    }
+}
+
+impl std::ops::Deref for ThumbnailPixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Thumbnail {
     pub source_id: u64,
@@ -24,7 +58,7 @@ pub struct Thumbnail {
     pub actual_seconds: f64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: ThumbnailPixels,
 }
 struct Selection {
     id: u64,
@@ -501,7 +535,7 @@ fn run_child(
     }
     Ok(bytes)
 }
-fn decode_result(request: &Request, mut bytes: Vec<u8>) -> Result<Thumbnail, String> {
+fn decode_result(request: &Request, bytes: Vec<u8>) -> Result<Thumbnail, String> {
     if bytes.len() != HEADER + BYTES || &bytes[..8] != MAGIC {
         return Err("Invalid preview response".into());
     }
@@ -517,7 +551,7 @@ fn decode_result(request: &Request, mut bytes: Vec<u8>) -> Result<Thumbnail, Str
         actual_seconds: time as f64 / 1e9,
         width,
         height,
-        rgba: bytes.split_off(HEADER),
+        rgba: ThumbnailPixels::from_packet(bytes),
     })
 }
 fn limits() -> Result<(), String> {
@@ -893,6 +927,58 @@ mod result_wake_tests {
     }
 
     #[test]
+    fn decoded_thumbnail_shares_only_payload_and_survives_cache_retirement() {
+        let file = File::open("/dev/null").unwrap();
+        let request = Request {
+            epoch: 1,
+            selection: Selection {
+                id: 7,
+                path: PathBuf::from("/dev/null"),
+                version: FileVersion::from(&file.metadata().unwrap()),
+                stamp: vec![1],
+                file,
+            },
+            seconds: 3.,
+            validation: false,
+        };
+        let executable = executable_version(Path::new("/proc/self/exe")).unwrap();
+        let mut packet = vec![0; HEADER + BYTES];
+        packet[..8].copy_from_slice(MAGIC);
+        packet[8..12].copy_from_slice(&WIDTH.to_le_bytes());
+        packet[12..16].copy_from_slice(&HEIGHT.to_le_bytes());
+        packet[16..24].copy_from_slice(&3_125_000_000_u64.to_le_bytes());
+        for (i, byte) in packet[HEADER..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected = packet[HEADER..].to_vec();
+        let ptr = packet[HEADER..].as_ptr();
+        let mut bad = packet.clone();
+        bad[0] ^= 1;
+        assert!(decode_result(&request, bad).is_err());
+        let mut bad = packet.clone();
+        bad[8] ^= 1;
+        assert!(decode_result(&request, bad).is_err());
+        assert!(decode_result(&request, packet[..packet.len() - 1].to_vec()).is_err());
+        let frame = decode_result(&request, packet).unwrap();
+        assert_eq!(frame.actual_seconds, 3.125);
+        assert_eq!(frame.rgba.as_ref(), expected);
+        assert_eq!(frame.rgba.as_ptr(), ptr);
+        let mut cache = FrameCache::default();
+        cache.prepare(&request.selection, Some(executable));
+        cache.remember(&frame);
+        let cached = cache.take(3.).unwrap();
+        assert_eq!(cached.rgba.as_ptr(), ptr);
+        cache.remember(&cached);
+        // GTK's existing Bytes::from_owned owns a clone of the shared
+        // immutable payload. Cache clear and producer drop cannot invalidate it.
+        let display = gtk::glib::Bytes::from_owned(frame.rgba);
+        drop(cached);
+        cache.clear();
+        assert_eq!(display.as_ref(), expected);
+        assert_eq!(display.as_ref().as_ptr(), ptr);
+    }
+
+    #[test]
     fn frame_cache_is_bounded_exact_and_invalidates_source_and_executable() {
         let file = File::open("/dev/null").unwrap();
         let version = FileVersion::from(&file.metadata().unwrap());
@@ -913,7 +999,7 @@ mod result_wake_tests {
                 actual_seconds: index as f64,
                 width: WIDTH,
                 height: HEIGHT,
-                rgba: vec![index as u8; BYTES],
+                rgba: ThumbnailPixels::from_packet(vec![index as u8; HEADER + BYTES]),
             };
             cache.remember(&frame);
         }
@@ -921,7 +1007,7 @@ mod result_wake_tests {
         assert!(cache.take(0.).is_none());
         assert!(cache.take(1.000001).is_none());
         let one = cache.take(1.).unwrap();
-        assert_eq!(one.rgba, vec![1; BYTES]);
+        assert_eq!(one.rgba.as_ref(), &[1; BYTES]);
         cache.remember(&one);
         cache.prepare(&selection, Some(executable));
         assert_eq!(cache.take(1.).unwrap().actual_seconds, 1.);

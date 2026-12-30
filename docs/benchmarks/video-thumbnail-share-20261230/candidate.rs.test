@@ -1,0 +1,302 @@
+use super::*;
+const WIDTH: u32 = 160;
+const HEIGHT: u32 = 90;
+const BYTES: usize = 160 * 90 * 4;
+const HEADER: usize = 24;
+// Exactly eight decoded 160×90 RGBA frames (460,800 pixel bytes, plus
+// their fixed packet headers). Consumers share the immutable packet.
+const CACHE_FRAMES: usize = 8;
+const MAGIC: &[u8; 8] = b"JWMTILE1";
+/// Immutable, shared decoded RGBA pixels. Retain the validated packet rather
+/// than allocating and copying its payload for both the cache and GTK.
+#[derive(Clone, Debug)]
+pub struct ThumbnailPixels(Arc<PixelPacket>);
+
+#[derive(Debug)]
+struct PixelPacket {
+    bytes: Box<[u8]>,
+}
+
+impl ThumbnailPixels {
+    fn from_packet(bytes: Vec<u8>) -> Self {
+        debug_assert_eq!(bytes.len(), HEADER + BYTES);
+        Self(Arc::new(PixelPacket {
+            bytes: bytes.into_boxed_slice(),
+        }))
+    }
+}
+
+impl AsRef<[u8]> for ThumbnailPixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes[HEADER..]
+    }
+}
+
+impl std::ops::Deref for ThumbnailPixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Thumbnail {
+    pub source_id: u64,
+    pub requested_seconds: f64,
+    pub actual_seconds: f64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: ThumbnailPixels,
+}
+struct Selection {
+    id: u64,
+    path: PathBuf,
+    version: FileVersion,
+    stamp: Vec<u8>,
+    file: File,
+}
+struct Request {
+    epoch: u64,
+    selection: Selection,
+    seconds: f64,
+    validation: bool,
+}
+// Worker-local only: never persist previews or reuse across source or
+// executable generations. A hit still requires the bounded validation child.
+struct CacheSource {
+    id: u64,
+    path: PathBuf,
+    version: FileVersion,
+    stamp: Vec<u8>,
+    executable: FileVersion,
+}
+#[derive(Default)]
+struct FrameCache {
+    source: Option<CacheSource>,
+    frames: VecDeque<Thumbnail>,
+}
+impl FrameCache {
+    fn prepare(&mut self, selection: &Selection, executable: Option<FileVersion>) {
+        let same = self.source.as_ref().is_some_and(|source| {
+            Some(source.executable) == executable
+                && source.id == selection.id
+                && source.path.as_os_str() == selection.path.as_os_str()
+                && source.version == selection.version
+                && source.stamp == selection.stamp
+        });
+        if !same {
+            self.clear();
+            self.source = executable.map(|executable| CacheSource {
+                id: selection.id,
+                path: selection.path.clone(),
+                version: selection.version,
+                stamp: selection.stamp.clone(),
+                executable,
+            });
+        }
+    }
+
+    fn clear(&mut self) {
+        self.source = None;
+        self.frames.clear();
+    }
+
+    fn take(&mut self, seconds: f64) -> Option<Thumbnail> {
+        let index = self
+            .frames
+            .iter()
+            .position(|frame| frame.requested_seconds.to_bits() == seconds.to_bits())?;
+        self.frames.remove(index)
+    }
+
+    fn remember(&mut self, frame: &Thumbnail) {
+        if self
+            .source
+            .as_ref()
+            .is_none_or(|source| source.id != frame.source_id)
+            || frame.width != WIDTH
+            || frame.height != HEIGHT
+            || frame.rgba.len() != BYTES
+        {
+            return;
+        }
+        let _ = self.take(frame.requested_seconds);
+        if self.frames.len() == CACHE_FRAMES {
+            self.frames.pop_back();
+        }
+        self.frames.push_front(frame.clone());
+    }
+}
+
+fn decode_result(request: &Request, bytes: Vec<u8>) -> Result<Thumbnail, String> {
+    if bytes.len() != HEADER + BYTES || &bytes[..8] != MAGIC {
+        return Err("Invalid preview response".into());
+    }
+    let width = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    if width != WIDTH || height != HEIGHT {
+        return Err("Invalid preview dimensions".into());
+    }
+    let time = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    Ok(Thumbnail {
+        source_id: request.selection.id,
+        requested_seconds: request.seconds,
+        actual_seconds: time as f64 / 1e9,
+        width,
+        height,
+        rgba: ThumbnailPixels::from_packet(bytes),
+    })
+}
+
+
+pub fn exercise(cold: bool, count: usize, packet: &[u8], check: bool) -> u64 {
+    let file=File::open("/dev/null").unwrap();
+    let mut request=Request{epoch:1,selection:Selection{id:1,path:"/dev/null".into(),
+                       version:FileVersion(1),stamp:vec![1],file},seconds:0.,validation:false};
+    let mut cache=FrameCache::default();
+    cache.prepare(&request.selection,Some(FileVersion(2)));
+    if !cold {
+        for i in 0..CACHE_FRAMES {
+            request.seconds=i as f64;
+            let frame=decode_result(&request,packet.to_vec()).unwrap();
+            cache.remember(&frame);
+        }
+    }
+    let mut sum=0;
+    for i in 0..count {
+        request.seconds=(i%CACHE_FRAMES) as f64;
+        let frame=if cold {decode_result(&request,packet.to_vec()).unwrap()}
+            else {cache.take(request.seconds).unwrap()};
+        cache.remember(&frame);
+        if check {
+            assert_eq!(&frame.rgba[..],&packet[HEADER..]);
+            assert_eq!(frame.actual_seconds,3.125);
+            assert_eq!(frame.source_id,1);
+            assert_eq!(frame.requested_seconds,request.seconds);
+        }
+        sum += u64::from(frame.rgba[(i*113)%BYTES]);
+        std::hint::black_box(&frame);
+    }
+    assert_eq!(cache.frames.len(),CACHE_FRAMES);
+    sum
+}
+fn executable_version(path: &Path) -> Option<FileVersion> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then(|| FileVersion::from(&metadata))
+}
+    #[test]
+    fn decoded_thumbnail_shares_only_payload_and_survives_cache_retirement() {
+        let file = File::open("/dev/null").unwrap();
+        let request = Request {
+            epoch: 1,
+            selection: Selection {
+                id: 7,
+                path: PathBuf::from("/dev/null"),
+                version: FileVersion::from(&file.metadata().unwrap()),
+                stamp: vec![1],
+                file,
+            },
+            seconds: 3.,
+            validation: false,
+        };
+        let executable = executable_version(Path::new("/proc/self/exe")).unwrap();
+        let mut packet = vec![0; HEADER + BYTES];
+        packet[..8].copy_from_slice(MAGIC);
+        packet[8..12].copy_from_slice(&WIDTH.to_le_bytes());
+        packet[12..16].copy_from_slice(&HEIGHT.to_le_bytes());
+        packet[16..24].copy_from_slice(&3_125_000_000_u64.to_le_bytes());
+        for (i, byte) in packet[HEADER..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected = packet[HEADER..].to_vec();
+        let ptr = packet[HEADER..].as_ptr();
+        let mut bad = packet.clone();
+        bad[0] ^= 1;
+        assert!(decode_result(&request, bad).is_err());
+        let mut bad = packet.clone();
+        bad[8] ^= 1;
+        assert!(decode_result(&request, bad).is_err());
+        assert!(decode_result(&request, packet[..packet.len() - 1].to_vec()).is_err());
+        let frame = decode_result(&request, packet).unwrap();
+        assert_eq!(frame.actual_seconds, 3.125);
+        assert_eq!(frame.rgba.as_ref(), expected);
+        assert_eq!(frame.rgba.as_ptr(), ptr);
+        let mut cache = FrameCache::default();
+        cache.prepare(&request.selection, Some(executable));
+        cache.remember(&frame);
+        let cached = cache.take(3.).unwrap();
+        assert_eq!(cached.rgba.as_ptr(), ptr);
+        cache.remember(&cached);
+        // GTK's existing Bytes::from_owned owns a clone of the shared
+        // immutable payload. Cache clear and producer drop cannot invalidate it.
+        let display = gtk::glib::Bytes::from_owned(frame.rgba);
+        drop(cached);
+        cache.clear();
+        assert_eq!(display.as_ref(), expected);
+        assert_eq!(display.as_ref().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn frame_cache_is_bounded_exact_and_invalidates_source_and_executable() {
+        let file = File::open("/dev/null").unwrap();
+        let version = FileVersion::from(&file.metadata().unwrap());
+        let mut selection = Selection {
+            id: 7,
+            path: PathBuf::from("/dev/null"),
+            version,
+            stamp: vec![1],
+            file,
+        };
+        let executable = executable_version(Path::new("/proc/self/exe")).unwrap();
+        let mut cache = FrameCache::default();
+        cache.prepare(&selection, Some(executable));
+        for index in 0..=CACHE_FRAMES {
+            let frame = Thumbnail {
+                source_id: 7,
+                requested_seconds: index as f64,
+                actual_seconds: index as f64,
+                width: WIDTH,
+                height: HEIGHT,
+                rgba: ThumbnailPixels::from_packet(vec![index as u8; HEADER + BYTES]),
+            };
+            cache.remember(&frame);
+        }
+        assert_eq!(cache.frames.len(), CACHE_FRAMES);
+        assert!(cache.take(0.).is_none());
+        assert!(cache.take(1.000001).is_none());
+        let one = cache.take(1.).unwrap();
+        assert_eq!(one.rgba.as_ref(), &[1; BYTES]);
+        cache.remember(&one);
+        cache.prepare(&selection, Some(executable));
+        assert_eq!(cache.take(1.).unwrap().actual_seconds, 1.);
+        cache.remember(&one);
+        selection.id += 1;
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        assert!(cache.frames.is_empty());
+        let mut one = one;
+        one.source_id = selection.id;
+        cache.remember(&one);
+        selection.version = executable;
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        selection.stamp.push(2);
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        selection.path.push("other");
+        cache.prepare(&selection, Some(executable));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        cache.prepare(&selection, Some(version));
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        cache.prepare(&selection, None);
+        assert!(cache.frames.is_empty());
+        cache.remember(&one);
+        assert!(cache.frames.is_empty());
+    }
+
