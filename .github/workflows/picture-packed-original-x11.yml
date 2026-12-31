@@ -116,6 +116,7 @@ jobs:
           path: |
             ${{ runner.temp }}/packed-original/*/receipt.json
             ${{ runner.temp }}/packed-original/*/trace.log
+            ${{ runner.temp }}/packed-original/*/toggle-discovery.json
             ${{ runner.temp }}/packed-original/summary.json
             ${{ runner.temp }}/packed-original/revisions.txt
             ${{ runner.temp }}/packed-original/binary-sha256.txt

@@ -2,6 +2,7 @@
 """Exact native Fit -> Original -> Fit pixel and trace witnesses on private X11."""
 import argparse
 import ctypes as c
+from collections import deque
 import hashlib
 import importlib.util
 import json
@@ -113,34 +114,82 @@ def wait_patch(exposure, window, rgb):
     return pixels.poll(sample, f"81 exact center pixels {rgb}")
 
 
-def button_center(atspi, pid, width, height):
+def button_center(atspi, pid, width, height, diagnostic=None):
+    """Identify an actionable Original control in the sole visible Preview frame.
+
+    A GTK button can expose an identically named descendant label. Its
+    geometry is not a second button and must not be used as an input target.
+    Keep a bounded description of the actually observed matches for failures.
+    """
     desktop = atspi.get_desktop(0)
     if desktop is None:
         return None
     candidates = []
-    for i in range(desktop.get_child_count()):
+    matches = []
+    frame_count = 0
+    remaining = 500
+    desktop_count = desktop.get_child_count()
+    incomplete = desktop_count > 500
+    for i in range(min(desktop_count, 500)):
         app = desktop.get_child_at_index(i)
         if app is None or app.get_process_id() != pid:
             continue
-        queue = [app]
-        budget = 500
-        while queue and budget:
-            item = queue.pop(0)
-            budget -= 1
+        queue = deque([(app, False)])
+        while queue and remaining:
+            item, inside = queue.popleft()
+            remaining -= 1
             state = item.get_state_set()
-            if item.get_name() == "原始尺寸（100%）" and state.contains(atspi.StateType.SHOWING) and state.contains(atspi.StateType.SENSITIVE):
+            role = item.get_role()
+            name = item.get_name()
+            showing = state.contains(atspi.StateType.SHOWING)
+            sensitive = state.contains(atspi.StateType.SENSITIVE)
+            # Do not accept a same-named control in the main Files listing
+            # or another accessible top-level window.
+            if role in (atspi.Role.FRAME, atspi.Role.WINDOW):
+                inside = showing and name == "JWM Files · Preview"
+                frame_count += int(inside)
+            if name == "原始尺寸（100%）":
+                bounds = None
                 component = item.get_component_iface()
                 if component:
                     b = component.get_extents(atspi.CoordType.WINDOW)
-                    if b.width > 0 and b.height > 0 and b.x >= 0 and b.y >= 0 and b.x+b.width <= width and b.y+b.height <= height:
-                        candidates.append([b.x+b.width//2, b.y+b.height//2])
-            for k in range(min(item.get_child_count(), budget)):
+                    bounds = [b.x, b.y, b.width, b.height]
+                valid = (
+                    inside and showing and sensitive
+                    and role in (atspi.Role.TOGGLE_BUTTON, atspi.Role.PUSH_BUTTON)
+                    and bounds is not None
+                    and b.width > 0 and b.height > 0
+                    and b.x >= 0 and b.y >= 0
+                    and b.x + b.width <= width and b.y + b.height <= height
+                )
+                if len(matches) < 64:
+                    matches.append({"role": str(role), "preview_frame": inside,
+                                    "showing": showing, "sensitive": sensitive,
+                                    "bounds": bounds, "eligible": valid})
+                if valid:
+                    candidates.append([b.x+b.width//2, b.y+b.height//2])
+            # Bound the total queued work, not only the number visited.
+            count = item.get_child_count()
+            admitted = min(count, max(0, remaining-len(queue)))
+            incomplete |= admitted != count
+            for k in range(admitted):
                 child = item.get_child_at_index(k)
                 if child is not None:
-                    queue.append(child)
-    if len(candidates) > 1:
-        raise RuntimeError("ambiguous Original toggle")
-    return candidates[0] if candidates else None
+                    queue.append((child, inside))
+            # If the scan reaches its cap, report incomplete discovery rather
+            # than claiming uniqueness from the partial result.
+        if remaining == 0:
+            break
+    if diagnostic is not None:
+        diagnostic.write_text(json.dumps({"preview_frames": frame_count,
+                                          "matches": matches,
+                                          "budget_exhausted": incomplete or remaining == 0},
+                                         indent=2) + "\n")
+    if incomplete or remaining == 0:
+        raise RuntimeError("Original discovery budget exhausted")
+    if frame_count > 1 or len(candidates) > 1:
+        raise RuntimeError("ambiguous Original toggle or Preview frame")
+    return candidates[0] if frame_count == 1 and candidates else None
 
 
 def hwm(pid):
@@ -187,7 +236,8 @@ def run(binary, output, layout):
         pixels.xdo("windowfocus", "--sync", str(preview))
         def toggle():
             try:
-                return button_center(Atspi, pid, *pixels.window_size(exposure, preview))
+                return button_center(Atspi, pid, *pixels.window_size(exposure, preview),
+                                     diagnostic=output / "toggle-discovery.json")
             except GLib.Error:
                 return None
         center = pixels.poll(toggle, "visible, owned Original toggle")
