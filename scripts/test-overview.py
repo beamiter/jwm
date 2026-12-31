@@ -94,6 +94,11 @@ def private_run(binary, backend, work, children):
             except (TimeoutError, ConnectionRefusedError):
                 pass
             time.sleep(.045)
+        if wm.poll() is None and ipc.is_socket():
+            for key in ("get_tab_bar", "get_effects", "get_metrics"):
+                print(key, query(key), flush=True)
+            for key in ("getwindowfocus", "getactivewindow"):
+                subprocess.run(["xdotool", key, "getwindowname"], env=env, timeout=5)
         raise AssertionError(f"{backend} timed out waiting for {label}")
 
     def xdo(*args):
@@ -160,7 +165,7 @@ def private_run(binary, backend, work, children):
     require(survivors == tabs() and focused(current), "withdrawal promoted a replacement")
 
     open_prism()
-    xdo("key", "Next", "Space")
+    xdo("key", "Next", "space")
     wait(lambda: not active(ipc) and focused(survivors[6]), "PageDown and Space")
     open_prism()
     xdo("mousemove", start, 340, "mousedown", 1)

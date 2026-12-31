@@ -10165,44 +10165,56 @@ pub(crate) mod keyboard_grab_tests {
 
     #[test]
     fn overview_edge_and_page_refresh_a_pruned_selection_even_without_an_index_move() {
-        for (to_end, page) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut backend = GrabSpyBackend::new();
-            let mut jwm = jwm(&mut backend);
-            let a = overview_window(&mut jwm, 0xa11);
-            let b = overview_window(&mut jwm, 0xa12);
-            let c = overview_window(&mut jwm, 0xa13);
-            jwm.toggle_overview(&mut backend, &NO_ARG)
-                .expect("overview opens");
-            jwm.jump_overview_edge(&mut backend, to_end)
-                .expect("select the edge");
-            let closed = if to_end { c } else { a };
-            jwm.unmanage(&mut backend, Some(closed), true)
-                .expect("window closes");
-            let old_pushes = backend.overview_windows.len();
-
-            if page {
-                jwm.page_overview(&mut backend, if to_end { 1 } else { -1 })
-                    .expect("page after close");
-            } else {
+        for withdrawn in [true, false] {
+            for (to_end, page) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut backend = GrabSpyBackend::new();
+                let mut jwm = jwm(&mut backend);
+                let a = overview_window(&mut jwm, 0xa11);
+                let b = overview_window(&mut jwm, 0xa12);
+                let c = overview_window(&mut jwm, 0xa13);
+                jwm.toggle_overview(&mut backend, &NO_ARG)
+                    .expect("overview opens");
                 jwm.jump_overview_edge(&mut backend, to_end)
-                    .expect("edge after close");
-            }
+                    .expect("select the edge");
+                let closed = if to_end { c } else { a };
+                let old_pushes = backend.overview_windows.len();
+                if withdrawn {
+                    jwm.unmanage(&mut backend, Some(closed), true)
+                        .expect("window closes");
+                    assert_eq!(backend.overview_windows.len(), old_pushes + 1);
+                    assert_eq!(jwm.features.overview.get_selected_client(), Some(b));
+                    assert!(jwm.features.overview.replacement);
+                } else {
+                    // No withdrawal hook. Navigation must still detect a hidden client.
+                    jwm.state.clients[closed].state.is_hidden = true;
+                    assert_eq!(backend.overview_windows.len(), old_pushes);
+                }
 
-            let expected = if to_end {
-                [0xa11, 0xa12]
-            } else {
-                [0xa12, 0xa13]
+                if page {
+                    jwm.page_overview(&mut backend, if to_end { 1 } else { -1 })
+                        .expect("page after close");
+                } else {
+                    jwm.jump_overview_edge(&mut backend, to_end)
+                        .expect("edge after close");
+                }
+
+                let expected = if to_end {
+                    [0xa11, 0xa12]
+                } else {
+                    [0xa12, 0xa13]
+                }
+                .map(WindowId::from_raw)
+                .to_vec();
+                assert_eq!(
+                    backend.overview_windows.len(),
+                    old_pushes + 1,
+                    "end={to_end}, page={page}, withdrawn={withdrawn}: refresh exactly once"
+                );
+                assert_eq!(backend.overview_windows.last(), Some(&expected));
+                assert_eq!(backend.overview_selection, Some(WindowId::from_raw(0xa12)));
+                assert!(!jwm.features.overview.replacement);
+                assert_eq!(jwm.features.overview.get_selected_client(), Some(b));
             }
-            .map(WindowId::from_raw)
-            .to_vec();
-            assert_eq!(
-                backend.overview_windows.len(),
-                old_pushes + 1,
-                "end={to_end}, page={page}: the pruned list must be re-sent"
-            );
-            assert_eq!(backend.overview_windows.last(), Some(&expected));
-            assert_eq!(backend.overview_selection, Some(WindowId::from_raw(0xa12)));
-            assert_eq!(jwm.features.overview.get_selected_client(), Some(b));
         }
     }
 

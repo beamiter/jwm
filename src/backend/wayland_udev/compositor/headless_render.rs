@@ -15557,3 +15557,78 @@ fn wayland_layout_preview_releases_badge_and_never_inherits_capture_or_lock() {
         assert!(!compositor.layout_preview.active());
     }
 }
+
+#[cfg(feature = "x11-backends")]
+#[test]
+#[ignore = "paired GL timer benchmark, requires JWM_OVERVIEW_SKY_BASELINE"]
+fn overview_sky_paired_timer() {
+    use crate::backend::x11::compositor::shaders as s;
+    let h = HeadlessGl::new(GlApi::GlCore33).expect("desktop GL 3.3 required");
+    let gl = &h.gl;
+    let baseline = std::fs::read_to_string(
+        std::env::var_os("JWM_OVERVIEW_SKY_BASELINE").expect("set JWM_OVERVIEW_SKY_BASELINE"),
+    )
+    .expect("read baseline shader");
+    let current = include_str!("../../compositor_common/overview_sky.glsl");
+    assert_ne!(baseline, current);
+    let old = s::OVERVIEW_BG_FRAGMENT_SHADER.replace(current, &baseline);
+    assert_ne!(old, s::OVERVIEW_BG_FRAGMENT_SHADER);
+    let programs = [old.as_str(), s::OVERVIEW_BG_FRAGMENT_SHADER]
+        .map(|source| link(gl, s::VERTEX_SHADER, source).unwrap());
+    let (w, h) = (1280, 720);
+    let projection = ortho(w as f32, h as f32);
+    unsafe {
+        eprintln!(
+            "renderer={} version={}",
+            gl.get_parameter_string(glow::RENDERER),
+            gl.get_parameter_string(glow::VERSION)
+        );
+        let query = gl.create_query().unwrap();
+        let draw = |index: usize, angle, spin| {
+            let program = programs[index];
+            let pixels = render_program_frame(
+                gl,
+                program,
+                [0; 4],
+                w,
+                h,
+                [0.; 4],
+                |gl| {
+                    let u = |name: &str| gl.get_uniform_location(program, name);
+                    gl.uniform_4_f32(u("u_rect").as_ref(), 0., 0., w as f32, h as f32);
+                    gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &projection);
+                    gl.uniform_1_f32(u("u_opacity").as_ref(), 1.);
+                    gl.uniform_1_i32(u("u_overview").as_ref(), 1);
+                    gl.uniform_1_f32(u("u_angle").as_ref(), angle);
+                    gl.uniform_1_f32(u("u_spin").as_ref(), spin);
+                    gl.uniform_2_f32(u("u_ground").as_ref(), 0.14, 0.72);
+                    gl.uniform_3_f32(u("u_accent").as_ref(), 0.75, 0.23, 0.49);
+                },
+                |gl| {
+                    gl.begin_query(glow::TIME_ELAPSED, query);
+                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    gl.end_query(glow::TIME_ELAPSED);
+                },
+            );
+            let ns = gl.get_query_parameter_u64(query, glow::QUERY_RESULT);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert!(ns > 0);
+            (pixels, ns)
+        };
+        for i in 0..36 {
+            let angle = i as f32 * 0.17;
+            let spin = (angle * 2.).sin().abs();
+            let first = i % 2;
+            let (a, t1) = draw(first, angle, spin);
+            let (b, t2) = draw(1 - first, angle, spin);
+            let diff = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(diff <= 1, "pair {i}, max RGBA8 difference {diff}");
+            let (base, patch) = if first == 0 { (t1, t2) } else { (t2, t1) };
+            eprintln!("sky_pair,{i},{first},{base},{patch},{diff}");
+        }
+        gl.delete_query(query);
+        for program in programs {
+            gl.delete_program(program);
+        }
+    }
+}
