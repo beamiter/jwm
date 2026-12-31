@@ -193,7 +193,14 @@ fn tags_with_span_policy<const FAST: bool>(text: &str) -> std::collections::BTre
         0
     };
     if has_inline && result.len() < 64 {
-        extract_inline_tags(text, frontmatter_end, spans, &mut result);
+        // Long notes can contain thousands of repetitions. Keep short
+        // notes on the direct insertion path, avoiding an extra lookup for
+        // their typically small number of distinct tags.
+        if text.len() >= 1024 {
+            extract_inline_tags::<true>(text, frontmatter_end, spans, &mut result);
+        } else {
+            extract_inline_tags::<false>(text, frontmatter_end, spans, &mut result);
+        }
     }
     if result.len() > 64 {
         return std::collections::BTreeSet::new();
@@ -277,13 +284,16 @@ fn push_yaml_tag(raw: &str, out: &mut std::collections::BTreeSet<String>) {
     }
 }
 
-fn extract_inline_tags(
+fn extract_inline_tags<const REUSE: bool>(
     text: &str,
     min_offset: usize,
     spans: &[std::ops::Range<usize>],
     out: &mut std::collections::BTreeSet<String>,
 ) {
     debug_assert!(out.len() < 64);
+    // Directly insert the first 64 valid candidates. If the set still
+    // has room after that, repetitions are proven to have occurred.
+    let mut direct = 64;
     for span in spans {
         if span.end <= min_offset {
             continue;
@@ -307,13 +317,20 @@ fn extract_inline_tags(
                     })
                     .unwrap_or(rest.len());
                 let candidate = &rest[..len];
-                let has_letter = candidate.chars().any(char::is_alphabetic);
-                if has_letter
+                // An exact already-normalized name cannot change the set.
+                // Check it before allocating another lowercase String. The
+                // token scan above already admits only a subset of valid_tag's
+                // characters; the remaining letter and length checks imply
+                // nonempty and the stricter 64-character source bound.
+                if (!REUSE || direct != 0 || !out.contains(candidate))
+                    && candidate.chars().any(char::is_alphabetic)
                     && !candidate.starts_with('-')
                     && !candidate.starts_with('/')
                     && candidate.chars().count() <= 64
-                    && valid_tag(candidate)
                 {
+                    if REUSE && direct != 0 {
+                        direct -= 1;
+                    }
                     // Inline tags are the last metadata source, and the
                     // existing 64-distinct-tag limit ignores all remaining
                     // inline tokens once full. No later token can replace
@@ -345,6 +362,27 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_inline_tags_keep_case_unicode_and_source_limits() {
+        let body =
+            "#rust #notes #开发 #Rust #İ #i\u{307} #K #k #a.b #123 #-bad #/bad ".repeat(4096);
+        let text = format!("---\ntags: [extra, rust]\n---\n{body}\n<!-- jwm-tags: comment -->\n");
+        let expected = [
+            "a", "comment", "extra", "i\u{307}", "k", "notes", "rust", "开发",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(tags(&text), expected);
+        let exact = "a".repeat(64);
+        let over = "b".repeat(65);
+        let text = format!(
+            "#{} #{} #{} #a #a `#hidden`\n~~~\n#secret\n~~~\n",
+            exact, over, exact
+        );
+        assert_eq!(tags(&text), ["a".into(), exact].into_iter().collect());
+    }
 
     #[test]
     fn saturated_inline_tags_preserve_first_distinct_names_and_metadata_precedence() {
