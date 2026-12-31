@@ -135,6 +135,35 @@ fn sqlite_full(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool 
     })
 }
 
+// Existing revision-3 catalogs retain their original trigger. Upgrade only
+// that exact known definition, as part of a normal writer transaction.
+// No read-side migration, FTS rebuild, or extra generation change is needed.
+const LEGACY_CONTENT_TERMS_UPDATE: &str = "CREATE TRIGGER docs_update AFTER UPDATE ON docs BEGIN
+    INSERT INTO content_terms(content_terms, rowid, folded) VALUES ('delete', old.id, old.folded);
+    INSERT INTO content_terms(rowid, folded) VALUES (new.id, new.folded);
+END";
+
+fn upgrade_content_terms_update(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let trigger: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='docs_update'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if trigger.as_deref() == Some(LEGACY_CONTENT_TERMS_UPDATE) {
+        tx.execute_batch(
+            "DROP TRIGGER docs_update;
+             CREATE TRIGGER docs_update AFTER UPDATE ON docs
+             WHEN new.id <> old.id OR new.folded <> old.folded BEGIN
+                 INSERT INTO content_terms(content_terms, rowid, folded) VALUES ('delete', old.id, old.folded);
+                 INSERT INTO content_terms(rowid, folded) VALUES (new.id, new.folded);
+             END;",
+        )?;
+    }
+    Ok(())
+}
+
 fn upgrade_schema(db: &mut Connection, budget: i64) -> Result<()> {
     limit_database(db, "main", budget)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
@@ -1245,6 +1274,7 @@ impl Store {
             "DELETE FROM docs WHERE root_id=? AND relative NOT IN (SELECT relative FROM research_stage)",
             [snapshot.id],
         )?;
+        upgrade_content_terms_update(&tx)?;
         tx.execute_batch(include_str!("research-publish.sql"))?;
         tx.execute(
             "INSERT INTO research_catalog_size(root_id,documents,payload_bytes)
@@ -1352,6 +1382,7 @@ impl Store {
         )? != 1 {
             return Err("Content index authorization or generation changed".into());
         }
+        upgrade_content_terms_update(&tx)?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS seen (path BLOB PRIMARY KEY) WITHOUT ROWID;
              DELETE FROM seen;",
@@ -2260,6 +2291,372 @@ mod tests {
                 inode: metadata.ino(),
             },
         }
+    }
+
+    #[test]
+    fn folded_fts_writer_upgrade_preserves_versions_and_rollback() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("folded-fts-writer");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        let note = source.join("report.md");
+        fs::write(&note, "# Report\nUnique witness text.\n").unwrap();
+        let root = root(source);
+        let directory = work.join("catalog");
+        let cancel = Cancellation::default();
+        let mut index = Store::at(&directory).unwrap();
+        index.enable(&root).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let trigger = |db: &Connection| -> String {
+            db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='docs_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(trigger(&index.0).contains("WHEN new.id <> old.id OR new.folded <> old.folded"));
+        index.0.execute_batch("DROP TRIGGER docs_update;").unwrap();
+        index.0.execute_batch(LEGACY_CONTENT_TERMS_UPDATE).unwrap();
+        let before = index.scope_at(&root.path).unwrap().unwrap();
+        let hit = index
+            .research_hit_at(&before, Path::new("report.md"))
+            .unwrap()
+            .unwrap();
+        let old_version = hit.version_key();
+        drop(index);
+        let mut index = Store::open_existing(&directory).unwrap().unwrap();
+        assert_eq!(trigger(&index.0), LEGACY_CONTENT_TERMS_UPDATE);
+        // A same-content replacement changes file identity/version; it must
+        // never retain an old source witness just because postings are equal.
+        let replacement = root.path.join("replacement");
+        fs::write(&replacement, "# Report\nUnique witness text.\n").unwrap();
+        fs::rename(&replacement, &note).unwrap();
+        let failure = index.rebuild_research(&root, &cancel, || Err("test rollback".into()));
+        assert!(failure.is_err());
+        assert_eq!(trigger(&index.0), LEGACY_CONTENT_TERMS_UPDATE);
+        assert_eq!(
+            index
+                .research_hit_at(&before, Path::new("report.md"))
+                .unwrap()
+                .unwrap()
+                .version_key(),
+            old_version
+        );
+        let scan = index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        assert_eq!(scan.reused, 0);
+        assert!(trigger(&index.0).contains("WHEN new.id <> old.id OR new.folded <> old.folded"));
+        assert!(!index.scope_current(&before).unwrap());
+        let after = index.scope_at(&root.path).unwrap().unwrap();
+        let hits = index
+            .search_research_scope_page(&after, "unique witness", None, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_ne!(hits.hits[0].version_key(), old_version);
+        assert!(index.confirm(&hits.hits[0], &cancel).is_ok());
+        index
+            .0
+            .execute_batch(
+                "INSERT INTO content_terms(content_terms,rank) VALUES('integrity-check',1);",
+            )
+            .unwrap();
+        fs::write(&note, "# Report\nDifferent marker.\n").unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let after = index.scope_at(&root.path).unwrap().unwrap();
+        assert!(
+            index
+                .search_research_scope_page(&after, "unique witness", None, 10)
+                .unwrap()
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            index
+                .search_research_scope_page(&after, "different marker", None, 10)
+                .unwrap()
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        fs::remove_file(&note).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let after = index.scope_at(&root.path).unwrap().unwrap();
+        assert!(
+            index
+                .search_research_scope_page(&after, "different marker", None, 10)
+                .unwrap()
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        index
+            .0
+            .execute_batch(
+                "INSERT INTO content_terms(content_terms,rank) VALUES('integrity-check',1);",
+            )
+            .unwrap();
+        drop(index);
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn folded_fts_legacy_incremental_and_ordinary_writers_upgrade() {
+        use jwm_file_core::IndexChildKey;
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("folded-fts-writers");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        let note = source.join("report.md");
+        let body = "Stable 中文 witness.";
+        fs::write(&note, body).unwrap();
+        let root = root(source);
+        let cancel = Cancellation::default();
+        let legacy = |store: &Store| {
+            store.0.execute_batch("DROP TRIGGER docs_update;").unwrap();
+            store.0.execute_batch(LEGACY_CONTENT_TERMS_UPDATE).unwrap();
+        };
+        let trigger = |store: &Store| -> String {
+            store
+                .0
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='docs_update'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let mut index = Store::at(&work.join("research")).unwrap();
+        index.enable(&root).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        legacy(&index);
+        let previous = index.scope_at(&root.path).unwrap().unwrap();
+        let old = index
+            .research_hit_at(&previous, Path::new("report.md"))
+            .unwrap()
+            .unwrap();
+        let replacement = root.path.join("replacement");
+        fs::write(&replacement, body).unwrap();
+        fs::rename(&replacement, &note).unwrap();
+        let key = IndexChildKey {
+            directory: PathBuf::new(),
+            directory_identity: root.identity,
+            name: "report.md".into(),
+        };
+        assert_eq!(
+            index
+                .enqueue_research_files(&root, &[key], &cancel)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            index.checkpoint_research_files(&root, &cancel).unwrap(),
+            ResearchWork::Advanced
+        );
+        assert!(
+            index
+                .publish_research_files(&root, &cancel, || Err("test refusal".into()))
+                .is_err()
+        );
+        assert_eq!(trigger(&index), LEGACY_CONTENT_TERMS_UPDATE);
+        assert!(index.research_pending(&root).unwrap());
+        assert_eq!(
+            index
+                .publish_research_files(&root, &cancel, || Ok(()))
+                .unwrap(),
+            ResearchWork::Advanced
+        );
+        assert!(trigger(&index).contains("WHEN new.id <> old.id OR new.folded <> old.folded"));
+        let current = index.scope_at(&root.path).unwrap().unwrap();
+        let hit = index
+            .research_hit_at(&current, Path::new("report.md"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(hit.version_key(), old.version_key());
+        assert!(index.confirm(&old, &cancel).is_err());
+        assert!(index.confirm(&hit, &cancel).is_ok());
+        index
+            .0
+            .execute_batch(
+                "INSERT INTO content_terms(content_terms,rank) VALUES('integrity-check',1);",
+            )
+            .unwrap();
+
+        let mut ordinary = Store::at(&work.join("ordinary")).unwrap();
+        ordinary.enable(&root).unwrap();
+        ordinary.rebuild_text(&root, &cancel, || Ok(())).unwrap();
+        legacy(&ordinary);
+        fs::write(&replacement, body).unwrap();
+        fs::rename(&replacement, &note).unwrap();
+        assert!(
+            ordinary
+                .rebuild_text(&root, &cancel, || Err("test refusal".into()))
+                .is_err()
+        );
+        assert_eq!(trigger(&ordinary), LEGACY_CONTENT_TERMS_UPDATE);
+        ordinary.rebuild_text(&root, &cancel, || Ok(())).unwrap();
+        assert!(trigger(&ordinary).contains("WHEN new.id <> old.id OR new.folded <> old.folded"));
+        ordinary
+            .0
+            .execute_batch(
+                "INSERT INTO content_terms(content_terms,rank) VALUES('integrity-check',1);",
+            )
+            .unwrap();
+        assert_eq!(
+            ordinary
+                .search("stable", Some(Kind::Note))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        drop((index, ordinary));
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    #[ignore = "paired catalog publication measurements"]
+    fn compare_folded_fts_publication() {
+        use std::time::Instant;
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("folded-fts-benchmark");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        let count = 1024;
+        let body = "Stable searchable witness alpha beta gamma, 中文内容.\n".repeat(64);
+        let content = |i: usize, round: usize, mixed: bool| {
+            format!(
+                "# Document {i}\n{body}{}\n",
+                if mixed && i.is_multiple_of(10) {
+                    format!("changed marker {round}")
+                } else {
+                    String::new()
+                }
+            )
+        };
+        for i in 0..count {
+            fs::write(source.join(format!("{i:05}.md")), content(i, 0, false)).unwrap();
+        }
+        let root = root(source);
+        let cancel = Cancellation::default();
+        let mut stores = [
+            Store::at(&work.join("baseline")).unwrap(),
+            Store::at(&work.join("candidate")).unwrap(),
+        ];
+        for store in &mut stores {
+            store.enable(&root).unwrap();
+            assert_eq!(
+                store
+                    .rebuild_research(&root, &cancel, || Ok(()))
+                    .unwrap()
+                    .indexed,
+                count
+            );
+        }
+        // Use the exact old trigger body, with a whitespace-only distinction
+        // so the real writer's migration recognizes it as an unknown schema
+        // and leaves it unchanged in this private baseline catalog.
+        let aa = std::env::var_os("JWM_CONTENT_FTS_AA").is_some();
+        let baseline_trigger =
+            LEGACY_CONTENT_TERMS_UPDATE.replace("ON docs BEGIN", "ON docs  BEGIN");
+        for store in stores.iter_mut().take(if aa { 2 } else { 1 }) {
+            store.0.execute_batch("DROP TRIGGER docs_update;").unwrap();
+            store.0.execute_batch(&baseline_trigger).unwrap();
+        }
+        println!(
+            "mode,round,order,baseline_stage_ms,candidate_stage_ms,baseline_publish_ms,candidate_publish_ms"
+        );
+        for (mode, mixed, rounds) in [
+            ("same", false, 6),
+            ("mixed", true, 6),
+            ("unchanged", true, 6),
+        ] {
+            for round in 0..rounds {
+                for i in 0..if mode == "unchanged" { 0 } else { count } {
+                    fs::write(
+                        root.path.join(format!("{i:05}.md")),
+                        content(i, round, mixed),
+                    )
+                    .unwrap();
+                }
+                let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+                let mut timings = [(0., 0.); 2];
+                for i in order {
+                    let store = &mut stores[i];
+                    let snapshot = store.scope_at(&root.path).unwrap().unwrap();
+                    store.0.pragma_update(None, "temp_store", "FILE").unwrap();
+                    store
+                        .0
+                        .pragma_update(Some("temp"), "cache_size", -16 * 1024)
+                        .unwrap();
+                    limit_database(&store.0, "temp", MAX_RESEARCH_STAGE_BYTES).unwrap();
+                    store
+                        .0
+                        .execute_batch(include_str!("research-stage.sql"))
+                        .unwrap();
+                    let began = Instant::now();
+                    let (s, bytes) = store.stage_research(&snapshot, &cancel).unwrap();
+                    let stage_ms = began.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(s.indexed, count);
+                    assert_eq!(s.reused, if mode == "unchanged" { count } else { 0 });
+                    let began = Instant::now();
+                    store
+                        .publish_research(&snapshot, (s.indexed, bytes), &cancel, || Ok(()))
+                        .unwrap();
+                    timings[i] = (stage_ms, began.elapsed().as_secs_f64() * 1e3);
+                    store.0.execute_batch("INSERT INTO content_terms(content_terms,rank) VALUES('integrity-check',1); INSERT INTO question_en(question_en,rank) VALUES('integrity-check',1);").unwrap();
+                }
+                let trigger = |store: &Store| -> String {
+                    store
+                        .0
+                        .query_row(
+                            "SELECT sql FROM sqlite_schema WHERE name='docs_update'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap()
+                };
+                assert_eq!(trigger(&stores[0]), baseline_trigger);
+                if aa {
+                    assert_eq!(trigger(&stores[1]), baseline_trigger);
+                } else {
+                    assert!(
+                        trigger(&stores[1])
+                            .contains("WHEN new.id <> old.id OR new.folded <> old.folded")
+                    );
+                }
+                type Record = (i64, Vec<u8>, Vec<u8>, String, String, String);
+                let records = |store: &Store| -> Vec<Record> {
+                    store.0.prepare("SELECT id,relative,version,title,detail,folded FROM docs ORDER BY relative").unwrap()
+                        .query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                };
+                assert_eq!(records(&stores[0]), records(&stores[1]));
+                for q in [
+                    "stable searchable",
+                    "changed marker",
+                    "中文内容",
+                    "nonexistent",
+                ] {
+                    let query = |store: &Store| -> Vec<i64> {
+                        store.0.prepare("SELECT rowid FROM content_terms WHERE content_terms MATCH ? ORDER BY rowid").unwrap()
+                            .query_map([q], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                    };
+                    assert_eq!(query(&stores[0]), query(&stores[1]));
+                }
+                println!(
+                    "{mode},{round},{},{:.3},{:.3},{:.3},{:.3}",
+                    if order[0] == 0 { "AB" } else { "BA" },
+                    timings[0].0,
+                    timings[1].0,
+                    timings[0].1,
+                    timings[1].1
+                );
+            }
+        }
+        drop(stores);
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

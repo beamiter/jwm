@@ -88,7 +88,8 @@ END;
 CREATE TRIGGER IF NOT EXISTS docs_delete AFTER DELETE ON docs BEGIN
     INSERT INTO content_terms(content_terms, rowid, folded) VALUES ('delete', old.id, old.folded);
 END;
-CREATE TRIGGER IF NOT EXISTS docs_update AFTER UPDATE ON docs BEGIN
+CREATE TRIGGER IF NOT EXISTS docs_update AFTER UPDATE ON docs
+WHEN new.id <> old.id OR new.folded <> old.folded BEGIN
     INSERT INTO content_terms(content_terms, rowid, folded) VALUES ('delete', old.id, old.folded);
     INSERT INTO content_terms(rowid, folded) VALUES (new.id, new.folded);
 END;

@@ -556,6 +556,7 @@ impl Store {
             return Ok(ResearchWork::Reconcile);
         }
         tx.execute_batch(include_str!("research-work-stage.sql"))?;
+        super::upgrade_content_terms_update(&tx)?;
         tx.execute_batch(include_str!("research-publish.sql"))?;
         let acknowledged = tx.execute(
             "DELETE FROM research_work WHERE root_id=?
