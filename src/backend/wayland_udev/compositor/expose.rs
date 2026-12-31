@@ -1539,6 +1539,17 @@ impl WaylandCompositor {
         if self.window_groups.is_empty() {
             return true;
         }
+        // Keep the tab clocks above in sync. Avoid a full backdrop blur and
+        // all cell draws underneath an opaque, framebuffer-sized sky. The
+        // prism captures its own backdrop after drawing the visible faces.
+        if crate::backend::compositor_common::prism::overview_covers_frame(
+            self.overview_active && !self.overview_entries.is_empty(),
+            self.overview_opacity,
+            self.overview_monitor,
+            (self.screen_w, self.screen_h),
+        ) {
+            return true;
+        }
         let mut preserved = true;
         let mut account_draw = |quad| {
             if let Some(interior) = protected_interior {

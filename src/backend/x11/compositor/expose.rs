@@ -1419,6 +1419,22 @@ impl<C: CompositorConnection> Compositor<C> {
         if self.tab_appears.animating() {
             self.needs_render = true;
         }
+        // Keep the tab clocks above in sync. Avoid a full backdrop blur and
+        // all cell draws underneath an opaque, framebuffer-sized sky. The
+        // prism captures its own backdrop after drawing the visible faces.
+        if crate::backend::compositor_common::prism::overview_covers_frame(
+            self.overview_active && !self.overview_closing && !self.overview_windows.is_empty(),
+            self.overview_opacity,
+            (
+                self.overview_mon_x,
+                self.overview_mon_y,
+                self.overview_mon_w,
+                self.overview_mon_h,
+            ),
+            (self.screen_w, self.screen_h),
+        ) {
+            return;
+        }
         let ui = ui_theme::palette();
         self.ensure_glass_backdrop(ui);
         let accent = self.border_gradient_color_a;

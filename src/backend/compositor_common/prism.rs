@@ -6,7 +6,7 @@
 mod overview;
 pub(crate) use overview::{
     OverviewMotion, OverviewScene, cap_alpha, face_alpha, max_title_texture_width, overview_accent,
-    overview_monitor_scissor,
+    overview_covers_frame, overview_monitor_scissor,
 };
 
 use super::math::{

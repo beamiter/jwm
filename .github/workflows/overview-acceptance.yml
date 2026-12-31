@@ -15,6 +15,7 @@ on:
       - 'src/backend/compositor_common/prism*'
       - 'src/backend/compositor_common/prism/**'
       - 'src/backend/*/compositor/overview.rs'
+      - 'src/backend/*/compositor/expose.rs'
       - 'src/backend/*/compositor/render.rs'
       - 'src/backend/x11/compositor/postprocess.rs'
       - 'src/backend/x11/compositor/features.rs'
@@ -71,7 +72,7 @@ jobs:
           EGL_PLATFORM: surfaceless
         run: |
           cargo test --locked -p jwm --no-default-features --features "${{ matrix.features }}" \
-            --lib -- overview_ prism:: a_chord_leaves_scroll --test-threads=1
+            --lib -- overview_ prism:: a_chord_leaves_scroll glass_backdrop_contract_tests --test-threads=1
       - name: Private X11 input, focus and frame samples
         if: matrix.suite == 'x11'
         run: |

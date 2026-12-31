@@ -34,6 +34,17 @@ pub(crate) fn overview_monitor_scissor(
     ])
 }
 
+/// Only a fully open prism covering the entire target can hide all tab
+/// strips and dwell tooltips. A neighbouring head may need its own strip.
+pub(crate) fn overview_covers_frame(
+    drawing: bool,
+    opacity: f32,
+    monitor: (i32, i32, u32, u32),
+    frame: (u32, u32),
+) -> bool {
+    drawing && opacity == 1.0 && frame.0 != 0 && frame.1 != 0 && monitor == (0, 0, frame.0, frame.1)
+}
+
 /// Keep enough contrast for text while letting the backlit silhouette
 /// show through a turning face. A stationary face remains fully opaque.
 pub(crate) fn face_alpha(facing: f32, spin: f32) -> f32 {
@@ -267,6 +278,27 @@ pub(crate) struct OverviewScene {
 mod tests {
     use super::*;
     use crate::backend::compositor_common::prism::{PrismKind, build_prism_pieces};
+
+    #[test]
+    fn overview_tab_occlusion_requires_an_opaque_full_frame() {
+        let area = (0, 0, 1920, 1080);
+        let covered = |drawing, opacity, monitor| {
+            overview_covers_frame(drawing, opacity, monitor, (1920, 1080))
+        };
+        assert!(covered(true, 1., area));
+        assert!(!covered(false, 1., area));
+        assert!(!covered(true, 0.99999, area));
+        assert!(!covered(true, f32::NAN, area));
+        for rect in [
+            (0, 0, 960, 1080),
+            (960, 0, 960, 1080),
+            (0, 1, 1920, 1079),
+            (-1, 0, 1920, 1080),
+        ] {
+            assert!(!covered(true, 1., rect));
+        }
+        assert!(!overview_covers_frame(true, 1., (0, 0, 0, 0), (0, 0)));
+    }
 
     #[test]
     fn title_stays_on_its_output_and_fades_at_the_corner() {
