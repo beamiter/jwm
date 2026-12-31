@@ -186,7 +186,10 @@ impl Store {
             let opened = self.group(&group, false)?;
             for file in fs::read_dir(anchored(&opened, ".")).map_err(|e| e.to_string())? {
                 let file = file.map_err(|e| e.to_string())?;
-                let metadata = fs::symlink_metadata(file.path()).map_err(|e| e.to_string())?;
+                // DirEntry metadata is non-following and on Linux uses the
+                // already-open directory rather than resolving /proc/self/fd
+                // for every snapshot. Keep all private-file and size checks.
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
                 let Some(name) = file.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
@@ -499,6 +502,71 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn history_entry_metadata_preserves_order_versions_and_nonfollowing_checks() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let (key, _) = fixture.keys(None);
+        let group = store.group(&key, true).unwrap();
+        let digest = "a".repeat(64);
+        let names = [
+            format!("00000000000000000003-save-{digest}.v"),
+            format!(".pending-00000000000000000002-save-{digest}.v"),
+            format!("00000000000000000001-save-{digest}.v"),
+        ];
+        for name in &names {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(anchored(&group, name))
+                .unwrap()
+                .set_len(12)
+                .unwrap();
+        }
+        let all = store.all().unwrap();
+        assert_eq!(
+            all.iter().map(|v| v.timestamp).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            all.iter().map(|v| v.pending).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        for v in &all {
+            let metadata = fs::symlink_metadata(anchored(&group, &v.name)).unwrap();
+            assert_eq!(v.stamp, FileVersion::from(&metadata));
+            assert_eq!(v.bytes, metadata.len());
+        }
+        let path = anchored(&group, &names[0]);
+        let outside = fixture.0.join("outside");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&outside)
+            .unwrap()
+            .write_all(b"protected")
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(store.all().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&outside, &path).unwrap();
+        assert!(store.all().is_err());
+        fs::remove_file(&path).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_TEXT_BYTES + 1)
+            .unwrap();
+        assert!(store.all().is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"protected");
     }
 
     #[test]
