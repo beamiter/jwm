@@ -1022,7 +1022,7 @@ impl Notes {
                 .map_err(SaveError::Other)?;
             let store =
                 history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
-            self.import_old_backup(
+            let _ = self.import_old_backup(
                 &store,
                 &primary,
                 &legacy,
@@ -1191,19 +1191,18 @@ impl Notes {
         root: &Path,
         path: &Path,
         identity: (u64, u64),
-    ) -> Result<(), SaveError> {
-        if !store
-            .list(primary, legacy)
-            .map_err(SaveError::Other)?
-            .is_empty()
-        {
-            return Ok(());
+    ) -> Result<Option<Vec<history::Version>>, SaveError> {
+        // A nonempty result is already the validated, sorted snapshot list
+        // for this locked Store. No legacy import takes place in that branch.
+        let versions = store.list(primary, legacy).map_err(SaveError::Other)?;
+        if !versions.is_empty() {
+            return Ok(Some(versions));
         }
         let mut backup = path.as_os_str().to_os_string();
         backup.push("~");
         let backup = PathBuf::from(backup);
         match std::fs::symlink_metadata(&backup) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(SaveError::Other(error.to_string())),
             Ok(_) => (),
         }
@@ -1224,7 +1223,8 @@ impl Notes {
         }
         store
             .capture(primary, legacy, &bytes, history::Reason::Legacy)
-            .map_err(SaveError::Other)
+            .map_err(SaveError::Other)?;
+        Ok(None)
     }
     pub(crate) fn is_markdown_document(&self) -> bool {
         self.preview.format == Format::Markdown
@@ -1643,15 +1643,19 @@ impl Notes {
             history::keys(&source.root, &source.path, id.as_deref()).map_err(SaveError::Other)?;
         let store =
             history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
-        self.import_old_backup(
+        let versions = match self.import_old_backup(
             &store,
             &primary,
             &legacy,
             &source.root,
             &source.path,
             source.identity,
-        )?;
-        let versions = store.list(&primary, &legacy).map_err(SaveError::Other)?;
+        )? {
+            Some(versions) => versions,
+            // The initially empty path may have imported a legacy backup.
+            // Observe the store again in that case, as before.
+            None => store.list(&primary, &legacy).map_err(SaveError::Other)?,
+        };
         drop(store);
         let mut view = HistoryView {
             versions,
@@ -1706,7 +1710,7 @@ impl Notes {
         {
             let store =
                 history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
-            self.import_old_backup(
+            let _ = self.import_old_backup(
                 &store,
                 &primary,
                 &legacy,
@@ -3654,6 +3658,75 @@ mod tests {
         assert!(notes.attach_file(&source).is_err());
         assert_eq!(notes.editor.text, before);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "External note");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_history_view_observes_newly_imported_legacy_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-history-first-view-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.txt");
+        let backup = dir.join("note.txt~");
+        std::fs::write(&path, b"Current").unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        let scans = history::scan_count();
+        assert!(notes.history_view().unwrap().versions.is_empty());
+        assert_eq!(history::scan_count() - scans, 2);
+        std::fs::write(&backup, b"Legacy predecessor").unwrap();
+        let view = notes.history_view().unwrap();
+        assert_eq!(view.versions.len(), 1);
+        assert!(matches!(view.versions[0].reason, history::Reason::Legacy));
+        assert_eq!(
+            view.payload.as_deref(),
+            Some(b"Legacy predecessor".as_slice())
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"Current");
+        assert_eq!(std::fs::read(backup).unwrap(), b"Legacy predecessor");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nonempty_history_view_reuses_one_locked_scan_and_preserves_legacy_backup() {
+        let dir = std::env::temp_dir().join(format!("jwm-history-reuse-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.txt");
+        let original = b"\xef\xbb\xbfOriginal\r\n";
+        std::fs::write(&path, original).unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        notes.editor.select_all();
+        notes.editor.insert("Changed\n");
+        notes.edited();
+        notes.save().unwrap();
+        let current = std::fs::read(&path).unwrap();
+        let legacy = dir.join("note.txt~");
+        std::fs::write(
+            &legacy,
+            b"Legacy should not be imported after history exists",
+        )
+        .unwrap();
+        let scans = history::scan_count();
+        let view = notes.history_view().unwrap();
+        assert_eq!(history::scan_count() - scans, 1);
+        assert_eq!(view.versions.len(), 1);
+        assert_eq!(view.payload.as_deref(), Some(original.as_slice()));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+        assert_eq!(
+            std::fs::read(&legacy).unwrap(),
+            b"Legacy should not be imported after history exists"
+        );
+        notes.restore_history(&view, 0).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let scans = history::scan_count();
+        let view = notes.history_view().unwrap();
+        assert_eq!(history::scan_count() - scans, 1);
+        assert_eq!(view.payload.as_deref(), Some(current.as_slice()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

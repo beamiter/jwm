@@ -20,6 +20,16 @@ const PER_DOCUMENT: usize = 20;
 const TOTAL_VERSIONS: usize = 2048;
 const TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static HISTORY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn scan_count() -> usize {
+    HISTORY_SCANS.with(std::cell::Cell::get)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Reason {
     Save,
@@ -172,6 +182,8 @@ impl Store {
         child(&self.history, name, create)
     }
     fn all(&self) -> Result<Vec<Version>, String> {
+        #[cfg(test)]
+        HISTORY_SCANS.with(|count| count.set(count.get() + 1));
         let mut versions = Vec::new();
         for entry in fs::read_dir(anchored(&self.history, ".")).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;

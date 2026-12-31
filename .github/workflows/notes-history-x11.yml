@@ -21,7 +21,7 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       PYTHONDONTWRITEBYTECODE: '1'
-      BASELINE: 85ba138989a8abe487235d67d37a9e0328b98258
+      BASELINE: e8f4b1455542cde4a2f657ae0860b6c5d4804866
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
