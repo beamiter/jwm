@@ -12,6 +12,7 @@ import time
 
 import saturated_tags
 import repeated_tags
+import sparse_code_tags
 
 CONTROL = "JWM A11y positive control"
 INITIAL = "JWM A11y A initial"
@@ -1167,9 +1168,10 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False, saturated=False, repeated=False, sparse_control=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False, saturated=False, repeated=False, sparse_control=False, sparse_code=False, dense_code_control=False):
     env = dict(os.environ)
     launched = []
+    code_fixture = sparse_code_tags if sparse_code or dense_code_control else None
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
         temp = Path(t)
         data = temp / "data"
@@ -1194,7 +1196,9 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path = n / f"bulk-{index:05}.txt"
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
-        if repeated or sparse_control:
+        if code_fixture:
+            code_fixture.write_fixture(sys.modules[__name__], n, dense_code_control)
+        elif repeated or sparse_control:
             repeated_tags.write_fixture(sys.modules[__name__], n, sparse_control)
         elif saturated:
             saturated_tags.write_fixture(sys.modules[__name__], n)
@@ -1205,7 +1209,9 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
         elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
-        if repeated or sparse_control:
+        if code_fixture:
+            code_fixture.verify_fixture(sys.modules[__name__], original, dense_code_control)
+        elif repeated or sparse_control:
             repeated_tags.verify_fixture(sys.modules[__name__], original, sparse_control)
         elif saturated:
             saturated_tags.verify_fixture(sys.modules[__name__], original)
@@ -1335,7 +1341,9 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     subprocess.run(["xclip", "-selection", "clipboard", "-i"],
                                    input=value.encode("utf8"), stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, timeout=3, env=env, check=True)
-                if repeated or sparse_control:
+                if code_fixture:
+                    check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard, fixture=code_fixture.fixture(dense_code_control))
+                elif repeated or sparse_control:
                     check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard, fixture=repeated_tags.fixture(sparse_control))
                 elif saturated:
                     check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard)
@@ -1402,11 +1410,13 @@ def main():
     special.add_argument("--saturated-tags", action="store_true")
     special.add_argument("--repeated-tags", action="store_true")
     special.add_argument("--sparse-tags-control", action="store_true")
+    special.add_argument("--sparse-code-tags", action="store_true")
+    special.add_argument("--dense-code-control", action="store_true")
     args.add_argument("--receipt-json", type=Path)
     args.add_argument("--ascii-prefix", action="store_true")
     args.add_argument("--code-dense", action="store_true")
     opt = args.parse_args()
-    receipt_fixture = opt.saturated_tags or opt.repeated_tags or opt.sparse_tags_control
+    receipt_fixture = opt.saturated_tags or opt.repeated_tags or opt.sparse_tags_control or opt.sparse_code_tags or opt.dense_code_control
     if receipt_fixture != (opt.receipt_json is not None):
         args.error("tag receipt fixture and --receipt-json must be used together")
     if opt.code_dense and not opt.tagged_broad:
@@ -1453,7 +1463,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad, saturated=opt.saturated_tags, repeated=opt.repeated_tags, sparse_control=opt.sparse_tags_control)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad, saturated=opt.saturated_tags, repeated=opt.repeated_tags, sparse_control=opt.sparse_tags_control, sparse_code=opt.sparse_code_tags, dense_code_control=opt.dense_code_control)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1463,7 +1473,9 @@ def main():
               "speech": "not-tested"}
     if opt.expect in ("empty-filter", "broad-filter"):
         result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
-    if opt.repeated_tags or opt.sparse_tags_control:
+    if opt.sparse_code_tags or opt.dense_code_control:
+        result.update(notes=128, **{sparse_code_tags.fixture(opt.dense_code_control).FIXTURE_KEY: True})
+    elif opt.repeated_tags or opt.sparse_tags_control:
         result.update(notes=128, **{repeated_tags.fixture(opt.sparse_tags_control).FIXTURE_KEY: True})
     elif opt.saturated_tags:
         result.update(notes=128, saturated_tags_fixture=True)
@@ -1506,7 +1518,9 @@ def main():
         "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
         "broad-filter": "notes-broad-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
-    if opt.repeated_tags or opt.sparse_tags_control:
+    if opt.sparse_code_tags or opt.dense_code_control:
+        expected = sparse_code_tags.fixture(opt.dense_code_control).SUCCESS
+    elif opt.repeated_tags or opt.sparse_tags_control:
         expected = repeated_tags.fixture(opt.sparse_tags_control).SUCCESS
     elif opt.saturated_tags:
         expected = saturated_tags.SUCCESS
