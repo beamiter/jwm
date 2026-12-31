@@ -4922,3 +4922,6 @@ mod compact_seen_scan_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod adaptive_scan_tests;

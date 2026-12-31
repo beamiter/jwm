@@ -70,7 +70,7 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg xvfb xauth xdotool xclip dbus-x11 \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg xvfb weston xauth xdotool xclip dbus-x11 \
             desktop-file-utils python3-pyatspi python3-pil at-spi2-core gir1.2-gdkpixbuf-2.0 imagemagick x11-utils openssl
       - name: Select fixed app compiler
         run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
@@ -114,6 +114,17 @@ jobs:
         id: music-build
         if: ${{ !cancelled() && steps.media-prerequisites.outcome == 'success' }}
         run: cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+      - name: Verify adaptive Music benchmark receipts and X11 playback under scan
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          /usr/bin/python3 -m unittest discover -s crates/jwm_music/tests -p test_adaptive_gtk.py -v
+          bash crates/jwm_music/tests/adaptive_display.sh x11 --bin-dir "$CARGO_TARGET_DIR/debug" \
+            --tracks 100000 --changed 64 --assert-serial-playback --output artifacts/content-suite/adaptive-x11
+      - name: Verify native Wayland Music playback under scan
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          bash crates/jwm_music/tests/adaptive_display.sh wayland --bin-dir "$CARGO_TARGET_DIR/debug" \
+            --tracks 100000 --changed 64 --assert-serial-playback --output artifacts/content-suite/adaptive-wayland
       - name: Exercise real Music playback
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
