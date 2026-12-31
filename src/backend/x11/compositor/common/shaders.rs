@@ -1272,9 +1272,11 @@ void main() {
 /// Compiz-style skydome. The sky pans horizontally with the prism so the
 /// rotation reads as the *world* turning, and a matching floor half carries the
 /// light pool that the mirrored prism is reflected into.
-pub const OVERVIEW_BG_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const OVERVIEW_BG_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 330 core
 
 uniform float u_opacity;
+uniform bool u_overview; // false for a workspace transition
 uniform float u_angle;  // prism rotation in radians (drives the sky parallax)
 uniform float u_time;   // seconds since compositor start
 uniform vec2  u_ground; // x = horizon line, y = where the prism meets the floor
@@ -1301,10 +1303,19 @@ float star_layer(vec2 uv, float density, float seed) {
     vec2 center = vec2(hash21(cell + seed + 3.1), hash21(cell + seed + 7.7));
     float dist = length(local - center);
     float twinkle = 0.65 + 0.35 * sin(u_time * 2.0 + pick * 40.0);
-    return smoothstep(0.07, 0.0, dist) * twinkle;
+    return (1.0 - smoothstep(0.0, 0.07, dist)) * twinkle;
 }
 
+"#,
+    include_str!("../../../compositor_common/overview_sky.glsl"),
+    r#"
 void main() {
+    if (u_overview) {
+        vec4 sky = overview_sky();
+        frag_color = vec4(sky.rgb * sky.a, sky.a);
+        return;
+    }
+
     float aspect = max(u_rect.z, 1.0) / max(u_rect.w, 1.0);
     vec2 centered = (v_uv - vec2(0.5)) * vec2(aspect, 1.0);
     float horizon = clamp(u_ground.x, 0.02, 0.98);
@@ -1346,7 +1357,8 @@ void main() {
     float alpha = (0.90 + (1.0 - vignette) * 0.08) * u_opacity;
     frag_color = vec4(color * alpha, alpha);
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Overview prism: lit faces + polygon caps (Compiz cube / cubereflex look)
@@ -1375,7 +1387,8 @@ void main() {
 }
 "#;
 
-pub const OVERVIEW_FACE_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const OVERVIEW_FACE_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 330 core
 
 uniform sampler2D u_texture;
 uniform vec4 u_uv_rect;
@@ -1402,6 +1415,9 @@ float rounded_box(vec2 p, vec2 half_size, float radius) {
     return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
 }
 
+"#,
+    include_str!("../../../compositor_common/overview_trim.glsl"),
+    r#"
 void main() {
     vec2 uv = v_uv;
     // Reflections ripple gently, as if the floor were not perfectly still.
@@ -1455,6 +1471,12 @@ void main() {
     float halo = 1.0 - smoothstep(0.0, 0.10, -dist);
     color += (u_accent.rgb * 0.45 + vec3(0.16)) * bevel * (0.35 + 0.65 * u_accent.a) * edge;
     color += u_accent.rgb * halo * u_accent.a * 0.20 * edge;
+    // Workspace cards always pass a zero selection strength.
+    if (u_accent.a > 0.0) {
+        float axis = v_uv.x * 2.0 - 1.0 + normal.x * 1.5 + view.x;
+        color += overview_trim(u_accent.rgb, axis, -dist, aa) * u_accent.a * edge;
+        color = clamp(color, 0.0, 1.0);
+    }
 
     float alpha = clamp(u_alpha, 0.0, 1.0) * mask;
     if (u_reflect > 0.5) {
@@ -1465,7 +1487,8 @@ void main() {
     }
     frag_color = vec4(color * alpha, alpha);
 }
-"#;
+"#
+);
 
 /// Top/bottom cap of the prism, drawn attributeless as a triangle fan. Vertex 0
 /// is the center; the rim vertices are offset by half a step so the polygon
@@ -1495,8 +1518,10 @@ void main() {
 }
 "#;
 
-pub const OVERVIEW_CAP_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const OVERVIEW_CAP_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 330 core
 
+uniform bool u_overview;
 uniform vec4 u_color;   // cap base color, a = opacity
 uniform vec3 u_accent;
 uniform float u_time;
@@ -1506,6 +1531,10 @@ in vec2 v_local;
 in float v_edge;
 out vec4 frag_color;
 
+"#,
+    include_str!("../../../compositor_common/overview_trim.glsl"),
+    include_str!("../../../compositor_common/overview_dial.glsl"),
+    r#"
 void main() {
     float edge = clamp(v_edge, 0.0, 1.0);
     vec3 color = mix(u_color.rgb * 1.45, u_color.rgb * 0.42, smoothstep(0.0, 1.0, edge));
@@ -1518,12 +1547,18 @@ void main() {
     // Lit rim where the cap meets the faces.
     float rim = smoothstep(0.80, 1.0, edge);
     color += u_accent * rim * 0.55;
+    if (u_overview) {
+        color += overview_dial(v_local, u_accent);
+        color += overview_trim(u_accent, v_local.x - 0.5 * v_local.y, 1.0 - edge, fwidth(edge));
+        color = clamp(color, 0.0, 1.0);
+    }
 
     color = mix(color, vec3(0.05, 0.06, 0.09), u_reflect * 0.35);
     float alpha = clamp(u_color.a, 0.0, 1.0);
     frag_color = vec4(color * alpha, alpha);
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Phase 3.2: Genie/Magic Lamp minimize vertex shader

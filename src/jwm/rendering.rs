@@ -414,12 +414,9 @@ impl Jwm {
         // until some unrelated event arms `needs_render` again.
         self.sync_terminal_slide_clip(backend);
         let groups_changed = self.sync_window_groups(backend);
-        // When overview is active the prism rotation runs inside the render
-        // pass (tick_overview_prism), but clear_needs_render() after
-        // render_frame() wipes the flag it sets.  So we must keep rendering
-        // every frame unconditionally while overview is up; vsync provides
-        // natural ~60 fps pacing.
-        if !groups_changed && !backend.compositor_needs_render() && !self.features.overview.active {
+        // Each compositor includes pending prism motion in its render
+        // demand. A settled selection or stationary drag can sleep.
+        if !groups_changed && !backend.compositor_needs_render() {
             return;
         }
         let _ = self.render_scene(backend, &HashMap::new());

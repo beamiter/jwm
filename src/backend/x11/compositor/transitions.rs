@@ -2,7 +2,9 @@ use super::Compositor;
 use super::CompositorConnection;
 use super::compute_wallpaper_rect;
 use super::math::{mat4_mul, rotate_x_matrix, rotate_y_matrix, scale_matrix, translate_matrix};
-use super::prism::{PrismCamera, PrismFace, PrismPass, build_prism_pieces, mirror_matrix};
+use super::prism::{
+    PRISM_ACCENT, PrismCamera, PrismFace, PrismPass, build_prism_pieces, mirror_matrix,
+};
 use crate::backend::compositor_common::page_curl::{PAGE_CURL_STRIPS, page_curl_strips};
 use crate::backend::x11::compositor_common::transitions::normalized_transition_progress;
 use glow::HasContext;
@@ -467,16 +469,14 @@ impl<C: CompositorConnection> Compositor<C> {
             angle,
             pulse,
             time,
+            None,
         );
 
         self.begin_3d_transition(workspace);
         self.bind_prism_programs(&camera, time);
         let pass = |reflect| PrismPass {
+            overview: None,
             fade: 1.0,
-            // A tag switch keeps its faces opaque: the two neighbouring
-            // workspaces are the whole story, and the empty faces behind them
-            // have nothing worth showing through.
-            spin: 0.0,
             floor_y,
             reflect,
         };
@@ -536,6 +536,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 mipmapped: true,
                 ..PrismFace::default()
             },
+            PRISM_ACCENT,
             texture,
             brightness,
             1.0,
@@ -614,6 +615,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     mipmapped: true,
                     ..PrismFace::default()
                 },
+                PRISM_ACCENT,
                 texture,
                 brightness,
                 1.0,
@@ -731,6 +733,7 @@ impl<C: CompositorConnection> Compositor<C> {
             &camera.mvp(&mirrored),
             &mirrored,
             &face,
+            PRISM_ACCENT,
             texture,
             brightness,
             1.0,
@@ -741,6 +744,7 @@ impl<C: CompositorConnection> Compositor<C> {
             &camera.mvp(&placement),
             &placement,
             &face,
+            PRISM_ACCENT,
             texture,
             brightness,
             1.0,
@@ -795,6 +799,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 mipmapped: true,
                 ..PrismFace::default()
             },
+            PRISM_ACCENT,
             texture,
             brightness,
             // Fade the card out as it tumbles away instead of leaving it to

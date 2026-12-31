@@ -5,6 +5,7 @@ pub(crate) mod closed_placement;
 pub mod constraints;
 pub(crate) mod desktop_clock;
 pub(crate) mod desktop_shell;
+mod double_click;
 pub(crate) mod eva;
 pub mod event_dispatcher;
 pub mod features;

@@ -5298,6 +5298,11 @@ pub trait CompositorWorkspaceEffects: Send {
     fn compositor_set_monitor_shades(&mut self, _shades: &[MonitorShade]) {}
     fn compositor_set_overview_selection(&mut self, _window: WindowId) {}
 
+    /// Signed faces crossed by this event and remaining displacement from
+    /// the new selection, positive toward the next window. None releases
+    /// the prism. Grid renderers follow selection alone.
+    fn compositor_set_overview_drag(&mut self, _drag: Option<(isize, f32)>) {}
+
     /// Enable or disable expose mode. Each window carries its sanitized
     /// title so the compositor can label the thumbnail; an empty title
     /// draws no label.

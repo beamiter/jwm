@@ -1102,7 +1102,12 @@ impl SharedState {
             return match keysym {
                 keys::KEY_Tab => !mods.contains(Mods::CONTROL),
                 keys::KEY_j | keys::KEY_k => mods == Mods::ALT,
-                keys::KEY_Page_Up | keys::KEY_Page_Down => true,
+                keys::KEY_Left
+                | keys::KEY_Right
+                | keys::KEY_Up
+                | keys::KEY_Down
+                | keys::KEY_Page_Up
+                | keys::KEY_Page_Down => true,
                 _ => false,
             };
         }
@@ -5377,6 +5382,13 @@ impl CompositorWorkspaceEffects for UdevBackend {
     fn compositor_set_overview_selection(&mut self, window: WindowId) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_overview_selection(window.raw());
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_overview_drag(&mut self, drag: Option<(isize, f32)>) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_overview_drag(drag);
             self.request_render();
         }
     }

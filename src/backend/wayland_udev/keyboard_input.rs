@@ -477,8 +477,17 @@ mod tests {
             s.overview_active = true;
             assert!(s.repeatable_key(keys::KEY_Tab, Mods::SHIFT));
             assert!(s.repeatable_key(keys::KEY_Page_Down, Mods::empty()));
+            for key in [
+                keys::KEY_Left,
+                keys::KEY_Right,
+                keys::KEY_Up,
+                keys::KEY_Down,
+            ] {
+                assert!(s.repeatable_key(key, Mods::ALT | Mods::CONTROL));
+            }
             assert!(!s.repeatable_key(keys::KEY_Tab, Mods::ALT | Mods::CONTROL));
             assert!(!s.repeatable_key(keys::KEY_Return, Mods::empty()));
+            assert!(!s.repeatable_key(keys::KEY_space, Mods::empty()));
             assert!(!s.repeatable_key(keys::KEY_Escape, Mods::empty()));
         }
         seat.send(23, Pressed);

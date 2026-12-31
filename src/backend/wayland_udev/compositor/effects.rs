@@ -25,7 +25,6 @@ enum CompletedGenieAction {
     ClearMinimizedAndRestoreMarkers,
 }
 
-const OVERVIEW_FADE_DURATION_MS: u64 = 200;
 const PEEK_FADE_DURATION_MS: u64 = 200;
 
 /// Advance a normalized overlay opacity over a configured wall-clock
@@ -888,22 +887,20 @@ impl WaylandCompositor {
             return;
         }
 
-        let (opacity, animating) = advance_overlay_opacity(
-            self.overview_opacity,
-            self.overview_active,
-            dt,
-            OVERVIEW_FADE_DURATION_MS,
-        );
-        self.overview_opacity = opacity;
+        self.overview_motion
+            .advance(self.overview_active, &mut self.overview_opacity, dt);
         if !retain_overview_entries(self.overview_active, self.overview_opacity) {
             self.overview_entries.clear();
             self.overview_selection = None;
-            self.overview_rotation = 0.0;
-            self.overview_target_rotation = 0.0;
+            self.overview_motion = Default::default();
+            self.overview_opacity = 0.0;
             self.overview_titles_dirty = false;
             self.force_full_damage_next = true;
         }
-        if animating {
+        if self
+            .overview_motion
+            .pending(self.overview_active, self.overview_opacity)
+        {
             self.needs_render = true;
         }
     }

@@ -1,27 +1,13 @@
 use super::*;
-use crate::backend::compositor_common::math::{
-    mat4_mul, rotate_y_matrix, scale_matrix, translate_matrix,
-};
+use crate::backend::compositor_common::math::mat4_mul;
 use crate::backend::compositor_common::prism::{
-    MAX_PRISM_SIDES, MIN_PRISM_SIDES, PrismCamera, PrismKind, PrismPiece, build_prism_pieces,
-    mirror_matrix,
+    MAX_PRISM_SIDES, OverviewScene, PrismCamera, PrismKind, PrismPiece, build_prism_pieces,
+    cap_alpha, face_alpha, max_title_texture_width, mirror_matrix, overview_accent,
 };
 use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_font;
 use crate::backend::wayland_udev::color_pipeline::ColorTransform;
 use smithay::backend::renderer::gles::ffi;
-
-/// Share of the owning monitor's height covered by the front face. Keep this
-/// identical to X11: both backends now frame the same prism geometry.
-const PRISM_FACE_FILL: f32 = 0.56;
-/// Screen-space baseline of the front face, leaving room for its title.
-const PRISM_BASE_LINE: f32 = 0.84;
-const TITLE_MARGIN: f32 = 8.0;
-/// Horizontal breathing room between a title's text and the edge of the
-/// card-toned pill drawn behind it.
-const TITLE_PAD_X: f32 = 10.0;
-/// Vertical equivalent of [`TITLE_PAD_X`].
-const TITLE_PAD_Y: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrismEntryAvailability {
@@ -50,6 +36,8 @@ enum PrismFaceSource {
 
 #[derive(Clone, Copy)]
 struct OverviewPrismPass {
+    accent: [f32; 3],
+    spin: f32,
     reflection: bool,
     floor_y: f32,
 }
@@ -85,28 +73,6 @@ fn prism_face_plan(sides: usize, availability: &[PrismEntryAvailability]) -> Vec
             },
         })
         .collect()
-}
-
-/// Pixel budget for a title label drawn at 1:1 scale: a third of the monitor,
-/// but never so wide that the label could overrun the reserved margins.
-fn max_title_texture_width(monitor_width: u32) -> u32 {
-    let available = monitor_width
-        .saturating_sub((TITLE_MARGIN * 2.0) as u32)
-        .max(1);
-    (monitor_width / 3).max(1).min(available)
-}
-
-/// Rotation that brings the selected prism face squarely toward the camera.
-///
-/// One- and two-window overviews deliberately reuse the first faces of a
-/// triangle, matching the shared prism geometry.
-pub(super) fn prism_target_rotation(entry_count: usize, selected_index: usize) -> f32 {
-    if entry_count == 0 {
-        return 0.0;
-    }
-
-    let sides = entry_count.clamp(MIN_PRISM_SIDES, MAX_PRISM_SIDES);
-    -((selected_index % sides) as f32) * std::f32::consts::TAU / sides as f32
 }
 
 /// Defensive renderer-side bound for callers that have not already applied
@@ -187,31 +153,6 @@ fn overview_strip_segments(entries: &[OverviewEntry]) -> Vec<OverviewStripSegmen
 // ---------------------------------------------------------------------------
 
 impl WaylandCompositor {
-    fn project_overview_point(
-        mvp: &[f32; 16],
-        model_pt: [f32; 3],
-        vp_w: f32,
-        vp_h: f32,
-        vp_x: f32,
-        vp_y: f32,
-    ) -> Option<(f32, f32)> {
-        let [mx, my, mz] = model_pt;
-        let clip_x = mvp[0] * mx + mvp[4] * my + mvp[8] * mz + mvp[12];
-        let clip_y = mvp[1] * mx + mvp[5] * my + mvp[9] * mz + mvp[13];
-        let clip_w = mvp[3] * mx + mvp[7] * my + mvp[11] * mz + mvp[15];
-        if clip_w.abs() <= f32::EPSILON || !clip_w.is_finite() {
-            return None;
-        }
-        let ndc_x = clip_x / clip_w;
-        let ndc_y = clip_y / clip_w;
-        if !ndc_x.is_finite() || !ndc_y.is_finite() {
-            return None;
-        }
-        let sx = (ndc_x * 0.5 + 0.5) * vp_w + vp_x;
-        let sy = (1.0 - (ndc_y * 0.5 + 0.5)) * vp_h + vp_y;
-        Some((sx, sy))
-    }
-
     /// Create GL textures for overview entry titles.
     /// Stores (texture, width, height) triples in `self.overview_title_textures`.
     ///
@@ -314,6 +255,7 @@ impl WaylandCompositor {
                 (mh - 34.0).max(0.0)
             };
         let opacity = self.overview_opacity.clamp(0.0, 1.0);
+        let [r, g, b] = overview_accent();
 
         unsafe {
             gl.Disable(ffi::SCISSOR_TEST);
@@ -350,7 +292,7 @@ impl WaylandCompositor {
                 }
 
                 let color = if segment.focused {
-                    [0.34, 0.68, 1.0, 0.88 * opacity]
+                    [r, g, b, 0.88 * opacity]
                 } else {
                     [0.30, 0.36, 0.46, 0.72 * opacity]
                 };
@@ -481,7 +423,6 @@ impl WaylandCompositor {
                 camera.eye[1],
                 camera.eye[2],
             );
-            gl.Uniform1f(self.cube_uniforms.alpha, anim_scale);
             gl.Uniform1f(self.cube_uniforms.edge, 1.0);
             gl.Uniform1f(self.cube_uniforms.lit, 1.0);
             gl.Uniform1i(
@@ -501,7 +442,8 @@ impl WaylandCompositor {
                 camera.eye[1],
                 camera.eye[2],
             );
-            gl.Uniform3f(self.overview_cap_uniforms.accent, 0.32, 0.62, 1.0);
+            let [red, green, blue] = pass.accent;
+            gl.Uniform3f(self.overview_cap_uniforms.accent, red, green, blue);
             gl.Uniform1i(
                 self.overview_cap_uniforms.scene_linear,
                 i32::from(scene_linear_output),
@@ -525,6 +467,10 @@ impl WaylandCompositor {
                             continue;
                         }
 
+                        let alpha = face_alpha(piece.facing, pass.spin);
+                        if alpha < 0.015 {
+                            continue;
+                        }
                         let source = face_plan[slot];
                         let entry_index = match source {
                             PrismFaceSource::Live { entry_index } => Some(entry_index),
@@ -550,12 +496,13 @@ impl WaylandCompositor {
                             ffi::FALSE as u8,
                             piece.model.as_ptr(),
                         );
+                        gl.Uniform1f(self.cube_uniforms.alpha, anim_scale * alpha);
                         gl.Uniform1f(self.cube_uniforms.brightness, brightness);
                         gl.Uniform4f(
                             self.cube_uniforms.accent,
-                            0.32,
-                            0.62,
-                            1.0,
+                            red,
+                            green,
+                            blue,
                             if selected { 1.0 } else { 0.15 },
                         );
                         let mut desat: f32 = if selected {
@@ -641,7 +588,13 @@ impl WaylandCompositor {
                         } else {
                             (0.055, 0.065, 0.095)
                         };
-                        gl.Uniform4f(self.overview_cap_uniforms.color, r, g, b, 0.90 * anim_scale);
+                        gl.Uniform4f(
+                            self.overview_cap_uniforms.color,
+                            r,
+                            g,
+                            b,
+                            cap_alpha(pass.spin) * anim_scale,
+                        );
                         let vertices = i32::try_from(camera.sides).unwrap_or(6) + 2;
                         self.draw_arrays(gl, ffi::TRIANGLE_FAN, 0, vertices);
                         stats.caps += 1;
@@ -691,41 +644,20 @@ impl WaylandCompositor {
             // ------------------------------------------------------------------
             // 1. Compute the shared solid and mirrored geometry
             // ------------------------------------------------------------------
-            // A regular n-gon needs apothem = half_width / tan(PI / n).
-            // This used to be hard-coded to `sqrt(3) * half_width`, which is
-            // only valid for a hexagon: four windows consequently formed four
-            // disconnected panels instead of a cube. The shared camera owns
-            // the canonical 3..=6-side geometry and framing for both backends.
-            let sides = n.clamp(MIN_PRISM_SIDES, MAX_PRISM_SIDES);
-            let face_aspect = mw / mh;
-            let camera = PrismCamera::frame(face_aspect, sides, PRISM_FACE_FILL, 0.27, 0.0);
             let anim_scale = self.overview_opacity.clamp(0.0, 1.0);
-            let lift = camera.lift_for_base_line(PRISM_BASE_LINE) * anim_scale;
-            let base_model = mat4_mul(
-                &translate_matrix(0.0, lift, 0.0),
-                &mat4_mul(
-                    &rotate_y_matrix(self.overview_rotation),
-                    &scale_matrix(anim_scale, anim_scale, anim_scale),
-                ),
-            );
-            // Mirror exactly through the prism's animated bottom edge. The
-            // multiplication order is part of the geometry contract: mirroring
-            // the local model first would rotate/scale the floor itself.
-            let floor_y = lift - anim_scale;
+            let OverviewScene {
+                camera,
+                model: base_model,
+                floor_y,
+                ground,
+                sky_angle,
+                spin,
+            } = self.overview_motion.scene(mw / mh, n, anim_scale);
+            let sides = camera.sides;
             let mirrored_model = mat4_mul(&mirror_matrix(floor_y), &base_model);
-            let floor_contact = camera
-                .project(&translate_matrix(0.0, 0.0, 0.0), [0.0, floor_y, 0.0])
-                .1;
+            let accent = overview_accent();
 
-            // Determine selected index for rotation target
-            let selected_idx = self
-                .overview_selection
-                .and_then(|sel_id| {
-                    self.overview_entries
-                        .iter()
-                        .position(|e| e.window_id == sel_id)
-                })
-                .unwrap_or(0);
+            let selected_idx = self.overview_motion.selected();
 
             // Resolve every slot once; both passes reuse the same live/filler
             // decision while sorting their geometry independently.
@@ -738,7 +670,11 @@ impl WaylandCompositor {
                     None => PrismEntryAvailability::MissingWindow,
                 })
                 .collect();
-            let face_plan = prism_face_plan(sides, &availability);
+            let mut face_plan = prism_face_plan(sides, &availability);
+            if n == 2 {
+                let other = 1 - selected_idx;
+                face_plan.swap(other, self.overview_motion.slot(n, other));
+            }
             let reflected_pieces = build_prism_pieces(&camera, &mirrored_model);
             let solid_pieces = build_prism_pieces(&camera, &base_model);
 
@@ -770,13 +706,19 @@ impl WaylandCompositor {
                 self.overview_skydome_uniforms.opacity,
                 self.overview_opacity,
             );
-            gl.Uniform1f(self.overview_skydome_uniforms.angle, self.overview_rotation);
+            gl.Uniform1f(self.overview_skydome_uniforms.angle, sky_angle);
+            gl.Uniform1f(self.overview_skydome_uniforms.spin, spin);
             gl.Uniform2f(
                 self.overview_skydome_uniforms.ground,
                 camera.horizon,
-                floor_contact,
+                ground,
             );
-            gl.Uniform3f(self.overview_skydome_uniforms.accent, 0.32, 0.62, 1.0);
+            gl.Uniform3f(
+                self.overview_skydome_uniforms.accent,
+                accent[0],
+                accent[1],
+                accent[2],
+            );
             gl.Uniform1i(
                 self.overview_skydome_uniforms.scene_linear,
                 i32::from(scene_linear_output),
@@ -797,6 +739,8 @@ impl WaylandCompositor {
                 anim_scale,
                 scene_linear_output,
                 OverviewPrismPass {
+                    spin,
+                    accent,
                     reflection: true,
                     floor_y,
                 },
@@ -810,6 +754,8 @@ impl WaylandCompositor {
                 anim_scale,
                 scene_linear_output,
                 OverviewPrismPass {
+                    spin,
+                    accent,
                     reflection: false,
                     floor_y,
                 },
@@ -846,202 +792,75 @@ impl WaylandCompositor {
             }
 
             // ------------------------------------------------------------------
-            // 4. Locate the selected face for its flat title overlay
+            // 4. Selected title above the reflection
             // ------------------------------------------------------------------
-            // Selection itself is now drawn by the face shader as a bevel in
-            // the face plane. The former axis-aligned screen-space rectangle
-            // visibly detached from a face as the prism turned.
-            let vp_x = mon_x as f32;
-            let vp_y = mon_y as f32;
-            let mut selected_title_anchor = None;
-            for piece in solid_pieces.iter().rev() {
-                if piece.kind != (PrismKind::Face { slot: selected_idx }) {
-                    continue;
+            if let Some(&(title_tex, tex_w, tex_h)) = self.overview_title_textures.get(selected_idx)
+                && title_tex != 0
+                && let Some(title) =
+                    self.overview_motion
+                        .title(self.overview_monitor, (tex_w, tex_h), anim_scale)
+            {
+                let [chip_x, chip_y, chip_w, chip_h] = title.chip;
+                let [label_x, label_y, label_w, label_h] = title.text;
+                let ui = ui_theme::palette();
+                // Sample the newly drawn prism, never the old desktop.
+                if ui.glass.is_some() {
+                    self.capture_glass_backdrop(gl, ui, projection, scene_linear_output);
                 }
+                gl.BindVertexArray(self.quad_vao);
+                gl.UseProgram(self.border_program);
+                gl.Uniform1i(
+                    self.border_uniforms.scene_linear,
+                    i32::from(scene_linear_output),
+                );
+                gl.UniformMatrix4fv(
+                    self.border_uniforms.projection,
+                    1,
+                    ffi::FALSE as u8,
+                    projection.as_ptr(),
+                );
+                // Leaves the border program bound, as
+                // `draw_overview_strip_rect` needed it to be.
+                self.ui_fill_island(
+                    gl,
+                    projection,
+                    ui,
+                    chip_x,
+                    chip_y,
+                    chip_w,
+                    chip_h,
+                    chip_h * 0.5,
+                    chip_h * 0.5,
+                    ui.card,
+                    title.opacity,
+                    scene_linear_output,
+                );
 
-                let corners = [
-                    [-face_aspect, -1.0, 0.0],
-                    [face_aspect, -1.0, 0.0],
-                    [-face_aspect, 1.0, 0.0],
-                    [face_aspect, 1.0, 0.0],
-                ];
-                let mut min_x = f32::MAX;
-                let mut min_y = f32::MAX;
-                let mut max_x = f32::MIN;
-                let mut max_y = f32::MIN;
-                for corner in corners {
-                    let Some((sx, sy)) =
-                        Self::project_overview_point(&piece.mvp, corner, mw, mh, vp_x, vp_y)
-                    else {
-                        continue;
-                    };
-                    min_x = min_x.min(sx);
-                    min_y = min_y.min(sy);
-                    max_x = max_x.max(sx);
-                    max_y = max_y.max(sy);
-                }
-                if min_x == f32::MAX || min_y == f32::MAX {
-                    break;
-                }
-                selected_title_anchor = Some(((min_x + max_x) * 0.5, max_y + 10.0));
-                break;
-            }
+                // The title raster is straight alpha — full ink in RGB,
+                // glyph coverage in A — which is what the shared UI text
+                // program expects: it premultiplies the ink by coverage
+                // and decodes it for a linear target, like every other
+                // label JWM draws. The window program would read the
+                // raster as premultiplied and put full ink on every
+                // antialiased edge, haloing each glyph. The quad stays
+                // rectangular; the pill behind it owns the rounding.
+                let text_rect = super::get_uniform_loc(gl, self.sysui_text_program, "u_rect");
+                let text_proj = super::get_uniform_loc(gl, self.sysui_text_program, "u_projection");
+                let text_tex = super::get_uniform_loc(gl, self.sysui_text_program, "u_texture");
+                let text_opacity = super::get_uniform_loc(gl, self.sysui_text_program, "u_opacity");
+                self.use_sysui_text_program(gl, scene_linear_output);
+                self.set_projection_uniform(gl, text_proj, projection);
+                self.set_rect_uniform(gl, text_rect, label_x, label_y, label_w, label_h);
+                gl.Uniform1i(text_tex, 0);
+                gl.Uniform1f(text_opacity, title.opacity);
 
-            // ------------------------------------------------------------------
-            // 5. Title label below selected window
-            // ------------------------------------------------------------------
-            if selected_idx < self.overview_title_textures.len() {
-                let (title_tex, tex_w, tex_h) = self.overview_title_textures[selected_idx];
-                if title_tex != 0 {
-                    let label_w = tex_w as f32;
-                    let label_h = tex_h as f32;
-                    // The card-toned pill the tab strip carries its cells on,
-                    // drawn at 1:1 scale behind the rasterized title.
-                    let chip_w = label_w + TITLE_PAD_X * 2.0;
-                    let chip_h = label_h + TITLE_PAD_Y * 2.0;
-                    let (anchor_x, anchor_y) = selected_title_anchor
-                        .unwrap_or((mon_x as f32 + mw * 0.5, mon_y as f32 + mh * PRISM_BASE_LINE));
-                    let min_x = mon_x as f32 + TITLE_MARGIN;
-                    let max_x = (mon_x as f32 + mw - chip_w - TITLE_MARGIN).max(min_x);
-                    let min_y = mon_y as f32 + TITLE_MARGIN;
-                    let max_y = (mon_y as f32 + mh - chip_h - TITLE_MARGIN).max(min_y);
-                    let chip_x = (anchor_x - chip_w * 0.5).clamp(min_x, max_x);
-                    let chip_y = anchor_y.clamp(min_y, max_y);
-                    let label_x = chip_x + TITLE_PAD_X;
-                    let label_y = chip_y + TITLE_PAD_Y;
+                gl.ActiveTexture(ffi::TEXTURE0);
+                gl.BindTexture(ffi::TEXTURE_2D, title_tex);
 
-                    let ui = ui_theme::palette();
-                    // The pill is chrome JWM draws itself, so under a glass
-                    // theme it is glass — but it can only frost against a
-                    // capture that has the prism in it, and the one the rest of
-                    // the frame shares was taken before the overview ran (or not
-                    // at all). So take a fresh one here, the way the modal panel
-                    // does after its scrim: a stale backdrop would show the
-                    // desktop the cube is covering.
-                    //
-                    // The cost is one half-res Kawase chain per overview frame,
-                    // and only under a glass theme: `capture_glass_backdrop`
-                    // returns immediately when the palette carries no optics.
-                    // Beside a skydome plus two full prism passes that is noise,
-                    // and it buys the one surface here that is not part of the 3D
-                    // scene.
-                    //
-                    // Everything else the overview draws stays as it is. The
-                    // faces are client content, the skydome is a background, and
-                    // frosting either would be frosting the scene against
-                    // itself.
-                    if ui.glass.is_some() {
-                        self.capture_glass_backdrop(gl, ui, projection, scene_linear_output);
-                    }
-                    gl.BindVertexArray(self.quad_vao);
-                    gl.UseProgram(self.border_program);
-                    gl.Uniform1i(
-                        self.border_uniforms.scene_linear,
-                        i32::from(scene_linear_output),
-                    );
-                    gl.UniformMatrix4fv(
-                        self.border_uniforms.projection,
-                        1,
-                        ffi::FALSE as u8,
-                        projection.as_ptr(),
-                    );
-                    // Leaves the border program bound, as
-                    // `draw_overview_strip_rect` needed it to be.
-                    self.ui_fill_island(
-                        gl,
-                        projection,
-                        ui,
-                        chip_x,
-                        chip_y,
-                        chip_w,
-                        chip_h,
-                        chip_h * 0.5,
-                        chip_h * 0.5,
-                        ui.card,
-                        self.overview_opacity.clamp(0.0, 1.0),
-                        scene_linear_output,
-                    );
-
-                    // The title raster is straight alpha — full ink in RGB,
-                    // glyph coverage in A — which is what the shared UI text
-                    // program expects: it premultiplies the ink by coverage
-                    // and decodes it for a linear target, like every other
-                    // label JWM draws. The window program would read the
-                    // raster as premultiplied and put full ink on every
-                    // antialiased edge, haloing each glyph. The quad stays
-                    // rectangular; the pill behind it owns the rounding.
-                    let text_rect = super::get_uniform_loc(gl, self.sysui_text_program, "u_rect");
-                    let text_proj =
-                        super::get_uniform_loc(gl, self.sysui_text_program, "u_projection");
-                    let text_tex = super::get_uniform_loc(gl, self.sysui_text_program, "u_texture");
-                    let text_opacity =
-                        super::get_uniform_loc(gl, self.sysui_text_program, "u_opacity");
-                    self.use_sysui_text_program(gl, scene_linear_output);
-                    self.set_projection_uniform(gl, text_proj, projection);
-                    self.set_rect_uniform(gl, text_rect, label_x, label_y, label_w, label_h);
-                    gl.Uniform1i(text_tex, 0);
-                    gl.Uniform1f(text_opacity, self.overview_opacity * 0.95);
-
-                    gl.ActiveTexture(ffi::TEXTURE0);
-                    gl.BindTexture(ffi::TEXTURE_2D, title_tex);
-
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
-                }
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
             }
 
             self.render_overview_scroll_strip(gl, projection, &strip_segments, scene_linear_output);
-        }
-    }
-
-    /// Animate the prism rotation toward the target selection.
-    /// Call each frame with delta-time in seconds.
-    #[allow(dead_code)]
-    pub(crate) fn tick_overview_prism(&mut self, dt: f32) {
-        if !self.overview_active {
-            return;
-        }
-
-        // Compute target rotation based on selected entry index
-        let n = self.overview_entries.len();
-        if n == 0 {
-            return;
-        }
-
-        let selected_idx = self
-            .overview_selection
-            .and_then(|sel_id| {
-                self.overview_entries
-                    .iter()
-                    .position(|e| e.window_id == sel_id)
-            })
-            .unwrap_or(0);
-
-        self.overview_target_rotation = prism_target_rotation(n, selected_idx);
-
-        // Ensure shortest rotation path (wrap around)
-        let mut diff = self.overview_target_rotation - self.overview_rotation;
-        while diff > std::f32::consts::PI {
-            diff -= std::f32::consts::TAU;
-        }
-        while diff < -std::f32::consts::PI {
-            diff += std::f32::consts::TAU;
-        }
-        let effective_target = self.overview_rotation + diff;
-
-        // Exponential ease-out toward target
-        let blend = 1.0 - (-8.0 * dt).exp();
-        self.overview_rotation += (effective_target - self.overview_rotation) * blend;
-
-        // Snap when close enough
-        if (effective_target - self.overview_rotation).abs() < 0.001 {
-            self.overview_rotation = effective_target;
-        }
-
-        // Opacity is advanced once by tick_overview; keep this routine solely
-        // responsible for prism rotation so activation speed is independent
-        // of how many overview sub-effects are enabled.
-        if (effective_target - self.overview_rotation).abs() >= 0.001 {
-            self.needs_render = true;
         }
     }
 
@@ -1096,14 +915,6 @@ mod tests {
         assert_eq!(segments[1].windows.len(), 1);
         assert!(segments[1].focused);
         assert!(segments[1].windows[0].focused);
-    }
-
-    #[test]
-    fn prism_target_rotation_faces_the_selected_slot() {
-        assert_eq!(prism_target_rotation(0, 4), 0.0);
-        assert_eq!(prism_target_rotation(1, 0), 0.0);
-        assert!((prism_target_rotation(4, 2) + std::f32::consts::PI).abs() < 1.0e-6);
-        assert!((prism_target_rotation(6, 5) + 5.0 * std::f32::consts::TAU / 6.0).abs() < 1.0e-6);
     }
 
     #[test]
@@ -1253,16 +1064,5 @@ mod tests {
             !body.contains(&format!("-self.{}*0.95", "overview_opacity")),
             "the negative-opacity window-shader path must not return"
         );
-    }
-
-    #[test]
-    fn title_atlas_cap_reserves_monitor_margins() {
-        for width in [64, 80, 200, 256, 1920, 7680] {
-            let atlas_width = max_title_texture_width(width);
-            assert!(
-                atlas_width as f32 + TITLE_MARGIN * 2.0 <= width as f32,
-                "{width}px monitor produced a {atlas_width}px atlas"
-            );
-        }
     }
 }

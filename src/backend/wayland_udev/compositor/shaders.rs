@@ -1081,7 +1081,8 @@ void main() {
 }
 "#;
 
-pub const CUBE_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub const CUBE_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 
 // Samplers default to lowp even with highp float. Keep the source
@@ -1210,6 +1211,9 @@ vec3 output_domain_color(vec3 encoded) {
     return u_scene_linear != 0 ? srgb_inverse(encoded) : encoded;
 }
 
+"#,
+    include_str!("../../compositor_common/overview_trim.glsl"),
+    r#"
 void main() {
     vec2 uv = u_uv_rect.xy + v_uv * u_uv_rect.zw;
     // A filler owns no texture. Keep the legacy transition on the real sample
@@ -1296,6 +1300,8 @@ void main() {
     color += (accent * 0.45 + output_domain_color(vec3(0.16)))
            * bevel * (0.35 + 0.65 * u_accent.a) * edge;
     color += accent * halo * u_accent.a * 0.20 * edge;
+    float axis = v_uv.x * 2.0 - 1.0 + normal.x * 1.5 + view.x;
+    color += overview_trim(accent, axis, -dist, aa) * u_accent.a * edge;
 
     float alpha = clamp(u_alpha, 0.0, 1.0) * mask;
     if (u_reflection != 0) {
@@ -1317,7 +1323,8 @@ void main() {
     vec3 stored_color = u_scene_linear != 0 ? color : clamp(color, 0.0, 1.0);
     frag_color = vec4(stored_color * alpha, alpha);
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Overview prism caps
@@ -1360,7 +1367,8 @@ void main() {
 }
 "#;
 
-pub const OVERVIEW_CAP_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub const OVERVIEW_CAP_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 
 uniform vec4 u_color;       // encoded base color; a = global prism fade
@@ -1387,6 +1395,10 @@ vec3 output_domain_color(vec3 encoded) {
     return u_scene_linear != 0 ? srgb_inverse(encoded) : encoded;
 }
 
+"#,
+    include_str!("../../compositor_common/overview_trim.glsl"),
+    include_str!("../../compositor_common/overview_dial.glsl"),
+    r#"
 void main() {
     vec3 normal = normalize(v_normal);
     vec3 view = normalize(u_camera - v_world);
@@ -1403,6 +1415,8 @@ void main() {
     vec3 accent = output_domain_color(u_accent);
     vec3 color = base * diffuse * radial_shade;
     color += accent * (0.035 + rim * 0.24);
+    color += output_domain_color(overview_dial(v_local, u_accent));
+    color += overview_trim(accent, v_local.x - 0.5 * v_local.y, 1.0 - edge, fwidth(edge));
     color += vec3(1.0) * specular;
 
     float alpha = clamp(u_color.a, 0.0, 1.0);
@@ -1413,7 +1427,8 @@ void main() {
     }
     frag_color = vec4(clamp(color, 0.0, 1.0) * alpha, alpha);
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Portal (iris wipe) transition shader
@@ -2039,7 +2054,8 @@ void main() {
 /// Peek, this program belongs only to the 3D overview. It intentionally has
 /// no time uniform: angle/layout/content damage redraw it, but a settled prism
 /// does not consume frames merely to twinkle the sky.
-pub const OVERVIEW_SKYDOME_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub const OVERVIEW_SKYDOME_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 
 uniform float u_opacity;
@@ -2081,43 +2097,15 @@ float star_layer(vec2 uv, float density, float seed) {
     return 1.0 - smoothstep(0.0, 0.07, length(local - center));
 }
 
+"#,
+    include_str!("../../compositor_common/overview_sky.glsl"),
+    r#"
 void main() {
-    float aspect = max(u_rect.z, 1.0) / max(u_rect.w, 1.0);
-    vec2 centered = (v_uv - vec2(0.5)) * vec2(aspect, 1.0);
-    float horizon = clamp(u_ground.x, 0.02, 0.98);
-    float above = clamp((horizon - v_uv.y) / max(horizon, 0.001), 0.0, 1.0);
-    float below = clamp((v_uv.y - horizon) / max(1.0 - horizon, 0.001), 0.0, 1.0);
-
-    vec3 accent = output_domain_color(u_accent);
-    vec3 zenith = output_domain_color(vec3(0.026, 0.036, 0.068));
-    vec3 haze = output_domain_color(vec3(0.062, 0.086, 0.140));
-    vec3 color = mix(haze, zenith, pow(above, 0.70));
-
-    // Two deterministic star layers move only when the prism itself turns.
-    float pan = u_angle * 0.16;
-    float stars = star_layer(vec2(v_uv.x * aspect + pan, v_uv.y), 26.0, 0.0)
-                + star_layer(vec2(v_uv.x * aspect + pan * 1.9, v_uv.y), 46.0, 11.0) * 0.55;
-    color += output_domain_color(vec3(0.82, 0.88, 1.0)) * stars * above * 0.85;
-
-    vec3 floor_near = output_domain_color(vec3(0.040, 0.050, 0.074));
-    vec3 floor_far = output_domain_color(vec3(0.008, 0.011, 0.018));
-    vec3 floor_color = mix(floor_near, floor_far, pow(below, 0.55));
-    vec2 pool_delta = vec2(centered.x, (v_uv.y - u_ground.y) * 2.4);
-    float pool = exp(-dot(pool_delta, pool_delta) * 2.6);
-    floor_color += accent * pool * 0.26;
-    color = mix(color, floor_color,
-                smoothstep(horizon - 0.06, horizon + 0.10, v_uv.y));
-
-    float band = exp(-pow((v_uv.y - horizon) * 9.0, 2.0));
-    color += accent * band * 0.22;
-    float vignette = 1.0 - smoothstep(0.24, 0.92, length(centered));
-    color *= mix(0.52, 1.0, vignette);
-
-    float alpha = (0.90 + (1.0 - vignette) * 0.08)
-                * clamp(u_opacity, 0.0, 1.0);
-    frag_color = vec4(clamp(color, 0.0, 1.0) * alpha, alpha);
+    vec4 sky = overview_sky();
+    frag_color = vec4(output_domain_color(sky.rgb) * sky.a, sky.a);
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Phase 3.2: Genie/Magic Lamp minimize vertex shader

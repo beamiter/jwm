@@ -102,27 +102,6 @@ fn expose_animation_pending(active: bool, opacity: f32, entry_geometry_pending: 
     !opacity.is_finite() || (target_opacity - opacity).abs() > 0.0001 || entry_geometry_pending
 }
 
-fn angular_distance(current: f32, target: f32) -> f32 {
-    let mut difference = target - current;
-    while difference > std::f32::consts::PI {
-        difference -= std::f32::consts::TAU;
-    }
-    while difference < -std::f32::consts::PI {
-        difference += std::f32::consts::TAU;
-    }
-    difference.abs()
-}
-
-fn overview_animation_pending(active: bool, opacity: f32, rotation: f32, target: f32) -> bool {
-    let target_opacity = if active { 1.0 } else { 0.0 };
-    !opacity.is_finite()
-        || (target_opacity - opacity).abs() > 0.0001
-        || (active
-            && (!rotation.is_finite()
-                || !target.is_finite()
-                || angular_distance(rotation, target) > 0.001))
-}
-
 fn peek_animation_pending(active: bool, opacity: f32) -> bool {
     let target_opacity = if active { 1.0 } else { 0.0 };
     !opacity.is_finite() || (target_opacity - opacity).abs() > 0.0001
@@ -677,12 +656,10 @@ impl WaylandCompositor {
         // A visible overview/expose overlay is not inherently an animation.
         // Once opacity, rotation and layout converge, content damage is enough
         // to request another frame.
-        if overview_animation_pending(
-            self.overview_active,
-            self.overview_opacity,
-            self.overview_rotation,
-            self.overview_target_rotation,
-        ) {
+        if self
+            .overview_motion
+            .pending(self.overview_active, self.overview_opacity)
+        {
             return true;
         }
         let expose_geometry_pending = self.expose_entries.iter().any(|entry| {
@@ -794,8 +771,8 @@ mod tests {
         CompositorRect, attention_requires_composition, border_requires_composition,
         expose_animation_pending, glass_backdrop_needs_invalidate,
         inactive_window_styling_requires_composition, minimized_dock_requires_composition,
-        overview_animation_pending, peek_animation_pending, privacy_cue_block_reason,
-        rect_animation_pending, workspace_transition_requires_composition,
+        peek_animation_pending, privacy_cue_block_reason, rect_animation_pending,
+        workspace_transition_requires_composition,
     };
 
     #[test]
@@ -1025,20 +1002,6 @@ mod tests {
                 "the privacy cue arm must read `{live}`"
             );
         }
-    }
-
-    #[test]
-    fn settled_overview_does_not_request_continuous_frames() {
-        assert!(!overview_animation_pending(true, 1.0, 0.0, 0.0));
-        assert!(!overview_animation_pending(
-            true,
-            1.0,
-            0.0,
-            std::f32::consts::TAU,
-        ));
-        assert!(overview_animation_pending(true, 0.9, 0.0, 0.0));
-        assert!(overview_animation_pending(true, 1.0, 0.0, 0.2));
-        assert!(overview_animation_pending(false, 0.2, 0.0, 0.0));
     }
 
     #[test]

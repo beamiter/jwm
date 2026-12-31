@@ -19,10 +19,10 @@ Both nested Wayland hosts render the control center, pickers, switcher and
 workspace previews using the desktop's shared panel layout and hit targets.
 Ctrl+Alt+Tab shows the selected group of up to six live windows in the
 nested preview grid. DRM/KMS and composited X11 use the [3D prism](cube-effects.md).
-Both views follow the same keyboard selection, paging, wheel, confirmation
-and cancellation rules. The nested hosts also run the same window-policy
-smoke scenario as the X11 hosts. For physical monitor changes with
-wlr-output-management, use DRM/KMS.
+Both views support keyboard navigation, paging, the wheel, horizontal drags,
+double-click confirmation and right-click cancellation. The nested hosts
+also run the same window-policy smoke scenario as the X11 hosts. For
+physical monitor changes with wlr-output-management, use DRM/KMS.
 
 The native Wayland session supports displays on multiple DRM cards. See
 [output layout](output-layout.md#connecting-and-disconnecting-displays)

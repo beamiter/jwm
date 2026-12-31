@@ -308,6 +308,10 @@ impl Jwm {
         let Some(owner) = self.pointer_scroll_owner(packet.owner_epoch, Some(target)) else {
             return;
         };
+        if owner.panel == "overview" && packet.has_motion() {
+            // Even a sub-step touchpad scroll interrupts a pending click.
+            self.cancel_overview_pointer(backend);
+        }
         let precise = packet.source != ScrollSource::Wheel;
         let mut control = match owner.panel {
             "overview" => Some(Control::Navigation),

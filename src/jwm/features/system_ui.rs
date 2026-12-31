@@ -8006,7 +8006,7 @@ impl SystemUiState {
     }
 }
 
-fn cycle_index(index: usize, len: usize, delta: isize) -> usize {
+pub(super) fn cycle_index(index: usize, len: usize, delta: isize) -> usize {
     debug_assert!(len > 0);
     let index = index % len;
     let distance = delta.unsigned_abs() % len;

@@ -1331,8 +1331,7 @@ impl WaylandCompositor {
         self.overview_opacity = 0.0;
         self.overview_entries.clear();
         self.overview_selection = None;
-        self.overview_rotation = 0.0;
-        self.overview_target_rotation = 0.0;
+        self.overview_motion = Default::default();
         self.overview_titles_dirty = false;
         self.force_full_damage_next = true;
     }
@@ -1402,32 +1401,29 @@ impl WaylandCompositor {
                 })
                 .collect();
             self.overview_titles_dirty = true;
-            self.overview_selection = self
+            let selected_index = self
                 .overview_entries
                 .iter()
-                .find(|entry| entry.focused)
-                .or_else(|| self.overview_entries.first())
-                .map(|entry| entry.window_id);
-            let selected_index = self
-                .overview_selection
-                .and_then(|selected| {
+                .position(|entry| entry.focused)
+                .unwrap_or(0);
+            if was_active {
+                let previous = self.overview_selection.and_then(|id| {
                     self.overview_entries
                         .iter()
-                        .position(|entry| entry.window_id == selected)
-                })
-                .unwrap_or(0);
-            let target =
-                super::overview::prism_target_rotation(self.overview_entries.len(), selected_index);
-            self.overview_target_rotation = target;
-            if !was_active {
-                // The activation fade must start on the focused face. Selection
-                // changes while active still animate through tick_overview_prism.
-                self.overview_rotation = target;
+                        .position(|entry| entry.window_id == id)
+                });
+                self.overview_motion
+                    .select(self.overview_entries.len(), selected_index, previous);
+            } else {
+                self.overview_motion =
+                    crate::backend::compositor_common::prism::OverviewMotion::at(selected_index);
             }
+            self.overview_selection = Some(self.overview_entries[selected_index].window_id);
             self.overview_active = true;
         } else {
             // Keep the entries and selection alive until tick_overview reaches
             // zero opacity, otherwise the closing frame has nothing to draw.
+            self.overview_motion.drag(None);
             self.overview_active = false;
         }
         self.needs_render = true;
@@ -1437,8 +1433,27 @@ impl WaylandCompositor {
         if !self.overview_enabled || !self.overview_active {
             return;
         }
+        let Some(index) = self
+            .overview_entries
+            .iter()
+            .position(|entry| entry.window_id == window)
+        else {
+            return;
+        };
         self.overview_selection = Some(window);
+        for (i, entry) in self.overview_entries.iter_mut().enumerate() {
+            entry.focused = i == index;
+        }
+        self.overview_motion
+            .select(self.overview_entries.len(), index, None);
         self.needs_render = true;
+    }
+
+    pub(crate) fn set_overview_drag(&mut self, drag: Option<(isize, f32)>) {
+        if self.overview_active {
+            self.overview_motion.drag(drag);
+            self.needs_render = true;
+        }
     }
 
     pub(crate) fn set_overview_monitor(&mut self, x: i32, y: i32, w: u32, h: u32) {

@@ -14,8 +14,7 @@ pub(super) use crate::backend::compositor_common::prism::{
 };
 use glow::HasContext;
 
-/// Accent shared by the skydome glow, the face bevels and the caps, so the
-/// whole overlay reads as one lighting environment.
+/// Original lighting for tag transitions. The overview uses the shell accent.
 pub(super) const PRISM_ACCENT: [f32; 3] = [0.32, 0.62, 1.0];
 
 /// What one face slot shows.
@@ -57,12 +56,27 @@ impl Default for PrismFace {
     }
 }
 
+/// Shared by the sky, reflected pass and solid pass for a single frame.
+#[derive(Clone, Copy)]
+pub(super) struct OverviewLighting {
+    pub(super) accent: [f32; 3],
+    /// 0..1 rotation energy. Brightens the orbit and turns the body to glass.
+    pub(super) spin: f32,
+}
+
+impl OverviewLighting {
+    const WORKSPACE: Self = Self {
+        accent: PRISM_ACCENT,
+        spin: 0.0,
+    };
+}
+
 /// How one pass of the prism should be drawn.
 pub(super) struct PrismPass {
+    /// Workspace transitions keep their original, opaque material.
+    pub(super) overview: Option<OverviewLighting>,
     /// Global fade, e.g. the overview's entry/exit animation.
     pub(super) fade: f32,
-    /// 0..1 rotation energy: turns the body see-through and dims the caps.
-    pub(super) spin: f32,
     /// World-space height of the mirror the prism stands on.
     pub(super) floor_y: f32,
     /// Draw the mirrored copy rather than the solid prism.
@@ -100,12 +114,6 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.overview_cap_uniforms.radius.as_ref(),
                 camera.circumradius,
             );
-            self.gl.uniform_3_f32(
-                self.overview_cap_uniforms.accent.as_ref(),
-                PRISM_ACCENT[0],
-                PRISM_ACCENT[1],
-                PRISM_ACCENT[2],
-            );
             self.gl
                 .uniform_1_f32(self.overview_cap_uniforms.time.as_ref(), time);
         }
@@ -119,6 +127,7 @@ impl<C: CompositorConnection> Compositor<C> {
         mvp: &[f32; 16],
         model: &[f32; 16],
         face: &PrismFace,
+        tint: [f32; 3],
         texture: glow::Texture,
         brightness: f32,
         alpha: f32,
@@ -146,9 +155,9 @@ impl<C: CompositorConnection> Compositor<C> {
             );
             self.gl.uniform_4_f32(
                 self.overview_face_uniforms.accent.as_ref(),
-                PRISM_ACCENT[0],
-                PRISM_ACCENT[1],
-                PRISM_ACCENT[2],
+                tint[0],
+                tint[1],
+                tint[2],
                 face.accent,
             );
             self.gl
@@ -215,6 +224,8 @@ impl<C: CompositorConnection> Compositor<C> {
             return;
         }
 
+        let OverviewLighting { spin, accent: tint } =
+            pass.overview.unwrap_or(OverviewLighting::WORKSPACE);
         for piece in pieces {
             match piece.kind {
                 PrismKind::Face { slot } => {
@@ -224,11 +235,9 @@ impl<C: CompositorConnection> Compositor<C> {
                     }
                     // Rotating the prism turns it to glass, so the faces behind
                     // show through — Compiz's transparent cube.
-                    let alpha = if front {
-                        1.0 - 0.38 * pass.spin
-                    } else {
-                        0.40 * pass.spin
-                    } * pass.fade;
+                    let alpha =
+                        crate::backend::compositor_common::prism::face_alpha(piece.facing, spin)
+                            * pass.fade;
                     if alpha < 0.015 {
                         continue;
                     }
@@ -248,6 +257,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         &piece.mvp,
                         &piece.model,
                         &face,
+                        tint,
                         texture,
                         brightness,
                         alpha,
@@ -260,7 +270,11 @@ impl<C: CompositorConnection> Compositor<C> {
                         continue;
                     }
                     let y = if top { 1.0 } else { -1.0 };
-                    let mut alpha = (0.90 - 0.35 * pass.spin) * pass.fade;
+                    let mut alpha = if pass.overview.is_some() {
+                        crate::backend::compositor_common::prism::cap_alpha(spin)
+                    } else {
+                        0.90
+                    } * pass.fade;
                     if pass.reflect {
                         // Reflected caps fade with their distance below the
                         // floor: the underside stays, the far one vanishes.
@@ -273,6 +287,16 @@ impl<C: CompositorConnection> Compositor<C> {
 
                     unsafe {
                         self.gl.use_program(Some(self.overview_cap_program));
+                        self.gl.uniform_1_i32(
+                            self.overview_cap_uniforms.overview.as_ref(),
+                            i32::from(pass.overview.is_some()),
+                        );
+                        self.gl.uniform_3_f32(
+                            self.overview_cap_uniforms.accent.as_ref(),
+                            tint[0],
+                            tint[1],
+                            tint[2],
+                        );
                         self.gl.uniform_matrix_4_f32_slice(
                             self.overview_cap_uniforms.mvp.as_ref(),
                             false,
@@ -312,7 +336,10 @@ impl<C: CompositorConnection> Compositor<C> {
         angle: f32,
         opacity: f32,
         time: f32,
+        overview: Option<OverviewLighting>,
     ) {
+        let OverviewLighting { spin, accent: tint } =
+            overview.unwrap_or(OverviewLighting::WORKSPACE);
         unsafe {
             self.gl.use_program(Some(self.overview_bg_program));
             self.gl.uniform_matrix_4_f32_slice(
@@ -332,6 +359,12 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl
                 .uniform_1_f32(self.overview_bg_uniforms.angle.as_ref(), angle);
             self.gl
+                .uniform_1_f32(self.overview_bg_uniforms.spin.as_ref(), spin);
+            self.gl.uniform_1_i32(
+                self.overview_bg_uniforms.overview.as_ref(),
+                i32::from(overview.is_some()),
+            );
+            self.gl
                 .uniform_1_f32(self.overview_bg_uniforms.time.as_ref(), time);
             self.gl.uniform_2_f32(
                 self.overview_bg_uniforms.ground.as_ref(),
@@ -340,9 +373,9 @@ impl<C: CompositorConnection> Compositor<C> {
             );
             self.gl.uniform_3_f32(
                 self.overview_bg_uniforms.accent.as_ref(),
-                PRISM_ACCENT[0],
-                PRISM_ACCENT[1],
-                PRISM_ACCENT[2],
+                tint[0],
+                tint[1],
+                tint[2],
             );
             self.gl.bind_vertex_array(Some(self.quad_vao));
             self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);

@@ -781,90 +781,90 @@ impl<C: CompositorConnection> Compositor<C> {
         if !overview_request_allowed(self.overview_enabled, active) {
             return;
         }
-        if !active && self.overview_active && !self.overview_closing {
-            // Begin exit animation — don't clear state yet
-            self.overview_closing = true;
-            self.overview_exit_progress = 1.0;
-            self.needs_render = true;
+        if !active || windows.is_empty() {
+            if self.overview_active {
+                self.overview_closing = true;
+                self.overview_motion.drag(None);
+                self.needs_render = true;
+            }
             return;
         }
-        self.clear_overview_snapshots();
-        self.clear_overview_title_textures();
-        self.overview_active = active;
-        self.overview_closing = false;
+
+        let continuing = self.overview_active && !self.overview_closing;
         let n = windows.len();
-        // The prism takes the shape of the window count: 4 windows really do
-        // give a cube. Fewer than three sides has no volume, more than six
-        // makes the front face too small to read.
         let sides = n.clamp(MIN_PRISM_SIDES, MAX_PRISM_SIDES);
-        let face_w = self.screen_w as f32 * 0.8;
-        let face_h = self.screen_h as f32 * 0.8;
-        self.overview_windows = windows
-            .into_iter()
-            .enumerate()
-            .map(|(i, (win, _x, _y, _w, _h, sel, title))| OverviewEntry {
-                x11_win: win,
-                target_w: face_w,
-                target_h: face_h,
-                is_selected: sel,
-                snapshot_texture: None,
-                title,
-                title_texture: None,
-                face_index: i % sides,
-            })
-            .collect();
-        self.overview_prism_sides = sides;
-        self.overview_total_clients = n;
-        self.overview_slide_offset = 0;
-        // Face the selected window straight away. The prism used to always
-        // start at face 0, which pointed the camera at the wrong window
-        // whenever the focused client was not the first one in the layout.
-        let selected_face = self
-            .overview_windows
-            .iter()
-            .find(|entry| entry.is_selected)
-            .map_or(0, |entry| entry.face_index);
-        let facing = -(selected_face as f32) * std::f32::consts::TAU / sides as f32;
-        self.overview_prism_target_angle = facing;
-        self.overview_prism_current_angle = facing;
-        self.overview_prism_last_tick = None;
-        self.overview_prism_spin = 0.0;
-        if active {
-            self.refresh_overview_snapshots();
-            self.create_overview_title_textures();
-            self.overview_entry_progress = 0.0;
-            self.overview_exit_progress = 1.0;
-            self.overview_opacity = 0.0;
+        let selected = windows.iter().position(|entry| entry.5).unwrap_or(0);
+        if continuing {
+            let previous = self
+                .overview_windows
+                .iter()
+                .find(|entry| entry.is_selected)
+                .and_then(|old| windows.iter().position(|entry| entry.0 == old.x11_win));
+            self.overview_motion.select(n, selected, previous);
         } else {
-            self.overview_entry_progress = 1.0;
-            self.overview_exit_progress = 1.0;
+            self.overview_motion =
+                crate::backend::compositor_common::prism::OverviewMotion::at(selected);
             self.overview_opacity = 0.0;
         }
+        self.overview_active = true;
+        self.overview_closing = false;
+        let face_w = self.overview_mon_w as f32 * 0.8;
+        let face_h = self.overview_mon_h as f32 * 0.8;
+        let entries = windows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (win, _, _, _, _, _, title))| {
+                // A sliding page normally replaces one face. Keep the five
+                // overlapping captures instead of reading them back again.
+                let snapshot_texture = if continuing {
+                    self.overview_windows
+                        .iter_mut()
+                        .find(|old| old.x11_win == win)
+                        .and_then(|old| old.snapshot_texture.take())
+                } else {
+                    None
+                };
+                OverviewEntry {
+                    x11_win: win,
+                    target_w: face_w,
+                    target_h: face_h,
+                    is_selected: i == selected,
+                    snapshot_texture,
+                    title,
+                    title_texture: None,
+                    face_index: i % sides,
+                }
+            })
+            .collect();
+        self.clear_overview_snapshots();
+        self.clear_overview_title_textures();
+        self.overview_windows = entries;
+        self.refresh_overview_snapshots();
+        self.create_overview_title_textures();
         self.needs_render = true;
     }
 
     pub(crate) fn set_overview_selection(&mut self, x11_win: u32) {
-        let mut selected_face = 0usize;
-        for entry in &mut self.overview_windows {
-            let sel = entry.x11_win == x11_win;
-            entry.is_selected = sel;
-            if sel {
-                selected_face = entry.face_index;
-            }
+        let Some(selected) = self
+            .overview_windows
+            .iter()
+            .position(|entry| entry.x11_win == x11_win)
+        else {
+            return;
+        };
+        for (index, entry) in self.overview_windows.iter_mut().enumerate() {
+            entry.is_selected = index == selected;
         }
-        // Rotate prism so selected face faces the camera.
-        let sides = self.overview_prism_sides.max(MIN_PRISM_SIDES) as f32;
-        let new_target = -(selected_face as f32) * std::f32::consts::TAU / sides;
-        // Normalize angular difference to shortest path (within -PI..PI).
-        let mut diff = new_target - self.overview_prism_target_angle;
-        while diff > std::f32::consts::PI {
-            diff -= 2.0 * std::f32::consts::PI;
-        }
-        while diff < -std::f32::consts::PI {
-            diff += 2.0 * std::f32::consts::PI;
-        }
-        self.overview_prism_target_angle += diff;
+        self.overview_motion
+            .select(self.overview_windows.len(), selected, None);
         self.needs_render = true;
+    }
+
+    pub(crate) fn set_overview_drag(&mut self, drag: Option<(isize, f32)>) {
+        if self.overview_active && !self.overview_closing {
+            self.overview_motion.drag(drag);
+            self.needs_render = true;
+        }
     }
 
     pub(crate) fn notify_window_move_start(&mut self, x11_win: u32) {
@@ -1688,6 +1688,8 @@ impl<C: CompositorConnection> Compositor<C> {
                                 rect: self.gl.get_uniform_location(new_program, "u_rect"),
                                 opacity: self.gl.get_uniform_location(new_program, "u_opacity"),
                                 angle: self.gl.get_uniform_location(new_program, "u_angle"),
+                                spin: self.gl.get_uniform_location(new_program, "u_spin"),
+                                overview: self.gl.get_uniform_location(new_program, "u_overview"),
                                 time: self.gl.get_uniform_location(new_program, "u_time"),
                                 ground: self.gl.get_uniform_location(new_program, "u_ground"),
                                 accent: self.gl.get_uniform_location(new_program, "u_accent"),
@@ -1729,6 +1731,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                 sides: self.gl.get_uniform_location(new_program, "u_sides"),
                                 color: self.gl.get_uniform_location(new_program, "u_color"),
                                 accent: self.gl.get_uniform_location(new_program, "u_accent"),
+                                overview: self.gl.get_uniform_location(new_program, "u_overview"),
                                 time: self.gl.get_uniform_location(new_program, "u_time"),
                                 reflect: self.gl.get_uniform_location(new_program, "u_reflect"),
                             };

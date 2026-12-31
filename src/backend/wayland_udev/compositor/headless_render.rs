@@ -2946,6 +2946,11 @@ fn wayland_cube_shader_lit_mode_embeds_selection_in_the_face() {
         "selection strength must brighten the in-plane accent bevel"
     );
     let centre = (32 * 64 + 32) * 4;
+    assert_eq!(
+        selected[centre..centre + 4],
+        ordinary[centre..centre + 4],
+        "the illuminated trim must leave the window content legible"
+    );
     assert!(
         (195..=210).contains(&selected[centre + 3]),
         "lit face must preserve the requested premultiplied alpha"
@@ -3561,6 +3566,15 @@ fn wayland_overview_cap_shader_links_and_renders_scene_linear_premultiplied_pixe
         &linear_centre[..3],
         "scene-linear cap must decode its encoded material"
     );
+    // In this projection the square's inscribed radius is about 16 pixels.
+    // The hub should read as a light source distinct from the first groove.
+    let groove = centre + 4 * 4;
+    for frame in [&encoded, &linear] {
+        assert!(
+            frame[centre] > frame[groove].saturating_add(20),
+            "the centre of the dial should shine brighter than its tracks"
+        );
+    }
     for (label, pixel) in [("encoded", encoded_centre), ("linear", linear_centre)] {
         assert!(
             pixel[..3].iter().all(|&channel| channel <= pixel[3]),
@@ -3674,6 +3688,7 @@ fn wayland_overview_skydome_is_static_scene_linear_and_premultiplied() {
         "u_projection",
         "u_opacity",
         "u_angle",
+        "u_spin",
         "u_ground",
         "u_accent",
         "u_scene_linear",
@@ -3689,30 +3704,41 @@ fn wayland_overview_skydome_is_static_scene_linear_and_premultiplied() {
     );
 
     let projection = ortho(32.0, 32.0);
-    let render = |scene_linear: i32| {
+    let render = |scene_linear: i32, spin: f32| {
         render_quad_frame(gl, program, [255, 0, 255, 0], 32, 32, |gl| unsafe {
             let u = |name: &str| gl.get_uniform_location(program, name);
             gl.uniform_4_f32(u("u_rect").as_ref(), 0.0, 0.0, 32.0, 32.0);
             gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &projection);
             gl.uniform_1_f32(u("u_opacity").as_ref(), 0.76);
             gl.uniform_1_f32(u("u_angle").as_ref(), 0.63);
+            gl.uniform_1_f32(u("u_spin").as_ref(), spin);
             gl.uniform_2_f32(u("u_ground").as_ref(), 0.38, 0.72);
             gl.uniform_3_f32(u("u_accent").as_ref(), 0.32, 0.62, 1.0);
             gl.uniform_1_i32(u("u_scene_linear").as_ref(), scene_linear);
         })
     };
 
-    let encoded = render(0);
+    let encoded = render(0, 0.0);
     assert_eq!(
         encoded,
-        render(0),
+        render(0, 0.0),
         "same geometry and angle must produce a bit-stable static skydome"
     );
-    let linear = render(1);
+    let moving = render(0, 1.0);
+    let floor = 32 * 20 * 4;
+    assert_ne!(encoded[floor..], moving[floor..], "spin lights the floor");
+    assert!(
+        encoded
+            .chunks_exact(4)
+            .zip(moving.chunks_exact(4))
+            .all(|(still, moving)| still[3] == moving[3]),
+        "spin must not change the opacity envelope"
+    );
+    let linear = render(1, 0.0);
     let centre = (16 * 32 + 16) * 4;
     assert_eq!(encoded[centre + 3], linear[centre + 3]);
     assert_ne!(&encoded[centre..centre + 3], &linear[centre..centre + 3]);
-    assert!((174..=190).contains(&encoded[centre + 3]));
+    assert!((193..=195).contains(&encoded[centre + 3]));
     for (label, frame) in [("encoded", encoded), ("linear", linear)] {
         for pixel in frame.chunks_exact(4) {
             assert!(
@@ -3722,6 +3748,44 @@ fn wayland_overview_skydome_is_static_scene_linear_and_premultiplied() {
         }
     }
 
+    unsafe { gl.delete_program(program) };
+}
+
+#[cfg(feature = "x11-backends")]
+#[test]
+fn x11_overview_skydome_responds_to_spin_only_in_the_switcher() {
+    use crate::backend::x11::compositor::shaders as s;
+    let Some(h) = HeadlessGl::new(GlApi::GlCore33) else {
+        return;
+    };
+    let gl = &h.gl;
+    let program = link(gl, s::VERTEX_SHADER, s::OVERVIEW_BG_FRAGMENT_SHADER)
+        .expect("X11 skydome shaders must link");
+    let projection = ortho(128.0, 72.0);
+    let render = |overview: bool, spin: f32| {
+        render_quad_frame(gl, program, [0; 4], 128, 72, |gl| unsafe {
+            let u = |name: &str| gl.get_uniform_location(program, name);
+            gl.uniform_4_f32(u("u_rect").as_ref(), 0., 0., 128., 72.);
+            gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &projection);
+            gl.uniform_1_f32(u("u_opacity").as_ref(), 1.0);
+            gl.uniform_1_i32(u("u_overview").as_ref(), i32::from(overview));
+            gl.uniform_1_f32(u("u_spin").as_ref(), spin);
+            gl.uniform_2_f32(u("u_ground").as_ref(), 0.14, 0.62);
+            gl.uniform_3_f32(u("u_accent").as_ref(), 0.75, 0.23, 0.49);
+        })
+    };
+    let workspace = render(false, 0.);
+    let still = render(true, 0.);
+    let moving = render(true, 1.);
+    assert!(moving != still);
+    assert!(
+        workspace == render(false, 1.),
+        "overview lighting must not leak into a later tag switch"
+    );
+    assert!(
+        still.chunks_exact(4).all(|p| p[3] == 255),
+        "settled sky must cover bars and windows on every pixel"
+    );
     unsafe { gl.delete_program(program) };
 }
 

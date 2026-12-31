@@ -781,6 +781,8 @@ pub(super) struct OverviewBgUniforms {
     pub(super) rect: Option<glow::UniformLocation>,
     pub(super) opacity: Option<glow::UniformLocation>,
     pub(super) angle: Option<glow::UniformLocation>,
+    pub(super) spin: Option<glow::UniformLocation>,
+    pub(super) overview: Option<glow::UniformLocation>,
     pub(super) time: Option<glow::UniformLocation>,
     pub(super) ground: Option<glow::UniformLocation>,
     pub(super) accent: Option<glow::UniformLocation>,
@@ -810,6 +812,7 @@ pub(super) struct OverviewCapUniforms {
     pub(super) sides: Option<glow::UniformLocation>,
     pub(super) color: Option<glow::UniformLocation>,
     pub(super) accent: Option<glow::UniformLocation>,
+    pub(super) overview: Option<glow::UniformLocation>,
     pub(super) time: Option<glow::UniformLocation>,
     pub(super) reflect: Option<glow::UniformLocation>,
 }

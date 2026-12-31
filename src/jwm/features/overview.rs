@@ -1,7 +1,53 @@
 //! Overview 模式 - Alt+Ctrl+Tab 3D 棱镜轮播视图
 
+use crate::backend::api::Backend;
 use crate::core::models::ClientKey;
-use crate::jwm::features::overview_plan::{ActivationPlan, plan_activation};
+use crate::jwm::double_click::DoubleClick;
+use crate::jwm::features::overview_plan::{ActivationPlan, CyclePlan, plan_activation, plan_steps};
+use crate::jwm::{Jwm, WMArgEnum};
+
+#[derive(Debug, Clone)]
+enum PointerPress {
+    // A lone window can be confirmed, but has no neighbour to turn to.
+    Primary(Option<Turn>),
+    Cancel,
+}
+
+/// Horizontal travel in face units. Keep the unspent fraction relative
+/// to the selected window so wrapping and sliding the subset stay seamless.
+#[derive(Debug, Clone)]
+struct Turn {
+    last_x: f64,
+    pixels_per_face: f64,
+    offset: f64,
+}
+
+impl Turn {
+    fn new(x: f64, width: f64) -> Self {
+        Self {
+            last_x: x,
+            pixels_per_face: (width / 6.).clamp(72., 480.),
+            offset: 0.,
+        }
+    }
+
+    fn drag_to(&mut self, x: f64) -> Option<(isize, f32)> {
+        if !x.is_finite() || x == self.last_x {
+            return None;
+        }
+        // Pull the front face left to reveal its right-hand neighbour.
+        let travel = self.offset + (self.last_x - x) / self.pixels_per_face;
+        if travel.abs() > i32::MAX as f64 {
+            return None;
+        }
+        self.last_x = x;
+        // Switch at 55% in either direction. Crossing back requires 10%
+        // of deliberate movement, so a shaky hand cannot chatter at 50%.
+        let steps = (travel.abs() + 0.45).floor().copysign(travel);
+        self.offset = travel - steps;
+        Some((steps as isize, self.offset as f32))
+    }
+}
 
 /// Overview 模式状态（3D 窗口切换器）
 #[derive(Debug, Default, Clone)]
@@ -11,6 +57,8 @@ pub struct OverviewState {
     /// X11 may already have a pointer grab. Keep keyboard navigation
     /// available in that case and release only grabs we actually took.
     pub(crate) pointer_grabbed: bool,
+    press: Option<PointerPress>,
+    confirm: DoubleClick<ClientKey>,
     /// 当前选中的窗口索引
     pub index: usize,
     /// 参与 overview 的客户端列表
@@ -35,6 +83,8 @@ impl OverviewState {
             return None;
         };
         self.active = true;
+        self.press = None;
+        self.confirm.clear();
         self.clients = clients;
         self.index = plan.index;
         self.slide_offset = plan.window_start;
@@ -45,6 +95,8 @@ impl OverviewState {
     pub fn deactivate(&mut self) {
         self.active = false;
         self.pointer_grabbed = false;
+        self.press = None;
+        self.confirm.clear();
         self.clients.clear();
         self.index = 0;
         self.slide_offset = 0;
@@ -52,31 +104,30 @@ impl OverviewState {
 
     /// 切换到下一个窗口
     pub fn next(&mut self) {
-        if self.clients.is_empty() {
-            return;
-        }
-
-        self.index = (self.index + 1) % self.clients.len();
-        self.adjust_slide_offset();
+        self.step(1);
     }
 
     /// 切换到上一个窗口
     pub fn previous(&mut self) {
-        if self.clients.is_empty() {
-            return;
-        }
+        self.step(-1);
+    }
 
-        if self.index == 0 {
-            self.index = self.clients.len() - 1;
-        } else {
-            self.index -= 1;
-        }
-        self.adjust_slide_offset();
+    pub(super) fn step(&mut self, steps: isize) -> Option<CyclePlan> {
+        let plan = plan_steps(self.index, self.slide_offset, self.clients.len(), steps)?;
+        self.confirm.clear();
+        self.index = plan.index;
+        self.slide_offset = plan.slide_offset;
+        Some(plan)
     }
 
     /// 获取当前选中的客户端
     pub fn get_selected_client(&self) -> Option<ClientKey> {
         self.clients.get(self.index).copied()
+    }
+
+    fn click_target(&self, (x, y): (f64, f64)) -> Option<(i32, i32, ClientKey)> {
+        let client = self.get_selected_client()?;
+        (x.is_finite() && y.is_finite()).then_some((x.round() as i32, y.round() as i32, client))
     }
 
     /// 获取当前窗口数量
@@ -103,6 +154,7 @@ impl OverviewState {
     /// 跳转到指定索引
     pub fn jump_to(&mut self, index: usize) {
         if index < self.clients.len() {
+            self.confirm.clear();
             self.index = index;
             self.adjust_slide_offset();
         }
@@ -124,6 +176,119 @@ impl OverviewState {
     }
 }
 
+impl Jwm {
+    pub(crate) fn press_overview_pointer(
+        &mut self,
+        backend: &mut dyn Backend,
+        button: u8,
+        time: u32,
+    ) {
+        let overview = &mut self.features.overview;
+        if button != 1 || overview.press.is_some() {
+            overview.confirm.clear();
+        }
+        if !overview.pointer_grabbed || overview.press.is_some() {
+            return;
+        }
+        match button {
+            1 => {
+                let Some((x, y, client)) = overview.click_target(self.last_mouse_root) else {
+                    overview.confirm.clear();
+                    return;
+                };
+                overview.confirm.press(time, x, y, client);
+                let turn = self
+                    .state
+                    .sel_mon
+                    .and_then(|key| self.state.monitors.get(key))
+                    .filter(|_| overview.client_count() > 1)
+                    .map(|mon| Turn::new(self.last_mouse_root.0, mon.geometry.w_w as f64));
+                if turn.is_some() {
+                    backend.compositor_set_overview_drag(Some((0, 0.)));
+                }
+                overview.press = Some(PointerPress::Primary(turn));
+            }
+            3 => overview.press = Some(PointerPress::Cancel),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn move_overview_pointer(&mut self, backend: &mut dyn Backend) {
+        let overview = &mut self.features.overview;
+        if let Some((x, y, client)) = overview.click_target(self.last_mouse_root) {
+            overview.confirm.track_pointer(x, y, client);
+        } else {
+            overview.confirm.clear();
+        }
+        let Some(PointerPress::Primary(Some(turn))) = &mut overview.press else {
+            return;
+        };
+        let Some((steps, offset)) = turn.drag_to(self.last_mouse_root.0) else {
+            return;
+        };
+        if steps != 0 {
+            self.step_overview(backend, steps);
+            // Stepping also prunes windows that vanished during the drag.
+            if self.features.overview.client_count() < 2 {
+                self.cancel_overview_pointer(backend);
+                return;
+            }
+        }
+        backend.compositor_set_overview_drag(Some((steps, offset)));
+    }
+
+    pub(crate) fn release_overview_pointer(
+        &mut self,
+        backend: &mut dyn Backend,
+        button: u8,
+        time: u32,
+    ) {
+        // Nested Host::focus(false) retires modal holds with an offscreen
+        // release. Its endpoint is neither a swipe nor a right click. The
+        // same coordinates can be real on a multi-output desktop.
+        if time == 0
+            && self.last_mouse_root == (-1., -1.)
+            && matches!(
+                self.runtime_backend.as_str(),
+                "wayland-winit" | "wayland-x11"
+            )
+        {
+            self.cancel_overview_pointer(backend);
+            return;
+        }
+        match (button, &self.features.overview.press) {
+            (1, Some(PointerPress::Primary(_))) => {
+                // A fast swipe may deliver the final position only on release.
+                self.move_overview_pointer(backend);
+                self.finish_overview_press(backend);
+                let overview = &mut self.features.overview;
+                if let Some((x, y, client)) = overview.click_target(self.last_mouse_root)
+                    && overview.confirm.release(time, x, y, client)
+                    && let Err(error) = self.toggle_overview(backend, &WMArgEnum::Int(0))
+                {
+                    log::error!("Could not confirm overview selection: {error}");
+                }
+            }
+            (3, Some(PointerPress::Cancel)) => self.close_overview(backend),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn cancel_overview_pointer(&mut self, backend: &mut dyn Backend) {
+        self.features.overview.confirm.clear();
+        self.finish_overview_press(backend);
+    }
+
+    fn finish_overview_press(&mut self, backend: &mut dyn Backend) {
+        if matches!(
+            self.features.overview.press.take(),
+            Some(PointerPress::Primary(Some(_)))
+        ) {
+            backend.compositor_set_overview_drag(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +297,28 @@ mod tests {
         use slotmap::SlotMap;
         let mut map = SlotMap::new();
         (0..count).map(|_| map.insert(())).collect()
+    }
+
+    #[test]
+    fn turn_tracks_both_directions_with_hysteresis_and_coalesced_motion() {
+        for scale in [0.5, 1., 2.] {
+            let mut turn = Turn::new(800. * scale, 1200. * scale);
+            assert_eq!(turn.drag_to(f64::NAN), None);
+            assert_eq!(turn.drag_to(800. * scale), None);
+            for (x, steps, offset) in [
+                (740., 0, 0.3),
+                (696., 0, 0.52),
+                (680., 1, -0.4),
+                (704., 0, -0.52),
+                (720., -1, 0.4),
+                (160., 3, 0.2),
+                (1060., -4, -0.3),
+            ] {
+                let (delta, remainder) = turn.drag_to(x * scale).unwrap();
+                assert_eq!(delta, steps);
+                assert!((remainder - offset).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

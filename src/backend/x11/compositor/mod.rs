@@ -748,25 +748,13 @@ where
     overview_face_uniforms: OverviewFaceUniforms,
     overview_cap_program: glow::Program,
     overview_cap_uniforms: OverviewCapUniforms,
-    // --- Overview prism state ---
-    overview_prism_target_angle: f32,
-    overview_prism_current_angle: f32,
-    overview_prism_last_tick: Option<std::time::Instant>,
-    /// Number of prism sides, derived from the window count (3..=6).
-    overview_prism_sides: usize,
-    /// Smoothed 0..1 spin energy: drives the see-through cube, the zoom-out
-    /// and the extra tilt while the prism is turning.
-    overview_prism_spin: f32,
-    overview_slide_offset: usize,
-    overview_total_clients: usize,
+    overview_motion: crate::backend::compositor_common::prism::OverviewMotion,
     // Monitor bounds for overview (multi-monitor)
     overview_mon_x: i32,
     overview_mon_y: i32,
     overview_mon_w: u32,
     overview_mon_h: u32,
-    overview_entry_progress: f32,
     overview_closing: bool,
-    overview_exit_progress: f32,
 
     // --- Wobbly windows ---
     wobbly_program: glow::Program,

@@ -5,6 +5,7 @@ use crate::config::CONFIG;
 use crate::core::models::ClientKey;
 use crate::core::types::Rect;
 use crate::jwm::Jwm;
+use crate::jwm::double_click::{CONFIRM_DOUBLE_CLICK_MS, CONFIRM_DOUBLE_CLICK_SLOP, DoubleClick};
 use log::{info, warn};
 
 use crate::jwm::features::capture_plan::MIN_SCREENSHOT_SIZE;
@@ -66,59 +67,8 @@ pub struct CaptureInteractionState {
     screenshot_click: ScreenshotConfirmGesture,
 }
 
-const CONFIRM_DOUBLE_CLICK_MS: u32 = 400;
-const CONFIRM_DOUBLE_CLICK_SLOP: i32 = 8;
-
-/// A screenshot confirmation requires two completed clicks in the same surface.
-/// Selection drags and annotation presses never enter this tracker.
-#[derive(Debug, Default)]
-struct ScreenshotConfirmGesture {
-    pending: Option<(u32, i32, i32, bool)>,
-    previous: Option<(u32, i32, i32, bool)>,
-}
-
-impl ScreenshotConfirmGesture {
-    fn press(&mut self, time: u32, x: i32, y: i32, outside: bool) {
-        if self.pending.is_some() {
-            self.previous = None;
-        }
-        self.pending = Some((time, x, y, outside));
-    }
-
-    fn near(a: (i32, i32), b: (i32, i32)) -> bool {
-        (i64::from(a.0) - i64::from(b.0)).abs() <= i64::from(CONFIRM_DOUBLE_CLICK_SLOP)
-            && (i64::from(a.1) - i64::from(b.1)).abs() <= i64::from(CONFIRM_DOUBLE_CLICK_SLOP)
-    }
-
-    fn motion(&mut self, x: i32, y: i32, outside: bool) {
-        if self
-            .pending
-            .is_some_and(|(_, px, py, surface)| surface != outside || !Self::near((px, py), (x, y)))
-        {
-            *self = Self::default();
-        }
-    }
-
-    fn release(&mut self, time: u32, x: i32, y: i32, outside: bool) -> bool {
-        self.motion(x, y, outside);
-        let Some(click @ (pressed, px, py, surface)) = self.pending.take() else {
-            return false;
-        };
-        if time.wrapping_sub(pressed) > CONFIRM_DOUBLE_CLICK_MS {
-            self.previous = None;
-            return false;
-        }
-        let confirmed = self
-            .previous
-            .is_some_and(|(previous, ox, oy, old_surface)| {
-                pressed.wrapping_sub(previous) <= CONFIRM_DOUBLE_CLICK_MS
-                    && surface == old_surface
-                    && Self::near((px, py), (ox, oy))
-            });
-        self.previous = if confirmed { None } else { Some(click) };
-        confirmed
-    }
-}
+// The crop and the surrounding veil are separate confirmation surfaces.
+type ScreenshotConfirmGesture = DoubleClick<bool>;
 
 impl CaptureInteractionState {
     pub(crate) fn swallow_next_button_release(&mut self) {

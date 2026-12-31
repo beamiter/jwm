@@ -3796,7 +3796,6 @@ impl WaylandCompositor {
         self.tick_motion_trails();
         self.tick_snap_preview(effect_dt);
         self.tick_overview(effect_dt);
-        self.tick_overview_prism(effect_dt);
         self.tick_peek(effect_dt);
         self.tilt_target_x = 0.0;
         self.tilt_target_y = 0.0;
@@ -4241,6 +4240,7 @@ impl WaylandCompositor {
         // Preserve clients with visible pixels on another output.
         let other_outputs;
         let visible_scene = if self.overview_active
+            && self.overview_opacity >= 1.0
             && !self.overview_entries.is_empty()
             && let Some(area) =
                 overview_monitor_scissor(self.overview_monitor, self.screen_w, self.screen_h)

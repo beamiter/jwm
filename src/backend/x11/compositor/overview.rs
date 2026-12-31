@@ -1,25 +1,15 @@
 use super::Compositor;
 use super::CompositorConnection;
 use super::OverviewEntry;
-use super::math::{mat4_mul, rotate_y_matrix, scale_matrix, translate_matrix};
-use super::prism::{
-    MAX_PRISM_SIDES, MIN_PRISM_SIDES, PrismCamera, PrismFace, PrismKind, PrismPass,
-    build_prism_pieces, mirror_matrix,
-};
+use super::math::mat4_mul;
+use super::prism::{OverviewLighting, PrismFace, PrismPass, build_prism_pieces, mirror_matrix};
 use super::{SnapshotDrawCoordinates, SnapshotTextureStorage, snapshot_texture_uv_rect};
+use crate::backend::compositor_common::prism::{
+    OverviewScene, max_title_texture_width, overview_accent,
+};
 use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_font;
 use glow::HasContext;
-
-/// Share of the monitor height the front face covers.
-const FACE_FILL: f32 = 0.56;
-/// Where the prism's front bottom edge lands, leaving room for the reflection.
-const BASE_LINE: f32 = 0.84;
-/// Horizontal breathing room between a title's text and the edge of the
-/// card-toned pill drawn behind it.
-const TITLE_PAD_X: f32 = 10.0;
-/// Vertical equivalent of [`TITLE_PAD_X`].
-const TITLE_PAD_Y: f32 = 5.0;
 
 impl<C: CompositorConnection> Compositor<C> {
     pub(super) fn clear_overview_snapshots(&mut self) {
@@ -52,25 +42,12 @@ impl<C: CompositorConnection> Compositor<C> {
         self.overview_active = false;
         self.overview_closing = false;
         self.overview_opacity = 0.0;
-        self.overview_entry_progress = 1.0;
-        self.overview_exit_progress = 1.0;
-        self.overview_prism_target_angle = 0.0;
-        self.overview_prism_current_angle = 0.0;
-        self.overview_prism_last_tick = None;
-        self.overview_prism_sides = 4;
-        self.overview_prism_spin = 0.0;
-        self.overview_slide_offset = 0;
-        self.overview_total_clients = 0;
+        self.overview_motion = Default::default();
         self.needs_render = true;
     }
 
     pub(super) fn create_overview_title_textures(&mut self) {
-        let entries: Vec<(String, f32)> = self
-            .overview_windows
-            .iter()
-            .map(|e| (e.title.clone(), e.target_w))
-            .collect();
-
+        let max_w = max_title_texture_width(self.overview_mon_w);
         // The same face, size and ink the tab strip paints its titles with, so
         // an overview label reads as part of the same UI rather than a
         // separate overlay with its own typography.
@@ -79,11 +56,11 @@ impl<C: CompositorConnection> Compositor<C> {
         let font = config.system_ui_font();
         let size = compositor_font::ui_font_pixel_size(font);
 
-        let textures: Vec<Option<(glow::Texture, u32, u32)>> = entries
+        let textures: Vec<Option<(glow::Texture, u32, u32)>> = self
+            .overview_windows
             .iter()
-            .map(|(title, target_w)| {
-                let max_w = (*target_w as u32).max(1);
-                let text = compositor_font::fit_ui_text(title, font, size, max_w);
+            .map(|entry| {
+                let text = compositor_font::fit_ui_text(&entry.title, font, size, max_w);
                 if text.is_empty() {
                     return None;
                 }
@@ -207,116 +184,23 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(super) fn refresh_overview_snapshots(&mut self) {
-        self.clear_overview_snapshots();
-
-        let requests: Vec<(u32, u32)> = self
-            .overview_windows
-            .iter()
-            .map(|entry| {
+        for index in 0..self.overview_windows.len() {
+            let entry = &self.overview_windows[index];
+            if entry.snapshot_texture.is_none() {
                 let desired = (entry.target_w.max(entry.target_h) * 2.0).ceil() as u32;
-                let max_size = desired.clamp(256, 1024);
-                (entry.x11_win, max_size)
-            })
-            .collect();
-
-        let snapshots: Vec<Option<glow::Texture>> = requests
-            .into_iter()
-            .map(|(x11_win, max_size)| self.create_overview_snapshot_texture(x11_win, max_size))
-            .collect();
-
-        for (entry, snapshot_texture) in self.overview_windows.iter_mut().zip(snapshots.into_iter())
-        {
-            entry.snapshot_texture = snapshot_texture;
+                let snapshot =
+                    self.create_overview_snapshot_texture(entry.x11_win, desired.clamp(256, 1024));
+                self.overview_windows[index].snapshot_texture = snapshot;
+            }
         }
     }
 
-    /// Tick the overview prism rotation animation (exponential ease-out).
-    pub(super) fn tick_overview_prism(&mut self) {
-        let now = std::time::Instant::now();
-        let dt = if let Some(last) = self.overview_prism_last_tick {
-            now.duration_since(last).as_secs_f32().min(0.1)
-        } else {
-            1.0 / 60.0
-        };
-        self.overview_prism_last_tick = Some(now);
-
-        // Prism rotation animation
-        let diff = self.overview_prism_target_angle - self.overview_prism_current_angle;
-        let mut angular_speed = 0.0;
-        if diff.abs() < 0.001 {
-            self.overview_prism_current_angle = self.overview_prism_target_angle;
-        } else {
-            let t = 1.0 - (-20.0_f32 * dt).exp();
-            let delta = diff * t;
-            self.overview_prism_current_angle += delta;
-            angular_speed = (delta / dt.max(1.0e-4)).abs();
-            self.needs_render = true;
+    pub(super) fn tick_overview_prism(&mut self, dt: f32) {
+        self.overview_motion
+            .advance(!self.overview_closing, &mut self.overview_opacity, dt);
+        if self.overview_closing && self.overview_opacity == 0.0 {
+            self.clear_overview_mode_immediate();
         }
-
-        // Spin energy makes the cube turn see-through, pull back and tilt while
-        // it rotates. It rises fast so the effect starts on the first frame of a
-        // rotation, and decays slowly so the cube settles instead of snapping
-        // back to opaque.
-        let target_spin = (angular_speed / 7.0).clamp(0.0, 1.0);
-        let rate = if target_spin > self.overview_prism_spin {
-            22.0
-        } else {
-            7.0
-        };
-        self.overview_prism_spin +=
-            (target_spin - self.overview_prism_spin) * (1.0 - (-rate * dt).exp());
-        if self.overview_prism_spin < 0.002 {
-            self.overview_prism_spin = 0.0;
-        }
-
-        // Entry animation (scale + fade in)
-        if self.overview_entry_progress < 1.0 {
-            let t = 1.0 - (-10.0_f32 * dt).exp();
-            self.overview_entry_progress += (1.0 - self.overview_entry_progress) * t;
-            if (1.0 - self.overview_entry_progress).abs() < 0.002 {
-                self.overview_entry_progress = 1.0;
-            }
-            self.overview_opacity = self.overview_entry_progress;
-            self.needs_render = true;
-        }
-
-        // Exit animation (scale + fade out)
-        if self.overview_closing {
-            let t = 1.0 - (-12.0_f32 * dt).exp();
-            self.overview_exit_progress -= self.overview_exit_progress * t;
-            self.overview_opacity = self.overview_exit_progress;
-            if self.overview_exit_progress < 0.01 {
-                // Animation complete: actually deactivate
-                self.clear_overview_mode_immediate();
-            }
-            self.needs_render = true;
-        }
-
-        // The skydome twinkles and the caps sheen, so an open overview keeps
-        // asking for frames even when the rotation itself has settled.
-        if self.overview_active && !self.overview_windows.is_empty() {
-            self.needs_render = true;
-        }
-    }
-
-    /// Project a point in model space through the MVP matrix to screen coordinates.
-    fn project_to_screen(
-        mvp: &[f32; 16],
-        model_pt: [f32; 3],
-        vp_w: f32,
-        vp_h: f32,
-        vp_x: f32,
-        vp_y: f32,
-    ) -> (f32, f32) {
-        let [mx, my, mz] = model_pt;
-        let clip_x = mvp[0] * mx + mvp[4] * my + mvp[8] * mz + mvp[12];
-        let clip_y = mvp[1] * mx + mvp[5] * my + mvp[9] * mz + mvp[13];
-        let clip_w = mvp[3] * mx + mvp[7] * my + mvp[11] * mz + mvp[15];
-        let ndc_x = clip_x / clip_w;
-        let ndc_y = clip_y / clip_w;
-        let sx = (ndc_x * 0.5 + 0.5) * vp_w + vp_x;
-        let sy = (1.0 - (ndc_y * 0.5 + 0.5)) * vp_h + vp_y;
-        (sx, sy)
     }
 
     /// Render overview overlay (Alt+Ctrl+Tab) as a Compiz-style rotating prism.
@@ -344,33 +228,24 @@ impl<C: CompositorConnection> Compositor<C> {
         let mw = mon_w as f32;
         let mh = mon_h as f32;
 
-        // Combined scale for the entry/exit animation.
-        let anim = (self.overview_entry_progress * self.overview_exit_progress).clamp(0.0, 1.0);
-        let spin = self.overview_prism_spin.clamp(0.0, 1.0);
-        let time = self.compositor_start_time.elapsed().as_secs_f32();
-        let sides = self
-            .overview_prism_sides
-            .clamp(MIN_PRISM_SIDES, MAX_PRISM_SIDES);
-
-        // === 1. Camera ===
-        // Faces keep the monitor aspect. Rotating pulls the camera back and
-        // tips it down a little further, which is what sells the spin.
-        let camera = PrismCamera::frame(mw / mh, sides, FACE_FILL, 0.27 + 0.06 * spin, 0.18 * spin);
-
-        // Swing the prism in on entry and back out on exit.
-        let swing = (1.0 - self.overview_entry_progress.clamp(0.0, 1.0)) * 0.55
-            - (1.0 - self.overview_exit_progress.clamp(0.0, 1.0)) * 0.55;
-        let angle = self.overview_prism_current_angle + swing;
-        let lift = camera.lift_for_base_line(BASE_LINE) * anim;
-        let base_model = mat4_mul(
-            &translate_matrix(0.0, lift, 0.0),
-            &mat4_mul(&rotate_y_matrix(angle), &scale_matrix(anim, anim, anim)),
-        );
-        // The prism stands on a mirror at its own bottom edge.
-        let floor_y = lift - anim;
-        let ground = camera
-            .project(&translate_matrix(0.0, 0.0, 0.0), [0.0, floor_y, 0.0])
-            .1;
+        let anim = self.overview_opacity;
+        let count = self.overview_windows.len();
+        let OverviewScene {
+            camera,
+            model: base_model,
+            floor_y,
+            ground,
+            sky_angle,
+            spin,
+        } = self.overview_motion.scene(mw / mh, count, anim);
+        // Pan the shimmer with the turn, so unrelated client damage never
+        // advances the stars or ripples under a stationary selection.
+        let time = sky_angle * 0.75;
+        let lighting = Some(OverviewLighting {
+            spin,
+            accent: overview_accent(),
+        });
+        let sides = camera.sides;
 
         // === 2. Assign windows to face slots ===
         // More windows than faces can only happen transiently while the visible
@@ -378,7 +253,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let mut faces = vec![PrismFace::default(); sides];
         let mut face_entries: Vec<Option<usize>> = vec![None; sides];
         for (idx, entry) in self.overview_windows.iter().enumerate() {
-            let slot = entry.face_index.min(sides - 1);
+            let slot = self.overview_motion.slot(count, entry.face_index);
             if face_entries[slot].is_some() && !entry.is_selected {
                 continue;
             }
@@ -419,9 +294,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 [mon_x as f32, mon_y as f32, mw, mh],
                 &camera,
                 ground,
-                angle,
+                sky_angle,
                 self.overview_opacity,
                 time,
+                lighting,
             );
 
             if anim <= 0.01 {
@@ -445,8 +321,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 &faces,
                 filler,
                 &PrismPass {
+                    overview: lighting,
                     fade: anim,
-                    spin,
                     floor_y,
                     reflect: true,
                 },
@@ -460,8 +336,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 &faces,
                 filler,
                 &PrismPass {
+                    overview: lighting,
                     fade: anim,
-                    spin,
                     floor_y,
                     reflect: false,
                 },
@@ -472,58 +348,15 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl
                 .viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
 
-            // === 8. Title labels, front to back ===
-            // The selected face is marked in 3D by its accent bevel, so the
-            // flat overlay only carries text.
-            let vp_x = mon_x as f32;
-            let vp_y = mon_y as f32;
-
-            // Resolve the visible labels once, so the pill pass and the text
-            // pass each bind their program a single time instead of switching
-            // per label.
-            let mut labels: Vec<(glow::Texture, f32, f32, f32, f32, f32)> = Vec::new();
-            for piece in solid.iter().rev() {
-                let PrismKind::Face { slot } = piece.kind else {
-                    continue;
-                };
-                let Some(idx) = face_entries.get(slot).copied().flatten() else {
-                    continue;
-                };
-                let Some((tex, tw, th)) = self.overview_windows[idx].title_texture else {
-                    continue;
-                };
-                // Titles belong to the face they label: they fade out as the
-                // face turns away, so a spinning cube is not covered in text.
-                let title_alpha = smoothstep(0.62, 0.95, piece.facing) * anim;
-                if title_alpha < 0.02 {
-                    continue;
-                }
-
-                let (bcx, bcy) =
-                    Self::project_to_screen(&piece.mvp, [0.0, -1.0, 0.0], mw, mh, vp_x, vp_y);
-                labels.push((tex, tw as f32, th as f32, bcx, bcy, title_alpha));
-            }
-
-            if !labels.is_empty() {
+            // === 8. Selected title, above the reflection ===
+            if let Some((tex, tw, th)) =
+                self.overview_windows[self.overview_motion.selected()].title_texture
+                && let Some(title) =
+                    self.overview_motion
+                        .title((mon_x, mon_y, mon_w, mon_h), (tw, th), anim)
+            {
                 let ui = ui_theme::palette();
-
-                // The pill is chrome JWM draws itself, so under a glass theme it
-                // is glass — but it can only frost against a capture that has
-                // the prism in it, and the one the rest of the frame shares was
-                // taken before pass 5d ran (or not at all). So take a fresh one
-                // here, the way the modal panel does after its scrim: a stale
-                // backdrop would show the desktop the cube is covering.
-                //
-                // The cost is one half-res Kawase chain per overview frame, and
-                // only under a glass theme: `capture_glass_backdrop` returns
-                // immediately when the palette carries no optics. Beside a
-                // skydome plus two full prism passes that is noise, and it buys
-                // the one surface here that is not part of the 3D scene.
-                //
-                // Everything else the overview draws stays as it is. The
-                // thumbnails are client content, the skydome is a background,
-                // and frosting either would be frosting the scene against
-                // itself.
+                // Sample the newly drawn prism, never the old desktop.
                 if ui.glass.is_some() {
                     self.capture_glass_backdrop(ui);
                     self.gl.bind_vertex_array(Some(self.quad_vao));
@@ -534,17 +367,19 @@ impl<C: CompositorConnection> Compositor<C> {
                     false,
                     proj,
                 );
-                for &(_, tw, th, bcx, bcy, alpha) in &labels {
-                    let chip_w = tw + TITLE_PAD_X * 2.0;
-                    let chip_h = th + TITLE_PAD_Y * 2.0;
-                    let chip_x = bcx - chip_w * 0.5;
-                    let chip_y = bcy + 10.0 - TITLE_PAD_Y;
-                    let radius = chip_h * 0.5;
-                    // Leaves the border program bound for the next pill.
-                    self.ui_fill_island(
-                        proj, ui, chip_x, chip_y, chip_w, chip_h, radius, radius, ui.card, alpha,
-                    );
-                }
+                let [x, y, w, h] = title.chip;
+                self.ui_fill_island(
+                    proj,
+                    ui,
+                    x,
+                    y,
+                    w,
+                    h,
+                    h * 0.5,
+                    h * 0.5,
+                    ui.card,
+                    title.opacity,
+                );
 
                 self.gl.use_program(Some(self.hud_text_program));
                 self.gl.uniform_matrix_4_f32_slice(
@@ -554,21 +389,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 self.gl
                     .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
-                for &(tex, tw, th, bcx, bcy, alpha) in &labels {
-                    let title_x = bcx - tw * 0.5;
-                    let title_y = bcy + 10.0;
-                    self.gl.uniform_4_f32(
-                        self.hud_text_uniforms.rect.as_ref(),
-                        title_x,
-                        title_y,
-                        tw,
-                        th,
-                    );
-                    self.gl
-                        .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), alpha);
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                }
+                let [x, y, w, h] = title.text;
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                self.gl
+                    .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), title.opacity);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
 
             self.gl.bind_texture(glow::TEXTURE_2D, None);
@@ -584,13 +411,4 @@ impl<C: CompositorConnection> Compositor<C> {
             .snapshot_texture
             .or_else(|| self.windows.get(&entry.x11_win).map(|wt| wt.gl_texture))
     }
-}
-
-/// Hermite interpolation between two edges, matching the GLSL builtin.
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    if edge1 <= edge0 {
-        return if x < edge0 { 0.0 } else { 1.0 };
-    }
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }

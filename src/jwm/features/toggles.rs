@@ -4458,6 +4458,7 @@ impl Jwm {
     /// All exit paths (including a disappearing monitor, config reload and
     /// the last window closing) must return both input devices together.
     pub(crate) fn close_overview(&mut self, backend: &mut dyn Backend) {
+        self.cancel_overview_pointer(backend);
         if self.features.overview.pointer_grabbed {
             let _ = backend.input_ops().ungrab_pointer();
         }
@@ -4514,6 +4515,9 @@ impl Jwm {
                     self.arrange(backend, Some(mon_key));
                     self.broadcast_monitor_bar_ipc(backend, mon_key);
                 }
+                // Rearrangement under a stationary pointer can queue stale
+                // EnterNotify events as the prism returns the pointer grab.
+                self.guard_explicit_focus();
             }
             self.close_overview(backend);
         } else {
@@ -4591,8 +4595,14 @@ impl Jwm {
                 // X11 sends wheel buttons to the window under the pointer.
                 // Like Alt+Tab, keep a keyboard-only fallback on a busy seat.
                 self.cancel_wallpaper_drag(backend);
-                let buttons = (EventMaskBits::BUTTON_PRESS | EventMaskBits::BUTTON_RELEASE).bits();
-                match backend.input_ops().grab_pointer(buttons, None) {
+                // Also track motion between clicks so leaving and returning
+                // cannot turn two unrelated presses into a confirmation.
+                let mask = (EventMaskBits::BUTTON_PRESS
+                    | EventMaskBits::BUTTON_RELEASE
+                    | EventMaskBits::POINTER_MOTION
+                    | EventMaskBits::BUTTON_MOTION)
+                    .bits();
+                match backend.input_ops().grab_pointer(mask, None) {
                     Ok(held) => self.features.overview.pointer_grabbed = held,
                     Err(error) => {
                         self.features.overview.deactivate();
@@ -4613,30 +4623,28 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.cancel_overview_pointer(backend);
+        let steps = match arg {
+            WMArgEnum::Int(d) if *d <= 0 => -1,
+            _ => 1,
+        };
+        self.step_overview(backend, steps);
+        Ok(())
+    }
+
+    pub(super) fn step_overview(&mut self, backend: &mut dyn Backend, steps: isize) {
         if !self.features.overview.active || self.features.overview.clients.is_empty() {
-            return Ok(());
+            return;
         }
         let pruned = self.prune_overview_clients(backend);
         if !self.features.overview.active {
-            return Ok(());
+            return;
         }
 
-        let direction = match arg {
-            WMArgEnum::Int(d) => *d,
-            _ => 1,
-        };
-
         // 导航决策（新索引、窗口偏移、是否需要刷新棱镜子集）由纯策略给出。
-        let Some(plan) = crate::jwm::features::overview_plan::plan_cycle(
-            self.features.overview.index,
-            self.features.overview.slide_offset,
-            self.features.overview.clients.len(),
-            direction > 0,
-        ) else {
-            return Ok(());
+        let Some(plan) = self.features.overview.step(steps) else {
+            return;
         };
-        self.features.overview.index = plan.index;
-        self.features.overview.slide_offset = plan.slide_offset;
 
         // After a prune the prism still holds the old subset, the gone
         // window's face included, so it is re-sent even when the window did
@@ -4671,7 +4679,6 @@ impl Jwm {
         {
             backend.compositor_set_overview_selection(client.win);
         }
-        Ok(())
     }
 
     /// Jump the overview selection to the first (`to_end == false`) or last
@@ -4681,6 +4688,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         to_end: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.cancel_overview_pointer(backend);
         if !self.features.overview.active || self.features.overview.clients.is_empty() {
             return Ok(());
         }
@@ -4707,6 +4715,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         direction: i32,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.cancel_overview_pointer(backend);
         if !self.features.overview.active || self.features.overview.clients.is_empty() {
             return Ok(());
         }
@@ -8412,6 +8421,7 @@ pub(crate) mod keyboard_grab_tests {
     #[derive(Default)]
     struct PointerGrabInputOps {
         held: AtomicBool,
+        mask: std::sync::atomic::AtomicU32,
         // 0 = success, 1 = busy, 2 = transport error.
         reply: AtomicU8,
         events: std::sync::Mutex<Vec<&'static str>>,
@@ -8429,8 +8439,9 @@ pub(crate) mod keyboard_grab_tests {
             Ok((0.0, 0.0))
         }
 
-        fn grab_pointer(&self, _mask: u32, _cursor: Option<u64>) -> Result<bool, BackendError> {
+        fn grab_pointer(&self, mask: u32, _cursor: Option<u64>) -> Result<bool, BackendError> {
             self.events.lock().unwrap().push("grab");
+            self.mask.store(mask, Ordering::Relaxed);
             match self.reply.load(Ordering::Relaxed) {
                 1 => Ok(false),
                 2 => Err(BackendError::Message("pointer grab failed".into())),
@@ -8464,6 +8475,7 @@ pub(crate) mod keyboard_grab_tests {
         toasts: Vec<ToastNotification>,
         overview_windows: Vec<Vec<WindowId>>,
         overview_selection: Option<WindowId>,
+        overview_drags: Vec<Option<(isize, f32)>>,
         fail_focus: bool,
         expose_modes: Vec<bool>,
         audio_live: Vec<bool>,
@@ -8502,6 +8514,7 @@ pub(crate) mod keyboard_grab_tests {
                 toasts: Vec::new(),
                 overview_windows: Vec::new(),
                 overview_selection: None,
+                overview_drags: Vec::new(),
                 fail_focus: false,
                 expose_modes: Vec::new(),
                 audio_live: Vec::new(),
@@ -8699,6 +8712,10 @@ pub(crate) mod keyboard_grab_tests {
 
         fn compositor_set_overview_selection(&mut self, window: WindowId) {
             self.overview_selection = Some(window);
+        }
+
+        fn compositor_set_overview_drag(&mut self, drag: Option<(isize, f32)>) {
+            self.overview_drags.push(drag);
         }
 
         fn compositor_set_expose_mode(
@@ -9687,6 +9704,268 @@ pub(crate) mod keyboard_grab_tests {
         jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
         assert!(!backend.keyboard_held());
         assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overview_double_click_confirms_the_chosen_window_only_on_second_release() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        for count in [1, 7] {
+            let mut backend = GrabSpyBackend::new();
+            let mut jwm = jwm(&mut backend);
+            for id in 1..=count {
+                overview_window(&mut jwm, id);
+            }
+            jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+            jwm.page_overview(&mut backend, 1).unwrap();
+            let selected = jwm.features.overview.get_selected_client();
+            let target = HitTarget::Surface(WindowId::from_raw(1));
+            jwm.last_mouse_root = (640., 360.);
+            jwm.on_button_press(&mut backend, target, 0, 1, 100);
+            jwm.on_button_release(&mut backend, target, 1, 115);
+            assert!(jwm.features.overview.active);
+            jwm.last_mouse_root = (642., 360.);
+            jwm.on_button_press(&mut backend, target, 0, 1, 220);
+            assert!(jwm.features.overview.active);
+            assert!(backend.keyboard_held());
+            jwm.on_button_release(&mut backend, target, 1, 250);
+            assert!(jwm.mouse_focus_blocked());
+            assert!(!jwm.features.overview.active);
+            assert_eq!(jwm.get_selected_client_key(), selected);
+            assert!(!backend.keyboard_held());
+            assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+            if count == 1 {
+                assert!(backend.overview_drags.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn overview_double_click_rejects_drags_and_excursions_even_after_return() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        for (moved, held) in [
+            ((200., 360.), true),
+            ((640., 400.), true),
+            ((640., 400.), false),
+        ] {
+            let mut backend = GrabSpyBackend::new();
+            let mut jwm = jwm(&mut backend);
+            for id in 1..=3 {
+                overview_window(&mut jwm, id);
+            }
+            jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+            let target = HitTarget::Background { output: None };
+            jwm.last_mouse_root = (640., 360.);
+            jwm.on_button_press(&mut backend, target, 0, 1, 100);
+            jwm.on_button_release(&mut backend, target, 1, 110);
+            if held {
+                jwm.on_button_press(&mut backend, target, 0, 1, 120);
+            }
+            jwm.on_motion_notify(&mut backend, target, moved.0, moved.1, 130);
+            jwm.on_motion_notify(&mut backend, target, 640., 360., 140);
+            if held {
+                jwm.on_button_release(&mut backend, target, 1, 150);
+                assert!(jwm.features.overview.active);
+            }
+            jwm.on_button_press(&mut backend, target, 0, 1, 160);
+            jwm.on_button_release(&mut backend, target, 1, 170);
+            assert!(jwm.features.overview.active);
+        }
+    }
+
+    #[test]
+    fn overview_double_click_does_not_survive_navigation_scroll_or_reopening() {
+        use crate::backend::api::HitTarget;
+        use crate::backend::scroll::{PointerScroll, ScrollSource};
+        use crate::core::controller::WMController;
+        for interruption in ["page", "wheel", "partial", "reopen"] {
+            let mut backend = GrabSpyBackend::new();
+            let mut jwm = jwm(&mut backend);
+            for id in 1..=7 {
+                overview_window(&mut jwm, id);
+            }
+            jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+            let target = HitTarget::Background { output: None };
+            jwm.last_mouse_root = (600., 300.);
+            jwm.on_button_press(&mut backend, target, 0, 1, 100);
+            jwm.on_button_release(&mut backend, target, 1, 110);
+            match interruption {
+                "page" => {
+                    jwm.page_overview(&mut backend, 1).unwrap();
+                    jwm.page_overview(&mut backend, -1).unwrap();
+                }
+                "wheel" => {
+                    for button in [5, 4] {
+                        jwm.on_button_press(&mut backend, target, 0, button, 120);
+                        jwm.on_button_release(&mut backend, target, button, 125);
+                    }
+                }
+                "partial" => {
+                    let packet = PointerScroll {
+                        device: "precision".into(),
+                        source: ScrollSource::Wheel,
+                        v120: Some((0., 1.)),
+                        delta: (0., 0.125),
+                        owner_epoch: backend.compositor_scroll_epoch(),
+                        ..Default::default()
+                    };
+                    jwm.on_pointer_scroll(&mut backend, target, 0, 600., 300., packet);
+                }
+                _ => {
+                    jwm.close_overview(&mut backend);
+                    jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+                }
+            }
+            jwm.on_button_press(&mut backend, target, 0, 1, 200);
+            jwm.on_button_release(&mut backend, target, 1, 210);
+            assert!(jwm.features.overview.active, "{interruption}");
+        }
+    }
+
+    #[test]
+    fn overview_drag_tracks_fractional_motion_and_coalesces_crossed_subsets() {
+        use crate::backend::api::HitTarget;
+        use crate::backend::common_define::EventMaskBits;
+        use crate::core::controller::WMController;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        let clients: Vec<_> = (1..=9).map(|id| overview_window(&mut jwm, id)).collect();
+        let monitor = jwm.state.sel_mon.unwrap();
+        jwm.state.monitors[monitor].geometry.w_w = 1200;
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        let mask = EventMaskBits::from_bits_retain(backend.input_ops.mask.load(Ordering::Relaxed));
+        assert!(mask.contains(EventMaskBits::BUTTON_MOTION | EventMaskBits::POINTER_MOTION));
+        jwm.jump_overview_edge(&mut backend, false).unwrap();
+        let initial = backend.overview_windows.len();
+        let target = HitTarget::Surface(WindowId::from_raw(1));
+        jwm.last_mouse_root = (1100., 320.);
+        jwm.on_button_press(&mut backend, target, 0, 1, 1);
+        jwm.on_motion_notify(&mut backend, target, 1040., 300., 2);
+        assert_eq!(backend.overview_drags, [Some((0, 0.)), Some((0, 0.3))]);
+        assert_eq!(jwm.features.overview.index, 0);
+        // An extra button cannot steal a left drag or dismiss it.
+        jwm.on_button_press(&mut backend, target, 0, 3, 3);
+        jwm.on_button_release(&mut backend, target, 3, 4);
+        jwm.on_motion_notify(&mut backend, target, 180., 300., 5);
+        assert_eq!(
+            jwm.features.overview.get_selected_client(),
+            Some(clients[5])
+        );
+        assert_eq!(backend.overview_drags.last(), Some(&Some((5, -0.4))));
+        assert_eq!(backend.overview_windows.len(), initial + 1);
+        // No intermediate motion was delivered for this reversal.
+        jwm.last_mouse_root = (430., 300.);
+        jwm.on_button_release(&mut backend, target, 1, 6);
+        assert_eq!(backend.overview_drags[3..], [Some((-2, 0.35)), None]);
+        assert_eq!(
+            jwm.features.overview.get_selected_client(),
+            Some(clients[3])
+        );
+        assert_eq!(backend.overview_selection, Some(WindowId::from_raw(4)));
+        assert_eq!(backend.overview_windows.len(), initial + 2);
+        assert!(jwm.features.overview.active);
+        assert!(jwm.drag_ctl.is_none());
+    }
+
+    #[test]
+    fn overview_wheel_interrupts_drag_and_only_a_matching_right_release_cancels() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        overview_window(&mut jwm, 0xa11);
+        overview_window(&mut jwm, 0xa12);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        jwm.jump_overview_edge(&mut backend, false).unwrap();
+        let original = jwm.get_selected_client_key();
+        let target = HitTarget::Background { output: None };
+        jwm.on_button_press(&mut backend, target, 0, 1, 1);
+        jwm.on_button_press(&mut backend, target, 0, 5, 2);
+        jwm.on_button_release(&mut backend, target, 5, 3);
+        jwm.on_motion_notify(&mut backend, target, 620., 100., 4);
+        jwm.on_button_release(&mut backend, target, 1, 5);
+        assert_eq!(backend.overview_drags, [Some((0, 0.)), None]);
+        assert_eq!(jwm.features.overview.index, 1);
+        jwm.on_button_release(&mut backend, target, 3, 6);
+        assert!(jwm.features.overview.active);
+        jwm.on_button_press(&mut backend, target, 0, 3, 7);
+        assert!(jwm.features.overview.active);
+        jwm.on_button_release(&mut backend, target, 3, 8);
+        assert!(!jwm.features.overview.active);
+        assert_eq!(jwm.get_selected_client_key(), original);
+        assert!(!backend.keyboard_held());
+        assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overview_nested_focus_loss_cancels_gestures_without_filtering_x11_coordinates() {
+        use crate::backend::api::{BackendEvent, HitTarget};
+        use crate::core::controller::WMController;
+        let target = HitTarget::Background { output: None };
+        let release = |detail| BackendEvent::ButtonRelease {
+            target,
+            detail,
+            root_x: -1.,
+            root_y: -1.,
+            time: 0,
+        };
+        for (runtime, nested) in [
+            ("wayland-winit", true),
+            ("wayland-x11", true),
+            ("x11rb", false),
+            ("xcb", false),
+        ] {
+            let mut backend = GrabSpyBackend::new();
+            let mut jwm = jwm(&mut backend);
+            jwm.runtime_backend = runtime.into();
+            for id in 1..=3 {
+                overview_window(&mut jwm, id);
+            }
+            let monitor = jwm.state.sel_mon.unwrap();
+            jwm.state.monitors[monitor].geometry.w_w = 1200;
+            jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+            jwm.jump_overview_edge(&mut backend, false).unwrap();
+            jwm.last_mouse_root = (199., 100.);
+            jwm.on_button_press(&mut backend, target, 0, 1, 1);
+            jwm.handle_event(&mut backend, release(1)).unwrap();
+            jwm.on_motion_notify(&mut backend, target, 600., 100., 2);
+            assert_eq!(
+                jwm.features.overview.index,
+                usize::from(!nested),
+                "{runtime}"
+            );
+            assert_eq!(backend.overview_drags.last(), Some(&None));
+            jwm.on_button_press(&mut backend, target, 0, 3, 3);
+            jwm.handle_event(&mut backend, release(3)).unwrap();
+            assert_eq!(jwm.features.overview.active, nested, "{runtime}");
+            if nested {
+                jwm.on_button_release(&mut backend, target, 3, 4);
+                assert!(jwm.features.overview.active);
+            }
+        }
+    }
+
+    #[test]
+    fn overview_disappearing_windows_retire_turn_and_a_lone_window_cannot_turn() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        let first = overview_window(&mut jwm, 0xa11);
+        let second = overview_window(&mut jwm, 0xa12);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        let target = HitTarget::Background { output: None };
+        jwm.last_mouse_root = (0., 200.);
+        jwm.on_button_press(&mut backend, target, 0, 1, 1);
+        jwm.state.clients[first].state.is_hidden = true;
+        jwm.on_motion_notify(&mut backend, target, 600., 200., 2);
+        jwm.on_button_release(&mut backend, target, 1, 3);
+        jwm.on_button_press(&mut backend, target, 0, 1, 4);
+        jwm.on_motion_notify(&mut backend, target, 0., 200., 5);
+        jwm.on_button_release(&mut backend, target, 1, 6);
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(second));
+        assert_eq!(backend.overview_drags, [Some((0, 0.)), None]);
     }
 
     #[test]

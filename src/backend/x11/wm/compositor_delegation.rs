@@ -944,6 +944,12 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_set_overview_drag(&mut self, drag: Option<(isize, f32)>) {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.set_overview_drag(drag);
+                }
+            }
+
             fn compositor_set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
                 if let Some(compositor) = self.compositor.as_mut() { compositor.set_expose_search(search); }
             }

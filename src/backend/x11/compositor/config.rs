@@ -32,21 +32,6 @@ fn wallpaper_config_update(
     }
 }
 
-fn overview_animation_pending_state(
-    active: bool,
-    closing: bool,
-    entry_progress: f32,
-    opacity: f32,
-    current_angle: f32,
-    target_angle: f32,
-) -> bool {
-    closing
-        || (active
-            && (entry_progress < 1.0
-                || opacity < 1.0
-                || (target_angle - current_angle).abs() >= 0.001))
-}
-
 fn expose_rect_pending(current: (f32, f32, f32, f32), target: (f32, f32, f32, f32)) -> bool {
     (target.0 - current.0).abs() > 0.5
         || (target.1 - current.1).abs() > 0.5
@@ -71,14 +56,10 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(super) fn overview_animation_pending(&self) -> bool {
-        overview_animation_pending_state(
-            self.overview_active,
-            self.overview_closing,
-            self.overview_entry_progress,
-            self.overview_opacity,
-            self.overview_prism_current_angle,
-            self.overview_prism_target_angle,
-        )
+        self.overview_active
+            && self
+                .overview_motion
+                .pending(!self.overview_closing, self.overview_opacity)
     }
 
     pub(super) fn expose_animation_pending(&self) -> bool {
@@ -1081,10 +1062,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WallpaperConfigUpdate, expose_rect_pending, overview_animation_pending_state,
-        wallpaper_config_update,
-    };
+    use super::{WallpaperConfigUpdate, expose_rect_pending, wallpaper_config_update};
     use crate::backend::compositor_common::wallpaper::WallpaperMode;
 
     #[test]
@@ -1193,25 +1171,6 @@ mod tests {
             wallpaper_config_update("", WallpaperMode::Fit, "", WallpaperMode::Fit, false),
             WallpaperConfigUpdate::Unchanged
         );
-    }
-
-    #[test]
-    fn steady_overview_does_not_request_continuous_frames() {
-        assert!(!overview_animation_pending_state(
-            true, false, 1.0, 1.0, 0.0, 0.0,
-        ));
-        assert!(overview_animation_pending_state(
-            true, false, 0.8, 0.8, 0.0, 0.0,
-        ));
-        assert!(overview_animation_pending_state(
-            true, false, 1.0, 1.0, 0.0, 0.2,
-        ));
-        assert!(overview_animation_pending_state(
-            true, true, 1.0, 1.0, 0.0, 0.0,
-        ));
-        assert!(overview_animation_pending_state(
-            true, false, 1.0, 0.8, 0.0, 0.0,
-        ));
     }
 
     /// The body of the first item whose header matches `needle`, by brace

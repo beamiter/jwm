@@ -3,7 +3,7 @@
 //! 3D 棱镜轮播的滑动窗口算法此前在三处重复：`OverviewState` 的
 //! 偏移调整、可见范围计算，以及 `cycle_overview` 的内联窗口推进。
 //! 这里给出唯一的规范实现；导航后"棱镜要不要用新子集刷新、还是只
-//! 旋转到新选择"由纯函数 `plan_activation` / `plan_cycle` 决定，
+//! 旋转到新选择"由纯函数 `plan_activation` / `plan_steps` 决定，
 //! 编排层只负责把计划执行到合成器上。
 
 /// 棱镜上同时可见的最大窗口数。
@@ -57,14 +57,7 @@ pub fn plan_activation(len: usize, focused_index: Option<usize>) -> Option<Activ
 /// 环形导航后的新索引；空列表返回 `None`。
 #[must_use]
 pub fn cycle_index(current: usize, len: usize, forward: bool) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    Some(if forward {
-        (current + 1) % len
-    } else {
-        (current + len - 1) % len
-    })
+    (len != 0).then(|| super::system_ui::cycle_index(current, len, if forward { 1 } else { -1 }))
 }
 
 /// 一次导航的完整计划。
@@ -87,7 +80,26 @@ pub fn plan_cycle(
     len: usize,
     forward: bool,
 ) -> Option<CyclePlan> {
-    let index = cycle_index(current_index, len, forward)?;
+    plan_steps(
+        current_index,
+        current_offset,
+        len,
+        if forward { 1 } else { -1 },
+    )
+}
+
+/// A coalesced pointer event can cross several faces. Only publish its
+/// final visible subset, even if it crossed the end of the window list.
+pub(super) fn plan_steps(
+    current_index: usize,
+    current_offset: usize,
+    len: usize,
+    steps: isize,
+) -> Option<CyclePlan> {
+    if len == 0 {
+        return None;
+    }
+    let index = super::system_ui::cycle_index(current_index, len, steps);
     if len <= MAX_VISIBLE {
         return Some(CyclePlan {
             index,
@@ -128,6 +140,18 @@ mod tests {
         assert_eq!(plan_activation(0, None), None);
         assert_eq!(cycle_index(0, 0, true), None);
         assert_eq!(plan_cycle(0, 0, 0, true), None);
+        assert_eq!(plan_steps(0, 0, 0, -2), None);
+    }
+
+    #[test]
+    fn one_swipe_publishes_only_the_final_window_across_wraps() {
+        let wrapped = plan_steps(1, 0, 10, -13).unwrap();
+        assert_eq!(wrapped.index, 8);
+        assert_eq!(wrapped.refresh_window, Some((4, 10, 4)));
+        let returned = plan_steps(8, 4, 10, 13).unwrap();
+        assert_eq!(returned.index, 1);
+        assert_eq!(returned.refresh_window, Some((0, 6, 1)));
+        assert_eq!(plan_steps(8, 4, 10, 10).unwrap().refresh_window, None);
     }
 
     #[test]

@@ -6604,7 +6604,8 @@ impl<C: CompositorConnection> Compositor<C> {
         // active frames. The last successful swap can predate a newly
         // spawned effect by minutes after compositor idle, which would make a
         // fresh fade or particle burst finish before its first draw.
-        let incremental_effects_active = self.incremental_effects_active();
+        let overview_animating = self.overview_animation_pending();
+        let incremental_effects_active = self.incremental_effects_active() || overview_animating;
         let effect_dt = self
             .effect_tick_clock
             .delta(std::time::Instant::now(), incremental_effects_active);
@@ -6639,7 +6640,6 @@ impl<C: CompositorConnection> Compositor<C> {
             && self.border_enabled
             && self.border_width > 0.0
             && !self.windows.is_empty();
-        let overview_animating = self.overview_animation_pending();
         // Toasts and the OSD still count as animation for the damage
         // tracker's thresholds while any card is visible. The frame pump
         // itself is narrower: `force_render` below arms only while a toast's
@@ -7772,7 +7772,11 @@ impl<C: CompositorConnection> Compositor<C> {
         // 3D prism thumbnails.
         // Copy fields out so the closure does not borrow `self` across cache
         // allocation and the later render passes.
-        let ov_active = self.overview_active;
+        if self.overview_active {
+            self.tick_overview_prism(effect_dt);
+        }
+        let ov_active =
+            self.overview_active && !self.overview_closing && self.overview_opacity >= 1.0;
         let ov_mx = self.overview_mon_x;
         let ov_my = self.overview_mon_y;
         let ov_mw = self.overview_mon_w as i32;
@@ -9204,7 +9208,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let tilt_animating = self.tick_tilt(effect_dt);
         self.effect_tick_clock.finish_frame(
             std::time::Instant::now(),
-            fades_active || particles_active || tilt_animating,
+            fades_active || particles_active || tilt_animating || self.overview_animation_pending(),
         );
         if tilt_animating {
             self.needs_render = true;
@@ -9388,7 +9392,6 @@ impl<C: CompositorConnection> Compositor<C> {
 
         // === Pass 5d: Overview overlay ===
         if self.overview_active {
-            self.tick_overview_prism();
             self.render_overview(&proj, focused);
         }
 

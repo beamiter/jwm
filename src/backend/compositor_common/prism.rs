@@ -1,9 +1,12 @@
 //! Protocol- and renderer-independent 3D prism geometry.
 //!
-//! The X11 compositor owns the GPU programs and draw policy. This module owns
-//! only the camera, polygon metrics, transforms, and painter-order pieces so
-//! other compositors can reuse the same geometry without depending on X11 or
-//! `glow` types.
+//! Both compositors share the camera, switcher motion, title placement and
+//! painter order. GPU programs and texture lifetimes stay in the backends.
+
+mod overview;
+pub(crate) use overview::{
+    OverviewMotion, OverviewScene, cap_alpha, face_alpha, max_title_texture_width, overview_accent,
+};
 
 use super::math::{
     mat4_mul, perspective_matrix, rotate_x_matrix, rotate_y_matrix, translate_matrix,
@@ -108,15 +111,18 @@ impl PrismCamera {
     /// from the camera than a cube, and a fixed lift would push its base off
     /// the bottom of the screen.
     pub(crate) fn lift_for_base_line(&self, base_line: f32) -> f32 {
+        self.lift_at_depth(base_line, self.apothem)
+    }
+
+    fn lift_at_depth(&self, base_line: f32, depth: f32) -> f32 {
         let ndc = 1.0 - 2.0 * base_line;
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         let divisor = self.fit * cos_pitch + ndc * sin_pitch;
         if divisor.abs() <= 1.0e-4 {
             return 0.0;
         }
-        let bottom = (ndc * (self.distance - self.apothem * cos_pitch)
-            + self.fit * self.apothem * sin_pitch)
-            / divisor;
+        let bottom =
+            (ndc * (self.distance - depth * cos_pitch) + self.fit * depth * sin_pitch) / divisor;
         // This is an exact projection solve, not an animation input. The old
         // `1.2` ceiling clipped the solution for a six-sided prism on a 32:9
         // monitor, moving its intended 84% baseline down to about 89% and

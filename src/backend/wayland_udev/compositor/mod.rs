@@ -526,6 +526,7 @@ pub(crate) struct OverviewSkydomeUniforms {
     pub projection: i32,
     pub opacity: i32,
     pub angle: i32,
+    pub spin: i32,
     pub ground: i32,
     pub accent: i32,
     pub scene_linear: i32,
@@ -1350,8 +1351,7 @@ pub(crate) struct WaylandCompositor {
     overview_entries: Vec<OverviewEntry>,
     overview_selection: Option<u64>,
     overview_monitor: (i32, i32, u32, u32),
-    overview_rotation: f32,
-    overview_target_rotation: f32,
+    overview_motion: crate::backend::compositor_common::prism::OverviewMotion,
     overview_title_textures: Vec<(u32, u32, u32)>,
     /// Entry/title changes are recorded without touching GL; the next render
     /// rebuilds the textures while the compositor context is current.
@@ -2630,6 +2630,7 @@ impl WaylandCompositor {
                 projection: get_uniform_loc(gl, overview_skydome_program, "u_projection"),
                 opacity: get_uniform_loc(gl, overview_skydome_program, "u_opacity"),
                 angle: get_uniform_loc(gl, overview_skydome_program, "u_angle"),
+                spin: get_uniform_loc(gl, overview_skydome_program, "u_spin"),
                 ground: get_uniform_loc(gl, overview_skydome_program, "u_ground"),
                 accent: get_uniform_loc(gl, overview_skydome_program, "u_accent"),
                 scene_linear: get_uniform_loc(gl, overview_skydome_program, "u_scene_linear"),
@@ -3003,8 +3004,7 @@ impl WaylandCompositor {
                 overview_entries: Vec::new(),
                 overview_selection: None,
                 overview_monitor: (0, 0, screen_w, screen_h),
-                overview_rotation: 0.0,
-                overview_target_rotation: 0.0,
+                overview_motion: Default::default(),
                 overview_title_textures: Vec::new(),
                 overview_titles_dirty: false,
 

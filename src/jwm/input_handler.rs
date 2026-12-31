@@ -6546,11 +6546,15 @@ impl Jwm {
                 }
                 return self.cycle_overview(backend, &WMArgEnum::Int(direction));
             }
-            // Alt+J → cycle forward, Alt+K → cycle backward
-            if keysym == keys::KEY_j && overview_mods == Mods::ALT {
+            // Arrows work while the opening modifiers are still held.
+            if matches!(keysym, keys::KEY_Right | keys::KEY_Down)
+                || (keysym == keys::KEY_j && overview_mods == Mods::ALT)
+            {
                 return self.cycle_overview(backend, &WMArgEnum::Int(1));
             }
-            if keysym == keys::KEY_k && overview_mods == Mods::ALT {
+            if matches!(keysym, keys::KEY_Left | keys::KEY_Up)
+                || (keysym == keys::KEY_k && overview_mods == Mods::ALT)
+            {
                 return self.cycle_overview(backend, &WMArgEnum::Int(-1));
             }
             // Home / End jump to the first / last face (tags/expose twin).
@@ -6567,10 +6571,10 @@ impl Jwm {
             if keysym == keys::KEY_Page_Down {
                 return self.page_overview(backend, 1);
             }
-            // Alt+Ctrl+Tab / Enter → confirm (close overview, focus selected).
+            // Alt+Ctrl+Tab / Enter / Space → confirm the selected window.
             // Holding the opener must not immediately confirm the mode it just
             // opened. Navigation above repeats; confirmation is a physical press.
-            if keysym == keys::KEY_Return
+            if matches!(keysym, keys::KEY_Return | keys::KEY_space)
                 || (keysym == keys::KEY_Tab
                     && overview_mods.contains(Mods::ALT)
                     && overview_mods.contains(Mods::CONTROL))
@@ -14299,6 +14303,52 @@ mod tests {
             assert_eq!(press(enter, Mods::empty(), true), (2, 1, true));
             assert_eq!(press(enter, Mods::empty(), false), (2, 2, false));
         }
+    }
+
+    #[test]
+    fn overview_arrows_browse_with_opening_modifiers_and_space_confirms_once() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        let mon = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(mon);
+        for id in 51..=53 {
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(id), mon, 0, false);
+        }
+        jwm.toggle_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.jump_overview_edge(&mut backend, false).unwrap();
+        for (key, index) in [
+            (keys::KEY_Right, 1),
+            (keys::KEY_Down, 2),
+            (keys::KEY_Left, 1),
+            (keys::KEY_Up, 0),
+            (keys::KEY_Left, 2),
+        ] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                key,
+                Mods::ALT | Mods::CONTROL,
+                true,
+            );
+            assert!(jwm.features.overview.active);
+            assert_eq!(jwm.features.overview.index, index);
+        }
+        let selected = jwm.features.overview.get_selected_client();
+        for repeat in [true, false] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_space,
+                Mods::empty(),
+                repeat,
+            );
+            assert_eq!(jwm.features.overview.active, repeat);
+        }
+        assert!(jwm.mouse_focus_blocked());
+        assert_eq!(jwm.get_selected_client_key(), selected);
     }
 
     #[test]

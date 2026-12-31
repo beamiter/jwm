@@ -1,12 +1,13 @@
 # Cube effects
 
-JWM's X11 compositor draws two Compiz-style 3D effects from one shared object:
-the Alt+Ctrl+Tab window switcher and the `cube` tag-switch transition. Both are
-a lit prism standing on a mirrored floor inside a procedural skydome, so they
-read as the same cube seen twice rather than two separate effects. The Wayland
-overview now uses the same protocol-free prism camera and regular-polygon
-geometry, plus its own GLES implementations of the lit face, cap, mirrored-floor
-and skydome materials.
+Ctrl+Alt+Tab opens a rotating window prism on composited X11 and Wayland
+DRM/KMS. Drag left or right to turn it, then double-click to focus the
+selected window. Nested Wayland hosts show the same selection in a live
+preview grid and use the same controls.
+
+The X11 `cube` workspace transition shares the prism geometry. The switcher
+has its own lighting, motion and backdrop, independent of the configured
+workspace transition.
 
 ```toml
 [behavior]
@@ -30,16 +31,16 @@ adapter in `backend::x11::compositor::prism` owns the full scene drawing:
   specular highlight that sweeps across the surface as the prism turns, a
   Fresnel rim, rounded corners and a narrow accent bevel along the seams.
 - **Caps.** Attributeless triangle fans closing the top and bottom, with a
-  radial gradient, a slow angular sheen and a lit rim. Back-facing caps are
-  culled on the CPU.
+  radial gradient, a lit rim and a dial etched into the switcher lid. The CPU
+  culls back-facing caps.
 - **Reflection.** The whole object is drawn a second time mirrored through the
-  floor plane at its own bottom edge and fading with distance. X11 adds a gentle
-  animated ripple; Wayland keeps the reflection static once geometry settles so
-  it does not turn an otherwise damage-driven overlay into a continuous redraw.
+  floor plane at its own bottom edge and fading with distance. On X11 a slight
+  ripple follows the turn.
 - **Skydome.** A procedural backdrop: star layers that pan with the rotation,
-  a glow band on the horizon, and a light pool on the floor centered where the
-  prism stands. The horizon is derived from the camera pitch, so it always lines
-  up with the reflection.
+  a glow band on the horizon and a light pool around the prism. In the
+  switcher, two folds of aurora move in parallax and thin arcs on the ground
+  brighten as the prism turns. The horizon follows the camera pitch to stay
+  aligned with the reflection.
 
 There is no depth buffer, so faces and caps are depth-sorted per frame and drawn
 back to front. Rotating the prism turns the faces translucent, which is what
@@ -54,35 +55,38 @@ every adjacent seam for 3–6 sides and cover portrait, standard and 32:9 output
 aspects. On ultrawide outputs the baseline solve is no longer truncated, so the
 prism leaves the intended room for its title and reflection.
 
-The camera frames the front face to a fixed share of the monitor height whatever
-the side count is, and solves for the lift that lands the prism's bottom edge on
-a fixed line. Without that, a six-sided prism — which sits further from the
-camera than a cube — would push its own reflection off the bottom of the screen.
+The camera accounts for the extra width of five and six faces on portrait
+outputs. It projects the nearest bottom corner through each turn to keep the
+reflection and caption in view, even on ultrawide displays.
 
-## Alt+Ctrl+Tab switcher
+## Ctrl+Alt+Tab switcher
 
-The polygon takes the shape of the window count: four windows really do give a
-cube, three a triangular prism, up to six sides. The selected window's face
-carries a full-strength accent rim; the others are dimmed and desaturated.
-Rotation is an exponential ease with a spin-energy term that drives the
-see-through body, an extra camera pull-back and a deeper tilt, then decays so
-the cube settles instead of snapping back to opaque.
+The prism has three to six faces, so four windows make a cube. A glowing
+bevel in the shell accent marks the selection. The caption fades at the
+corner and returns below the new face. Turning lifts the camera and pulls
+it back. A damped spring carries momentum through repeated key presses
+and brings the selected face to rest. With more than six windows, the
+visible group slides without replaying the opening animation.
 
-Keyboard / pointer navigation matches the other overviews: `Tab` /
-`Shift+Tab` (and `Alt+J` / `Alt+K`) cycle faces, `Home` / `End` jump to the
-first / last face, `Page Up` / `Page Down` page by the visible prism window
-(≤6), and the vertical / horizontal wheel cycles like Tab (and Left/Right).
-`Enter` or a second `Alt+Ctrl+Tab` confirms and `Esc` cancels.
-The overview grabs mouse buttons so a click cannot reach a window behind
-the prism. On X11, if another client holds the pointer, the overview still
-accepts keyboard navigation.
-Confirming emits `monitor/bar` so occupancy subscribers see the new
-`selected_id` without polling.
+| Action | Controls |
+| --- | --- |
+| Turn forward or back | Drag left or right with the left button held. Release to settle on a window and keep browsing. Both wheel axes also work. |
+| Next window | `Tab`, `Right`, `Down` or `Alt+J` |
+| Previous window | `Shift+Tab`, `Left`, `Up` or `Alt+K` |
+| First or last window | `Home` or `End` |
+| Move by up to six windows | `Page Up` or `Page Down` |
+| Focus the selected window | Double-click, press `Enter` or `Space`, or press `Ctrl+Alt+Tab` again |
+| Cancel | Right-click or press `Esc` |
 
-The X11 switcher animates continuously (twinkling sky, sheening caps), so it
-asks for frames until it closes. Wayland's stars, light pool, caps and reflection
-are deterministic for the current angle; after opacity and rotation converge,
-only content damage requests another frame.
+The overview grabs mouse buttons so clicks cannot reach windows behind
+the prism. On X11, if another client holds the pointer, keyboard navigation
+remains available. Confirming emits `monitor/bar` so occupancy subscribers
+see the new `selected_id` without polling.
+
+Both compositors use the configured animation speed and duration. Disabling
+animations, setting `speed = "instant"` or using a zero duration switches
+directly between faces. The sky and reflections follow the rotation. A
+stationary drag and a settled selection need no animation frames.
 
 On Wayland DRM/KMS the prism samples the live textures of windows on
 the overview monitor. For windows visible only on that monitor, JWM skips
@@ -90,18 +94,15 @@ the ordinary window pass, including shadows and blur. Tab bars and hover
 tips draw beneath the prism. Windows crossing the output boundary stay
 in the desktop scene so their visible portions on other monitors remain.
 
-Wayland currently shares the solid's geometry, pitched framing and
-world-space face lighting. Selection is a bevel and inner accent rendered in
-the face plane, so it stays attached while that face turns; the title is
-anchored below the projected selected face and remains inside its owning
-monitor. Every geometric side is drawn: unused slots in a one- or two-window
-triangular prism, and live entries whose surface or texture is temporarily
-unavailable, become dark tinted filler faces rather than holes. A separate lit
-triangle-fan material closes the visible polygon cap. The whole solid is also
-drawn through its animated bottom plane as a restrained reflection: it keeps
-only camera-facing pieces and fades from the floor contact line toward the far
-edge. Faces and caps retain the shared back-to-front `PrismPiece` order inside
-each reflected and solid pass because the overlay has no depth buffer.
+Wayland shares the solid's geometry, pitched framing and world-space face
+lighting. The bevel and inner accent turn with the selected face. The caption
+stays centered on the owning monitor below the prism. Dark tinted panels fill
+unused sides and stand in for temporarily unavailable textures. With two
+windows, the second window appears on whichever side the user drags into view.
+A lit triangle fan closes the visible cap. The reflection draws camera-facing
+pieces and fades away from the floor contact line. Both passes draw faces and
+caps in the shared back-to-front `PrismPiece` order because the overlay has
+no depth buffer.
 
 The dedicated GLES skydome is clipped to the owning monitor while using the
 full-output viewport required by its pixel-space projection. It provides a
