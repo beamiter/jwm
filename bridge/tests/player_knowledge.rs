@@ -521,12 +521,14 @@ fn native_verified_range_plays_on_x11() {
             .output()
             .unwrap();
         if window.status.success() {
-            break String::from_utf8(window.stdout)
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap()
-                .to_owned();
+            let output = String::from_utf8(window.stdout).unwrap();
+            let ids: Vec<_> = output.lines().collect();
+            assert_eq!(
+                ids.len(),
+                1,
+                "the exact instance query must identify one window"
+            );
+            break ids[0].to_owned();
         }
         if Instant::now() >= deadline {
             report_window_timeout(player.0.id());
@@ -534,12 +536,39 @@ fn native_verified_range_plays_on_x11() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let player_pid = player.0.id();
+    let window_hex = format!(
+        "0x{:x}",
+        window.parse::<u64>().expect("numeric X11 window ID")
+    );
+    let exact_decoder_window = |expected: Option<(u32, u64)>| {
+        let output = probe_window_command(
+            Instant::now() + Duration::from_secs(1),
+            "xprop",
+            &["-notype", "-id", &window_hex, "_NET_WM_PID", "WM_CLASS"],
+        )
+        .expect("read exact native window identity");
+        let (pid, class) = probe_window_properties(&output);
+        assert!(
+            class.is_some_and(|names| names[0]),
+            "exact native instance changed"
+        );
+        let pid = pid.expect("native decoder window PID");
+        let start = probe_decoder_start(pid, player_pid)
+            .expect("window belongs to the actual direct mpv decoder");
+        if let Some(previous) = expected {
+            assert_eq!((pid, start), previous, "native decoder identity changed");
+        }
+        (pid, start)
+    };
+    let decoder_window = exact_decoder_window(None);
     // This exceeds the remaining entire file, so an alive player has looped the verified range.
     std::thread::sleep(Duration::from_secs(4));
     assert!(
         player.0.try_wait().unwrap().is_none(),
         "player did not keep playing the saved range"
     );
+    exact_decoder_window(Some(decoder_window));
     assert!(
         Command::new("xdotool")
             .args(["windowclose", &window])

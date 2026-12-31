@@ -355,6 +355,14 @@ fn duplicate_for_decoder(fd: i32) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+// mpv's native X11 output honors --x11-name; the SDL X11 fallback
+// instead takes both WM_CLASS atoms from SDL_VIDEO_X11_WMCLASS. Keep the
+// existing native X11/Wayland arguments and renderer selection unchanged.
+// Scope the SDL identity to this decoder process, never the parent desktop.
+fn configure_decoder_window_identity(command: &mut Command) {
+    command.env("SDL_VIDEO_X11_WMCLASS", "jwm-player");
+}
+
 fn spawn_decoder(
     mut command: Command,
     child_socket: UnixStream,
@@ -434,6 +442,7 @@ impl Mpv {
             .map_err(|e| format!("cannot prepare player UI: {e}"))?;
         let mut command = Command::new("mpv");
         command.env_remove(eva::ENV);
+        configure_decoder_window_identity(&mut command);
         command.args([
             "--no-config",
             "--no-terminal",
@@ -1248,6 +1257,23 @@ ipc.sendall(b'{"error":"success"}\n')
         assert!(child.wait().unwrap().success());
         // No parent-side duplicate may keep the peer alive after decoder exit.
         assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn decoder_window_identity_is_scoped_to_the_child() {
+        const KEY: &str = "SDL_VIDEO_X11_WMCLASS";
+        let parent = std::env::var_os(KEY);
+        // An explicit inherited/overridden class must not escape the JWM
+        // identity. Exercise the real child environment, not global mutation.
+        let mut child = Command::new("sh");
+        child
+            .env(KEY, "unrelated-player")
+            .args(["-c", "printf '%s' \"$SDL_VIDEO_X11_WMCLASS\""]);
+        configure_decoder_window_identity(&mut child);
+        let output = child.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"jwm-player");
+        assert_eq!(std::env::var_os(KEY), parent);
     }
 
     #[test]

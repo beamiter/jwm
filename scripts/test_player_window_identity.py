@@ -126,7 +126,7 @@ def make_clip(work):
     return clip
 
 
-def run_stock():
+def run_stock(sdl_identity):
     with tempfile.TemporaryDirectory(prefix="jwm-stock-window-") as temp:
         work = Path(temp)
         clip = make_clip(work)
@@ -137,6 +137,13 @@ def run_stock():
                 # Same packaged mpv, clip, default video backend selection and
                 # relevant graphical/file flags as the original Knowledge test.
                 # This is a separate control, without JWM's Lua or fdclose IPC.
+                env = os.environ.copy()
+                # Baseline reproduces the old option-only behavior, independent
+                # of an inherited desktop setting; treatment scopes the name
+                # to just this stock decoder.
+                env.pop("SDL_VIDEO_X11_WMCLASS", None)
+                if sdl_identity:
+                    env["SDL_VIDEO_X11_WMCLASS"] = name
                 process = subprocess.Popen([
                     "mpv", "--no-config", "--no-terminal", "--input-terminal=no",
                     "--pause=yes", "--idle=no", "--force-window=yes", "--keep-open=no",
@@ -149,7 +156,7 @@ def run_stock():
                     "--resume-playback=no", "--save-position-on-quit=no",
                     "--autofit=80%x80%", "--drag-and-drop=no",
                     f"--input-ipc-server={endpoint}", "--", str(clip)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 processes[label] = (process, process_start(process.pid))
                 endpoints[label] = endpoint
             deadline = time.monotonic() + 8
@@ -169,6 +176,7 @@ def run_stock():
                             for m in media.values())):
                     break
                 time.sleep(.05)
+            receipt["sdl_child_identity"] = sdl_identity
             print("JWM_STOCK_WINDOW_CONTROL " + json.dumps(receipt, sort_keys=True), flush=True)
             # A competing process cannot satisfy the target gate, even if its
             # class happens to be identical. Never broaden the original lookup.
@@ -178,13 +186,18 @@ def run_stock():
                                     ("target", "jwm-player")):
                 rows = [row for row in receipt["windows"][label] if row["viewable"]]
                 assert len(rows) == 1 and rows[0]["exact_pid_start"]
-                assert rows[0]["classes"] and rows[0]["classes"][0] == expected
+                # Baseline only records the known stock mismatch; treatment
+                # must match the exact intended instance for each child.
+                if sdl_identity:
+                    assert rows[0]["classes"] and rows[0]["classes"][0] == expected
                 selected[label] = rows[0]["xid"]
                 assert receipt["media"][label]["exact_source"]
                 assert receipt["media"][label]["duration_four_seconds"]
                 assert receipt["media"][label]["paused"]
             assert selected["target"] != selected["competitor"]
-            print("PASS stock mpv exact independent X11 instance and source", flush=True)
+            if sdl_identity:
+                print("PASS stock mpv exact independent X11 instance and source", flush=True)
+            return receipt
         finally:
             for process, _ in processes.values():
                 if process.poll() is None:
@@ -195,6 +208,18 @@ def run_stock():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=3)
+
+
+def compare_stock_controls(baseline, treatment):
+    for label in ("target", "competitor"):
+        old = baseline["media"][label]["vo"]
+        new = treatment["media"][label]["vo"]
+        # Do not attribute an output switch to the class variable.
+        assert old is not None and old != "other" and old == new, (label, old, new)
+        if old == "sdl":
+            expected = "jwm-player" if label == "target" else "jwm-player-competitor"
+            rows = [r for r in treatment["windows"][label] if r["viewable"]]
+            assert len(rows) == 1 and rows[0]["classes"] == [expected, expected]
 
 
 class IdentityContracts(unittest.TestCase):
@@ -212,6 +237,20 @@ class IdentityContracts(unittest.TestCase):
         self.assertGreater(start, 0)
         self.assertEqual(start, process_start(os.getpid()))
 
+    def test_stock_comparison_rejects_renderer_switch_and_wrong_sdl_class(self):
+        def receipt(vo, target, competitor):
+            return {"media": {label: {"vo": vo} for label in ("target", "competitor")},
+                    "windows": {label: [{"viewable": True, "classes": [value, value]}]
+                                for label, value in (("target", target), ("competitor", competitor))}}
+        old = receipt("sdl", "mpv", "mpv")
+        correct = receipt("sdl", "jwm-player", "jwm-player-competitor")
+        compare_stock_controls(old, correct)
+        for wrong in (receipt("gpu", "jwm-player", "jwm-player-competitor"),
+                      receipt("sdl", "mpv", "jwm-player-competitor"),
+                      receipt("sdl", "jwm-player", "jwm-player")):
+            with self.assertRaises(AssertionError):
+                compare_stock_controls(old, wrong)
+
     def test_reply_exact_request_and_bounded_data(self):
         import io
         self.assertEqual(reply(io.BytesIO(b'{"request_id":2,"data":"other"}\n'
@@ -224,6 +263,9 @@ class IdentityContracts(unittest.TestCase):
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] == ["--stock"]:
-        run_stock()
+        baseline = run_stock(False)
+        treatment = run_stock(True)
+        compare_stock_controls(baseline, treatment)
+        print("PASS stock mpv class control preserves the selected video backend", flush=True)
     else:
         unittest.main()
