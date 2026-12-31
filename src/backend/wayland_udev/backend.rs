@@ -9262,7 +9262,7 @@ mod udev_backend_selection_tests {
         );
     }
 
-    fn test_output(id: OutputId, name: &str) -> OutputInfo {
+    pub(super) fn test_output(id: OutputId, name: &str) -> OutputInfo {
         OutputInfo {
             id,
             name: name.to_string(),

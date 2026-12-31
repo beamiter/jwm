@@ -816,13 +816,20 @@ impl<C: CompositorConnection> Compositor<C> {
             .map(|(i, (win, _, _, _, _, _, title))| {
                 // A sliding page normally replaces one face. Keep the five
                 // overlapping captures instead of reading them back again.
-                let snapshot_texture = if continuing {
-                    self.overview_windows
-                        .iter_mut()
-                        .find(|old| old.x11_win == win)
-                        .and_then(|old| old.snapshot_texture.take())
-                } else {
-                    None
+                let old = self
+                    .overview_windows
+                    .iter_mut()
+                    .find(|old| continuing && old.x11_win == win);
+                let (snapshot_texture, title_texture) = match old {
+                    Some(old) => {
+                        let label = if old.title == title && old.target_w == face_w {
+                            old.title_texture.take()
+                        } else {
+                            None
+                        };
+                        (old.snapshot_texture.take(), label)
+                    }
+                    None => (None, None),
                 };
                 OverviewEntry {
                     x11_win: win,
@@ -831,7 +838,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     is_selected: i == selected,
                     snapshot_texture,
                     title,
-                    title_texture: None,
+                    title_texture,
                     face_index: i % sides,
                 }
             })
@@ -840,7 +847,7 @@ impl<C: CompositorConnection> Compositor<C> {
         self.clear_overview_title_textures();
         self.overview_windows = entries;
         self.refresh_overview_snapshots();
-        self.create_overview_title_textures();
+        self.ensure_overview_title();
         self.needs_render = true;
     }
 
@@ -852,11 +859,15 @@ impl<C: CompositorConnection> Compositor<C> {
         else {
             return;
         };
+        if selected == self.overview_motion.selected() {
+            return;
+        }
         for (index, entry) in self.overview_windows.iter_mut().enumerate() {
             entry.is_selected = index == selected;
         }
         self.overview_motion
             .select(self.overview_windows.len(), selected, None);
+        self.ensure_overview_title();
         self.needs_render = true;
     }
 

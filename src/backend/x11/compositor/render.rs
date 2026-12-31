@@ -19,6 +19,7 @@ use crate::backend::compositor_common::genie::{
 };
 use crate::backend::compositor_common::minimized_thumbnail::{ThumbnailPurpose, ThumbnailSource};
 use crate::backend::compositor_common::panel_text;
+use crate::backend::compositor_common::prism::overview_monitor_scissor;
 use crate::backend::compositor_common::rules::{
     blur_draw_rect, blur_levels_for_quality, blur_sampling_margin, frosted_blur_strength,
     use_client_alpha,
@@ -29,6 +30,15 @@ use crate::backend::compositor_common::window_glow::{
     WindowGlowSettings, WindowGlowStyle, WindowGlowTarget,
 };
 use glow::HasContext;
+
+// A window can belong to this output while still contributing pixels on a
+// neighbour. Compare visible extents in framebuffer space, never the centre.
+fn overview_covers(area: [i32; 4], rect: [i32; 4]) -> bool {
+    rect[0] >= area[0]
+        && rect[1] >= area[1]
+        && rect[0] + rect[2] <= area[0] + area[2]
+        && rect[1] + rect[3] <= area[1] + area[3]
+}
 
 pub(super) type GlScissor = (i32, i32, i32, i32);
 
@@ -7775,19 +7785,27 @@ impl<C: CompositorConnection> Compositor<C> {
         if self.overview_active {
             self.tick_overview_prism(effect_dt);
         }
-        let ov_active =
-            self.overview_active && !self.overview_closing && self.overview_opacity >= 1.0;
-        let ov_mx = self.overview_mon_x;
-        let ov_my = self.overview_mon_y;
-        let ov_mw = self.overview_mon_w as i32;
-        let ov_mh = self.overview_mon_h as i32;
-        let overview_skip = move |x: i32, y: i32, w: u32, h: u32| -> bool {
-            if !ov_active {
-                return false;
-            }
-            let cx = x + w as i32 / 2;
-            let cy = y + h as i32 / 2;
-            cx >= ov_mx && cx < ov_mx + ov_mw && cy >= ov_my && cy < ov_my + ov_mh
+        let (sw, sh) = (self.screen_w, self.screen_h);
+        let area = if self.overview_active && !self.overview_closing && self.overview_opacity >= 1.0
+        {
+            overview_monitor_scissor(
+                (
+                    self.overview_mon_x,
+                    self.overview_mon_y,
+                    self.overview_mon_w,
+                    self.overview_mon_h,
+                ),
+                sw,
+                sh,
+            )
+        } else {
+            None
+        };
+        let overview_skip = move |x, y, w, h| {
+            area.is_some_and(|area| {
+                overview_monitor_scissor((x, y, w, h), sw, sh)
+                    .is_some_and(|rect| overview_covers(area, rect))
+            })
         };
 
         // Wallpaper and later effect passes use raw GL bindings.  Normalize
@@ -11256,4 +11274,17 @@ mod glass_backdrop_contract_tests {
             "the cache update must carry the bar flag and the in-place damage"
         );
     }
+}
+
+#[test]
+fn overview_occludes_only_the_visible_part_fully_inside_the_output() {
+    let clipped = |rect| overview_monitor_scissor(rect, 3200, 1440).unwrap();
+    let right = clipped((1280, 0, 1920, 1440));
+    // Centre on the right, one column still visible on the left.
+    assert!(!overview_covers(right, clipped((1279, 0, 1000, 900))));
+    assert!(!overview_covers(right, clipped((-30, 0, 1400, 900))));
+    assert!(overview_covers(right, clipped((1280, 0, u32::MAX, 1500))));
+    let bottom = clipped((0, 720, 3200, 720));
+    assert!(!overview_covers(bottom, clipped((20, 719, 300, 240))));
+    assert!(overview_covers(bottom, clipped((20, 720, 300, 240))));
 }

@@ -1213,6 +1213,7 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
             layer.destroy(&self.gl);
         }
         self.clear_overview_snapshots();
+        self.clear_overview_title_textures();
         self.waterlily.release(&self.gl);
         unsafe {
             self.gl.delete_program(self.program);

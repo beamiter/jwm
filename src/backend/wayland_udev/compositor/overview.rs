@@ -153,73 +153,63 @@ fn overview_strip_segments(entries: &[OverviewEntry]) -> Vec<OverviewStripSegmen
 // ---------------------------------------------------------------------------
 
 impl WaylandCompositor {
-    /// Create GL textures for overview entry titles.
-    /// Stores (texture, width, height) triples in `self.overview_title_textures`.
-    ///
-    /// Titles use the same face, size and ink as the tab strip's titles, so an
-    /// overview label reads as part of the same UI rather than a separate
-    /// overlay with its own typography.
-    pub(crate) fn create_overview_title_textures(&mut self, gl: &ffi::Gles2) {
-        self.clear_overview_textures(gl);
-
+    /// Allocate at most one caption per newly selected face. A new subset,
+    /// resize or style invalidation clears the old positional cache first.
+    fn ensure_overview_title(&mut self, gl: &ffi::Gles2) {
+        let count = self.overview_entries.len();
+        if self.overview_titles_dirty || self.overview_title_textures.len() != count {
+            self.clear_overview_textures(gl);
+            self.overview_title_textures.resize(count, (0, 0, 0));
+            self.overview_titles_dirty = false;
+        }
+        let index = self.overview_motion.selected();
+        let entry = &self.overview_entries[index];
+        if self.overview_title_textures[index].0 != 0 || entry.title.is_empty() {
+            return;
+        }
         let ui = ui_theme::palette();
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
         let size = compositor_font::ui_font_pixel_size(font);
         let max_label_width = max_title_texture_width(self.overview_monitor.2.max(1));
-        let mut textures = Vec::with_capacity(self.overview_entries.len());
-
-        for entry in &self.overview_entries {
-            let text = compositor_font::fit_ui_text(&entry.title, font, size, max_label_width);
-            let mut uploaded = (0u32, 0u32, 0u32);
-            if !text.is_empty() {
-                let (pixels, w, h) =
-                    compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
-                if w != 0 && h != 0 {
-                    let mut tex = 0u32;
-                    unsafe {
-                        gl.GenTextures(1, &mut tex);
-                        gl.BindTexture(ffi::TEXTURE_2D, tex);
-                        gl.TexParameteri(
-                            ffi::TEXTURE_2D,
-                            ffi::TEXTURE_MIN_FILTER,
-                            ffi::LINEAR as i32,
-                        );
-                        gl.TexParameteri(
-                            ffi::TEXTURE_2D,
-                            ffi::TEXTURE_MAG_FILTER,
-                            ffi::LINEAR as i32,
-                        );
-                        gl.TexParameteri(
-                            ffi::TEXTURE_2D,
-                            ffi::TEXTURE_WRAP_S,
-                            ffi::CLAMP_TO_EDGE as i32,
-                        );
-                        gl.TexParameteri(
-                            ffi::TEXTURE_2D,
-                            ffi::TEXTURE_WRAP_T,
-                            ffi::CLAMP_TO_EDGE as i32,
-                        );
-                        gl.TexImage2D(
-                            ffi::TEXTURE_2D,
-                            0,
-                            ffi::RGBA as i32,
-                            w as i32,
-                            h as i32,
-                            0,
-                            ffi::RGBA,
-                            ffi::UNSIGNED_BYTE,
-                            pixels.as_ptr() as *const _,
-                        );
-                    }
-                    uploaded = (tex, w, h);
+        let text = compositor_font::fit_ui_text(&entry.title, font, size, max_label_width);
+        let mut uploaded = (0u32, 0u32, 0u32);
+        if !text.is_empty() {
+            let (pixels, w, h) =
+                compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
+            if w != 0 && h != 0 {
+                let mut tex = 0u32;
+                unsafe {
+                    gl.GenTextures(1, &mut tex);
+                    gl.BindTexture(ffi::TEXTURE_2D, tex);
+                    gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+                    gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+                    gl.TexParameteri(
+                        ffi::TEXTURE_2D,
+                        ffi::TEXTURE_WRAP_S,
+                        ffi::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.TexParameteri(
+                        ffi::TEXTURE_2D,
+                        ffi::TEXTURE_WRAP_T,
+                        ffi::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.TexImage2D(
+                        ffi::TEXTURE_2D,
+                        0,
+                        ffi::RGBA as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        ffi::RGBA,
+                        ffi::UNSIGNED_BYTE,
+                        pixels.as_ptr() as *const _,
+                    );
                 }
+                uploaded = (tex, w, h);
             }
-            textures.push(uploaded);
         }
-
-        self.overview_title_textures = textures;
-        self.overview_titles_dirty = false;
+        self.overview_title_textures[index] = uploaded;
     }
 
     fn render_overview_scroll_strip(
@@ -625,9 +615,7 @@ impl WaylandCompositor {
         if n == 0 {
             return;
         }
-        if self.overview_titles_dirty || self.overview_title_textures.len() != n {
-            self.create_overview_title_textures(gl);
-        }
+        self.ensure_overview_title(gl);
         let strip_segments = overview_strip_segments(&self.overview_entries);
 
         unsafe {

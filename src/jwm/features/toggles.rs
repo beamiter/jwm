@@ -4495,11 +4495,15 @@ impl Jwm {
             // A closed, moved or hidden selection has nothing to confirm:
             // the overview just closes, and focus stays where the unmanage
             // put it rather than on a fallback the user never saw.
-            if let Some(client_key) = self
-                .features
-                .overview
-                .get_selected_client()
-                .filter(|&client_key| self.prism_client_visible(client_key))
+            if let Some(client_key) =
+                self.features
+                    .overview
+                    .get_selected_client()
+                    .filter(|&client_key| {
+                        !self.features.overview.replacement
+                            && self.features.overview.owner == self.state.sel_mon
+                            && self.prism_client_visible(client_key)
+                    })
             {
                 let monitor = self.state.sel_mon;
                 if monitor.is_some() {
@@ -4581,9 +4585,9 @@ impl Jwm {
             let Some(plan) = self.features.overview.activate(visible, focused_index) else {
                 return Ok(());
             };
-            let subset =
-                self.features.overview.clients[plan.window_start..plan.window_end].to_vec();
-            let mut layout = self.build_overview_layout(&subset);
+            self.features.overview.owner = Some(sel_mon_key);
+            let subset = &self.features.overview.clients[plan.window_start..plan.window_end];
+            let mut layout = self.build_overview_layout(subset);
             for (index, entry) in layout.iter_mut().enumerate() {
                 entry.5 = index == plan.selected_in_window;
             }
@@ -4663,9 +4667,8 @@ impl Jwm {
         });
         if let Some((window_start, window_end, selected_in_window)) = refresh_window {
             // Window shifted: refresh prism with new 6-client subset.
-            let subset: Vec<ClientKey> =
-                self.features.overview.clients[window_start..window_end].to_vec();
-            let mut layout = self.build_overview_layout(&subset);
+            let subset = &self.features.overview.clients[window_start..window_end];
+            let mut layout = self.build_overview_layout(subset);
             // Mark the correct entry as selected.
             for (i, entry) in layout.iter_mut().enumerate() {
                 entry.5 = i == selected_in_window;
@@ -4702,10 +4705,12 @@ impl Jwm {
             0
         };
         if self.features.overview.index == target && !pruned {
+            self.features.overview.replacement = false;
             return Ok(());
         }
         self.features.overview.jump_to(target);
-        self.refresh_overview_prism(backend)
+        self.refresh_overview_prism(backend);
+        Ok(())
     }
 
     /// Page the overview selection by the visible prism window size (≤6),
@@ -4733,17 +4738,16 @@ impl Jwm {
         let next =
             (self.features.overview.index as isize + delta).clamp(0, (len - 1) as isize) as usize;
         if next == self.features.overview.index && !pruned {
+            self.features.overview.replacement = false;
             return Ok(());
         }
         self.features.overview.jump_to(next);
-        self.refresh_overview_prism(backend)
+        self.refresh_overview_prism(backend);
+        Ok(())
     }
 
     /// Re-send the overview prism subset and selection after a jump / page.
-    fn refresh_overview_prism(
-        &mut self,
-        backend: &mut dyn Backend,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn refresh_overview_prism(&mut self, backend: &mut dyn Backend) {
         let index = self.features.overview.index;
         let slide = crate::jwm::features::overview_plan::window_start(
             index,
@@ -4752,9 +4756,9 @@ impl Jwm {
         self.features.overview.slide_offset = slide;
         let len = self.features.overview.clients.len();
         let end = (slide + crate::jwm::features::overview_plan::MAX_VISIBLE).min(len);
-        let subset = self.features.overview.clients[slide..end].to_vec();
+        let subset = &self.features.overview.clients[slide..end];
         let selected_in_window = index.saturating_sub(slide);
-        let mut layout = self.build_overview_layout(&subset);
+        let mut layout = self.build_overview_layout(subset);
         for (i, entry) in layout.iter_mut().enumerate() {
             entry.5 = i == selected_in_window;
         }
@@ -4764,7 +4768,58 @@ impl Jwm {
         {
             backend.compositor_set_overview_selection(client.win);
         }
-        Ok(())
+    }
+
+    /// Retire the slot before the protocol ID can be reused, even if the
+    /// pointer has stopped or the next operation in unmanage fails.
+    pub(crate) fn overview_withdrawn(&mut self, backend: &mut dyn Backend, key: ClientKey) {
+        let overview = &self.features.overview;
+        if !overview.active || !overview.clients.contains(&key) {
+            return;
+        }
+        let selected = overview.get_selected_client();
+        self.prune_overview_clients(backend);
+        if !self.features.overview.active {
+            return;
+        }
+        let changed = self.features.overview.get_selected_client() != selected;
+        if changed || self.features.overview.client_count() < 2 {
+            self.cancel_overview_pointer(backend);
+        }
+        self.features.overview.replacement |= changed;
+        self.refresh_overview_prism(backend);
+    }
+
+    /// Reconcile global compositor coordinates after the output transaction.
+    /// A removed owner must never transfer its modal input to the new head.
+    pub(crate) fn reconcile_overview_output(&mut self, backend: &mut dyn Backend) {
+        let overview = &self.features.overview;
+        if !overview.active {
+            return;
+        }
+        let Some(mon) = overview
+            .owner
+            .filter(|owner| Some(*owner) == self.state.sel_mon)
+            .and_then(|owner| self.state.monitors.get(owner))
+        else {
+            self.close_overview(backend);
+            return;
+        };
+        let g = &mon.geometry;
+        let (x, y, w, h) = (g.w_x, g.w_y, g.w_w, g.w_h);
+        if w <= 0 || h <= 0 {
+            self.close_overview(backend);
+            return;
+        }
+        self.cancel_overview_pointer(backend);
+        backend.compositor_set_overview_monitor(x, y, w as u32, h as u32);
+        let selected = self.features.overview.get_selected_client();
+        self.prune_overview_clients(backend);
+        if self.features.overview.active {
+            self.features.overview.replacement |=
+                self.features.overview.get_selected_client() != selected;
+            self.refresh_overview_prism(backend);
+        }
     }
 
     /// Drop entries that closed, moved away or became hidden since the
@@ -4772,12 +4827,16 @@ impl Jwm {
     /// and otherwise moves to the one that took its place; the overview
     /// closes when nothing is left. Returns whether anything was dropped.
     ///
-    /// Nothing else prunes the list. A stale entry is skipped silently by
+    /// A stale entry is skipped silently by
     /// `build_overview_layout`, which shifts every later face one place
     /// against the positional selection flag, and an index resting on it
     /// never reaches the compositor's rotation — so Enter confirmed a
     /// window other than the one the prism was facing.
     fn prune_overview_clients(&mut self, backend: &mut dyn Backend) -> bool {
+        if self.features.overview.owner != self.state.sel_mon {
+            self.close_overview(backend);
+            return true;
+        }
         let alive: Vec<bool> = self
             .features
             .overview
@@ -8474,6 +8533,7 @@ pub(crate) mod keyboard_grab_tests {
         /// Every toast pushed past the do-not-disturb gate, in order.
         toasts: Vec<ToastNotification>,
         overview_windows: Vec<Vec<WindowId>>,
+        overview_area: Option<(i32, i32, u32, u32)>,
         overview_selection: Option<WindowId>,
         overview_drags: Vec<Option<(isize, f32)>>,
         fail_focus: bool,
@@ -8513,6 +8573,7 @@ pub(crate) mod keyboard_grab_tests {
                 color_allocator: DummyColorAllocator,
                 toasts: Vec::new(),
                 overview_windows: Vec::new(),
+                overview_area: None,
                 overview_selection: None,
                 overview_drags: Vec::new(),
                 fail_focus: false,
@@ -8685,6 +8746,10 @@ pub(crate) mod keyboard_grab_tests {
         }
     }
     impl CompositorWorkspaceEffects for GrabSpyBackend {
+        fn compositor_set_overview_monitor(&mut self, x: i32, y: i32, w: u32, h: u32) {
+            self.overview_area = Some((x, y, w, h));
+        }
+
         fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
             self.screenshot_overlay_updates
                 .push(format!("preview:{preview:?}"));
@@ -9943,6 +10008,136 @@ pub(crate) mod keyboard_grab_tests {
                 jwm.on_button_release(&mut backend, target, 3, 4);
                 assert!(jwm.features.overview.active);
             }
+        }
+    }
+
+    #[test]
+    fn overview_crosses_a_seam_and_slides_without_retargeting_the_other_output() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        use crate::core::models::WMClient;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        let owner = jwm.state.sel_mon.unwrap();
+        let mut other = jwm.createmon(true);
+        other.num = 1;
+        other.geometry.w_x = -1440;
+        other.geometry.m_x = -1440;
+        other.geometry.m_w = 1440;
+        other.geometry.w_w = 1440;
+        let other = jwm.insert_monitor(other);
+        let foreign_id = WindowId::from_raw(999);
+        let mut foreign = WMClient::new(foreign_id);
+        foreign.mon = Some(other);
+        foreign.state.tags = 1;
+        let foreign = jwm.insert_client(foreign);
+        jwm.attach_to_monitor(foreign, other);
+        jwm.state.sel_mon = Some(owner);
+        let keys: Vec<_> = (1..=10).map(|id| overview_window(&mut jwm, id)).collect();
+        let g = &mut jwm.state.monitors[owner].geometry;
+        g.w_x = 0;
+        g.w_y = 24;
+        g.w_w = 1500;
+        g.w_h = 876;
+        jwm.state.monitors[owner].set_selected_client_for_current_tag(Some(keys[0]));
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert_eq!(backend.overview_area, Some((0, 24, 1500, 876)));
+        assert_eq!(jwm.features.overview.clients, keys);
+        let target = HitTarget::Surface(foreign_id);
+        jwm.last_mouse_root = (1210.25, 124.75);
+        jwm.on_button_press(&mut backend, target, 0, 1, 1);
+        jwm.on_motion_notify(&mut backend, target, -39.75, 124.75, 2);
+        assert_eq!(backend.overview_drags.last(), Some(&Some((5, 0.0))));
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(keys[5]));
+        assert_eq!(jwm.state.sel_mon, Some(owner));
+        assert_eq!(jwm.get_selected_client_key(), Some(keys[0]));
+        assert_eq!(
+            backend.overview_windows.last().unwrap(),
+            &(3..=8).map(WindowId::from_raw).collect::<Vec<_>>()
+        );
+        jwm.on_button_release(&mut backend, target, 1, 3);
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(keys[5]));
+        assert_eq!(jwm.state.monitor_clients[other], [foreign]);
+        assert!(!backend.keyboard_held());
+        assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overview_destroy_during_drag_rejects_reused_ids_and_stale_release() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        let keys: Vec<_> = (1..=10).map(|id| overview_window(&mut jwm, id)).collect();
+        let owner = jwm.state.sel_mon.unwrap();
+        jwm.state.monitors[owner].geometry.w_w = 1200;
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        jwm.jump_overview_edge(&mut backend, false).unwrap();
+        let target = HitTarget::Background { output: None };
+        jwm.last_mouse_root = (1100., 300.);
+        jwm.on_button_press(&mut backend, target, 0, 1, 10);
+        jwm.on_motion_notify(&mut backend, target, 70., 300., 11);
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(keys[5]));
+        jwm.on_destroy_notify(&mut backend, WindowId::from_raw(4));
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(keys[5]));
+        assert_eq!(jwm.features.overview.index, 4);
+        assert!(
+            !backend
+                .overview_windows
+                .last()
+                .unwrap()
+                .contains(&WindowId::from_raw(4))
+        );
+        assert_eq!(backend.overview_drags.last(), Some(&Some((5, 0.15))));
+        jwm.on_destroy_notify(&mut backend, WindowId::from_raw(6));
+        assert_eq!(backend.overview_drags.last(), Some(&None));
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(keys[6]));
+        assert_eq!(backend.overview_selection, Some(WindowId::from_raw(7)));
+        let reused = overview_window(&mut jwm, 6);
+        assert_ne!(keys[5], reused);
+        assert!(!jwm.features.overview.clients.contains(&reused));
+        let focus = jwm.get_selected_client_key();
+        let order = jwm.state.monitor_clients[owner].clone();
+        jwm.last_mouse_root = (1190., 300.);
+        jwm.on_button_release(&mut backend, target, 1, 12);
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(keys[6]));
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), focus);
+        assert_eq!(jwm.state.monitor_clients[owner], order);
+        assert!(!backend.keyboard_held());
+        assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overview_last_window_and_output_loss_release_both_grabs_without_motion() {
+        use crate::backend::api::HitTarget;
+        use crate::core::controller::WMController;
+        for lost_output in [false, true] {
+            let mut backend = GrabSpyBackend::new();
+            let mut jwm = jwm(&mut backend);
+            overview_window(&mut jwm, 1);
+            overview_window(&mut jwm, 2);
+            jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+            let target = HitTarget::Background { output: None };
+            jwm.on_button_press(&mut backend, target, 0, 1, 1);
+            if lost_output {
+                jwm.state.sel_mon = None;
+                jwm.reconcile_overview_output(&mut backend);
+            } else {
+                jwm.on_destroy_notify(&mut backend, WindowId::from_raw(2));
+                assert!(backend.keyboard_held());
+                assert_eq!(jwm.features.overview.client_count(), 1);
+                jwm.on_destroy_notify(&mut backend, WindowId::from_raw(1));
+            }
+            assert!(!jwm.features.overview.active);
+            assert!(!backend.keyboard_held());
+            assert!(!backend.input_ops.held.load(Ordering::Relaxed));
+            assert_eq!(backend.overview_drags, [Some((0, 0.)), None]);
+            assert_eq!(
+                *backend.input_ops.events.lock().unwrap(),
+                ["grab", "ungrab"]
+            );
         }
     }
 

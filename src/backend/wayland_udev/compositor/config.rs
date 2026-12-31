@@ -1440,6 +1440,9 @@ impl WaylandCompositor {
         else {
             return;
         };
+        if self.overview_selection == Some(window) {
+            return;
+        }
         self.overview_selection = Some(window);
         for (i, entry) in self.overview_entries.iter_mut().enumerate() {
             entry.focused = i == index;

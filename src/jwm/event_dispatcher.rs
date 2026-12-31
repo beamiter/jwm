@@ -387,6 +387,7 @@ impl WMController for Jwm {
             error!("Error handling OutputAdded: {:?}", e);
         }
         self.reconcile_external_struts_after_topology_change(backend);
+        self.reconcile_overview_output(backend);
     }
 
     fn on_output_removed(&mut self, backend: &mut dyn Backend, id: OutputId) {
@@ -394,6 +395,7 @@ impl WMController for Jwm {
             error!("Error handling OutputRemoved: {:?}", e);
         }
         self.reconcile_external_struts_after_topology_change(backend);
+        self.reconcile_overview_output(backend);
     }
 
     fn on_output_changed(
@@ -405,12 +407,14 @@ impl WMController for Jwm {
             error!("Error handling OutputChanged: {:?}", e);
         }
         self.reconcile_external_struts_after_topology_change(backend);
+        self.reconcile_overview_output(backend);
     }
 
     fn on_screen_layout_changed(&mut self, backend: &mut dyn Backend) {
         info!("[WMController] Screen Layout Changed (Hotplug detected), refreshing geometry...");
         if self.updategeom(backend) {
             self.reconcile_external_struts_after_topology_change(backend);
+            self.reconcile_overview_output(backend);
             if let Err(e) = self.handle_screen_geometry_change(backend) {
                 error!("Error handling ScreenLayoutChanged: {:?}", e);
             }
@@ -4412,6 +4416,27 @@ mod tests {
     }
 
     #[test]
+    fn settled_overview_sleeps_but_drag_damage_and_release_can_wake_it() {
+        let (mut jwm, mut backend) = settled_policy_tick_fixture();
+        jwm.features.overview.active = true;
+        jwm.features.overview.pointer_grabbed = true;
+        backend.compositor_enabled = true;
+        for (dirty, frames) in [(false, 0), (true, 1), (false, 1), (true, 2), (false, 2)] {
+            backend.needs_render = dirty;
+            assert!(!<Jwm as EventHandler>::needs_tick(&jwm));
+            assert!(<Jwm as EventHandler>::next_wakeup(&jwm).is_some_and(|d| !d.is_zero()));
+            EventHandler::render_compositor_immediate(&mut jwm, &mut backend);
+            assert_eq!(backend.rendered_frames, frames);
+        }
+        // Independent demands still take precedence over a stationary prism.
+        use crate::core::layout::LayoutEnum;
+        use crate::jwm::features::{LayoutPickerState, SystemUiState};
+        jwm.features.system_ui =
+            SystemUiState::LayoutPicker(LayoutPickerState::new(&LayoutEnum::TILE));
+        assert!(<Jwm as EventHandler>::needs_tick(&jwm));
+    }
+
+    #[test]
     fn settled_expose_preserves_independent_policy_tick_demands() {
         use crate::core::animation::{AnimationKind, Easing};
         use crate::core::layout::LayoutEnum;
@@ -4422,14 +4447,6 @@ mod tests {
 
         let (mut jwm, _backend) = settled_policy_tick_fixture();
         jwm.features.expose_active = true;
-        assert!(!<Jwm as EventHandler>::needs_tick(&jwm));
-
-        jwm.features.overview.active = true;
-        assert!(
-            <Jwm as EventHandler>::needs_tick(&jwm),
-            "overview stays animated"
-        );
-        jwm.features.overview.deactivate();
         assert!(!<Jwm as EventHandler>::needs_tick(&jwm));
 
         jwm.features.system_ui =
@@ -20847,10 +20864,9 @@ impl EventHandler for Jwm {
 
     fn needs_tick(&self) -> bool {
         let now = std::time::Instant::now();
-        // Expose animations and content damage request compositor frames;
-        // its settled presence alone needs no continuous policy updates.
+        // Both overview and Expose schedule their own compositor frames.
+        // Keeping the input grab does not require polling policy at refresh rate.
         self.animations.has_active()
-            || self.features.overview.active
             || self.layout_picker_wakeup(now).is_some()
             || self.has_deferred_grab()
             || self.maintenance_next_wakeup_at(now).is_zero()

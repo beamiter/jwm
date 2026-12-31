@@ -12,9 +12,15 @@ vec3 orbit_light(vec2 screen, float aspect, float horizon, float spin, vec3 ice)
     vec2 floor_pos = vec2(screen.x * depth / focal,
                           (1.0 - depth) * sqrt(1.0 + slope * slope));
     float radius = min(0.26 * aspect, 0.80) * (1.0 + 0.045 * spin);
-    float r = length(floor_pos) / max(radius, 0.001);
+    float distance_to_axis = length(floor_pos);
+    float r = distance_to_axis / max(radius, 0.001);
     float aa = clamp(fwidth(r), 0.001, 0.07);
-    vec2 dir = floor_pos / max(length(floor_pos), 1e-5);
+    // Fog is exactly zero above the horizon. Keep derivatives outside
+    // divergent control flow, then skip the rails, glint and halo there.
+    if (v_uv.y <= horizon) {
+        return vec3(0.0);
+    }
+    vec2 dir = floor_pos / max(distance_to_axis, 1e-5);
     vec2 axis = vec2(cos(u_angle), -sin(u_angle));
     float sweep = dot(dir, axis);
     float glint = pow(abs(sweep), 18.0);

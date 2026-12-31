@@ -2310,6 +2310,7 @@ impl Jwm {
         self.state.clients.remove(client_key);
         self.state.client_order.retain(|&k| k != client_key);
         self.state.client_stack_order.retain(|&k| k != client_key);
+        self.overview_withdrawn(backend, client_key);
         self.focus(backend, None)?;
         self.update_net_client_list(backend)?;
         if let Some(mon_key) = mon_key {

@@ -830,6 +830,43 @@ mod tests {
     }
 
     #[test]
+    fn overview_pointer_crosses_mixed_scale_outputs_without_client_button_leaks() {
+        use super::super::udev_backend_selection_tests::test_output;
+        let mut seat = Seat::new();
+        let mut left = test_output(OutputId(1), "DP-1");
+        left.scale = 1.25;
+        let mut right = test_output(OutputId(2), "DP-2");
+        right.x = left.width;
+        right.scale = 1.5;
+        seat.shared.lock_safe().outputs = vec![left, right];
+        let input = UdevInputOps {
+            shared: seat.shared.clone(),
+        };
+        assert!(input.grab_pointer(1, None).unwrap());
+        seat.shared.lock_safe().overview_active = true;
+        seat.move_to(1919.75, 800.25);
+        assert!(matches!(seat.edge(272, Pressed, Mods::NONE),
+            Some(BackendEvent::ButtonPress { root_x, root_y, detail: 1, .. })
+                if (root_x, root_y) == (1919.75, 800.25)));
+        for (x, id) in [(1920., 2), (2090.125, 2), (1919.875, 1)] {
+            assert!(matches!(seat.move_to(x, 800.25),
+                BackendEvent::MotionNotify {
+                    root_x, root_y, target: HitTarget::Background { output: Some(output) }, ..
+                } if (root_x, root_y) == (x, 800.25) && output == OutputId(id)));
+        }
+        assert!(matches!(seat.edge(272, Released, Mods::NONE),
+            Some(BackendEvent::ButtonRelease { root_x, root_y, detail: 1, .. })
+                if (root_x, root_y) == (1919.875, 800.25)));
+        assert!(seat.buttons().is_empty());
+        input.ungrab_pointer().unwrap();
+        seat.shared.lock_safe().overview_active = false;
+        seat.move_to(10., 10.);
+        seat.edge(272, Pressed, Mods::NONE);
+        seat.edge(272, Released, Mods::NONE);
+        assert_eq!(seat.buttons(), [(272, 1), (272, 0)]);
+    }
+
+    #[test]
     fn a_chord_leaves_scroll_alone_and_the_prism_owns_clicks_and_both_axes() {
         let mut seat = Seat::new();
         let input = UdevInputOps {

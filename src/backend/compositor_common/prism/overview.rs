@@ -9,6 +9,31 @@ use crate::backend::compositor_common::{
 };
 use std::f32::consts::{PI, TAU};
 
+/// Clip a top-left-origin compositor rectangle to the global framebuffer and
+/// return the matching bottom-left-origin GLES scissor rectangle.
+pub(crate) fn overview_monitor_scissor(
+    monitor: (i32, i32, u32, u32),
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<[i32; 4]> {
+    let screen_w = i64::from(screen_w.min(i32::MAX as u32));
+    let screen_h = i64::from(screen_h.min(i32::MAX as u32));
+    let x0 = i64::from(monitor.0).clamp(0, screen_w);
+    let y0 = i64::from(monitor.1).clamp(0, screen_h);
+    let x1 = (i64::from(monitor.0) + i64::from(monitor.2)).clamp(0, screen_w);
+    let y1 = (i64::from(monitor.1) + i64::from(monitor.3)).clamp(0, screen_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    Some([
+        i32::try_from(x0).ok()?,
+        i32::try_from(screen_h - y1).ok()?,
+        i32::try_from(x1 - x0).ok()?,
+        i32::try_from(y1 - y0).ok()?,
+    ])
+}
+
 /// Keep enough contrast for text while letting the backlit silhouette
 /// show through a turning face. A stationary face remains fully opaque.
 pub(crate) fn face_alpha(facing: f32, spin: f32) -> f32 {

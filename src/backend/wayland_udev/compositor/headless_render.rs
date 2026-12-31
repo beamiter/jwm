@@ -3869,6 +3869,33 @@ fn wayland_overview_keeps_the_live_face_above_tabs_and_leaves_the_other_output_a
             assert_pixel(overview(50, 11), desktop(50, 11), 1, "neighbor tabs");
             assert_pixel(overview(90, 120), colors[0], 2, "neighbor client");
             assert_pixel(overview(308, 184), colors[2], 2, "spanning client");
+
+            // Slot 0 survives, slot 1 is new. Drawing at a fractional drag
+            // offset must not paint, crop or tint the neighbouring head.
+            c.set_overview_mode(
+                true,
+                &[
+                    (2, 0., 0., 1., 1., true, "Blue".into()),
+                    (3, 0., 0., 1., 1., false, "Green".into()),
+                ],
+            );
+            c.set_overview_drag(Some((0, 0.375)));
+            let turn = draw(&mut c);
+            assert_pixel(turn(308, 184), colors[2], 2, "drag across seam");
+            assert_eq!(c.overview_title_textures.len(), 2);
+            let blue = c.overview_title_textures[0].0;
+            assert_ne!(blue, 0);
+            assert_eq!(c.overview_title_textures[1].0, 0);
+            c.set_overview_selection(3);
+            c.set_overview_drag(Some((1, 0.0)));
+            let turned = draw(&mut c);
+            assert!(turned(480, 120)[1] > 128, "selected live green face");
+            assert_eq!(c.overview_title_textures[0].0, blue);
+            assert_ne!(c.overview_title_textures[1].0, 0);
+            c.set_overview_drag(None);
+            c.set_overview_mode(true, &[(2, 0., 0., 1., 1., true, "Blue".into())]);
+            c.set_overview_drag(Some((0, 0.0)));
+            c.set_overview_drag(None);
             c.set_overview_monitor(0, 0, 640, 240);
             let full = draw(&mut c);
             assert!(!c.composited_window_bounds.contains_key(&2));
@@ -3877,6 +3904,7 @@ fn wayland_overview_keeps_the_live_face_above_tabs_and_leaves_the_other_output_a
             c.set_overview_mode(false, &[]);
             c.overview_opacity = 0.;
             assert_pixel(draw(&mut c)(610, 120), colors[1], 2, "desktop restored");
+            assert!(c.overview_title_textures.is_empty());
             c.windows.clear();
             gl.DeleteTextures(3, textures.as_ptr());
             c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);

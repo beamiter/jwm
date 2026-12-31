@@ -11,6 +11,24 @@ use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_font;
 use glow::HasContext;
 
+fn overview_face_uv(snapshot: bool) -> [f32; 4] {
+    let storage = if snapshot {
+        SnapshotTextureStorage::FramebufferAttachment
+    } else {
+        SnapshotTextureStorage::CpuTopLeftUpload
+    };
+    snapshot_texture_uv_rect(storage, SnapshotDrawCoordinates::BottomUpFace)
+}
+
+#[test]
+fn overview_attachment_and_live_fallback_both_show_the_top_at_face_v_one() {
+    for (snapshot, top) in [(true, 1.0), (false, 0.0)] {
+        let [_, y, _, h] = overview_face_uv(snapshot);
+        assert_eq!(y + h, top);
+        assert_eq!(y, 1.0 - top);
+    }
+}
+
 impl<C: CompositorConnection> Compositor<C> {
     pub(super) fn clear_overview_snapshots(&mut self) {
         unsafe {
@@ -46,7 +64,17 @@ impl<C: CompositorConnection> Compositor<C> {
         self.needs_render = true;
     }
 
-    pub(super) fn create_overview_title_textures(&mut self) {
+    pub(super) fn ensure_overview_title(&mut self) {
+        let index = self.overview_motion.selected();
+        let entry = &self.overview_windows[index];
+        if entry.title_texture.is_some() || entry.title.is_empty() {
+            return;
+        }
+        self.overview_windows[index].title_texture = self.create_overview_title(index);
+    }
+
+    fn create_overview_title(&mut self, index: usize) -> Option<(glow::Texture, u32, u32)> {
+        let entry = &self.overview_windows[index];
         let max_w = max_title_texture_width(self.overview_mon_w);
         // The same face, size and ink the tab strip paints its titles with, so
         // an overview label reads as part of the same UI rather than a
@@ -56,86 +84,25 @@ impl<C: CompositorConnection> Compositor<C> {
         let font = config.system_ui_font();
         let size = compositor_font::ui_font_pixel_size(font);
 
-        let textures: Vec<Option<(glow::Texture, u32, u32)>> = self
-            .overview_windows
-            .iter()
-            .map(|entry| {
-                let text = compositor_font::fit_ui_text(&entry.title, font, size, max_w);
-                if text.is_empty() {
-                    return None;
-                }
-                let (pixels, w, h) =
-                    compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
-                if w == 0 || h == 0 {
-                    return None;
-                }
-                unsafe {
-                    let tex = self.gl.create_texture().ok()?;
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    // P6C: Allocate texture storage first
-                    self.gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        w as i32,
-                        h as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(None), // Allocate without data
-                    );
-                    self.gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    self.gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MAG_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    self.gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_S,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    self.gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_WRAP_T,
-                        glow::CLAMP_TO_EDGE as i32,
-                    );
-                    self.gl.bind_texture(glow::TEXTURE_2D, None);
-
-                    // P6C: Upload data via PBO (async, reduces CPU stall)
-                    self.pbo_uploader
-                        .upload_texture(&self.gl, tex, w, h, glow::RGBA, &pixels);
-
-                    Some((tex, w, h))
-                }
-            })
-            .collect();
-
-        for (entry, title_tex) in self.overview_windows.iter_mut().zip(textures.into_iter()) {
-            entry.title_texture = title_tex;
+        let text = compositor_font::fit_ui_text(&entry.title, font, size, max_w);
+        if text.is_empty() {
+            return None;
         }
-    }
-
-    pub(super) fn upload_overview_snapshot_texture(
-        &mut self, // P6C: mut needed for pbo_uploader
-        pixels: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Option<glow::Texture> {
+        let (pixels, w, h) =
+            compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
+        if w == 0 || h == 0 {
+            return None;
+        }
         unsafe {
-            let texture = self.gl.create_texture().ok()?;
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            let tex = self.gl.create_texture().ok()?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             // P6C: Allocate texture storage first
             self.gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA8 as i32,
-                width as i32,
-                height as i32,
+                w as i32,
+                h as i32,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
@@ -165,22 +132,10 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // P6C: Upload data via PBO (async, reduces CPU stall)
             self.pbo_uploader
-                .upload_texture(&self.gl, texture, width, height, glow::RGBA, pixels);
+                .upload_texture(&self.gl, tex, w, h, glow::RGBA, &pixels);
 
-            Some(texture)
+            Some((tex, w, h))
         }
-    }
-
-    pub(super) fn create_overview_snapshot_texture(
-        &mut self, // P6C: mut needed for pbo_uploader
-        x11_win: u32,
-        max_size: u32,
-    ) -> Option<glow::Texture> {
-        let (pixels, width, height) = self.capture_window_thumbnail(x11_win, max_size)?;
-        // capture_window_thumbnail already returns the shared top-left RGBA8
-        // contract. Upload row zero unchanged; the ordinary top-down quad UV
-        // convention samples that OpenGL bottom storage row as the visual top.
-        self.upload_overview_snapshot_texture(&pixels, width, height)
     }
 
     pub(super) fn refresh_overview_snapshots(&mut self) {
@@ -260,14 +215,9 @@ impl<C: CompositorConnection> Compositor<C> {
             face_entries[slot] = Some(idx);
             faces[slot] = PrismFace {
                 texture: self.entry_texture(entry),
-                // Prism `v_uv.y == 0` is the geometric bottom, unlike the
-                // compositor's screen-space quads. Both a top-left CPU upload
-                // and the live X11 fallback expose the visual top at texture
-                // v=0, so traverse them in reverse on the face.
-                uv_rect: snapshot_texture_uv_rect(
-                    SnapshotTextureStorage::CpuTopLeftUpload,
-                    SnapshotDrawCoordinates::BottomUpFace,
-                ),
+                // An FBO attachment has the opposite Y axis to the live
+                // X11 fallback, whose first row is the visual top.
+                uv_rect: overview_face_uv(entry.snapshot_texture.is_some()),
                 accent: if entry.is_selected { 1.0 } else { 0.15 },
                 desat: if entry.is_selected { 0.0 } else { 0.30 },
                 brightness: if entry.is_selected { 1.0 } else { 0.82 },

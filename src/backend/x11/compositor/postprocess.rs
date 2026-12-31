@@ -592,6 +592,42 @@ impl<C: CompositorConnection> Compositor<C> {
         x11_win: u32,
         max_size: u32,
     ) -> Option<(Vec<u8>, u32, u32)> {
+        self.with_window_thumbnail(x11_win, max_size, |_, tw, th| unsafe {
+            // Read pixels
+            let mut pixels = vec![0u8; (tw * th * 4) as usize];
+            self.gl.read_pixels(
+                0,
+                0,
+                tw as i32,
+                th as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            flip_rgba_vertical(&mut pixels, tw, th);
+
+            Some((pixels, tw, th))
+        })
+    }
+
+    /// Keep the rendered attachment in its native bottom-up orientation.
+    /// The guard still destroys the temporary FBO and owns all failure paths.
+    pub(super) fn create_overview_snapshot_texture(
+        &self,
+        x11_win: u32,
+        max_size: u32,
+    ) -> Option<glow::Texture> {
+        self.with_window_thumbnail(x11_win, max_size, |resources, _, _| {
+            resources.texture.take()
+        })
+    }
+
+    fn with_window_thumbnail<T>(
+        &self,
+        x11_win: u32,
+        max_size: u32,
+        finish: impl FnOnce(&mut ThumbnailGlResources<'_>, u32, u32) -> Option<T>,
+    ) -> Option<T> {
         let wt = self.windows.get(&x11_win)?;
         if wt.w == 0 || wt.h == 0 {
             return None;
@@ -617,7 +653,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 framebuffer: None,
             };
 
-            // Create an exact RGBA8 target for the CPU snapshot contract.
+            // Both consumers need the same RGBA8 target.
             let tex = self
                 .gl
                 .create_texture()
@@ -651,6 +687,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 glow::TEXTURE_MAG_FILTER,
                 glow::LINEAR as i32,
             );
+            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                self.gl
+                    .tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
+            }
             let fbo = self
                 .gl
                 .create_framebuffer()
@@ -717,20 +757,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(wt.gl_texture));
             self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
-            // Read pixels
-            let mut pixels = vec![0u8; (tw * th * 4) as usize];
-            self.gl.read_pixels(
-                0,
-                0,
-                tw as i32,
-                th as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixels)),
-            );
-            flip_rgba_vertical(&mut pixels, tw, th);
-
-            Some((pixels, tw, th))
+            finish(&mut resources, tw, th)
         }
     }
 

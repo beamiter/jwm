@@ -57,6 +57,12 @@ pub struct OverviewState {
     /// X11 may already have a pointer grab. Keep keyboard navigation
     /// available in that case and release only grabs we actually took.
     pub(crate) pointer_grabbed: bool,
+    /// The work area and grab belong to the opening monitor, even when a
+    /// pointer event crosses a seam or a hotplug moves the visible clients.
+    pub(super) owner: Option<crate::jwm::MonitorKey>,
+    /// A replacement face after a withdrawal is only a preview. Enter from
+    /// the same event batch must not focus it without an explicit choice.
+    pub(super) replacement: bool,
     press: Option<PointerPress>,
     confirm: DoubleClick<ClientKey>,
     /// 当前选中的窗口索引
@@ -82,6 +88,8 @@ impl OverviewState {
             self.deactivate();
             return None;
         };
+        self.owner = None;
+        self.replacement = false;
         self.active = true;
         self.press = None;
         self.confirm.clear();
@@ -93,6 +101,8 @@ impl OverviewState {
 
     /// 退出 overview 模式
     pub fn deactivate(&mut self) {
+        self.owner = None;
+        self.replacement = false;
         self.active = false;
         self.pointer_grabbed = false;
         self.press = None;
@@ -115,6 +125,7 @@ impl OverviewState {
     pub(super) fn step(&mut self, steps: isize) -> Option<CyclePlan> {
         let plan = plan_steps(self.index, self.slide_offset, self.clients.len(), steps)?;
         self.confirm.clear();
+        self.replacement = false;
         self.index = plan.index;
         self.slide_offset = plan.slide_offset;
         Some(plan)
@@ -155,6 +166,7 @@ impl OverviewState {
     pub fn jump_to(&mut self, index: usize) {
         if index < self.clients.len() {
             self.confirm.clear();
+            self.replacement = false;
             self.index = index;
             self.adjust_slide_offset();
         }
@@ -264,9 +276,11 @@ impl Jwm {
                 let overview = &mut self.features.overview;
                 if let Some((x, y, client)) = overview.click_target(self.last_mouse_root)
                     && overview.confirm.release(time, x, y, client)
-                    && let Err(error) = self.toggle_overview(backend, &WMArgEnum::Int(0))
                 {
-                    log::error!("Could not confirm overview selection: {error}");
+                    overview.replacement = false;
+                    if let Err(error) = self.toggle_overview(backend, &WMArgEnum::Int(0)) {
+                        log::error!("Could not confirm overview selection: {error}");
+                    }
                 }
             }
             (3, Some(PointerPress::Cancel)) => self.close_overview(backend),
