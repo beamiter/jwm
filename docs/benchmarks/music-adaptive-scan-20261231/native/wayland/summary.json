@@ -1,0 +1,16 @@
+{
+  "samples": 154,
+  "peak_tree_bytes": 116981760,
+  "peak_probe_bytes": 62128128,
+  "peak_pinned": 2,
+  "last_probe_ns": 142414203265,
+  "last_playing_probe_ns": 142414203265,
+  "peak_playing_pinned": 1,
+  "peak_after_drain": 1,
+  "play_action_to_50ms_ms": 335.206282,
+  "media_advance_us": 2333115,
+  "scan_action_to_status_ms": 3201.634275,
+  "edits": 21,
+  "edit_p50_ms": 15.017,
+  "edit_p95_ms": 16.632
+}

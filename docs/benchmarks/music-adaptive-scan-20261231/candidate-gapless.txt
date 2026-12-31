@@ -1,0 +1,24 @@
+running 5 tests
+test audio::gapless_tests::compatible_queue_has_exact_samples_and_continuous_running_time ... GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1000000000,"effects_enabled":false,"format":"PCM16LE","frames":44100,"handovers":1,"max_buffer_lateness_ns":1159926,"max_running_time_gap_ns":0,"rate":44100,"tracks":2}
+ok
+test audio::gapless_tests::compatible_rate_boundaries_retain_continuous_sink_frames ... GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1000000000,"effects_enabled":false,"format":"PCM16LE","frames":8000,"handovers":1,"max_buffer_lateness_ns":7984693,"max_running_time_gap_ns":0,"rate":8000,"tracks":2}
+GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1000000000,"effects_enabled":false,"format":"PCM16LE","frames":48000,"handovers":1,"max_buffer_lateness_ns":549745,"max_running_time_gap_ns":0,"rate":48000,"tracks":2}
+GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1000000000,"effects_enabled":false,"format":"PCM16LE","frames":96000,"handovers":1,"max_buffer_lateness_ns":16184203,"max_running_time_gap_ns":0,"rate":96000,"tracks":2}
+GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1000000000,"effects_enabled":false,"format":"PCM16LE","frames":192000,"handovers":1,"max_buffer_lateness_ns":1581126,"max_running_time_gap_ns":0,"rate":192000,"tracks":2}
+ok
+test audio::gapless_tests::compatible_stereo_queue_retains_exact_frames ...
+thread 'audio::gapless_tests::compatible_stereo_queue_retains_exact_frames' (935) panicked at src/audio.rs:962:9:
+sink buffers arrived late by 31970652ns
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test audio::gapless_tests::compatible_three_source_queue_retains_continuity_with_ui_dispatch_delay ... GAPLESS_WITNESS {"channels":1,"compared_source_samples":true,"duration_ns":1500000000,"effects_enabled":false,"format":"PCM16LE","frames":66150,"handovers":2,"max_buffer_lateness_ns":9064389,"max_running_time_gap_ns":0,"rate":44100,"tracks":3}
+ok
+test audio::gapless_tests::processed_three_source_queue_keeps_frames_and_running_time ... GAPLESS_WITNESS {"channels":1,"compared_source_samples":false,"duration_ns":1500000000,"effects_enabled":true,"format":"PCM16LE","frames":66150,"handovers":2,"max_buffer_lateness_ns":1145854,"max_running_time_gap_ns":0,"rate":44100,"tracks":3}
+ok
+
+failures:
+
+failures:
+    audio::gapless_tests::compatible_stereo_queue_retains_exact_frames
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 12.74s

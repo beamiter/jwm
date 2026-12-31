@@ -1,0 +1,44 @@
+{
+  "tracks": 100000,
+  "elapsed_ns": 10706614494,
+  "cli": {
+    "diagnostics": [],
+    "indexed": 32,
+    "rejected": 0,
+    "removed": 0,
+    "unchanged": 99968,
+    "visited": 100100
+  },
+  "sample_count": 419,
+  "peak_sum_rss_kib": 71568,
+  "peak_children": 2,
+  "peak_metadata": 2,
+  "observed_metadata_pids": 32,
+  "scan_entries": 1250000,
+  "probes": "default",
+  "kernel": "6.18.64",
+  "machine": "x86_64",
+  "affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "sqlite": "3.55.0",
+  "ffprobe": "ffprobe version 7.1.6-0+deb13u1 Copyright (c) 2007-2026 the FFmpeg developers",
+  "binary_sha256": "000374bb4421965710b5ce756ed56fbfd30849a52b679e9a9740c49798a2884f",
+  "source_sha256": {
+    "Cargo.lock": "ff174397b3d4e0a7b0f09b331233bcdd1644eec968d58df056ed56ca7e7ded1e",
+    "Cargo.toml": "270ba942a35d74e661c942ca50a5915682b9496d98d664014789f4aabaa90c35",
+    "src/main.rs": "a02fb00e7d4d5e991265b88b8cdee04a7e0699dd68743f5e772353ab66cef137",
+    "src/lib.rs": "ca92ce0ae23a63c49e2ae84ceeaa4e172f30665fc4c16281347b39367b6403e0",
+    "src/probe_budget.rs": "ebd19819e309336c9911be993b51ec25f0a00afbe8a4770ff9e7eb30c130c52a",
+    "src/probe_pipeline.rs": "4d851df77b2e590185eb63c08c2034823f70a5d09e614bf1cf123a5172574f05"
+  },
+  "verified": "all rows and identities, FTS5 integrity and matches, queue and checkpoint"
+}

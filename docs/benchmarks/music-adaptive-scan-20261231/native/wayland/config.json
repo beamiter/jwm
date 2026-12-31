@@ -1,0 +1,20 @@
+{
+  "bin_dir": "/home/runner/work/jwm/jwm/target/content-media/debug",
+  "output": "artifacts/content-suite/adaptive-wayland",
+  "backend": "wayland",
+  "max_probes": 2,
+  "tracks": 100000,
+  "changed": 64,
+  "cold": false,
+  "assert_serial_playback": true,
+  "idle": false,
+  "timeout": 180,
+  "binary_sha256": "f5ce134130d1402cc2c901732141daa451fbccf81125ede0da46d94b2ac29717",
+  "cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "ffprobe": "ffprobe version 6.1.1-3ubuntu5 Copyright (c) 2007-2023 the FFmpeg developers"
+}
