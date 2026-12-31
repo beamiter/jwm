@@ -773,7 +773,7 @@ impl WorkerReplies {
     }
 }
 
-fn worker(jobs: mpsc::Receiver<Job>, events: WorkerReplies) {
+fn worker(jobs: mpsc::Receiver<Job>, events: WorkerReplies, playing: Arc<AtomicBool>) {
     let mut library = match Library::open_default() {
         Ok(library) => Some(library),
         Err(error) => {
@@ -795,20 +795,23 @@ fn worker(jobs: mpsc::Receiver<Job>, events: WorkerReplies) {
             if events.send(Event::Error("Music library is unavailable. Check the state directory permissions and restart.".into())).is_err() { return; }
             continue;
         };
-        let result = match job {
-            Job::Add(path) => library
-                .add_root(&path)
-                .map(|_| Event::Changed("Folder added. Select it and scan to index music.".into())),
-            Job::Remove(path) => library
-                .remove_root(&path)
-                .map(|_| Event::Changed("Folder removed from the library".into())),
-            Job::Scan(path, cancel) => library.scan_cancellable(&path, cancel).map(|summary| {
-                Event::Changed(format!(
-                    "Indexed {}, unchanged {}, removed {}, rejected {}",
-                    summary.indexed, summary.unchanged, summary.removed, summary.rejected
-                ))
-            }),
-        };
+        let result =
+            match job {
+                Job::Add(path) => library.add_root(&path).map(|_| {
+                    Event::Changed("Folder added. Select it and scan to index music.".into())
+                }),
+                Job::Remove(path) => library
+                    .remove_root(&path)
+                    .map(|_| Event::Changed("Folder removed from the library".into())),
+                Job::Scan(path, cancel) => library
+                    .scan_during_playback(&path, cancel, &playing)
+                    .map(|summary| {
+                        Event::Changed(format!(
+                            "Indexed {}, unchanged {}, removed {}, rejected {}",
+                            summary.indexed, summary.unchanged, summary.removed, summary.rejected
+                        ))
+                    }),
+            };
         let changed = matches!(&result, Ok(Event::Changed(_)));
         let event = result.unwrap_or_else(|error| Event::Error(error.to_string()));
         if events.send(event).is_err() {
@@ -1543,7 +1546,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     std::thread::spawn(move || {
         playback_worker(playback_requests, playback_events, Library::open_default());
     });
-    std::thread::spawn(move || worker(requests, events));
+    let playing = Arc::new(AtomicBool::new(false));
+    let scan_playing = Arc::clone(&playing);
+    std::thread::spawn(move || worker(requests, events, scan_playing));
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Music")
@@ -1911,12 +1916,15 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let paths = Rc::clone(&root_paths);
         let roots = roots.clone();
         let status = status.clone();
+        let playing = Arc::clone(&playing);
+        let controls = Rc::clone(&media_controls);
         button.connect_clicked(move |_| {
             let Some(path) = paths.borrow().get(roots.selected() as usize).cloned() else {
                 status.set_text("Add and select a music folder first");
                 return;
             };
             let job = if scanning {
+                playing.store(controls.playback_requested(), Ordering::Relaxed);
                 Job::Scan(path, scan_cancellations.borrow_mut().new_scan())
             } else {
                 Job::Remove(path)
@@ -2867,11 +2875,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             seek.set_value(position);
         }
         media_controls.slider_seek.displayed.set(owner);
-        let label = if media_controls.playback_requested() {
-            "Pause"
-        } else {
-            "Play"
-        };
+        let requested = media_controls.playback_requested();
+        playing.store(requested, Ordering::Relaxed);
+        let label = if requested { "Pause" } else { "Play" };
         if play.label().as_deref() != Some(label) {
             play.set_label(label);
         }

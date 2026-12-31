@@ -20,10 +20,26 @@ use std::{cell::RefCell, collections::VecDeque};
 
 pub mod gapless;
 pub mod lyrics;
+mod probe_budget;
+mod probe_pipeline;
+use probe_pipeline::Pipeline;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_ROOTS: i64 = 8;
-const MAX_ENTRIES: usize = 100_000;
+const DEFAULT_ENTRIES: usize = 100_000;
+// Entries include subdirectories and sidecars. Retain the original default.
+const MAX_ENTRIES: usize = 1_250_000;
+
+fn entry_budget(value: Option<&str>) -> Result<usize> {
+    match value {
+        None => Ok(DEFAULT_ENTRIES),
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_ENTRIES).contains(n))
+            .ok_or_else(|| "JWM_MUSIC_SCAN_ENTRIES must be in 1..=1250000".into()),
+    }
+}
 const MAX_DEPTH: usize = 64;
 const MAX_QUERY: usize = 4096;
 const SCHEMA: &str = r#"
@@ -716,40 +732,36 @@ impl Library {
     /// Complete scans commit atomically. Cancellation, inaccessible directories,
     /// identity changes and budget exhaustion leave the previous catalog intact.
     pub fn scan(&mut self, root: &Path, cancelled: &AtomicBool) -> Result<ScanSummary> {
-        let mut serial = probe;
-        // Keep one worker on CPU-constrained hosts. The main SQLite writer
-        // remains unlocked throughout traversal and metadata extraction.
-        let extract = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
-            ScanExtractor::Parallel(&probe)
-        } else {
-            ScanExtractor::Serial(&mut serial)
-        };
+        self.scan_with_playback(root, cancelled, &AtomicBool::new(false))
+    }
+
+    fn scan_with_playback(
+        &mut self,
+        root: &Path,
+        cancelled: &AtomicBool,
+        playing: &AtomicBool,
+    ) -> Result<ScanSummary> {
+        let mut budget = probe_budget::ProbeBudget::new();
+        let mut width = || budget.width(playing.load(Ordering::Relaxed));
         self.scan_with_extractor(
             root,
             cancelled,
-            || {
-                let mut child = Command::new("ffprobe")
-                    .arg("-version")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                loop {
-                    if let Some(status) = child.try_wait()? {
-                        if !status.success() {
-                            return Err("ffprobe is unavailable".into());
-                        }
-                        return Ok(());
-                    }
-                    if cancelled.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Music scan cancelled".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            },
-            extract,
+            || preflight(cancelled),
+            ScanExtractor::Parallel(&probe, &mut width),
         )
+    }
+
+    /// Live playback intent belongs to this window, never to a persisted
+    /// queue checkpoint. It is sampled by the worker, without querying GTK.
+    pub fn scan_during_playback(
+        &mut self,
+        root: &Path,
+        cancelled: Arc<AtomicBool>,
+        playing: &AtomicBool,
+    ) -> Result<ScanSummary> {
+        self.with_scan_cancellation(cancelled, |library, flag| {
+            library.scan_with_playback(root, flag, playing)
+        })
     }
 
     /// Desktop worker scans can interrupt long SQLite statements, not just
@@ -816,12 +828,12 @@ impl Library {
         )
     }
 
-    fn scan_with_extractor(
+    fn scan_with_extractor<'a>(
         &mut self,
         root: &Path,
-        cancelled: &AtomicBool,
+        cancelled: &'a AtomicBool,
         preflight: impl FnOnce() -> Result<()>,
-        extract: ScanExtractor<'_>,
+        extract: ScanExtractor<'a>,
     ) -> Result<ScanSummary> {
         let root = std::fs::canonicalize(root)?;
         let root_text = root.to_str().ok_or("Root must be UTF-8")?;
@@ -836,6 +848,8 @@ impl Library {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
+        let entries = std::env::var_os("JWM_MUSIC_SCAN_ENTRIES");
+        let entry_limit = entry_budget(entries.as_ref().map(|s| s.to_str().unwrap_or_default()))?;
         preflight()?;
         // The temporary snapshot and staging tables are private to this
         // connection. Preserve the unique path lookup used during traversal
@@ -871,15 +885,19 @@ impl Library {
                     "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
                          VALUES(?1,?2,?3,?4,?5,?6)",
                 )?,
-                extract,
-                pending: Vec::new(),
+                entry_limit,
                 device: root_metadata.dev(),
                 cancelled,
                 summary: ScanSummary::default(),
                 replaced: 0,
             };
-            scan.visit(directory, &root, 0)?;
-            scan.flush_probes()?;
+            // Drop every input sender and join all scoped workers even on
+            // traversal error, cancellation or failed thread creation.
+            std::thread::scope(|scope| -> Result<()> {
+                let mut pipeline = Pipeline::new(scope, cancelled, extract);
+                scan.visit(directory, &root, 0, &mut pipeline)?;
+                pipeline.drain(&mut scan)
+            })?;
             (scan.summary, scan.replaced)
         };
         if cancelled.load(Ordering::Relaxed) {
@@ -901,6 +919,9 @@ impl Library {
         }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
+        }
+        if summary.indexed != 0 {
+            validate_staged_sources(&staging, cancelled)?;
         }
         staging.commit()?;
         // Debug-only, opt-in witness for the owned native scan fixture.
@@ -960,7 +981,7 @@ impl Library {
             transaction.execute(
                 "INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
                   SELECT ?1,path,identity,title,artist,album,duration
-                  FROM scan_seen WHERE title IS NOT NULL
+                  FROM scan_seen WHERE title IS NOT NULL ORDER BY rowid
                   ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,
                       artist=excluded.artist,album=excluded.album,duration=excluded.duration",
                 [root_id],
@@ -1273,16 +1294,36 @@ fn scan_catalog_changed_by_id(connection: &Connection, root_id: i64) -> rusqlite
     }
 }
 
+// Long scans may finish hours after the earliest probe. Recheck changed
+// observations in streaming order, before competing for the main writer.
+// Playback still reopens and verifies the source independently.
+fn validate_staged_sources(db: &Connection, cancelled: &AtomicBool) -> Result<()> {
+    let mut query = db.prepare("SELECT path,identity FROM scan_seen WHERE title IS NOT NULL")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        let path: String = row.get(0)?;
+        let expected: String = row.get(1)?;
+        let actual = std::fs::symlink_metadata(path)?;
+        if !actual.is_file() || identity(&actual) != expected {
+            return Err("Audio file changed before publication; retry".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + 'a;
 type SharedExtractTrack<'a> =
     dyn Fn(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + Sync + 'a;
 
 enum ScanExtractor<'a> {
+    #[cfg(test)]
     Serial(&'a mut ExtractTrack<'a>),
-    Parallel(&'a SharedExtractTrack<'a>),
+    Parallel(&'a SharedExtractTrack<'a>, &'a mut dyn FnMut() -> usize),
 }
-
-const PROBE_BATCH: usize = 2;
 
 struct PendingProbe {
     path: PathBuf,
@@ -1303,19 +1344,24 @@ impl PendingProbe {
     }
 }
 
-struct Scan<'db, 'extract> {
+struct Scan<'db> {
     prior_identity: rusqlite::Statement<'db>,
     confirm_prior: rusqlite::Statement<'db>,
     stage_changed: rusqlite::Statement<'db>,
-    extract: ScanExtractor<'extract>,
-    pending: Vec<PendingProbe>,
+    entry_limit: usize,
     device: u64,
     cancelled: &'db AtomicBool,
     summary: ScanSummary,
     replaced: usize,
 }
-impl Scan<'_, '_> {
-    fn visit(&mut self, directory: std::fs::File, display: &Path, depth: usize) -> Result<()> {
+impl Scan<'_> {
+    fn visit(
+        &mut self,
+        directory: std::fs::File,
+        display: &Path,
+        depth: usize,
+        pipeline: &mut Pipeline<'_, '_, '_>,
+    ) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err("Music scan depth budget exceeded".into());
         }
@@ -1326,7 +1372,7 @@ impl Scan<'_, '_> {
             }
             let entry = entry?;
             self.summary.visited += 1;
-            if self.summary.visited > MAX_ENTRIES {
+            if self.summary.visited > self.entry_limit {
                 return Err("Music scan entry budget exceeded".into());
             }
             let kind = entry.file_type()?;
@@ -1354,7 +1400,7 @@ impl Scan<'_, '_> {
             }
             let path = display.join(name);
             if metadata.is_dir() {
-                self.visit(file, &path, depth + 1)?;
+                self.visit(file, &path, depth + 1, pipeline)?;
                 continue;
             }
             if !metadata.is_file() || !audio_extension(&path) {
@@ -1390,67 +1436,7 @@ impl Scan<'_, '_> {
                 observed,
                 prior_id: prior.map(|(id, _)| id),
             };
-            match &mut self.extract {
-                ScanExtractor::Serial(extract) => {
-                    let track = extract(&job.path, &job.file, self.cancelled);
-                    self.finish_probe(job, track)?;
-                }
-                ScanExtractor::Parallel(_) => {
-                    self.pending.push(job);
-                    if self.pending.len() == PROBE_BATCH {
-                        self.flush_probes()?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_probes(&mut self) -> Result<()> {
-        let jobs = std::mem::take(&mut self.pending);
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        let ScanExtractor::Parallel(extract) = &self.extract else {
-            return Err("Unexpected pending serial metadata probes".into());
-        };
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err("Music scan cancelled".into());
-        }
-        // The files are held open from traversal. Recheck every path before
-        // the bounded group starts, and again before publishing its result.
-        for job in &jobs {
-            job.validate()?;
-        }
-        let cancelled = self.cancelled;
-        let results = if jobs.len() == 1 {
-            vec![extract(&jobs[0].path, &jobs[0].file, cancelled)]
-        } else {
-            std::thread::scope(|scope| -> Result<Vec<Result<Track>>> {
-                let mut handles = Vec::with_capacity(jobs.len());
-                for job in &jobs {
-                    handles.push(
-                        std::thread::Builder::new()
-                            .name("jwm-music-metadata".into())
-                            .spawn_scoped(scope, move || {
-                                extract(&job.path, &job.file, cancelled)
-                            })?,
-                    );
-                }
-                // Always join all workers, preserving visit order even when
-                // one worker finishes early or returns an error.
-                let joined: Vec<_> = handles.into_iter().map(|handle| handle.join()).collect();
-                joined
-                    .into_iter()
-                    .map(|result| result.map_err(|_| "Audio metadata worker panicked".into()))
-                    .collect()
-            })?
-        };
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("Music scan cancelled".into());
-        }
-        for (job, track) in jobs.into_iter().zip(results) {
-            self.finish_probe(job, track)?;
+            pipeline.push(self, job)?;
         }
         Ok(())
     }
@@ -1458,6 +1444,9 @@ impl Scan<'_, '_> {
     fn finish_probe(&mut self, job: PendingProbe, track: Result<Track>) -> Result<()> {
         job.validate()?;
         match track {
+            // Resource failures are not evidence that a track disappeared.
+            // Never cascade them into track, queue or checkpoint deletions.
+            Err(error) if error.is::<std::io::Error>() => return Err(error),
             Ok(track) => {
                 // Keep changed/new rows in exact original visit order.
                 if let Some(id) = job.prior_id {
@@ -1590,6 +1579,56 @@ fn audio_extension(path: &Path) -> bool {
             )
         })
 }
+// On every early return (including pipe setup or try_wait failure) close
+// the owned process and reap it before the enclosing worker can return.
+struct ProbeChild(std::process::Child);
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl ProbeChild {
+    fn wait(
+        &mut self,
+        cancelled: &AtomicBool,
+        timeout: Duration,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("Music scan cancelled"));
+            }
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            if start.elapsed() >= timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Audio metadata extraction timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn preflight(cancelled: &AtomicBool) -> Result<()> {
+    let mut child = ProbeChild(
+        Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    if !child.wait(cancelled, Duration::from_secs(35))?.success() {
+        return Err("ffprobe is unavailable".into());
+    }
+    Ok(())
+}
+
 fn probe(path: &Path, file: &std::fs::File, cancelled: &AtomicBool) -> Result<Track> {
     let mut command = Command::new("ffprobe");
     command
@@ -1627,26 +1666,28 @@ fn probe(path: &Path, file: &std::fs::File, cancelled: &AtomicBool) -> Result<Tr
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
-    let output = child.stdout.take().ok_or("Missing metadata pipe")?;
-    let reader = std::thread::spawn(move || {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::Error::other("Music scan cancelled").into());
+    }
+    let mut child = ProbeChild(command.spawn()?);
+    let output = child
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("Missing metadata pipe"))?;
+    let reader = std::thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         output.take(65537).read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline || cancelled.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err("Audio metadata extraction timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let bytes = reader.join().map_err(|_| "Metadata reader failed")??;
+    })?;
+    let status = child.wait(cancelled, Duration::from_secs(3));
+    drop(child);
+    let bytes = reader
+        .join()
+        .map_err(|_| std::io::Error::other("Metadata reader failed"))??;
+    let status = status?;
+    if status.code().is_none() {
+        return Err(std::io::Error::other("Metadata process terminated by signal").into());
+    }
     if !status.success() || bytes.len() > 65536 {
         return Err("Audio metadata extraction failed or exceeded its budget".into());
     }
@@ -2925,7 +2966,7 @@ mod tests {
                 &music,
                 &cancelled,
                 || Ok(()),
-                ScanExtractor::Parallel(&probe),
+                ScanExtractor::Parallel(&probe, &mut || 2),
             );
             (result, control.join().unwrap())
         });
@@ -3015,7 +3056,7 @@ mod tests {
                 &music,
                 &cancelled,
                 || Ok(()),
-                ScanExtractor::Parallel(&parallel_probe),
+                ScanExtractor::Parallel(&parallel_probe, &mut || 2),
             )
             .unwrap();
         assert_eq!(result.indexed, 3);
@@ -3086,7 +3127,7 @@ mod tests {
                     &music,
                     &cancelled,
                     || Ok(()),
-                    ScanExtractor::Parallel(&parallel_probe),
+                    ScanExtractor::Parallel(&parallel_probe, &mut || 2),
                 )
                 .unwrap_err();
             assert!(
