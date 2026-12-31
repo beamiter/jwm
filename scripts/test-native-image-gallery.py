@@ -180,19 +180,65 @@ def verify_mirror(exposure, args, home):
             close_viewer(viewer)
 
 
-def verify_crop(args, home):
+def profiled_border_bounds(rgb, border, size=None):
+    """Find a complete rectangle, not unrelated matching gray UI pixels."""
+    import re
+    from PIL import ImageChops
+
+    masks = [channel.point(lambda px, expected=expected: 255 if abs(px - expected) <= 1 else 0)
+             for channel, expected in zip(rgb.split(), border)]
+    mask = ImageChops.multiply(ImageChops.multiply(*masks[:2]), masks[2])
+    width, height = mask.size
+    raw = mask.tobytes()
+    spans = {}
+    for y in range(height):
+        for match in re.finditer(rb"\xff{80,}", raw[y*width:(y+1)*width]):
+            left, right = match.span()
+            spans.setdefault((left, right), []).append(y)
+    candidates = []
+    for (left, right), ys in spans.items():
+        top, bottom = ys[0], ys[-1] + 1
+        w, h = right-left, bottom-top
+        if h < 80 or (size is not None and (w, h) != size):
+            continue
+        if size is None and abs(w / h - 4 / 3) > .03:
+            continue
+        if all(raw[y*width+left] and raw[y*width+right-1] for y in range(top,bottom)):
+            candidates.append((left, top, right, bottom))
+    # A thicker border can produce nested witnesses; only a unique outer
+    # rectangle may own them. Distinct rectangles are ambiguous.
+    outer = [box for box in candidates if all(box[0] <= other[0] and box[1] <= other[1]
+             and box[2] >= other[2] and box[3] >= other[3] for other in candidates)]
+    return outer[0] if len(outer) == 1 else None
+
+
+def compare_profiled_crop(cropped, expected):
+    assert cropped.mode == "RGBA" and cropped.size == expected.size
+    assert cropped.getchannel("A").tobytes() == expected.getchannel("A").tobytes(), "cropped alpha changed"
+    color_error = max(abs(a-b) for a,b in zip(cropped.convert("RGB").tobytes(),
+                                             expected.convert("RGB").tobytes()))
+    assert color_error == 0, f"ICC crop color error {color_error}"
+    return color_error
+
+
+def verify_crop(args, home, fixture=None):
     from io import BytesIO
     from PIL import Image, ImageChops, ImageCms
 
     source = home / "crop source.png"
     digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-    border = (225, 33, 147)
-    image = Image.new("RGBA", (160, 120), (*border, 255))
-    for y in range(2, image.height - 2):
-        for x in range(2, image.width - 2):
-            image.putpixel((x, y), ((x * 13 + y) % 200, (y * 9 + x) % 240,
-                                    (x * 5 + 3 * y) % 240, (x * 7 + y * 3) % 256))
-    image.save(source)
+    if fixture is None:
+        border = (225, 33, 147)
+        image = Image.new("RGBA", (160, 120), (*border, 255))
+        for y in range(2, image.height - 2):
+            for x in range(2, image.width - 2):
+                image.putpixel((x, y), ((x * 13 + y) % 200, (y * 9 + x) % 240,
+                                        (x * 5 + 3 * y) % 240, (x * 7 + y * 3) % 256))
+        image.save(source)
+    else:
+        # The separate ICC test supplies independent color-managed
+        # expected pixels. The ordinary exact RGBA fixture is unchanged.
+        image, border = fixture(source)
     source_digest = digest(source)
     output = home / "cropped export.png"
     log = args.output_dir / "crop.log"
@@ -204,6 +250,8 @@ def verify_crop(args, home):
             window = wait_window(viewer, log)
             pixels.xdo("windowsize", "--sync", str(window), "960", "680")
             pixels.xdo("windowfocus", "--sync", str(window))
+            if fixture is not None:
+                assert int(pixels.xdo("getwindowpid", str(window))) == viewer.pid
 
             def shot():
                 data = subprocess.check_output(["import", "-window", str(window), "png:-"], timeout=5)
@@ -211,6 +259,8 @@ def verify_crop(args, home):
 
             def painted_bounds(size=None):
                 rgb = shot()
+                if fixture is not None:
+                    return profiled_border_bounds(rgb, border, size)
                 masks = [channel.point(lambda px, expected=expected: 255 if px == expected else 0)
                          for channel, expected in zip(rgb.split(), border)]
                 box = ImageChops.multiply(ImageChops.multiply(*masks[:2]), masks[2]).getbbox()
@@ -246,7 +296,12 @@ def verify_crop(args, home):
                 transpose.FLIP_LEFT_RIGHT).crop((x0, y0, x1, y1))
             with Image.open(output) as cropped:
                 assert cropped.mode == "RGBA" and cropped.size == expected.size
-                assert cropped.tobytes() == expected.tobytes(), "cropped pixels or alpha changed"
+                if fixture is None:
+                    assert cropped.tobytes() == expected.tobytes(), "cropped pixels or alpha changed"
+                else:
+                    # Independent pinned pre-optimization decoder supplies
+                    # exact color and alpha; no tolerance on export bytes.
+                    color_error = compare_profiled_crop(cropped, expected)
                 profile_name = ImageCms.getProfileName(BytesIO(cropped.info["icc_profile"])).strip()
                 assert profile_name.lower().startswith("srgb"), profile_name
             assert digest(source) == source_digest, "crop modified its source"
@@ -267,8 +322,12 @@ def verify_crop(args, home):
             time.sleep(.45)
             assert not stale.exists(), "a changed source was exported from a stale selection"
             (args.output_dir / "crop.png").write_bytes(output.read_bytes())
-            return {"size": list(expected.size), "sha256": digest(output), "straight_alpha_exact": True,
-                    "icc_profile": profile_name}
+            receipt = {"size": list(expected.size), "sha256": digest(output), "straight_alpha_exact": True,
+                       "icc_profile": profile_name}
+            if fixture is not None:
+                receipt.update(maximum_color_error=color_error, source_sha256=source_digest,
+                               overwrite_refused=True, stale_source_refused=True)
+            return receipt
         finally:
             close_viewer(viewer)
 
