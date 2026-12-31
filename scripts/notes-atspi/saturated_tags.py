@@ -5,10 +5,15 @@ import math
 import os
 from pathlib import Path
 import statistics
+import sys
 import time
 
 COUNTS = {"tag:t0": 128, "tag:t63": 96, "tag:late": 0, "tag:comment": 32}
 SUCCESS = "notes-saturated-tags-order-editor-and-replacement-observed"
+FIXTURE_KEY = "saturated_tags_fixture"
+STALE_OPEN_QUERY = "tag:t63"
+STALE_OPEN_ROW = 0
+STALE_QUERY = "tag:t0"
 ORDER = ("baseline", "candidate", "candidate", "baseline")
 PREFIX = "".join(f"#t{i} " for i in range(64))
 BODY = "#t0 #late #中文 #İ #K #ignored " * 2048
@@ -64,7 +69,8 @@ def records(trace, offset, count):
 
 
 def check(p, atspi, current, window, send, transport_error, notebook,
-          samples, clipboard, trace, set_clipboard):
+          samples, clipboard, trace, set_clipboard, fixture=None):
+    fixture = fixture or sys.modules[__name__]
     roles = atspi.Role
     fields = {roles.ENTRY, roles.TEXT, roles.DOCUMENT_TEXT}
     groups = {getattr(roles, r) for r in ("PANEL", "SECTION", "GROUPING") if hasattr(roles, r)}
@@ -93,7 +99,7 @@ def check(p, atspi, current, window, send, transport_error, notebook,
             return True if not visible else None
         if not 2 <= len(visible) <= len(indices):
             return None
-        labels = [identity(p, i)[1] for i in indices[:len(visible)]]
+        labels = [fixture.identity(p, i)[1] for i in indices[:len(visible)]]
         positions = []
         for node, title in zip(visible, labels):
             node.clear_cache()
@@ -134,9 +140,9 @@ def check(p, atspi, current, window, send, transport_error, notebook,
         started = time.monotonic_ns()
         send("key", "ctrl+a", "ctrl+v")
         deadline = time.monotonic() + 15
-        indices = expected_indices(q)
+        indices = fixture.expected_indices(q)
         while time.monotonic() < deadline:
-            found = list(records(trace, offset, COUNTS[q]))
+            found = list(records(trace, offset, fixture.COUNTS[q]))
             result = tree(lambda root: rows(root, indices))
             if len(found) > 1:
                 raise p.ProbeError("saturated-tags-duplicate-completion")
@@ -145,13 +151,13 @@ def check(p, atspi, current, window, send, transport_error, notebook,
                 worker = found[0].get("elapsed_ms")
                 if type(worker) not in (int, float) or not math.isfinite(worker) or not 0 < worker <= elapsed:
                     raise p.ProbeError("saturated-tags-invalid-worker-time")
-                return result, dict(matches=COUNTS[q], visible_to_actionable_ms=elapsed,
+                return result, dict(matches=fixture.COUNTS[q], visible_to_actionable_ms=elapsed,
                                     worker_ms=worker)
             time.sleep(.005)
         raise p.ProbeError("saturated-tags-generation-not-settled")
 
     def open_exact(node, index):
-        file, title = identity(p, index)
+        file, title = fixture.identity(p, index)
         if not p.activate(node):
             raise p.ProbeError("saturated-tags-action-rejected")
         require(lambda: window(title) and focus(p.EDITOR),
@@ -163,19 +169,19 @@ def check(p, atspi, current, window, send, transport_error, notebook,
 
     for cycle in range(4):
         sample = {}
-        for q in COUNTS:
+        for q in fixture.COUNTS:
             result, timing = query(q)
             sample[q] = timing
-            if COUNTS[q]:
+            if fixture.COUNTS[q]:
                 # Verify a row that is not simply the initial editor.
-                open_exact(result[1], expected_indices(q)[1])
+                open_exact(result[1], fixture.expected_indices(q)[1])
         if cycle:
             samples.append(sample)
     # Explicit same-name/same-byte inode replacement after capturing its
     # actionable row. Keep a different known editor open as the witness.
-    result, _ = query("tag:t63")
-    open_exact(result[0], 1)
-    result, _ = query("tag:t0")
+    result, _ = query(fixture.STALE_OPEN_QUERY)
+    open_exact(result[fixture.STALE_OPEN_ROW], 1)
+    result, _ = query(fixture.STALE_QUERY)
     source = notebook / "a.txt"
     held = notebook.parent.parent / "held-original-a.txt"
     original = source.read_bytes()
@@ -194,18 +200,19 @@ def check(p, atspi, current, window, send, transport_error, notebook,
                 "saturated-tags-stale-action-not-rejected", 5)
     if not window(p.TARGET) or source.read_bytes() != original or held.read_bytes() != original:
         raise p.ProbeError("saturated-tags-stale-action-changed-source")
-    return SUCCESS
+    return fixture.SUCCESS
 
 
-def write_receipt(path, result):
+def write_receipt(path, result, expected=SUCCESS):
     """Separate successful probe data from D-Bus/Xvfb and AT-SPI messages."""
-    if result.get("outcome") != SUCCESS:
+    if result.get("outcome") != expected:
         raise ValueError("only successful saturated-tag probes produce a receipt")
     with path.open("x", encoding="utf8") as stream:
         stream.write(json.dumps(result, allow_nan=False) + "\n")
 
 
-def summarize(receipts, baseline, candidate):
+def summarize(receipts, baseline, candidate, fixture=None):
+    fixture = fixture or sys.modules[__name__]
     if len(receipts) != 4 or baseline == candidate or any(
             len(s) != 40 or any(c not in "0123456789abcdef" for c in s)
             for s in (baseline, candidate)):
@@ -214,24 +221,24 @@ def summarize(receipts, baseline, candidate):
                   scope="private X11 pasted query to exact ordered actionable viewport or empty group; not physical scanout",
                   sessions=receipts, metrics_ms={})
     for variant, receipt in zip(ORDER, receipts):
-        if (receipt.get("variant") != variant or receipt.get("outcome") != SUCCESS
+        if (receipt.get("variant") != variant or receipt.get("outcome") != fixture.SUCCESS
                 or receipt.get("backend") != "x11" or receipt.get("notes") != 128
                 or receipt.get("gtk_positive_control") != "action-observed"
-                or receipt.get("saturated_tags_fixture") is not True
+                or receipt.get(fixture.FIXTURE_KEY) is not True
                 or receipt.get("warm_index") is not True
                 or len(receipt.get("samples", [])) != 3):
             raise ValueError("incomplete saturated tag session")
         for sample in receipt["samples"]:
-            if set(sample) != set(COUNTS):
+            if set(sample) != set(fixture.COUNTS):
                 raise ValueError("missing query")
             for q, entry in sample.items():
                 if (set(entry) != {"matches", "visible_to_actionable_ms", "worker_ms"}
-                        or type(entry["matches"]) is not int or entry["matches"] != COUNTS[q]
+                        or type(entry["matches"]) is not int or entry["matches"] != fixture.COUNTS[q]
                         or any(type(entry[k]) not in (int, float) or not math.isfinite(entry[k])
                                or entry[k] <= 0 for k in ("worker_ms", "visible_to_actionable_ms"))
                         or entry["worker_ms"] > entry["visible_to_actionable_ms"]):
                     raise ValueError("invalid sample")
-    for q in COUNTS:
+    for q in fixture.COUNTS:
         result["metrics_ms"][q] = {}
         for variant in ("baseline", "candidate"):
             result["metrics_ms"][q][variant] = {}
