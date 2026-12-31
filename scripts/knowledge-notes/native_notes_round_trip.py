@@ -28,6 +28,7 @@ from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
     picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, exact_new_window, exact_mixed_video_window,
+    replacement_refusal_failure_receipt,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -1346,9 +1347,11 @@ def main():
             if source.stat().st_ino == fixture["source_inode"] or source.read_bytes() != baseline_source:
                 raise RuntimeError("same-name replacement control did not change only the inode/version")
             negative_windows = xsearch("--pid", str(files.pid))
-            negative_topology = (picture_window_snapshot(set(), negative_windows, files.pid,
-                                                         pid_for_window, limit=8)
-                                 if args.mixed_picture else None)
+            # Classify the bounded owned topology before the existing one
+            # follow action. A disappearing XID could be a transient menu
+            # or a real reader; the count alone does not prove which.
+            negative_topology = picture_window_snapshot(set(), negative_windows, files.pid,
+                                                        pid_for_window, limit=8)
             negative_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
             xdotool("windowfocus", "--sync", wid)
             follow_citation(wid)
@@ -1423,20 +1426,11 @@ def main():
                     "same-name replacement visibly refused", refused_replacement, transient
                 )
             except Exception:
-                failure = {
-                    "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
-                    "kind": "same-name-replacement-refusal",
-                    "samples": list(refusal_samples),
-                }
-                if args.mixed_picture:
-                    failure["prior_topology"] = negative_topology
-                    try:
-                        failure["x11"] = picture_window_snapshot(
-                            negative_windows, xsearch("--pid", str(files.pid)), files.pid, pid_for_window)
-                    except Exception as error:
-                        failure["x11_error_type"] = type(error).__name__
-                    replacement_route_failure = failure
-                print("REPLACEMENT_REFUSAL_FAILURE " + json.dumps(failure, sort_keys=True), flush=True)
+                replacement_route_failure = replacement_refusal_failure_receipt(
+                    os.environ["JWM_EDITOR_CHECKOUT"], negative_windows, negative_topology,
+                    refusal_samples, files.pid, lambda: xsearch("--pid", str(files.pid)),
+                    pid_for_window, mixed_picture=args.mixed_picture)
+                print("REPLACEMENT_REFUSAL_FAILURE " + json.dumps(replacement_route_failure, sort_keys=True), flush=True)
                 raise
             if args.mixed_picture:
                 mixed_stage = "picture_after_video_replacement"
@@ -1490,11 +1484,16 @@ def main():
                     failure["mixed_video_route"] = mixed_video_route_failure
                 if mixed_video_success is not None:
                     failure["mixed_video_success"] = mixed_video_success
-                if replacement_route_failure is not None:
-                    failure["replacement_route"] = replacement_route_failure
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
+            if replacement_route_failure is not None:
+                failure["replacement_route"] = replacement_route_failure
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))
+        elif replacement_route_failure is not None:
+            # The seeded non-mixed lane has no marked-frame witness; retain
+            # its timeout topology rather than only printing a log line.
+            args.evidence.with_suffix(".failure.json").write_text(
+                json.dumps(replacement_route_failure, indent=2) + "\n")
         raise
     finally:
         if files.poll() is None:

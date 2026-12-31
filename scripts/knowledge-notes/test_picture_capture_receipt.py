@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window, exact_mixed_video_window,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window, exact_mixed_video_window, replacement_refusal_failure_receipt,
 )
 
 
@@ -369,6 +369,38 @@ class PictureReceipt(unittest.TestCase):
         self.assertIsNone(select(windows=current | {"99"}))
         self.assertIsNone(select(windows=prior))
         self.assertIsNone(select(windows=prior - {"11"} | {"2097322"}))
+
+    def test_replacement_timeout_retains_both_bounded_topologies_without_admitting_windows(self):
+        prior = {"2097220", "11", "12"}
+        current = prior - {"2097220"} | {"2097225", "2097238"}
+        prior_report = {"kind": "before"}
+        samples = [{"result": "window_not_ready", "n": i} for i in range(12)]
+        calls = []
+        def snap(old, windows, pid, owner, **kw):
+            calls.append((old, windows, pid, kw))
+            return {"kind": "after", "ids": sorted(windows)}
+        def collect(mixed=False):
+            return replacement_refusal_failure_receipt("a"*40, prior, prior_report,
+                samples, 42, lambda: current, lambda _: 42,
+                mixed_picture=mixed, snapshot=snap)
+        result = collect()
+        self.assertEqual(result["prior_topology"], prior_report)
+        self.assertEqual(result["x11"]["ids"], sorted(current))
+        self.assertEqual(result["samples"], samples[-8:])
+        self.assertEqual(calls[-1], (set(), current, 42, {"limit": 8}))
+        self.assertIsNone(exact_new_window(prior, current))
+        collect(True)
+        self.assertEqual(calls[-1], (prior, current, 42, {}))
+
+    def test_replacement_timeout_snapshot_error_is_evidence_not_success(self):
+        def unavailable():
+            raise TimeoutError("private arbitrary details should not enter receipt")
+        result = replacement_refusal_failure_receipt("a"*40, {"1"}, {},
+            [{"result": "window_not_ready"}], 42, unavailable, lambda _: 42)
+        self.assertEqual(result["x11_error_type"], "TimeoutError")
+        self.assertNotIn("x11", result)
+        self.assertNotIn("private", str(result))
+        self.assertEqual(result["kind"], "same-name-replacement-refusal")
 
     def test_mixed_replacement_route_only_allows_one_proven_menu_each_side(self):
         import copy

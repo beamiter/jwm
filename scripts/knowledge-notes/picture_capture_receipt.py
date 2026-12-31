@@ -306,6 +306,29 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
 
 
 
+def replacement_refusal_failure_receipt(commit, prior, prior_topology, samples,
+                                         expected_pid, current_windows, owner, *,
+                                         mixed_picture=False, snapshot=picture_window_snapshot):
+    """Read-only timeout evidence; never admit a different window.
+
+    Non-mixed failures need all surviving owned root clients, not only new
+    IDs, so the pre-input witness can be compared to the bounded final one.
+    Preserve the existing mixed-reader evidence shape and its decision gate.
+    """
+    failure = {"schema": 1, "commit": commit,
+               "kind": "same-name-replacement-refusal",
+               "samples": list(samples)[-8:], "prior_topology": prior_topology}
+    try:
+        current = current_windows()
+        if mixed_picture:
+            failure["x11"] = snapshot(prior, current, expected_pid, owner)
+        else:
+            failure["x11"] = snapshot(set(), current, expected_pid, owner, limit=8)
+    except Exception as error:
+        failure["x11_error_type"] = type(error).__name__
+    return failure
+
+
 def exact_new_window(prior, current, *, sample=None):
     """Original exact-one-new-XID gate, with bounded numeric evidence."""
     new, lost = current - prior, prior - current
