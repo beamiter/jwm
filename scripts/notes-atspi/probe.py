@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+import saturated_tags
+
 CONTROL = "JWM A11y positive control"
 INITIAL = "JWM A11y A initial"
 TARGET = "JWM A11y Z target"
@@ -1164,7 +1166,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False, saturated=False):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -1191,14 +1193,18 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path = n / f"bulk-{index:05}.txt"
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
-        if tag_literal:
+        if saturated:
+            saturated_tags.write_fixture(sys.modules[__name__], n)
+        elif tag_literal:
             write_tag_literal_fixture(n, letter=tag_letter)
         elif single_letter:
             write_single_letter_fixture(n)
         elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
-        if tag_literal:
+        if saturated:
+            saturated_tags.verify_fixture(sys.modules[__name__], original)
+        elif tag_literal:
             verify_tag_literal_fixture(original, letter=tag_letter)
         if single_letter:
             verify_single_letter_fixture(original)
@@ -1324,7 +1330,10 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                     subprocess.run(["xclip", "-selection", "clipboard", "-i"],
                                    input=value.encode("utf8"), stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, timeout=3, env=env, check=True)
-                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter)
+                if saturated:
+                    check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard)
+                else:
+                    check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
@@ -1383,6 +1392,7 @@ def main():
     special.add_argument("--case-free-broad", action="store_true")
     special.add_argument("--tag-literal-broad", action="store_true")
     special.add_argument("--tag-letter-broad", action="store_true")
+    special.add_argument("--saturated-tags", action="store_true")
     args.add_argument("--ascii-prefix", action="store_true")
     args.add_argument("--code-dense", action="store_true")
     opt = args.parse_args()
@@ -1400,7 +1410,7 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad or opt.tag_letter_broad) and opt.expect != "broad-filter":
+    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad or opt.tag_letter_broad or opt.saturated_tags) and opt.expect != "broad-filter":
         args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
@@ -1430,7 +1440,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad, saturated=opt.saturated_tags)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1440,7 +1450,9 @@ def main():
               "speech": "not-tested"}
     if opt.expect in ("empty-filter", "broad-filter"):
         result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
-    if opt.tag_literal_broad or opt.tag_letter_broad:
+    if opt.saturated_tags:
+        result.update(notes=128, saturated_tags_fixture=True)
+    elif opt.tag_literal_broad or opt.tag_letter_broad:
         result.update(tag_literal_fixture=True, hit_query=TAG_LETTER_QUERY if opt.tag_letter_broad else TAG_LITERAL_QUERY,
                       miss_query=TAG_LETTER_MISS if opt.tag_letter_broad else TAG_LITERAL_MISS,
                       tag_only_query=TAG_ONLY_QUERY, tag_only_verified_matches=2047,
@@ -1479,7 +1491,9 @@ def main():
         "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
         "broad-filter": "notes-broad-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
-    if opt.tag_letter_broad:
+    if opt.saturated_tags:
+        expected = saturated_tags.SUCCESS
+    elif opt.tag_letter_broad:
         expected = TAG_LETTER_SUCCESS
     elif opt.tag_literal_broad:
         expected = TAG_LITERAL_SUCCESS
