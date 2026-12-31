@@ -193,6 +193,29 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-lyrics-") as temporary:
         wait(lambda: active_line() == "DENSE_GAMMA")
         assert prop("PlaybackStatus") == "Paused" and prop("Metadata")["mpris:trackid"] == track
         print("PASS 8192 timed cues, 8193 refusal and atomic refresh recovery preserve exact paused source and lyric")
+        # A simultaneous group preserves original/translated lines in source
+        # order, ignoring empty duplicates. Crossing the 16-line budget
+        # rejects the whole document; a fresh valid sidecar recovers.
+        translations = [f"TRANSLATION_{index:02} 译文" for index in range(16)]
+        simultaneous = "[00:06]\n" + "".join(
+            f"[00:06]{line}\n[00:06]\n" for line in translations
+        ) + "[00:07.500]NEXT_VERSE\n"
+        replacement.write_text(simultaneous)
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "\n".join(translations))
+        wait(lambda: any(node.getRoleName() == "label" and node.description == "Next timed lyric"
+                         and node.name == "NEXT_VERSE" for node in nodes()))
+        replacement.write_text(simultaneous + "[00:06]OVER_LIMIT\n")
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "Simultaneous LRC text exceeds its display budget")
+        assert prop("PlaybackStatus") == "Paused" and prop("Metadata")["mpris:trackid"] == track
+        assert abs(prop("Position") - 7_000_000) < 200_000
+        replacement.write_text(simultaneous)
+        replacement.replace(first.with_suffix(".lrc"))
+        wait(lambda: active_line() == "\n".join(translations))
+        assert prop("PlaybackStatus") == "Paused" and prop("Metadata")["mpris:trackid"] == track
+        assert abs(prop("Position") - 7_000_000) < 200_000
+        print("PASS 16 simultaneous lines in exact source order, 17th refusal and paused refresh recovery")
         first.with_suffix(".lrc").unlink()
         secret = root / "unrelated-secret"
         secret.write_text("PRIVATE_SHOULD_NEVER_RENDER")

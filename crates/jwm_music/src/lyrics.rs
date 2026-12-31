@@ -145,28 +145,52 @@ pub fn parse(bytes: &[u8]) -> Result<Document> {
     }
     cues.sort_by_key(|cue| cue.start_us);
     // Preserve simultaneous original/translated lines as one displayed cue.
+    // The first nonempty line can keep its existing Arc. Only a genuinely
+    // merged group needs a string, and it is converted to an Arc once.
+    if !cues
+        .windows(2)
+        .any(|pair| pair[0].start_us == pair[1].start_us)
+    {
+        return Ok(Document::Timed(cues));
+    }
+    let mut cues = cues.into_iter().peekable();
     let mut merged: Vec<Cue> = Vec::new();
-    for cue in cues {
-        if let Some(previous) = merged
-            .last_mut()
-            .filter(|previous| previous.start_us == cue.start_us)
+    while let Some(mut cue) = cues.next() {
+        let mut joined: Option<String> = None;
+        let mut lines = usize::from(!cue.text.is_empty());
+        while cues
+            .peek()
+            .is_some_and(|next| next.start_us == cue.start_us)
         {
-            if cue.text.is_empty() {
+            let next = cues.next().expect("peeked cue");
+            if next.text.is_empty() {
                 continue;
             }
-            if previous.text.is_empty() {
-                previous.text = cue.text;
+            if lines == 0 {
+                cue.text = next.text;
+                lines = 1;
                 continue;
             }
-            if previous.text.len() + cue.text.len() + 1 > MAX_LINE_BYTES
-                || previous.text.lines().count() >= 16
-            {
+            // Input lines were split before control filtering, so all
+            // nonempty cue texts contain no newline. Only our separators
+            // contribute to the original lines().count() budget.
+            let len = joined.as_ref().map_or(cue.text.len(), String::len);
+            if len + next.text.len() + 1 > MAX_LINE_BYTES || lines >= 16 {
                 return Err("Simultaneous LRC text exceeds its display budget".into());
             }
-            previous.text = Arc::from(format!("{}\n{}", previous.text, cue.text));
-        } else {
-            merged.push(cue);
+            let text = joined.get_or_insert_with(|| {
+                let mut text = String::with_capacity(cue.text.len() + next.text.len() + 1);
+                text.push_str(&cue.text);
+                text
+            });
+            text.push('\n');
+            text.push_str(&next.text);
+            lines += 1;
         }
+        if let Some(text) = joined {
+            cue.text = Arc::from(text);
+        }
+        merged.push(cue);
     }
     Ok(Document::Timed(merged))
 }
@@ -665,6 +689,39 @@ mod tests {
             panic!("plain")
         };
         assert_eq!(plain, "A合成B\tC\nnext");
+    }
+
+    #[test]
+    fn simultaneous_lyrics_keep_stable_nonempty_order_and_exact_limits() {
+        let mut input = String::from("[00:02]later\n[00:01]\n");
+        let mut expected = Vec::new();
+        for index in 0..16 {
+            input.push_str(&format!("[00:01]\n[00:01]\u{0001}译文{index}\ttext\n"));
+            expected.push(format!("译文{index}\ttext"));
+        }
+        input.push_str("[00:00]\n[00:00]\n[00:01]\n");
+        let Document::Timed(cues) = parse(input.as_bytes()).unwrap() else {
+            panic!("timed");
+        };
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].start_us, 0);
+        assert!(cues[0].text.is_empty());
+        assert_eq!(cues[1].start_us, 1_000_000);
+        assert_eq!(cues[1].text.as_ref(), expected.join("\n"));
+        assert_eq!(cues[2].text.as_ref(), "later");
+        assert_eq!(
+            parse(format!("{input}[00:01]extra").as_bytes()).unwrap_err(),
+            "Simultaneous LRC text exceeds its display budget"
+        );
+        let at_limit = format!("[00:01]{}\n[00:01]{}", "a".repeat(4095), "b".repeat(4096));
+        let Document::Timed(cues) = parse(at_limit.as_bytes()).unwrap() else {
+            panic!("timed");
+        };
+        assert_eq!(cues[0].text.len(), MAX_LINE_BYTES);
+        assert_eq!(
+            parse(format!("{at_limit}b").as_bytes()).unwrap_err(),
+            "Simultaneous LRC text exceeds its display budget"
+        );
     }
 
     #[test]
