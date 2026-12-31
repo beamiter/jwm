@@ -245,6 +245,16 @@ fn into_rgba(
     samples: ImageSamples,
     cancel: &dyn Fn() -> bool,
 ) -> Result<ImagePreview, ImageDecodeError> {
+    let channels = samples.layout.channels();
+    // Large packed originals otherwise keep the complete input and
+    // RGBA output simultaneously. Leave small and noncanonical rasters
+    // on the established forward conversion path.
+    if samples.layout != SampleLayout::Rgba
+        && check_image_size(samples.width, samples.height)
+            .is_ok_and(|pixels| pixels >= 2_000_000 && pixels * channels == samples.bytes.len())
+    {
+        return expand_large_packed_rgba(samples, cancel);
+    }
     let ImageSamples {
         width,
         height,
@@ -298,6 +308,84 @@ fn into_rgba(
     })
 }
 
+fn expand_large_packed_rgba(
+    samples: ImageSamples,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let ImageSamples {
+        width,
+        height,
+        layout,
+        mut bytes,
+    } = samples;
+    if layout == SampleLayout::Rgba {
+        return Ok(ImagePreview {
+            width,
+            height,
+            rgba: bytes,
+        });
+    }
+    let channels = layout.channels();
+    let row = width as usize * channels;
+    let out_row = width as usize * 4;
+    let rows = height as usize;
+    let out_len = rows * out_row;
+    if row == 0 || rows == 0 || row * rows != bytes.len() {
+        return Err(ImageDecodeError::ImageLimit);
+    }
+    ensure_active(cancel)?;
+    bytes
+        .try_reserve_exact(out_len - bytes.len())
+        .map_err(|_| ImageDecodeError::ImageLimit)?;
+    // The existing allocation may move during growth. Initialize the
+    // expanded tail in cancellable chunks before walking rows backwards.
+    while bytes.len() < out_len {
+        ensure_active(cancel)?;
+        let next = out_len.min(bytes.len() + 256 * 1024);
+        bytes.resize(next, 0);
+    }
+    // Only the first few rows overlap their expanded destination;
+    // a single row scratch keeps these writes disjoint.
+    let mut scratch = vec![0; out_row];
+    for y in (0..rows).rev() {
+        ensure_active(cancel)?;
+        let end = (y + 1) * row;
+        let start = y * out_row;
+        let (source, dest) = if end <= start {
+            let (before, after) = bytes.split_at_mut(start);
+            (&before[y * row..end], &mut after[..out_row])
+        } else {
+            (&bytes[y * row..end], scratch.as_mut_slice())
+        };
+        let out = dest.as_chunks_mut::<4>().0;
+        match layout {
+            SampleLayout::Gray => {
+                for (&l, p) in source.iter().zip(out) {
+                    *p = [l, l, l, 255];
+                }
+            }
+            SampleLayout::GrayAlpha => {
+                for (&[l, a], p) in source.as_chunks::<2>().0.iter().zip(out) {
+                    *p = [l, l, l, a];
+                }
+            }
+            SampleLayout::Rgb => {
+                for (&[r, g, b], p) in source.as_chunks::<3>().0.iter().zip(out) {
+                    *p = [r, g, b, 255];
+                }
+            }
+            SampleLayout::Rgba => unreachable!(),
+        }
+        if end > start {
+            bytes[start..start + out_row].copy_from_slice(&scratch);
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba: bytes,
+    })
+}
 enum StreamFit {
     Ineligible,
     Restart,
@@ -1297,6 +1385,48 @@ mod tests {
                         assert_eq!(count.get(), calls);
                         assert_eq!(before, after);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_packed_rgba_expansion_matches_forward_and_cancels() {
+        for layout in [
+            SampleLayout::Gray,
+            SampleLayout::GrayAlpha,
+            SampleLayout::Rgb,
+        ] {
+            for (width, height) in [(2049, 979), (819, 2443)] {
+                let samples = || ImageSamples {
+                    width,
+                    height,
+                    layout,
+                    bytes: (0..width as usize * height as usize * layout.channels())
+                        .map(|i| (i.wrapping_mul(119) ^ (i >> 3)) as u8)
+                        .collect(),
+                };
+                let expected = reference_into_rgba(samples(), &|| false).unwrap();
+                let count = std::cell::Cell::new(0);
+                let result = into_rgba(samples(), &|| {
+                    count.set(count.get() + 1);
+                    false
+                })
+                .unwrap();
+                assert_eq!(result, expected);
+                let calls = count.get();
+                assert!(calls > height as usize);
+                for stop in [0, 1, calls - height as usize, calls - 1] {
+                    count.set(0);
+                    assert_eq!(
+                        into_rgba(samples(), &|| {
+                            let n = count.get();
+                            count.set(n + 1);
+                            n == stop
+                        }),
+                        Err(ImageDecodeError::Cancelled)
+                    );
+                    assert_eq!(count.get(), stop + 1);
                 }
             }
         }
