@@ -74,38 +74,78 @@ pub fn normalize_srgb(
         return Err(ImageDecodeError::ImageLimit);
     }
     let mut row = vec![0; result_row];
-    let mut expanded = Vec::new();
     if input_channels != output_channels {
-        expanded
-            .try_reserve_exact(
-                result_row
-                    .checked_mul(rows)
-                    .ok_or(ImageDecodeError::ImageLimit)?,
-            )
+        let output_len = result_row
+            .checked_mul(rows)
+            .ok_or(ImageDecodeError::ImageLimit)?;
+        // Gray -> RGB and GrayAlpha -> RGBA only increase the row width.
+        // Work backwards so writing expanded rows cannot overwrite unread
+        // input. Grow the original buffer and retain only one row scratch,
+        // rather than keeping two complete rasters live. The allocator may
+        // still relocate the buffer while growing it.
+        let extra = output_len
+            .checked_sub(samples.bytes.len())
+            .ok_or(ImageDecodeError::ImageLimit)?;
+        samples
+            .bytes
+            .try_reserve_exact(extra)
             .map_err(|_| ImageDecodeError::ImageLimit)?;
-    }
-    for source in samples.bytes.chunks_exact_mut(source_row) {
-        ensure_active(cancel)?;
-        transform
-            .transform(source, &mut row)
-            .map_err(|_| ImageDecodeError::ColorProfile)?;
-        if out_layout == SampleLayout::Rgba {
-            for (before, after) in source
-                .chunks_exact(input_channels)
-                .zip(row.as_chunks_mut::<4>().0)
-            {
-                after[3] = before[input_channels - 1];
+        // Initializing the grown tail is bounded and cancellable as well;
+        // do not touch the whole new raster after a cancellation.
+        while samples.bytes.len() < output_len {
+            ensure_active(cancel)?;
+            let next = output_len.min(samples.bytes.len() + 256 * 1024);
+            samples.bytes.resize(next, 0);
+        }
+        for y in (0..rows).rev() {
+            ensure_active(cancel)?;
+            let input_end = (y + 1) * source_row;
+            let output_start = y * result_row;
+            let (source, destination) = if input_end <= output_start {
+                let (before, after) = samples.bytes.split_at_mut(output_start);
+                (&before[y * source_row..input_end], &mut after[..result_row])
+            } else {
+                // The first row overlaps its output. Use the row scratch
+                // for that row only; later rows transform directly in place.
+                (
+                    &samples.bytes[y * source_row..input_end],
+                    row.as_mut_slice(),
+                )
+            };
+            transform
+                .transform(source, destination)
+                .map_err(|_| ImageDecodeError::ColorProfile)?;
+            if out_layout == SampleLayout::Rgba {
+                for (before, after) in source
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(destination.as_chunks_mut::<4>().0)
+                {
+                    after[3] = before[1];
+                }
+            }
+            if input_end > output_start {
+                samples.bytes[output_start..output_start + result_row].copy_from_slice(&row);
             }
         }
-        if input_channels == output_channels {
-            source.copy_from_slice(&row);
-        } else {
-            expanded.extend_from_slice(&row);
-        }
-    }
-    if input_channels != output_channels {
-        samples.bytes = expanded;
         samples.layout = out_layout;
+    } else {
+        for source in samples.bytes.chunks_exact_mut(source_row) {
+            ensure_active(cancel)?;
+            transform
+                .transform(source, &mut row)
+                .map_err(|_| ImageDecodeError::ColorProfile)?;
+            if out_layout == SampleLayout::Rgba {
+                for (before, after) in source
+                    .chunks_exact(input_channels)
+                    .zip(row.as_chunks_mut::<4>().0)
+                {
+                    after[3] = before[input_channels - 1];
+                }
+            }
+            source.copy_from_slice(&row);
+        }
     }
     Ok(samples)
 }
@@ -212,6 +252,130 @@ mod tests {
         assert_eq!(
             normalize_srgb(samples(), Some(&profile), &|| true).err(),
             Some(ImageDecodeError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn profiled_gray_expansion_preserves_all_rows_and_alpha() {
+        for gamma in [0.5, 1.0, 1.8, 2.2, 3.0] {
+            let profile = ColorProfile::new_gray_with_gamma(gamma).encode().unwrap();
+            let parsed = ColorProfile::new_from_slice(&profile).unwrap();
+            for (layout, input, output, channels, out_channels) in [
+                (SampleLayout::Gray, Layout::Gray, Layout::Rgb, 1, 3),
+                (
+                    SampleLayout::GrayAlpha,
+                    Layout::GrayAlpha,
+                    Layout::Rgba,
+                    2,
+                    4,
+                ),
+            ] {
+                let options = TransformOptions {
+                    rendering_intent: RenderingIntent::RelativeColorimetric,
+                    allow_use_cicp_transfer: false,
+                    ..TransformOptions::default()
+                };
+                let transform = parsed
+                    .create_transform_8bit(input, srgb(), output, options)
+                    .unwrap();
+                for (width, height) in [
+                    (1usize, 257),
+                    (3, 129),
+                    (17, 31),
+                    (257, 5),
+                    (641, 3),
+                    (2048, 2),
+                ] {
+                    let bytes: Vec<u8> = (0..width * height * channels)
+                        .map(|i| (i.wrapping_mul(79).wrapping_add(i / 251) % 256) as u8)
+                        .collect();
+                    // Reference: out-of-place, forward row transform, with
+                    // straight alpha explicitly restored from the original.
+                    let mut expected = vec![0; width * height * out_channels];
+                    for (source, destination) in bytes
+                        .chunks_exact(width * channels)
+                        .zip(expected.chunks_exact_mut(width * out_channels))
+                    {
+                        transform.transform(source, destination).unwrap();
+                        if channels == 2 {
+                            for (before, after) in source
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .zip(destination.as_chunks_mut::<4>().0)
+                            {
+                                after[3] = before[1];
+                            }
+                        }
+                    }
+                    let mut encoded = Vec::new();
+                    let mut info = png::Info::with_size(width as u32, height as u32);
+                    info.color_type = if channels == 1 {
+                        png::ColorType::Grayscale
+                    } else {
+                        png::ColorType::GrayscaleAlpha
+                    };
+                    info.icc_profile = Some(profile.clone().into());
+                    png::Encoder::with_info(&mut encoded, info)
+                        .unwrap()
+                        .write_header()
+                        .unwrap()
+                        .write_image_data(&bytes)
+                        .unwrap();
+                    let full =
+                        decode_viewer_samples(&encoded, PreviewFormat::Png, &|| false).unwrap();
+                    assert_eq!(
+                        (full.width, full.height, full.layout),
+                        (
+                            width as u32,
+                            height as u32,
+                            if layout == SampleLayout::Gray {
+                                SampleLayout::Rgb
+                            } else {
+                                SampleLayout::Rgba
+                            }
+                        )
+                    );
+                    assert_eq!(full.bytes, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profiled_gray_growth_and_reverse_rows_are_cancellable() {
+        use std::cell::Cell;
+        let profile = ColorProfile::new_gray_with_gamma(1.0).encode().unwrap();
+        // At 2048 x 512, the extra 2 MiB needs eight bounded initialization
+        // checks. Check cancellation both during growth and in reverse rows.
+        for stop in [0, 1, 3, 8, 9, 10, 128, 520] {
+            let calls = Cell::new(0);
+            let result = normalize_srgb(
+                ImageSamples {
+                    width: 2048,
+                    height: 512,
+                    layout: SampleLayout::GrayAlpha,
+                    bytes: vec![123; 2048 * 512 * 2],
+                },
+                Some(&profile),
+                &|| {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    n >= stop
+                },
+            );
+            assert_eq!(result.err(), Some(ImageDecodeError::Cancelled));
+            assert_eq!(calls.get(), stop + 1);
+        }
+        let malformed = ImageSamples {
+            width: 3,
+            height: 2,
+            layout: SampleLayout::GrayAlpha,
+            bytes: vec![0; 11],
+        };
+        assert_eq!(
+            normalize_srgb(malformed, Some(&profile), &|| false).err(),
+            Some(ImageDecodeError::ImageLimit)
         );
     }
 
